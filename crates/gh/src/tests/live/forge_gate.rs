@@ -1056,6 +1056,145 @@ async fn land_check_gates_a_release_cut_before_a_path_exemption() {
     r.stop().await;
 }
 
+/// hgl-ai#2441: the final dispatch decides as the gate does on a release cut. The cut
+/// matches a path exemption, which the gate and the dispatch both set aside; and a tree with
+/// a reduced pass (made where its pair was no cut) and a release pass (from another base)
+/// dispatches on the release pass the gate accepted. Scope: integration tier, a real
+/// builder, `git http-backend` and JetStream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_follows_the_gate_on_a_release_cut() {
+    use crate::builds::{LandingTrees, Requests, verdict_state_checked};
+    use crate::testutil::forgejo::Fixture;
+    use hgl_ai_forge::Forge as _;
+    use hgl_ai_proto::build::VerdictValue;
+
+    let Some(r) = GateRig::start(true).await else {
+        return;
+    };
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+    let gate = fx.s.gates.entry("demo".into()).or_default();
+    gate.verdicts = vec![r.name.into()];
+    gate.verdicts_skip_paths = vec![r"^g\.txt$".into()];
+
+    // The head adds g.txt to m1. `reduced_base` holds that same file already, so the head
+    // adds nothing there; `main` is m1 and an empty commit: the same landing tree as the
+    // head's own, with the file as the change.
+    let (m1, head) = (r.m1.clone(), r.head.clone());
+    // Its name sorts before `m1`, so that its reduced pass is the first candidate of the tree.
+    let reduced_base = (0..64)
+        .map(|i| commit_on(&r.seed, &format!("reduced-base-{i}"), &m1, "g.txt", "g\n"))
+        .find(|sha| *sha < m1)
+        .expect("a base that sorts before m1");
+    git(&r.seed, &["checkout", "--quiet", "-B", "main2", &m1]);
+    git(
+        &r.seed,
+        &["commit", "--quiet", "--allow-empty", "-m", "empty"],
+    );
+    git(&r.seed, &["push", "--quiet", "--force", "origin", "main2"]);
+    let main = git(&r.seed, &["rev-parse", "HEAD"]);
+    fx.api.set(|repo| {
+        repo.main = main.clone();
+        repo.commit(&head, &main);
+        repo.file(&main, "a.txt", "a");
+        repo.file(&head, "a.txt", "a");
+        repo.file(&head, "g.txt", "g\n");
+        repo.pull(7, &head);
+    });
+    let recipe = format!(
+        "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
+    );
+    hgl_ai_build::store::recipe_put(&r.b, &recipe, None)
+        .await
+        .unwrap();
+    let builds = controller_builds();
+    let reduced = judged(&r.b, &builds, r.name, &head, &reduced_base).await;
+    let release = judged(&r.b, &builds, r.name, &head, &m1).await;
+    let (VerdictState::Pass(reduced), VerdictState::Pass(release)) = (reduced, release) else {
+        panic!("both builds pass");
+    };
+    assert!(!VerdictValue::parse(&reduced).unwrap().release, "{reduced}");
+    assert!(VerdictValue::parse(&release).unwrap().release, "{release}");
+    let revision = r.rev().await;
+
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let facts = crate::gate::Facts {
+            pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "demo", 7)
+                .await
+                .unwrap(),
+            ..Default::default()
+        };
+        let dispatch = crate::gate::DispatchReview {
+            settings: &fx.s,
+            facts: &facts,
+            closes: None,
+        };
+        // The exemption gives way to the release gate: the build is required.
+        let required = dispatch
+            .review_requirements(&forge, &r.b, "demo", &main)
+            .await
+            .unwrap();
+        assert_eq!(required, [r.name.to_string()]);
+        // No pass is recorded for this pair yet: the tree's own are read, and a release cut
+        // takes the release pass, not the reduced one that sorts first.
+        let passes = dispatch
+            .review_passes(&forge, &r.b, "demo", &main, &required, Some(revision))
+            .await
+            .unwrap();
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].raw, release);
+        // The gate takes the same pass.
+        let trees = LandingTrees::for_repo(&fx.s, "demo", forge.git_read_token());
+        let state = verdict_state_checked(
+            Some(&r.b),
+            Requests::Landing(None),
+            Some(&trees),
+            None,
+            "demo",
+            7,
+            r.name,
+            &head,
+            &main,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state, VerdictState::Pass(release.clone()));
+        let facts = crate::gate::Facts {
+            verdicts: Some(vec![(r.name.to_string(), state)]),
+            ..facts
+        };
+        let dispatch = crate::gate::DispatchReview {
+            settings: &fx.s,
+            facts: &facts,
+            closes: None,
+        };
+        let passes = dispatch
+            .review_passes(&forge, &r.b, "demo", &main, &required, Some(revision))
+            .await
+            .unwrap();
+        assert_eq!(passes[0].raw, release);
+
+        // The recipe revision that declares no release gate leaves the exemption standing.
+        hgl_ai_build::store::recipe_put(&r.b, GATE_RECIPE, None)
+            .await
+            .unwrap();
+        let required = dispatch
+            .review_requirements(&forge, &r.b, "demo", &main)
+            .await
+            .unwrap();
+        assert!(required.is_empty(), "{required:?}");
+    })
+    .await;
+    r.stop().await;
+}
+
 #[tokio::test]
 async fn land_check_shares_ancestry_across_target_and_peers() {
     use crate::testutil::forgejo::Fixture;

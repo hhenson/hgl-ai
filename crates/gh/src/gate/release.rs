@@ -45,6 +45,24 @@ pub(crate) fn judge(state: VerdictState, cut: &Cut) -> VerdictState {
     }
 }
 
+/// Whether `head` merged onto `base` is a release cut under the active recipe: [`Cut::No`]
+/// where it declares no release gate. A recipe the hub cannot give is an error.
+pub(crate) async fn cut_of(
+    bus: &Bus,
+    trees: &LandingTrees,
+    repo: &str,
+    head: &str,
+    base: &str,
+) -> crate::Result<Cut> {
+    let stored = hgl_ai_build_client::store::recipe_get(bus, repo, None)
+        .await
+        .map_err(crate::store_err)?;
+    Ok(match stored.and_then(|s| s.recipe.release) {
+        Some(release) => trees.release_cut(&release, head, base).await,
+        None => Cut::No,
+    })
+}
+
 /// Whether a path exemption must give way to the release gate: the active recipe
 /// declares one and `head` merged onto `base` is, or may be, a release cut. A recipe the
 /// hub cannot give is treated as declaring one: no build is skipped on a guess.
@@ -56,14 +74,9 @@ pub(crate) async fn precedes_exemption(
     base: &str,
 ) -> bool {
     let Some(bus) = bus else { return false };
-    match hgl_ai_build_client::store::recipe_get(bus, repo, None).await {
-        Ok(None) => false,
-        Ok(Some(stored)) => match stored.recipe.release {
-            Some(release) => trees.release_cut(&release, head, base).await != Cut::No,
-            None => false,
-        },
-        Err(_) => true,
-    }
+    cut_of(bus, trees, repo, head, base)
+        .await
+        .map_or(true, |cut| cut != Cut::No)
 }
 
 #[cfg(test)]

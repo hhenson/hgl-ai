@@ -37,7 +37,7 @@ impl<'a> ReviewDispatch<'a> {
         main: &'a str,
     ) -> Result<Box<Self>> {
         let s = review.settings;
-        let required = Box::pin(review.review_requirements(forge, repo, main)).await?;
+        let required = Box::pin(review.review_requirements(forge, bus, repo, main)).await?;
         let streams = Box::pin(bus.build_evidence_identities()).await?;
         let revision = Box::pin(recipe(bus, repo, &required)).await?;
         let passes =

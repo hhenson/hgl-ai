@@ -253,16 +253,17 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &BuildJob) -> SdkNeed
             })
             .collect()
     };
-    let hard = keys(&trigger, StepSelection::Unrelated);
+    let mut hard = keys(&trigger, StepSelection::Unrelated);
     let mut maybe = keys(&trigger, StepSelection::Matched);
-    // A pull request that changes a release path runs the nightly's steps (hgl-ai#2441):
-    // its placement may need what they need.
+    // A pull request that changes a release path runs the nightly's steps (hgl-ai#2441),
+    // which the sender cannot tell: either plan may run, so only what both need is hard.
     if recipe.release.is_some() && matches!(trigger, crate::selection::Trigger::PullRequest { .. })
     {
-        maybe.extend(keys(
-            &crate::selection::Trigger::Nightly,
-            StepSelection::Matched,
-        ));
+        let nightly = crate::selection::Trigger::Nightly;
+        maybe.extend(keys(&nightly, StepSelection::Matched));
+        let both = keys(&nightly, StepSelection::Unrelated);
+        maybe.extend(hard.iter().cloned());
+        hard.retain(|k| both.contains(k));
     }
     let soft = maybe.difference(&hard).cloned().collect();
     SdkNeeds { hard, soft }
@@ -989,10 +990,12 @@ run = "true"
     /// hgl-ai#2441: a recipe that declares a release gate places a pull request for the
     /// SDK its nightly steps may need as well.
     #[test]
-    fn a_release_declaration_adds_the_nightlys_sdk_to_a_pull_requests_placement() {
+    fn a_release_declaration_makes_only_what_both_plans_need_hard_for_a_pull_request() {
         let text = |release: &str| {
             format!(
-                "repo = \"demo\"\n{release}[[step]]\nname = \"quick\"\non = [\"pull-request\"]\nrun = \"true\"\n\
+                "repo = \"demo\"\n{release}\
+                 [[step]]\nname = \"quick\"\non = [\"pull-request\"]\nrun = \"true\"\nneeds = [\"sdk:pr-sdk\"]\n\
+                 [[step]]\nname = \"both\"\nrun = \"true\"\nneeds = [\"sdk:common\"]\n\
                  [[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\nneeds = [\"sdk:nightly-sdk\"]\n"
             )
         };
@@ -1000,13 +1003,18 @@ run = "true"
         j.issue = 7;
         j.base = Some("2".repeat(40));
         j.verdict = Some("linux".into());
+        let keys = |l: &[&str]| -> BTreeSet<String> { l.iter().map(|k| k.to_string()).collect() };
         let plain = Recipe::parse(&text("")).unwrap();
-        assert!(sdk_needs(&plain, Platform::Linux, &j).all().is_empty());
+        let needs = sdk_needs(&plain, Platform::Linux, &j);
+        assert_eq!(needs.hard, keys(&["common", "pr-sdk"]));
+        assert!(needs.soft.is_empty());
+        // The cut runs the nightly instead: the PR-only SDK is no hard need, the nightly's
+        // is a soft one, and a lane with what both need can serve.
         let release =
             Recipe::parse(&text("[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n")).unwrap();
         let needs = sdk_needs(&release, Platform::Linux, &j);
-        assert!(needs.hard.is_empty());
-        assert_eq!(needs.soft, ["nightly-sdk".to_string()].into());
+        assert_eq!(needs.hard, keys(&["common"]));
+        assert_eq!(needs.soft, keys(&["nightly-sdk", "pr-sdk"]));
     }
 
     /// A dependency of an always-running step is hard when its own filter is the only

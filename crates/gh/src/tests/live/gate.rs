@@ -226,6 +226,63 @@ async fn a_release_cuts_verdict_carries_the_release_scope_the_gate_reads() {
     r.stop().await;
 }
 
+/// hgl-ai#2441: the release scope of a pass is read from the recipe the build ran, and a
+/// read that fails is an error, not "no scope": the verdict cannot be replaced once final.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_recipe_read_is_no_answer_about_the_release_scope() {
+    use hgl_ai_build::store::release_held;
+    use hgl_ai_proto::build::{StepStatus, StepSummary, Summary};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let recipe = format!(
+        "{GATE_RECIPE}[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"true\"\n\
+         [release]\npaths = [\"g.txt\"]\nsteps = [\"full\"]\n"
+    );
+    let (_, held) = hgl_ai_build::store::recipe_put(b, &recipe, None)
+        .await
+        .unwrap();
+    let summary = |names: &[&str]| -> Summary {
+        let steps: Vec<_> = names
+            .iter()
+            .map(|n| StepSummary::new(*n, StepStatus::Pass))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "test", "repo": "demo", "host": "lab1",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "", "log_dir": "", "steps": steps
+        }))
+        .unwrap()
+    };
+    assert!(
+        release_held(b, "demo", held, &summary(&["check", "full"]))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !release_held(b, "demo", held, &summary(&["check"]))
+            .await
+            .unwrap()
+    );
+    // A revision the hub does not hold declares nothing.
+    assert!(
+        !release_held(b, "demo", held + 100, &summary(&["check", "full"]))
+            .await
+            .unwrap()
+    );
+    // A stored recipe that cannot be read stops the write: no verdict is made without it.
+    let key = hgl_ai_proto::build::recipe_key("demo");
+    let unreadable = b.build_put(&key, b"not a recipe = [").await.unwrap();
+    assert!(
+        release_held(b, "demo", unreadable, &summary(&["check", "full"]))
+            .await
+            .is_err()
+    );
+    r.stop().await;
+}
+
 /// hgl-ai#2441: a release cut is read from the delta of the landing tree against the base,
 /// as the builder reads it, and not from the head's comparison with its merge base: where
 /// `main` has already added the release note the pull request adds, the note is no change.

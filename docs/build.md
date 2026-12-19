@@ -1916,16 +1916,19 @@ A pull request whose landing tree changes a path under the recipe's `[release]` 
 the head onto the base against that base, as the builder compares it, and a same-head
 rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
 and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
-sample, and a placement counts the nightly's SDK needs. When every `[release]` `steps`
+sample. Placement keeps as hard only the SDKs both plans need. A recipe whose nightly
+runs on a platform with no `[release]` step there is refused. When every `[release]` `steps`
 of its platform passed, the builder writes `scope=release` in its verdict (after
-`scope=full`); that protected value, never the run record, is the evidence. The merge
-gate and the land check take a `pass` of a release cut only with it; a reduced pass is
-`not-run`, and a reused pass of the same tree must carry it too. A change that cannot be
-classified (no Git read, a conflict) accepts no `pass`. A release cut is gated whatever
-`verdicts_skip_paths` says. Other pull requests keep the reduced gate. A recipe with
+`scope=full`); that protected value, never the run record, is the evidence. A recipe it
+cannot read stops the write. The merge gate, the land check and the final review dispatch
+take a `pass` of a release cut only with it; a reduced pass is `not-run`, and a reused
+pass of the same tree must carry it too. A change that cannot be classified (no Git read,
+a conflict) accepts no `pass`. A release cut is gated whatever `verdicts_skip_paths` says,
+at dispatch as at the gate. Other pull requests keep the reduced gate. A recipe with
 `[release]` needs builders of recipe schema 7: activation refuses it while an older
-reader is live. A recipe declares `[release]` only after a builder that reads it is deployed (a follow-up for the compiler). A caller that gives the verdict read no landing trees (the Ready ask,
-the projected builds of the train) does not classify.
+reader is live. A recipe declares `[release]` only after a builder that reads it is
+deployed (a follow-up for the compiler). A caller that gives the verdict read no landing
+trees (the Ready ask, the projected builds of the train) does not classify.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 

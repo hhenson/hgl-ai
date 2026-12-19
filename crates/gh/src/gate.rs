@@ -3269,12 +3269,13 @@ impl DispatchReview<'_> {
     pub async fn review_requirements(
         &self,
         forge: &impl Forge,
+        bus: &Bus,
         repo: &str,
         main: &str,
     ) -> Result<Vec<String>> {
         let pr = &self.facts.pr;
         let rules = self.settings.gate_rules(repo);
-        let skip = Box::pin(skip_local_verdicts_with_forge(
+        let mut skip = Box::pin(skip_local_verdicts_with_forge(
             forge,
             repo,
             main,
@@ -3282,6 +3283,12 @@ impl DispatchReview<'_> {
             &rules.verdicts_skip_paths,
         ))
         .await?;
+        // As the gate: a release cut is gated on the nightly's steps whatever the exemption.
+        if skip {
+            let trees =
+                crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
+            skip = !release::precedes_exemption(Some(bus), &trees, repo, &pr.head, main).await;
+        }
         Ok(if skip { Vec::new() } else { rules.verdicts })
     }
 
@@ -3311,6 +3318,18 @@ impl DispatchReview<'_> {
         let pr = &self.facts.pr;
         let trees =
             crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
+        // The cut is marked in `trees` before any pass is chosen, so that the choice is the
+        // gate's: a release cut reuses only a pass with the release scope.
+        let cut = if required.is_empty() {
+            release::Cut::No
+        } else {
+            release::cut_of(bus, &trees, repo, &pr.head, main).await?
+        };
+        if let release::Cut::Unknown(why) = &cut {
+            return Err(Error::LandingStopped(format!(
+                "release status unknown at review dispatch: {why}"
+            )));
+        }
         let mut passes = Vec::new();
         for name in required {
             let pass = Box::pin(crate::builds::dispatch_pass(
@@ -3323,6 +3342,13 @@ impl DispatchReview<'_> {
                 revision.ok_or_else(|| Error::LandingStopped("missing build recipe".into()))?,
             ))
             .await?;
+            if cut == release::Cut::Yes
+                && !hgl_ai_proto::build::VerdictValue::parse(&pass.raw).is_some_and(|v| v.release)
+            {
+                return Err(Error::LandingStopped(format!(
+                    "{name} pass lacks the release scope at review dispatch"
+                )));
+            }
             if self.facts.verdicts.as_ref().is_some_and(|states| {
                 !states.iter().any(|(n, state)| {
                     n == name && matches!(state,VerdictState::Pass(raw) if raw == &pass.raw)

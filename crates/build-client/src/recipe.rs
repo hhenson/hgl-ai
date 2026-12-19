@@ -617,6 +617,22 @@ impl Recipe {
                     return Err(at(&format!("step {n:?} does not run in the nightly")));
                 }
             }
+            // A build of any platform the nightly runs on must have release steps to hold:
+            // else none of its passes could show the scope the gate asks for.
+            for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
+                let nightly = self.steps.iter().any(|s| {
+                    s.applies(p)
+                        && s.on
+                            .as_deref()
+                            .is_none_or(|on| on.contains(&StepTrigger::Nightly))
+                });
+                if nightly && release.steps_on(self, p).is_empty() {
+                    return Err(at(&format!(
+                        "no step runs on {}, where the nightly runs",
+                        p.as_str()
+                    )));
+                }
+            }
         }
         let mut seen = BTreeSet::new();
         let mut declared = BTreeSet::new();
@@ -996,6 +1012,27 @@ time = "40m"
                 "{decl}: {err}"
             );
         }
+    }
+
+    /// hgl-ai#2441: every platform the nightly runs on has a release step to hold, so a
+    /// passing build there can show the scope; a platform the nightly does not run on needs none.
+    #[test]
+    fn a_release_declaration_covers_every_platform_the_nightly_runs_on() {
+        let head = "repo = \"x\"\n[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n";
+        let linux_full = "[[step]]\nname = \"full\"\nplatforms = [\"linux\"]\nrun = \"x\"\n";
+        let mac_check = "[[step]]\nname = \"mac-check\"\nplatforms = [\"macos\"]\nrun = \"x\"\n";
+        let err = Recipe::parse(&format!("{head}{linux_full}{mac_check}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release") && err.contains("macos"), "{err}");
+        // The step is named, so the macOS build holds it.
+        let both = head.replace("[\"full\"]", "[\"full\", \"mac-check\"]");
+        let r = Recipe::parse(&format!("{both}{linux_full}{mac_check}")).unwrap();
+        let release = r.release.as_ref().unwrap();
+        assert_eq!(release.steps_on(&r, Platform::Macos), ["mac-check"]);
+        // A macOS step outside the nightly asks nothing of a nightly build there.
+        let pr_only = format!("{mac_check}on = [\"pull-request\"]\n");
+        assert!(Recipe::parse(&format!("{head}{linux_full}{pr_only}")).is_ok());
     }
 
     /// hgl-ai#1750: generated files name a step of the recipe and exact files.
