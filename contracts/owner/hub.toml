@@ -1,0 +1,15 @@
+# The owner unit on the hub, read as file.hub.v1. Its rights follow its names;
+# the senders of req.owner.health and req.owner.override are in
+# contracts/common/hub.toml.
+unit = "owner"
+identity = "owner"
+
+[[request]]
+name = "req.owner.answer"
+senders = ["console", "slack", "operator"]
+note = "the operator's command line, marked as relayed"
+
+# The notes that carry the owner's words to a seat.
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"

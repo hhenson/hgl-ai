@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-0021-7c1e",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "q-0123abcd"
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "type": "withdraw",
+    "reason": ""
+  }
+}

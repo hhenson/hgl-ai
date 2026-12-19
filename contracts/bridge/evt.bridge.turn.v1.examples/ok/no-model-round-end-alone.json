@@ -1,0 +1,45 @@
+{
+  "env": {
+    "id": "evt-0113-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "20261219T094030Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "phase": "ended",
+    "id": "20261219T094000Z-host-a-impl-demo-12-1-4",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "family": null,
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "started_at": "20261219T094000Z",
+    "ended_at": "20261219T094030Z",
+    "duration_ms": 30000,
+    "outcome": "clean",
+    "files_changed": 0,
+    "notes": [],
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "binding": 1,
+    "start_head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+    "can_write": false,
+    "from_turn": "evt-0111-7c1e"
+  }
+}

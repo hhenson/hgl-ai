@@ -1,0 +1,10 @@
+{
+  "args": [
+    "--title",
+    "x"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "thread-1"
+  }
+}

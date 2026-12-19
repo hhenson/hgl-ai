@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "replay not proven",
+    "code": "not-accepted"
+  }
+}

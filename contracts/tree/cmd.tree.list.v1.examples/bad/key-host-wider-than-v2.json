@@ -1,0 +1,22 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "Host_A",
+      "key": "Host_A=demo=12=debug",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": true,
+      "path": "work/demo-12-debug",
+      "branch": null,
+      "created_at": "20261218T170100Z",
+      "age_secs": 600,
+      "kind": "debug"
+    }
+  ]
+}

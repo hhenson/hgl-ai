@@ -1,0 +1,4 @@
+# The slack on the hub, read as file.hub.v1. Its rights follow its names; the senders of
+# req.slack.health and req.slack.override are in contracts/common/hub.toml.
+unit = "slack"
+identity = "slack"

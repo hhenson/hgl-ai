@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "note.distil: a role's: the lines that a worker's handoff record holds for a context layer, sent on to the architect seat in the turn that the task's `landed` or `closed` note starts at that worker, which runs no model (roles card; workflow 13). None is sent where the record holds no such line. It names the layer that its lines are for and no task (env.about names no issue), so it opens no topic at the seat that takes it: its turn runs in a session of its own, from the base, which is forgotten when the turn ends. That turn proposes a change to the layer or none; a proposal becomes a task of its own (req.forge.write). Each line names the record that it rests on. How the notes of many workers are gathered into one is open (hgl-ai#2451, question 8). v2 has no such kind.",
+  "type": "object",
+  "properties": {
+    "layer": {
+      "enum": [
+        "core",
+        "project",
+        "role"
+      ],
+      "description": "The context layer (page 2, context in layers)."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "For the project layer: its repository."
+    },
+    "role": {
+      "type": "string",
+      "pattern": "^[a-z][a-z-]{0,31}$",
+      "description": "For the role layer: the role."
+    },
+    "lines": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 400
+          },
+          "rests_on": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The record the line rests on: a rule id or an issue."
+          }
+        },
+        "required": [
+          "line",
+          "rests_on"
+        ]
+      },
+      "description": "At least one (reader check: `minItems` is not one of the words)."
+    },
+    "from": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The handoff record the lines came from, for a person: the worker's written name and the record's revision."
+    }
+  },
+  "required": [
+    "layer",
+    "lines"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "layer": {
+          "const": "project"
+        }
+      },
+      "required": [
+        "repo"
+      ]
+    },
+    {
+      "properties": {
+        "layer": {
+          "const": "role"
+        }
+      },
+      "required": [
+        "role"
+      ]
+    },
+    {
+      "properties": {
+        "layer": {
+          "const": "core"
+        }
+      }
+    }
+  ]
+}

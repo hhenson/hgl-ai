@@ -1,0 +1,26 @@
+{
+  "args": [
+    "--stale",
+    "--local",
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "seat": "seat-r",
+      "task": {
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "path": "work/demo-40-review",
+      "branch": "q40-review",
+      "created_at": "20261218T163300Z",
+      "size_bytes": 912000000,
+      "age_secs": 3600,
+      "kind": "task",
+      "key": "host-a.seat-r.demo-40-review"
+    }
+  ]
+}

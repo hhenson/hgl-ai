@@ -1,0 +1,42 @@
+{
+  "args": [
+    "--request",
+    "copy.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "purpose": "debug",
+    "from_build": "20261127-083000-3fa9c1",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "debug",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261218T171000Z-host-b-debug-demo-12-1-1"
+    },
+    "at": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+  },
+  "result": {
+    "key": "host-b=demo=12=debug",
+    "dir": "work/demo-12-debug",
+    "reused": false,
+    "file": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "base": "main",
+      "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344",
+      "start": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "created_at": "20261218T171000Z",
+      "sessions": {}
+    }
+  }
+}

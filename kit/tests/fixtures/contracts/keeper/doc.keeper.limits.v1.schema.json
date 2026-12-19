@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.keeper.limits.v1: the value of `doc.keeper.limits`, one document that is its own name. A kit fixture.",
+  "type": "object",
+  "required": ["limit"],
+  "properties": {
+    "limit": { "type": "integer", "minimum": 1 }
+  }
+}

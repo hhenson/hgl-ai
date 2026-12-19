@@ -1,0 +1,4 @@
+{
+  "env": { "id": "01JFH49ZZZZZZZZZZZZZZZZZZ4", "kind": "req.owner.answer", "v": 1, "time": "20261127T110000Z", "sender": "console", "until": "20261127T110200Z" },
+  "body": { "id": "q-0123abcd", "type": "owner_message", "user": "github:owner-login", "body": "Keep the old name as an alias." }
+}

@@ -1,0 +1,23 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "claude",
+    "version": "2.1.0",
+    "login_dir": {
+      "available": true,
+      "how": "env",
+      "name": "CLAUDE_CONFIG_DIR"
+    },
+    "proven": [
+      {
+        "level": "full",
+        "from": "claude-opus-5-5",
+        "to": "claude-opus-5-5"
+      }
+    ],
+    "fork": true
+  }
+}

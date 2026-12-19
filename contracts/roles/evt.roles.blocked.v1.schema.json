@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "description": "evt.roles.blocked: the task cannot go on, and why. From v2's `blocked` note (body) and Event kind `blocked`."
+}

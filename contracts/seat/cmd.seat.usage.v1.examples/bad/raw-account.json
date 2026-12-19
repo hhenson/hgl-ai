@@ -1,0 +1,17 @@
+{
+  "args": [
+    "--account",
+    "claude-a",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "codex",
+    "account": "someone",
+    "host": "host-a",
+    "observed_at": "20261218T160000Z",
+    "collected_at": "20261218T160004Z",
+    "source_age_s": 4,
+    "buckets": []
+  }
+}

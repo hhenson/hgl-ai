@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "evt-0401-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "test-model",
+    "state": "bound",
+    "activity": {
+      "observed_since": "20261218T120000Z",
+      "last_turn_ended_at": "20261218T163300Z"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "account": "claude-b"
+  }
+}

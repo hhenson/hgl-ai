@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.deploy.rolled_back: a version's health failed on a host and the version before was put back. v2 has no such message: the outcome is the deploy record (`DeployRecord`, crates/proto/src/host.rs) after `rolling_back`, with `prior` installed again and the reason in `failed`. Fields: `version` (the one that failed), `prior` (the one put back), each a unit's version, the commit of `main` that last changed it (page 5), and `reason` (its `failed` entry). Added: `host`, `unit`, `build`, `prior_build`, `platform`, `override`. `build` and `prior_build` are required: deploy pins the unit at what was put back by version and build (workflow 4, `req.rules.set`), and where a complete artifact replaced a marked one of the same version and failed, `version` and `prior` are equal and only the builds tell the failed artifact from the one put back.",
+  "type": "object",
+  "required": ["host", "unit", "version", "prior", "build", "prior_build", "reason"],
+  "properties": {
+    "host": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "unit": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+    "version": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "prior": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "reason": { "type": "string", "minLength": 1 },
+    "build": { "description": "The build whose artifact failed.", "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$" },
+    "prior_build": { "description": "The build whose artifact was put back, and at which the unit is pinned.", "type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$" },
+    "platform": { "type": "string", "pattern": "^(linux|macos|windows)-(x86_64|arm64)$" },
+    "override": { "description": "The envelope id of the override (way roll) it was rolled under.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" }
+  }
+}

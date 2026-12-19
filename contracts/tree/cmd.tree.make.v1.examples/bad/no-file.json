@@ -1,0 +1,29 @@
+{
+  "args": [],
+  "exit": 0,
+  "request": {
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "create": {
+      "kind": "implement",
+      "title": "Fix the drain answer"
+    },
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T090000Z-host-a-impl-demo-12-1-3"
+    }
+  },
+  "result": {
+    "key": "host-a=demo=12",
+    "dir": "work/demo-12",
+    "reused": true
+  }
+}

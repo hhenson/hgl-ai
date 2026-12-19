@@ -1,0 +1,156 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T133000Z-host-a-impl-demo-19-2-1",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 19
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 2,
+      "host": "host-a",
+      "account": "claude-b",
+      "session": "claude-opus-5-5-[impl-demo#19]",
+      "level": "full"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 19
+    },
+    "notes": [
+      {
+        "seq": 117020,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-1920-7c1e",
+            "kind": "note.said",
+            "v": 1,
+            "time": "20261219T132900Z",
+            "sender": "owner",
+            "about": {
+              "repo": "demo",
+              "issue": 19
+            },
+            "to": "seat-c"
+          },
+          "body": {
+            "text": "Carry on with the retry test.\n"
+          }
+        }
+      }
+    ],
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "owed": {
+      "turn": "evt-1911-7c1e",
+      "refusal": "pre-receive hook declined"
+    },
+    "handoff": {
+      "revision": 2,
+      "record": {
+        "model": {
+          "turn": "20261219T120000Z-host-a-impl-demo-19-1-1",
+          "done": "Retry added.",
+          "next": "Test the retry.",
+          "open": "",
+          "found": "",
+          "layer": []
+        },
+        "role": {
+          "turn": "20261219T120000Z-host-a-impl-demo-19-1-1",
+          "head": "edf5299d3d23b7670c7ea77f7f38c87cb345aa2a",
+          "commits": [
+            "edf5299d3d23b7670c7ea77f7f38c87cb345aa2a"
+          ],
+          "asked": []
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "req.builder.run",
+        "body": {
+          "id": "20261219-134000-7d3b20",
+          "repo": "demo",
+          "issue": 19,
+          "head": "8cebbe06bc5d468c97c1324fe4091ee2332a87c4",
+          "purpose": "ready",
+          "unit": "demo",
+          "test": {
+            "release": true
+          }
+        },
+        "about": {
+          "repo": "demo",
+          "issue": 19,
+          "head": "8cebbe06bc5d468c97c1324fe4091ee2332a87c4"
+        }
+      }
+    ],
+    "handoff": {
+      "model": {
+        "turn": "20261219T133000Z-host-a-impl-demo-19-2-1",
+        "done": "Retry tested.",
+        "next": "Ready build.",
+        "open": "",
+        "found": "",
+        "layer": []
+      },
+      "role": {
+        "turn": "20261219T133000Z-host-a-impl-demo-19-2-1",
+        "head": "8cebbe06bc5d468c97c1324fe4091ee2332a87c4",
+        "commits": [
+          "8cebbe06bc5d468c97c1324fe4091ee2332a87c4"
+        ],
+        "asked": [
+          "req-1930-7c1e"
+        ]
+      }
+    },
+    "round_end": {
+      "head": "8cebbe06bc5d468c97c1324fe4091ee2332a87c4",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "8cebbe06bc5d468c97c1324fe4091ee2332a87c4"
+      ]
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "run": {
+      "session": "claude-opus-5-5-[impl-demo#19]",
+      "result_ok": true
+    },
+    "owed_end": {
+      "turn": "evt-1911-7c1e",
+      "head": "de0da1dbe7206960a7f3f392e6936e6d4cf68134",
+      "commits": [
+        "de0da1dbe7206960a7f3f392e6936e6d4cf68134"
+      ],
+      "pushed": true
+    }
+  }
+}

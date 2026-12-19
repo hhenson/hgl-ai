@@ -1,0 +1,21 @@
+{
+  "release": [
+    {
+      "name": "plugin",
+      "version": {
+        "source": "plugin-xml",
+        "scheme": "semver",
+        "tag": "plugin-v{version}"
+      },
+      "trigger": {
+        "kind": "workflow-dispatch"
+      },
+      "target": [
+        {
+          "name": "ide",
+          "kind": "jetbrains-marketplace"
+        }
+      ]
+    }
+  ]
+}

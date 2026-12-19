@@ -1,0 +1,4 @@
+# The console on the hub, read as file.hub.v1. Its rights follow its names; the senders of
+# req.console.health and req.console.override are in contracts/common/hub.toml.
+unit = "console"
+identity = "console"

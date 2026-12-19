@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "note-0021-7c1e",
+    "kind": "note.debug",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "to": "seat-dbg"
+  },
+  "body": {
+    "text": "x",
+    "asker": "seat-a",
+    "ask": "evt-0021-7c1e"
+  }
+}

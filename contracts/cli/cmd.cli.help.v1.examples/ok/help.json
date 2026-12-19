@@ -1,0 +1,12 @@
+{
+  "args": ["help", "--json"],
+  "exit": 0,
+  "result": {
+    "groups": [
+      { "group": "thread", "unit": "owner", "job": "Holds the owner's words: questions, answers and threads.", "version": "2026.12.2" },
+      { "group": "deploy", "unit": "deploy", "job": "Decides and applies which version of each unit runs on each host." },
+      { "group": "restart", "unit": "deploy" },
+      { "group": "release", "unit": "release" }
+    ]
+  }
+}

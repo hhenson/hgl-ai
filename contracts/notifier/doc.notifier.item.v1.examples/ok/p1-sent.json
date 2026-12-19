@@ -1,0 +1,11 @@
+{
+  "id": "01JFH3000000000000000000Q1",
+  "title": "p1 question: Pick the lowering rule",
+  "priority": "urgent",
+  "link": "https://console.example/q-0123abcd",
+  "source": { "kind": "evt.roles.question", "id": "01JFH3000000000000000000Q1", "seq": 4411 },
+  "state": "sent",
+  "channel": "ntfy",
+  "created_at": "20261127T100000Z",
+  "sent_at": "20261127T100001Z"
+}

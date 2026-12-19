@@ -1,0 +1,64 @@
+{
+  "env": {
+    "id": "note-0028-7c1e",
+    "kind": "note.build",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "ask": "req-0142-7c1e"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "v": 1,
+    "id": "20261127-083000-3fa9c1",
+    "repo": "demo",
+    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "fail",
+    "started_at": "20261127T083000Z",
+    "log_dir": "",
+    "steps": [
+      {
+        "name": "test",
+        "status": "fail",
+        "exit": 101,
+        "wall_ms": 81000,
+        "cpu_ms": 302000,
+        "peak_bytes": 3650000000,
+        "cap_bytes": 34359738368
+      }
+    ],
+    "errors": [
+      {
+        "step": "test",
+        "file": "src/lib.rs",
+        "line": 10,
+        "col": 5,
+        "code": "E0308",
+        "message": "mismatched types",
+        "count": 1,
+        "start": 1234,
+        "end": 2345
+      }
+    ],
+    "errors_total": 1,
+    "tests": {
+      "passed": 120,
+      "failed": 2,
+      "skipped": 3
+    },
+    "warnings_total": 4,
+    "warnings": {
+      "unused_variables": 3,
+      "dead_code": 1
+    }
+  }
+}

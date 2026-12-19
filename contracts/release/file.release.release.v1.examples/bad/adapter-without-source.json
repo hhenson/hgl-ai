@@ -1,0 +1,14 @@
+{
+  "release": [
+    {
+      "name": "plugin",
+      "version": {
+        "scheme": "semver",
+        "tag": "plugin-v{version}"
+      },
+      "trigger": {
+        "kind": "workflow-dispatch"
+      }
+    }
+  ]
+}
