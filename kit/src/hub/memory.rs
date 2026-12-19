@@ -12,8 +12,11 @@
 //! an identity's unit is its first token, so `bridge.host-a` is of `bridge`; it
 //! publishes `evt.<unit>.>`, writes `doc.<unit>.>`, takes and answers `req.<unit>.>`,
 //! and nothing else but what [`MemoryHub::grant`] adds, such as `note.>` for a unit that
-//! writes a note. A request is sent only by those that a [`MemoryHub::only`] row names
-//! for it; [`MemoryHub::rights`] reads both from a `hub.toml`. Reading is open until
+//! writes a note. A request is sent only by the units that a [`MemoryHub::only`] row
+//! names for it, and by a bridge only for a role that the row names where it names
+//! roles; [`MemoryHub::rights`] reads both from a `hub.toml`, and the operator's
+//! identity from the common one. A grant, a row and a limit name units: a declared unit
+//! is its declared identity, not a connection of its name. Reading is open until
 //! [`MemoryHub::reads`] limits an identity to what its `unit.toml` consumes, and what
 //! it names of its own: the player does that for the unit under test, and records each
 //! read refused ([`MemoryHub::refused_reads`]).
@@ -28,7 +31,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use crate::clock::{Clock, ScriptedClock, Time};
+use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
     NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, covers,
@@ -37,6 +40,12 @@ use crate::hub::{
 
 /// The stream that keeps requests until their unit takes them.
 pub const REQUESTS: &str = "REQ";
+
+/// The unit whose asks are of a role (`file.hub.v1`, a request's `roles`).
+const BRIDGE: &str = "bridge";
+
+/// The unit that a row names for the operator's command line (`file.hub.v1`).
+const OPERATOR: &str = "operator";
 
 fn stream_of(subject: &str) -> Option<&'static str> {
     match subject.split('.').next()? {
@@ -127,6 +136,10 @@ struct State {
     reads: Vec<(String, Vec<String>)>,
     /// Each read refused: the identity and the name or filter.
     refused: Vec<(String, String)>,
+    /// The units that take their requests here, where they are limited.
+    answerers: Option<Vec<String>>,
+    /// Each request that no unit here takes: the identity and the subject.
+    unrouted: Vec<(String, String)>,
 }
 
 /// A point where the hub holds one call until a test opens it: `get:<doc>`, after the
@@ -194,9 +207,10 @@ impl State {
         }
     }
 
-    /// `who` in a grant or a row names `identity`: itself, or its unit.
+    /// `who`, a unit in a grant, a row or a limit, names `identity`: its unit, as the
+    /// declared units resolve it.
     fn names(&self, who: &str, identity: &str) -> bool {
-        who == identity || self.unit(identity).as_deref() == Some(who)
+        self.unit(identity).as_deref() == Some(who)
     }
 
     fn may_write(&self, identity: &str, subject: &str) -> bool {
@@ -207,9 +221,10 @@ impl State {
                 .any(|(who, filter)| self.names(who, identity) && matches(filter, subject))
     }
 
-    /// A request: only from the senders that a row for it names, and of a role that it
-    /// names; no row is no one.
+    /// A request: only from the senders that a row for it names; from a bridge, also of
+    /// a role that it names where it names roles (`file.hub.v1`). No row is no one.
     fn may_ask(&self, identity: &str, subject: &str, role: Option<&str>) -> bool {
+        let bridge = self.unit(identity).as_deref() == Some(BRIDGE);
         let mut rows = self
             .only
             .iter()
@@ -218,9 +233,10 @@ impl State {
         rows.peek().is_some()
             && rows.all(|(_, senders, roles)| {
                 senders.iter().any(|s| self.names(s, identity))
-                    && roles
-                        .as_ref()
-                        .is_none_or(|r| role.is_some_and(|role| r.iter().any(|x| x == role)))
+                    && (!bridge
+                        || roles
+                            .as_ref()
+                            .is_none_or(|r| role.is_some_and(|role| r.iter().any(|x| x == role))))
             })
     }
 
@@ -284,22 +300,21 @@ impl MemoryHub {
         }
     }
 
-    /// Let `identity` publish or write what `filter` matches, beyond its own names: the
-    /// bridges and `evt.roles.>`, a unit that writes a note.
-    pub fn grant(&self, identity: &str, filter: &str) {
-        self.lock()
-            .grants
-            .push((identity.to_owned(), filter.to_owned()));
+    /// Let the unit `who` publish or write what `filter` matches, beyond its own names:
+    /// the bridges and `evt.roles.>`, a unit that writes a note. An undeclared identity of
+    /// one token is its own unit.
+    pub fn grant(&self, who: &str, filter: &str) {
+        self.lock().grants.push((who.to_owned(), filter.to_owned()));
     }
 
-    /// Accept a request that `filter` matches only from `senders`, identities or units.
-    /// A request that no row matches is sent by no one.
+    /// Accept a request that `filter` matches only from `senders`, units, or `operator`
+    /// for the operator's identity. A request that no row matches is sent by no one.
     pub fn only(&self, filter: &str, senders: &[&str]) {
         let senders = senders.iter().map(|s| (*s).to_owned()).collect();
         self.lock().only.push((filter.to_owned(), senders, None));
     }
 
-    /// Limit what `who`, an identity or a unit, reads to what `filters` cover: event
+    /// Limit what the unit `who` reads to what `filters` cover: event
     /// subjects, notes, and documents as `doc.<unit>.<contract>.>`; and what its own unit
     /// names (`evt.<unit>.>`, `doc.<unit>.>`). Another read is refused and kept
     /// ([`Self::refused_reads`]). One that no limit names reads anything.
@@ -381,12 +396,15 @@ impl MemoryHub {
         self.lock().unit(identity)
     }
 
-    /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity,
-    /// each `request` row, and each `access` row that writes a subject.
+    /// The rights of one `hub.toml` read as JSON (`file.hub.v1`): its unit's identity, or
+    /// the operator's, each `request` row, and each `access` row that writes a subject.
     pub fn rights(&self, hub_toml: &Value) {
         let who = hub_toml["unit"].as_str();
         if let (Some(unit), Some(identity)) = (who, hub_toml["identity"].as_str()) {
             self.unit(unit, identity, hub_toml["per_host"] == true);
+        }
+        if let Some(identity) = hub_toml["operator"].as_str() {
+            self.unit(OPERATOR, identity, false);
         }
         let strings = |v: &Value| -> Option<Vec<String>> {
             let v = v.as_array()?.iter().filter_map(Value::as_str);
@@ -410,12 +428,53 @@ impl MemoryHub {
     }
 
     /// Store raw bytes on `subject` as if a sender had published them, checking nothing:
-    /// how the player gives a unit an example, `bad` ones included.
+    /// how the player gives a unit an example, `bad` ones included. An event or a note
+    /// that has an id the hub has not stored is fetched by it, as one published is.
     pub fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
         let stream = stream_of(subject).expect("evt., note. or req.");
-        let place = self.lock().store(subject, bytes, stream, None).place;
+        let place = {
+            let mut state = self.lock();
+            let stored = state.store(subject, bytes, stream, None);
+            if stream != REQUESTS
+                && let Ok(m) = stored.decode()
+            {
+                let at = (stored.place.clone(), stored.order);
+                state.ids.entry((stream, m.env.id)).or_insert(at);
+            }
+            stored.place
+        };
         self.bump();
         place
+    }
+
+    /// Only `units` take their requests here, as where a player stands in for each of
+    /// them: a request to another unit fails at once with [`HubError::NoRoute`], as no
+    /// taker of it comes, and is kept ([`Self::unrouted`]).
+    pub fn answered_by(&self, units: &[String]) {
+        self.lock().answerers = Some(units.to_vec());
+    }
+
+    /// Each request that [`Self::answered_by`] left with no taker: the identity that
+    /// asked and the subject.
+    pub fn unrouted(&self) -> Vec<(String, String)> {
+        self.lock().unrouted.clone()
+    }
+
+    /// Give the message at `place` again to each consumer whose delivery of it is not
+    /// settled, as the hub does once its ack wait ends: the earlier delivery stays, and
+    /// may still settle it.
+    pub fn redeliver(&self, place: &Place) {
+        {
+            let mut state = self.lock();
+            let state = &mut *state;
+            let order = state.messages.iter().find(|m| m.place == *place);
+            if let Some(order) = order.map(|m| m.order) {
+                for c in state.consumers.values_mut() {
+                    c.taken.remove(&order);
+                }
+            }
+        }
+        self.bump();
     }
 
     /// Observe the state and each later change until `ready` holds (`FakeBus::until`).
@@ -665,6 +724,14 @@ impl MemoryClient {
         msg: &mut Message,
     ) -> Result<SendReceipt> {
         let id = msg.env.id.clone();
+        // What it stores is what a reader reads: an envelope that `envelope.v1` refuses is
+        // not sent, nor counted as sent, also under an id already stored. The inbox that a
+        // request is given below is the hub's bounded token.
+        if let Err(why) = Message::decode(&msg.encode(), Place::new(stream, 0)) {
+            return Err(HubError::Invalid(format!(
+                "{id} to {subject} cannot be read: {why}"
+            )));
+        }
         let receipt = {
             let mut state = self.hub.lock();
             state.sent_calls.push((subject.to_owned(), id.clone()));
@@ -858,6 +925,20 @@ impl Hub for MemoryClient {
         {
             return Err(State::denied(&self.identity, &subject));
         }
+        {
+            let mut state = self.hub.lock();
+            let to = unit_of(&subject);
+            let taken = |units: &Vec<String>| units.iter().any(|u| Some(u.as_str()) == to);
+            if state.answerers.as_ref().is_some_and(|units| !taken(units)) {
+                state
+                    .unrouted
+                    .push((self.identity.clone(), subject.clone()));
+                return Err(HubError::NoRoute(subject));
+            }
+        }
+        // The deadline as the envelope carries it, a whole second: where this wait ends,
+        // the unit reads the request as late.
+        let until = whole_second_up(until);
         msg.env.until = Some(until);
         let id = msg.env.id.clone();
         // Subscribed before it asks: a reply already sent to the request that it joins
@@ -1403,6 +1484,153 @@ mod tests {
         x.role = Some("reviewer".into());
         let asked = bridge.request(x, until).await;
         assert!(matches!(asked, Ok(Answer::NoAnswer { .. })));
+    }
+
+    fn example(name: &str) -> Value {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../contracts/common/file.hub.v1.examples/ok"
+        );
+        let text = std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// `file.hub.v1`: a row's roles are of a bridge's asks. In the builder's example the
+    /// coordinator, deploy and the operator ask `req.builder.again` with no role; a bridge
+    /// asks it only as a controller.
+    #[tokio::test]
+    async fn roles_hold_of_a_bridge_alone() {
+        let (hub, clock) = MemoryHub::scripted();
+        for name in ["common", "builder", "bridge"] {
+            hub.rights(&example(name));
+        }
+        let until = clock.now();
+        let again = Draft::new("req.builder.again", json!({}));
+        let ask = async |who: &str, role: Option<&str>| {
+            let mut draft = again.clone();
+            draft.role = role.map(str::to_owned);
+            hub.connect(who).request(draft, until).await
+        };
+        for who in ["coordinator", "deploy", "operator"] {
+            assert!(ask(who, None).await.is_ok(), "{who}");
+            assert!(ask(who, Some("reviewer")).await.is_ok(), "{who}");
+        }
+        assert!(denied(&ask("bridge.host-a", None).await));
+        assert!(denied(&ask("bridge.host-a", Some("reviewer")).await));
+        assert!(ask("bridge.host-a", Some("controller")).await.is_ok());
+        // A unit that the row does not name, with a role or none.
+        assert!(denied(&ask("lander", Some("controller")).await));
+    }
+
+    /// A row, a grant and the operator go by the declared identity: a unit whose identity
+    /// is another name is not a connection of its name, and nor is an operator of another
+    /// identity.
+    #[tokio::test]
+    async fn rows_and_grants_go_by_the_declared_identity() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.rights(&json!({
+            "unit": "keeper", "identity": "keeper-svc", "per_host": true,
+            "access": [{ "target": { "kind": "subjects", "subject": "note.>" }, "access": "w" }],
+        }));
+        hub.rights(&json!({
+            "unit": "shelf", "identity": "shelf",
+            "request": [{ "name": "req.shelf.count", "senders": ["keeper", "operator"] }]
+        }));
+        hub.rights(&json!({ "operator": "ops", "stream": [] }));
+        let until = clock.now();
+        let count = Draft::new("req.shelf.count", json!({}));
+        let ask = async |who: &str| hub.connect(who).request(count.clone(), until).await;
+        let note = async |who: &str| {
+            let draft = Draft::new("note.moved", json!({}));
+            hub.connect(who).send_note("w1", draft).await
+        };
+        for host in ["keeper-svc.host-a", "keeper-svc.host-b"] {
+            assert!(ask(host).await.is_ok(), "{host}");
+            assert!(note(host).await.is_ok(), "{host}");
+        }
+        for name in ["keeper", "keeper.host-a"] {
+            assert!(denied(&ask(name).await), "{name}");
+            assert!(denied(&note(name).await), "{name}");
+        }
+        // The operator is its configured identity.
+        assert!(ask("ops").await.is_ok());
+        assert!(denied(&ask("operator").await));
+        assert_eq!(hub.identity_of("operator", "h"), "ops");
+    }
+
+    /// A draft that no reader can read is not a send: it is not counted in what was sent,
+    /// also under an id already stored.
+    #[tokio::test]
+    async fn an_unreadable_draft_is_not_counted_as_sent() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let u = hub.connect("u");
+        u.publish(Draft::new("evt.u.x", json!(1)).id("e1"))
+            .await
+            .unwrap();
+        for draft in [
+            Draft::new("evt.u.x", json!(1)).id("e1").v(0),
+            Draft::new("evt.u.x", json!(1)).id("e2").v(0),
+        ] {
+            assert!(matches!(u.publish(draft).await, Err(HubError::Invalid(_))));
+        }
+        assert_eq!(hub.sent_calls(), [("evt.u.x".to_owned(), "e1".to_owned())]);
+    }
+
+    /// Where the units that answer are named, a request to another fails as it is sent,
+    /// and is kept; one to a unit named waits for its taker.
+    #[tokio::test]
+    async fn a_request_that_no_unit_here_takes_fails_as_it_is_sent() {
+        let (hub, clock) = MemoryHub::scripted();
+        hub.only("req.>", &["asker"]);
+        hub.answered_by(&["a".to_owned()]);
+        let asker = hub.connect("asker");
+        let until = clock.now();
+        let lost = asker.request(Draft::new("req.b.x", json!({})), until).await;
+        assert_eq!(lost, Err(HubError::NoRoute("req.b.x".into())));
+        let kept = asker.request(Draft::new("req.a.x", json!({})), until).await;
+        assert!(matches!(kept, Ok(Answer::NoAnswer { .. })));
+        assert_eq!(hub.unrouted(), [("asker".to_owned(), "req.b.x".to_owned())]);
+        assert!(hub.stored().iter().all(|s| s.subject == "req.a.x"));
+    }
+
+    /// An event or note injected is fetched by its id at its place; the first of an id
+    /// keeps it, and one that is malformed is stored with none.
+    #[tokio::test]
+    async fn an_injected_message_is_fetched_by_its_id() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let said = |n: u64| {
+            let m = json!({ "env": { "id": "e1", "kind": "evt.u.x", "v": 1,
+                "time": "20261218T000000Z", "sender": "u" }, "body": { "n": n } });
+            serde_json::to_vec(&m).unwrap()
+        };
+        let first = hub.inject("evt.u.x", said(1));
+        hub.inject("evt.u.x", said(2));
+        hub.inject("evt.u.x", b"not json".to_vec());
+        let got = hub.connect("r").fetch("e1").await.unwrap().unwrap();
+        assert_eq!((got.place, got.body), (first, json!({ "n": 1 })));
+        // Published under that id, it is the one injected.
+        let u = hub.connect("u");
+        let again = u.publish(Draft::new("evt.u.x", json!(3)).id("e1")).await;
+        assert!(again.unwrap().duplicate);
+    }
+
+    /// Two deliveries of one message to one durable at once, as where the hub's ack wait
+    /// ends: each may settle it.
+    #[tokio::test]
+    async fn a_message_given_again_overlaps_its_first_delivery() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let c = hub.connect("u");
+        let p = c.publish(Draft::new("evt.u.x", json!(1))).await.unwrap();
+        let mut a = c.consume("c", &["evt.u.>".into()]).await.unwrap();
+        let mut b = c.consume("c", &["evt.u.>".into()]).await.unwrap();
+        let first = a.next().await.unwrap().unwrap();
+        hub.redeliver(&p.place);
+        let second = b.next().await.unwrap().unwrap();
+        assert_eq!((second.place(), second.delivered), (&p.place, 2));
+        second.term().await.unwrap();
+        first.ack().await.unwrap();
+        assert_eq!(hub.events(&p.place), [Ev::Term, Ev::Ack]);
+        assert!(c.settled("u", "c", &p.place).await.unwrap());
     }
 
     #[tokio::test]

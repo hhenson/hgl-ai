@@ -1594,3 +1594,205 @@ async fn two_runs_of_an_unskip_refuse_it_or_act_by_the_claim() {
         assert_eq!(records.len(), 1, "{records:?}");
     }
 }
+
+/// A unit whose way `loosen` is done.
+struct Loosen;
+
+#[async_trait::async_trait]
+impl Unit for Loosen {
+    async fn way(&self, _: &Ctx, _: &Message, _: &hgl_ai_kit::Override) -> hgl_ai_kit::WayOutcome {
+        hgl_ai_kit::WayOutcome::Done(hgl_ai_kit::Changed::default())
+    }
+}
+
+async fn loosening(player: &Player) -> Running {
+    Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .ways(&["loosen"])
+        .start(Loosen)
+        .await
+        .unwrap()
+}
+
+/// PC-10: a run of an override that read no claim, held while another instance claims,
+/// does and records the same id, finds the record: it reads the claim again and answers
+/// what was done where the claim binds its request, and refuses it where the claim is of
+/// another body.
+#[tokio::test]
+async fn a_run_that_read_no_claim_answers_the_record_written_since() {
+    for another in [false, true] {
+        let player = Player::new(&contracts()).unwrap();
+        let mut first = loosening(&player).await;
+        let loosen = |item: &str| json!({ "way": "loosen", "item": { "id": item }, "reason": "r" });
+        let empty = player.hub.gate("get:doc.sample.override-claim.r1");
+        let request = |item: &str| override_request("r1", "20261218T010000Z", loosen(item));
+        player.hub.inject("req.sample.override", request("m9"));
+        empty.reached().await;
+        let mut second = loosening(&player).await;
+        let theirs = if another { "m8" } else { "m9" };
+        player.hub.inject("req.sample.override", request(theirs));
+        second.wait(|s| s.answered.iter().any(|a| a == "r1")).await;
+        assert_eq!(
+            reply_of(&player.reply_last("r1").unwrap().body),
+            Reply::done()
+        );
+        empty.open();
+        first.wait(|s| s.answered.iter().any(|a| a == "r1")).await;
+        let reply = reply_of(&player.reply_last("r1").unwrap().body);
+        match another {
+            false => assert_eq!(reply, Reply::done().repeated()),
+            true => assert_eq!(reply, Reply::refused("r1 names another override")),
+        }
+        assert_eq!(records(&player).len(), 1);
+    }
+}
+
+/// Reads `doc.sample.slow`, where a test holds it, then cannot get past the message.
+struct SlowJam;
+
+#[async_trait::async_trait]
+impl Unit for SlowJam {
+    async fn handle(&self, ctx: &Ctx, _: &Message) -> Handled {
+        drop(ctx.hub.doc_get("doc.sample.slow").await);
+        Handled::Stuck("jammed".into())
+    }
+}
+
+/// PC-22: a first delivery that found no hold is held before its mark while the hub
+/// gives the message again to the same durable, where another instance is stuck on it
+/// and a `skip` sets it aside. The first one's mark finds the hold written since it
+/// began and leaves it: the message stays set aside, and that delivery comes again
+/// only as the hub would give it.
+#[tokio::test]
+async fn a_first_delivery_leaves_a_hold_written_since_it_began() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let slow = player.hub.gate("get:doc.sample.slow");
+    let first = Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .consume(&["evt.feed.say"])
+        .start(SlowJam)
+        .await
+        .unwrap();
+    let jam = say(&mut player, "jam");
+    slow.reached().await;
+    // Its ack wait ends: the same durable is given it again, to the second instance.
+    let place = place_of(&player, &jam);
+    player.hub.redeliver(&place);
+    let unit = Sample::default();
+    unit.jammed.store(true, Ordering::SeqCst);
+    let (mut second, _host) = started(&player, unit).await;
+    second.wait(|s| s.stuck.is_some()).await;
+    let reply = override_reply(&player, &mut second, "s1", skip_of(&jam)).await;
+    assert_eq!(reply, Reply::done());
+    let (hub, name) = (player.connect("sample"), format!("doc.sample.stuck.{jam}"));
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
+        "termed"
+    );
+    assert_eq!(termed(&player, &place), 1);
+    let writes = player.hub.writes().len();
+    slow.open();
+    // Its delivery is left to come again, or its mark is written.
+    player
+        .hub
+        .until(|h| {
+            h.events(&place).iter().any(|e| matches!(e, Ev::Nak(_)))
+                || h.writes()[writes..].iter().any(|w| w.name == name)
+        })
+        .await;
+    assert!(player.hub.writes()[writes..].iter().all(|w| w.name != name));
+    assert_eq!(
+        hub.doc_get(&name).await.unwrap().unwrap().value["hold"],
+        "termed"
+    );
+    assert_eq!(first.status().stuck, None);
+    assert!(!player.hub.events(&place).contains(&Ev::Ack));
+    first.stop().await.unwrap();
+    // A retry later finds it settled: nothing is handed again.
+    let entered = second.status().handled.len();
+    player.clock.advance(chrono::Duration::seconds(30));
+    let health = ask_health_reply(&player, &mut second).await;
+    assert_eq!(health.state, State::Done);
+    assert_eq!(second.status().handled.len(), entered);
+}
+
+/// Hands its hub to work of its own, which publishes once told to, and then waits on
+/// what never comes.
+#[derive(Clone, Default)]
+struct Hangs {
+    gave: Arc<tokio::sync::Notify>,
+    later: Later,
+}
+
+#[async_trait::async_trait]
+impl Unit for Hangs {
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        self.later.handle(ctx, m).await;
+        self.gave.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// PC-11: work that a unit given a message by `unskip` hands its hub to is fenced once
+/// the service is ended there, inside the lease, as by `stop_unless`.
+#[tokio::test]
+async fn work_left_running_by_an_unskip_is_fenced_once_its_service_is_ended() {
+    let player = Player::new(&contracts()).unwrap();
+    let unit = Hangs::default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *unit.later.done.lock().unwrap() = Some(tx);
+    let (gave, go) = (unit.gave.clone(), unit.later.go.clone());
+    let running = Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .start(unit)
+        .await
+        .unwrap();
+    seed_aside(&player, "m27", &aside_of("m27", "hangs")).await;
+    let request = override_request("u12", "20261218T010000Z", unskip_of("m27"));
+    player.hub.inject("req.sample.override", request);
+    gave.notified().await;
+    // Its stop waits on the handler, which never ends: it is ended there.
+    assert!(running.stop_unless(std::future::ready(())).await.is_none());
+    go.notify_one();
+    assert!(!rx.await.unwrap());
+    let stored = player.hub.stored().into_iter();
+    assert!(!stored.into_iter().any(|m| m.subject == "evt.sample.later"));
+}
+
+/// An override asked at .250 whose sender waits to .750 is due at the next whole second,
+/// as its envelope says: the unit reads it in time and does not spend it as late.
+#[tokio::test]
+async fn an_override_due_inside_a_second_is_read_in_time() {
+    let player = Player::new(&contracts()).unwrap();
+    let (running, _host) = started(&player, Sample::default()).await;
+    player.clock.advance(chrono::Duration::milliseconds(250));
+    let until = player.clock.now() + chrono::Duration::milliseconds(500);
+    let operator = player.connect(&player.identity(hgl_ai_kit::testing::player::OPERATOR));
+    let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+    let asked = operator
+        .request(hgl_ai_kit::Draft::new("req.sample.override", body), until)
+        .await
+        .unwrap();
+    let hgl_ai_kit::Answer::Reply(reply) = asked else {
+        panic!("no reply: {asked:?}")
+    };
+    let reply = reply_of(&reply.body);
+    assert_eq!(
+        reply,
+        Reply::refused("loosen is not a way of sample").with_reason()
+    );
+    // Taken at its whole second, where its sender's wait ends, it is late.
+    let mut running = running;
+    player.clock.set("2026-12-18T00:00:01Z".parse().unwrap());
+    let at = override_request("at-1", "20261218T000001Z", skip_of("m9"));
+    player.hub.inject("req.sample.override", at);
+    running
+        .wait(|s| s.answered.iter().any(|a| a == "at-1"))
+        .await;
+    let late = reply_of(&player.reply("at-1").unwrap().body);
+    assert_eq!(late, Reply::refused(LATE_REASON).with_reason());
+    running.stop().await.unwrap();
+}

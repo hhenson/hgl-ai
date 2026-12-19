@@ -10,17 +10,22 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | --- | --- |
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
-| `hub::nats`, `hub::cred` | The hub on NATS: hgl-ai#2384. |
+| `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
 | `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
-`env` and `body`; one it cannot read is acknowledged and stops nothing.
+`env` and `body`; one it cannot read is acknowledged and stops nothing. The hub in
+memory sends nothing that a reader cannot read. A request's `until` is the whole second
+at or after the one asked, as the envelope carries it: the sender waits to it, and the
+unit reads the request as late from it on. A request row's `roles` hold of a bridge's
+asks only (`file.hub.v1`), and rows and grants name units by their declared identity,
+the operator by the common `hub.toml`'s.
 
 The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
@@ -35,7 +40,9 @@ The one-call harness holds the unit to what its `unit.toml` consumes: it reads t
 and documents named there, a note, and its own unit's names, and a read beyond that is
 refused and found, whatever the unit does with the refusal. It writes the `ok` examples
 of each document that a unit reads, under their file names, and answers each request that
-it sends to another unit `accepted`. `Fixtures` (`testing::player`), set in the `prepare`
+it sends to another unit `accepted`. A request to a unit that its `consumes` names no
+request of has no taker there: it fails as it is sent, and is a finding; so is one that
+the player cannot read. An event or note that it gives is fetched by its id. `Fixtures` (`testing::player`), set in the `prepare`
 of `service_with`, give the documents under the keys that the unit reads and the replies,
 such as a `done` with its value, that a caller needs; each is checked against its contract.
 An example's file name is a label, not a key: `Fixtures::key` (`""` for a contract that is
@@ -53,7 +60,10 @@ field the reader does not know, beside any `Fixtures`. Live JetStream permission
 hgl-ai#2384's.
 
 A unit's contract tests are one call: `testing::contract::service` or
-`testing::contract::command`, from its `unit.toml`. `tests/sample_unit` shows both
+`testing::contract::command`, from its `unit.toml`. A service's own ways out,
+`override.<unit>.v1` in `provides`, are asked on `req.<unit>.override`: each `ok`
+example is done, or, for the kit's `skip` and `unskip`, answered, and each `bad` one
+refused. `tests/sample_unit` shows both
 tiers. The test target `contracts` checks every example under `contracts/`, and fails
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.

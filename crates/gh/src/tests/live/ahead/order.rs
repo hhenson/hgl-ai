@@ -303,7 +303,8 @@ async fn land_retries_if_the_order_changes_between_target_and_peer() {
             .iter()
             .filter(|c| c.url.contains("pulls?state=open"))
             .count(),
-        6
+        2,
+        "each scan lists the open heads once for the target and its peer (hgl-ai#2275)"
     );
     t.r.stop().await;
 }

@@ -3,7 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Result, order::Preference, resp};
 use crate::forge::{Forge, OpenPrHead};
+use crate::land::check::Phases;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::OnceCell;
 
 pub(crate) struct Rank {
     pub position: usize,
@@ -69,15 +75,79 @@ pub(crate) fn blocks(
 }
 
 type CommitRange = Arc<BTreeSet<String>>;
+const CHECKOUT_READ: &str = "checkout range";
+const FORGE_READ: &str = "forge range";
+/// `(repository, main, head)`, and the one read of that range.
+type RangeCells = BTreeMap<(String, String, String), Arc<OnceCell<CommitRange>>>;
 
 /// Successful SHA-to-SHA ranges shared by the candidates in one Land check.
-/// Open PR lists and mutable metadata are still read through the forge.
+/// A Land check also passes the open-head list it judges its peers by and its
+/// scratch checkout of `main` and those heads (hgl-ai#2275): every candidate then
+/// ranks against that one list, and a range is read from the checkout. The forge
+/// answers only what the checkout cannot. Concurrent candidates share one read
+/// per range; a failed read is not kept.
 #[derive(Default)]
 pub(crate) struct CommitRanges {
-    entries: Mutex<BTreeMap<(String, String, String), CommitRange>>,
+    entries: Mutex<RangeCells>,
+    open: Option<Vec<OpenPrHead>>,
+    git: Option<PathBuf>,
+    /// Reads by source, counted when they end or are cancelled.
+    reads: Phases,
+    list_reads: AtomicUsize,
+}
+
+/// Range reads made by one check, by source, with their summed time. A checkout
+/// read that fails falls back to the forge and counts under both.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RangeReads {
+    pub local: usize,
+    pub forge: usize,
+    pub spent: Duration,
 }
 
 impl CommitRanges {
+    /// With a label, a check stopped before [`CommitRanges::finish`] logs its
+    /// range reads so far.
+    pub(crate) fn for_check(
+        label: Option<String>,
+        open: Option<&[OpenPrHead]>,
+        git: Option<&Path>,
+    ) -> CommitRanges {
+        CommitRanges {
+            open: open.map(<[_]>::to_vec),
+            git: git.map(Path::to_path_buf),
+            reads: label.map(Phases::labelled).unwrap_or_default(),
+            ..CommitRanges::default()
+        }
+    }
+
+    /// The caller logged the range reads.
+    pub(crate) fn finish(&self) {
+        self.reads.finish();
+    }
+
+    /// Range reads made so far, and open-list reads beyond the list given.
+    pub(crate) fn reads(&self) -> (RangeReads, usize) {
+        let (local, local_spent) = self.reads.calls(CHECKOUT_READ);
+        let (forge, forge_spent) = self.reads.calls(FORGE_READ);
+        (
+            RangeReads {
+                local,
+                forge,
+                spent: local_spent + forge_spent,
+            },
+            self.list_reads.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn open_heads(&self, forge: &impl Forge, repo: &str) -> Result<Vec<OpenPrHead>> {
+        if let Some(open) = &self.open {
+            return Ok(open.clone());
+        }
+        self.list_reads.fetch_add(1, Ordering::Relaxed);
+        forge.open_pr_heads(repo).await
+    }
+
     async fn read(
         &self,
         forge: &impl Forge,
@@ -86,21 +156,37 @@ impl CommitRanges {
         head: &str,
     ) -> Result<CommitRange> {
         let key = (repo.to_owned(), main.to_owned(), head.to_owned());
-        if let Some(range) = self
+        let cell = self
             .entries
             .lock()
             .expect("commit ranges")
-            .get(&key)
-            .cloned()
-        {
-            return Ok(range);
-        }
-        let range = Arc::new(forge.unlanded_commits(repo, main, head).await?);
-        self.entries
-            .lock()
-            .expect("commit ranges")
-            .insert(key, range.clone());
-        Ok(range)
+            .entry(key)
+            .or_default()
+            .clone();
+        cell.get_or_try_init(|| async {
+            let local = match &self.git {
+                Some(git) => self
+                    .reads
+                    .time(
+                        CHECKOUT_READ,
+                        crate::land::history::unlanded(git, main, head),
+                    )
+                    .await
+                    .ok(),
+                None => None,
+            };
+            let range = match local {
+                Some(range) => Ok(range),
+                None => {
+                    self.reads
+                        .time(FORGE_READ, forge.unlanded_commits(repo, main, head))
+                        .await
+                }
+            };
+            range.map(Arc::new)
+        })
+        .await
+        .cloned()
     }
 }
 
@@ -156,7 +242,11 @@ pub(crate) async fn predecessor_with_ranges(
 ) -> Result<Option<u64>> {
     let PredecessorContext { position, order } = context;
     let mut others = Vec::new();
-    for pr in forge.open_pr_heads(repo).await? {
+    let open = match ranges {
+        Some(ranges) => ranges.open_heads(forge, repo).await?,
+        None => forge.open_pr_heads(repo).await?,
+    };
+    for pr in open {
         if pr.number == 0 {
             return Err(resp("open PRs", "invalid number"));
         }
@@ -305,6 +395,138 @@ mod tests {
                 "{route}"
             );
         }
+    }
+
+    /// hgl-ai#2275: without a checkout, one Land check still reads each range once,
+    /// and its candidates rank against the open-head list it was given.
+    #[tokio::test]
+    async fn one_land_check_reads_each_range_once_against_its_open_list() {
+        let (main, head, peer, shared) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        );
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.pull(9, &head);
+            r.pull(4, &peer);
+            r.commit(&head, &shared);
+            r.commit(&peer, &shared);
+            r.commit(&shared, &main);
+        });
+        let open = [
+            OpenPrHead {
+                number: 9,
+                head: head.clone(),
+            },
+            OpenPrHead {
+                number: 4,
+                head: peer.clone(),
+            },
+        ];
+        let ranges = CommitRanges::for_check(None, Some(&open), None);
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            for (pr, candidate, expected) in [(9, &head, Some(4)), (4, &peer, None)] {
+                let context = PredecessorContext {
+                    position: None,
+                    order: &Preference::default(),
+                };
+                assert_eq!(
+                    predecessor_with_ranges(
+                        &forge,
+                        "r",
+                        pr,
+                        candidate,
+                        &main,
+                        context,
+                        Some(&ranges)
+                    )
+                    .await
+                    .unwrap(),
+                    expected,
+                );
+            }
+        })
+        .await;
+        let (reads, lists) = ranges.reads();
+        assert_eq!((reads.local, reads.forge, lists), (0, 2, 0));
+        let calls = fx.api.calls();
+        for sha in [&head, &peer] {
+            let route = format!("commits?sha={sha}");
+            assert_eq!(calls.iter().filter(|c| c.url.contains(&route)).count(), 1);
+        }
+        assert!(!calls.iter().any(|c| c.url.contains("pulls?state=open")));
+    }
+
+    /// hgl-ai#2275: candidates that miss the same range at once share one read.
+    #[tokio::test]
+    async fn overlapping_misses_share_one_range_read() {
+        let (main, head) = ("a".repeat(40), "b".repeat(40));
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.commit(&head, &main);
+        });
+        let (arrived, held) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        fx.api
+            .on(Method::Get, "commits", 1, Hook::Hold(arrived, wait));
+        let ranges = CommitRanges::for_check(None, Some(&[]), None);
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            let (first, second, ()) = tokio::join!(
+                ranges.read(&forge, "r", &main, &head),
+                ranges.read(&forge, "r", &main, &head),
+                async {
+                    held.await.unwrap();
+                    resume.send(()).unwrap();
+                },
+            );
+            assert_eq!(first.unwrap(), second.unwrap());
+        })
+        .await;
+        let (reads, _) = ranges.reads();
+        assert_eq!((reads.local, reads.forge), (0, 1));
+        let route = format!("commits?sha={head}");
+        assert_eq!(
+            fx.api
+                .calls()
+                .iter()
+                .filter(|c| c.url.contains(&route))
+                .count(),
+            1
+        );
+    }
+
+    /// hgl-ai#2275 r2: a range read cancelled while the forge holds it still counts,
+    /// so a Land check its bound stops reports where the time went.
+    #[tokio::test]
+    async fn a_cancelled_range_read_still_counts() {
+        let (main, head) = ("a".repeat(40), "b".repeat(40));
+        let fx = Fixture::new(&["r"]);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.commit(&head, &main);
+        });
+        let (arrived, held) = tokio::sync::oneshot::channel();
+        let (_resume, wait) = tokio::sync::oneshot::channel::<()>();
+        fx.api
+            .on(Method::Get, "commits", 1, Hook::Hold(arrived, wait));
+        let ranges = CommitRanges::for_check(None, Some(&[]), None);
+        fx.run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
+            let read = ranges.read(&forge, "r", &main, &head);
+            tokio::select! {
+                result = read => panic!("the held read finished: {:?}", result.err()),
+                arrived = held => arrived.unwrap(),
+            }
+        })
+        .await;
+        let (reads, _) = ranges.reads();
+        assert_eq!((reads.local, reads.forge), (0, 1));
     }
 
     #[tokio::test]
