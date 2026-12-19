@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFH000000000000000000108",
+    "id": "01JFH000000000000000000002",
     "kind": "evt.builder.built",
     "v": 1,
     "time": "20261218T164107Z",
@@ -78,6 +78,7 @@
     "ended_at": "20261218T164107Z",
     "wall_ms": 210000,
     "test": {
+      "release": true,
       "steps": [
         "unit"
       ]

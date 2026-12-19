@@ -1,29 +1,28 @@
 {
   "env": {
-    "id": "01JFH000000000000000000147",
+    "id": "01JFH000000000000000000185",
     "kind": "req.builder.run",
     "v": 1,
-    "time": "20261218T164107Z",
-    "sender": "lander",
+    "time": "20261218T163455Z",
+    "sender": "bridge.host-a",
+    "seat": "seat-a",
+    "role": "implementor",
     "about": {
-      "repo": "hgl-ai",
-      "pr": 2420,
-      "head": "081758b904176822cd468d609fe391b124fd07d3"
+      "repo": "demo",
+      "issue": 12,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
     },
-    "until": "20261218T164607Z",
-    "reply": "_INBOX.lander.15"
+    "until": "20261218T163955Z",
+    "reply": "_INBOX.bridge.host-a.185"
   },
   "body": {
-    "id": "20261127-083000-3fa9c1",
-    "repo": "hgl-ai",
-    "head": "081758b904176822cd468d609fe391b124fd07d3",
+    "id": "20261218-163500-4c2a19",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
     "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
-    "issue": 2420,
-    "full": true,
-    "requester": "lander",
+    "issue": 12,
+    "notify": "seat-a",
     "purpose": "ready",
-    "unit": "builder",
-    "platform": "linux",
-    "arch": "x86_64"
+    "unit": "demo"
   }
 }

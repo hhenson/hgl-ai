@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFH000000000000000000181",
+    "id": "01JFH000000000000000000180",
     "kind": "evt.builder.built",
     "v": 1,
     "time": "20261218T164012Z",
@@ -9,7 +9,7 @@
       "repo": "demo",
       "issue": 12,
       "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
-      "ask": "req-0104-7c1e"
+      "ask": "01JFH000000000000000000185"
     }
   },
   "body": {
@@ -23,6 +23,7 @@
     "executor": "local",
     "status": "pass",
     "started_at": "20261218T163500Z",
+    "recipe_rev": 41,
     "ended_at": "20261218T164010Z",
     "wall_ms": 310000,
     "log_dir": "",

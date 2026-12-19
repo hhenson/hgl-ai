@@ -1,19 +1,37 @@
 {
   "env": {
-    "id": "01JFH000000000000000000023",
+    "id": "01JFH000000000000000000016",
     "kind": "req.builder.run",
     "v": 1,
     "time": "20261218T164107Z",
-    "sender": "operator",
+    "sender": "bridge.host-a",
+    "seat": "seat-a",
+    "role": "implementor",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406
+    },
     "until": "20261218T164607Z",
-    "reply": "_INBOX.operator.23"
+    "reply": "_INBOX.bridge.host-a.16"
   },
   "body": {
-    "id": "20261218-171920-5d1a08",
+    "id": "20261218-170511-b07e42",
     "repo": "hgl-ai",
-    "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
-    "worktree_trigger": "tag",
-    "purpose": "artifact",
-    "unit": "tester"
+    "issue": 2406,
+    "worktree": true,
+    "worktree_trigger": "push",
+    "steps": [
+      "clippy"
+    ],
+    "keep_going": true,
+    "notify": "seat-a",
+    "purpose": "iterate",
+    "unit": "builder",
+    "test": {
+      "steps": [
+        "unit"
+      ],
+      "times": 3
+    }
   }
 }

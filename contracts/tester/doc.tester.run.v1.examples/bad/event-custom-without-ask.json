@@ -2,32 +2,30 @@
   "v": 1,
   "id": "20261218-182000-7a8b9c",
   "repo": "hgl-ai",
-  "head": "081758b904176822cd468d609fe391b124fd07d3",
-  "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
-  "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+  "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
   "host": "test-a",
   "platform": "linux",
   "arch": "x86_64",
   "executor": "local",
   "recipe_rev": 7,
-  "started_at": "20261218T172233Z",
-  "ended_at": "20261218T172419Z",
+  "started_at": "20261218T182000Z",
+  "ended_at": "20261218T182146Z",
   "wall_ms": 106000,
   "log_dir": "",
   "steps": [
     {
-      "name": "integration",
+      "name": "probe-recipe",
       "status": "fail",
       "exit": 101
     }
   ],
   "tests": {
-    "passed": 19,
+    "passed": 4,
     "failed": 1,
     "skipped": 0,
     "failures": [
       {
-        "step": "integration",
+        "step": "probe-recipe",
         "name": "again_after_restart",
         "message": "answered twice",
         "start": 5120,
@@ -38,27 +36,28 @@
   "errors_total": 0,
   "warnings_total": 0,
   "status": "fail",
-  "build": "20261127-083000-3fa9c1",
+  "build": "20261218-181000-77ab10",
   "builder": "lab1",
   "full": false,
   "kind": "custom",
   "purpose": "custom",
   "unit": "builder",
-  "times": 3,
+  "times": 5,
   "kept": true,
-  "notify": "seat-a",
+  "notify": "seat-b",
   "asked": {
     "event": {
       "kind": "evt.builder.built",
-      "id": "01JFH000000000000000000161",
-      "build": "20261127-083000-3fa9c1",
+      "id": "01JFH000000000000000000186",
+      "build": "20261218-181000-77ab10",
+      "for": "20261127-083000-3fa9c1",
       "purpose": "custom",
       "unit": "builder",
       "steps": [
-        "integration"
+        "probe-recipe"
       ],
-      "times": 3,
-      "notify": "seat-a"
+      "times": 5,
+      "notify": "seat-b"
     }
   }
 }

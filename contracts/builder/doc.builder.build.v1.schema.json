@@ -44,7 +44,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "test": {
-      "description": "Added (card): what is to be tested once it has built. Absent: nothing.",
+      "description": "Added (card): what is to be tested once it has built, as `evt.builder.built` hands it on: `release` alone after a gate, Ready, release or artifact build; the named `steps`, each run `times`, after a role's build. Absent: not yet built, failed, or an `iterate` build that asked no tests.",
       "type": "object",
       "properties": {
         "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},

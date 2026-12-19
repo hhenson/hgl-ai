@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFH000000000000000000111",
+    "id": "01JFH000000000000000000003",
     "kind": "evt.builder.built",
     "v": 1,
     "time": "20261218T164107Z",
@@ -27,8 +27,8 @@
       },
       {
         "name": "clippy",
-        "status": "pass",
-        "wall_ms": 61000
+        "status": "skipped",
+        "reason": "left out by the override (without)"
       },
       {
         "name": "compile",

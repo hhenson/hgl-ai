@@ -15,8 +15,16 @@
   "wall_ms": 106000,
   "log_dir": "",
   "steps": [
-    {"name": "unit", "status": "pass", "wall_ms": 8000},
-    {"name": "contract", "status": "pass", "wall_ms": 3000},
+    {
+      "name": "unit",
+      "status": "pass",
+      "wall_ms": 8000
+    },
+    {
+      "name": "contract",
+      "status": "pass",
+      "wall_ms": 3000
+    },
     {
       "name": "integration",
       "status": "pass",
@@ -25,7 +33,11 @@
       "cap_bytes": 8589934592
     }
   ],
-  "tests": {"passed": 496, "failed": 0, "skipped": 0},
+  "tests": {
+    "passed": 496,
+    "failed": 0,
+    "skipped": 0
+  },
   "errors_total": 0,
   "warnings_total": 0,
   "status": "passed",
@@ -34,5 +46,24 @@
   "full": true,
   "kind": "release",
   "purpose": "gate",
-  "unit": "builder"
+  "unit": "builder",
+  "completion": {
+    "delivery": 90011,
+    "completion_rev": 77,
+    "digest": "cec2f15bc8c9311de6681a7819c315f7d0c3e33508f9a0305ce40331366a9514"
+  },
+  "replaced": {
+    "by": "20261218-190000-1f2e3d",
+    "override": "01JFHC00000000000000000020"
+  },
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "01JFH000000000000000000046",
+      "build": "20261127-083000-3fa9c1",
+      "purpose": "gate",
+      "worktree_trigger": "full",
+      "unit": "builder"
+    }
+  }
 }

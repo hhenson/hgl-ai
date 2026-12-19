@@ -19,7 +19,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "test": {
-      "description": "Added (card): what is to be tested once it has built. Absent: nothing.",
+      "description": "Added (card): the tests that the request asked (`req.builder.run` `test`), carried on; nothing was built, so none follow.",
       "type": "object",
       "properties": {
         "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},

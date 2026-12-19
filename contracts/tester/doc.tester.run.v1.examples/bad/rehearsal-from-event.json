@@ -41,12 +41,12 @@
   "queue_position": 1,
   "asked": {
     "event": {
-      "kind": "evt.scheduler.tick",
-      "id": "01JFH000000000000000000170",
-      "build": "20261218-150101-0a0b0c",
-      "purpose": "nightly",
-      "worktree_trigger": "nightly",
-      "unit": "deploy"
+      "kind": "evt.builder.built",
+      "id": "01JFH000000000000000000046",
+      "build": "20261127-083000-3fa9c1",
+      "purpose": "gate",
+      "worktree_trigger": "full",
+      "unit": "builder"
     }
   }
 }

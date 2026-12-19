@@ -1,6 +1,6 @@
 {
   "env": {
-    "id": "01JFH000000000000000000105",
+    "id": "01JFH000000000000000000015",
     "kind": "req.builder.run",
     "v": 1,
     "time": "20261218T164107Z",
@@ -18,7 +18,6 @@
     "repo": "hgl-ai",
     "head": "081758b904176822cd468d609fe391b124fd07d3",
     "base": "dd89230b3cad6c215c3fa63ace259db25906413a",
-    "issue": 0,
     "full": true,
     "requester": "lander",
     "purpose": "gate",

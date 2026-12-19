@@ -174,7 +174,7 @@
     "errors": {
       "type": "array",
       "items": {
-        "description": "v2 `Diag`. `start` and `end` are byte offsets in the step's log.",
+        "description": "v2 `Diag`. `start` and `end` are a byte range `[start, end)` in the step's log, or, where `source` is present, in that artifact, the one the parser read (a JUnit report among them): `artifacts/<step>/<path>`; a build's is fetched by `req.builder.artifact` with that path.",
         "type": "object",
         "properties": {
           "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
@@ -186,7 +186,7 @@
           "count": {"type": "integer", "minimum": 1},
           "start": {"type": "integer", "minimum": 0},
           "end": {"type": "integer", "minimum": 0},
-          "source": {"type": "string"}
+          "source": {"description": "v2: the artifact that the parser read, where not the log.", "type": "string"}
         },
         "required": ["step", "message", "start", "end"]
       }
@@ -202,7 +202,7 @@
         "failures": {
           "type": "array",
           "items": {
-            "description": "v2 `TestFailure`.",
+            "description": "v2 `TestFailure`. `start` and `end` as a diagnostic's: in the step's log, or in `source` where present.",
             "type": "object",
             "properties": {
               "step": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},

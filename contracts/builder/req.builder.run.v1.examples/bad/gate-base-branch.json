@@ -1,20 +1,29 @@
 {
   "env": {
-    "id": "01JFH000000000000000000019",
+    "id": "01JFH000000000000000000015",
     "kind": "req.builder.run",
     "v": 1,
     "time": "20261218T164107Z",
     "sender": "lander",
-    "about": {"repo": "hgl-ai", "pr": 2420, "head": "081758b904176822cd468d609fe391b124fd07d3"},
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
     "until": "20261218T164607Z",
-    "reply": "_INBOX.lander.19"
+    "reply": "_INBOX.lander.15"
   },
   "body": {
     "id": "20261127-083000-3fa9c1",
     "repo": "hgl-ai",
     "head": "081758b904176822cd468d609fe391b124fd07d3",
     "base": "main",
+    "issue": 2420,
+    "full": true,
+    "requester": "lander",
     "purpose": "gate",
-    "unit": "builder"
+    "unit": "builder",
+    "platform": "linux",
+    "arch": "x86_64"
   }
 }

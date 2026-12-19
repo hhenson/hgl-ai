@@ -5,7 +5,10 @@
     "v": 1,
     "time": "20261218T164107Z",
     "sender": "builder",
-    "about": {"repo": "hgl-ai", "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1"}
+    "about": {
+      "repo": "hgl-ai",
+      "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1"
+    }
   },
   "body": {
     "v": 1,
@@ -17,8 +20,16 @@
     "executor": "local",
     "status": "pass",
     "steps": [
-      {"name": "fmt", "status": "pass", "wall_ms": 900},
-      {"name": "clippy", "status": "pass", "wall_ms": 61000},
+      {
+        "name": "fmt",
+        "status": "pass",
+        "wall_ms": 900
+      },
+      {
+        "name": "clippy",
+        "status": "skipped",
+        "reason": "left out by the override (without)"
+      },
       {
         "name": "compile",
         "status": "pass",
@@ -43,7 +54,10 @@
         "name": "pack",
         "status": "pass",
         "wall_ms": 4000,
-        "artifacts": ["artifacts/pack/bin/hgl-ai-builder", "artifacts/pack/tests/contract"]
+        "artifacts": [
+          "artifacts/pack/bin/hgl-ai-builder",
+          "artifacts/pack/tests/contract"
+        ]
       }
     ],
     "errors": [],
@@ -62,12 +76,20 @@
     "recipe_rev": 41,
     "ended_at": "20261218T164107Z",
     "wall_ms": 210000,
-    "test": {"release": true},
+    "test": {
+      "release": true
+    },
     "requester": "lander",
     "version": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
-    "reused": {"from": "20261127-083000-3fa9c1", "host": "lab1", "how": "pass"},
+    "reused": {
+      "from": "20261127-083000-3fa9c1",
+      "host": "lab1",
+      "how": "pass"
+    },
     "without": "clippy",
     "replaces": "20261218-170511-b07e42",
-    "a_later_field": {"readers": "ignore it"}
+    "a_later_field": {
+      "readers": "ignore it"
+    }
   }
 }

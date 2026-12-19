@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. Its reader also checks what the schema cannot: where `asked` is an event, the record's `build`, `purpose` and `unit` equal the frozen plan's. A custom run's `pass` or `fail` is a summary, not a verdict.",
+  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. `kind` follows `asked` (a rehearsal and a custom request run as asked, release tests and a custom build's tests follow their event), and a rehearsal states no other run's work (no `reused`): redelivery of its request returns its own run. Its reader also checks what the schema cannot, so a restart replays what was asked: where `asked` is a request, the record's `build`, `steps`, `times` (1 where absent) and `set` equal its body's; where an event, the record's `build`, `purpose`, `unit`, `steps` and `times` equal the frozen plan's; and a `set`: no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`. A custom run's `pass` or `fail` is a summary, not a verdict.",
   "$ref": "../builder/summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -22,7 +22,16 @@
           "properties": {
             "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
             "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
-            "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+            "build": {
+              "description": "The build that the event names: for a custom plan, the custom build, whose artifacts carry the packed tests.",
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "for": {
+              "description": "A custom plan: the build under test, the event's `for`, whose artifacts the tests were compiled against. The tester fetches the artifacts of both builds (workflow 9), on a replay too.",
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
             "purpose": {"enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]},
             "worktree_trigger": {"enum": ["full", "nightly"]},
             "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
@@ -67,13 +76,23 @@
               "required": ["worktree_trigger"]
             },
             {
-              "description": "Custom tests that `evt.builder.built` handed on after an `iterate` or `custom` build: the named tests, each run `times`, for the seat that asked.",
+              "description": "Named tests that `evt.builder.built` handed on after an `iterate` build: the tests of `tests.toml` it named, on its artifacts, each run `times`, for the seat that asked.",
               "properties": {
                 "kind": {"const": "evt.builder.built"},
-                "purpose": {"enum": ["iterate", "custom"]},
-                "worktree_trigger": {"type": "null"}
+                "purpose": {"const": "iterate"},
+                "worktree_trigger": {"type": "null"},
+                "for": {"type": "null"}
               },
               "required": ["steps", "notify", "ask"]
+            },
+            {
+              "description": "Custom tests that `evt.builder.built` handed on after a `custom` build: the role's tests packed in `build`, run on the artifacts of `for`, each `times`, for the seat that asked.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"const": "custom"},
+                "worktree_trigger": {"type": "null"}
+              },
+              "required": ["for", "steps", "notify", "ask"]
             },
             {
               "description": "The night's run on the scheduler's tick: the night-only lines of `tests.toml` on the build.",
@@ -202,9 +221,41 @@
   "required": ["kind", "asked"],
   "oneOf": [
     {
-      "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is the request.",
-      "properties": {"kind": {"const": "rehearsal"}, "asked": {"required": ["request"]}}
+      "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is a rehearsal's request, and it runs for that request alone (no `reused`).",
+      "properties": {
+        "kind": {"const": "rehearsal"},
+        "reused": {"type": "null"},
+        "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "rehearsal"}}}}}}, "required": ["request"]}
+      },
+      "required": ["set"]
     },
-    {"properties": {"kind": {"enum": ["release", "custom"]}}}
+    {
+      "description": "A role's custom request: named tests of `tests.toml` on the build it names.",
+      "properties": {
+        "kind": {"const": "custom"},
+        "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "custom"}}}}}}, "required": ["request"]}
+      }
+    },
+    {
+      "description": "Tests that a role's `iterate` or `custom` build handed on.",
+      "properties": {
+        "kind": {"const": "custom"},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["iterate", "custom"]}}}}, "required": ["event"]}
+      }
+    },
+    {
+      "description": "The night's run asked again by request.",
+      "properties": {
+        "kind": {"const": "release"},
+        "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "release"}}}}}}, "required": ["request"]}
+      }
+    },
+    {
+      "description": "Release tests that a gate, Ready, release or artifact build handed on, or the night's run on the tick.",
+      "properties": {
+        "kind": {"const": "release"},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["ready", "gate", "release", "artifact", "nightly"]}}}}, "required": ["event"]}
+      }
+    }
   ]
 }
