@@ -7,13 +7,21 @@
   "exit": 0,
   "request": {
     "turn_id": "20261218T190000Z-host-a-seat-a-4242-11",
-    "seat": "seat-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
     "role": "implementor",
     "binding": {
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus"
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
     },
     "target": {
       "kind": "tree",

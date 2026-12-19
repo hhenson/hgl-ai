@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "evt-0405-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "pin",
+      "repo": "demo",
+      "issue": 13
+    },
+    "role": "pin-updater",
+    "state": "idle",
+    "activity": {
+      "observed_since": "20261218T120000Z",
+      "last_turn_ended_at": "20261218T163300Z"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 13
+    }
+  }
+}

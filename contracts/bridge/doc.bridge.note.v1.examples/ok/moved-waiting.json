@@ -1,11 +1,26 @@
 {
   "note": "note-0011-7c1e",
   "seq": 115930,
-  "seat": "seat-d",
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
   "moves": [
     {
-      "from": "seat-c",
-      "to": "seat-d",
+      "from": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "to": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
       "request": "req-0090-7c1e",
       "at": "20261218T164000Z"
     }

@@ -6,7 +6,11 @@
   ],
   "exit": 0,
   "request": {
-    "kind": "main"
+    "kind": "main",
+    "user": {
+      "kind": "build",
+      "build": "20261219-090500-ab12cd"
+    }
   },
   "result": {
     "key": "host-b=demo",

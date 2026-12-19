@@ -1,0 +1,495 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.bridge.seat.<seat>: what a seat has in hand (bridge card), under the seat's parts (`<seat>` as seat-parts.v1 keys it: `worker.impl.hgl-ai.2734`, `control.designer`, `topic.designer.hgl-ai.2445`). Level: the task's (page 2, the two levels of state); a binding's session is named here, and is the model's, in the vendor's CLI. One document for each seat; a worker's is the worker's on whichever host it is bound, and is there only by the coordinator's word (req.bridge.bind). A control seat's names its topics; each topic has a document of its own, shaped as a worker's. Every write is the kit's put-if-revision at the revision read; the bridge writes here first and the note's end (doc.bridge.note) second. From v2 SeatTurn and EndedRecord (crates/proto/src/records.rs) and TaskFile's seat, repo and issue; the rest is added (card). Replaces doc.bridge.task.<seat>.<repo>.<n>: its releases, barred asks, copies and dropped messages are gone with standing seats and the reviewer's copy. Left out of TaskFile: as before, tree's (cmd.tree.make returns it whole).",
+  "type": "object",
+  "properties": {
+    "seat": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "review": {
+      "type": "boolean",
+      "description": "v2 TaskFile.review: a review tree. v3 has no review tree, so a v3 writer leaves it out."
+    },
+    "turn": {
+      "type": "object",
+      "properties": {
+        "notes_stream": {
+          "type": "integer",
+          "description": "v2's HGL_NOTES generation (i128)."
+        },
+        "handoff_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "through": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "task": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "v2 TaskKey."
+        },
+        "review": {
+          "type": "boolean"
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        },
+        "runbook": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "const": "controller.runbook"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "key",
+            "revision"
+          ],
+          "description": "v2 TurnRunbook."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id). Opaque: for a worker its seat token is the bridge's, and no reader takes a seat out of it (point 8)."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "A note's envelope id."
+          },
+          "description": "Added: every note the turn admitted, written before it starts, so a restart failure names them (evt.bridge.turn notes). Empty only for a turn that the `ready` override started; `override` then names its request."
+        },
+        "end_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "Added (card): the envelope id that the turn's end will be published under (evt.bridge.turn), written before the turn starts; a bind with `--over` decides the end under the same id."
+        },
+        "binding": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (card): the number of the binding that the turn runs under (a worker's or a topic's); the write that starts it checks that the binding is the one in force and names this host."
+        },
+        "override": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "Added (card): the envelope id of the `ready` override request that started the turn, where it has no note."
+        }
+      },
+      "required": [
+        "id",
+        "started_at",
+        "notes",
+        "end_id"
+      ],
+      "description": "The turn that runs, from v2 SeatTurn, written before it starts (the start is guarded: the document must show no other turn running and, for a worker, the binding in force naming this host). It leaves `turn` when its end is marked published in `turns`."
+    },
+    "asks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+          },
+          "kind": {
+            "enum": [
+              "build",
+              "test",
+              "debug",
+              "tests",
+              "question"
+            ]
+          },
+          "ref": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+          },
+          "turn": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+            "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ]
+      },
+      "description": "Added (card): what the seat's turns asked for and have no answer to: a build, a test run, a debug, tests, a question to the owner. The bridge writes an ask here before it sends it; the note that answers it names it (env.about.ask), and it leaves the list when that answer starts a turn, or when a `move` of the answer takes it (override.bridge). A worker's asks are the worker's, whatever its binding: an answer starts a turn under the binding in force. None is barred."
+    },
+    "bindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The binding's number: the next one at each bind, never one that was made void."
+          },
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "The host whose bridge runs it (v2 check_host)."
+          },
+          "account": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "The account, one login on that host (rules). None for a worker whose role runs no model, the pin updater's."
+          },
+          "model": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            "description": "The model. None for the pin updater's worker."
+          },
+          "session": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The session, as the seat adaptor's result names it: `<model>-[<worker>]`, no account in it (seat adaptors). None for the pin updater's worker."
+          },
+          "level": {
+            "enum": [
+              "full",
+              "replay",
+              "task-only"
+            ],
+            "description": "The level at which this binding's session was carried (page 2, the handover): `full` (same runtime and model), `replay` (same runtime), `task-only` (from the task's state alone)."
+          },
+          "level_reason": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Why the level is below `full`, or that the session was not kept and why (no bundle inside the rules' limit, a probe that failed at a better level)."
+          },
+          "proven": {
+            "type": "boolean",
+            "description": "The binding is proven: by its probe at `full` and `replay`, at `task-only` by its first turn that ends with a result of its model. A pin binding is in force when written."
+          },
+          "proven_by": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The probe turn's id, or the end id of the first turn with a model result, that proved it."
+          },
+          "step": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The coordinator's decision that bound it (req.bridge.bind `step`); a bind asked again for it is answered done."
+          },
+          "request": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The req.bridge.bind that wrote it."
+          },
+          "over": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+            "description": "`--over`: the turn that the bind wrote over, whose end it decided `displaced`."
+          },
+          "left_work": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "`--over` over an owed round end: the host where work of the worker was left; tree keeps it there until it is saved."
+          },
+          "void": {
+            "type": "boolean",
+            "description": "Written over before it was proven: its bridge stopped its handover and had its adaptor forget what it imported."
+          },
+          "released": {
+            "type": "boolean",
+            "description": "Its copy of the session was forgotten and its bundle removed, by the bridge of its host, after the binding after it was proven, or at the clearing (evt.bridge.seat released)."
+          }
+        },
+        "required": [
+          "number",
+          "host",
+          "step"
+        ],
+        "description": "Added (card): a binding of a worker or of a topic, from req.bridge.bind. Its level, proven, void and released are written by the bridges of the handover, each at the revision read."
+      },
+      "description": "Added (card): a worker's or a topic's bindings, by number. The one in force is the last that is not void."
+    },
+    "voided": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "description": "Added (card): numbers that a bind made void though they were never written (req.bridge.bind `void`); none is written later."
+    },
+    "turns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The envelope id of the end (evt.bridge.turn), the one that `turn.end_id` named."
+          },
+          "turn": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+            "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+          },
+          "note": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The note that started it; none for a probe, a round end alone or a `ready` override."
+          },
+          "binding": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "family": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "The family of the model that the turn ran; null for a role that runs no model."
+          },
+          "model_ran": {
+            "type": "boolean",
+            "description": "A model ran in the turn: the probe's answer to expect is the note of the last such turn of a session."
+          },
+          "can_write": {
+            "type": "boolean",
+            "description": "Whether the turn could write the task's branch: the lander's chain of turns is the ends with this true."
+          },
+          "start_head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The head of the task's tree at which it started."
+          },
+          "end_head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The head that its round end left."
+          },
+          "forge_has": {
+            "type": "boolean",
+            "description": "The forge has `end_head`."
+          },
+          "from_turn": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$",
+            "description": "The end id of the turn whose work it started from (an owed round end), where another turn left it."
+          },
+          "outcome": {
+            "enum": [
+              "clean",
+              "quota",
+              "failed",
+              "stopped",
+              "shutdown",
+              "blocked",
+              "busy",
+              "prep-failed",
+              "cannot-start",
+              "displaced"
+            ],
+            "description": "v2 SeatTurn.outcome, as decided; `displaced` (added): a bind with `--over` decided it."
+          },
+          "owed": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "The host that owes it."
+              },
+              "committed": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "The head committed for this turn, by the run alone or by the next turn before its own work."
+              },
+              "refusal": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The forge's refusal, given to the next turn's prompt."
+              },
+              "done": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                    "description": "Its own envelope id, which the bridge takes from the end's id, so it is published once."
+                  },
+                  "head": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "The head committed for the owing turn, which the forge has."
+                  },
+                  "published": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "id",
+                  "head",
+                  "published"
+                ],
+                "description": "Round end done (evt.bridge.turn), whole: written here, then published, then marked, as an end is."
+              }
+            },
+            "required": [
+              "host"
+            ],
+            "description": "The turn's round end is owed: its push was refused or a restart cut it short. The end stays as it was published; that it is done is a statement of its own."
+          },
+          "published": {
+            "type": "boolean",
+            "description": "The end is on the hub. Written third: decided, published, marked."
+          }
+        },
+        "required": [
+          "id",
+          "turn",
+          "binding",
+          "family",
+          "can_write",
+          "start_head",
+          "outcome",
+          "published"
+        ],
+        "description": "A turn that is over: its end, whole, as decided. The order is one: the outcome is written here first, decided and not yet published; the end is published second, under `id`; `published` is written third, and the turn is over by that mark. A bridge that starts, or that takes a bind, publishes an end that is decided and not marked; no bridge starts a worker's next turn before the end before it is marked. Never changed once published."
+      },
+      "description": "Added (card): the seat's turns that are over, each with its end as it was decided, whole. `hgl-ai bridge override turns TASK` publishes them again from here, under their first ids."
+    },
+    "handoff": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The revision of doc.bridge.handoff.<seat> in force: a reader takes the record at this revision, never the latest."
+        },
+        "turn": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
+          "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "description": "Added (card): the handoff record in force, named in the guarded write that ends a turn, so a turn that was written over names none."
+    },
+    "topics": {
+      "type": "array",
+      "items": {
+        "$ref": "./seat-parts.v1.schema.json"
+      },
+      "description": "Added (card): a control seat's open topics, each a seat-parts.v1 of kind topic; roles gives the list to a new session after the base."
+    },
+    "ended": {
+      "type": "object",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "ended_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        }
+      },
+      "required": [
+        "seq",
+        "ended_at"
+      ],
+      "description": "v2 EndedRecord: the landed or closed note that ended the task here. Left out: v2 `StoredEnd.stream` (crates/bus/src/leases.rs), the HGL_NOTES generation that v2's lease store keeps beside the record, fixed before its first write; the bridge's own."
+    },
+    "cleared": {
+      "type": "boolean",
+      "description": "Added (card): the worker or topic was cleared with its task; it starts no turn, a note that comes for it is dropped naming the clearing, and a bind for it is refused. The document stays, marked."
+    }
+  },
+  "required": [
+    "seat"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "seat": {
+          "properties": {
+            "kind": {
+              "const": "control"
+            }
+          }
+        },
+        "bindings": {
+          "type": "null"
+        },
+        "turns": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "seat"
+      ],
+      "description": "A control seat: its topics; bindings and turns are its topics'."
+    },
+    {
+      "properties": {
+        "seat": {
+          "properties": {
+            "kind": {
+              "enum": [
+                "worker",
+                "topic"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "seat",
+        "repo",
+        "issue",
+        "bindings"
+      ],
+      "description": "A worker or a topic: its task and its bindings. Reader check: `repo` and `issue` are the seat's."
+    }
+  ]
+}

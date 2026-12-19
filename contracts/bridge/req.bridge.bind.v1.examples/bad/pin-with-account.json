@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "req-0202-7c1e",
+    "kind": "req.bridge.bind",
+    "v": 1,
+    "time": "20261219T090000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "step": "dec-0007-7c1e"
+    }
+  },
+  "body": {
+    "worker": {
+      "kind": "worker",
+      "role": "pin",
+      "repo": "demo",
+      "issue": 13
+    },
+    "number": 1,
+    "host": "host-a",
+    "step": "dec-0201-7c1e",
+    "account": "claude-a"
+  }
+}

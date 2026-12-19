@@ -13,9 +13,7 @@
       "description": "v2's key: the note's place in the notes stream."
     },
     "seat": {
-      "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "Added (card): the seat the note waits at, or went to."
+      "$ref": "./seat-parts.v1.schema.json"
     },
     "end": {
       "type": "object",
@@ -129,14 +127,10 @@
         "type": "object",
         "properties": {
           "from": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat."
+            "$ref": "./seat-parts.v1.schema.json"
           },
           "to": {
-            "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-            "description": "A seat."
+            "$ref": "./seat-parts.v1.schema.json"
           },
           "request": {
             "type": "string",
@@ -192,5 +186,5 @@
     "note",
     "seat"
   ],
-  "description": "doc.bridge.note.<id>: what became of one note. Its one end is `end`, a turn or a drop (card). From v2 ReleaseEntry and ReleaseDecision (crates/bus/src/inbox_release.rs), one entry for each note, kept as `decision` and `decided_at`, diagnostics only; the seat, the moves, the overrides and `end` are added. Left out of `InboxRelease`: `fence` (every write is the kit's put-if-revision); `notices`, `reserved_slots`, `purge_slots` (dead-letter notices to the controller, which in v3 are the coordinator's); `notes_stream`; and from `InboxHeld`, `held`, `settling` and `owed`, the per-delivery transport state, which the kit's consume with acknowledgement replaces."
+  "description": "doc.bridge.note.<id>: what became of one note. Its one end is `end`, a turn or a drop (card). From v2 ReleaseEntry and ReleaseDecision (crates/bus/src/inbox_release.rs), one entry for each note, kept as `decision` and `decided_at`, diagnostics only; the seat, the moves, the overrides and `end` are added. Left out of `InboxRelease`: `fence` (every write is the kit's put-if-revision); `notices`, `reserved_slots`, `purge_slots` (dead-letter notices to the controller, which in v3 are the coordinator's); `notes_stream`; and from `InboxHeld`, `held`, `settling` and `owed`, the per-delivery transport state, which the kit's consume with acknowledgement replaces. `seat` and the moves' seats are seat-parts.v1 (#2445, point 8). A move goes only to a control seat or to a worker of the note's own task. Level: the task's (a task's notes are on the hub with it; page 2, the two levels of state)."
 }

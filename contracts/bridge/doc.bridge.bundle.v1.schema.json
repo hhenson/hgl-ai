@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.bridge.bundle.<seat>.<n>: the bundle of a handover to binding n of a worker or of a topic (bridge card; page 2, the handover). Level: the model's, for `session`; the task's state is in it by reference only (`task`). The bridge of the binding that ended runs its seat adaptor's `export` and puts the bundle here, under the new binding's number; the bridge of the new binding reads it, runs `accepts` on its tags and `import` at the first level named. It is there until the handover is over: removed after the new binding is proven, or at the clearing. A session can be larger than one message of the hub, so the bundle is held in parts. The document at `<seat>.<n>` is the manifest: the tags, the task's state by reference, and the parts, each with its size and its sha256. Part k is the document at `<seat>.<n>.<k>`, its bytes base64 in `data`; a reader takes the parts at the revisions that the manifest names and checks each sha256 and the whole. A manifest is written after its parts. Where no bundle comes inside the rules' limit, the level is `task-only`, which needs none.",
+  "type": "object",
+  "properties": {
+    "seat": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The new binding's number."
+    },
+    "tags": {
+      "type": "object",
+      "properties": {
+        "runtime": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,31}$"
+        },
+        "runtime_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+        }
+      },
+      "required": [
+        "runtime",
+        "runtime_version",
+        "model",
+        "account"
+      ],
+      "description": "The tags of the export (cmd.seat.export), which `accepts` reads."
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "The last pushed head that the forge has; it claims no other."
+        },
+        "owed": {
+          "type": "boolean",
+          "description": "A round end is owed: the new binding's first turn pushes it, as the work of the turn that left it."
+        },
+        "handoff": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The revision of doc.bridge.handoff.<seat> that the worker's document names as in force."
+        },
+        "layers": {
+          "type": "object",
+          "properties": {
+            "core": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "project": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            }
+          },
+          "description": "The version (commit) of each context layer; the layers are text and are named, never copied."
+        }
+      },
+      "required": [
+        "repo",
+        "issue",
+        "head",
+        "handoff"
+      ],
+      "description": "The task's state, by reference."
+    },
+    "parts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "k": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "k",
+          "bytes",
+          "sha256",
+          "revision"
+        ]
+      },
+      "description": "The manifest's parts, in order."
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The whole session's size."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "The whole session's sha256."
+    },
+    "k": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "A part: its place."
+    },
+    "data": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]*={0,2}$",
+      "description": "A part: its bytes, base64."
+    }
+  },
+  "oneOf": [
+    {
+      "required": [
+        "seat",
+        "number",
+        "tags",
+        "task",
+        "parts",
+        "bytes",
+        "sha256"
+      ],
+      "properties": {
+        "data": {
+          "maxLength": 0
+        }
+      },
+      "description": "The manifest."
+    },
+    {
+      "required": [
+        "seat",
+        "number",
+        "k",
+        "data"
+      ],
+      "properties": {
+        "parts": {
+          "type": "null"
+        }
+      },
+      "description": "Part k."
+    }
+  ]
+}

@@ -134,16 +134,132 @@
       "type": "string",
       "pattern": "^[0-9a-f]{12}$",
       "description": "The account the host reported later as its current login."
+    },
+    "login": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Added (#2445): the account, one login on this host, by its name in the host's set-up (install) and the rules."
+    },
+    "user": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+      "description": "Added (#2445): the user of the host that the login is under; the bridge starts the account's turns under it."
+    },
+    "signed_in": {
+      "type": "boolean",
+      "description": "Added (#2433, #2445): the login is signed in. false: the adaptor's `usage` said `no-login` or `not-signed-in`, and the rules refuse a row that names it."
+    },
+    "adaptor": {
+      "type": "object",
+      "properties": {
+        "runtime": {
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2 Runtime."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The runtime's version."
+        },
+        "login_dir": {
+          "type": "object",
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "how": {
+              "enum": [
+                "env",
+                "flag"
+              ],
+              "description": "How the adaptor points its CLI at a login's directory."
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The variable or the flag."
+            }
+          },
+          "required": [
+            "available"
+          ]
+        },
+        "proven": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "level": {
+                "enum": [
+                  "full",
+                  "replay"
+                ]
+              },
+              "from": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              },
+              "to": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              }
+            },
+            "required": [
+              "level"
+            ]
+          },
+          "description": "The levels it has proven, each for a pair of models (`full`: one model). `task-only` is always there and is not listed."
+        },
+        "fork": {
+          "type": "boolean",
+          "description": "Available: it can start a topic from a fork of a session that holds the base layers."
+        }
+      },
+      "required": [
+        "runtime",
+        "login_dir",
+        "proven"
+      ],
+      "description": "Added (#2445): what the seat adaptor of the login's runtime declares that it can do (cmd.seat.describe's result)."
     }
   },
   "required": [
-    "runtime",
-    "account",
-    "host",
-    "observed_at",
-    "collected_at",
-    "source_age_s",
-    "buckets"
+    "login",
+    "user",
+    "signed_in",
+    "runtime"
   ],
-  "description": "evt.bridge.account: what one login on the host has left. From v2 UsageRecord (crates/proto/src/usage.rs) and Event::for_usage (kind `usage`). Left out of UsageRecord: none."
+  "description": "evt.bridge.account: one login on the host: its runtime, the user that it is under, whether it is signed in and what it has left, and what its seat adaptor declares that it can do (bridge card). The bridge finds the logins in the host's set-up, runs each adaptor's `describe` and, for each login, its `usage`, and publishes this before any row of the rules document names the login. From v2 UsageRecord (crates/proto/src/usage.rs) and Event::for_usage (kind `usage`). Left out of UsageRecord: none. Added: login, user, signed_in, adaptor (#2445); every login is an account of its own to usage.",
+  "oneOf": [
+    {
+      "properties": {
+        "signed_in": {
+          "const": true
+        }
+      },
+      "required": [
+        "account",
+        "buckets",
+        "collected_at",
+        "host",
+        "observed_at",
+        "runtime",
+        "source_age_s"
+      ],
+      "description": "Signed in: what it has left, v2 UsageRecord."
+    },
+    {
+      "properties": {
+        "signed_in": {
+          "const": false
+        }
+      },
+      "description": "Missing or not signed in: no figures."
+    }
+  ]
 }

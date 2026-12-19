@@ -10,7 +10,12 @@
   },
   "body": {
     "wait": {
-      "seat": "seat-a",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
       "task": {
         "repo": "demo",
         "issue": 12

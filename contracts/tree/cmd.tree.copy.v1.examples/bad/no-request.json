@@ -6,7 +6,7 @@
   ],
   "exit": 0,
   "result": {
-    "key": "host-a=demo=40=review-1",
+    "key": "host-a=demo=40=test",
     "dir": "work/demo-40.review",
     "reused": false,
     "file": {

@@ -1,8 +1,6 @@
 {
   "args": [
-    "seat-a",
-    "demo",
-    "12",
+    "host-a=demo=12",
     "--json"
   ],
   "exit": 0,
@@ -14,8 +12,11 @@
     "freed_bytes": 912000000,
     "salvage": "salvage/demo-12.patch",
     "deregistered": true,
-    "copies": [
-      "host-a=demo=12=gate-1"
-    ]
+    "trees": [
+      "host-a=demo=12=test",
+      "host-a=demo=12=debug",
+      "host-a=demo=12=gate"
+    ],
+    "marked": true
   }
 }

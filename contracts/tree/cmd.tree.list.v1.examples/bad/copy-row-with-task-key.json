@@ -7,19 +7,16 @@
     {
       "host": "host-a",
       "key": "host-a=demo=12",
-      "seat": "seat-d",
       "task": {
         "repo": "demo",
         "issue": 12
       },
       "review": true,
-      "path": "work/demo-12.debug-1",
+      "path": "work/demo-12-debug",
       "branch": null,
       "created_at": "20261218T170100Z",
       "age_secs": 600,
-      "kind": "copy",
-      "purpose": "debug",
-      "user": "seat"
+      "kind": "debug"
     }
   ]
 }

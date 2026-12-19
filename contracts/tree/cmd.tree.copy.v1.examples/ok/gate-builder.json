@@ -6,7 +6,10 @@
   ],
   "exit": 0,
   "request": {
-    "user": "builder",
+    "user": {
+      "kind": "build",
+      "build": "20261219-090500-ab12cd"
+    },
     "task": {
       "repo": "demo",
       "issue": 40
@@ -19,11 +22,10 @@
     "purpose": "gate"
   },
   "result": {
-    "key": "host-a=demo=40=gate-1",
-    "dir": "work/demo-40.gate-1",
+    "key": "host-a=demo=40=gate",
+    "dir": "work/demo-40-gate",
     "reused": false,
     "file": {
-      "user": "builder",
       "repo": "demo",
       "issue": 40,
       "review": true,

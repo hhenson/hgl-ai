@@ -1,7 +1,12 @@
 {
   "note": "note-0007-7c1e",
   "seq": 115923,
-  "seat": "seat-a",
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
   "end": {
     "kind": "turn",
     "turn": "20261218T163300Z-host-a-seat-a-4242-7",

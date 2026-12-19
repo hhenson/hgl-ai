@@ -7,6 +7,9 @@
     "sender": "bridge.host-a"
   },
   "body": {
+    "login": "claude-a",
+    "user": "hgl",
+    "signed_in": true,
     "runtime": "claude",
     "account": "5e1f0c2a9b77",
     "host": "host-a",
@@ -26,6 +29,15 @@
         "window": "week",
         "used_pct": 71
       }
-    ]
+    ],
+    "adaptor": {
+      "runtime": "claude",
+      "login_dir": {
+        "available": true,
+        "how": "env",
+        "name": "CLAUDE_CONFIG_DIR"
+      },
+      "proven": []
+    }
   }
 }

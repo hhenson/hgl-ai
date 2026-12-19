@@ -6,7 +6,10 @@
   ],
   "exit": 0,
   "request": {
-    "user": "builder",
+    "user": {
+      "kind": "build",
+      "build": "20261219-090500-ab12cd"
+    },
     "task": {
       "repo": "demo",
       "issue": 12
@@ -23,7 +26,6 @@
     "key": "host-b=demo=12",
     "dir": "build/demo-12",
     "file": {
-      "user": "builder",
       "repo": "demo",
       "issue": 12,
       "review": false,

@@ -15,14 +15,71 @@
         "seat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "The copy's one user, where it is a seat."
+          "description": "v2's seat. v3's trees are the task's; a v3 writer leaves it out."
         },
         "user": {
-          "enum": [
-            "seat",
-            "builder"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "turn",
+                "build",
+                "run"
+              ]
+            },
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "turn": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+            },
+            "build": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "run": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            }
+          },
+          "required": [
+            "kind"
           ],
-          "description": "Added (card): the tree's one user: `seat`, the seat named in `seat` (its turns and the builds it asked for), or `builder`, the builder, on a host where no seat has the task. Absent: `seat`. One name and one value type in every tree contract (cmd.tree.make, cmd.tree.copy, cmd.tree.list, evt.bridge.host)."
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "turn"
+                }
+              },
+              "required": [
+                "seat",
+                "turn"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "build"
+                }
+              },
+              "required": [
+                "build"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "run"
+                }
+              },
+              "required": [
+                "run"
+              ]
+            }
+          ],
+          "description": "Added (card): the tree's one user: a turn (of a worker or a topic, by its seat and the turn's id), a build (the builder) or a test run (the tester). One at a time; a second is refused (`in-use`) while the first has it."
         },
         "task": {
           "type": "object",
@@ -122,47 +179,25 @@
         },
         "purpose": {
           "enum": [
-            "review",
-            "debug",
             "test",
+            "debug",
             "gate"
           ],
-          "description": "Added (card): what the copy is for."
+          "description": "Added (card): the suffix: `test` for tests that change code (a test writer's, or a reviewer's own), `debug` for a debug, `gate` for the builder's builds of commits that the task's tree does not stand at. One of each on a host."
         },
         "from_build": {
           "type": "string",
           "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
-          "description": "Added (card): start from this finished build's output."
+          "description": "Added (card): start from this finished build's output in the task's tree, never from a build that is running."
         }
       },
       "required": [
         "task",
         "create",
-        "purpose"
+        "purpose",
+        "user"
       ],
-      "description": "v2 Create::Review, the variant a copy is; `user`, `purpose` and `from_build` are added.",
-      "oneOf": [
-        {
-          "properties": {
-            "user": {
-              "const": "builder"
-            }
-          },
-          "required": [
-            "user"
-          ]
-        },
-        {
-          "properties": {
-            "user": {
-              "const": "seat"
-            }
-          },
-          "required": [
-            "seat"
-          ]
-        }
-      ]
+      "description": "v2 Create::Review, the variant a copy is; `user`, `purpose` and `from_build` are added. The reviewer's copy is gone (#2445): a reviewer takes its turn in the task's one tree."
     },
     "exit": {
       "type": "integer",
@@ -174,7 +209,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: a second tree of the task at a commit, sharing its git objects, for one purpose and one user. From v2 Trees::create with Create::Review. The copy is named by its own key: `tree remove KEY` removes it alone, and the task's tree and other copies stay. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad.",
+  "description": "cmd.tree.copy: `hgl-ai tree copy --request FILE --json`: one of the task's other trees, at a commit, sharing the git objects of the task's tree, for what must not disturb that one (card): `test`, `debug` or `gate`, each with build output of its own, started from the build output that the last finished build left in the task's tree. Where the file system can share files it costs only what it changes; what is done in it reaches neither the task's tree nor its build output. From v2 Trees::create with Create::Review. A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. The test and debug trees stay until the task is over, so a later ask finds the tree of the first, put at the new ask's commit. Refused (`in-use`, `removed`) as make is. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request.",
   "oneOf": [
     {
       "properties": {
@@ -188,8 +223,8 @@
           "properties": {
             "key": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-              "description": "The copy's key, `<host>=<repo>=<issue>=<purpose>-<n>`, n assigned by tree: remove, set-branch and record take it for this copy alone; its purpose is the request's (the schema checks it). Reader check: its repo and issue are the request's task's."
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug|gate)$",
+              "description": "The tree's key, `<host>=<repo>=<issue>=<suffix>`, the suffix the request's purpose (reader check). One of each suffix on a host: a later copy of the same suffix puts that tree at the new commit, and `reused` is true."
             },
             "dir": {
               "type": "string",
@@ -206,7 +241,7 @@
                 "seat": {
                   "type": "string",
                   "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                  "description": "v2 TaskFile.seat: the seat that has the tree. Absent where `user` is `builder`."
+                  "description": "v2 TaskFile.seat: v2's; a v3 writer leaves it out (#2445)."
                 },
                 "repo": {
                   "type": "string",
@@ -368,13 +403,6 @@
                 "local_branch": {
                   "type": "string",
                   "minLength": 1
-                },
-                "user": {
-                  "enum": [
-                    "seat",
-                    "builder"
-                  ],
-                  "description": "Added (card): the request's `user`, written to task.json, which `tree list` gives as the row's `user`."
                 }
               },
               "required": [
@@ -384,31 +412,7 @@
                 "start",
                 "created_at"
               ],
-              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. Added: `user`. A tree made for the builder (`user` `builder`) has no `seat`: v2's TaskFile requires one, but v2 makes no tree for the builder, so only v3's tree reads such a file, and `builder` in `seat` would name a seat.",
-              "oneOf": [
-                {
-                  "properties": {
-                    "user": {
-                      "const": "seat"
-                    }
-                  },
-                  "required": [
-                    "seat"
-                  ],
-                  "description": "A seat's tree (`user` absent: v2's file): its seat."
-                },
-                {
-                  "properties": {
-                    "user": {
-                      "const": "builder"
-                    }
-                  },
-                  "required": [
-                    "user"
-                  ],
-                  "description": "The builder's tree: no seat."
-                }
-              ]
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. `seat` is v2's and not required."
             },
             "reused": {
               "type": "boolean",
@@ -439,25 +443,6 @@
             "request": {
               "properties": {
                 "purpose": {
-                  "const": "review"
-                }
-              }
-            },
-            "result": {
-              "properties": {
-                "key": {
-                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
-                }
-              }
-            }
-          },
-          "description": "A review copy: its key's purpose is review."
-        },
-        {
-          "properties": {
-            "request": {
-              "properties": {
-                "purpose": {
                   "const": "debug"
                 }
               }
@@ -465,12 +450,12 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=debug$"
                 }
               }
             }
           },
-          "description": "A debug copy: its key's purpose is debug."
+          "description": "A debug tree: its key's suffix is debug."
         },
         {
           "properties": {
@@ -484,12 +469,12 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=test$"
                 }
               }
             }
           },
-          "description": "A test copy: its key's purpose is test."
+          "description": "A test tree: its key's suffix is test."
         },
         {
           "properties": {
@@ -503,12 +488,12 @@
             "result": {
               "properties": {
                 "key": {
-                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=gate$"
                 }
               }
             }
           },
-          "description": "A gate copy: its key's purpose is gate."
+          "description": "A gate tree: its key's suffix is gate."
         }
       ]
     },

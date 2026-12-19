@@ -16,9 +16,11 @@
     "seat_builds": "builder",
     "trees": [
       {
-        "kind": "copy",
-        "purpose": "gate",
-        "user": "builder",
+        "kind": "gate",
+        "user": {
+          "kind": "build",
+          "build": "20261219-090500-ab12cd"
+        },
         "task": {
           "repo": "demo",
           "issue": 40

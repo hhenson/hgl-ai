@@ -27,14 +27,71 @@
         "seat": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "v2 Trees::create's seat: the user, where it is a seat."
+          "description": "v2 Trees::create's seat. v3's tree is the task's and names no seat; a v3 writer leaves it out and names the user in `user`."
         },
         "user": {
-          "enum": [
-            "seat",
-            "builder"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "turn",
+                "build",
+                "run"
+              ]
+            },
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "turn": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+            },
+            "build": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "run": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            }
+          },
+          "required": [
+            "kind"
           ],
-          "description": "Added (card): the tree's one user: `seat`, the seat named in `seat` (its turns and the builds it asked for), or `builder`, the builder, on a host where no seat has the task. Absent: `seat`. One name and one value type in every tree contract (cmd.tree.make, cmd.tree.copy, cmd.tree.list, evt.bridge.host)."
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "turn"
+                }
+              },
+              "required": [
+                "seat",
+                "turn"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "build"
+                }
+              },
+              "required": [
+                "build"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "run"
+                }
+              },
+              "required": [
+                "run"
+              ]
+            }
+          ],
+          "description": "Added (card): the tree's one user: a turn (of a worker or a topic, by its seat and the turn's id), a build (the builder) or a test run (the tester). One at a time; a second is refused (`in-use`) while the first has it."
         },
         "task": {
           "type": "object",
@@ -143,17 +200,22 @@
               "description": "An implementor tree bound to the PR branch."
             }
           ]
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Added (card), for a reviewer's turn: the head that the turn names. The tree is given only clean and at this head: on a host where the task is not worked tree puts it there; on the host where it is worked a tree that stands elsewhere is refused (`not-at-head`), and the turn fails with that reason."
         }
       },
-      "description": "What to make: v2 Trees::create(seat, task, what); `kind`, `repo` and `user` are added. A task's tree names its task and what to create; a main tree names its repository only, and seat, task and create are not read.",
+      "description": "What to make or take: v2 Trees::create(seat, task, what); `kind`, `repo`, `user` and `at` are added. A task's tree names its task, its user and what to create; a main tree names its repository and its build.",
       "oneOf": [
         {
           "properties": {
             "kind": {
               "const": "task"
             },
-            "user": {
-              "const": "builder"
+            "at": {
+              "maxLength": 0
             }
           },
           "required": [
@@ -161,23 +223,23 @@
             "task",
             "create"
           ],
-          "description": "A task's tree, for the builder."
+          "description": "A task's tree, made or kept for its implementor's turn, a build or a test run: what to create (v2 Create)."
         },
         {
           "properties": {
             "kind": {
               "const": "task"
             },
-            "user": {
-              "const": "seat"
+            "create": {
+              "type": "null"
             }
           },
           "required": [
-            "seat",
+            "user",
             "task",
-            "create"
+            "at"
           ],
-          "description": "A task's tree, for a seat."
+          "description": "A reviewer's turn: the tree clean at exact head `at`, and nothing to create."
         },
         {
           "properties": {
@@ -185,14 +247,19 @@
               "const": "main"
             },
             "user": {
-              "const": "builder"
+              "properties": {
+                "kind": {
+                  "const": "build"
+                }
+              }
             }
           },
           "required": [
             "kind",
-            "repo"
+            "repo",
+            "user"
           ],
-          "description": "A repository's main tree."
+          "description": "A repository's main tree, for a build."
         }
       ]
     },
@@ -206,7 +273,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take a tree for one user (a seat, or the builder), making it where there is none; an existing implementor tree is kept. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). Refused (code `in-use`) while another user has it. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad.",
+  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a turn, a build or a test run), making it where there is none; an existing tree is kept, with its build output. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. Refused (code `in-use`) while another user has it, and (`removed`) for a task whose place was removed. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad.",
   "oneOf": [
     {
       "properties": {
@@ -228,7 +295,7 @@
             "key": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
-              "description": "The task's tree's key, `<host>=<repo>=<issue>`: one per task and host, whoever its user, so a handoff keeps it. Reader check: its repo and issue are the request's task's."
+              "description": "The task's tree's key, `<host>=<repo>=<issue>`: one per task and host, whoever uses it. Reader check: its repo and issue are the request's task's."
             },
             "dir": {
               "type": "string",
@@ -245,7 +312,7 @@
                 "seat": {
                   "type": "string",
                   "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                  "description": "v2 TaskFile.seat: the seat that has the tree. Absent where `user` is `builder`."
+                  "description": "v2 TaskFile.seat: v2's. v3's tree is the task's and names no seat, so a v3 writer leaves it out (#2445)."
                 },
                 "repo": {
                   "type": "string",
@@ -407,13 +474,6 @@
                 "local_branch": {
                   "type": "string",
                   "minLength": 1
-                },
-                "user": {
-                  "enum": [
-                    "seat",
-                    "builder"
-                  ],
-                  "description": "Added (card): the request's `user`, written to task.json, which `tree list` gives as the row's `user`."
                 }
               },
               "required": [
@@ -423,31 +483,7 @@
                 "start",
                 "created_at"
               ],
-              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. Added: `user`. A tree made for the builder (`user` `builder`) has no `seat`: v2's TaskFile requires one, but v2 makes no tree for the builder, so only v3's tree reads such a file, and `builder` in `seat` would name a seat.",
-              "oneOf": [
-                {
-                  "properties": {
-                    "user": {
-                      "const": "seat"
-                    }
-                  },
-                  "required": [
-                    "seat"
-                  ],
-                  "description": "A seat's tree (`user` absent: v2's file): its seat."
-                },
-                {
-                  "properties": {
-                    "user": {
-                      "const": "builder"
-                    }
-                  },
-                  "required": [
-                    "user"
-                  ],
-                  "description": "The builder's tree: no seat."
-                }
-              ]
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. `seat` is v2's and not required: the tree is the task's."
             },
             "reused": {
               "type": "boolean",
@@ -543,7 +579,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason, such as `in-use`."
+              "description": "A short stable reason: `in-use` (another user has it, named in `error`), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean`, `removed` (the place was removed at its task's end: tree makes no place for that task again)."
             },
             "id": {
               "type": "string",

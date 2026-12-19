@@ -8,11 +8,20 @@
   },
   "body": {
     "host": "host-a",
-    "seat": "seat-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
     "role": "janitor",
     "runtime": "codex",
     "family": "gpt",
     "model": "test-model",
-    "state": "idle"
+    "state": "idle",
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    }
   }
 }

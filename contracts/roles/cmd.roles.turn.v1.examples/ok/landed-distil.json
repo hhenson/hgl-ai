@@ -1,0 +1,79 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 12
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0300-7c1e",
+            "kind": "note.landed",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "landed"
+          }
+        }
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "place_removed": true,
+    "messages": [
+      {
+        "kind": "note.distil",
+        "to": {
+          "kind": "control",
+          "name": "architect"
+        },
+        "body": {
+          "layer": "project",
+          "lines": [
+            {
+              "line": "Drain: ack after publish, key by id.",
+              "rests_on": "demo#12"
+            }
+          ],
+          "repo": "demo"
+        }
+      }
+    ]
+  }
+}

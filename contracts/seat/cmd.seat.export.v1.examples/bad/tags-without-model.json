@@ -1,0 +1,31 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "claude-a",
+    "binding": {
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "number": 1
+    },
+    "session": "s",
+    "out": "b"
+  },
+  "result": {
+    "tags": {
+      "runtime": "claude",
+      "runtime_version": "2.1.0",
+      "account": "claude-a"
+    },
+    "bytes": 3,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

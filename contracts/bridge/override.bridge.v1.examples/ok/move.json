@@ -14,8 +14,11 @@
       "id": "note-0011-7c1e",
       "at": 3
     },
-    "reason": "seat-c is gone",
+    "reason": "the note's worker is released",
     "thread": "q-0123abcd",
-    "value": "seat-d"
+    "value": {
+      "kind": "control",
+      "name": "controller"
+    }
   }
 }

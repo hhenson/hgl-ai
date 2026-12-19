@@ -13,7 +13,12 @@
   "body": {
     "id": "20261218T163300Z-host-a-seat-a-4242-7",
     "host": "host-a",
-    "seat": "seat-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
     "role": "implementor",
     "runtime": "claude",
     "family": "claude",
@@ -61,6 +66,15 @@
         "exit": 0
       }
     ],
-    "files_changed": 14
+    "files_changed": 14,
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "binding": 1,
+    "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "can_write": true,
+    "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "forge_has": true
   }
 }

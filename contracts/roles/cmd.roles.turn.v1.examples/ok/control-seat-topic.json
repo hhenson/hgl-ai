@@ -1,0 +1,74 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "control",
+      "name": "designer"
+    },
+    "role": "designer",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "inbox"
+    },
+    "notes": [
+      {
+        "seq": 115923,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-0007-7c1e",
+            "kind": "note.assign",
+            "v": 1,
+            "time": "20261218T163000Z",
+            "sender": "coordinator",
+            "to": "seat-a",
+            "about": {
+              "repo": "demo",
+              "issue": 12
+            }
+          },
+          "body": {
+            "text": "Read the issue body in full.\n",
+            "class": "complex"
+          }
+        }
+      }
+    ],
+    "topic": {
+      "seat": {
+        "kind": "topic",
+        "name": "designer",
+        "repo": "hgl-ai",
+        "issue": 2445
+      },
+      "session": "opus-[designer-hgl-ai#2445]"
+    },
+    "topics": [
+      {
+        "kind": "topic",
+        "name": "designer",
+        "repo": "hgl-ai",
+        "issue": 2445
+      }
+    ]
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": []
+  }
+}

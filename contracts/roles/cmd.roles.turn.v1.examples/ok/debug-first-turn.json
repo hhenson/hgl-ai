@@ -7,13 +7,21 @@
   "exit": 0,
   "request": {
     "turn_id": "20261218T170000Z-host-a-seat-d-5151-1",
-    "seat": "seat-d",
+    "seat": {
+      "kind": "worker",
+      "role": "debug",
+      "repo": "demo",
+      "issue": 12
+    },
     "role": "debugger",
     "binding": {
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus"
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
     },
     "target": {
       "kind": "tree",
@@ -51,66 +59,6 @@
   },
   "result": {
     "outcome": "clean",
-    "messages": [],
-    "copies": [
-      {
-        "key": "host-a=demo=12=debug-1",
-        "purpose": "debug",
-        "messages": [
-          {
-            "kind": "evt.roles.question",
-            "body": {
-              "type": "ask",
-              "title": "Drain wording",
-              "priority": "p2",
-              "issue": "demo#12",
-              "context": "",
-              "question": "Keep the v2 drain wording?",
-              "options": [
-                {
-                  "label": "a",
-                  "line": "Keep it"
-                },
-                {
-                  "label": "b",
-                  "line": "Use the card's"
-                }
-              ],
-              "suggested": "b"
-            },
-            "about": {
-              "repo": "demo",
-              "issue": 12,
-              "ask": "q-0042abcd"
-            }
-          },
-          {
-            "kind": "req.builder.run",
-            "body": {
-              "id": "20261218-170511-b07e42",
-              "repo": "demo",
-              "issue": 12,
-              "worktree": true,
-              "tree": "host-a=demo=12=debug-1",
-              "steps": [
-                "clippy"
-              ],
-              "notify": "seat-d",
-              "purpose": "iterate",
-              "unit": "demo",
-              "test": {
-                "steps": [
-                  "unit"
-                ]
-              }
-            },
-            "about": {
-              "repo": "demo",
-              "issue": 12
-            }
-          }
-        ]
-      }
-    ]
+    "messages": []
   }
 }

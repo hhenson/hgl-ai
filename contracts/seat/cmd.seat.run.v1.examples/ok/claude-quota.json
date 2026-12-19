@@ -1,5 +1,11 @@
 {
   "args": [
+    "--account",
+    "claude-a",
+    "--serves",
+    "impl-demo#12",
+    "--binding",
+    "1",
     "--cwd",
     "src",
     "--model",

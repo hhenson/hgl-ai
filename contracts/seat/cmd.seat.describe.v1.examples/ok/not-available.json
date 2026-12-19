@@ -1,0 +1,13 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "runtime": "agy",
+    "login_dir": {
+      "available": false
+    },
+    "proven": []
+  }
+}

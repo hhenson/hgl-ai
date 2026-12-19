@@ -19,13 +19,11 @@
       "created_at": "20261218T163300Z",
       "size_bytes": 912000000,
       "age_secs": 3600,
-      "kind": "task",
-      "user": "seat"
+      "kind": "task"
     },
     {
       "host": "host-a",
-      "key": "host-a=demo=40=review-1",
-      "seat": "seat-r",
+      "key": "host-a=demo=40=test",
       "task": {
         "repo": "demo",
         "issue": 40
@@ -36,8 +34,7 @@
       "created_at": "20261218T163300Z",
       "age_secs": null,
       "stale": "closed",
-      "kind": "copy",
-      "purpose": "review"
+      "kind": "test"
     }
   ]
 }

@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-0311-7c1e",
+    "kind": "note.distil",
+    "v": 1,
+    "time": "20261219T090000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo"
+    },
+    "to": "architect"
+  },
+  "body": {
+    "layer": "role",
+    "role": "reviewer",
+    "lines": [
+      {
+        "line": "Read the changed tests first.",
+        "rests_on": "REV-3"
+      }
+    ]
+  }
+}

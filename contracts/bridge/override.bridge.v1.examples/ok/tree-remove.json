@@ -11,9 +11,9 @@
   "body": {
     "way": "tree-remove",
     "item": {
-      "id": "host-a=demo=12=debug-1",
+      "id": "host-a=demo=12",
       "host": "host-a"
     },
-    "reason": "the debugger's copy outlived its turn"
+    "reason": "the task closed and its place outlived it"
   }
 }

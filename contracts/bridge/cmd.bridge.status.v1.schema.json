@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.bridge.status: `hgl-ai bridge status --json`. From v2 bridge_status (crates/hgl-ai/src/cmd/state.rs), which prints one HostRecord per line; here the hosts are one list, and the notes that wait (card) are added, each with why it waits; a seat row has the seat's v3 state, as evt.bridge.seat. It reads the hub, so it lists the seats of a bridge that is away.",
+  "description": "cmd.bridge.status: `hgl-ai bridge status --json`. From v2 bridge_status (crates/hgl-ai/src/cmd/state.rs), which prints one HostRecord per line; here the hosts are one list, and the notes that wait (card) are added, each with why it waits; a seat row has the seat's v3 state, as evt.bridge.seat: each worker with its task, its account and its model, and the number of its binding (#2445). It reads the hub, so it lists the seats of a bridge that is away.",
   "oneOf": [
     {
       "properties": {
@@ -88,9 +88,7 @@
                           "minLength": 1
                         },
                         "seat": {
-                          "type": "string",
-                          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                          "description": "A seat."
+                          "$ref": "./seat-parts.v1.schema.json"
                         },
                         "role": {
                           "enum": [
@@ -102,7 +100,8 @@
                             "debugger",
                             "test-writer",
                             "pin-updater",
-                            "screen"
+                            "screen",
+                            "designer"
                           ],
                           "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
                         },
@@ -271,14 +270,39 @@
                             "held"
                           ],
                           "description": "Added (card). v2 reads it from turn, held and activity. limited: the seat's account is spent; when it resets is the account's fact (evt.bridge.account, UsageRecord resets_at), not this event's, so the event gives no time."
+                        },
+                        "task": {
+                          "type": "object",
+                          "properties": {
+                            "repo": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+                            },
+                            "issue": {
+                              "type": "integer",
+                              "minimum": 1
+                            }
+                          },
+                          "required": [
+                            "repo",
+                            "issue"
+                          ],
+                          "description": "Added (#2445): a worker's task."
+                        },
+                        "account": {
+                          "type": "string",
+                          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                          "description": "Added (#2445): the account of the binding in force."
+                        },
+                        "binding": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "description": "Added (#2445): the number of the binding in force."
                         }
                       },
                       "required": [
                         "seat",
                         "role",
-                        "runtime",
-                        "family",
-                        "model",
                         "state"
                       ],
                       "description": "v2 SeatRecord, with the v3 seat state of evt.bridge.seat (Added (card): state, held.rules).",
@@ -410,9 +434,7 @@
                     "minLength": 1
                   },
                   "seat": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                    "description": "The seat it waits at."
+                    "$ref": "./seat-parts.v1.schema.json"
                   },
                   "revision": {
                     "type": [
@@ -420,7 +442,7 @@
                       "null"
                     ],
                     "minimum": 1,
-                    "description": "Its document's revision; null where it has none."
+                    "description": "The revision of its document (doc.bridge.note.<id>), as an override takes it (`--at`); null where it has none (`--at none`)."
                   },
                   "waits": {
                     "enum": [
@@ -430,11 +452,12 @@
                       "stopped",
                       "off",
                       "wait",
-                      "released",
-                      "barred",
+                      "unbound",
+                      "tree",
+                      "owed",
                       "away"
                     ],
-                    "description": "Why it starts no turn: the seat runs a turn, is held, is limited, is stopped under a restart hold, is off; the seat waits on an ask of the task (`ask`); the task was taken from the seat (`released`); the note answers an ask that the task document bars (`barred`), whether or not a release is in force; the seat's bridge is away."
+                    "description": "Why it starts no turn: the seat runs a turn, is held, is limited, is stopped under a restart hold, is off; the seat waits on an ask of the task (`ask`); the worker has no binding in force yet (`unbound`: its notes wait under its name); another worker's turn runs in the task's tree (`tree`); a round end is owed in that tree (`owed`); the seat's bridge is away."
                   },
                   "text": {
                     "type": "string",
@@ -463,21 +486,7 @@
                   "ask": {
                     "type": "string",
                     "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                    "description": "wait: the ask the seat waits on (doc.bridge.task asks[].id). barred: the barred ask the note answers (doc.bridge.task barred[])."
-                  },
-                  "released": {
-                    "type": "object",
-                    "properties": {
-                      "step": {
-                        "type": "string",
-                        "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                        "description": "The coordinator's step that took the task from the seat."
-                      }
-                    },
-                    "required": [
-                      "step"
-                    ],
-                    "description": "released: the release in force (doc.bridge.task taken); the operator moves the note to the seat that has the task, or drops it. barred: the release that barred the ask (an entry of doc.bridge.task releases), where the reader names it; it need not be in force."
+                    "description": "wait: the ask the seat waits on (doc.bridge.seat asks[].id)."
                   }
                 },
                 "required": [
@@ -488,18 +497,6 @@
                 ],
                 "description": "Added (card): a note that waits, with why.",
                 "oneOf": [
-                  {
-                    "properties": {
-                      "waits": {
-                        "const": "released"
-                      }
-                    },
-                    "required": [
-                      "task",
-                      "released"
-                    ],
-                    "description": "released names the task and the step."
-                  },
                   {
                     "properties": {
                       "waits": {
@@ -515,14 +512,17 @@
                   {
                     "properties": {
                       "waits": {
-                        "const": "barred"
+                        "enum": [
+                          "unbound",
+                          "tree",
+                          "owed"
+                        ]
                       }
                     },
                     "required": [
-                      "task",
-                      "ask"
+                      "task"
                     ],
-                    "description": "barred names the task and the barred ask. It never starts a turn at this seat, also after the seat gets the task again; the operator drops it."
+                    "description": "unbound, tree and owed name the task."
                   },
                   {
                     "properties": {

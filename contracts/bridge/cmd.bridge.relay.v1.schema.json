@@ -194,14 +194,13 @@
               "type": "object"
             },
             "to": {
-              "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "A seat."
+              "$ref": "./seat-parts.v1.schema.json",
+              "description": "A note: the seat it is for, by its parts."
             },
             "tree": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-              "description": "Added (card): the copy this message belongs to, which roles sets. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$",
+              "description": "Added (card): the tree the message is from, where it is not the task's: a debugger's debug tree or a test writer's test tree, which roles sets by the worker's role (tree card). The bridge refuses a `tree` that is not the tree of the sending worker's role and task. Absent: the task's tree."
             }
           },
           "required": [
@@ -706,7 +705,7 @@
                       ]
                     }
                   },
-                  "description": "A build of a copy: `send.tree` and the body's `tree` both, and the same (reader check)."
+                  "description": "A build of the worker's debug or test tree: `send.tree` and the body's `tree` both, and the same (reader check)."
                 },
                 {
                   "properties": {
@@ -723,7 +722,7 @@
                       }
                     }
                   },
-                  "description": "A build of the task's tree: neither names a copy."
+                  "description": "A build of the task's tree: neither names a tree."
                 }
               ]
             }
@@ -802,7 +801,7 @@
           }
         }
       },
-      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. The body's `tree` names the copy a build is of (cmd.tree.record) and must equal `send.tree`; the bridge never fills one in. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
+      "description": "send of req.builder.run: the builder's reply.v1, accepted with the build id or refused. A debugger's or a test writer's build is of its own tree: the body's `tree` names it and equals `send.tree` (reader check); the bridge never fills one in. The tree's key is `<host>=<repo>=<issue>=<suffix>` (cmd.tree.copy); req.builder.run takes that form when hgl-ai#2448 changes build and test to the worker model."
     },
     {
       "properties": {
@@ -908,7 +907,7 @@
                   "required": [
                     "tree"
                   ],
-                  "description": "A report is always a copy's: `send.tree` names it."
+                  "description": "A report is a debugger's or a test writer's, from its own tree: `send.tree` names it."
                 },
                 {
                   "properties": {

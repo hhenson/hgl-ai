@@ -17,7 +17,12 @@
         },
         "seats": [
           {
-            "seat": "seat-a",
+            "seat": {
+              "kind": "worker",
+              "role": "impl",
+              "repo": "demo",
+              "issue": 12
+            },
             "role": "implementor",
             "runtime": "codex",
             "family": "gpt",
@@ -26,10 +31,20 @@
               "through": 3,
               "started_at": "20261218T163300Z"
             },
-            "state": "busy"
+            "state": "busy",
+            "task": {
+              "repo": "demo",
+              "issue": 12
+            },
+            "binding": 1
           },
           {
-            "seat": "seat-b",
+            "seat": {
+              "kind": "worker",
+              "role": "review",
+              "repo": "demo",
+              "issue": 40
+            },
             "role": "reviewer",
             "runtime": "claude",
             "family": "claude",
@@ -40,7 +55,12 @@
               "reason": "restart host-a",
               "queued": 0,
               "rules": 81
-            }
+            },
+            "task": {
+              "repo": "demo",
+              "issue": 40
+            },
+            "binding": 1
           }
         ]
       },
@@ -59,7 +79,12 @@
         "seq": 115930,
         "kind": "report",
         "sender": "bridge.host-b",
-        "seat": "seat-c",
+        "seat": {
+          "kind": "worker",
+          "role": "debug",
+          "repo": "demo",
+          "issue": 12
+        },
         "revision": null,
         "waits": "away",
         "text": "the seat's bridge is away"
@@ -69,16 +94,18 @@
         "seq": 115950,
         "kind": "build",
         "sender": "builder.host-a",
-        "seat": "seat-a",
-        "revision": null,
-        "waits": "released",
-        "text": "the task was taken from seat-a (step dec-311)",
-        "task": {
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
           "repo": "demo",
           "issue": 12
         },
-        "released": {
-          "step": "dec-311"
+        "revision": null,
+        "waits": "unbound",
+        "text": "the worker has no binding in force yet",
+        "task": {
+          "repo": "demo",
+          "issue": 12
         }
       }
     ]

@@ -6,7 +6,6 @@
   ],
   "exit": 0,
   "request": {
-    "seat": "seat-d",
     "task": {
       "repo": "demo",
       "issue": 12
@@ -17,11 +16,21 @@
       "base": "main"
     },
     "purpose": "debug",
-    "from_build": "20261218-164657-83181b"
+    "from_build": "20261218-164657-83181b",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T090000Z-host-a-impl-demo-12-1-3"
+    }
   },
   "result": {
-    "key": "host-a=demo=12=debug-1",
-    "dir": "work/demo-12.debug-1",
+    "key": "host-a=demo=12=debug",
+    "dir": "work/demo-12-debug",
     "reused": false,
     "file": {
       "seat": "seat-d",

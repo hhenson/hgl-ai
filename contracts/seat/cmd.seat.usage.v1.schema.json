@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.seat.usage: `<adaptor> usage --json`: what the account has left, as one v2 UsageRecord (crates/usage/src/lib.rs collect; Collected::Record). Exit 1 with the reason where v2 gives Collected::Skipped.",
+  "description": "cmd.seat.usage: `<adaptor> usage --account NAME --json`: what the account has left, as one v2 UsageRecord (crates/usage/src/lib.rs collect; Collected::Record), under the login that `--account` names (#2445: every command takes the login that it works under). Exit 1 with the reason where v2 gives Collected::Skipped; the codes `no-login` and `not-signed-in` (added, #2433) say that the login is missing or not signed in, which the bridge reports in evt.bridge.account before any row names the login. v2's `account` is the hash of the vendor's account id; `login` (added) is the account's name in the rules.",
   "oneOf": [
     {
       "properties": {
@@ -163,6 +163,11 @@
               "type": "string",
               "pattern": "^[0-9a-f]{12}$",
               "description": "The account the host reported later as its current login."
+            },
+            "login": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "Added (#2445): the account, the login's name in the rules, as `--account` named it."
             }
           },
           "required": [
@@ -198,7 +203,7 @@
             "code": {
               "type": "string",
               "minLength": 1,
-              "description": "A short stable reason, such as `in-use`."
+              "description": "A short stable reason: `no-login` (the login is missing), `not-signed-in` (added, #2433), or v2's skip reason."
             },
             "id": {
               "type": "string",

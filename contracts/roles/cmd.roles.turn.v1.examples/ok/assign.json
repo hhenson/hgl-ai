@@ -8,13 +8,21 @@
   "request": {
     "turn_id": "20261218T163300Z-host-a-seat-a-4242-7",
     "notes_stream": 1734500000000000000,
-    "seat": "seat-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
     "role": "implementor",
     "binding": {
       "index": 0,
       "runtime": "claude",
       "family": "claude",
-      "model": "opus"
+      "model": "opus",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
     },
     "target": {
       "kind": "tree",
@@ -52,7 +60,15 @@
           }
         }
       }
-    ]
+    ],
+    "thread": {
+      "revision": 3,
+      "text": {
+        "issue": {
+          "title": "Fix drain"
+        }
+      }
+    }
   },
   "result": {
     "outcome": "clean",
@@ -76,6 +92,34 @@
           "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
         }
       }
-    ]
+    ],
+    "handoff": {
+      "model": {
+        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+        "done": "Drain answers once.",
+        "next": "Ready build.",
+        "open": "",
+        "found": "",
+        "layer": []
+      },
+      "role": {
+        "turn": "20261218T163300Z-host-a-seat-a-4242-7",
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+        "commits": [
+          "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+        ],
+        "asked": [
+          "req-0104-7c1e"
+        ]
+      }
+    },
+    "round_end": {
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+      ]
+    }
   }
 }

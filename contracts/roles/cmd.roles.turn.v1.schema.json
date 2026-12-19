@@ -22,9 +22,7 @@
           "description": "v2's HGL_NOTES generation (i128)."
         },
         "seat": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "A seat."
+          "$ref": "../bridge/seat-parts.v1.schema.json"
         },
         "role": {
           "type": "string",
@@ -65,14 +63,66 @@
             "effort": {
               "type": "string",
               "minLength": 1
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Added (#2445): the binding's number (doc.bridge.seat), the one in force."
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "Added (#2445): the account, one login on this host; the run is under its login."
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Added (#2445): the session to continue, `<model>-[<worker>]`; absent: a new session, which starts with the context layers and then the topic."
+            },
+            "level": {
+              "enum": [
+                "full",
+                "replay",
+                "task-only"
+              ],
+              "description": "Added (#2445): the level at which the session was carried to this binding."
+            },
+            "host": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+              "description": "Added (#2445): the binding's host. The pin updater's worker is bound to the host alone: roles runs no seat adaptor for it."
             }
           },
           "required": [
-            "runtime",
-            "family",
-            "model"
+            "number",
+            "host"
           ],
-          "description": "v2 Resolved (crates/config/src/lib.rs) of the binding the bridge selected, Job.seat's binding at Job.binding_idx, after any failover. Roles runs this binding and chooses none."
+          "description": "v2 Resolved (crates/config/src/lib.rs) of the binding, with the worker's binding (#2445): its number, account, session and level, or for the pin updater's worker the host alone. Roles runs this binding and chooses none. v2's `index` (Job.binding_idx) and `profile` are kept for v2; a v3 binding is one account, chosen by the coordinator.",
+          "oneOf": [
+            {
+              "required": [
+                "runtime",
+                "family",
+                "model",
+                "account"
+              ],
+              "description": "A role that runs a model: its runtime, family, model and account."
+            },
+            {
+              "properties": {
+                "runtime": {
+                  "type": "null"
+                },
+                "model": {
+                  "type": "null"
+                },
+                "account": {
+                  "type": "null"
+                }
+              },
+              "description": "The pin updater's worker: the host alone."
+            }
+          ]
         },
         "target": {
           "type": "object",
@@ -97,8 +147,8 @@
             },
             "tree": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-              "description": "Added (card): the copy the turn runs in, in the copy form only: set by the bridge for a follow-up turn of a debug or write-tests. Absent: the task's tree; in the first turn of a debug or write-tests, the copy roles makes; or one the role picks from `copies`. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test|debug)$",
+              "description": "Added (card): the tree the worker's turn runs in, where it is not the task's: the debug tree for a debugger, the test tree for a test writer, by the worker's role, which the bridge sets (tree card). Absent: the task's tree, where the implementor and every reviewer take their turns; a reviewer writes its own test code in the test tree (cap)."
             }
           },
           "required": [
@@ -479,87 +529,105 @@
           ],
           "description": "Added (card): a turn the bridge's `ready` override starts; no model runs."
         },
-        "copies": {
+        "handoff": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The revision of doc.bridge.handoff.<seat> that the worker's document names as in force."
+            },
+            "record": {
+              "$ref": "handoff.v1.schema.json"
+            }
+          },
+          "required": [
+            "revision",
+            "record"
+          ],
+          "description": "Added (#2445): the handoff record in force, which every turn request carries; none before the first round end."
+        },
+        "thread": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "text": {
+              "type": "object",
+              "description": "doc.state.thread.<repo>.<n> at that revision, as state's contract has it (hgl-ai#2448): the issue with its thread, and the reviews with their findings."
+            }
+          },
+          "required": [
+            "revision",
+            "text"
+          ],
+          "description": "Added (#2445): the task's text, for a turn that starts a new session (a first binding, `task-only`, `replay`, a control seat's new topic). A document, which does not expire as notes do."
+        },
+        "history": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "key": {
-                "type": "string",
-                "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$"
-              },
-              "purpose": {
-                "enum": [
-                  "review",
-                  "debug",
-                  "test",
-                  "gate"
-                ]
-              },
-              "note": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                "description": "The debug or write-tests note it serves."
-              }
-            },
-            "required": [
-              "key",
-              "purpose",
-              "note"
-            ],
-            "oneOf": [
-              {
-                "properties": {
-                  "purpose": {
-                    "const": "review"
-                  },
-                  "key": {
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
-                  }
-                },
-                "description": "A review copy."
-              },
-              {
-                "properties": {
-                  "purpose": {
-                    "const": "debug"
-                  },
-                  "key": {
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
-                  }
-                },
-                "description": "A debug copy."
-              },
-              {
-                "properties": {
-                  "purpose": {
-                    "const": "test"
-                  },
-                  "key": {
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
-                  }
-                },
-                "description": "A test copy."
-              },
-              {
-                "properties": {
-                  "purpose": {
-                    "const": "gate"
-                  },
-                  "key": {
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
-                  }
-                },
-                "description": "A gate copy."
-              }
-            ]
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
           },
-          "description": "Added (card): the seat's live copies for the task, given only where the bridge could not pick one: two or more live debug or test copies and a note that names none. Reader check: two or more entries (`minItems` is not one of #2382's words); each entry's purpose is its key's (the schema checks it). The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
+          "description": "Added (#2445), for a new session: the ids of the notes of the worker's earlier turns that the hub still holds, added where it holds them; none is needed, since what a note asked for is on the thread or in the handoff record."
         },
-        "tree_gone": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-          "description": "Added (card): the copy that the starting note's ask belonged to, now removed or no longer shown by `tree list`: the turn runs without `target.tree`, and the role makes a new copy or asks again. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
+        "probe": {
+          "type": "object",
+          "properties": {
+            "expect": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The note of the last turn of that session in which a model ran, from the worker's document. Roles keeps it out of the prompt and compares."
+            }
+          },
+          "required": [
+            "expect"
+          ],
+          "description": "Added (#2445): a probe turn of a handover, with no note: the role asks the session which note started the last turn in which its model ran. It has no round end and writes no commit and no handoff record."
+        },
+        "owed": {
+          "type": "object",
+          "properties": {
+            "turn": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "The end id of the turn that owes its round end."
+            },
+            "refusal": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The forge's refusal, where it refused."
+            }
+          },
+          "required": [
+            "turn"
+          ],
+          "description": "Added (#2445): a round end alone, with no note and no model: the role commits what is there for the turn that owes, pushes, and forms its own part of the handoff record. With `notes`: the next turn, which runs that round end first and is given the refusal in its prompt."
+        },
+        "topic": {
+          "type": "object",
+          "properties": {
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "session": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "seat"
+          ],
+          "description": "Added (#2445), for a control seat: the topic that the note's task opens or continues, and its session; absent for a note that names no task (a `distil` note runs in a session of its own, from the base, forgotten when the turn ends)."
+        },
+        "topics": {
+          "type": "array",
+          "items": {
+            "$ref": "../bridge/seat-parts.v1.schema.json"
+          },
+          "description": "Added (#2445), for a control seat: the list of its open topics, which a new session is given after the base, from its own document."
         }
       },
       "required": [
@@ -569,17 +637,57 @@
         "binding",
         "target"
       ],
-      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`.",
       "oneOf": [
         {
           "required": [
             "notes"
-          ]
+          ],
+          "description": "A note's turn (an owed round end of the turn before, `owed`, is run first).",
+          "properties": {
+            "probe": {
+              "type": "null"
+            }
+          }
         },
         {
           "required": [
             "override"
-          ]
+          ],
+          "description": "A `ready` override's turn: no model.",
+          "properties": {
+            "probe": {
+              "type": "null"
+            },
+            "owed": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "required": [
+            "probe"
+          ],
+          "properties": {
+            "notes": {
+              "type": "null"
+            },
+            "owed": {
+              "type": "null"
+            }
+          },
+          "description": "A probe turn: no note."
+        },
+        {
+          "required": [
+            "owed"
+          ],
+          "properties": {
+            "notes": {
+              "type": "null"
+            }
+          },
+          "description": "A round end alone: no note and no model."
         }
       ]
     },
@@ -737,7 +845,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today.",
+  "description": "cmd.roles.turn: `roles turn --request FILE --json`: one turn. The turn request in (`request`, the file's contents); soft-limit warnings out and the controller's answers in while it runs (`control`); the checked messages and the turn result out last. Exit 0 where the turn ran, whatever its outcome; exit 1 where the request is missing or bad, with no turn. From v2 RoleService::turn (crates/bridge/src/role_service.rs), an in-process call today. A turn's end has one order, which the bridge keeps (doc.bridge.seat): the outcome is decided there first, then published (evt.bridge.turn), then marked published; it is published once. Every turn ends with the round end, so between turns every tree of a task is clean at a pushed head; the chain of turns that wrote a change, linked by their heads, is what the lander reads.",
   "oneOf": [
     {
       "properties": {
@@ -845,29 +953,18 @@
                 "properties": {
                   "kind": {
                     "type": "string",
-                    "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|note\\.(r|re|rep|repo|repor|[a-qs-z][a-z0-9_-]*|r[a-df-z0-9_-][a-z0-9_-]*|re[a-oq-z0-9_-][a-z0-9_-]*|rep[a-np-z0-9_-][a-z0-9_-]*|repo[a-qs-z0-9_-][a-z0-9_-]*|repor[a-su-z0-9_-][a-z0-9_-]*|report[a-z0-9_-]+)|req\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_-]*)$",
-                    "description": "Any kind but note.report: a report is always a copy's, sent through the relay with `send.tree` or queued under its copy's entry."
+                    "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|note\\.[a-z][a-z0-9_-]*|req\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_-]*)$",
+                    "description": "The message's kind: a role event, a note, or a request that the role may send."
                   },
                   "body": {
-                    "description": "The body, by that kind's contract. It names no copy: a `tree` in it is refused, as is the outer `tree`.",
-                    "properties": {
-                      "tree": {
-                        "maxLength": 0,
-                        "description": "Never here: a body that names a copy (req.builder.run `tree`) belongs under that copy's entry."
-                      }
-                    }
+                    "description": "The body, by that kind's contract."
                   },
                   "about": {
                     "type": "object"
                   },
                   "to": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                    "description": "A seat."
-                  },
-                  "tree": {
-                    "maxLength": 0,
-                    "description": "Never here: a message from a copy is queued under that copy's entry, `copies[].messages`. A present key is never empty, so this refuses one."
+                    "$ref": "../bridge/seat-parts.v1.schema.json",
+                    "description": "A note: the seat it is for, by its parts."
                   }
                 },
                 "required": [
@@ -876,247 +973,74 @@
                 ],
                 "description": "Added (card): a checked message for the bridge to stamp and publish."
               },
-              "description": "Added (card): the checked messages, in order, that belong to no copy: the task's tree or the inbox. None names a copy, outside (`tree`) or in its body (`body.tree`), and none is a report."
+              "description": "Added (card): the checked messages, in order, for the bridge to stamp and publish. A debugger's or a test writer's build names its own tree (req.builder.run `tree`, the worker's debug or test tree); the bridge publishes a kind or a request only where the role of that seat may."
             },
             "record": {
               "$ref": "../bridge/evt.bridge.turn.v1.schema.json",
               "description": "The turn record, as evt.bridge.turn has it (v2 TurnRecord, which roles writes in crates/roles/src/record.rs)."
             },
-            "copies": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "key": {
+            "handoff": {
+              "$ref": "handoff.v1.schema.json",
+              "description": "Added (#2445): the handoff record that the role hands the bridge at the round end, which the bridge writes (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
+            },
+            "round_end": {
+              "type": "object",
+              "properties": {
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The head that the round end committed."
+                },
+                "branch": {
+                  "enum": [
+                    "task",
+                    "probe"
+                  ],
+                  "description": "Pushed to the task's branch (an implementor) or to a probe branch of the task (a debugger, a test writer)."
+                },
+                "pushed": {
+                  "type": "boolean",
+                  "description": "The forge took the push. false: the turn fails and its round end is owed."
+                },
+                "refusal": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The forge's refusal."
+                },
+                "commits": {
+                  "type": "array",
+                  "items": {
                     "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review|debug|test|gate)-[1-9][0-9]{0,5}$",
-                    "description": "The copy's key, as `tree copy` returned it."
-                  },
-                  "purpose": {
-                    "enum": [
-                      "review",
-                      "debug",
-                      "test",
-                      "gate"
-                    ]
-                  },
-                  "removed": {
-                    "type": "boolean",
-                    "description": "The turn removed it (`tree remove KEY`), as the debugger does when it reports: roles removes a copy only after the relay answered every message from it, so a removed entry queues nothing (the schema refuses one with a message). Should a result queue one anyway, the bridge forwards none of that entry's messages, records each in doc.bridge.task `dropped` (`copy-removed`) and applies the removal."
-                  },
-                  "messages": {
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "properties": {
-                        "kind": {
-                          "type": "string",
-                          "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|req\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_-]*|note\\.[a-z][a-z0-9-]*)$"
-                        },
-                        "body": {
-                          "description": "The body, by that kind's contract."
-                        },
-                        "about": {
-                          "type": "object"
-                        },
-                        "to": {
-                          "type": "string",
-                          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                          "description": "A seat."
-                        }
-                      },
-                      "required": [
-                        "kind",
-                        "body"
-                      ],
-                      "description": "Added (card): a checked message from this copy, queued for the bridge to stamp and forward. Added (card): the copy this message belongs to, which roles sets. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`.",
-                      "oneOf": [
-                        {
-                          "properties": {
-                            "kind": {
-                              "const": "req.builder.run"
-                            },
-                            "body": {
-                              "required": [
-                                "tree"
-                              ]
-                            }
-                          },
-                          "description": "A build of this copy: its body's `tree` is required; reader check: it is the entry's `key`."
-                        },
-                        {
-                          "properties": {
-                            "kind": {
-                              "pattern": "^(evt\\.roles\\.[a-z][a-z0-9_-]*|note\\.[a-z][a-z0-9-]*|req\\.((b|bu|bui|buil|build|builde|[ac-z][a-z0-9-]*|b[a-tv-z0-9-][a-z0-9-]*|bu[a-hj-z0-9-][a-z0-9-]*|bui[a-km-z0-9-][a-z0-9-]*|buil[a-ce-z0-9-][a-z0-9-]*|build[a-df-z0-9-][a-z0-9-]*|builde[a-qs-z0-9-][a-z0-9-]*|builder[a-z0-9-]+)\\.[a-z][a-z0-9_-]*|builder\\.(r|ru|[a-qs-z][a-z0-9_-]*|r[a-tv-z0-9_-][a-z0-9_-]*|ru[a-mo-z0-9_-][a-z0-9_-]*|run[a-z0-9_-]+)))$"
-                            }
-                          },
-                          "description": "Any other message from this copy."
-                        }
-                      ]
-                    },
-                    "description": "The messages from this copy that the turn queued, in order. Empty or absent for a removed copy: its messages went through the relay before the removal."
+                    "pattern": "^[0-9a-f]{40}$"
                   }
                 },
-                "required": [
-                  "key",
-                  "purpose"
-                ],
-                "oneOf": [
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "review"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": true
-                      },
-                      "messages": {
-                        "type": "array",
-                        "items": {
-                          "type": "null",
-                          "description": "No message: a removed copy queues none."
-                        }
-                      }
-                    },
-                    "required": [
-                      "removed"
-                    ],
-                    "description": "A review copy the turn removed: it queues no message."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "review"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(review)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": false
-                      }
-                    },
-                    "description": "A review copy that stands."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "debug"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": true
-                      },
-                      "messages": {
-                        "type": "array",
-                        "items": {
-                          "type": "null",
-                          "description": "No message: a removed copy queues none."
-                        }
-                      }
-                    },
-                    "required": [
-                      "removed"
-                    ],
-                    "description": "A debug copy the turn removed: it queues no message."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "debug"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(debug)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": false
-                      }
-                    },
-                    "description": "A debug copy that stands."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "test"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": true
-                      },
-                      "messages": {
-                        "type": "array",
-                        "items": {
-                          "type": "null",
-                          "description": "No message: a removed copy queues none."
-                        }
-                      }
-                    },
-                    "required": [
-                      "removed"
-                    ],
-                    "description": "A test copy the turn removed: it queues no message."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "test"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(test)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": false
-                      }
-                    },
-                    "description": "A test copy that stands."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "gate"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": true
-                      },
-                      "messages": {
-                        "type": "array",
-                        "items": {
-                          "type": "null",
-                          "description": "No message: a removed copy queues none."
-                        }
-                      }
-                    },
-                    "required": [
-                      "removed"
-                    ],
-                    "description": "A gate copy the turn removed: it queues no message."
-                  },
-                  {
-                    "properties": {
-                      "purpose": {
-                        "const": "gate"
-                      },
-                      "key": {
-                        "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}=(gate)-[1-9][0-9]{0,5}$"
-                      },
-                      "removed": {
-                        "const": false
-                      }
-                    },
-                    "description": "A gate copy that stands."
-                  }
-                ]
+                "for_turn": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                  "description": "A round end alone, or a turn that found changes which a dead turn left: the end id of the turn whose work this commit is, so the bridge states that turn's round end done (evt.bridge.turn round-end-done), apart from the end of any turn."
+                }
               },
-              "description": "Added (card): each copy the turn made, used or removed, with the messages queued from it. The bridge takes them by the trusted lookup at the turn's end: a made copy it did not already record (the turn sent nothing from it) is recorded; a standing copy's messages are admitted as a relay `send` with that `tree` would be; a removed copy is taken off and its outstanding asks retired, and its entry queues nothing. The copy flow (naming, admitting, removing, following up, recording; workflows 9 and 10) is stated once, in doc.bridge.task `copies`."
+              "required": [
+                "head",
+                "pushed"
+              ],
+              "description": "Added (#2445): the round end, the role's step and not the model's: it commits what the turn left and pushes it, after a clean turn and after a failed one. None for a reviewer (it writes nothing in the tree), a probe, or a turn with no tree."
+            },
+            "probe": {
+              "type": "object",
+              "properties": {
+                "proven": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "proven"
+              ],
+              "description": "Added (#2445): a probe turn's answer: whether the session named the note to expect."
+            },
+            "place_removed": {
+              "type": "boolean",
+              "description": "Added (#2445): the turn that a `landed` or `closed` note starts at a worker had tree remove the task's place on this host."
             }
           },
           "required": [

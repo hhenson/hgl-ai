@@ -14,40 +14,42 @@
       "size_bytes": 4200000000,
       "age_secs": 1500000,
       "kind": "main",
-      "user": "builder"
+      "user": {
+        "kind": "build",
+        "build": "20261219-090500-ab12cd"
+      }
     },
     {
       "host": "host-a",
-      "key": "host-a=demo=12=debug-1",
-      "seat": "seat-d",
+      "key": "host-a=demo=12=debug",
       "task": {
         "repo": "demo",
         "issue": 12
       },
       "review": true,
-      "path": "work/demo-12.debug-1",
+      "path": "work/demo-12-debug",
       "branch": null,
       "created_at": "20261218T170100Z",
       "age_secs": 600,
-      "kind": "copy",
-      "purpose": "debug",
-      "user": "seat"
+      "kind": "debug"
     },
     {
       "host": "host-a",
-      "key": "host-a=demo=12=gate-1",
+      "key": "host-a=demo=12=gate",
       "task": {
         "repo": "demo",
         "issue": 12
       },
       "review": true,
-      "path": "work/demo-12.gate-1",
+      "path": "work/demo-12-gate",
       "branch": null,
       "created_at": "20261218T171500Z",
       "age_secs": 60,
-      "kind": "copy",
-      "purpose": "gate",
-      "user": "builder"
+      "kind": "gate",
+      "user": {
+        "kind": "build",
+        "build": "20261219-090500-ab12cd"
+      }
     }
   ]
 }

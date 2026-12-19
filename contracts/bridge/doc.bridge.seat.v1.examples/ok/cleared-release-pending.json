@@ -1,0 +1,74 @@
+{
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
+  "repo": "demo",
+  "issue": 12,
+  "asks": [
+    {
+      "id": "req-0104-7c1e",
+      "kind": "build",
+      "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
+    }
+  ],
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[impl-demo#12]",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it",
+      "proven": true,
+      "proven_by": "evt-0101-7c1e",
+      "step": "dec-0007-7c1e",
+      "request": "req-0008-7c1e",
+      "released": true
+    },
+    {
+      "number": 2,
+      "host": "host-b",
+      "account": "claude-b",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[impl-demo#12]",
+      "level": "full",
+      "proven": true,
+      "proven_by": "evt-0120-7c1e",
+      "step": "dec-0115-7c1e",
+      "request": "req-0116-7c1e",
+      "released": false
+    }
+  ],
+  "turns": [
+    {
+      "id": "evt-0101-7c1e",
+      "turn": "20261219T083000Z-host-a-impl-demo-12-1-1",
+      "note": "note-0007-7c1e",
+      "binding": 1,
+      "family": "claude",
+      "model_ran": true,
+      "can_write": true,
+      "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "end_head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+      "forge_has": true,
+      "outcome": "clean",
+      "published": true
+    }
+  ],
+  "handoff": {
+    "revision": 4,
+    "turn": "20261219T083000Z-host-a-impl-demo-12-1-1"
+  },
+  "voided": [
+    3
+  ],
+  "cleared": true,
+  "ended": {
+    "seq": 119400,
+    "ended_at": "20261219T100000Z"
+  }
+}

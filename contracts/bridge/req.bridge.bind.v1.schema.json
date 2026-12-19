@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.bridge.bind: bind a worker (bridge card; workflows 1 and 12). The coordinator sends it after its decision is published, to the bridge of the host that it names, which is to run the worker: that bridge writes the binding in doc.bridge.seat.<seat> at the revision that it read, only where `number` is the next one, and from that write on takes the worker's notes. Refused (reply.v1) while the document shows a turn that runs, which the reply names; for a number that was made void; for a worker that was cleared; and, where the worker's round end is owed, for any host but the one that owes, which the reply names. `void` makes a number void that is not written. For the pin updater's worker it names no account and no model: the binding is of the host alone and in force when written. Asked again for the same step it is answered done. A new binding hands the worker's state over (doc.bridge.bundle); a bind written over a binding not yet proven makes that one void. v2 has no such request; it replaces req.bridge.release, which went with standing seats. The reply is reply.v1.",
+  "type": "object",
+  "properties": {
+    "worker": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The binding's number: the next one (a rebind is the same name, another account, the next number)."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The account, one login on `host` (rules). None for a worker whose role runs no model."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "description": "The model. None for a worker whose role runs no model."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host, the account's (v2 check_host)."
+    },
+    "step": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The coordinator's decision that binds it (evt.coordinator.decision); the bind is keyed by it."
+    },
+    "over": {
+      "type": "boolean",
+      "description": "`step --over`: write over a turn that the document shows, or an owed round end, on a host whose bridge does not answer; that turn's end is decided `displaced` in this write."
+    },
+    "void": {
+      "type": "boolean",
+      "description": "Make `number` void, though it is not written: no later bind writes it."
+    }
+  },
+  "required": [
+    "worker",
+    "number",
+    "host",
+    "step"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "worker": {
+          "properties": {
+            "role": {
+              "const": "pin"
+            }
+          }
+        },
+        "account": {
+          "maxLength": 0
+        },
+        "model": {
+          "maxLength": 0
+        }
+      },
+      "description": "The pin updater's worker: the host alone."
+    },
+    {
+      "properties": {
+        "worker": {
+          "properties": {
+            "kind": {
+              "const": "worker"
+            },
+            "role": {
+              "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
+            }
+          }
+        }
+      },
+      "required": [
+        "account",
+        "model"
+      ],
+      "description": "A worker whose role runs a model: its account and its model. A control seat's topic is bound by its own document's handover, not by this request."
+    },
+    {
+      "properties": {
+        "void": {
+          "const": true
+        }
+      },
+      "required": [
+        "void"
+      ],
+      "description": "A void: a number made void, not written; no account or model is read."
+    }
+  ]
+}

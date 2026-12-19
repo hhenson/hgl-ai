@@ -7,7 +7,7 @@ identity = "bridge"
 per_host = true
 
 # Exceptions: it publishes evt.roles.> for the roles it runs, and it writes notes: its
-# roles' (`report`) and its own `moved`.
+# roles' (`report`, `distil`) and its own `moved`.
 [[access]]
 target = { kind = "subjects", subject = "evt.roles.>" }
 access = "w"
@@ -24,5 +24,6 @@ roles = ["controller"]
 note = "A bridge sends it for its controller role only."
 
 [[request]]
-name = "req.bridge.release"
+name = "req.bridge.bind"
 senders = ["coordinator"]
+note = "The coordinator binds a worker, after its decision is published (#2445)."

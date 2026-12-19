@@ -1,6 +1,11 @@
 {
   "note": "note-0012-7c1e",
-  "seat": "seat-c",
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
   "end": {
     "kind": "ack"
   }

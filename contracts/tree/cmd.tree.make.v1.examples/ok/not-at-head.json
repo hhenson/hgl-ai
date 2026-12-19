@@ -1,0 +1,29 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T091000Z-host-b-review-demo-12-1-1"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "at": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"
+  },
+  "result": {
+    "error": "the task's tree stands at 0e9d8c7b, not at the head the turn names",
+    "code": "not-at-head"
+  }
+}

@@ -8,7 +8,10 @@
   "request": {
     "kind": "main",
     "repo": "demo",
-    "user": "builder"
+    "user": {
+      "kind": "build",
+      "build": "20261219-090500-ab12cd"
+    }
   },
   "result": {
     "key": "host-b=demo",

@@ -1,5 +1,7 @@
 {
   "args": [
+    "--account",
+    "claude-a",
     "--json"
   ],
   "exit": 1,

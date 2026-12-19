@@ -6,7 +6,6 @@
   ],
   "exit": 0,
   "request": {
-    "seat": "seat-a",
     "task": {
       "repo": "demo",
       "issue": 12
@@ -18,6 +17,16 @@
         "stream_created": 1734500000000000000,
         "seq": 115923
       }
+    },
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261219T090000Z-host-a-impl-demo-12-1-3"
     }
   },
   "result": {

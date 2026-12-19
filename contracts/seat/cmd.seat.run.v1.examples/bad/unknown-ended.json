@@ -1,5 +1,12 @@
 {
-  "args": [],
+  "args": [
+    "--account",
+    "claude-a",
+    "--serves",
+    "impl-demo#12",
+    "--binding",
+    "1"
+  ],
   "env": {
     "HGL_AI_SEAT": "seat-a",
     "HGL_AI_ROLE": "implementor",

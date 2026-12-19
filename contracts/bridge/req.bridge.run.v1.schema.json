@@ -61,9 +61,7 @@
       "type": "object",
       "properties": {
         "seat": {
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "A seat."
+          "$ref": "./seat-parts.v1.schema.json"
         },
         "task": {
           "type": "object",
@@ -87,7 +85,7 @@
         "ask": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,160}$",
-          "description": "The ask whose wait is ended: its id in doc.bridge.task.<seat>.<repo>.<issue> `asks` (a build or a test run), as the asker read it."
+          "description": "The ask whose wait is ended: its id in doc.bridge.seat.<seat> `asks` (a build or a test run), as the asker read it."
         }
       },
       "required": [
@@ -95,7 +93,7 @@
         "task",
         "ask"
       ],
-      "description": "Added (card): end a seat's wait on one build or test run, named by its ask. The check: in one put-if-revision of doc.bridge.task.<seat>.<repo>.<issue>, the bridge removes the ask only where the document lists that ask id; otherwise it refuses, and the reply names the ask the seat waits on, if any. So a late end for one build never ends a wait on another."
+      "description": "Added (card): end a seat's wait on one build or test run, named by its ask. The check: in one put-if-revision of doc.bridge.seat.<seat>, the bridge removes the ask only where the document lists that ask id; otherwise it refuses, and the reply names the ask the seat waits on, if any. So a late end for one build never ends a wait on another."
     }
   },
   "required": [
