@@ -78,7 +78,7 @@ id    = "implementor-bound"
 is    = "req.bridge.bind.v1"      # a worker is bound in the run
 by    = "coordinator"
 after = ["issue-ready"]
-with  = { number = 1, account = "fake-a", model = "fake-x" }
+with  = { number = 1, account = "fake-a" }
 
 [[line]]
 id    = "assigned"
@@ -149,7 +149,7 @@ change, as the rules ask. The bind is a request with its reply (`req.bridge.bind
 | The coordinator | The bridge | The lines of a binding |
 | --- | --- | --- |
 | Real | Real | All expected. |
-| Played | Real | The runner sends the bind as the coordinator, for the account and the model that the line names. The reply, the document and the event are expected. Then the runner plays the decision and the note. |
+| Played | Real | The runner sends the bind as the coordinator, for the account that the line names and the model that the run's rules document gives that account. The reply, the document and the event are expected. Then the runner plays the decision and the note. |
 | Real | Played | The bind is expected. The runner answers it and puts the worker's document under a bridge's identity: the coordinator counts N and the limits from those documents. |
 
 A worker that is bound again has the same lines with the next number, and between them
@@ -1117,13 +1117,13 @@ pilot is live on v3 by then, so each step covers both stacks.
    So the release is by task. A hold of v3 can cover one task, and N keeps the rule from
    starting another. The operator picks the first task: a carried one, of a tier that the
    rules can land with the accounts at hand, its implementor's and for its review one of
-   another family. In one revision of the rules document the script puts a hold on every
-   other carried task and clears the hold of the fleet. So the control seats run, and of
+   another family. The script puts a hold on every other carried task, and only then
+   clears the hold of the fleet. So the control seats run, and of
    the work the first task alone: its `assign` waited at its bridge (step 7). N is still
    at one, and each carried task has a place of it, so the rule starts nothing. Where no
    task was carried, the first is the one that the rule then starts. The rest are released
-   when one task has landed so: one revision clears the holds of the tasks and sets N to
-   the fleet's own value. A first task that is blocked for a reason of its own, such as
+   when one task has landed so: the holds of the tasks are cleared, and N is set to the
+   fleet's own value. A first task that is blocked for a reason of its own, such as
    findings that it cannot settle or a question to the owner, does not hold the release:
    the operator clears the hold of another. The hold of the fleet is not cleared while a
    marked task that can be given out lacks its step (step 7), whatever kept the step from
