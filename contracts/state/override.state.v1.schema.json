@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "override.state: the body of req.state.override for the way on state's card. skip and unskip are every service's, in common's override.v1.",
+  "properties": {
+    "way": {
+      "const": "rebuild",
+      "description": "rebuild KEY (rewrite a record): one document is folded again from the events. v2 has state put and del (crates/hgl-ai/src/cmd/state.rs) and rewrites its tables each round."
+    },
+    "item": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^doc\\.state\\.(task|pr|seat|host|unit)\\.[A-Za-z0-9_.=-]{1,160}$",
+          "description": "The document's key (common's item id)."
+        }
+      },
+      "required": [
+        "id"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The operator's reason (common's override.v1)."
+    },
+    "thread": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+    }
+  },
+  "required": [
+    "way",
+    "item",
+    "reason"
+  ]
+}

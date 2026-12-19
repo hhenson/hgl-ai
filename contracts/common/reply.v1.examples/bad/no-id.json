@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "01JFKC00000000000000000018",
+    "kind": "reply.rules.set",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "rules"
+  },
+  "body": {
+    "state": "accepted"
+  }
+}

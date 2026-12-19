@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "envelope.v1: the value of `env` in every message on the hub (contracts/README.md). The kit stamps it; the bridge stamps `seat` and `role`. From v2's `Event` and `Note` (crates/proto): `id`, `kind` and `v` are in both; `time` is `Event.at` and `Note.created_at`; `sender` is `Event.by` and `Note.sender`; `to` is `Note.recipient`; `about` holds `repo`, `issue` (`Note.issue`, `EventTask.issue`), `pr` and `head` (`Note.head`, `Event.commit`). The kit maps them. Each pattern is v2's check of that field.",
+  "type": "object",
+  "required": [
+    "id",
+    "kind",
+    "v",
+    "time",
+    "sender"
+  ],
+  "properties": {
+    "id": {
+      "description": "The message's id (v2 `Event::check`). A handler keys its work by it, and an id never names a second message.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "kind": {
+      "description": "The hub name without its version: `evt.builder.built`, `req.rules.set`, `reply.rules.set`, `note.assign`.",
+      "type": "string",
+      "pattern": "^((evt|req|reply)(\\.[a-z][a-z0-9_-]*){2,}|note\\.[a-z][a-z0-9_-]*)$"
+    },
+    "v": {
+      "description": "The major version of the body's contract.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "time": {
+      "description": "UTC, `YYYYMMDDTHHMMSSZ` (v2 `check_stamp`), by the sender's clock. It is for a person to read and orders nothing: order is the hub's.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "sender": {
+      "description": "The hub identity that published (v2 `check_publisher`). The hub checks it.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "about": {
+      "description": "What the message is about.",
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "description": "The issue.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr": {
+          "description": "The pull request.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "description": "The head commit.",
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "note": {
+          "description": "A `moved` note: the id of the note that it names.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "ask": {
+          "description": "A note: the id of the ask that it answers (a build, a test run, a debug, tests, a question).",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "step": {
+          "description": "A note: the id of the coordinator's decision that it carries out.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        }
+      }
+    },
+    "to": {
+      "description": "A note: the seat it is for.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "seat": {
+      "description": "A role's message: the seat it is from. The bridge stamps it.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "role": {
+      "description": "A role's message: the role of that seat. The bridge stamps it.",
+      "type": "string",
+      "pattern": "^[a-z][a-z-]{0,31}$"
+    },
+    "until": {
+      "description": "A request: the time until which its sender waits for the reply. A unit that takes the request later, before its first write for it, refuses it as late.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "reply": {
+      "description": "A request: the subject that its reply returns on. hgl-ai#2384 settles its form.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    }
+  }
+}

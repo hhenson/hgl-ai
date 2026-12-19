@@ -14,7 +14,8 @@ pub async fn run(
     fix: bool,
     watch: bool,
     local: bool,
-    landing: Option<String>,
+    // `--landing MODE`, with `--landing-candidate REPO` for a preflight before the switch.
+    landing: Option<(String, Option<String>)>,
     released: Option<String>,
 ) -> anyhow::Result<i32> {
     let sys = real_system(ctx)?;
@@ -44,8 +45,14 @@ pub async fn run(
     }
     let mut checks = if let Some(repo) = released.as_deref() {
         Box::pin(landing_handoff(&sys, &ctx.load_config()?, repo)).await
-    } else if let Some(mode) = landing.as_deref() {
-        Box::pin(doctor::lander::checks(&sys, &ctx.load_config()?, mode)).await
+    } else if let Some((mode, candidate)) = &landing {
+        Box::pin(doctor::lander::checks(
+            &sys,
+            &ctx.load_config()?,
+            mode,
+            candidate.as_deref(),
+        ))
+        .await
     } else if podman {
         doctor::podman_checks(&sys)
     } else if local {

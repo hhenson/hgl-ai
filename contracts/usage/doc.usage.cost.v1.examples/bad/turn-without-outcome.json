@@ -1,0 +1,38 @@
+{
+  "repo": "hgl-ai",
+  "pr": 2410,
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2385
+  },
+  "turns": [
+    {
+      "id": "20261218T163400Z-impl-1-115922",
+      "seat": "impl-1",
+      "role": "implementor",
+      "runtime": "claude",
+      "family": "claude",
+      "model": "model-a",
+      "account": "0a1b2c3d4e5f",
+      "provider": "claude",
+      "started_at": "20261218T163400Z",
+      "ended_at": "20261218T164900Z",
+      "duration_ms": 900000,
+      "input_tokens": 1800000,
+      "output_tokens": 95000
+    },
+    {
+      "id": "20261218T190000Z-rev-1-116200",
+      "seat": "rev-1",
+      "role": "reviewer",
+      "outcome": "clean",
+      "input_tokens": null,
+      "output_tokens": null
+    }
+  ],
+  "review_rounds": 1,
+  "folded": {
+    "place": 88800,
+    "id": "roles-run-rev-1-2410-1"
+  }
+}

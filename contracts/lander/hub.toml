@@ -1,0 +1,11 @@
+# The lander's rights on the hub (contracts/README.md, "Rights follow the names"),
+# read as file.hub.v1. It publishes evt.lander.> and writes doc.lander.>.
+# contracts/common/hub.toml names the senders of req.lander.health and .override.
+unit = "lander"
+identity = "lander"
+
+# Page 3, "Who may ask what".
+[[request]]
+name = "req.lander.land"
+senders = ["coordinator", "console", "slack", "operator"]
+note = "console, slack and the operator at the owner's word; every one goes through the same gate"

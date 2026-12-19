@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "stall-scheduler-stale-17",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "scheduler_stale",
+    "instance": "hub-1:4242",
+    "lease": 17,
+    "last_heartbeat": "20261218T165500Z",
+    "since": "20261218T165500Z",
+    "limit": {
+      "name": "queued_build",
+      "seconds": 120
+    }
+  }
+}

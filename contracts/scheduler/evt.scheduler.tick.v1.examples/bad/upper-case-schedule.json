@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "tick-BadName-1796115600123456789-g1-3516",
+    "kind": "evt.scheduler.tick",
+    "v": 1,
+    "time": "20261218T170001Z",
+    "sender": "scheduler"
+  },
+  "body": {
+    "schedule": "BadName",
+    "seq": 3516,
+    "due": "20261218T170000Z",
+    "not_after": "20261218T170501Z"
+  }
+}

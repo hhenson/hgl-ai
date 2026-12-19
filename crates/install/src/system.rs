@@ -31,14 +31,11 @@ fn lander_installed(sys: &dyn System) -> bool {
     sys.env().os == Os::Linux && sys.exists(Path::new(&lander_unit_path()))
 }
 
-// Separate from specs(): the hub account must neither read landing.toml nor
-// start the lander on install. Like the helper, use [hub] token_file there.
-fn install_lander(root: &mut Root<'_>) -> Result<()> {
-    let user = &root.sys.env().install.lander_user;
-    if root.sys.env().os != Os::Linux || user.is_empty() {
-        return Ok(());
-    }
-    let unit = format!(
+/// The lander's system unit for the install profile's `lander_user`: what a system
+/// install writes, and what the one-session hub bootstrap installs
+/// (`server install --print-lander-unit`, packaging/hub-deploy/bootstrap.sh).
+pub fn lander_unit(user: &str) -> String {
+    format!(
         "[Unit]\n\
          Description=hgl-ai Land ask service\n\
          After=network-online.target hgl-ai-hub.service\n\
@@ -54,7 +51,17 @@ fn install_lander(root: &mut Root<'_>) -> Result<()> {
          RestartSec=10\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
-    );
+    )
+}
+
+// Separate from specs(): the hub account must neither read landing.toml nor
+// start the lander on install. Like the helper, use [hub] token_file there.
+fn install_lander(root: &mut Root<'_>) -> Result<()> {
+    let user = &root.sys.env().install.lander_user;
+    if root.sys.env().os != Os::Linux || user.is_empty() {
+        return Ok(());
+    }
+    let unit = lander_unit(user);
     // The root step checks for the restricted config at application time.
     // Link a complete file without replacing even a concurrently added unit.
     let publish = r#"test -f "$1" || exit 0

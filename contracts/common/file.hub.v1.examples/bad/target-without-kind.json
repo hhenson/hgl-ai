@@ -1,0 +1,11 @@
+{
+  "unit": "bridge",
+  "access": [
+    {
+      "target": {
+        "subject": "note.>"
+      },
+      "access": "w"
+    }
+  ]
+}

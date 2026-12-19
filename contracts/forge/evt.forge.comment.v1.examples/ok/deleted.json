@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "comment-8293a4b5c6d7e8f90a1b2c3d",
+    "kind": "evt.forge.comment",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410
+    }
+  },
+  "body": {
+    "kind": "comment-deleted",
+    "number": 2410,
+    "comment": 902
+  }
+}

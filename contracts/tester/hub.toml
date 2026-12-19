@@ -1,0 +1,26 @@
+# The tester's rights on the hub, read as file.hub.v1 (contracts/README.md, "Rights
+# follow the names"). It publishes evt.tester.> and writes doc.tester.>.
+unit = "tester"
+identity = "tester"
+
+# The exception: the `test` note to the seat that asked.
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"
+
+# Who may send each req.tester.<name> (page 3, "Who may ask what"). `bridge` is each
+# work host's bridge, for the roles of its seats.
+[[request]]
+name = "req.tester.run"
+senders = ["bridge", "deploy", "operator"]
+note = "deploy for a rehearsal"
+
+[[request]]
+name = "req.tester.again"
+senders = ["coordinator", "deploy", "bridge", "operator"]
+roles = ["controller"]
+note = "the coordinator by rule; deploy for a run it waits for"
+
+[[request]]
+name = "req.tester.log"
+senders = ["bridge", "operator"]

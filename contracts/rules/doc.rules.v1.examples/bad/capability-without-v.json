@@ -1,0 +1,10 @@
+{
+  "caps": {
+    "impl-1.implementor": {
+      "seat": "impl-1",
+      "role": "implementor",
+      "complexity": "complex",
+      "risk": "any"
+    }
+  }
+}

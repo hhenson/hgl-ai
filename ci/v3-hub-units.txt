@@ -1,0 +1,18 @@
+# The v3 units that run on the hub host only (design/v3/2-architecture.md, "The units").
+# `sh ci/v3-gate.sh --hub` (the `v3-hub` step, Linux) gates these; the `v3` step gates
+# every other unit on Linux and macOS. A unit's own change cannot edit this file: the
+# gate refuses a change that touches a unit and any path outside it (hgl-ai#2382).
+# It stands in for the root-owned landing rows until v3's lander reads them.
+rules
+state
+coordinator
+lander
+forge
+scheduler
+watcher
+usage
+owner
+notifier
+console
+slack
+release

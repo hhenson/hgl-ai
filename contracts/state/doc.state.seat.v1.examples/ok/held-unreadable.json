@@ -1,0 +1,24 @@
+{
+  "seat": "impl-2",
+  "role": "implementor",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "model-a",
+  "held": {
+    "reason": "the dispatch hold could not be read: the rules document is away",
+    "queued": 2
+  },
+  "state": "held",
+  "activity": {
+    "observed_since": "20261218T100000Z",
+    "last_turn_ended_at": "20261218T155900Z"
+  },
+  "waits": {
+    "on": "hold",
+    "since": "20261218T160000Z"
+  },
+  "folded": {
+    "place": 88014,
+    "id": "bridge-seat-impl-2-13"
+  }
+}

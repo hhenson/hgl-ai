@@ -1,0 +1,10 @@
+{
+  "name": "tree",
+  "job": "Keeps trees.",
+  "platforms": [
+    "linux-x86_64"
+  ],
+  "provides": [
+    "cmd.tree.list"
+  ]
+}

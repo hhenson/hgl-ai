@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "stall-queued-20261218-164830-8a0f32",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "watcher"
+  },
+  "body": {
+    "kind": "slow",
+    "builder": "builder-b1",
+    "build_id": "20261218-164830-8a0f32",
+    "elapsed_secs": 1200,
+    "since": "20261218T164830Z",
+    "limit": {
+      "name": "queued_build",
+      "seconds": 900
+    }
+  }
+}

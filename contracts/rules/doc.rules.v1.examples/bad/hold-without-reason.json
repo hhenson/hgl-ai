@@ -1,0 +1,12 @@
+{
+  "dispatch_hold": {
+    "next": 1,
+    "holds": [
+      {
+        "id": 0,
+        "by": "seat-ctl",
+        "at": "20261218T160000Z"
+      }
+    ]
+  }
+}

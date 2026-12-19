@@ -1,0 +1,38 @@
+{
+  "unit": "forge",
+  "overrides": [
+    {
+      "request": "ov-20261218-010",
+      "way": "skip",
+      "item": {
+        "id": "merged-5bd2d98148f97c5a4ad2db72"
+      },
+      "outcome": "done",
+      "by": "operator",
+      "reason": "the forge refuses the comment",
+      "place": {
+        "stream": "EVT",
+        "seq": 88500
+      },
+      "time": "20261218T210000Z"
+    }
+  ],
+  "aside": [
+    {
+      "message": "merged-5bd2d98148f97c5a4ad2db72",
+      "place": {
+        "stream": "EVT",
+        "seq": 87001
+      },
+      "since": {
+        "stream": "EVT",
+        "seq": 88500
+      },
+      "skip": "ov-20261218-010"
+    }
+  ],
+  "folded": {
+    "place": 88500,
+    "id": "forge-override-ov-20261218-010"
+  }
+}

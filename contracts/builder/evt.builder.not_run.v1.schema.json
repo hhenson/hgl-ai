@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required.",
+  "$ref": "summary.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "purpose": {
+      "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "test": {
+      "description": "Added (card): the tests that the request asked (`req.builder.run` `test`), carried on; nothing was built, so none follow.",
+      "type": "object",
+      "properties": {
+        "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},
+        "steps": {
+          "description": "Named steps of `tests.toml`, or the role's own tests that a custom build packed.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+        },
+        "times": {
+          "description": "How many times each is run; 1 where absent.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      }
+    },
+    "version": {
+      "description": "Added (card): an artifact or a release build: the unit's version, the commit of `main` that last changed it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "packed": {
+      "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "platform": {"enum": ["linux", "macos", "windows"]},
+          "arch": {"enum": ["x86_64", "aarch64"]},
+          "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+        },
+        "required": ["unit", "build"]
+      }
+    },
+    "without": {
+      "description": "Added (card, `without`): the step left out. The result is marked and is no proof.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    },
+    "for": {
+      "description": "Added (card): a custom build, the build whose artifacts the tests are compiled against. It goes to the builder that made that build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "status": {
+      "description": "v2 `BuildStatus`, narrowed: `not-run`, or `stopped` (ended under it).",
+      "enum": ["not-run", "stopped"]
+    },
+    "reason": {"description": "Why, one line (v2 `reason`).", "type": "string", "minLength": 1},
+    "replaces": {
+      "description": "Added: the build whose work a fresh build that was not run was to replace.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    }
+  },
+  "required": ["reason", "purpose", "unit"],
+  "oneOf": [
+    {
+      "description": "No builder can build the platform asked: `platform` and `arch` are the platform asked, not a host's.",
+      "properties": {"not_run_cause": {"const": "no-builder"}},
+      "required": ["not_run_cause", "arch"]
+    },
+    {"properties": {"not_run_cause": {"enum": ["invalid-request", "ended", null]}}}
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.keeper.count.v1: the body of `req.keeper.count`. A kit fixture.",
+  "type": "object",
+  "required": [
+    "n"
+  ],
+  "properties": {
+    "n": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

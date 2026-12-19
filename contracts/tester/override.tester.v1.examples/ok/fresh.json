@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000076",
+    "kind": "req.tester.override",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.76"
+  },
+  "body": {
+    "way": "fresh",
+    "item": {"id": "20261218-172233-9c04ee"},
+    "reason": "the test host lost its disk mid-run",
+    "thread": "owner-118"
+  }
+}

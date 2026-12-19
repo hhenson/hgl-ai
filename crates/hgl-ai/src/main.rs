@@ -100,6 +100,9 @@ enum Command {
         /// Check for a landing lease or recovery work before switching runners.
         #[arg(long, value_name = "REPO", value_parser = cmd::repo_arg, conflicts_with_all = ["local", "builder_runtime", "fix"])]
         landing_released: Option<String>,
+        /// With `--landing preflight`: check REPO as its switch would serve it, before the switch.
+        #[arg(long, value_name = "REPO", value_parser = cmd::repo_arg, requires = "landing")]
+        landing_candidate: Option<String>,
         /// Check readiness here, omitting remote builders and release preflight.
         #[arg(long, conflicts_with_all = ["builder_runtime", "fix"])]
         local: bool,
@@ -484,6 +487,7 @@ fn dispatch(
         Command::Doctor {
             landing,
             landing_released,
+            landing_candidate,
             local,
             builder_runtime,
             fix,
@@ -494,7 +498,7 @@ fn dispatch(
             fix,
             watch,
             local,
-            landing,
+            landing.map(|mode| (mode, landing_candidate)),
             landing_released,
         )),
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),

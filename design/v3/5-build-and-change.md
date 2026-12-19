@@ -25,11 +25,16 @@ name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.drain.v1",
-             "bridge.run.v1", "bridge.override.v1"]
-consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
-             "usage.account.v1", "scheduler.tick.v1"]
+             "bridge.note.v1", "bridge.run.v1", "bridge.bind.v1", "bridge.handoff.v1",
+             "bridge.bundle.v1", "bridge.override.v1"]
+consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "seat.usage.v1",
+             "seat.handover.v1", "tree.command.v1", "rules.document.v1",
+             "usage.account.v1", "state.thread.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
 ```
+
+The names stand for the contracts of the [bridge card](3-contracts.md#bridge). Their
+spelling is settled with the contracts (hgl-ai#2386).
 
 ## How a unit builds alone
 
@@ -58,18 +63,27 @@ tree and keeps its build cache, and building and testing are two jobs.
    build for a gate, a release or an artifact is of a commit, on a builder of each
    platform asked.
 2. **The task's tree is the build tree.** A task has one tree on a host. The agent works
-   in it and the builder builds in it, so the code is checked out once. On a host where
-   no seat has the task, the builder's builds of it run in one tree as well. The trees of
+   in it, a reviewer reads it in its turn and the builder builds in it, so the code is
+   checked out once. Every turn ends with a commit and a push by the role, so the tree
+   is clean at a pushed head between turns, and a build is of a commit that the forge
+   holds (the owner, 2026-12-19, hgl-ai#2445). On a host where
+   the task is not worked, the builder's builds of it run in one tree as well. The trees of
    a repository on a host share their git objects. The owner agreed one tree for each
    task on a host on 2026-12-18, for the fleet as it runs today. A later deployment on
    Kubernetes may place trees differently, and that is not designed here.
 3. **The tree keeps its build output.** From one build to the next the compiler builds
-   only what changed. The output goes with the tree, when the task lands or closes.
-4. **A copy for what must not disturb the tree.** A review, a debug and a test that
-   changes code each get a copy. So does a gate's merge on the host where the task is
-   worked, and only when the work of the `ready` build cannot answer the gate. A copy
-   that is built starts from the tree's build output. Where the file system can share
-   files, it costs only what it changes.
+   only what changed. The output goes with the tree, when the task lands or closes. So
+   does everything else that the task leaves on a host, such as its test output and its
+   logs: all of it is in one place, named by the task, and is cleared with the task (the
+   owner, 2026-12-19, hgl-ai#2445). The [tree](3-contracts.md#tree) card has the place.
+4. **A tree apart for what must not disturb the tree.** A debug and a test that changes
+   code each have a tree of their own in the task's place, with build output of its
+   own: `<repo>#N-debug` and `<repo>#N-test` (the owner, 2026-12-19). They are cleared
+   with the task. A reviewer needs none: it reads the task's tree, clean at the exact
+   pushed head. A gate's merge has one, `<repo>#N-gate`, on the host where the task is
+   worked, and only when the work of the `ready` build cannot answer the gate. Such a
+   tree starts from the build output of the task's tree. Where the file system can
+   share files, it costs only what it changes.
 5. **The builder's job is over when the code builds.** It compiles the unit, its test
    programs and its packages, and packs them as the build's artifacts. Checks, format
    and lint read the source and run nothing, so they are steps of the build recipe.
@@ -185,6 +199,8 @@ the change that adds the record still builds the package.
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
+- a contract that holds state of a task or of a worker names its level, the task's or
+  the model's;
 - the unit's `consumes` and `provides` name contracts that exist;
 - each platform that the unit's `unit.toml` names, or that the release list carries the
   unit on, is built by its recipe or recorded there as left out. A recipe that builds
@@ -194,7 +210,9 @@ the change that adds the record still builds the package.
   that builds x86_64 Linux for the GNU library does not cover the musl target that the
   release publishes;
 - each package of the release list is built by the release unit's recipe, the way the
-  release builds it, or recorded there as left out. Nothing is left out by omission.
+  release builds it, or recorded there as left out. Nothing is left out by omission;
+- a context layer that the change touches is under the cap that its file states, and
+  each of its lines names the record that it rests on.
 
 ## The change unit
 
@@ -253,7 +271,7 @@ line, and a change to `proto` alone selects 47 of the 74 gate steps on Linux.
 | The gate | Finds the unit from the changed paths. Builds it by its build recipe and tests it by its release test recipe, on each platform of its gate. States each result for the head and `main` in hand; uses the work of an earlier build or test run only when all that it reads is the same. |
 | The builder | Builds in the task's tree, which keeps its build output. A compile cache for third-party packages, shared across units and keyed by a build fingerprint. Artifacts for each build. A landed unit's are kept by version and by build. |
 | The tester | Runs on a build's artifacts and does not need the source. It has resources of its own. Release testing by the unit's recipe. Custom testing on request. |
-| The task's tree | One for a task on a host, for work and for the role's builds. A copy for a review, a debug, a test that changes code or a gate's merge. |
+| The task's tree | One for a task on a host, for work, for review and for the role's builds, taken in turn and clean at a pushed head between turns. A tree apart for a debug, for a test that changes code and for a gate's merge. |
 | Tests | No test of one unit starts another unit. Fakes come from the contract examples, not from another unit's code. |
 | Review | A reviewer reads one unit's diff against its contracts. |
 | Deploy | Rolls one unit. Keeps the version before. Runs the rehearsal first. Knows what each installed and kept version consumes. |

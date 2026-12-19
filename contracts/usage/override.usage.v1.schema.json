@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "override.usage: the body of req.usage.override for the way on usage's card. skip and unskip are every service's, in common's override.v1.",
+  "properties": {
+    "way": {
+      "const": "rewrite",
+      "description": "rewrite ACCOUNT (rewrite a record): what is left and the reset time are set as the operator gives them, marked as the operator's. v2 can only forget a record (usage_forget) or label an account (usage_label), which stay usage's own commands."
+    },
+    "item": {
+      "type": "object",
+      "description": "The account: its runtime, and its fingerprint as common's item id.",
+      "properties": {
+        "runtime": {
+          "type": "string",
+          "enum": [
+            "claude",
+            "codex",
+            "agy",
+            "kimi"
+          ],
+          "description": "v2's Runtime."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "v2's 12-hex fingerprint of the runtime's account id (common's item id)."
+        }
+      },
+      "required": [
+        "runtime",
+        "id"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The operator's reason (common's override.v1)."
+    },
+    "thread": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The thread of the owner's direction, where there is one (common's override.v1)."
+    },
+    "value": {
+      "type": "object",
+      "description": "The rewrite's new value (common's override.v1 value): what is left and the reset time, marked as the operator's.",
+      "properties": {
+        "buckets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": "string",
+                "minLength": 1
+              },
+              "window": {
+                "type": "string",
+                "description": "v2's window name, unchecked: 5h, week or <minutes>m from the vendors that have them, month (crates/usage/src/kimi.rs) and the free names that agy_window makes of a vendor's label (crates/usage/src/parse.rs)."
+              },
+              "used_pct": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "Percent used; what is left is 100 less this. v2's parsers clamp it to 0..100 (crates/usage/src/parse.rs pct, kimi.rs)."
+              },
+              "resets_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              }
+            },
+            "required": [
+              "scope",
+              "window",
+              "used_pct",
+              "resets_at"
+            ]
+          },
+          "description": "v2's UsageBucket, each with its reset time, until which it holds: doc.usage.account's operator.windows names each with that time as its until."
+        }
+      },
+      "required": [
+        "buckets"
+      ]
+    }
+  },
+  "required": [
+    "item",
+    "reason",
+    "value",
+    "way"
+  ]
+}
