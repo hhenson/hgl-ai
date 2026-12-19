@@ -1584,6 +1584,7 @@ async fn run_job(
     lane: &Arc<Lane>,
     settings: &Settings,
     job: &BuildJob,
+    sender: &Seat,
     cancel: &Cancel,
     budget: &StopBudget,
     seq: u64,
@@ -1791,6 +1792,7 @@ async fn run_job(
         lane,
         settings,
         job,
+        sender,
         &execution,
         cancel,
         budget,
@@ -1845,6 +1847,7 @@ async fn execute_job(
     lane: &Arc<Lane>,
     settings: &Settings,
     job: &BuildJob,
+    sender: &Seat,
     cancel: &Cancel,
     shutdown: &Cancel,
     budget: &StopBudget,
@@ -1855,6 +1858,23 @@ async fn execute_job(
     submission: &mut Submission,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
+    if job.is_bare_pull_request() {
+        match sender_is_seat(bus, sender).await {
+            Ok(true) => {
+                if let Some(why) = job.refused_without_base(sender, true) {
+                    return Some(driver::not_run(s0, why));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    "reading the hosts for the sender of {}: {e}; retrying",
+                    job.id
+                );
+                return None;
+            }
+        }
+    }
     // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
     if job.worktree && (job.verdict.is_some() || job.full) {
         return Some(driver::not_run(s0, "a worktree build gives no verdict"));
@@ -3260,6 +3280,17 @@ fn stop_at_deadline(mut s: Summary) -> Summary {
 
 /// A gate build only on a builder of the platform its verdict names: no builder speaks
 /// for another platform.
+/// Whether `sender` is a seat that a bridge advertises, other than the controller's
+/// (hgl-ai#2471): the hub's host records name each seat and its role. The controller, an
+/// operator's host and anything unadvertised are not, and their jobs run as asked.
+async fn sender_is_seat(bus: &Bus, sender: &Seat) -> Result<bool, hgl_ai_bus::BusError> {
+    Ok(bus.hosts().await?.iter().any(|h| {
+        h.seats
+            .iter()
+            .any(|s| &s.seat == sender && s.role != hgl_ai_proto::Role::Controller)
+    }))
+}
+
 fn check_verdict(lane: &Lane, job: &BuildJob) -> Result<(), String> {
     let Some(v) = &job.verdict else {
         return Ok(());

@@ -1192,6 +1192,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
     cancelling obsolete queued jobs and listing superseded running ones.
     An explicit check of a held PR still honors its supplied head pin.
+  - **A seat's gate** (hgl-ai#2471). A seat holds no forge credential, and on a Seatbelt
+    host (`role-seat.sb`) cannot read one. `build gate REPO PR` in a seat, other than the
+    controller's, asks the coordinator (`gh coord run`), which reads the forge with its
+    own credential, starts the builds as above and answers with the same lines. The
+    request has v3's shape (`req.coordinator.gate`): `HGL_STATE/gate.ask.<seat>.<id>`
+    with the asker's id, answered once on `gate.ans.<seat>.<id>`, which only the
+    coordinator may write; the seat deletes its ask after reading, and a look sweeps what
+    is left after an hour. A seat gives up after 5 min with no answer (the builds go on).
+    `--ahead` is the controller's. `doctor` on a macOS host with seats warns of each
+    forge token file a seat cannot read (a path check, not a sandbox probe).
+  - **No base, no seat build** (hgl-ai#2471). A builder refuses a pull-request build from a
+    seat that carries no base, none of `--steps`, no verdict and no worktree: nothing
+    would be compared, so every step would run (about 23 min for a change in `kit/`). It
+    answers `not-run` naming `build gate`; `hgl-ai build run` refuses it before sending.
+    The seat's PR build with a base the hub resolves is not built yet: until then a seat
+    asks `build gate`.
   - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
     projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
