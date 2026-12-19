@@ -1,6 +1,6 @@
 //! Dispatch, from routing/cap.rs. A revision of one private document fences
 //! admission across tasks. Write the reservation before asking, then keep
-//! the same step, request and note ids through redelivery.
+//! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
     Binding, Complexity, Pool, Request, Rules, Snapshot, Task, Work, Worker,
     events::{Fact, Step, fact},
@@ -43,8 +43,7 @@ struct Journal {
     open: Vec<(Task, Work)>,
     // Until the bridge document is visible, keep the binding that was asked.
     reservations: Vec<(Worker, Binding)>,
-    pending: Option<Step>,
-    through: u64,
+    pending: BTreeMap<u64, Step>,
 }
 
 impl Journal {
@@ -104,8 +103,11 @@ impl Dispatch {
         hub: &dyn Hub,
         journal: &mut Journal,
         revision: Revision,
-    ) -> Result<Revision> {
-        let step = journal.pending.as_ref().context("missing step")?;
+        trigger: u64,
+    ) -> Result<Handled> {
+        // Commit the removal only on a definite outcome. A timeout can
+        // still mean the bridge wrote the binding.
+        let step = journal.pending.remove(&trigger).context("missing step")?;
         let decision = step.decision_event();
         let published = hub.fetch(&step.id()).await?;
         if let Some(m) = &published {
@@ -116,7 +118,7 @@ impl Dispatch {
                     && m.body == decision.body,
                 "decision id already used"
             );
-        } else if step.choice.is_ok() {
+        } else if let Ok(pick) = &step.choice {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
             let request = step.bind();
             let id = request.id.clone().unwrap();
@@ -124,11 +126,20 @@ impl Dispatch {
                 bail!("binding unanswered")
             };
             let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
-            ensure!(
-                id == reply_id && reply.state == State::Done,
-                "bind not done: {:?}",
-                reply.reason
-            );
+            ensure!(id == reply_id, "bind reply id mismatch");
+            match reply.state {
+                State::Done => (),
+                State::Accepted => bail!("bind not complete"),
+                State::Refused => {
+                    journal
+                        .reservations
+                        .retain(|(w, b)| w != &step.worker || b != &pick.binding);
+                    journal.save(hub, Some(revision)).await?;
+                    return Ok(Handled::Refused(
+                        reply.reason.unwrap_or_else(|| "bind refused".into()),
+                    ));
+                }
+            }
         }
         if published.is_none() {
             hub.publish(decision).await?;
@@ -136,9 +147,8 @@ impl Dispatch {
         if step.choice.is_ok() {
             self.notes.send(hub, &step.worker, step.note()).await?;
         }
-        journal.through = step.trigger;
-        journal.pending = None;
-        journal.save(hub, Some(revision)).await
+        journal.save(hub, Some(revision)).await?;
+        Ok(Handled::Done)
     }
 
     async fn recommend(
@@ -224,15 +234,15 @@ impl Dispatch {
         }))
     }
 
-    async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<()> {
-        let (mut journal, mut revision) = Journal::load(hub).await?;
-        if journal.pending.is_some() {
-            revision = Some(self.finish(hub, &mut journal, revision.unwrap()).await?);
-        }
-        // Label changes are ordered. A late unskipped writer or completion
-        // still contributes its fact, even after a newer assignment.
-        if matches!(fact, Fact::Labelled(..)) && m.place.seq <= journal.through {
-            return Ok(());
+    async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        let (mut journal, revision) = Journal::load(hub).await?;
+        let trigger = m.place.seq;
+        // A skipped bind still reserves room. Only its own redelivery
+        // retries it, so unrelated tasks and completions can proceed.
+        if journal.pending.contains_key(&trigger) {
+            return self
+                .finish(hub, &mut journal, revision.unwrap(), trigger)
+                .await;
         }
         let mut snapshot = Snapshot {
             tasks: journal.open.into_iter().collect(),
@@ -241,7 +251,10 @@ impl Dispatch {
         };
         match fact {
             Fact::Turn => snapshot.record_turn(&m.body)?,
-            Fact::Closed(task) => snapshot.tasks.entry(task).or_default().ended = true,
+            Fact::Closed(task) => {
+                journal.pending.retain(|_, step| step.worker.task != task);
+                snapshot.tasks.entry(task).or_default().ended = true;
+            }
             Fact::Done(w, ask) => {
                 if let Some(asks) = snapshot
                     .tasks
@@ -251,27 +264,31 @@ impl Dispatch {
                     asks.remove(&ask);
                 }
             }
-            Fact::Labelled(t, Some(class)) => {
-                snapshot.tasks.entry(t.clone()).or_default().class = Some(class);
-                journal.pending = self
-                    .ready(hub, t, class, m.place.seq, &mut snapshot)
-                    .await?;
+            Fact::Labelled(t, class) => {
+                let work = snapshot.tasks.entry(t.clone()).or_default();
+                if work.ended || trigger <= work.labels_at {
+                    return Ok(Handled::Done);
+                }
+                work.labels_at = trigger;
+                work.class = class;
+                if let Some(class) = class
+                    && let Some(step) = self.ready(hub, t, class, trigger, &mut snapshot).await?
+                {
+                    journal.pending.insert(trigger, step);
+                }
             }
-            Fact::Labelled(_, None) | Fact::Other => return Ok(()),
+            Fact::Other => return Ok(Handled::Done),
         }
         snapshot
             .pending
             .retain(|w, _| !snapshot.tasks.get(&w.task).is_some_and(|work| work.ended));
         journal.reservations = snapshot.pending.into_iter().collect();
         journal.open = snapshot.tasks.into_iter().collect();
-        if journal.pending.is_none() && m.env.kind == "evt.forge.issue" {
-            journal.through = journal.through.max(m.place.seq);
-        }
         let revision = journal.save(hub, revision).await?;
-        if journal.pending.is_some() {
-            self.finish(hub, &mut journal, revision).await?;
+        if journal.pending.contains_key(&trigger) {
+            return self.finish(hub, &mut journal, revision, trigger).await;
         }
-        Ok(())
+        Ok(Handled::Done)
     }
 }
 
@@ -302,7 +319,7 @@ impl Unit for Dispatch {
             Err(e) => return Handled::Refused(e.to_string()),
         };
         match self.handle_fact(ctx.hub.as_ref(), m, fact).await {
-            Ok(()) => Handled::Done,
+            Ok(outcome) => outcome,
             Err(e) => Handled::Stuck(e.to_string()),
         }
     }

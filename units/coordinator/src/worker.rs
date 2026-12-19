@@ -177,13 +177,7 @@ impl Pool<'_> {
     fn writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
         let work = self.snapshot.tasks.get(task);
         let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
-        let implementation = task.worker("impl");
-        let author = self
-            .snapshot
-            .pending
-            .get(&implementation)
-            .or_else(|| self.snapshot.workers.get(&implementation)?.current.as_ref());
-        if let Some(binding) = author {
+        if let Some(binding) = self.snapshot.binding(&task.worker("impl")) {
             writers.insert(
                 self.family(
                     binding
@@ -289,19 +283,21 @@ impl Pool<'_> {
                         {
                             return Err("worker already bound elsewhere".into());
                         }
-                        if request == Request::Failover && old.account.as_ref() == Some(login) {
-                            return Err("spent binding".into());
+                        if request == Request::Failover {
+                            if old.account.as_ref() == Some(login) {
+                                return Err("spent binding".into());
+                            }
+                            let runtime = old
+                                .account
+                                .as_ref()
+                                .and_then(|a| self.rules.accounts.get(a))
+                                .map(|a| &a.runtime);
+                            continuity = if runtime != Some(&account.runtime) {
+                                2
+                            } else {
+                                u8::from(old.model.as_ref() != Some(model))
+                            };
                         }
-                        let runtime = old
-                            .account
-                            .as_ref()
-                            .and_then(|a| self.rules.accounts.get(a))
-                            .map(|a| &a.runtime);
-                        continuity = if runtime != Some(&account.runtime) {
-                            2
-                        } else {
-                            u8::from(old.model.as_ref() != Some(model))
-                        };
                     }
                     if account.workers.is_some_and(|n| counts.account(login) >= n) {
                         return Err("account limit".into());
@@ -390,16 +386,24 @@ impl Pool<'_> {
         if s.pending.contains_key(w) {
             return Err("binding pending".into());
         }
+        if request == Request::Bind && w.helper() && s.ask_open(w) {
+            return Err("earlier ask open".into());
+        }
         let mut active = s.in_hand();
         if w.role == "impl" && request == Request::Bind {
             self.check_admission(&w.task, &active)?;
             active.insert(w.task.clone());
         }
         let counts = self.counts(w);
-        let writers = if w.role == "pin" {
-            BTreeSet::new()
-        } else {
-            self.writers(&w.task)?
+        let writers = match w.role.as_str() {
+            "pin" => BTreeSet::new(),
+            // Replace the prospective author. Actual writers survive a rebind.
+            "impl" => s
+                .tasks
+                .get(&w.task)
+                .map(|work| work.writers.clone())
+                .unwrap_or_default(),
+            _ => self.writers(&w.task)?,
         };
         let eligible = self.pick(w, class, request, &counts, &writers, host)?;
         let mut refusal = String::new();
@@ -464,11 +468,7 @@ impl Pool<'_> {
                 .collect();
             for role in roles {
                 let w = t.worker(role);
-                let current = s
-                    .pending
-                    .get(&w)
-                    .or_else(|| s.workers.get(&w)?.current.as_ref());
-                if let Some(b) = current {
+                if let Some(b) = s.binding(&w) {
                     let model = b.model.as_deref().ok_or("missing review model")?;
                     if writers.contains(self.family(model)?) {
                         return Err(format!("{role}: {model} no longer independent"));

@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message,
     clock::parse_stamp,
-    hub::{is_head, is_id, is_repo, is_seat, is_sender},
+    hub::{is_head, is_id, is_repo, is_seat, is_sender, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -150,15 +150,16 @@ fn landed(b: &Value, about: &About) -> Result<()> {
 
 pub(crate) fn fact(m: &Message) -> Result<Fact> {
     let b = &m.body;
-    let about = m.env.about.as_ref().context("missing about")?;
+    let about = || m.env.about.as_ref().context("missing about");
     let task = |n: Option<u64>| -> Result<Task> {
         Ok(Task {
-            repo: about.repo.clone().context("missing repository")?,
+            repo: about()?.repo.clone().context("missing repository")?,
             issue: n.filter(|n| *n > 0).context("missing issue")?,
         })
     };
     match (m.env.kind.as_str(), m.env.v) {
         ("evt.lander.landed", 1) => {
+            let about = about()?;
             landed(b, about)?;
             match about.issue {
                 Some(issue) => Ok(Fact::Closed(task(Some(issue))?)),
@@ -208,6 +209,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             if b.get("for").is_none() && b.get("ask").is_none() {
                 return Ok(Fact::Other);
             }
+            let about = about()?;
             let ask = b["ask"]
                 .as_str()
                 .filter(|id| is_id(id) && about.ask.as_deref() == Some(*id))
@@ -251,7 +253,7 @@ impl Step {
         let mut body = self.binding();
         body["step"] = json!(self.id());
         Draft::new("req.bridge.bind", body)
-            .id(format!("bind-{}", self.trigger))
+            .id(new_id())
             .about(About {
                 step: Some(self.id()),
                 ..self.about()

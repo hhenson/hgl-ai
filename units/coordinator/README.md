@@ -16,8 +16,9 @@ worker. Admission matches those workers against both limits together.
 An issue label change supplies the class. State supplies queue membership
 and open pull requests. Bridge documents and the coordinator's pending
 reservations supply the counts. The private `doc.coordinator.pool` revision
-serializes admission. Redelivery finishes the saved bind, decision and note
-under the original ids.
+serializes admission. Each retry uses a fresh bind request ID for the same
+step. An unanswered bind keeps its reservation until resolved or the task
+ends. A refusal releases it. Decision and note IDs survive redelivery.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory. The player supplies a worker inbox after checking its parts against

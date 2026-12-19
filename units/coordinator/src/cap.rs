@@ -24,6 +24,8 @@ pub struct Work {
     // A control seat only takes a task slot by an explicit assignment.
     pub control: Option<String>,
     pub class: Option<Complexity>,
+    #[serde(default)]
+    pub labels_at: u64,
     pub writers: BTreeSet<String>,
     pub asks: BTreeMap<String, BTreeSet<String>>,
     pub ended: bool,
@@ -44,6 +46,8 @@ struct Entry {
     binding: Binding,
     #[serde(default)]
     void: bool,
+    #[serde(default)]
+    wrote: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,17 +72,39 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn seat(&mut self, doc: serde_json::Value) -> anyhow::Result<()> {
-        if doc["seat"]["kind"] != "worker" {
-            return Ok(());
-        }
-        let worker: Worker = serde_json::from_value(doc["seat"].clone())?;
+        let parts = doc["seat"].clone();
         let seat: Seat = serde_json::from_value(doc)?;
         let mut history = History {
             cleared: seat.cleared,
             last_number: seat.voided.into_iter().max().unwrap_or_default(),
             ..History::default()
         };
-        for entry in seat.bindings.unwrap_or_default() {
+        for turn in seat.turns {
+            self.record_turn(&turn["body"])?;
+            if let Some(host) = turn["owed"]["host"].as_str()
+                && turn["owed"].get("done").is_none()
+            {
+                history.owed = Some(host.into());
+            }
+        }
+        // A topic can carry writers from v2 just like a worker. Neither
+        // a topic nor a control seat is itself a bound worker.
+        let bindings = seat.bindings.unwrap_or_default();
+        for entry in &bindings {
+            if !entry.wrote.is_empty() {
+                let task: Task = serde_json::from_value(parts.clone())?;
+                self.tasks
+                    .entry(task)
+                    .or_default()
+                    .writers
+                    .extend(entry.wrote.iter().cloned());
+            }
+        }
+        if parts["kind"] != "worker" {
+            return Ok(());
+        }
+        let worker: Worker = serde_json::from_value(parts)?;
+        for entry in bindings {
             let b = entry.binding;
             history.last_number = history.last_number.max(b.number);
             if !entry.void {
@@ -97,22 +123,19 @@ impl Snapshot {
                 history.current = Some(b);
             }
         }
-        for turn in seat.turns {
-            self.record_turn(&turn["body"])?;
-            if let Some(host) = turn["owed"]["host"].as_str()
-                && turn["owed"].get("done").is_none()
-            {
-                history.owed = Some(host.into());
-            }
-        }
         self.workers.insert(worker, history);
         Ok(())
     }
 
     pub fn record_turn(&mut self, body: &serde_json::Value) -> anyhow::Result<()> {
         if body["can_write"] == true {
-            let task: Task =
-                serde_json::from_value(body.get("task").unwrap_or(&body["target"]).clone())?;
+            let task = body
+                .get("task")
+                .unwrap_or_else(|| match body["seat"]["kind"].as_str() {
+                    Some("worker" | "topic") => &body["seat"],
+                    _ => &body["target"],
+                });
+            let task: Task = serde_json::from_value(task.clone())?;
             let writers = &mut self.tasks.entry(task).or_default().writers;
             if let Some(family) = body["family"].as_str() {
                 writers.insert(family.into());
@@ -122,6 +145,23 @@ impl Snapshot {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn binding(&self, worker: &Worker) -> Option<&Binding> {
+        self.pending.get(worker).or_else(|| {
+            self.workers
+                .get(worker)
+                .filter(|h| !h.cleared)?
+                .current
+                .as_ref()
+        })
+    }
+
+    pub(crate) fn ask_open(&self, worker: &Worker) -> bool {
+        self.tasks
+            .get(&worker.task)
+            .and_then(|work| work.asks.get(&worker.role))
+            .is_some_and(|asks| !asks.is_empty())
     }
 
     pub fn in_hand(&self) -> BTreeSet<Task> {
@@ -198,14 +238,7 @@ impl Pool<'_> {
                 continue;
             }
             let Some(b) = &h.current else { continue };
-            if w.helper()
-                && !s.pending.contains_key(w)
-                && !s
-                    .tasks
-                    .get(&w.task)
-                    .and_then(|work| work.asks.get(&w.role))
-                    .is_some_and(|asks| !asks.is_empty())
-            {
+            if w.helper() && !s.pending.contains_key(w) && !s.ask_open(w) {
                 *counts.hosts.entry(b.host.clone()).or_default() += 1;
             } else {
                 counts.bind(b);

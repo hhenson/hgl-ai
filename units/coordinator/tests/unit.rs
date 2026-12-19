@@ -214,6 +214,46 @@ fn eligible_candidates_exclude_all_writers_before_preferences() {
 }
 
 #[test]
+fn topic_turns_and_carried_writers_survive_a_rebuild() {
+    let mut f = fixtures();
+    let topic = json!({"kind":"topic","name":"designer","repo":"demo","issue":1});
+    f.snapshot
+        .seat(json!({
+            "seat":topic,
+            "turns":[{"body":{"seat":topic,"can_write":true,"family":"two"}}],
+            "bindings":[{"number":1,"host":"a","wrote":["three"]}]
+        }))
+        .unwrap();
+    assert!(f.snapshot.in_hand().is_empty());
+    assert!(f.snapshot.workers.is_empty());
+    assert!(f.select(1, "review").unwrap_err().contains("two wrote"));
+    assert!(
+        f.select(1, "review-final")
+            .unwrap_err()
+            .contains("three wrote")
+    );
+
+    let worker = task(2).worker("impl").parts();
+    f.snapshot
+        .seat(json!({
+            "seat":worker,
+            "bindings":[{"number":1,"host":"a","account":"a","model":"balanced","wrote":["two"]}]
+        }))
+        .unwrap();
+    assert!(f.select(2, "review").unwrap_err().contains("two wrote"));
+    f.snapshot
+        .record_turn(&json!({
+            "seat":worker,"can_write":true,"family":"three","target":{"kind":"inbox"}
+        }))
+        .unwrap();
+    assert!(
+        f.select(2, "review-final")
+            .unwrap_err()
+            .contains("three wrote")
+    );
+}
+
+#[test]
 fn control_assignments_count_separately_from_their_seats_and_pins() {
     let mut f = fixtures();
     f.rules.seat.push(Control {
@@ -256,6 +296,7 @@ fn helper_counts_only_during_its_own_open_asks() {
             .unwrap()
             .asks
             .insert(role.into(), ["x".into(), "y".into()].into());
+        assert_eq!(f.select(1, role).unwrap_err(), "earlier ask open");
         assert!(f.select(1, "review-final").is_err());
         f.snapshot
             .tasks
@@ -265,6 +306,7 @@ fn helper_counts_only_during_its_own_open_asks() {
             .get_mut(role)
             .unwrap()
             .remove("x");
+        assert_eq!(f.select(1, role).unwrap_err(), "earlier ask open");
         assert!(f.select(1, "review-final").is_err());
         f.snapshot
             .tasks
@@ -345,6 +387,42 @@ fn failover_prefers_model_then_runtime_and_cannot_consume_the_last_family() {
     f.usage[2].runtime = "other".into();
     f.limit("c", 2);
     assert_eq!(pick(&f).unwrap().binding.account.as_deref(), Some("b"));
+}
+
+#[test]
+fn a_class_upgrade_follows_the_new_mix_even_when_the_old_model_is_available() {
+    let mut f = fixtures();
+    f.bound(1, "impl", "a", "balanced");
+    f.rules.mix[0].class = Complexity::Complex;
+    f.rules.mix[0].models.reverse();
+    let pick = f
+        .pool()
+        .recommend(
+            &task(1).worker("impl"),
+            Complexity::Complex,
+            Request::Rebind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pick.binding.model.as_deref(), Some("frontier"));
+}
+
+#[test]
+fn an_outgoing_author_only_excludes_its_family_if_it_wrote() {
+    let mut f = fixtures();
+    f.bound(1, "impl", "a", "balanced");
+    f.rules.mix[1].models = vec![serde_json::from_value(offer("balanced", &["c"])).unwrap()];
+    let w = task(1).worker("impl");
+    let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Failover, None);
+    assert_eq!(pick(&f).unwrap().binding.model.as_deref(), Some("frontier"));
+    f.snapshot.workers.get_mut(&w).unwrap().cleared = true;
+    assert!(f.select(1, "review").is_ok());
+    f.snapshot
+        .record_turn(&json!({"seat":w.parts(),"can_write":true,"family":"one"}))
+        .unwrap();
+    assert!(f.select(1, "review").is_err());
+    f.snapshot.workers.get_mut(&w).unwrap().cleared = false;
+    assert!(pick(&f).unwrap_err().contains("independent"));
 }
 
 #[test]

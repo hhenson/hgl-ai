@@ -90,7 +90,9 @@ impl Notes for Inbox {
         assert_eq!(env.kind, "note.assign");
         assert_eq!(body["class"], "complex");
         assert_eq!(w.role, "impl");
-        assert_eq!(w.task.issue, labelled()["body"]["number"].as_u64().unwrap());
+        let about = env.about.as_ref().unwrap();
+        assert_eq!(Some(w.task.issue), about.issue);
+        assert_eq!(Some(&w.task.repo), about.repo.as_ref());
         assert!(step.starts_with("route-"));
         hub.send_note(PLAYED_SEAT, note).await?;
         Ok(())
@@ -237,19 +239,99 @@ async fn no_independent_final_review_parks_the_task_and_names_the_reason() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+async fn next_task(p: &Player, m: &Message) -> Message {
+    let mut second = m.clone();
+    second.place.seq = 2;
+    second.env.id.push('x');
+    second.body["number"] = json!(1234);
+    revise(p, "state", "doc.state.task.ready", |r| {
+        r["folded"]["place"] = json!(2);
+        r["issue"] = second.body["number"].clone();
+    })
+    .await;
+    second
+}
+
 #[tokio::test]
-async fn a_refused_bind_publishes_neither_decision_nor_note() {
+async fn a_refused_bind_releases_the_last_slot_without_a_decision_or_note() {
     let (mut p, unit, ctx, m) = setup().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(1)
+    })
+    .await;
     p.fixtures = p
         .fixtures
         .reply("req.bridge.bind.v1", Reply::refused("turn running"));
     let answering = p.answer_requests(&unit).await;
-    assert!(matches!(
+    assert_eq!(
         dispatch().handle(&ctx, &m).await,
-        Handled::Stuck(_)
-    ));
+        Handled::Refused("turn running".into())
+    );
+    // Redelivery after the rollback cannot revive the refused step.
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
     assert_eq!(p.hub.stored().len(), 1);
     assert_eq!(p.hub.stored()[0].subject, "req.bridge.bind");
+    assert!(answering.findings().is_empty());
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let answering = p.answer_requests(&unit).await;
+    let second = next_task(&p, &m).await;
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    let last = p.hub.stored().pop().unwrap().decode().unwrap();
+    assert_eq!(last.env.kind, "note.assign");
+    assert_eq!(
+        last.env.about.unwrap().issue,
+        second.body["number"].as_u64()
+    );
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_unanswered_bind_reserves_room_and_retries_the_same_step_with_a_fresh_id() {
+    let (p, unit, ctx, m) = setup().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(1)
+    })
+    .await;
+    let d = dispatch();
+    let (outcome, ()) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub
+            .until(|h| h.stored().iter().any(|s| s.subject == "req.bridge.bind"))
+            .await;
+        let request = p.hub.stored()[0].decode().unwrap();
+        p.clock.set(request.env.until.unwrap());
+    });
+    assert!(matches!(outcome, Handled::Stuck(_)));
+    assert_eq!(p.hub.stored().len(), 1);
+
+    let answering = p.answer_requests(&unit).await;
+    let second = next_task(&p, &m).await;
+    assert_eq!(d.handle(&ctx, &second).await, Handled::Done);
+    let parked = p.hub.stored().pop().unwrap().decode().unwrap();
+    assert_eq!(parked.body["action"], "park");
+    assert!(
+        parked.body["reason"]
+            .as_str()
+            .unwrap()
+            .contains("tasks in hand")
+    );
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    let log = p.hub.stored();
+    let binds: Vec<_> = log
+        .iter()
+        .filter(|s| s.subject == "req.bridge.bind")
+        .map(|s| s.decode().unwrap())
+        .collect();
+    assert_eq!(binds.len(), 2);
+    assert_ne!(binds[0].env.id, binds[1].env.id);
+    assert_eq!(binds[0].body, binds[1].body);
+    let note = log.last().unwrap().decode().unwrap();
+    assert_eq!(note.env.kind, "note.assign");
+    assert_eq!(
+        note.env.about.unwrap().step.as_deref(),
+        binds[0].body["step"].as_str()
+    );
     assert!(answering.findings().is_empty());
 }
 
@@ -265,7 +347,9 @@ async fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
     revise(&p, "rules", "doc.rules.rules", |r| r["mix"] = json!([])).await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
     let calls = p.hub.sent_calls();
-    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0].0, "req.bridge.bind");
+    assert_eq!(calls[1].0, "req.bridge.bind");
+    assert_ne!(calls[0].1, calls[1].1);
     assert_eq!(calls[2].0, "evt.coordinator.decision");
     assert_eq!(calls[3].0, format!("note.{PLAYED_SEAT}"));
     assert!(answering.findings().is_empty());
@@ -293,15 +377,7 @@ async fn a_delayed_picture_cannot_free_the_last_slot() {
     })
     .await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
-    let mut second = m.clone();
-    second.place.seq = 2;
-    second.env.id.push('x');
-    second.body["number"] = json!(1234);
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(2);
-        r["issue"] = second.body["number"].clone();
-    })
-    .await;
+    let second = next_task(&p, &m).await;
     assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
     let last = p.hub.stored().pop().unwrap().decode().unwrap();
     assert_eq!(last.body["action"], "park");
@@ -312,6 +388,73 @@ async fn a_delayed_picture_cannot_free_the_last_slot() {
             .contains("tasks in hand")
     );
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_unskipped_label_is_ordered_only_against_labels_for_its_task() {
+    let (p, unit, ctx, m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let d = dispatch();
+    revise(&p, "state", "doc.state.task.ready", |r| {
+        r["folded"]["place"] = json!(0)
+    })
+    .await;
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    let mut close = m.clone();
+    close.place.seq = 2;
+    close.env.id.push('x');
+    close.body = json!({"kind":"issue-closed","number":1234,"closed_at":"2026-12-18T10:00:00Z"});
+    assert_eq!(d.handle(&ctx, &close).await, Handled::Done);
+    revise(&p, "state", "doc.state.task.ready", |r| {
+        r["folded"]["place"] = json!(3)
+    })
+    .await;
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(
+        p.hub.stored().last().unwrap().decode().unwrap().env.kind,
+        "note.assign"
+    );
+
+    let mut ambiguous = m.clone();
+    ambiguous.place.seq = 3;
+    ambiguous.env.id.push('y');
+    ambiguous.body["names"] = json!(["complexity:complex", "complexity:simple", "risk:ordinary"]);
+    assert_eq!(d.handle(&ctx, &ambiguous).await, Handled::Done);
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    let journal = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    let task = journal.value["open"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t[0]["issue"] == m.body["number"])
+        .unwrap();
+    assert!(task[1]["class"].is_null());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn taskless_turns_and_completions_need_no_about() {
+    let (p, _, ctx, _) = setup().await;
+    let mut turn = example("bridge/evt.bridge.turn.v2.examples/ok/started.json");
+    turn["body"] = example("bridge/doc.bridge.seat.v2.examples/ok/control-distil-end.json")["turns"][0]["body"].clone();
+    turn["env"]["role"] = json!("architect");
+    turn["env"]["seat"] = json!("architect");
+    let done = example("roles/evt.roles.done.v2.examples/ok/triaged.json");
+    for (i, mut event) in [turn, done].into_iter().enumerate() {
+        event["env"].as_object_mut().unwrap().remove("about");
+        let m = Message::decode(
+            &serde_json::to_vec(&event).unwrap(),
+            Place::new("EVT", i as u64 + 1),
+        )
+        .unwrap();
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    assert!(p.hub.stored().is_empty());
 }
 
 #[tokio::test]
