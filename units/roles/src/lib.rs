@@ -210,7 +210,27 @@ impl hgl_ai_kit::command::Command for Roles {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn words(&self, id: &str) -> Vec<String> {
+        match id {
+            "cmd.roles.turn.v2" => vec!["roles".into(), "turn".into()],
+            "cmd.roles.note-send.v1" => vec!["note".into(), "send".into()],
+            _ => vec![],
+        }
+    }
     fn run(&self, ctx: &hgl_ai_kit::command::Ctx) -> anyhow::Result<hgl_ai_kit::command::Done> {
+        self.run_with_io(ctx, &mut std::io::empty(), &mut std::io::stdout())
+    }
+    fn run_with_io(
+        &self,
+        ctx: &hgl_ai_kit::command::Ctx,
+        _input: &mut dyn std::io::BufRead,
+        out: &mut dyn std::io::Write,
+    ) -> anyhow::Result<hgl_ai_kit::command::Done> {
+        let env = if ctx.env.is_empty() {
+            &self.env
+        } else {
+            &ctx.env
+        };
         use anyhow::Context;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -218,10 +238,10 @@ impl hgl_ai_kit::command::Command for Roles {
         let args = ctx.args.as_slice();
         if args == ["roles", "turn"] || args == ["turn"] {
             let j = job::Job::parse(ctx.request.as_ref().context("missing request")?)?;
-            let result = rt.block_on(turn::turn(&self.env, &j, &mut std::io::stdout()));
+            let result = rt.block_on(turn::turn(env, &j, out));
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
-            rt.block_on(note_send::send_in_turn(&self.env, &args[2..]))
+            rt.block_on(note_send::send_in_turn(env, &args[2..]))
         } else {
             anyhow::bail!("expected roles turn or note send")
         }
