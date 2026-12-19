@@ -797,8 +797,7 @@ git -C "$9" -c user.email=t@example.invalid -c user.name=t commit -q --allow-emp
     }
 }
 
-#[test]
-fn a_repair_separates_the_old_work_from_the_merge_resolution() {
+fn conflicting_branches() -> Fixture {
     let f = Fixture::new();
     f.git.run(&f.src, ["checkout", "-q", "-b", "side"]).unwrap();
     for (branch, content) in [("side", "theirs"), ("q12-fix", "ours")] {
@@ -807,6 +806,52 @@ fn a_repair_separates_the_old_work_from_the_merge_resolution() {
         f.git.run(&f.src, ["add", "both"]).unwrap();
         f.git.run(&f.src, ["commit", "-qm", content]).unwrap();
     }
+    f
+}
+
+#[test]
+fn a_failed_checkpoint_keeps_the_old_writer_across_a_rebind() {
+    let f = conflicting_branches();
+    f.adaptor(
+        r#"git -C "$9" -c user.email=t@example.invalid -c user.name=t cherry-pick side >&2 || :
+exec run/program "$@""#,
+    );
+    let mut j = assign();
+    let first = f.turn(&j);
+    assert_eq!(first["round_end"]["pushed"], false, "{first}");
+    assert!(f.src.join(".git/CHERRY_PICK_HEAD").is_file());
+    let journal = f.src.parent().unwrap().join("work.json");
+    let old = read(&journal);
+    let start = f.head();
+    j["owed"] = json!({"turn":"evt-cherry","refusal":first["round_end"]["refusal"]});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    j["binding"]["number"] = json!(2);
+    j["binding"]["model"] = json!("replacement");
+    f.adaptor(
+        r#"git -C "$9" cherry-pick --quit
+echo resolved >"$9/both"
+git -C "$9" add both
+exec run/program "$@""#,
+    );
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["owed_end"]["turn"], "evt-cherry");
+    assert_eq!(r["owed_end"]["pushed"], false);
+    assert!(r.get("round_end").is_none());
+    assert!(r["record"].get("end_head").is_none());
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_no_provider(&r);
+    assert_eq!(f.run.runs().len(), 1);
+    let retained = read(&journal);
+    assert_eq!(retained["active"], old["active"]);
+    assert_eq!(retained["stamp"], old["stamp"]);
+    assert_eq!(f.head(), start);
+    assert_eq!(fs::read_to_string(f.src.join("file")).unwrap(), "change\n");
+}
+
+#[test]
+fn a_repair_separates_the_old_work_from_the_merge_resolution() {
+    let f = conflicting_branches();
     f.adaptor(
         r#"git -C "$9" -c user.email=t@example.invalid -c user.name=t merge --no-edit side >&2 || :
 exec run/program "$@""#,
@@ -972,12 +1017,61 @@ fn invalid_streams_never_prove_a_binding() {
         r#"run/program "$@" >out; cat out; tail -1 out"#,
         r#"echo '{"line":"started"}'; exec run/program "$@""#,
         r#"echo '{"line":"result","result_ok":null,"session_id":"s","quota":true,"ended":{"kind":"exited"}}'; exit 1"#,
+        r#"echo '{"line":"result","session_id":"s","result_ok":false,"ended":{"kind":"exited","status":1}}'; echo bad; exit 1"#,
+        r#"echo '{"line":"result","session_id":"s","result_ok":false,"ended":{"kind":"exited","status":1}}'; exit 0"#,
     ] {
         let f = Fixture::new();
         f.adaptor(finish);
         let r = f.turn(&assign());
         assert_eq!(r["outcome"], "failed", "{r}");
         assert!(r.get("run").is_none(), "{r}");
+        assert!(find(&r, "req.builder.run").is_none());
+        f.pushed(&r);
+    }
+}
+
+#[test]
+fn a_crash_before_any_valid_line_keeps_the_writer_without_usage_or_proof() {
+    for finish in ["exit 1", r#"echo '{"line":"started"}'; exit 1"#] {
+        let f = Fixture::new();
+        let start = f.head();
+        f.adaptor(finish);
+        let j = assign();
+        let r = f.turn(&j);
+        f.pushed(&r);
+        assert_ne!(f.head(), start);
+        assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+        assert_eq!(r["record"]["can_write"], true);
+        assert_eq!(r["record"]["family"], j["binding"]["family"]);
+        assert_eq!(r["record"]["start_head"], start);
+        assert!(find(&r, "evt.roles.run").is_none());
+        assert!(r.get("run").is_none());
+    }
+}
+
+#[test]
+fn a_failed_model_returns_its_validated_session_for_resume() {
+    let finish = r#"echo '{"line":"result","session_id":"resume-me","result_ok":false,"ended":{"kind":"exited","status":1}}'
+exit 1"#;
+    for early in [false, true] {
+        let f = Fixture::new();
+        let mut j = assign();
+        if early {
+            j["thread"]["text"]["issue"]["body"] = json!("x".repeat(512 * 1024));
+            script(
+                &f.root.join("bin/seat-claude"),
+                &format!(
+                    r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+{finish}"#
+                ),
+            );
+        } else {
+            f.adaptor(finish);
+        }
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "failed");
+        assert_eq!(r["failure"]["ending"]["exit"], 1);
+        assert_eq!(r["run"], json!({"session":"resume-me","result_ok":false}));
         assert!(find(&r, "req.builder.run").is_none());
         f.pushed(&r);
     }

@@ -221,14 +221,14 @@ impl Run {
         self.observe(serde_json::from_slice(bytes).context("invalid adaptor JSON")?)
     }
 
-    // An interrupted adaptor can have written before its first complete
-    // line. Keep its writer link even without evidence for a usage event.
+    // After cap spawns, even a crash before the first line may have left
+    // edits. Only a confirmed start failure rules out a writer.
     pub fn can_write(&self) -> bool {
-        self.launched
-            || matches!(
-                self.ending.as_ref().and_then(|e| e["kind"].as_str()),
-                Some("controller-ended" | "limit")
-            )
+        self.cap_spawned
+            && self
+                .ending
+                .as_ref()
+                .is_none_or(|e| e["kind"] != "start-failed")
     }
 
     pub fn failed(&mut self, e: anyhow::Error) {
@@ -276,7 +276,7 @@ impl Run {
         );
         Ok(code)
     }
-    fn complete_adaptor(&mut self, code: i32) -> Result<()> {
+    fn validate_adaptor(&mut self, code: i32) -> Result<()> {
         let r = &self.result;
         ensure!(r["line"] == "result", "missing adaptor result");
         if let Some("cannot-start" | "spawn-failed") = r["ended"]["kind"].as_str() {
@@ -300,13 +300,30 @@ impl Run {
             self.quota = true;
             return Ok(());
         }
-        ensure!(r["refused"] != true, "model refused the turn");
+        if code == 1 && r["result_ok"] != true {
+            // A valid negative result still names a resumable session.
+            return Ok(());
+        }
         ensure!(
             code == 0
                 && r["result_ok"] == true
                 && r["ended"]["kind"] == "exited"
                 && r["ended"]["status"] == 0
+                && r["refused"] != true
                 && self.session.is_some(),
+            "inconsistent adaptor result"
+        );
+        Ok(())
+    }
+
+    fn model_outcome(&self) -> Result<()> {
+        let r = &self.result;
+        if self.quota {
+            return Ok(());
+        }
+        ensure!(r["refused"] != true, "model refused the turn");
+        ensure!(
+            r["result_ok"] == true,
             "{}",
             single_line(
                 r["error"]
@@ -447,16 +464,19 @@ pub async fn launch(
     let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
     cap?;
     seat?;
-    run.complete_adaptor(code)?;
-    // An adaptor can report a spent allowance before reading the prompt.
-    if !run.quota {
+    run.validate_adaptor(code)?;
+    // A validated failure can arrive before the adaptor reads the prompt.
+    // Only a successful turn needs proof that the whole prompt was sent.
+    if code == 0 {
         written?;
     }
-    // A session is binding proof only after both streams and exits agree.
+    // Keep the validated session even if the model reported failure.
+    // Only result_ok=true can prove a task-only binding.
     run.proof = run
         .session
         .as_ref()
         .map(|id| json!({"session":id,"result_ok":run.result["result_ok"]}));
+    run.model_outcome()?;
     run.capture = crate::record::capture(&session, &run.result);
     Ok(())
 }

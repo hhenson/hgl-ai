@@ -246,22 +246,28 @@ async fn execute(
             .unwrap_or(&ck.file.start);
         check_head(before)?;
         ck.begin(j, turn, before, true)?;
-        let (mut end, committed) = ck.round_end(before, Until::Push);
-        let refusal = end["refusal"].as_str().map(str::to_owned);
-        let alone = j.notes.is_none() || (refusal.is_some() && j.pass().is_some());
-        if !alone && !committed {
+        let (mut end, mut committed) = ck.round_end(before, Until::Push);
+        let mut stop_after_owed =
+            j.notes.is_none() || (end["pushed"] != true && j.pass().is_some());
+        if !stop_after_owed && !committed {
             // Checkpoint the previous writer's admissible work before the
             // next writer touches it. Leave refused paths for the repair.
-            let (snapshot, saved) = ck.round_end(before, Until::BeforeRepair);
-            if saved {
-                end = snapshot;
-                end["refusal"] = json!(refusal);
+            let (mut snapshot, saved) = ck.round_end(before, Until::BeforeRepair);
+            if !saved || snapshot.get("refusal").is_some() {
+                // Without a durable checkpoint, beginning another writer
+                // would replace the only record of who left these edits.
+                stop_after_owed = true;
+                committed = saved;
+            } else {
+                snapshot["refusal"] = end["refusal"].take();
             }
+            end = snapshot;
         }
+        let refusal = end["refusal"].as_str().map(str::to_owned);
         end["turn"] = json!(turn);
         start = end["head"].as_str().unwrap().into();
         result["owed_end"] = end.clone();
-        if alone {
+        if stop_after_owed {
             if let Some(reason) = refusal {
                 fail(j, &mut result, &reason, None);
             }

@@ -13,6 +13,8 @@ launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
 interrupted round. A refused push leaves the local commit pending and the
 last pushed head in the handoff. If the commit itself is blocked, the role
 checkpoints the earlier writer's eligible changes before launching a repair.
+If that checkpoint fails, the role keeps the earlier writer's journal and
+refuses to launch the replacement.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
