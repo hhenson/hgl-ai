@@ -2705,5 +2705,8 @@ hgl-ai seat add w5 --role implementor --runtime codex --profile codex-b --model 
 For Claude use `CLAUDE_CONFIG_DIR="$dir" claude auth login` with
 `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`
 unset. `agy login --no-browser` signs in the native agy login only; agy has
-no login profile yet (hgl-ai#2453). `seat add` and `config check` refuse the
+no login profile yet (hgl-ai#2453). On macOS run
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login --no-browser`: without it agy
+writes the Keychain, which the bridge cannot read, and its seats report not
+signed in. `seat add` and `config check` refuse the
 profile until its directory is signed in.

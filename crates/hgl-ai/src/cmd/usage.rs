@@ -91,8 +91,28 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
         eprintln!("no configured seat uses the requested runtimes");
         return Ok(EXIT_OK);
     }
+    // A runtime that takes login profiles reads its native login only when a seat
+    // or screen binding uses it, as the bridge does; each profile is its own login.
+    let native: Vec<_> = selected
+        .iter()
+        .copied()
+        .filter(|rt| {
+            !hgl_ai_config::login::supported(*rt)
+                || cfg
+                    .seats
+                    .iter()
+                    .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+                    .chain(cfg.screen.iter().flat_map(|s| &s.bindings))
+                    .any(|b| b.runtime == *rt && b.profile.is_none())
+        })
+        .collect();
     let sources = Sources::from_env().with_kimi(cfg.usage.kimi.clone());
-    let mut got = hgl_ai_usage::collect(&sources, &selected, &cfg.host).await;
+    // An empty runtime list would collect every runtime.
+    let mut got = if native.is_empty() {
+        Vec::new()
+    } else {
+        hgl_ai_usage::collect(&sources, &native, &cfg.host).await
+    };
     got.extend(collect_logins(&cfg, &sources, &selected).await);
     if dry_run {
         for c in &got {

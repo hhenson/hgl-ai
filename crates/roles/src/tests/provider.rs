@@ -198,6 +198,149 @@ cat '{}'
     assert_eq!(saved.sessions["codex@codex-b"], super::THREAD);
 }
 
+/// Two codex login profiles: `auth.json` names each account, and a rollout of that
+/// account under `sessions` holds its limits (hgl-ai#2453).
+#[cfg(target_os = "linux")]
+fn codex_logins(h: &mut H, accounts: [(&str, &str); 2]) {
+    let rollout = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../usage/fixtures/codex-rollout.jsonl"
+    ))
+    .unwrap();
+    for (name, account) in accounts {
+        let dir = h.root.join(name);
+        let day = dir.join("sessions/2026/11/27");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            format!(r#"{{"tokens":{{"refresh_token":"fixture","account_id":"{account}"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            day.join("rollout-2026-11-27T21-00-34-a.jsonl"),
+            rollout.replace("acct-fixture-0001", account),
+        )
+        .unwrap();
+        h.cfg.profile.insert(
+            name.into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Codex,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
+                rotation_limit: None,
+            },
+        );
+    }
+    let binding = |name: &str| Binding {
+        runtime: Runtime::Codex,
+        profile: Some(name.into()),
+        family: None,
+        model: Some("gpt-test".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].binding = binding(accounts[0].0);
+    h.cfg.seats[0].fallback = vec![binding(accounts[1].0)];
+    h.script(
+        "codex",
+        &format!(
+            r#"
+case "$CODEX_HOME" in
+  */{}) cat '{}'; exit 1 ;;
+  */{}) cat '{}' ;;
+  *) exit 8 ;;
+esac
+"#,
+            accounts[0].0,
+            fixture("codex-quota.synthetic.jsonl"),
+            accounts[1].0,
+            fixture("codex-ok.jsonl")
+        ),
+    );
+}
+
+/// A refused codex login reports its own account and publishes its own usage at once;
+/// the seat fails over to the other codex account. The periodic collectors (15 min)
+/// do not run within the test, and no native codex login is collected.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_login_refusal_and_failover_use_each_account() {
+    let mut h = harness();
+    codex_logins(&mut h, [("first", "acct-first"), ("second", "acct-second")]);
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 18, "[codex] Assign: demo#18 Eighteen"),
+    );
+    eventually("codex login failover completed", || {
+        h.bus.events(a) == [Ev::Ack]
+    })
+    .await;
+    eventually("codex refusal and its login usage", || {
+        h.bus.quota_refusals().len() == 1
+            && h.bus
+                .usage()
+                .iter()
+                .any(|r| r.profile.as_deref() == Some("first"))
+    })
+    .await;
+    stop(tx, j).await;
+    let refusal = &h.bus.quota_refusals()[0];
+    assert_eq!(refusal.runtime, Runtime::Codex);
+    assert_eq!(refusal.profile.as_deref(), Some("first"));
+    assert_eq!(
+        refusal.account,
+        hgl_ai_proto::account_fingerprint("acct-first")
+    );
+    let records = h.bus.usage();
+    let first = records
+        .iter()
+        .find(|r| r.profile.as_deref() == Some("first"))
+        .unwrap();
+    assert_eq!(first.runtime, Runtime::Codex);
+    assert_eq!(
+        first.account,
+        hgl_ai_proto::account_fingerprint("acct-first")
+    );
+    assert!(
+        records
+            .iter()
+            .all(|r| r.runtime != Runtime::Codex || r.profile.is_some()),
+        "{records:?}"
+    );
+    assert_eq!(h.calls("codex").len(), 2);
+}
+
+/// A codex fallback to the same account is skipped (hgl-ai#2453).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_login_failover_skips_same_account() {
+    let mut h = harness();
+    codex_logins(&mut h, [("one", "acct-same"), ("two", "acct-same")]);
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 19, "[codex] Assign: demo#19 Nineteen"),
+    );
+    eventually("same codex account skipped", || {
+        !h.bus
+            .sent_containing("same or unresolved account")
+            .is_empty()
+    })
+    .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    assert!(
+        h.bus
+            .sent_containing("codex@two")
+            .iter()
+            .any(|n| n.body.contains("same or unresolved account"))
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn login_refusal_and_failover_use_each_account() {

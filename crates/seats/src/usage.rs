@@ -119,7 +119,13 @@ pub struct RuntimeUsage {
 
 impl RuntimeUsage {
     pub fn after_turn(&self, runtime: Runtime, refusal: Option<RefusedTurn>) {
-        if runtime != Runtime::Claude || refusal.is_none() {
+        // The refusal worker collects a refused login profile and a refused native
+        // Claude login itself; only the native collector of another runtime is woken.
+        let native = match &refusal {
+            None => true,
+            Some(r) => runtime != Runtime::Claude && r.profile.is_none(),
+        };
+        if native {
             self.collection.request(CollectRequest::FinishedTurn);
         }
         if let Some(refusal) = refusal
@@ -468,7 +474,21 @@ impl<P: UsagePublisher> UsageCollector<P> {
                 }
                 account
             } else {
-                fingerprint(source, runtime).await
+                let account = fingerprint(source, runtime).await;
+                // A refused login profile publishes its own usage at once, so rotation
+                // limits see the refusal before the next periodic collection (hgl-ai#2453).
+                if turn.profile.is_some() && account.is_ok() {
+                    match collect_runtime(source, runtime, &self.0.config().host).await {
+                        Ok(mut record) => {
+                            record.profile = turn.profile.clone();
+                            if let Err(e) = self.0.usage_put(record).await {
+                                tracing::warn!("publishing login usage: {e}");
+                            }
+                        }
+                        Err(e) => tracing::debug!("collecting login usage: {e}"),
+                    }
+                }
+                account
             };
             match account {
                 Ok(account) => self.publish_refusal(runtime, turn, account).await,

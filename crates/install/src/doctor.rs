@@ -897,7 +897,7 @@ async fn run_inner(
             ));
             continue;
         };
-        let provider_only = rt == Runtime::Claude
+        let provider_only = hgl_ai_config::login::supported(rt)
             && cfg.as_ref().is_some_and(|c| {
                 c.seats
                     .iter()
@@ -2902,7 +2902,15 @@ Max locked memory         8388608              8388608              bytes
         cfg.profile.get_mut("login").unwrap().runtime = Runtime::Codex;
         cfg.seats[0].binding.runtime = Runtime::Codex;
         crate::save_config(&f, &f.env, &cfg).unwrap();
+        // Every codex binding uses the profile: no native codex login is needed.
+        std::fs::remove_file(f.env.home.join(".codex/auth.json")).unwrap();
         let checks = run(&f, &FakeHub::up()).await;
+        let cli = checks.iter().find(|c| c.name == "cli codex").unwrap();
+        assert_eq!(cli.level, Level::Ok, "{cli:?}");
+        assert_eq!(
+            cli.detail,
+            "installed; profile authentication checked separately"
+        );
         let c = checks.iter().find(|c| c.name == "profile login").unwrap();
         assert_eq!(c.detail, "not signed in");
         let fix = c.fix.as_deref().unwrap_or_default();

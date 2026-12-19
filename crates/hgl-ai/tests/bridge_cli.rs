@@ -396,6 +396,9 @@ fn codex_login_profile_is_refused_until_signed_in() {
     .output()
     .unwrap();
     assert!(o.status.success(), "{}", err(&o));
+    // Every codex binding uses the profile: the native codex login is not read.
+    assert!(!err(&o).contains("codex skipped"), "{}", err(&o));
+    assert_eq!(out(&o).lines().count(), 1, "{}", out(&o));
     let row: serde_json::Value = out(&o)
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())

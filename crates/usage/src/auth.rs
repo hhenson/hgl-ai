@@ -181,12 +181,21 @@ pub fn login_refusal(cfg: &hgl_ai_config::Config, name: &str) -> Option<String> 
     };
     match hgl_ai_config::login::checked_dir(cfg, name) {
         Err(why) => {
-            let path = hgl_ai_config::expand(dir).unwrap_or_else(|_| PathBuf::from(dir));
-            Some(format!(
-                "profile {name}: {why}: {}; create it with `mkdir -m 700` as the bridge user{}",
-                path.display(),
-                sign_in(&path)
-            ))
+            let path = hgl_ai_config::expand(dir).ok();
+            // Only a directory that does not exist yet takes the create-and-sign-in
+            // fix; another refusal (platform, overlap, mode) names its own cause.
+            let missing = cfg!(target_os = "linux")
+                && path
+                    .as_deref()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_err());
+            let shown = path.as_deref().unwrap_or(Path::new(dir)).display();
+            Some(match path.as_deref().filter(|_| missing) {
+                Some(path) => format!(
+                    "profile {name}: {why}: {shown}; create it with `mkdir -m 700` as the bridge user{}",
+                    sign_in(path)
+                ),
+                None => format!("profile {name}: {why}: {shown}"),
+            })
         }
         Ok((runtime, dir)) => (!ProbeCredentials::new(None, |_| None)
             .login(runtime, &dir)
@@ -280,6 +289,14 @@ mod tests {
             )),
             "{why}"
         );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let why = login_refusal(&cfg, "codex-b").unwrap();
+        assert!(why.contains("private directory"), "{why}");
+        assert!(
+            !why.contains("mkdir") && !why.contains("codex login"),
+            "{why}"
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(
             dir.join("auth.json"),
             r#"{"tokens":{"refresh_token":"fixture"}}"#,
