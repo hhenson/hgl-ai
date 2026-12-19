@@ -807,15 +807,37 @@ async fn live_revision(bus: &Bus, id: &str) -> Result<Option<(LiveRun, u64)>, St
     Ok(Some((s, e.revision)))
 }
 
+/// Bind local recovery to the delivery on the exact row being stopped.
+pub async fn progress_delivery(
+    bus: &Bus,
+    id: &str,
+    revision: u64,
+) -> Result<Option<u64>, StoreError> {
+    Ok(live_revision(bus, id)
+        .await?
+        .filter(|(_, seen)| *seen == revision)
+        .and_then(|(live, _)| live.stop_delivery))
+}
+
+fn accepts_progress(current: &Summary, next: &Summary) -> bool {
+    !cancelling(current)
+        && !current.status.is_final()
+        && !finishing(current)
+        && next.attempt >= current.attempt
+        && !(current.attempt.is_some()
+            && current.attempt == next.attempt
+            && current.status == BuildStatus::Running
+            && current.ended_at.is_some()
+            && next.status == BuildStatus::Running
+            && next.ended_at.is_none())
+}
+
 /// A progress or requeue write must never erase the stop request before
-/// the execution owner sees it. The CAS also covers a request in flight.
-async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreError> {
-    match run_revision(bus, id).await? {
-        Some((s, _))
-            if cancelling(&s) || s.status.is_final() || s.reason.as_deref() == Some(FINISHING) =>
-        {
-            Ok(None)
-        }
+/// the execution owner sees it or regress to an older drive. Recheck on
+/// every CAS conflict, even within a single delivery.
+async fn progress_revision(bus: &Bus, next: &Summary) -> Result<Option<u64>, StoreError> {
+    match run_revision(bus, &next.id).await? {
+        Some((s, _)) if !accepts_progress(&s, next) => Ok(None),
         Some((_, revision)) => Ok(Some(revision)),
         None => Ok(Some(0)),
     }
@@ -823,7 +845,7 @@ async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreErro
 
 /// A foreground update sent before its supervisor died must not reopen an orphan stop.
 pub async fn run_put_foreground_progress(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
-    if let Some(revision) = progress_revision(bus, &s.id).await? {
+    if let Some(revision) = progress_revision(bus, s).await? {
         match run_update_revision(bus, s, revision).await {
             Ok(_) | Err(StoreError::Bus(BusError::Conflict { .. })) => {}
             Err(e) => return Err(e),
@@ -1004,7 +1026,7 @@ pub async fn run_put_claimed(
         attempts_left -= 1;
         let revision = if s.status.is_final() {
             bus.build_revision(&key).await?
-        } else if let Some(revision) = progress_revision(bus, &s.id).await? {
+        } else if let Some(revision) = progress_revision(bus, s).await? {
             revision
         } else {
             return Ok(false);
@@ -2182,6 +2204,33 @@ mod tests {
         assert_eq!(imported_by("# imported-by: Bad Seat\n"), None);
         assert_eq!(imported_by("# imported-by: \n"), None);
         assert_eq!(imported_by(""), None);
+    }
+
+    #[test]
+    fn late_progress_cannot_reopen_an_interrupted_or_replaced_attempt() {
+        let legacy = serde_json::json!({
+            "v": 1, "id": "build-1", "repo": "demo", "host": "builder",
+            "platform": "linux", "executor": "local", "status": "running",
+            "started_at": "20261205T041000Z", "log_dir": "", "steps": []
+        });
+        let mut first: Summary = serde_json::from_value(legacy).unwrap();
+        assert!(first.attempt.is_none() && first.previous_attempts.is_empty());
+        let old = first.clone();
+        first.attempt = Some(1);
+        let mut stopped = first.clone();
+        stopped.ended_at = Some("20261205T041100Z".into());
+        let mut second = first.clone();
+        second.attempt = Some(2);
+        assert!(accepts_progress(&old, &first));
+        assert!(accepts_progress(&first, &stopped));
+        assert!(!accepts_progress(&stopped, &first));
+        assert!(accepts_progress(&stopped, &second));
+        for stale in [old, first, stopped] {
+            assert!(!accepts_progress(&second, &stale));
+        }
+        let mut done = second.clone();
+        done.status = BuildStatus::Pass;
+        assert!(!accepts_progress(&done, &second));
     }
 
     #[test]

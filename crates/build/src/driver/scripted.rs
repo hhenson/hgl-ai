@@ -645,6 +645,133 @@ fn statuses(s: &Summary) -> Vec<StepStatus> {
 }
 
 #[test]
+fn two_drives_keep_the_interrupted_steps_and_independent_logs() {
+    use crate::{log, store};
+    use hgl_ai_proto::build::{VerdictValue, VerdictWord};
+
+    let build = Build::new(&[("unit", &[]), ("check", &["unit"])]);
+    let root = &build.opts.log_dir;
+    let job = crate::admit::tests::job("20261201-123456-aaaaaa");
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(root.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    let meta = Meta {
+        id: job.id.clone(),
+        repo: job.repo.clone(),
+        host: "builder".into(),
+        builder_job: true,
+        requester: Some(job.requester.clone()),
+        head: Some(job.head.clone()),
+        base_sha: Some("b".repeat(40)),
+        ..Default::default()
+    };
+    let path = build.tmp.path().display().to_string();
+    let ws = Workspace {
+        src: path.clone(),
+        build: path.clone(),
+        tmp: path,
+        job: None,
+        clone: None,
+        base_sha: meta.base_sha.clone(),
+        slot: false,
+    };
+    let saved = || store::saved_progress(root, &job, &meta.host, 7).unwrap();
+    let mut hub = None;
+    let mut checkpoint = |s: &Summary| {
+        store::write_builder_progress(root, s, 7).unwrap();
+        // A restart on either side of the progress put sees this delivery's
+        // complete snapshot. A different generation cannot recover it.
+        assert_eq!(saved(), *s);
+        assert!(store::saved_progress(root, &job, &meta.host, 8).is_none());
+        if let Some(previous) = &hub {
+            assert_eq!(store::recover_progress(root, previous, 7).as_ref(), Some(s));
+        }
+        let bytes = serde_json::to_vec(&crate::summary::bounded(s)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains(&*s.log_dir));
+        hub = Some(serde_json::from_slice::<Summary>(&bytes).unwrap());
+        let current = hub.as_ref().unwrap();
+        assert_eq!(current.previous_attempts, s.previous_attempts);
+        assert_eq!(store::recover_progress(root, current, 7).as_ref(), Some(s));
+    };
+    for n in [1, 2] {
+        let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+            std::fs::write(log, format!("drive {n}")).unwrap();
+            if n == 1 && step.name == "check" {
+                StepRun {
+                    unreachable: true,
+                    ..Default::default()
+                }
+            } else {
+                pass()
+            }
+        });
+        let opts = Options {
+            gate: true,
+            log_dir: log::attempt_dir(root, n),
+            ..Default::default()
+        };
+        let mut initial = super::start(&meta, &exec, root, BuildStatus::Running);
+        if n == 1 {
+            initial.attempt = Some(1);
+            initial.started_at = "20261201T123456Z".into();
+        } else {
+            super::next_attempt(&mut initial, &saved(), "20261201T123500Z");
+        }
+        checkpoint(&initial);
+        let driven = super::drive_started::<1>(
+            &exec,
+            &ws,
+            &build.recipe,
+            &meta,
+            &opts,
+            &Cancel::default(),
+            initial,
+            &mut checkpoint,
+        );
+        assert_eq!(driven.unreachable, n == 1);
+        if n == 1 {
+            let partial = super::interrupted(driven.summary, "20261201T123459Z".into());
+            checkpoint(&partial);
+            assert_eq!(statuses(&saved()), [StepStatus::Pass, StepStatus::Stopped]);
+            assert!(!saved().status.is_final());
+            continue;
+        }
+        let result = driven.summary;
+        assert_eq!(result.attempt, Some(2));
+        assert_eq!(result.previous_attempts.len(), 1);
+        let first = &result.previous_attempts[0];
+        assert_eq!(first.number, 1);
+        assert_eq!(first.started_at, "20261201T123456Z");
+        assert_eq!(first.ended_at, "20261201T123459Z");
+        assert_eq!(first.tree, Some("c".repeat(40)));
+        assert_eq!(first.steps[1].status, StepStatus::Stopped);
+        assert_eq!(first.steps[1].log_bytes, Some(7));
+        assert_eq!(statuses(&result), [StepStatus::Pass; 2]);
+        assert_eq!(VerdictValue::of(&result).unwrap().word, VerdictWord::Pass);
+        assert!(result.ran_full());
+        assert_eq!(
+            log::read(root, &result, Some("unit"), None).unwrap(),
+            b"drive 2"
+        );
+        assert_eq!(
+            log::read(root, &result, Some("attempt-1/unit"), None).unwrap(),
+            b"drive 1"
+        );
+        assert!(log::read(root, &result, Some("attempt-1/../unit"), None).is_err());
+        assert!(log::read(root, &result, Some("attempt-3/unit"), None).is_err());
+
+        // Interrupt the two-file final save after summary.json commits.
+        let tmp = root.join("status.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(store::write_builder_final(root, &result, 7).is_err());
+        let recovered = store::saved_builder_result(root, &job.id, Some(7)).unwrap();
+        assert_eq!(recovered, result);
+        std::fs::remove_dir(tmp).unwrap();
+        store::write_builder_final(root, &recovered, 7).unwrap();
+        assert_eq!(store::read_status(root), Some(result));
+    }
+}
+
+#[test]
 fn retry_republishes_the_running_step_with_one_attempt_budget() {
     fn check<const WIDTH: usize>() {
         use std::sync::atomic::{AtomicBool, Ordering};

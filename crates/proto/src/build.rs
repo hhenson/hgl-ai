@@ -460,6 +460,35 @@ impl SlotUse {
     }
 }
 
+/// A previous execution under the same claim. Diagnostic only. The winning
+/// execution's steps, test counts and tree stay at the top level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildAttempt {
+    pub number: u32,
+    pub started_at: String,
+    pub ended_at: String,
+    pub wall_ms: u64,
+    pub tree: Option<String>,
+    pub total_steps: Option<u32>,
+    pub steps: Vec<AttemptStep>,
+}
+
+/// Keep typed measurements, never host paths, artifacts or free-form output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptStep {
+    pub name: String,
+    pub index: Option<u32>,
+    pub status: StepStatus,
+    pub exit: Option<i32>,
+    pub wall_ms: u64,
+    pub start_offset_ms: Option<u64>,
+    pub admission_wait_ms: Option<u64>,
+    pub errors: u64,
+    pub warnings: u64,
+    pub log_bytes: Option<u64>,
+    pub first_log_bytes: Option<u64>,
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -539,6 +568,11 @@ pub struct Summary {
     pub wall_ms: u64,
     /// Directory of the step logs and `summary.json`, on `host` (or `proxy`).
     pub log_dir: String,
+    /// One-based builder execution. Absent on legacy records and before execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_attempts: Vec<BuildAttempt>,
     pub steps: Vec<StepSummary>,
     /// Planned steps for this build's platform (`planned.len()` in the driver).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2780,6 +2814,8 @@ mod tests {
             reoffered_from: None,
             queued_ms: None,
             queue_position: None,
+            attempt: None,
+            previous_attempts: Vec::new(),
             source_head: None,
             checkout_sha: None,
             tree: None,
@@ -2904,6 +2940,8 @@ mod tests {
             reoffered_from: None,
             queued_ms: None,
             queue_position: None,
+            attempt: None,
+            previous_attempts: Vec::new(),
             source_head: None,
             checkout_sha: None,
             tree: None,

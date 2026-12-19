@@ -1,6 +1,73 @@
 use super::*;
 use hgl_ai_proto::build::Summary;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redelivery_recovers_local_steps_and_fences_a_delayed_progress_put() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, run_key};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let job = step_job(&r, "20261219-090001-ababab", "long");
+    r.send(&job).await;
+    let delivery = take_as_former(&r, &job.id).await;
+    let seq = delivery.seq;
+    let mut first = hgl_ai_build::request::queued(&job, &r.lane.record());
+    first.status = BuildStatus::Running;
+    first.attempt = Some(1);
+    assert!(
+        store::run_put_claimed(&r.bus, &first, &job, seq)
+            .await
+            .unwrap()
+    );
+
+    // Only the local write landed when the old builder handed back the job.
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), []).unwrap();
+    first
+        .steps
+        .push(StepSummary::new("earlier", StepStatus::Stopped));
+    let mut local = serde_json::to_value(&first).unwrap();
+    local["delivery"] = seq.into();
+    std::fs::write(dir.join("status.json"), local.to_string()).unwrap();
+    delivery.nak(Duration::ZERO).await.unwrap();
+
+    // Race the previous writer against a new claim on the same delivery.
+    let key = run_key(&job.id);
+    let pause = r.bus.pause_write_fixture(&key, 0);
+    let restart = async {
+        pause.wait().await;
+        let (stop, svc) = r.second();
+        r.started("go", &job).await;
+        let next = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
+        assert_eq!(next.attempt, Some(2));
+        assert_eq!(next.previous_attempts[0].steps[0].name, "earlier");
+        pause.wait().await;
+        (stop, svc)
+    };
+    let (late, (stop, svc)) =
+        tokio::join!(store::run_put_claimed(&r.bus, &first, &job, seq), restart,);
+    assert!(!late.unwrap());
+    r.stop = stop;
+    r.svc = Some(svc);
+    r.release("go");
+    let result = r.receipt(&job.id).await;
+    r.halt().await;
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.attempt, Some(2));
+    assert_eq!(result.previous_attempts.len(), 1);
+    assert_eq!(
+        result.previous_attempts[0].steps[0].status,
+        StepStatus::Stopped
+    );
+    assert_eq!(store::run_get(&r.bus, &job.id).await.unwrap(), Some(result));
+}
+
 /// Stop during publication, lose the former builder's logs and restart with
 /// another build already in the inbox. Its receipt is the settlement barrier.
 async fn restart(trim: bool, replied: bool) {

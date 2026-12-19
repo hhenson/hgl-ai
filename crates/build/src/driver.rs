@@ -139,6 +139,8 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         reoffered_from: meta.reoffered_from.clone(),
         queued_ms: meta.queued_ms,
         queue_position: None,
+        attempt: None,
+        previous_attempts: Vec::new(),
         source_head: None,
         checkout_sha: None,
         tree: None,
@@ -174,6 +176,57 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
 }
 
 pub use hgl_ai_build_client::summary::{cancelled, not_run};
+
+/// The attempt ended, but the job is still running. Even a lost checkout
+/// probe that returned NotRun must not publish a terminal result here.
+pub(crate) fn interrupted(mut s: Summary, now: String) -> Summary {
+    s.status = BuildStatus::Running;
+    s.ended_at.get_or_insert(now);
+    s
+}
+
+/// Start with an empty current result. Only prior measurements cross the
+/// boundary, never the checkout, counts or verdict inputs of the old drive.
+pub(crate) fn next_attempt(fresh: &mut Summary, previous: &Summary, now: &str) {
+    use hgl_ai_proto::build::{AttemptStep, BuildAttempt, StepStatus};
+    let number = previous.attempt.unwrap_or(1);
+    fresh.attempt = Some(number + 1);
+    fresh.started_at = now.to_owned();
+    fresh
+        .previous_attempts
+        .clone_from(&previous.previous_attempts);
+    fresh.previous_attempts.push(BuildAttempt {
+        number,
+        started_at: previous.started_at.clone(),
+        ended_at: previous.ended_at.clone().unwrap_or_else(|| now.to_owned()),
+        wall_ms: previous.wall_ms,
+        tree: previous.tree.clone(),
+        total_steps: previous.total_steps,
+        steps: previous
+            .steps
+            .iter()
+            .map(|s| AttemptStep {
+                name: s.name.clone(),
+                index: s.index,
+                status: match s.status {
+                    StepStatus::Running => StepStatus::Stopped,
+                    status => status,
+                },
+                exit: s.exit,
+                wall_ms: s.wall_ms,
+                start_offset_ms: s.start_offset_ms,
+                admission_wait_ms: s.admission_wait_ms,
+                errors: s.errors,
+                warnings: s.warnings,
+                log_bytes: s.log.as_ref().map(|_| s.log_bytes),
+                first_log_bytes: s.first_attempt.as_ref().map(|first| first.log_bytes),
+            })
+            .collect(),
+    });
+    let keep = hgl_ai_build_client::summary::PREVIOUS_ATTEMPTS;
+    let history = &mut fresh.previous_attempts;
+    history.drain(..history.len().saturating_sub(keep));
+}
 
 pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
     // Admission reports count the exact host OOM reason, including during preparation.
@@ -643,9 +696,27 @@ fn drive_at_width<const WIDTH: usize>(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> Driven {
+    let s = start(meta, exec, &opts.log_dir, BuildStatus::Running);
+    drive_started::<WIDTH>(exec, ws, recipe, meta, opts, cancel, s, progress)
+}
+
+/// Builder retries keep the run root and attempt history in the summary.
+/// Only the executor writes under the attempt-specific log directory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_started<const WIDTH: usize>(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    recipe: &Recipe,
+    meta: &Meta,
+    opts: &Options,
+    cancel: &Cancel,
+    mut s: Summary,
+    progress: &mut dyn FnMut(&Summary),
+) -> Driven {
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
-    let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    s.base_sha.clone_from(&meta.base_sha);
+    s.slot = meta.slot;
     if meta.head.is_some() || meta.base.is_some() {
         // Read both ids from one commit before any recipe step can change the checkout.
         let result = exec.git(

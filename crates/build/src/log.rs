@@ -127,6 +127,16 @@ pub(crate) fn retained_foreground(
         .map(|pid| (saved, pid)))
 }
 
+/// Keep the original layout for first attempts and legacy builds. Derive
+/// each directory from the number, never from a path in a run record.
+pub(crate) fn attempt_dir(root: &Path, number: u32) -> std::path::PathBuf {
+    if number > 1 {
+        root.join(format!("attempt-{number}"))
+    } else {
+        root.to_owned()
+    }
+}
+
 fn read_in(
     dir: &std::fs::File,
     summary: &Summary,
@@ -146,7 +156,35 @@ fn read_in(
                 .name
         }
     };
-    let rel = if let Some(s) = summary
+    // An unqualified name always selects the current attempt. Older logs
+    // are addressed as attempt-N/STEP or attempt-N/STEP@first.
+    let mut number = summary.attempt.unwrap_or(1);
+    let rel = if let Some((prefix, name)) = step.split_once('/')
+        && let Some(n) = prefix.strip_prefix("attempt-")
+    {
+        number = n.parse().map_err(|_| "invalid attempt number")?;
+        let (stem, first) = name
+            .strip_suffix("@first")
+            .map_or((name, false), |s| (s, true));
+        if !single_component(stem)
+            || !summary
+                .previous_attempts
+                .iter()
+                .filter(|a| a.number == number)
+                .flat_map(|a| &a.steps)
+                .any(|s| {
+                    s.name == stem
+                        && if first {
+                            s.first_log_bytes.is_some()
+                        } else {
+                            s.log_bytes.is_some()
+                        }
+                })
+        {
+            return Err("file is not named by the build attempt".into());
+        }
+        format!("{name}.log")
+    } else if let Some(s) = summary
         .steps
         .iter()
         .find(|s| s.name == step && s.log.is_some())
@@ -191,7 +229,8 @@ fn read_in(
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err("invalid log path".into());
     }
-    let mut f = open_file(dir, path).map_err(|e| e.to_string())?;
+    let path = attempt_dir(Path::new(""), number).join(path);
+    let mut f = open_file(dir, &path).map_err(|e| e.to_string())?;
     let metadata = f.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("log is not a regular file".into());

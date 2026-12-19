@@ -5,12 +5,30 @@ use hgl_ai_proto::utc_now_stamp;
 
 /// Bound on one message in the hub's copy.
 pub const HUB_MESSAGE: usize = 300;
+/// One inline retry, plus room for a previous delivery interrupted by shutdown.
+pub const PREVIOUS_ATTEMPTS: usize = 2;
+const ATTEMPT_STEPS: usize = 256;
+
 /// Remove paths that only have meaning on the host that ran the build.
 pub fn portable(s: &Summary) -> Summary {
     let mut copy = s.clone();
     copy.log_dir.clear();
     for step in &mut copy.steps {
         step.log = None;
+    }
+    let history = &mut copy.previous_attempts;
+    history.drain(..history.len().saturating_sub(PREVIOUS_ATTEMPTS));
+    history.retain(|a| {
+        hgl_ai_proto::parse_stamp(&a.started_at).is_some()
+            && hgl_ai_proto::parse_stamp(&a.ended_at).is_some()
+    });
+    for attempt in history {
+        attempt.tree = attempt
+            .tree
+            .take()
+            .filter(|t| hgl_ai_proto::check_head(t).is_ok());
+        attempt.steps.truncate(ATTEMPT_STEPS);
+        attempt.steps.retain(|s| crate::recipe::name_ok(&s.name));
     }
     copy
 }

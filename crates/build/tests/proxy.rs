@@ -1583,6 +1583,17 @@ time = "2m"
         BuildStatus::Pass,
         "retried after the reconnect: {s:?}"
     );
+    assert_eq!(s.attempt, Some(2));
+    assert_eq!(s.previous_attempts.len(), 1);
+    let first = &s.previous_attempts[0];
+    assert_eq!(first.tree, s.tree);
+    assert_eq!(first.steps[0].name, "build");
+    assert_eq!(
+        first.steps[0].status,
+        hgl_ai_proto::build::StepStatus::Stopped
+    );
+    let run = store::run_get(&bus, &s.id).await.unwrap().unwrap();
+    assert_eq!(run.previous_attempts, s.previous_attempts);
     assert!(w.jobs().is_empty(), "{:?}", w.jobs());
     assert_eq!(std::fs::read_dir(cache).unwrap().count(), 0);
     // The retry checked out in a directory of its own, which no stale cleanup of the

@@ -183,6 +183,8 @@ pub(crate) mod tests {
             reoffered_from: None,
             queued_ms: None,
             queue_position: None,
+            attempt: None,
+            previous_attempts: Vec::new(),
             source_head: None,
             checkout_sha: None,
             tree: None,
@@ -230,6 +232,34 @@ pub(crate) mod tests {
         assert!(receipt.log_dir.is_empty());
         assert!(receipt.steps[0].log.is_none());
         assert_eq!(s.steps[0].log.as_deref(), Some("/private/logs/test.log"));
+    }
+
+    #[test]
+    fn only_current_steps_count_and_shared_attempts_are_bounded_and_path_free() {
+        let mut prior = sample();
+        let mut step = StepSummary::new("test", StepStatus::Fail);
+        step.log = Some(prior.log_dir.clone());
+        step.reason = Some(prior.log_dir.clone());
+        step.artifacts.push(prior.log_dir.clone());
+        prior.steps = vec![step; 300];
+        let mut current = sample();
+        crate::driver::next_attempt(&mut current, &prior, "20261127T083300Z");
+        current
+            .steps
+            .push(StepSummary::new("test", StepStatus::Pass));
+        current.status = overall(&current.steps);
+        assert_eq!(current.status, BuildStatus::Pass);
+        assert_eq!(step_counts(&current), (1, 0, 0));
+        let mut extra = current.previous_attempts[0].clone();
+        extra.tree = Some(prior.log_dir.clone());
+        extra.steps[0].name = prior.log_dir.clone();
+        current.previous_attempts.extend([extra.clone(), extra]);
+        let hub = bounded(&current);
+        assert_eq!(hub.previous_attempts.len(), 2);
+        assert!(hub.previous_attempts.iter().all(|a| a.steps.len() == 255));
+        let receipt = crate::store::receipt_body(&current);
+        assert!(!receipt.contains(&prior.log_dir));
+        assert_eq!(serde_json::from_str::<Summary>(&receipt).unwrap(), hub);
     }
 
     #[test]

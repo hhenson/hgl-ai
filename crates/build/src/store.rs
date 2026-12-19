@@ -108,6 +108,31 @@ pub(crate) fn saved_progress(dir: &Path, job: &BuildJob, host: &str, seq: u64) -
     .then_some(s)
 }
 
+pub(crate) fn matches_request(job: &BuildJob, run: &Summary) -> bool {
+    job.id == run.id
+        && job.repo == run.repo
+        && Some(&job.head) == run.head.as_ref()
+        && job.base == run.base
+        && Some(&job.requester) == run.requester.as_ref()
+}
+
+/// Under the idle guard, recover a progress write that preceded its hub
+/// update. A failed local write can also leave an older snapshot behind.
+pub(crate) fn recover_progress(dir: &Path, run: &Summary, seq: u64) -> Option<Summary> {
+    let job = crate::service::saved_request(dir)?;
+    if !matches_request(&job, run) || job.worktree != run.worktree {
+        return None;
+    }
+    let saved = saved_progress(dir, &job, &run.host, seq)?;
+    (saved.attempt.is_some()
+        && (saved.attempt > run.attempt
+            || (saved.attempt == run.attempt
+                && saved.wall_ms >= run.wall_ms
+                && saved.steps.len() >= run.steps.len()
+                && (run.ended_at.is_none() || saved.ended_at.is_some()))))
+    .then_some(saved)
+}
+
 pub(crate) fn saved_builder_result(
     dir: &Path,
     id: &str,
