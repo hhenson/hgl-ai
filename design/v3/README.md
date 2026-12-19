@@ -97,7 +97,7 @@ From hgl-ai#2356, 2026-12-18.
 | The builder builds and tests, and removes its output after each build. | The builder builds, in the task's own tree, which keeps its build output. The tester tests what was built. | The owner, 2026-12-18: building and testing are two responsibilities, and a task's builds use the compiler's own cache. |
 | The operator lands what the rules have cleared and deploys at the owner's word. | The coordinator asks the lander; deploy rolls. The operator relays the owner's words, and asks for a landing at the owner's word through the same gate. It may also override: one named head lands though the rules have not cleared it, on the record. Every unit that can hold work back has such a way out, in one shape. | The owner's priority of 2026-12-18: the operator only interacts. The override and the way out are the owner's words of the same day, for faults and cases that no rule foresaw. |
 | On a spent allowance the controller moves the work. | The coordinator binds the task's worker again on another account, by the rules document, and the bridges hand its state over. What was pushed is kept. The session is carried where the model stays the same and the runtime can carry it. | No model turn for a rule. The owner approved cutting hgl-ai#1028 on 2026-12-18, and decided the rest on 2026-12-19. |
-| A seat stands: a model set by configuration, under a name, which waits for work. A review starts fresh each round, in a fresh worktree. | A worker is bound to one task and cleared with it. The coordinator chooses its account and model for that task, inside one count of workers for the fleet. One reviewer keeps its context for a pull request, and reads the task's one tree in its turn. The control seats still stand. | The owner's decision of 2026-12-19 (hgl-ai#2445): no seat is tied to an account "just in case". |
+| A seat stands: a model set by configuration, under a name, which waits for work. A review starts fresh each round, in a fresh worktree. | A worker is bound to one task and cleared with it. The coordinator chooses its account and model for that task, inside the account's limit, and starts a task only inside the fleet's one count of tasks in hand. One reviewer keeps its context for a pull request, and reads the task's one tree in its turn. The control seats still stand. | The owner's decision of 2026-12-19 (hgl-ai#2445): no seat is tied to an account "just in case". |
 | A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
 
@@ -199,7 +199,7 @@ stands for work "just in case". The record is hgl-ai#2445. It changes v3 only.
 | | The owner's decision | Where it is drawn |
 | --- | --- | --- |
 | 1 | v3 only. The pages and the contracts are changed before they land, and v2 keeps its seats until the switch. | Pages 2, 3 and 4. Page 8 is read as its first lines say until its text is changed (hgl-ai#2446). |
-| 2 | N is one count of active workers for the fleet, with limits for an account in the rules: one Claude on the Agy account at a time, for example. | The [rules](3-contracts.md#rules) and [coordinator](3-contracts.md#coordinator) cards. [Workflow 1](4-workflows.md#1-task-intake-and-dispatch). |
+| 2 | N is one count of active workers for the fleet, with limits for an account in the rules: one Claude on the Agy account at a time, for example. Refined on the same day (hgl-ai#2452): active is bound and not running, and N counts the active issues that are open, "more about the work less about the workers", with "an obvious expectation on workers". | The [rules](3-contracts.md#rules) and [coordinator](3-contracts.md#coordinator) cards. [Workflow 1](4-workflows.md#1-task-intake-and-dispatch). Readings 1, 2, 11, 16 and 20 below. |
 | 3 | One reviewer worker for a pull request keeps its context across rounds. The final Astra round is a worker of its own, `review-final-<repo>#N`. | [Workflow 3](4-workflows.md#3-review). The [roles](3-contracts.md#roles) card. |
 | 4 | An account that runs out in the middle of a task: the task is bound again to a new worker on another account, which resumes from the pushed branch and the task's notes. Committed and pushed work is not lost. As first worded the session was lost. By decision 10 as refined, a new account of the same model carries the session where a probe of the runtime says that it is safe, and otherwise the first wording holds. | [Workflow 12](4-workflows.md#12-a-worker-is-bound-again). The [bridge](3-contracts.md#bridge) and [coordinator](3-contracts.md#coordinator) cards. |
 | 5 | The control roles keep their names: controller, triage, architect, designer, operator. | [Page 2](2-architecture.md#seats-and-workers). |
@@ -215,23 +215,38 @@ stands for work "just in case". The record is hgl-ai#2445. It changes v3 only.
 | 15 | Several accounts of one runtime under one user of a host are a standard feature, for every runtime. Each account is a login with its own directory, signed in from afar and named in the rules with its host, runtime, plan and limits. Every seat adaptor states how it points its CLI at a login's directory. Where a CLI cannot, the adaptor declares that not available, a second login of that runtime on that user is refused, and a further account goes on another user. Usage reads every login as an account, and the coordinator chooses among accounts. A login that is missing or not signed in is refused when configured. | [Page 2](2-architecture.md#an-account-is-a-login). The [rules](3-contracts.md#rules), [seat adaptors](3-contracts.md#seat-adaptors), [bridge](3-contracts.md#bridge), [usage](3-contracts.md#usage), [coordinator](3-contracts.md#coordinator) and [install](3-contracts.md#install) cards. |
 
 Where the decisions left room, v3 reads them as follows. These readings are the designer's.
-The owner has not been asked them. The architect signs them off with this change, and
-puts to the owner any that should be the owner's.
+The owner has not been asked them, but for the first: the owner decided on 2026-12-19
+what N counts (hgl-ai#2452). The architect signs them off with this change, and puts to
+the owner any that should be the owner's.
 
-1. **"Active" is bound.** A worker counts from its binding until its task is over, with
-   a turn running or not. That is the owner's rule of 2026-12-15 (hgl-ai#2268) in these
-   terms: a task keeps its place until it lands. A limit of an account counts the same
-   way, and can be set for one model on an account. A control seat counts against the
-   limit of its account and not against N.
-2. **Reviews are not starved.** Room goes first to the work nearest a landing: a final
-   review, a review, an ask of a debugger or a test writer, and then a new task. A new
-   task starts only while every review of the tasks already started, and its own, can
-   still be bound: a place in N, and an account of a family that wrote none of that
-   task, inside its limit, for each stage that the rules ask. Room in N alone does not
-   show that. Two implementors can hold the only accounts of two families, each of
-   which the other's review needs, and then neither change lands. The same is checked
-   again when a writer is bound again: it goes to a family that has not yet written only
-   where a family is still left to review.
+1. **"Active" is bound, and N counts tasks.** The owner decided both on 2026-12-19
+   (hgl-ai#2452). A place is held from the start until the task is over, with a turn
+   running or not. And N counts the active issues, not the workers. So N is the count of
+   tasks in hand for the fleet. A task takes one place of N from the decision that starts
+   it until it lands or closes, and its implementor, its reviewers, its debugger and its
+   test writer take no further place. N = 10 is ten tasks in flight, and a task in review
+   holds one place. That is the work slot of the owner's rule of 2026-12-15
+   (hgl-ai#2268). The rest is read from that answer, by the architect (hgl-ai#2452,
+   comment 86988). A limit of an account, which can be set for one model on an account,
+   counts the workers that are bound to it, each from its binding until its task is over:
+   "one Claude on the Agy account at a time" is one task on that account until it lands.
+   The limits carry what the owner expects of the workers, so no second count, of workers
+   for the fleet, is added. Should one be wanted, it is one more row of the rules. A
+   control seat counts against the limit of its account and not against N. The cap of
+   open pull requests for a repository (coordinator 5) stands beside N, as a row of its
+   own: N is for the fleet, and counts a task from its start. A pin update takes no place
+   of N. That is the designer's: it follows a landing, runs no model, and its worker has
+   no account.
+2. **Reviews are not starved.** A review takes no place of N, so it never waits for N. It
+   needs an account, and there room goes first to the work nearest a landing: a final
+   review, a review, an ask of a debugger or a test writer, and then a new task. That
+   order is among the limits. A new task starts only while N has room for it, and while
+   every review of the tasks already started, and its own, can still be bound: an account
+   of a family that wrote none of that task, inside its limit, for each stage that the
+   rules ask. Room in N does not show that. Two implementors can hold the only accounts
+   of two families, each of which the other's review needs, and then neither change
+   lands. The same is checked again when a writer is bound again: it goes to a family
+   that has not yet written only where a family is still left to review.
 3. **More names by the same rule.** A stage of review beyond the owner's two is
    `review-<stage>-<repo>#N`: the light check of review 2 is `review-light-`. A task has
    one worker of a name at a time. The owner's "tester role" is the role that v3 calls
@@ -281,13 +296,13 @@ puts to the owner any that should be the owner's.
     test output and its logs. Its sessions are forgotten and its handoff records go. What
     is on the hub stays: the record and the result of a build, a verdict, and the
     artifact of a landed unit, which deploy may still install.
-11. **No limit for a host is added.** N and the limits of the accounts bound the load,
-    and every run is under **cap**. A limit for a host would be one more row of the same
-    kind. An account is one login on one host (decision 15), so the account gives the
-    host. Among accounts that the order leaves level, a host where the task has been
-    worked comes first, by the bindings of its workers, then the host of the worker's
-    last binding, the fewest workers bound, the name. **tree** states nothing on the
-    hub, so the preference is by the bindings and not by the places.
+11. **No limit for a host is added.** N bounds the work in hand, the limits of the
+    accounts bound the load, and every run is under **cap**. A limit for a host would be
+    one more row of the same kind. An account is one login on one host (decision 15), so
+    the account gives the host. Among accounts that the order leaves level, a host where
+    the task has been worked comes first, by the bindings of its workers, then the host
+    of the worker's last binding, the fewest workers bound, the name. **tree** states
+    nothing on the hub, so the preference is by the bindings and not by the places.
 12. **The designer is a control role of its own,** with its own seat and its own layer
     (decisions 5 and 12). It states no sign-off, which is the architect's. **The
     operator is not a seat:** it is the owner's local session, as page 2 has had it.
@@ -301,12 +316,13 @@ puts to the owner any that should be the owner's.
     head and the `main` that the result names.
 15. **No state of a tree is recorded for a build.** With the round end, every build of a
     role's tree is of a pushed commit. The `tree record` of the earlier text goes.
-16. **A debugger or a test writer counts only while an ask of it is open.** It stays
-    bound, with its session and its tree, until the task is over (decision 9). An idle
-    one holds no place of N. Otherwise one debug would cost a place until the landing.
-    A later ask binds nothing, so it takes its room as a bind does, and waits where
-    there is none. An ask is open until the worker's `evt.roles.done` for it, and not
-    until its report is delivered.
+16. **A debugger or a test writer counts in its account's limit only while an ask of it
+    is open.** It stays bound, with its session and its tree, until the task is over
+    (decision 9). An idle one takes no room of the limit. Otherwise one debug would cost
+    its account a worker until the landing. For N this says nothing: the task has its one
+    place, with a debugger or without. A later ask binds nothing, so it takes its room in
+    the limit as a bind does, and waits where there is none. An ask is open until the
+    worker's `evt.roles.done` for it, and not until its report is delivered.
 17. **`replay` sits with decision 10.** Decision 10 throws the model's state away when
     the model changes. Decision 11 offers `replay` to another model of the same runtime.
     v3 reads them together: the session of the first model is deleted at `release` in
@@ -329,11 +345,15 @@ puts to the owner any that should be the owner's.
     record that a displaced turn wrote is never read.
 20. **A control seat's topic has the shape of a worker:** a name of the seat and the
     issue, a document, bindings, a session and a bundle of its own, state of the two
-    levels, and a handover. It counts against no count. It is handed over when its next
-    note comes, and not when the seat's row changes. Which control roles distil when a
-    topic closes is a row of the rules document: the architect and the designer first
-    (hgl-ai#2451, question 7). For the others the closing note clears the topic with no
-    model run.
+    levels, and a handover. A topic takes no place of N. Where its task is a worker's,
+    that task has its one place, and a question or a sign-off lands no change. A task
+    that a control seat works itself, a change to a layer, is an active issue as any
+    other: it takes one place of N from the decision that gives it to the seat until it
+    lands or closes. In both cases the seat counts against the limit of its account,
+    once. A topic is handed over when its next note comes, and not when the seat's row
+    changes. Which control roles distil when a topic closes is a row of the rules
+    document: the architect and the designer first (hgl-ai#2451, question 7). For the
+    others the closing note clears the topic with no model run.
 21. **"With the role"** is read as one file for each role, in a repository. A row of the
     rules document names the place. No layer's text is in the code of hgl-ai.
 22. **The index of open topics is not written in a layer.** Decision 12 puts it in the

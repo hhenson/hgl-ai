@@ -191,9 +191,10 @@ model: its change goes through the gate like any other.
 
 The owner's decision of 2026-12-19, as hgl-ai#2445 records it: workers are no longer
 named, standing seats that are tied to an account "just in case". The fleet keeps a count
-of active workers. For each task the coordinator selects the account and the model, the
-task is bound to that instance, and when the task clears, the worker and its state are
-cleared.
+of active workers, which the owner refined on the same day: it counts the active issues,
+the work more than the workers (hgl-ai#2452). For each task the coordinator selects the
+account and the model, the task is bound to that instance, and when the task clears, the
+worker and its state are cleared.
 
 A **seat** is where a role runs its model: one session, of one account and one model, on
 one host, served by that host's bridge. A note is addressed to a seat by its name. v3 has
@@ -219,14 +220,20 @@ owner's local session, which types `hgl-ai` and is served by no bridge.
    nor the host. The written name is for a person. In a contract a worker is its parts:
    its role, its repository and its number, and no unit reads them out of the name
    ([page 3](3-contracts.md#what-holds-for-every-contract), point 8).
-2. **The fleet has a count.** The rules document holds one count of workers for the
-   fleet, N, and a limit for an account, or for one model on an account: one Claude on
-   the Agy account at a time, for example. A worker counts from the step that binds it
-   until its task is over, whether a turn of it runs or not. So a task keeps its place
-   until it lands or closes (the owner, 2026-12-15, hgl-ai#2268). A debugger and a test
-   writer are the one exception. Each stays bound until its task is over, and counts
-   only while an ask of it is open. A later ask takes its room again before its note is
-   sent, and waits where there is none.
+2. **The fleet has a count, and an account a limit.** The rules document holds one count
+   for the fleet, N, and a limit for an account, or for one model on an account: one
+   Claude on the Agy account at a time, for example. N counts tasks, and not workers (the
+   owner, 2026-12-19, hgl-ai#2452). A task takes one place of N from the decision that
+   starts it until it lands or closes, whether a turn of it runs or not (the owner,
+   2026-12-15, hgl-ai#2268). Its workers take no further place, so a task in review holds
+   one place, as a task that is still being written does. A limit counts the workers that
+   are bound to its account, each from the step that binds it until its task is over,
+   whether a turn of it runs or not. A debugger and a test writer are the one exception.
+   Each stays bound until its task is over, and counts in the limit only while an ask of
+   it is open. A later ask takes its room there again before its note is sent, and waits
+   where there is none. A control seat counts in the limit of its account and takes no
+   place of N. A task that it works itself, a change to a layer, takes one place, as any
+   task does.
 3. **The coordinator chooses for each task.** The model comes from the rules: the mix of
    models for the role and the task's class, the family that may review a change, and the
    model of a final review. The account is one that offers that model, by the account
@@ -235,9 +242,10 @@ owner's local session, which types `hgl-ai` and is served by no bridge.
    more than one, the coordinator takes first a host where the task has been worked, by
    the bindings of its workers, and then, among those and among the others alike: the host
    of the worker's last binding, the fewest workers bound, the first by name. No account
-   waits for work under a seat of its own. A task is started only while its reviews can
-   still be bound: for each stage that the rules ask of it, a place in the count and an
-   account of a family that wrote none of it, with room in its limit.
+   waits for work under a seat of its own. A task is started only while N has room for
+   it and its reviews can still be bound: for each stage that the rules ask of it, an
+   account of a family that wrote none of it, with room in its limit. A review takes no
+   place of N, so none waits for N.
 4. **A worker is bound.** Its choice is a binding, with a number. Every turn of the
    worker continues the binding's session, in the task's tree. Nothing is set up again
    from turn to turn. A debugger and a test writer are bound at the task's first ask for
@@ -463,7 +471,9 @@ topic, and a topic has the shape of a worker: a name of the seat and the issue, 
 document, bindings and a session of its own, state of the two levels, and a handover of
 its own when its account or its model changes. It differs in two
 things. The seat keeps its own name, which its notes are addressed to. And a topic counts
-against no count.
+for nothing by itself. The seat is in the limit of its account once, whatever its topics.
+Only a task that the seat works itself takes a place of N, as any task does
+([above](#seats-and-workers), point 2).
 
 **In a handover.** The base and the topic are text, so they are the same for every
 account, model and runtime. The bundle names them and never copies them: the base by the

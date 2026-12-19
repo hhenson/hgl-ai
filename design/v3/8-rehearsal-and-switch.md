@@ -15,8 +15,9 @@ still speaks of v3's implementor and reviewer seats. Until its text is changed
 (hgl-ai#2446), read it so:
 
 - A seat of v3 that implements or reviews is a worker, which the coordinator binds for
-  one task. The pilot's "two seats" are a count of two workers on the accounts of the
-  pilot's host.
+  one task. The pilot's "two seats" are a count of one task, with the limits of the
+  accounts of the pilot's host for its implementor and its reviewer: N counts tasks, and
+  a limit counts workers (hgl-ai#2452).
 - Where a step gives a carried task back "to the seat that had it in v2", it names an
   account and a model of that family: `step TASK assign --account ACCOUNT --model
   MODEL`, in place of `--seat SEAT`. The model is named because an account can offer

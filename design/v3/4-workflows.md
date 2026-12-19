@@ -65,15 +65,18 @@ sequenceDiagram
   bound, the first by name. That is the history of the bindings and no reading of the
   places: a place that only a build made gives no preference. The bridge of that host
   writes the binding, and the worker's first note follows.
-- A worker is bound only while the fleet's count and the account's limit have room. At
-  the count the task waits, and `hgl-ai status` says for what.
+- A task is started only while the fleet's count, N, has room for it. N counts the
+  tasks in hand and not their workers: a task takes one place from this decision until
+  it lands or closes (the owner, 2026-12-19, hgl-ai#2452). A worker is bound only while
+  its account's limit has room. Where N or the limit has none the task waits, and
+  `hgl-ai status` says for what.
 - A new task is started only while its reviews, and those of the tasks already started,
-  can still be bound. For each stage that the rules ask of a task that takes a place in
-  the count, and an account that offers a model of a family which wrote none of that
-  task, with room in its limit. Room in the count alone does not show it: two
-  implementors can hold the only accounts of two families, where each one's review
-  needs the other's. A task that cannot be started so waits, and `hgl-ai status` names
-  the stage and the family that it waits for.
+  can still be bound. A review takes no place of N. For each stage that the rules ask of
+  a task it takes an account that offers a model of a family which wrote none of that
+  task, with room in its limit. Room in N does not show it: two implementors can hold
+  the only accounts of two families, where each one's review needs the other's. A task
+  that cannot be started so waits, and `hgl-ai status` names the stage and the family
+  that it waits for.
 - The decision is published before the note that it sends, and the note names it. So a
   note never arrives ahead of its reason, and a restart between the two sends the note
   of a decision that is on the hub.
@@ -447,8 +450,8 @@ sequenceDiagram
 - Clearing a worker ends every binding of it. A session that an earlier binding kept,
   because the one after it was never proven, is forgotten then, with its bundle, by the
   bridge of its host: at once, or when that host is back. No model runs for it.
-- From the landing on the task's workers count no more against the fleet's count. A task
-  that closes is cleared the same way.
+- From the landing on the task holds no place of N, and its workers count in no limit. A
+  task that closes is cleared the same way.
 
 ## 6. Deploy
 
@@ -620,7 +623,7 @@ sequenceDiagram
   losing it loses no rule that was recorded. The change takes effect first and is recorded
   just after, so a hub lost in between loses that revision. `design/` has it the other way
   round: see page 7.
-- A typed value (a cap, the count of workers, a limit, the model mix, an account order, a
+- A typed value (a cap, the count of tasks, a limit, the model mix, an account order, a
   hold, a schedule) is checked before it is written. A change to the mix holds for the
   next worker that is bound, and a worker that is bound keeps its binding. A text rule
   reaches the controller seat with its next turn: the bridge reads the rules document
@@ -724,15 +727,14 @@ sequenceDiagram
   that is to be debugged on has a login of an account that the mix gives for debugging,
   and so a bridge. Where it has none, the ask goes to the controller seat.
 - The worker is bound at the task's first debug and stays bound until the task is over,
-  with its session and its tree (the owner, 2026-12-19, decision 9). So a second debug
-  of a task has the context of the first. Between asks it counts against no count. So
-  a later ask takes room as a bind does: its note is sent only while the count and the
-  account's limit have room, and the ask waits otherwise. An ask is open until the
-  debugger's `evt.roles.done`, which names it and which the coordinator reads. The
-  report is a note to the asker and can wait at a held seat, so nothing is counted by
-  it. A later ask that names a
-  build on another host binds the worker again, on that host (workflow 12), and a debug
-  tree is made there.
+  with its session and its tree (the owner, 2026-12-19, decision 9). So a second debug of
+  a task has the context of the first. Between asks it counts in no limit, and it never
+  takes a place of N: the task has its one place. So a later ask takes room as a bind
+  does: its note is sent only while the account's limit has room, and the ask waits
+  otherwise. An ask is open until the debugger's `evt.roles.done`, which names it and
+  which the coordinator reads. The report is a note to the asker and can wait at a held
+  seat, so nothing is counted by it. A later ask that names a build on another host binds
+  the worker again, on that host (workflow 12), and a debug tree is made there.
 - Debugging never runs in the task's tree (decision 8). The debug tree is the task's
   own, `<repo>#N-debug`, with build output of its own. It is put at the commit that the
   failed build names and starts from the build output of the task's tree. Every build
@@ -850,7 +852,7 @@ The three stalls of hgl-ai#2372, which had no way out or only a workaround on 20
 | --- | --- | --- |
 | Trees of closed issues stay on a host whose seats are held. | The hold is unchanged: it keeps back the `closed` note. In v3 the tree goes in the turn that the note starts. Today the bridge removes it itself, with no agent turn. | `hgl-ai bridge override tree remove TREE`, from any host: the bridge of the tree's host runs it. |
 | A hold queues the clean-up notes. | Unchanged. | `hgl-ai bridge override deliver NOTE --at REVISION` starts that one turn under the hold. |
-| The cap counts the trees of closed issues. | Gone: a cap counts the open work in the picture, and the count of workers those of the tasks that are open, never trees. | Where a count is wrong all the same, `hgl-ai coordinator override step TASK assign --account ACCOUNT`. |
+| The cap counts the trees of closed issues. | Gone: a cap counts the open work in the picture, N the tasks that are open and a limit their workers, never trees. | Where a count is wrong all the same, `hgl-ai coordinator override step TASK assign --account ACCOUNT`. |
 
 Whether a hold should keep back a clean-up note at all is the question of hgl-ai#2372. v3
 leaves the rule as it is and gives the step.
@@ -1034,13 +1036,14 @@ sequenceDiagram
 - **The change is a change like any other.** It has a task of its own, which the role
   opens (`req.forge.write`) before a line of the layer is changed. The closing turn can
   propose a change and open its task, but it changes no file and pushes nothing. The task
-  is given to the seat that proposed it, as a topic of its own, and the turn that writes
-  and pushes the change is stamped for that task. So the lander has the writer of a
-  layer's change under the task's own number, as for every change. A topic whose task is a
-  change to a layer proposes nothing more when it closes. The change is made in the
-  repository that holds the layer, and is built, reviewed and landed there. The architect
-  signs off a change to the designer's layer, and the operator checks a change to the
-  architect's. What the lander needs for it is a landing setting, as for every change.
+  is given to the seat that proposed it, as a topic of its own. It takes a place of N as
+  any task does, and is given only while N has room. The turn that writes and pushes the
+  change is stamped for that task. So the lander has the writer of a layer's change under
+  the task's own number, as for every change. A topic whose task is a change to a layer
+  proposes nothing more when it closes. The change is made in the repository that holds
+  the layer, and is built, reviewed and landed there. The architect signs off a change to
+  the designer's layer, and the operator checks a change to the architect's. What the
+  lander needs for it is a landing setting, as for every change.
 - **A worker distils through the architect.** A worker's handoff record has a part for
   what it would add to a layer: a pitfall, a convention that it had to find out. When
   the worker is cleared, its role sends those lines to the architect seat as a `distil`

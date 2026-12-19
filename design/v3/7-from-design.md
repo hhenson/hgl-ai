@@ -338,8 +338,9 @@ seats have which capability" (roles 11). "A turn starts only when notes arrive" 
 2).
 v3, by the owner's decision of 2026-12-19 (hgl-ai#2445): a worker is bound to one task
 and cleared with it. The coordinator chooses its account and its model for that task,
-from the mix in the rules document and from what each account has left, inside one count
-of workers for the fleet and a limit for each account. One reviewer worker takes every
+from the mix in the rules document and from what each account has left, inside a limit
+for each account. A task is started inside one count of tasks for the fleet, and holds
+its place there until it lands (hgl-ai#2452). One reviewer worker takes every
 round of a pull request and keeps its context, and a final round is a worker of its own.
 The control seats still stand, under their names. A task has one tree on a host, which
 its workers take in turn: the role commits and pushes at the end of every turn (roles 4,
