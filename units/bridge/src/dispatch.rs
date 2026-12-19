@@ -43,7 +43,7 @@ fn closes(ask: &Value, msg: &Message) -> bool {
         && ask["task"] == task(msg)
 }
 
-fn waiting(ask: &Value) -> bool {
+pub(super) fn waiting(ask: &Value) -> bool {
     matches!(ask["kind"].as_str(), Some("build" | "test"))
 }
 

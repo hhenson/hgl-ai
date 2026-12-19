@@ -233,25 +233,34 @@ impl Bridge {
     pub(super) async fn answer_soft_limit(&mut self, msg: &Message) -> Result<Reply> {
         let body = &msg.body;
         if let Some(wait) = body.get("wait") {
-            for seat in self
+            let Some(seat) = self
                 .seats
-                .values_mut()
-                .filter(|s| s.cfg.seat() == wait["seat"])
-            {
-                let mut doc = seat.doc.lock().await;
-                let mut next = doc.value.clone();
-                if let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) {
-                    asks.retain(|a| {
-                        !(a["id"] == wait["ask"]
-                            && a["task"] == wait["task"]
-                            && matches!(a["kind"].as_str(), Some("build" | "test")))
-                    });
-                }
-                if next != doc.value {
-                    doc.save(&self.bus, next).await?;
-                }
-            }
-            // End is idempotent, including after the reply was lost.
+                .values()
+                .find(|s| !s.retiring && s.cfg.seat() == wait["seat"])
+            else {
+                return Ok(Reply::refused("seat is not served here"));
+            };
+            let mut doc = seat.doc.lock().await;
+            let mut next = doc.value.clone();
+            let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
+                return Ok(Reply::refused("seat is not waiting"));
+            };
+            let Some(i) = asks.iter().position(|a| {
+                dispatch::waiting(a) && a["id"] == wait["ask"] && a["task"] == wait["task"]
+            }) else {
+                let ids = asks
+                    .iter()
+                    .filter(|a| dispatch::waiting(a))
+                    .filter_map(|a| a["id"].as_str())
+                    .collect::<Vec<_>>();
+                return Ok(Reply::refused(if ids.is_empty() {
+                    "seat is not waiting".to_owned()
+                } else {
+                    format!("seat is waiting on {}", ids.join(", "))
+                }));
+            };
+            asks.remove(i);
+            doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
         if let Some(run) = self
@@ -269,7 +278,11 @@ impl Bridge {
 impl RunningTurn {
     fn answer(&mut self, body: &Value, by: &str) -> Reply {
         if self.ending {
-            return Reply::done();
+            return if body["decision"]["action"] == "end" {
+                Reply::done()
+            } else {
+                Reply::refused("turn is ending")
+            };
         }
         let mut warning = self.warning.lock().unwrap();
         let mut line = json!({"v":1,"by":by,"turn":self.id,"decision":body["decision"],"reason":body["reason"]});
@@ -329,6 +342,7 @@ mod tests {
         let end = json!({"decision":{"action":"end"},"reason":"finished"});
         assert_eq!(run.answer(&end, "operator").state, kit::State::Accepted);
         assert_eq!(run.answer(&end, "operator").state, kit::State::Done);
+        assert_eq!(run.answer(&answer, "operator").state, kit::State::Refused);
         let reply = answers.recv().await.unwrap();
         assert_eq!(reply["decision"]["action"], "end");
         assert!(reply.get("warning").is_none());

@@ -42,17 +42,53 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
     }
 }
 
+const END_WAIT: &str = "bridge/req.bridge.run.v1.examples/ok/end-wait.json";
+
+fn worker_wait() -> Value {
+    serde_json::from_slice(&std::fs::read(contracts().join(END_WAIT)).unwrap()).unwrap()
+}
+
+// The kit expects every ok request to succeed. Give its end-wait example
+// a seat served in this slice. Play the original worker request below too.
+fn control_fixture(root: &Path) -> Value {
+    fn copy(src: &Path, dst: &Path) {
+        std::fs::create_dir(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    copy(&contracts(), root);
+    let mut example = worker_wait();
+    example["body"]["wait"]["seat"] = json!({"kind":"control","name":"desk"});
+    std::fs::write(root.join(END_WAIT), example.to_string()).unwrap();
+    let wait = &example["body"]["wait"];
+    json!({"seat":wait["seat"],"asks":[{"kind":"build","id":wait["ask"],"task":wait["task"]}]})
+}
+
 #[tokio::test(start_paused = true)]
 async fn service() {
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path(), "roles".into());
+    let root = dir.path().join("contracts");
+    let seat = control_fixture(&root);
     let report = contract::service_with(
-        &[contracts()],
+        &[root],
         Path::new("unit.toml"),
         |p| {
-            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", json!({}));
+            // The seat reads envelopes from its own two inbox subjects.
+            // reads_of only derives note filters from note body contracts.
+            p.hub
+                .reads("bridge", &["note.desk".into(), "note.control.desk".into()]);
+            p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(json!([])));
         },
         |hub| async move {
+            hub.doc_create(SEAT, seat).await?;
             let boot = hub.clock().now();
             Bridge::start(hub, opts, boot).await
         },
@@ -509,13 +545,31 @@ async fn end_wait_is_scoped_to_the_ask_and_task() {
     let mut running = h.start().await;
     let place = h.send("later").await;
     h.state("waiting", None).await;
-    for issue in [11, 12] {
-        let id=h.p.ask("bridge","run",json!({"wait":{"seat":{"kind":"control","name":"desk"},
-            "task":{"repo":"demo","issue":issue},"ask":"old"},"decision":{"action":"end"},"reason":"cancel"})).unwrap();
+    let request = |seat: &str, issue: u64, ask: &str| {
+        json!({"wait":{"seat":{"kind":"control","name":seat},
+            "task":{"repo":"demo","issue":issue},"ask":ask},"decision":{"action":"end"},"reason":"cancel"})
+    };
+    for body in [
+        request("desk", 11, "old"),
+        request("desk", 12, "other"),
+        request("elsewhere", 12, "old"),
+        worker_wait()["body"].clone(),
+    ] {
+        let id = h.p.ask("bridge", "run", body.clone()).unwrap();
         running.wait(|s| s.answered.contains(&id)).await;
-        if issue == 11 {
-            assert_eq!(h.record().await["asks"][0]["id"], "old");
+        let reply = h.p.reply(&id).unwrap();
+        assert_eq!(reply.body["state"], "refused");
+        if body["wait"]["seat"]["name"] == "desk" {
+            assert!(reply.body["reason"].as_str().unwrap().contains("old"));
         }
+        assert_eq!(h.record().await["asks"][0]["id"], "old");
+    }
+    for expected in ["done", "refused"] {
+        let id =
+            h.p.ask("bridge", "run", request("desk", 12, "old"))
+                .unwrap();
+        running.wait(|s| s.answered.contains(&id)).await;
+        assert_eq!(h.p.reply(&id).unwrap().body["state"], expected);
     }
     h.ack(&place).await;
     assert_eq!(h.record().await["asks"], json!([]));
