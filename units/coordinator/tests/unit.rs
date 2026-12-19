@@ -172,6 +172,23 @@ fn seven_pending_plus_a_draft_block_the_ninth_but_allow_followups() {
 }
 
 #[test]
+fn a_pull_can_cover_only_one_task_and_exact_identity_wins() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    f.rules.fleet.open_prs.insert("demo".into(), 2);
+    f.snapshot.pulls.insert("demo".into(), [100].into());
+    f.snapshot.slots.extend([task(1), task(2)]);
+    f.snapshot.task_prs.insert(task(1), 100);
+    f.snapshot.task_prs.insert(task(2), 100);
+    assert_eq!(f.select(3, "impl").unwrap_err(), "cap reached: demo 2 of 2");
+
+    f.snapshot.slots = [task(100)].into();
+    assert!(f.select(3, "impl").is_ok());
+    f.snapshot.slots.insert(task(1));
+    assert_eq!(f.select(3, "impl").unwrap_err(), "cap reached: demo 2 of 2");
+}
+
+#[test]
 fn either_final_can_take_the_last_slot_after_a_limit_shrinks() {
     let mut f = fixtures();
     for n in [1, 2] {

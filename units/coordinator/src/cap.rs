@@ -67,6 +67,7 @@ pub struct Snapshot {
     pub workers: BTreeMap<Worker, History>,
     pub pending: BTreeMap<Worker, Binding>,
     pub pulls: BTreeMap<String, BTreeSet<u64>>,
+    pub pr_tasks: BTreeMap<String, BTreeMap<u64, Task>>,
     pub slots: BTreeSet<Task>,
     pub task_prs: BTreeMap<Task, u64>,
 }
@@ -285,19 +286,23 @@ impl Pool<'_> {
             return Ok(());
         };
         let s = self.snapshot;
-        let pulls = s.pulls.get(repo);
-        let count = pulls.map_or(0, BTreeSet::len)
-            + active
-                .union(&s.slots)
-                .filter(|t| {
-                    t.repo == *repo
-                        && !s.ended(t)
-                        && !s
-                            .task_prs
-                            .get(t)
-                            .is_some_and(|p| pulls.is_some_and(|ps| ps.contains(p)))
-                })
-                .count();
+        // Reserve exact identities first. The state scans can see a link
+        // on only one side. Each pair consumes one task and one open PR.
+        let mut pulls = s.pulls.get(repo).cloned().unwrap_or_default();
+        let open = pulls.len();
+        let mut tasks: BTreeSet<_> = active
+            .union(&s.slots)
+            .filter(|t| t.repo == *repo && !s.ended(t) && !pulls.remove(&t.issue))
+            .collect();
+        if let Some(links) = s.pr_tasks.get(repo) {
+            for (number, task) in links {
+                if pulls.contains(number) && tasks.remove(task) {
+                    pulls.remove(number);
+                }
+            }
+        }
+        tasks.retain(|t| !s.task_prs.get(t).is_some_and(|p| pulls.remove(p)));
+        let count = open + tasks.len();
         if count >= limit {
             return Err(format!("cap reached: {repo} {count} of {limit}"));
         }

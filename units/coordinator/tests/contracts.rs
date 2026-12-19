@@ -775,6 +775,32 @@ async fn a_state_slot_counts_for_the_repository_only() {
 }
 
 #[tokio::test]
+async fn a_pull_links_an_existing_slot_even_before_the_task_lists_the_pull() {
+    let (p, unit, ctx, m) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    for key in ctx.hub.doc_keys("doc.state.pr.").await.unwrap() {
+        revise(&p, "state", &key, |r| r["repo"] = json!("other")).await;
+    }
+    let assigned = example("state/doc.state.task.v1.examples/ok/assigned.json");
+    let mut pr = example("state/doc.state.pr.v1.examples/ok/with-task.json");
+    pr["task"]["issue"] = assigned["issue"].clone();
+    let state = p.connect("state");
+    state
+        .doc_create("doc.state.task.assigned", assigned)
+        .await
+        .unwrap();
+    state.doc_create("doc.state.pr.linked", pr).await.unwrap();
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["fleet"] = json!({"open_prs":{"hgl-ai":2}});
+    })
+    .await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let note = p.hub.stored().pop().unwrap().decode().unwrap();
+    assert_eq!(note.env.kind, "note.assign", "{}", note.body);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_late_retry_refusal_cannot_undo_an_existing_bind() {
     let (mut p, unit, ctx, m) = setup().await;
     let answering = p.answer_requests(&unit).await;

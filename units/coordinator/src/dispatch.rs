@@ -371,10 +371,14 @@ impl Dispatch {
         }
         for pr in documents(hub, "doc.state.pr.").await? {
             let repo = pr["repo"].as_str().context("missing repo")?;
-            s.pulls
-                .entry(repo.into())
-                .or_default()
-                .insert(pr["number"].as_u64().context("missing PR")?);
+            let number = pr["number"].as_u64().context("missing PR")?;
+            s.pulls.entry(repo.into()).or_default().insert(number);
+            if let Some(task) = pr.get("task") {
+                s.pr_tasks
+                    .entry(repo.into())
+                    .or_default()
+                    .insert(number, serde_json::from_value(task.clone())?);
+            }
         }
         let usage = documents(hub, "doc.usage.account.")
             .await?
