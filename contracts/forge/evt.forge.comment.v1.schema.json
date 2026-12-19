@@ -26,7 +26,7 @@
         },
         "author": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
           "description": "The forge account that wrote it."
         },
         "at": {
@@ -55,13 +55,13 @@
             },
             "line": {
               "type": "integer",
-              "minimum": 1
+              "minimum": 1,
+              "description": "Omit when the forge gives no current line, including file-level and removed-line comments."
             }
           },
           "required": [
             "id",
-            "path",
-            "line"
+            "path"
           ]
         },
         "cut": {

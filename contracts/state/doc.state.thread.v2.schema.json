@@ -40,7 +40,7 @@
         },
         "author": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
           "description": "The forge account that wrote it."
         },
         "at": {
@@ -96,7 +96,7 @@
           },
           "author": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
             "description": "The forge account that wrote it."
           },
           "body": {
@@ -165,7 +165,7 @@
           },
           "author": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
             "description": "The forge account that wrote it."
           },
           "verdict": {
@@ -226,7 +226,7 @@
                 },
                 "author": {
                   "type": "string",
-                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
                   "description": "The forge account that wrote it."
                 },
                 "at": {
@@ -259,7 +259,7 @@
                 "body"
               ]
             },
-            "description": "One piece per inline comment or reply. The comment's thread supplies thread (its id), path and line."
+            "description": "One piece per inline comment or reply. The comment's thread supplies thread (its id), path and, where present, line."
           },
           "cut": {
             "type": "integer",
