@@ -689,14 +689,105 @@ async fn the_documents_of_the_fixtures_are_read_under_their_keys() {
     report.assert_clean();
     let mut seen = seen.lock().unwrap().clone();
     seen.sort();
+    // The contract's own examples are read beside them, under their file names.
     assert_eq!(
         seen,
         [
+            "doc.keeper.shelf.1",
+            "doc.keeper.shelf.bad-1",
             "doc.keeper.shelf.broken",
             "doc.keeper.shelf.main",
             "doc.keeper.shelf.side"
         ]
     );
+}
+
+const LIMITS: &str = "name = \"asker\"\nconsumes = [\"doc.keeper.limits.v1\"]\n";
+
+/// A contract of one document under its own name is read, and is given a good and a bad
+/// document of the same name, one at a time and alone.
+#[tokio::test]
+async fn a_document_that_is_its_contracts_name_is_read_alone() {
+    let toml = unit_toml(LIMITS);
+    let report = contract::documents_with(
+        &contracts(),
+        &toml,
+        |player| {
+            player.fixtures = Fixtures::new()
+                .doc("doc.keeper.limits.v1", "", json!({ "limit": 5 }))
+                .bad_doc("doc.keeper.limits.v1", "", json!({ "limit": 0 }));
+        },
+        read_limits_value,
+    )
+    .await;
+    report.assert_clean();
+    let played = report.played.join("\n");
+    assert_eq!(
+        played.matches("fixture doc.keeper.limits.v1 at ").count(),
+        2,
+        "{played}"
+    );
+    assert!(played.contains("limits.v1.examples/ok/1.json"), "{played}");
+    assert!(played.contains("limits.v1.examples/bad/1.json"), "{played}");
+}
+
+async fn read_limits_value(
+    hub: std::sync::Arc<dyn hgl_ai_kit::Hub>,
+    name: String,
+) -> Result<(), String> {
+    let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+    let value = doc.map(|d| d.value).unwrap_or_default();
+    match value["limit"].as_u64() {
+        Some(n) if n >= 1 => Ok(()),
+        _ => Err(format!("no limit in {value}")),
+    }
+}
+
+/// Each case is the only document: a sibling written for another case is not listed.
+#[tokio::test]
+async fn each_document_is_read_with_no_other() {
+    let toml = unit_toml("name = \"asker\"\nconsumes = [\"doc.keeper.shelf.v1\"]\n");
+    let alone = |hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String| async move {
+        let keys = hub
+            .doc_keys("doc.keeper.shelf.")
+            .await
+            .map_err(|e| e.to_string())?;
+        match keys == [name.clone()] {
+            true => read_shelf(hub, name).await,
+            false => Err(format!("not alone: {keys:?}")),
+        }
+    };
+    contract::documents(&contracts(), &toml, alone)
+        .await
+        .assert_clean();
+}
+
+/// A good document has a field that the reader does not know, and a reader that refuses
+/// it is found.
+#[tokio::test]
+async fn a_good_document_has_a_field_that_a_reader_does_not_know() {
+    let toml = unit_toml(COUNTER);
+    let unknown = hgl_ai_kit::testing::player::UNKNOWN;
+    let strict = move |hub: std::sync::Arc<dyn hgl_ai_kit::Hub>, name: String| async move {
+        let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+        match doc.as_ref().is_some_and(|d| d.value.get(unknown).is_some()) {
+            true => Err("an unknown field".into()),
+            false => read_shelf(hub, name).await,
+        }
+    };
+    let all = contract::documents(&contracts(), &toml, strict)
+        .await
+        .findings
+        .join("\n");
+    assert!(
+        all.contains("ok/1.json: the unit refuses doc.keeper.shelf.1: an unknown field"),
+        "{all}"
+    );
+    // The bad one is refused as it is, and a reader that ignores the field is clean.
+    assert!(!all.contains("bad/1.json"), "{all}");
+    contract::documents(&contracts(), &toml, read_shelf)
+        .await
+        .assert_clean();
 }
 
 /// A reader that reads what its unit.toml does not consume is refused by the hub and

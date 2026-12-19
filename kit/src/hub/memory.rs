@@ -226,7 +226,8 @@ impl State {
 
     /// A read of `wanted`, a name or a filter: open to an identity that no limit names;
     /// else to its own unit's names and what its limits cover. A refusal is kept.
-    fn may_read(&mut self, identity: &str, wanted: &str) -> bool {
+    /// `reported` is what a refusal names, where it is not what is checked.
+    fn may_read(&mut self, identity: &str, wanted: &str, reported: &str) -> bool {
         let mut limits = self
             .reads
             .iter()
@@ -236,7 +237,7 @@ impl State {
             || unit_of(wanted).is_some_and(|u| self.unit(identity).as_deref() == Some(u))
             || limits.any(|(_, filters)| filters.iter().any(|f| covers(f, wanted)));
         if !open {
-            let refusal = (identity.to_owned(), wanted.to_owned());
+            let refusal = (identity.to_owned(), reported.to_owned());
             if !self.refused.contains(&refusal) {
                 self.refused.push(refusal);
             }
@@ -304,6 +305,12 @@ impl MemoryHub {
     /// ([`Self::refused_reads`]). One that no limit names reads anything.
     pub fn reads(&self, who: &str, filters: &[String]) {
         self.lock().reads.push((who.to_owned(), filters.to_vec()));
+    }
+
+    /// Forget every document, so that the next case starts with none, as a hub of its
+    /// own would. Revisions go on rising, and what was written stays in [`Self::writes`].
+    pub fn drop_docs(&self) {
+        self.lock().docs.clear();
     }
 
     /// Each read that a limit refused: the identity and the name or filter, once each.
@@ -637,9 +644,14 @@ impl MemoryClient {
 
     /// Refuse a read of `wanted` that this identity's limits do not cover.
     fn check_read(&self, wanted: &str) -> Result<()> {
-        match self.hub.lock().may_read(&self.identity, wanted) {
+        self.check_read_as(wanted, wanted)
+    }
+
+    /// [`Self::check_read`] of `wanted`, where a refusal names `reported`.
+    fn check_read_as(&self, wanted: &str, reported: &str) -> Result<()> {
+        match self.hub.lock().may_read(&self.identity, wanted, reported) {
             true => Ok(()),
-            false => Err(State::denied(&self.identity, wanted)),
+            false => Err(State::denied(&self.identity, reported)),
         }
     }
 
@@ -1046,10 +1058,15 @@ impl Hub for MemoryClient {
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
-        // What is listed is `prefix` and more: the names under it, as a filter.
-        match prefix.ends_with('.') {
-            true => self.check_read(&format!("{prefix}>"))?,
-            false => self.check_read(prefix)?,
+        // What is listed is `prefix` and more: the names under it, as a filter. A prefix
+        // that ends inside a token also reaches its siblings, so the whole of what
+        // precedes its last token is what is read.
+        match (prefix.ends_with('.'), prefix.rsplit_once('.')) {
+            (true, _) => self.check_read(&format!("{prefix}>"))?,
+            (false, Some((before, _))) => {
+                self.check_read_as(&format!("{before}.>"), prefix)?;
+            }
+            (false, None) => self.check_read_as(">", prefix)?,
         }
         let state = self.hub.lock();
         Ok(state
@@ -1308,6 +1325,29 @@ mod tests {
                 "evt.keeper.y"
             ]
         );
+    }
+
+    /// A prefix that ends inside a token reaches its siblings: an exact name read does not
+    /// list them, and the refusal names the prefix.
+    #[tokio::test]
+    async fn a_prefix_inside_a_token_lists_no_sibling() {
+        let (hub, _clock) = MemoryHub::scripted();
+        let deploy = hub.connect("deploy");
+        for name in ["doc.deploy.set", "doc.deploy.set.x", "doc.deploy.settings"] {
+            deploy.doc_create(name, json!(1)).await.unwrap();
+        }
+        hub.reads("reader", &["doc.deploy.set".into()]);
+        let reader = hub.connect("reader");
+        assert!(reader.doc_get("doc.deploy.set").await.unwrap().is_some());
+        assert!(denied(&reader.doc_keys("doc.deploy.set").await));
+        assert!(denied(&reader.doc_keys("doc.deploy.set.").await));
+        assert!(denied(&reader.doc_keys("doc").await));
+        let names: Vec<String> = hub.refused_reads().into_iter().map(|(_, n)| n).collect();
+        assert_eq!(names, ["doc.deploy.set", "doc.deploy.set.>", "doc"]);
+        // Read as a unit's stem and under it, the listing is of what the limit covers.
+        hub.reads("lister", &["doc.deploy.>".into()]);
+        let lister = hub.connect("lister");
+        assert_eq!(lister.doc_keys("doc.deploy.set").await.unwrap().len(), 3);
     }
 
     /// A limit that names a unit holds each identity of it, on each host.

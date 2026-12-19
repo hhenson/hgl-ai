@@ -209,6 +209,19 @@ impl Contracts {
         }
     }
 
+    /// `value` with a field that a reader does not know ([`UNKNOWN`]), where it is an
+    /// object and still passes the schema of `id`; else as it is.
+    pub fn with_unknown(&mut self, id: &str, value: &Value) -> Value {
+        let mut more = value.clone();
+        if let Some(object) = more.as_object_mut() {
+            object.insert(UNKNOWN.into(), json!(1));
+            if self.check_value(id, &more).is_empty() {
+                return more;
+            }
+        }
+        value.clone()
+    }
+
     /// The `doc.` contract under `contracts/`, of any unit, whose name `name` falls under.
     pub fn doc_contract(&self, name: &str) -> Option<String> {
         longest_stem(self.ids(), name)
@@ -333,8 +346,9 @@ impl Fixtures {
     }
 
     /// A good document of the contract `id` (`doc.keeper.shelf.v1`) at `key`, so that it is
-    /// `doc.keeper.shelf.<key>`. A contract with one is not given its `ok` examples as
-    /// documents under their file names.
+    /// `doc.keeper.shelf.<key>`; an empty key is a contract that is one document under
+    /// its own name, `doc.keeper.limits`. It is read beside the contract's `ok` examples,
+    /// and takes the place of the example that has its name.
     pub fn doc(mut self, id: &str, key: &str, value: Value) -> Self {
         self.docs.push(DocFixture {
             id: id.into(),
@@ -345,8 +359,9 @@ impl Fixtures {
         self
     }
 
-    /// A bad document of `id` at `key`, which the unit's reader must refuse. A contract
-    /// with one is not given its `bad` examples.
+    /// A bad document of `id` at `key`, which the unit's reader must refuse, beside the
+    /// contract's `bad` examples. A good and a bad one may have the same key: each is read
+    /// alone.
     pub fn bad_doc(mut self, id: &str, key: &str, value: Value) -> Self {
         self.docs.push(DocFixture {
             id: id.into(),
@@ -384,6 +399,10 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         let Some((stem, _)) = split_version(id) else {
             continue;
         };
+        // A stem of a unit and a name, `doc.deploy.set`, may be one document that is its
+        // own name; a stem of the unit alone, `doc.rules`, names only its keys.
+        let own = stem.starts_with("doc.") && unit_of(stem).is_some();
+        reads.extend(own.then(|| stem.to_owned()));
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
@@ -677,9 +696,12 @@ impl Player {
     }
 
     /// Each document that the unit reads (`doc.` in its `consumes`) as the player writes
-    /// it, each under a key. A contract's good documents are its fixtures' or, with none,
-    /// its `ok` examples under their file names; its bad ones are its fixtures' or its
-    /// `bad` examples under `bad-` and their file names. The findings are the examples
+    /// it, each under a key. A contract's good documents are its `ok` examples under
+    /// their file names and its fixtures' under theirs, and its bad ones its `bad`
+    /// examples under `bad-` and their file names and its fixtures'; where a fixture has
+    /// the name of an example, the fixture is the document. A good one has a field that a
+    /// reader does not know where the contract allows it. An empty key is the document
+    /// that is the contract's own name (`doc.deploy.set`). The findings are the examples
     /// that cannot be read.
     pub fn doc_cases(&mut self, unit: &UnitToml) -> (Vec<DocCase>, Vec<String>) {
         let (mut cases, mut findings) = (Vec::new(), Vec::new());
@@ -694,39 +716,47 @@ impl Player {
                     continue;
                 }
             };
-            for good in [true, false] {
-                let fixtures: Vec<&DocFixture> = self
-                    .fixtures
-                    .docs
-                    .iter()
-                    .filter(|d| d.id == *id && d.good == good)
-                    .collect();
-                if fixtures.is_empty() {
-                    let (examples, prefix) = match good {
-                        true => (&ok, ""),
-                        false => (&bad, "bad-"),
-                    };
-                    for ex in examples {
-                        let file = ex.file.file_stem().and_then(|s| s.to_str());
-                        let key = file
-                            .unwrap_or("example")
-                            .replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "-");
-                        cases.push(DocCase {
-                            from: ex.file.display().to_string(),
-                            name: format!("{stem}.{prefix}{key}"),
-                            value: ex.value.clone(),
-                            good,
-                        });
+            let named = |key: &str| match key.is_empty() {
+                true => stem.to_owned(),
+                false => format!("{stem}.{key}"),
+            };
+            let fixtures: Vec<&DocFixture> =
+                self.fixtures.docs.iter().filter(|d| d.id == *id).collect();
+            let taken: Vec<String> = fixtures.iter().map(|d| named(&d.key)).collect();
+            for (examples, good, prefix) in [(&ok, true, ""), (&bad, false, "bad-")] {
+                for ex in examples {
+                    let file = ex.file.file_stem().and_then(|s| s.to_str());
+                    let key = file
+                        .unwrap_or("example")
+                        .replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "-");
+                    let name = named(&format!("{prefix}{key}"));
+                    if taken.contains(&name) {
+                        continue;
                     }
-                }
-                for d in fixtures {
+                    let value = match good {
+                        true => self.contracts.with_unknown(id, &ex.value),
+                        false => ex.value.clone(),
+                    };
+                    let from = ex.file.display().to_string();
                     cases.push(DocCase {
-                        from: format!("fixture {} at {}", d.id, d.key),
-                        name: format!("{stem}.{}", d.key),
-                        value: d.value.clone(),
+                        from,
+                        name,
+                        value,
                         good,
                     });
                 }
+            }
+            for d in fixtures {
+                let value = match d.good {
+                    true => self.contracts.with_unknown(id, &d.value),
+                    false => d.value.clone(),
+                };
+                cases.push(DocCase {
+                    from: format!("fixture {} at {}", d.id, d.key),
+                    name: named(&d.key),
+                    value,
+                    good: d.good,
+                });
             }
         }
         (cases, findings)
@@ -754,18 +784,12 @@ impl Player {
         findings
     }
 
-    /// Before the unit's reader: each document that it reads, good and bad, written by
-    /// its owner. Each is a case, or a finding where it could not be written.
-    pub async fn supply_all_docs(&mut self, unit: &UnitToml) -> (Vec<DocCase>, Vec<String>) {
-        let (cases, mut findings) = self.doc_cases(unit);
-        let mut written = Vec::new();
-        for case in cases {
-            match self.write_doc(&case).await {
-                Ok(()) => written.push(case),
-                Err(e) => findings.push(e),
-            }
-        }
-        (written, findings)
+    /// Before one read of the unit's reader: the case's document, written by its owner as
+    /// the only document of the hub, so that cases that share a name or a prefix do not
+    /// meet.
+    pub async fn give_doc(&self, case: &DocCase) -> Result<(), String> {
+        self.hub.drop_docs();
+        self.write_doc(case).await
     }
 
     /// While the unit runs: answer each request that it sends to another unit
@@ -968,6 +992,7 @@ mod tests {
                 "evt.feed.say.v1",
                 "doc.rules.v1",
                 "doc.tester.run.v1",
+                "doc.deploy.set.v1",
                 "note.assign.v1",
                 "note.review.v1",
                 "up.v1",
@@ -983,7 +1008,10 @@ mod tests {
         assert_eq!(
             reads_of(&unit),
             [
+                "doc.deploy.set",
+                "doc.deploy.set.>",
                 "doc.rules.>",
+                "doc.tester.run",
                 "doc.tester.run.>",
                 "evt.*.override",
                 "evt.*.up",

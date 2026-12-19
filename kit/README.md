@@ -43,7 +43,8 @@ A file that a unit reads is given by its own start, which knows its path and for
 `contract::files` gives each consumed `file.` example to the unit's reader, as the value
 it reads as, and expects it to accept each `ok` one and refuse each `bad` one.
 `contract::documents` does the same with each consumed document, good and bad, through
-the unit's reader on the hub as the unit connects. Live JetStream permissions are
+the unit's reader on the hub as the unit connects, each as the only document, a good one with a
+field the reader does not know, beside any `Fixtures`. Live JetStream permissions are
 hgl-ai#2384's.
 
 A unit's contract tests are one call: `testing::contract::service` or

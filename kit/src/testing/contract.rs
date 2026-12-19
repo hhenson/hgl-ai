@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::command::{self, Command};
 use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
-use crate::testing::player::{Answering, Contracts, Player, UNKNOWN, UnitToml};
+use crate::testing::player::{Answering, Contracts, Player, UnitToml};
 use crate::way::{Reply, State};
 
 /// `contracts/common/` of the checkout: the shapes every unit reads (`envelope.v1`,
@@ -374,10 +374,14 @@ where
     player.limit_reads(&unit);
     prepare(&mut player);
     r.findings.extend(player.check_fixtures(&unit));
-    let (cases, findings) = player.supply_all_docs(&unit).await;
+    let (cases, findings) = player.doc_cases(&unit);
     r.findings.extend(findings);
     let hub = player.connect(&player.identity(&unit.name));
     for case in cases {
+        if let Err(e) = player.give_doc(&case).await {
+            r.findings.push(e);
+            continue;
+        }
         let read = read(Arc::clone(&hub), case.name.clone()).await;
         r.played.push(case.from.clone());
         match (case.good, read) {
@@ -421,13 +425,10 @@ pub fn files(
         };
         for (examples, good) in [(ok, true), (bad, false)] {
             for ex in examples {
-                let mut value = ex.value.clone();
-                if good && let Some(object) = value.as_object_mut() {
-                    object.insert(UNKNOWN.into(), json!(1));
-                    if !player.contracts.check_value(id, &value).is_empty() {
-                        value = ex.value.clone();
-                    }
-                }
+                let value = match good {
+                    true => player.contracts.with_unknown(id, &ex.value),
+                    false => ex.value.clone(),
+                };
                 r.played.push(ex.file.display().to_string());
                 let file = ex.file.display();
                 match (good, read(id, &value)) {
