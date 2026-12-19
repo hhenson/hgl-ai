@@ -17,7 +17,7 @@ use hgl_ai_proto::{Family, Seat, TaskKey, TreeRecord};
 use serde::Serialize;
 
 use super::evidence::{Fleet, Seats};
-use crate::forge::Forge;
+use crate::forge::{Forge, IssueSummary};
 use crate::routing::worker;
 use crate::{Result, Settings};
 
@@ -53,6 +53,9 @@ pub struct RepoSlots {
     /// Open pull requests and counted tasks; absent when the count could not be read.
     pub open: Option<usize>,
     pub free: usize,
+    /// Feature intake is paused: dispatch refuses ordinary assignments, so no slot is offered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// Why the count is unusable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
@@ -136,7 +139,12 @@ fn limit(s: &Settings, held: &BTreeMap<Seat, Vec<String>>, seat: &Seat) -> Optio
     (tasks.len() >= pool.max_active).then(|| format!("holds {}", tasks.join(", ")))
 }
 
-fn slots(repo: &str, cap: u32, row: Option<&capacity::Row>) -> RepoSlots {
+/// The row the snapshot keeps for `repo`: keyed by the lower-cased name, as dispatch does.
+fn row_of<'a>(repos: &'a BTreeMap<String, capacity::Row>, repo: &str) -> Option<&'a capacity::Row> {
+    repos.get(&hgl_ai_proto::repo_key(repo))
+}
+
+fn slots(repo: &str, cap: u32, row: Option<&capacity::Row>, paused: bool) -> RepoSlots {
     let (open, unread) = match row {
         None => (None, Some(capacity::missing_row(repo))),
         Some(row) => match capacity::cap_mismatch(repo, Some(cap), row.cap) {
@@ -149,6 +157,7 @@ fn slots(repo: &str, cap: u32, row: Option<&capacity::Row>) -> RepoSlots {
         cap,
         open,
         free: open.map_or(0, |n| (cap as usize).saturating_sub(n)),
+        paused,
         unread,
     }
 }
@@ -180,7 +189,7 @@ pub(super) fn assemble(
         .collect();
     let mut pairs = Vec::new();
     if !draining {
-        for repo in repos.iter().filter(|r| r.free > 0) {
+        for repo in repos.iter().filter(|r| r.free > 0 && !r.paused) {
             let allowed = s.intake_seats.get(&repo.repo);
             for seat in idle.iter().map(|i| &i.seat) {
                 if allowed.is_none_or(|a| a.contains(seat)) {
@@ -201,26 +210,69 @@ pub(super) fn assemble(
     }
 }
 
-/// The task's state on the forge. A closed or missing issue, or one labelled blocked,
-/// holds nothing.
-async fn task_state<F: Forge>(forge: &F, s: &Settings, task: &TaskKey) -> TaskState {
-    let item = match forge.issue(&task.repo, task.issue).await {
+/// What the forge answered for a task's issue. A closed or missing issue, or one labelled
+/// blocked, holds nothing; an unread one stays held.
+fn classify(found: Result<Option<IssueSummary>>, labels: &hgl_ai_config::WorkLabels) -> TaskState {
+    let item = match found {
         Ok(Some(item)) => item,
         Ok(None) => return TaskState::Closed,
         Err(_) => return TaskState::Unread,
     };
     if item.state != "open" {
-        return TaskState::Closed;
-    }
-    let labels = s.work_labels(&task.repo);
-    if item
+        TaskState::Closed
+    } else if item
         .labels
         .iter()
         .any(|l| labels.kind(l) == Some(WorkLabel::Blocked))
     {
-        return TaskState::Blocked;
+        TaskState::Blocked
+    } else {
+        TaskState::Open
     }
-    TaskState::Open
+}
+
+async fn task_state<F: Forge>(forge: &F, s: &Settings, task: &TaskKey) -> TaskState {
+    classify(
+        forge.issue(&task.repo, task.issue).await,
+        s.work_labels(&task.repo),
+    )
+}
+
+/// The trees and assignments the held-task rule reads, each as the observation of its own
+/// repository reconciled them (ended trees, displaced handoffs, closed tasks).
+#[derive(Default)]
+struct Observed {
+    trees: Vec<TreeRecord>,
+    pending: Vec<Assignment>,
+    seen: bool,
+}
+
+impl Observed {
+    /// Take the tasks of `repo` from its own observation, and from the first one also
+    /// those of repositories with no cap, which no observation refreshes.
+    fn absorb(&mut self, s: &Settings, repo: &str, trees: &[TreeRecord], pending: &[Assignment]) {
+        let first = !self.seen;
+        self.seen = true;
+        let take = |task: &TaskKey| {
+            task.repo.eq_ignore_ascii_case(repo)
+                || (first
+                    && !s
+                        .open_pr_caps
+                        .keys()
+                        .any(|r| r.eq_ignore_ascii_case(&task.repo)))
+        };
+        self.trees
+            .extend(trees.iter().filter(|t| take(&t.task)).cloned());
+        self.pending
+            .extend(pending.iter().filter(|a| take(&a.task)).cloned());
+    }
+}
+
+fn ensure_caps(s: &Settings) -> Result<()> {
+    if s.open_pr_caps.is_empty() {
+        return Err(crate::invalid("no [fleet.open_prs] caps configured"));
+    }
+    Ok(())
 }
 
 /// Read the fleet, the forge and the hub, and build the report. Writes nothing.
@@ -235,28 +287,25 @@ pub async fn read<F: Forge>(
         .state_get("mode")
         .await?
         .is_some_and(|m| m.value.trim() == "drain");
+    ensure_caps(s)?;
     let mut repos = Vec::new();
-    let mut pending = Vec::new();
+    let mut observed = Observed::default();
     for (repo, &cap) in &s.open_pr_caps {
         let key = hgl_ai_proto::repo_key(repo);
-        match crate::cap::observe(forge_for, bus, s, &fleet.hosts, &key).await {
-            Ok((snapshot, work, _)) => {
-                if pending.is_empty() {
-                    pending = work.pending.clone();
-                }
-                repos.push(slots(repo, cap, snapshot.repos.get(repo)));
-            }
-            Err(e) => repos.push(RepoSlots {
-                repo: repo.clone(),
-                cap,
-                open: None,
-                free: 0,
-                unread: Some(hgl_ai_proto::redact::single_line(&e.to_string(), 160)),
-            }),
-        }
+        // A hub read failure is an error, not an empty list: forge failures are
+        // already in-band, as an unavailable repository.
+        let (snapshot, work, _) =
+            crate::cap::observe(forge_for, bus, s, &fleet.hosts, &key).await?;
+        observed.absorb(s, repo, &work.trees, &work.pending);
+        repos.push(slots(
+            repo,
+            cap,
+            row_of(&snapshot.repos, repo),
+            !snapshot.feature_intake,
+        ));
     }
     let mut states = BTreeMap::<TaskKey, TaskState>::new();
-    let tasks: BTreeSet<&TaskKey> = fleet
+    let tasks: BTreeSet<&TaskKey> = observed
         .trees
         .iter()
         .filter(|t| !t.review && !t.host.starts_with(RETIRED_HOST_PREFIX))
@@ -269,7 +318,7 @@ pub async fn read<F: Forge>(
         };
         states.insert(task.clone(), state);
     }
-    let held = held_tasks(&fleet.trees, &pending, |t| {
+    let held = held_tasks(&observed.trees, &observed.pending, |t| {
         states.get(t).copied().unwrap_or(TaskState::Unread)
     });
     Ok(assemble(s, &fleet, &held, repos, draining))
@@ -312,7 +361,13 @@ impl fmt::Display for Report {
                 self.repos
                     .iter()
                     .map(|r| match (&r.open, &r.unread) {
-                        (Some(open), _) => format!("{} {open}/{} ({} free)", r.repo, r.cap, r.free),
+                        (Some(open), _) => format!(
+                            "{} {open}/{} ({} free{})",
+                            r.repo,
+                            r.cap,
+                            r.free,
+                            if r.paused { ", intake paused" } else { "" }
+                        ),
                         (None, why) => format!(
                             "{} ?/{} ({})",
                             r.repo,
@@ -325,6 +380,9 @@ impl fmt::Display for Report {
         )?;
         if self.draining {
             return writeln!(f, "dispatchable now: none (mode drain)");
+        }
+        if self.pairs.is_empty() && self.repos.iter().any(|r| r.paused) {
+            return writeln!(f, "dispatchable now: none (feature intake paused)");
         }
         let mut by_repo = BTreeMap::<&str, Vec<&str>>::new();
         for p in &self.pairs {

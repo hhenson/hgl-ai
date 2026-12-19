@@ -655,7 +655,7 @@ It exits 0 when healthy. With `--json` it returns an array of structured finding
 `hgl-ai fleet idle` is read-only and always exits 0 (`--json` for the structured form).
 It lists implementor seats with no live turn, dispatch hold or held task, each
 `[fleet.open_prs]` repository's open count against its cap, and the seat/repository
-pairs dispatchable now. A tree holds a task only while its issue is open and not
+pairs dispatchable now (none under `drain` or paused feature intake). A tree holds a task only while its issue is open and not
 labelled blocked; trees on a retired `hub.` host never hold one. The alerts stay with
 the idle-seat and idle-intake watchers.
 

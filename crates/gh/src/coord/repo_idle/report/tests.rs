@@ -154,7 +154,7 @@ fn only_seats_without_turn_hold_or_task_are_idle() {
         &s,
         &f,
         &held,
-        vec![slots("hgl-ai", 8, Some(&row(8, 6)))],
+        vec![slots("hgl-ai", 8, Some(&row(8, 6)), false)],
         false,
     );
     assert_eq!(names(&r), ["w1", "w5"]);
@@ -194,9 +194,9 @@ fn pairs_cross_idle_seats_with_repos_that_have_a_free_slot() {
     );
     let f = fleet(&["w1", "w2"], &[], Vec::new(), Holds::default());
     let repos = vec![
-        slots("compiler", 6, Some(&row(6, 5))),
-        slots("hgl-ai", 8, Some(&row(8, 6))),
-        slots("plugin", 2, Some(&row(2, 2))),
+        slots("compiler", 6, Some(&row(6, 5)), false),
+        slots("hgl-ai", 8, Some(&row(8, 6)), false),
+        slots("plugin", 2, Some(&row(2, 2)), false),
     ];
     let r = assemble(&s, &f, &BTreeMap::new(), repos, false);
     let pairs: Vec<_> = r
@@ -216,7 +216,7 @@ fn intake_seats_narrow_a_repository_and_drain_empties_the_pairs() {
     let mut s = settings(&["w1", "w2"], &[("hgl-ai", 8)]);
     s.intake_seats = BTreeMap::from([("hgl-ai".into(), [seat("w2")].into())]);
     let f = fleet(&["w1", "w2"], &[], Vec::new(), Holds::default());
-    let repos = || vec![slots("hgl-ai", 8, Some(&row(8, 6)))];
+    let repos = || vec![slots("hgl-ai", 8, Some(&row(8, 6)), false)];
     let r = assemble(&s, &f, &BTreeMap::new(), repos(), false);
     assert_eq!(names(&r), ["w1", "w2"]);
     assert_eq!(
@@ -232,10 +232,10 @@ fn intake_seats_narrow_a_repository_and_drain_empties_the_pairs() {
 
 #[test]
 fn an_unread_count_offers_no_slot() {
-    let none = slots("hgl-ai", 8, None);
+    let none = slots("hgl-ai", 8, None, false);
     assert_eq!((none.open, none.free), (None, 0));
     assert!(none.unread.as_deref().unwrap().starts_with("cap not read"));
-    let mismatch = slots("hgl-ai", 8, Some(&row(4, 1)));
+    let mismatch = slots("hgl-ai", 8, Some(&row(4, 1)), false);
     assert_eq!((mismatch.open, mismatch.free), (None, 0));
     assert!(mismatch.unread.is_some());
 }
@@ -246,8 +246,8 @@ fn the_tick_note_text_and_json_are_fixed() {
     let f = fleet(&["w1", "w2", "w3"], &["w3"], Vec::new(), Holds::default());
     let held = BTreeMap::from([(seat("w2"), vec!["hgl-ai#9".to_owned()])]);
     let repos = vec![
-        slots("compiler", 6, Some(&row(6, 6))),
-        slots("hgl-ai", 8, Some(&row(8, 6))),
+        slots("compiler", 6, Some(&row(6, 6)), false),
+        slots("hgl-ai", 8, Some(&row(8, 6)), false),
     ];
     let r = assemble(&s, &f, &held, repos, false);
     assert_eq!(
@@ -275,5 +275,110 @@ fn the_tick_note_text_and_json_are_fixed() {
         empty
             .to_string()
             .ends_with("dispatchable now: none (mode drain)\n")
+    );
+}
+
+fn issue(state: &str, labels: &[&str]) -> IssueSummary {
+    IssueSummary {
+        number: 1,
+        title: None,
+        state: state.into(),
+        is_pull_request: false,
+        labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+        body: None,
+        author: None,
+        created_at: None,
+    }
+}
+
+#[test]
+fn the_forge_answer_decides_whether_a_task_holds() {
+    let labels = hgl_ai_config::WorkLabels::defaults();
+    let blocked = labels.name(WorkLabel::Blocked).to_owned();
+    let found = |r| classify(r, labels);
+    assert_eq!(found(Ok(Some(issue("open", &[])))), TaskState::Open);
+    assert_eq!(
+        found(Ok(Some(issue("open", &["priority"])))),
+        TaskState::Open
+    );
+    assert_eq!(
+        found(Ok(Some(issue("open", &[blocked.as_str()])))),
+        TaskState::Blocked
+    );
+    assert_eq!(found(Ok(Some(issue("closed", &[])))), TaskState::Closed);
+    assert_eq!(found(Ok(None)), TaskState::Closed);
+    assert_eq!(found(Err(crate::invalid("down"))), TaskState::Unread);
+}
+
+#[test]
+fn a_repository_keeps_the_tasks_its_own_observation_reconciled() {
+    let s = settings(&["w1", "w2"], &[("a", 4), ("b", 4)]);
+    let assigned = |seat: &str, repo: &str, issue: u64| -> Assignment {
+        serde_json::from_value(json!({
+            "task": {"repo": repo, "issue": issue}, "seat": seat, "seq": issue, "class": null,
+        }))
+        .unwrap()
+    };
+    let mut seen = Observed::default();
+    // Observing `a` still lists a stale assignment in `b` and a task of an uncapped repo.
+    seen.absorb(
+        &s,
+        "a",
+        &[
+            tree("linux1", "w1", "a", 1, false),
+            tree("linux1", "w2", "other", 2, false),
+        ],
+        &[assigned("w1", "a", 3), assigned("w2", "b", 4)],
+    );
+    // Observing `b` reconciled that assignment away, and ended `w2`'s tree in `other`.
+    seen.absorb(&s, "b", &[], &[]);
+    let trees: Vec<_> = seen.trees.iter().map(|t| t.task.to_string()).collect();
+    assert_eq!(trees, ["a-1", "other-2"]);
+    let pending: Vec<_> = seen.pending.iter().map(|a| a.task.to_string()).collect();
+    assert_eq!(pending, ["a-3"]);
+}
+
+#[test]
+fn the_snapshot_row_is_found_by_the_lower_case_key() {
+    let rows = BTreeMap::from([("hgl-ai".to_owned(), row(8, 6))]);
+    assert_eq!(row_of(&rows, "hgl-ai").map(|r| r.count), Some(6));
+    assert_eq!(row_of(&rows, "Hgl-AI").map(|r| r.count), Some(6));
+    assert!(row_of(&rows, "other").is_none());
+}
+
+#[test]
+fn paused_intake_offers_no_pair_and_says_so() {
+    let s = settings(&["w1"], &[("hgl-ai", 8), ("plugin", 4)]);
+    let f = fleet(&["w1"], &[], Vec::new(), Holds::default());
+    let repos = vec![
+        slots("hgl-ai", 8, Some(&row(8, 6)), true),
+        slots("plugin", 4, Some(&row(4, 1)), false),
+    ];
+    let r = assemble(&s, &f, &BTreeMap::new(), repos, false);
+    assert_eq!(
+        r.pairs,
+        [Pair {
+            seat: seat("w1"),
+            repo: "plugin".into()
+        }]
+    );
+    let text = r.to_string();
+    assert!(text.contains("hgl-ai 6/8 (2 free, intake paused), plugin 1/4 (3 free)"));
+    assert!(text.ends_with("dispatchable now: plugin <- w1\n"));
+    let all = assemble(
+        &s,
+        &f,
+        &BTreeMap::new(),
+        vec![slots("hgl-ai", 8, Some(&row(8, 6)), true)],
+        false,
+    );
+    assert!(all.pairs.is_empty());
+    assert!(
+        all.to_string()
+            .ends_with("dispatchable now: none (feature intake paused)\n")
+    );
+    assert_eq!(
+        serde_json::to_value(&all.repos[0]).unwrap(),
+        json!({"repo": "hgl-ai", "cap": 8, "open": 6, "free": 2, "paused": true})
     );
 }
