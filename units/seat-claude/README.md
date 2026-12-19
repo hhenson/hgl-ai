@@ -91,8 +91,9 @@ from the credentials that would override a login; a login is placed by its accou
   the examples' args, the request file, lines, exit 2, other vendors' examples): with
   the designer, on #2483.
 - `where` gives an absolute path; the example's `sessions/impl-demo-12.2` is relative.
-- `--capture` puts v2's `Captured` on the result line as `captured`; run.v1 names no
-  field for it.
+- `--capture` writes v2's `Captured` to `<binding dir>/captures/<uuid>.json`, and the
+  result line names it as `capture` (#2395). run.v1 names no field for it, and the
+  file is not in the turn's directory: the adaptor reads none of the run's `env`.
 - For #2450, on the real CLI: that it refreshes credentials through the link, signs in
   without a terminal, and finds a session moved into its cwd's project for `--resume`.
 - On macOS a login's own directory is not available (v2: login profiles need Linux).

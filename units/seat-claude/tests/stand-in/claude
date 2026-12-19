@@ -9,6 +9,7 @@
 #   -p --output-format stream-json ... < PROMPT
 #                                  one run; a word of the prompt picks the ending:
 #                                  `quota`, `refuse`, `crash`, else it ends well
+#                                  (`tool`: after a Bash call)
 # A run keeps its session as the real CLI does:
 #   $CLAUDE_CONFIG_DIR/projects/<cwd, each character not a letter or digit as ->/<id>.jsonl
 # and `--resume ID` continues one there, or fails as the CLI does.
@@ -132,6 +133,11 @@ case $prompt in
     ;;
 esac
 
+case $prompt in
+  *tool*)
+    echo "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"cargo test\"}}]},\"session_id\":\"$session\"}"
+    ;;
+esac
 echo "{\"type\":\"assistant\",\"uuid\":\"$answer\",\"parentUuid\":\"$user\",\"sessionId\":\"$session\",\"version\":\"$version\",\"message\":{\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"signed\",\"signature\":\"x\"},{\"type\":\"text\",\"text\":\"$text\"}]}}" >>"$file"
 echo "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]},\"session_id\":\"$session\"}"
 echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$text\",\"session_id\":\"$session\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}"

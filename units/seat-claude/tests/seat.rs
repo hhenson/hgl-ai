@@ -650,3 +650,43 @@ fn login_signs_a_login_in_by_its_pasted_code() {
         (1, &json!("not-available"))
     );
 }
+
+/// #2395: the capture is no line of `run`; a file holds it, and the result names it.
+#[test]
+fn a_capture_is_a_file_that_the_result_names() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let binding = h.binding_file(1);
+    let args = [
+        "run",
+        "--account",
+        "claude-a",
+        "--serves",
+        "impl-demo#12",
+        "--binding",
+        binding.to_str().unwrap(),
+        "--cwd",
+        h.cwd.to_str().unwrap(),
+        "--model",
+        OPUS,
+        "--capture",
+    ];
+    let out = h.call(&args, b"use a tool");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(kinds(&out), ["started", "usage", "result"]);
+    let file = PathBuf::from(out.result()["capture"].as_str().unwrap());
+    assert!(file.starts_with(h.where_("claude-a", 1)));
+    let captured: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(captured["actions"][0]["kind"], "command");
+    assert_eq!(captured["actions"][0]["argv"], "cargo test");
+    assert!(
+        captured["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("turn 1 of")
+    );
+    assert_eq!(captured["thinking"], Value::Null, "{captured}");
+    // Without --capture there is none.
+    let plain = h.run("claude-a", 1, OPUS, None, "use a tool");
+    assert!(plain.result().get("capture").is_none());
+}

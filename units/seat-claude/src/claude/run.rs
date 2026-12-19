@@ -264,15 +264,27 @@ pub async fn run(
     result.insert("line".into(), "result".into());
     result.insert("ended".into(), ended(&ran.ended));
     if r.capture {
-        // Not in cmd.seat.run.v1: what `--capture` captured (v2 `Captured`), for the
-        // turn record; an open point for the contract's designer.
-        result.insert(
-            "captured".into(),
-            serde_json::to_value(capture.finish()).unwrap_or(Value::Null),
-        );
+        // #2395: the capture is not among the lines; a file holds it and the result line
+        // names it. The file is in the binding's directory, since the adaptor reads none
+        // of the run's environment (cmd.seat.run.v1 `env`), where the turn's directory is.
+        match write_capture(&dir, &capture.finish()) {
+            Ok(file) => {
+                result.insert("capture".into(), file.to_string_lossy().into_owned().into());
+            }
+            Err(e) => tracing::warn!("writing the capture: {e}"),
+        }
     }
     out(&Value::Object(result));
     if success { 0 } else { 1 }
+}
+
+/// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
+fn write_capture(dir: &Path, c: &crate::shared::capture::Captured) -> std::io::Result<PathBuf> {
+    let captures = dir.join("captures");
+    crate::shared::login::private_dir(&captures)?;
+    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&file, serde_json::to_vec(c)?)?;
+    Ok(file)
 }
 
 #[cfg(test)]
