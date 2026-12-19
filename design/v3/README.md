@@ -14,6 +14,10 @@ take in turn, a task's state at two levels, a handover from one binding to the n
 context in layers. Pages 2, 3 and 4 are changed to it. The decisions and how they are
 read are [below](#workers-in-place-of-standing-seats).
 
+**Asked by the owner, 2026-12-19:** the fleet is seen from the task's side, as one row
+for each task and a timeline behind it (hgl-ai#2449). It rests on the workers above and
+is read [below](#the-fleet-seen-by-task).
+
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
 not yet been reached. So v3 keeps what holds in `design/`, draws again what does not, and
@@ -51,7 +55,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Thirteen sequence diagrams.
+4. [The key workflows](4-workflows.md). Fourteen sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -300,6 +304,53 @@ puts to the owner any that should be the owner's.
     architect's layer reaches the lander: the operator is no seat and states no
     sign-off. And which unit owns `hgl-ai backtest`: neither `design/` nor v3 has it.
     Each is an open point on a task that follows.
+
+## The fleet seen by task
+
+On 2026-12-19 the owner asked that telemetry pivot on the task, now that every worker is
+bound to one. The record is hgl-ai#2449. It rests on hgl-ai#2445 and changes v3 only.
+
+| | The owner's point | Where it is drawn |
+| --- | --- | --- |
+| 1 | One row for each task: the task, what is active now (coding, reviewing, building, testing, debugging and so on), the implementor's model and account, the reviewer's, and more. | [Page 2](2-architecture.md#the-fleet-seen-by-task). The [state](3-contracts.md#state) card. |
+| 2 | The row carries the progress of what runs: a build's steps for each platform against the usual time, a test run's counts and suite, a review's round, a landing's place in the queue. It comes from the builder's and the tester's own events. The set of fields is open. | [What holds for every contract](3-contracts.md#what-holds-for-every-contract), 7. The [builder](3-contracts.md#builder), [tester](3-contracts.md#tester) and [lander](3-contracts.md#lander) cards. |
+| 3 | Two levels in the view. A click on a task's row opens its history, from a second table with one row for each event. So the data is two tables: the current state, derived, and the history, appended and the source. The history pivots other ways too: by model, by account, by host. | Page 2. The state and [usage](3-contracts.md#usage) cards. [Workflow 14](4-workflows.md#14-a-tasks-row-and-its-timeline). |
+
+The operator put five proposals for the designer to settle. They are settled so:
+
+| The operator's proposal | Settled as |
+| --- | --- |
+| Ten states, one at a time, each change an event. | The ten states are kept. One at a time, by a fixed order where two things run. A change is read from the event that caused it, and no event is published for the change itself (reading 2 below). |
+| More columns: the pull request and its head, the round of review, the time in the state, the host, and the tokens and the cost of each binding. | All are in the row. The cost is **usage**'s to state. |
+| History: every change of state and every binding is kept, and gives figures for each model. | The timeline. The figures are **usage**'s, by model, account, host, role and class. |
+| Seen in the console's task view, in a command and in the owner's report. | All three, from the same documents. |
+| One writer: the state unit derives the table. | So. |
+
+The readings are the designer's. The architect signs them off, and the questions that
+are the owner's are put on hgl-ai#2449.
+
+1. **A test writer's turn shows as `TESTING`,** and a control seat's turn on a task that
+   it works itself, such as a design, as `CODING`. No state is added to the ten.
+2. **A change of state is no event of its own.** A state is a reading of other units'
+   events. Published as an event it would be the same fact in a second form, with a
+   second writer, and the two could differ after a picture is built again. Nothing acts
+   on a state: the coordinator decides from the events and the picture.
+3. **The history table is the hub's events.** **state** keeps the pivot by task, and
+   **usage** the counts by model, account and host. No third store is added.
+4. **A cost is counted in one place.** `design/` has it so: no count is kept anywhere
+   but in the usage service. So **usage** states a task's cost as an event, and the row
+   shows it.
+5. **A review's progress is its round, its time and its tokens so far.** "Files or
+   findings done" would be the model's own word in the middle of its turn, and costs
+   tokens to say. It is not drawn.
+6. **Progress is stated when a step or a suite ends,** and not on a clock, so a long
+   build does not fill the hub.
+7. **A time is the hub's.** A sender's clock can step back. The kit gives each event
+   with the time at which the hub took it, and a duration is between two of those.
+8. **How long a timeline is kept is a row of the rules document.** History is no record
+   (hub 5 of `design/`), and the figures are sums that stay.
+9. **How a trial of two models is set is not drawn.** The figures that it would be read
+   from are.
 
 ## Not in this proposal
 

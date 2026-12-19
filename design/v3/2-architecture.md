@@ -3,7 +3,8 @@
 Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in place of
 standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 14), and
 drawn [below](#seats-and-workers), with the two levels of a task's state, the handover
-and the layers of context. What the decisions left open is read on the
+and the layers of context. The fleet seen by task: asked by the owner, 2026-12-19
+(hgl-ai#2449), and drawn [there](#the-fleet-seen-by-task) too. What the decisions left open is read on the
 [README](README.md#workers-in-place-of-standing-seats).
 
 v3 starts from [`design/`](../README.md). The picture below is the system diagram of
@@ -158,13 +159,13 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **kit** | Connects a unit to the hub, its settings and its health check. | Nothing. | Inside each unit. |
 | **checks** | Checks the repository's own rules: one change, one unit; a contract only grows; a context layer keeps to its cap. | Nothing. | The builder. |
 | **rules** | Holds what the owner adjusts, and changes it in one step. | The rules document. | Hub host. |
-| **state** | Builds the shared picture from events. | The picture: tasks, pull requests, seats, hosts. | Hub host. |
+| **state** | Builds the shared picture from events. | The picture: tasks, each with its row and its timeline, pull requests, seats, hosts. | Hub host. |
 | **coordinator** | Decides the next step of each task, by rule, with no model. | Assignments, review requests, send-backs, land requests. Which account and model works each task. | Hub host. |
 | **lander** | Moves `main`, one change at a time, by the landing rules. | `main` and the lander's mark beside it. The landing record. | Hub host. |
 | **forge adaptor** | Translates between the hub and the forge. | Everything written through the forge API. Forge events on the hub. | Hub host. |
 | **scheduler** | Says when each timed job is due, by a tick. It does none of the work. | Ticks. | Hub host. |
 | **watcher** | Looks for what is stuck and says so. | Stalls. | Hub host. |
-| **usage** | Counts what each account has left and what work costs. | The usage record. | Hub host. |
+| **usage** | Counts what each account has left and what work costs, by task, model, account and host. | The usage record. | Hub host. |
 | **owner** | Holds the owner's words: questions, answers and threads. | Threads and answers. | Hub host. |
 | **notifier** | Tells the owner what happened: what is urgent at once, the rest in a digest and a report. | What was sent, and whether it arrived. | Hub host. |
 | **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it reads documents and sends requests. | Hub host. |
@@ -395,6 +396,67 @@ carried as content. A new session, at `replay` or at `task-only`, starts with th
 in their order. A runtime that can fork a session which already holds the base may do so
 for each topic. That saves tokens and changes nothing else.
 
+### The fleet seen by task
+
+With every worker bound to a task, the fleet is read from the task's side (the owner,
+2026-12-19, hgl-ai#2449). The data is two tables.
+
+| | The row | The timeline |
+| --- | --- | --- |
+| What it is | The current state: one row for each task. | The history: one row for each event that bears on the task, in the hub's order. |
+| Its source | It is derived from the events of the timeline. | The events themselves. Each is stated by the unit where it happened, is appended and is never changed. |
+| Its writer | **state**, and no other: `doc.state.task.<repo>.<n>`. | Each event has its one writer. **state** keeps the pivot of them by task: `doc.state.timeline.<repo>.<n>`. |
+| It shows | The task, its one state and since when, the pull request and its head, the round of review, each worker as `model@account` with its host, its binding and what it has cost so far, and the progress of what runs. | The time, each change of state, each binding and each handover, the progress of each build, test run, review and landing, and the notes and the findings. |
+
+A task is in one state at a time.
+
+| State | The task is in it while |
+| --- | --- |
+| `QUEUED` | It is ready and no worker is bound for it yet. |
+| `CODING` | A turn of its implementor runs, on its assignment. |
+| `FIXING` | A turn of its implementor runs, on a send-back. |
+| `REVIEWING` | A turn of one of its reviewers runs. |
+| `DEBUGGING` | A turn of its debugger runs. |
+| `BUILDING` | A build of it runs, and no turn. |
+| `TESTING` | A test run of it runs, or a turn of its test writer, and no build. |
+| `LANDING` | The lander has its merge under way. |
+| `WAITING` | Nothing of it runs. The row says for what: a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, or another change. |
+| `DONE` | It landed or closed. |
+
+1. **No role writes the row** (V2). **state** derives it from events, as it derives the
+   whole picture. Deleted and folded again, it comes out the same.
+2. **One state, by a fixed order.** Where more than one thing of a task runs, the row
+   shows the first of these: a landing, a turn (an implementor's, then a reviewer's, then
+   a debugger's), a build, a test run. The progress still shows each thing that runs.
+3. **A change of state is a reading, not a new fact.** It is read from the event that
+   caused it: a turn that started, a build that ended, a receipt. The timeline's row of
+   that event names the change. So **state** publishes no event of its own for it, and
+   a picture that is built again has the same changes at the same events.
+4. **Progress is stated by the unit that does the work.** The builder states a build's:
+   for each platform the steps done of the total, the step that runs, and the time so far
+   against the usual time of that recipe. The tester states a run's: the tests passed,
+   failed and left, and the suite that runs. The lander states an ask's place in its
+   queue. A review's is its round, its time and its tokens so far, from the events that
+   are there already.
+5. **The set of progress fields is open.** A progress event has one shape for every
+   unit: the work, the task, and a list of named fields. **state** copies the latest
+   list into the row and reads no field of it. So a new kind of work adds its own fields
+   and the table keeps its shape.
+6. **A cost is usage's.** **usage** counts the tokens and the cost of each run, for the
+   task, the worker and its binding, a final reviewer's as any other, and states them.
+   **state** shows them and counts nothing.
+7. **The same events pivot other ways.** **usage** counts them by model, by account, by
+   host, by role and by class of task: the time and the cost of a task, its rounds of
+   review, the findings. Those figures are what the model mix is set by, and what a
+   trial of two models on one class of task is read from.
+8. **Seen in three places, from the same documents:** the console's task view, where a
+   click on a row opens the task's timeline; `hgl-ai status`, which prints the same
+   table, and `hgl-ai status TASK`, which prints the timeline; and the owner's status
+   report, which carries the table.
+9. **History is not the record.** What decides a matter is on the forge, as before. A
+   timeline is kept while its task is open, and after that for as long as a row of the
+   rules document says. The figures of **usage** are sums, and stay.
+
 This is v3 only. v2 keeps its seats until the switch
 ([page 8](8-rehearsal-and-switch.md)).
 
@@ -472,6 +534,7 @@ This table is against the code, not against `design/`. The code has not converge
 | Named seats stand on a host, each tied to one account and model, whether there is work or not. A reviewer starts fresh each round. | Control seats stand. A worker is bound to its task, on the account and model that the rules choose for it, and is cleared with the task. One reviewer keeps its context for a pull request. |
 | A task's tree, its build directories and its logs are named by the seat or the builder that made them. A reviewer has a checkout of its own. | Everything of a task on a host is in one place, named by the task and cleared with it. One tree, which the task's workers take in turn, and a tree apart for a debug and for tests that change code. |
 | A task's session is kept for each login. A move to another login starts without it, from what the agent left in the tree. | State is of two levels, the task's and the model's. A handover carries the task's whole, and the session wherever the model stays the same and the runtime can carry it. |
+| The fleet is watched by seat: which seat is idle, busy or held, and what it has in hand. | The fleet is read by task: one row for each task with its state, its workers and its progress, and a timeline of every event behind it. |
 | What a seat knows from task to task is what its vendor's CLI keeps under one login. | Context in layers of text: core, project, role and topic. They are versioned, capped and the same for every account, model and runtime. |
 | Every change is gated on Linux and macOS. | A unit is gated on the platforms it runs on, where the owner has set that. |
 

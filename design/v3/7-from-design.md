@@ -468,7 +468,10 @@ v3 keeps the words of `design/README.md`. These change or are new.
 - The owner's decision of 2026-12-19 on workers (hgl-ai#2445) was written in after that.
   It moved seven features from kept to drawn again in part: seats 1 and 2, roles 3 and 7,
   and coordinator 1, 11 and 15. The handover and the context layers are added and move
-  no feature: `design/` has neither. A feature that only names a seat, such as bridge 1 to 4 or
+  no feature: `design/` has neither.
+- The owner's ask of 2026-12-19 for the fleet seen by task (hgl-ai#2449) moved no
+  feature. Usage 3 holds, with the account and the model in place of the seat as
+  above, and so do owner channel 5 and hub 3 and 5. The row and the timeline are added. A feature that only names a seat, such as bridge 1 to 4 or
   review 9, is counted as kept: a worker is a seat.
 - The code column rests on page 1 and on the review of 2026-12-18 (hgl-ai#2356). I checked
   again that the adaptor has no service, that the projector's name is reserved with nothing

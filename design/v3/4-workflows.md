@@ -3,6 +3,7 @@
 Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in place of
 standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 14).
 Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13 are new.
+Workflow 14, the fleet seen by task, was asked by the owner on 2026-12-19 (hgl-ai#2449).
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -912,6 +913,54 @@ sequenceDiagram
   that meets the conflict opens an issue against the layer.
 - A ruling that changes is followed by a change to the lines that name it, by the same
   road.
+
+## 14. A task's row and its timeline
+
+```mermaid
+sequenceDiagram
+    participant X as bridge, roles, builder, tester, lander
+    participant U as usage
+    participant S as state
+    participant V as console, hgl-ai status, notifier
+    participant Ow as Owner
+    X->>S: an event of the task (a binding, a turn's start or end, a receipt, a build's progress, a landing's status)
+    X->>U: evt.roles.run (a run's usage, with the task and the binding)
+    U->>S: evt.usage.cost (the task, the worker, the binding, so far)
+    S->>S: appends the event to the task's timeline, and reads the task's state from it
+    S->>V: doc.state.task (the row)
+    V->>Ow: the table, one row for each task
+    Ow->>V: opens one task
+    S-->>V: doc.state.timeline (the task's history)
+    V->>Ow: the timeline
+```
+
+- Crosses: every unit that states an event of a task, usage, state, and the three places
+  that show the table: console, cli, notifier.
+- The fleet is read from the task's side (the owner, 2026-12-19, hgl-ai#2449). The data
+  is two tables ([page 2](2-architecture.md#the-fleet-seen-by-task)): the row, which is
+  the current state of a task, and the timeline, which is every event behind it.
+- **One writer** (V2). **state** derives the row and keeps the timeline. No role writes
+  either, and no unit is asked for its part: each states its events as before, and the
+  row follows.
+- **A task is in one state at a time:** `QUEUED`, `CODING`, `FIXING`, `REVIEWING`,
+  `DEBUGGING`, `BUILDING`, `TESTING`, `LANDING`, `WAITING` with what it waits for, or
+  `DONE`. Where a turn and a build of one task run together, the row shows the turn.
+- **A change of state is read from the event that caused it.** The timeline's row of
+  that event names the change. No event is published for the change itself.
+- **Progress is the unit's own event,** in one shape with an open list of fields:
+  `evt.builder.progress`, `evt.tester.progress`, and the place in the queue in
+  `evt.lander.status`. The row shows the latest and the timeline keeps each.
+- **A cost is usage's.** The row shows what each binding has cost so far, a final
+  reviewer's too, as `evt.usage.cost` states it.
+- **A binding and a handover are rows of the timeline** (`evt.bridge.seat`, bound, with
+  the level), so a task's history shows every account and model that worked it.
+- **Other pivots are usage's.** The same events, counted by model, account, host, role
+  and class of task, give the time and the cost of a task for each. The model mix is set
+  by them, by workflow 8.
+- The same documents serve the console's task view, `hgl-ai status` and the owner's
+  status report. So the three never differ.
+- A timeline is history and no record. It is kept for as long after its task as the
+  rules document says.
 
 ## What a feature looks like across these workflows
 
