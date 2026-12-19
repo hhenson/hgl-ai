@@ -42,9 +42,18 @@ impl ProbeCredentials {
         file_only
     }
 
-    pub fn claude_login(&self, dir: &Path) -> Self {
+    /// A login profile's directory for `rt` (hgl-ai#2453): only that directory's saved
+    /// login counts, never a credential in the bridge's environment.
+    pub fn login(&self, rt: Runtime, dir: &Path) -> Self {
         let mut login = self.screen();
-        login.claude = Some(dir.to_path_buf());
+        match rt {
+            Runtime::Claude => login.claude = Some(dir.to_path_buf()),
+            Runtime::Codex => {
+                login.codex = Some(dir.to_path_buf());
+                login.codex_env = false;
+            }
+            Runtime::Agy | Runtime::Kimi => {}
+        }
         login
     }
 
@@ -82,7 +91,7 @@ impl ProbeCredentials {
             claude_env: has("CLAUDE_CODE_OAUTH_TOKEN")
                 || has("ANTHROPIC_API_KEY")
                 || has("ANTHROPIC_AUTH_TOKEN"),
-            codex_env: has("OPENAI_API_KEY"),
+            codex_env: has("OPENAI_API_KEY") || has("CODEX_API_KEY"),
             gemini_env: has("GEMINI_API_KEY"),
             gh_env: has("GH_TOKEN") || has("GITHUB_TOKEN"),
             gh_enterprise_env: has("GH_ENTERPRISE_TOKEN") || has("GITHUB_ENTERPRISE_TOKEN"),
@@ -109,10 +118,11 @@ impl ProbeCredentials {
                     })
             }
             Runtime::Agy => self.agy.as_ref().is_some_and(|dir| {
-                read(&dir.join("antigravity-oauth-token"))
-                    .is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
-                    || (self.gemini_env
-                        && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
+                AGY_TOKEN_FILES.iter().any(|name| {
+                    read(&dir.join(name))
+                        .is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
+                }) || (self.gemini_env
+                    && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
             }),
             Runtime::Kimi => self
                 .kimi
@@ -155,6 +165,58 @@ impl ProbeCredentials {
                 .is_some_and(|user| inline(&host["users"][user]))
     }
 }
+
+/// Why login profile `name` would fail every turn (hgl-ai#2433, hgl-ai#2453): its
+/// directory is missing or unusable, or it holds no saved login. Reads files only; the
+/// text names the command that signs the directory in.
+pub fn login_refusal(cfg: &hgl_ai_config::Config, name: &str) -> Option<String> {
+    let profile = cfg.profile.get(name)?;
+    let runtime = profile.runtime;
+    let dir = profile.config_dir.as_deref()?;
+    let sign_in = |dir: &Path| {
+        let quoted = format!("'{}'", dir.to_string_lossy().replace('\'', "'\\''"));
+        hgl_ai_config::login::sign_in(runtime, &quoted)
+            .map_or_else(String::new, |(login, status)| {
+                format!("; sign it in with `{login}`, then check `{status}`")
+            })
+    };
+    match hgl_ai_config::login::checked_dir(cfg, name) {
+        Err(why) => {
+            let path = hgl_ai_config::expand(dir).ok();
+            // Only a valid directory that does not exist yet takes the create-and-
+            // sign-in fix; another refusal (platform, path form, overlap, mode) names
+            // its own cause.
+            let missing = cfg!(target_os = "linux")
+                && path.as_deref().is_some_and(|p| {
+                    hgl_ai_config::provider::plain_absolute(p)
+                        && std::fs::symlink_metadata(p)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+            let shown = path.as_deref().unwrap_or(Path::new(dir)).display();
+            Some(match path.as_deref().filter(|_| missing) {
+                Some(path) => format!(
+                    "profile {name}: {why}: {shown}; create it with `mkdir -m 700` as the bridge user{}",
+                    sign_in(path)
+                ),
+                None => format!("profile {name}: {why}: {shown}"),
+            })
+        }
+        Ok((runtime, dir)) => (!ProbeCredentials::new(None, |_| None)
+            .login(runtime, &dir)
+            .present(runtime))
+        .then(|| {
+            format!(
+                "profile {name}: the {runtime} login at {} is not signed in{}",
+                dir.display(),
+                sign_in(&dir)
+            )
+        }),
+    }
+}
+
+/// agy's saved file login: 1.6 writes `-unified` (hgl-ai#2458), 1.5 the plain name.
+pub const AGY_TOKEN_FILES: [&str; 2] =
+    ["antigravity-oauth-token-unified", "antigravity-oauth-token"];
 
 fn token(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())
@@ -208,6 +270,122 @@ mod tests {
         fs::create_dir_all(&agy).unwrap();
         fs::write(agy.join("antigravity-oauth-token"), "fixture").unwrap();
         assert!(probe.present(Runtime::Agy));
+    }
+
+    /// hgl-ai#2458: agy 1.6's `-unified` token file and 1.5's plain one each count as
+    /// a saved login; the session file alone does not.
+    #[test]
+    fn agy_file_login_is_read_in_both_layouts() {
+        for name in AGY_TOKEN_FILES {
+            let d = tempfile::tempdir().unwrap();
+            let probe = ProbeCredentials::new(Some(d.path()), |_| None);
+            let agy = d.path().join(".gemini/antigravity-cli");
+            fs::create_dir_all(&agy).unwrap();
+            fs::write(agy.join("antigravity-oauth-token-unified-session"), "s").unwrap();
+            assert!(!probe.present(Runtime::Agy), "{name}");
+            fs::write(agy.join(name), " \n").unwrap();
+            assert!(!probe.present(Runtime::Agy), "{name}: blank");
+            fs::write(agy.join(name), "fixture").unwrap();
+            assert!(probe.present(Runtime::Agy), "{name}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_login_profile_is_refused_until_its_directory_is_signed_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("codex-b");
+        let cfg: hgl_ai_config::Config = toml::from_str(&format!(
+            "host = \"test\"\n[profile.codex-b]\nruntime = \"codex\"\nconfig_dir = \"{}\"\n",
+            dir.display()
+        ))
+        .unwrap();
+        let why = login_refusal(&cfg, "codex-b").unwrap();
+        assert!(why.contains("mkdir -m 700"), "{why}");
+        assert!(why.contains("codex login --device-auth"), "{why}");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let why = login_refusal(&cfg, "codex-b").unwrap();
+        assert!(why.contains("is not signed in"), "{why}");
+        assert!(
+            why.contains(&format!(
+                "CODEX_HOME='{}' codex login status",
+                dir.display()
+            )),
+            "{why}"
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let why = login_refusal(&cfg, "codex-b").unwrap();
+        assert!(why.contains("private directory"), "{why}");
+        assert!(
+            !why.contains("mkdir") && !why.contains("codex login"),
+            "{why}"
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            dir.join("auth.json"),
+            r#"{"tokens":{"refresh_token":"fixture"}}"#,
+        )
+        .unwrap();
+        assert_eq!(login_refusal(&cfg, "codex-b"), None);
+        assert_eq!(login_refusal(&cfg, "unknown"), None);
+        // A relative path that does not exist names the path rule, not mkdir.
+        let relative: hgl_ai_config::Config = toml::from_str(
+            "host = \"test\"\n[profile.codex-r]\nruntime = \"codex\"\nconfig_dir = \"no-such-login-dir\"\n",
+        )
+        .unwrap();
+        let why = login_refusal(&relative, "codex-r").unwrap();
+        assert!(why.contains("absolute path"), "{why}");
+        assert!(
+            !why.contains("mkdir") && !why.contains("codex login"),
+            "{why}"
+        );
+    }
+
+    /// `CODEX_API_KEY` alone is a native codex login; the seat's filtered
+    /// environment keeps it (`seats::proc`). A login profile still drops it.
+    #[test]
+    fn a_codex_api_key_alone_is_a_native_login() {
+        let d = tempfile::tempdir().unwrap();
+        let native = ProbeCredentials::new(Some(d.path()), |k| {
+            (k == "CODEX_API_KEY").then(|| "fixture".into())
+        });
+        assert!(native.present(Runtime::Codex));
+        assert!(
+            !native
+                .login(Runtime::Codex, d.path())
+                .present(Runtime::Codex)
+        );
+    }
+
+    #[test]
+    fn a_codex_login_reads_only_its_own_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let native = d.path().join("native");
+        let profile = d.path().join("profile");
+        fs::create_dir_all(&native).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            native.join("auth.json"),
+            r#"{"tokens":{"refresh_token":"fixture"}}"#,
+        )
+        .unwrap();
+        let bridge = ProbeCredentials::new(Some(d.path()), |k| match k {
+            "CODEX_HOME" => Some(native.clone().into_os_string()),
+            "OPENAI_API_KEY" => Some("fixture".into()),
+            _ => None,
+        });
+        assert!(bridge.present(Runtime::Codex));
+        let login = bridge.login(Runtime::Codex, &profile);
+        assert!(!login.present(Runtime::Codex));
+        fs::write(
+            profile.join("auth.json"),
+            r#"{"tokens":{"access_token":"fixture"}}"#,
+        )
+        .unwrap();
+        assert!(login.present(Runtime::Codex));
+        assert!(!login.present(Runtime::Claude));
     }
 
     #[test]

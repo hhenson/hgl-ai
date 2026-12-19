@@ -36,34 +36,11 @@ impl<'a> LaunchOptions<'a> {
     }
 }
 
-pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
-    cfg.profile
-        .iter()
-        .filter_map(|(name, profile)| {
-            let path = if let Some(path) = &profile.config_dir {
-                let path = hgl_ai_config::expand(path).ok()?;
-                hgl_ai_config::provider::canonical_or_missing(&path).ok()?
-            } else {
-                let file = hgl_ai_config::expand(profile.env_file.as_deref()?).ok()?;
-                hgl_ai_config::provider::state_path_hint(&file)?
-            };
-            Some((name.clone(), path))
-        })
-        .collect()
-}
+pub(crate) use hgl_ai_config::login::profile_dirs;
 
+/// The checked directory of a login profile ([`hgl_ai_config::login::checked_dir`]).
 pub fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
-    if !cfg!(target_os = "linux") {
-        return Err("Claude login profiles require Linux");
-    }
-    let profile = cfg.profile.get(name).ok_or("unknown login profile")?;
-    let path = profile.config_dir.as_deref().ok_or("not a login profile")?;
-    let path = hgl_ai_config::expand(path).map_err(|_| "invalid login directory")?;
-    let others = profile_dirs(cfg)
-        .into_iter()
-        .filter_map(|(n, p)| (n != name).then_some(p))
-        .collect::<Vec<_>>();
-    hgl_ai_config::provider::login_dir(&path, &others)
+    hgl_ai_config::login::checked_dir(cfg, name).map(|(_, dir)| dir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,7 +67,7 @@ pub fn seat(
             run.deny_file_write(&task)?;
         }
     }
-    if runtime == Runtime::Claude {
+    if hgl_ai_config::login::supported(runtime) {
         let selected = provider_state.map(Path::canonicalize).transpose()?;
         if selected.is_some() {
             let home = service_home()?;
