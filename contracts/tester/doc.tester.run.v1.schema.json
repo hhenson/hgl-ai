@@ -140,8 +140,21 @@
       "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "worktree_trigger": {
-      "description": "Added: the run's scope, as `evt.tester.verdict`'s. `nightly`: the night-only lines, and only with `purpose` `nightly`; `full` or absent: `tests.toml` whole.",
-      "enum": ["full", "nightly"]
+      "description": "Added: the run's scope, v2 `Trigger` as `req.tester.run` names it; `full` where absent. A release record's is `evt.tester.verdict`'s: `nightly` (the night-only lines) only with `purpose` `nightly`, else `full` or absent; a rehearsal's is `full` or absent. A custom run carries the trigger that its request named, any of v2's, which selects among its named lines by their `on`: `nightly` on a gate build runs a night-only line on that build and is no night's run.",
+      "oneOf": [
+        {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "type": "object",
+              "properties": {"base": {"type": ["string", "null"]}, "full": {"type": "boolean"}},
+              "required": ["full"]
+            }
+          },
+          "required": ["pull_request"]
+        }
+      ]
     },
     "set": {
       "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",

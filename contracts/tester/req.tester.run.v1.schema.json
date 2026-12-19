@@ -16,7 +16,7 @@
     },
     "keep_going": {"type": "boolean"},
     "worktree_trigger": {
-      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent.",
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent. A custom request may name any, to select among its named lines by their `on`: a custom run gives no verdict, so `nightly` there (on a gate build, say) runs a night-only line and is no night's run, which is `kind` `release` with `purpose` `nightly`.",
       "oneOf": [
         {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
         {
@@ -39,7 +39,7 @@
       "enum": ["custom", "rehearsal", "release"]
     },
     "purpose": {
-      "description": "Added: the run's purpose, as in `evt.tester.verdict`. `nightly`: the night's run of the night-only lines of the build's `tests.toml` (#2405), which the scheduler's tick starts and this asks for again; `worktree_trigger` then selects those lines. Ready, a gate and a roll never read a `nightly` verdict. Where absent, the purpose of the build tested.",
+      "description": "Added: the run's purpose, as in `evt.tester.verdict`. `nightly`: the night's run of the night-only lines of the build's `tests.toml` (#2405), which the scheduler's tick starts and this asks for again (`kind` `release`); `worktree_trigger` `nightly` then selects those lines. Ready, a gate and a roll never read a `nightly` verdict. Where absent, the purpose of the build tested.",
       "enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]
     },
     "build": {
