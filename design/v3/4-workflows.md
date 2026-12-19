@@ -58,12 +58,13 @@ sequenceDiagram
   it, `impl-<repo>#N`. The model is the one that the mix gives for the task's class. The
   account is one that offers that model, by the account order and by what each has left.
   An account is one login on one host, with a row of its own in the rules document (the
-  owner, 2026-12-19, decision 15), so the account gives the host. Where the order and
-  what is left leave more than one account, the coordinator takes first a host that
-  holds the task's place, which the bindings of the task's workers show. Then, among
-  the hosts with the place and among those without alike: the host of the worker's last
-  binding, the fewest workers bound, the first by name. The bridge of that host writes
-  the binding, and the worker's first note follows.
+  owner, 2026-12-19, decision 15), so the account gives the host. Where the order and what
+  is left leave more than one account, the coordinator takes first a host where the task
+  has been worked, which the bindings of the task's workers show. Then, among those hosts
+  and among the others alike: the host of the worker's last binding, the fewest workers
+  bound, the first by name. That is the history of the bindings and no reading of the
+  places: a place that only a build made gives no preference. The bridge of that host
+  writes the binding, and the worker's first note follows.
 - A worker is bound only while the fleet's count and the account's limit have room. At
   the count the task waits, and `hgl-ai status` says for what.
 - A new task is started only while its reviews, and those of the tasks already started,
@@ -166,14 +167,16 @@ sequenceDiagram
   turn can leave out, since a tree that is shared rests on it.
 - **A round end that failed is owed.** A push that the forge refused, or a restart that
   cut the turn short, leaves commits or edits on one host only. The turn's end says that
-  its round end is not done, and the worker's document says so, with the host. That
-  host's bridge runs the round end again, alone, with no note and no model: at once,
-  and when it starts. Where the forge still refuses, the worker's next turn there is
-  given the refusal, and its round end pushes what is owed. Until the forge has the
-  push, no other worker takes a turn in that tree, and the worker is bound again only on
-  its own host. The watcher reports one that stays owed. Where the host is gone, the
-  operator's `step` with `--over` binds the worker over it, and the record says that
-  work was left on that host.
+  its round end is not done, and the worker's document says so, with the host. That host's
+  bridge runs the round end again, alone, with no note and no model: at once, and when it
+  starts. Where the forge still refuses, the worker's next turn there is given the
+  refusal, and its round end pushes what is owed. Work that a turn left is that turn's,
+  whoever commits or pushes it: the owed round end is done and published under the turn
+  that owes it, with its binding and its family, and the next turn starts at the head that
+  it left. Until the forge has the push, no other worker takes a turn in that tree, and
+  the worker is bound again only on its own host. The watcher reports one that stays owed.
+  Where the host is gone, the operator's `step` with `--over` binds the worker over it,
+  and the record says that work was left on that host.
 - A worker's turn continues its session, in the task's tree. The turn request carries the
   binding: the account, the model and the session. A new session starts with the context
   layers in their order: the core, the project's, the role's, and then the task
@@ -242,7 +245,16 @@ sequenceDiagram
   whose event was lost or set aside, and a push by another hand, break the chain. Then
   who wrote the change is not known, the review is missing, and the status names the
   head at which the chain breaks. The bridge can give the missing turns again from the
-  workers' documents (`hgl-ai bridge override turns TASK`).
+  workers' documents (`hgl-ai bridge override turns TASK`), which keep each turn's end
+  as it was published.
+- **A link is the turn that wrote, not the turn that pushed.** A turn's end names the
+  head that its round end left, pushed or not. Where a first account could not push
+  and a second pushes its commit with a fix, the first turn's link ends at that commit
+  and the second starts there. With the first turn's end missing the chain breaks, so
+  the first family never reviews its own work.
+- A send-back goes to the seat that wrote: `impl-<repo>#N`, or for a task that a control
+  seat works itself, a design or a change to a layer, that seat. Such a task has no
+  implementor, and none is bound for it.
 - A final round, where the rules ask for one, is a worker of its own,
   `review-final-<repo>#N`. It is bound when the reviewer's receipt is clean, and it has
   none of the reviewer's context. Which changes get a final round, and which model takes
@@ -412,7 +424,10 @@ sequenceDiagram
   `evt.lander.landed`. The builder takes the landed recipe. The coordinator closes the
   task and, where another repository pins the landed one, sends a `pin` note. The role
   that takes a `pin` note runs no model, and its change goes through the gate like any
-  other.
+  other. Its worker is `pin-<repo>#N`, bound to a host and to no account. Its turns are
+  stamped as any worker's, with no family. So its push is a link of the lander's chain
+  that adds no writer, and where no family wrote a change, a receipt of any family
+  counts.
 - A merge by the owner's own hand goes round the lander, by the owner's right on the
   forge. The lander records it as `evt.lander.landed`, marked as the owner's, so what
   follows a landing follows it too.
@@ -532,7 +547,9 @@ sequenceDiagram
 - Crosses: deploy, rules, bridge, every unit, coordinator.
 - One command for a planned restart. A crash is the same picture from "starts every
   service", with no hold to clear.
-- The drain is answered by the one that starts turns. A host has one bridge. It reads the
+- The drain is answered by the one that starts turns. A host has one bridge, also where
+  more than one user of the host holds logins (decision 15): it starts every turn of
+  the machine, each under its account's user. It reads the
   revisions of the rules document in order and answers each restart hold on its host
   once, with `evt.bridge.drain`. When the last turn of the host has ended and every seat
   is held under the hold, the answer is stopped. In the same step the bridge stops for
@@ -927,9 +944,11 @@ sequenceDiagram
   last binding that was proven. The worker's document names the handoff record in force,
   by its revision, in the same guarded write that ends a turn, and a reader takes no
   other. So a turn that `--over` wrote over has no handoff record named and no round end
-  written when it ends, whenever its writes arrive. A copy of a session under a login is
-  one binding's. So a release that comes late removes its own copy and no other, also
-  where the worker has gone from a first account to a second and back.
+  written when it ends, whenever its writes arrive. A turn's end is decided in the
+  worker's document before it is published, so the hub has one end for such a turn, and
+  it says displaced. A copy of a session under a login is one binding's. So a release
+  that comes late removes its own copy and no other, also where the worker has gone
+  from a first account to a second and back.
 - `task-only` needs nothing of the first binding. So a first host that does not answer
   holds no handover back. Its bridge forgets its copy of the session when it is back and
   the new binding is proven.
@@ -947,15 +966,24 @@ sequenceDiagram
   change. The bridge stamps each turn with its family, and the lander checks a receipt
   against the families of all the turns that could write the task's branch (workflow
   3).
-- Where the rules leave no other account, the worker stays as it is and the task waits
-  for the allowance to come back. The coordinator passes it to the controller seat once.
-- The bridge writes a binding only while no turn of the worker runs. A worker whose
-  round end is owed is bound again only on its own host (workflow 2). That is the case
-  of an account that ran out in a turn whose push the forge refused. The handover does
-  not wait for the push: the bundle names the last head that the forge has and says
-  that a round end is owed. The new binding's first turn is given the refusal, and its
-  round end pushes what is owed. The old session is released only when the new binding
-  is proven and that push is done.
+- **A writer is bound again only where a review stays possible.** What admission
+  checked is checked again here: an implementor goes to a family that has not yet
+  written only where, for each stage that the task still needs, a family is left that
+  wrote none of the change, with an account. Otherwise a second family that writes
+  could use up the last one that could review.
+- Where the rules leave no other account, the worker stays as it is and the task waits:
+  for the allowance to come back, or for a family that can review. The picture says
+  which. The coordinator passes it to the controller seat once.
+- The bridge writes a binding only while no turn of the worker runs. A worker whose round
+  end is owed is bound again only on its own host (workflow 2). So the coordinator takes
+  only accounts on that host for it, before it ranks them. Where none there has room, the
+  task waits for the push or for the allowance, and the picture says so. That is the case
+  of an account that ran out in a turn whose push the forge refused. The handover does not
+  wait for the push: the bundle names the last head that the forge has and says that a
+  round end is owed. The new binding's first turn is given the refusal. It first does the
+  owed round end, which is recorded as the work of the turn that left it, under the first
+  account's family. Its own work starts at that head, and its round end pushes both. The
+  old session is released only when the new binding is proven and that push is done.
 - **The task's end releases what is left.** A binding at `task-only` that no turn with a
   model follows is never proven: the pass of a `ready` build and the `landed` note run
   none. So the clearing of the worker ends every binding, and each bridge has the
@@ -1004,15 +1032,15 @@ sequenceDiagram
   extending it is the owner's (hgl-ai#2451, question 7). For any other control role, as
   triage, the closing note clears the topic with no turn and no model run.
 - **The change is a change like any other.** It has a task of its own, which the role
-  opens (`req.forge.write`) before a line of the layer is changed. The closing turn
-  proposes and pushes nothing. The task is given to the seat that proposed it, as a
-  topic of its own, and the turn that writes and pushes the change is stamped for that
-  task. So the lander has the writer of a layer's change under the task's own number,
-  as for every change. A topic whose task is a change to a layer proposes nothing more
-  when it closes. The change is made in the repository that holds the layer, and is
-  built, reviewed and landed there. The architect signs off a change to
-  the designer's layer, and the operator checks a change to the architect's. What the
-  lander needs for it is a landing setting, as for every change.
+  opens (`req.forge.write`) before a line of the layer is changed. The closing turn can
+  propose a change and open its task, but it changes no file and pushes nothing. The task
+  is given to the seat that proposed it, as a topic of its own, and the turn that writes
+  and pushes the change is stamped for that task. So the lander has the writer of a
+  layer's change under the task's own number, as for every change. A topic whose task is a
+  change to a layer proposes nothing more when it closes. The change is made in the
+  repository that holds the layer, and is built, reviewed and landed there. The architect
+  signs off a change to the designer's layer, and the operator checks a change to the
+  architect's. What the lander needs for it is a landing setting, as for every change.
 - **A worker distils through the architect.** A worker's handoff record has a part for
   what it would add to a layer: a pitfall, a convention that it had to find out. When
   the worker is cleared, its role sends those lines to the architect seat as a `distil`

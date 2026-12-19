@@ -1,7 +1,7 @@
 # 7. v3 against `design/`
 
 Status: agreed by the owner, 2026-12-18. The owner's decision of 2026-12-19 on workers
-(hgl-ai#2445) is written in: one more matter, and seven more features drawn again in part.
+(hgl-ai#2445) is written in: one more matter, and nine more features drawn again in part.
 
 The owner, 2026-12-18: "the existing design is a good starting point, though we still have
 not converged on that". So v3 starts from `design/`, not from the code. This page reads
@@ -475,8 +475,8 @@ v3 keeps the words of `design/README.md`. These change or are new.
   for one item is counted as kept.
 - The owner's decision of 2026-12-19 on workers (hgl-ai#2445) was written in after that.
   It moved nine features from kept to drawn again in part: seats 1 and 2, roles 3, 7
-  and 11, coordinator 1, 11 and 15, and bridge 2. The last two were marked at the
-  review of that change: the mix takes the place of a seat's capability, and a probe
+  and 11, coordinator 1, 11 and 15, and bridge 2. Roles 11 and bridge 2 were marked at
+  the review of that change: the mix takes the place of a seat's capability, and a probe
   turn starts with no note. The handover and the context layers are added and move
   no feature: `design/` has neither.
 - The owner's decision 15 of the same day, several accounts of a runtime under one user

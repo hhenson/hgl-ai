@@ -204,7 +204,7 @@ two kinds of seat.
 | Its role | Controller, triage, architect or designer. | Implementor, reviewer, debugger or test writer. |
 | It is there | Always. | From the step that first needs it until its task is over. |
 | Its name | Its own, which it keeps: the controller, triage, the architect, the designer. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
-| Its account, model and host | A row of the rules document. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
+| Its account, model and host | A row of the rules document names the account and the model. The host is the account's. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
 | Its state | A session for each topic that it works on, and for a topic that changes files that task's tree ([below](#context-in-layers)). | Of two levels: the task's, which the tree is, and the model's, which the session is ([below](#the-two-levels-of-state)). Both stay in place while the task is open, and both are cleared with it. |
 
 The designer is a control role of its own, with a layer of its own
@@ -228,17 +228,16 @@ owner's local session, which types `hgl-ai` and is served by no bridge.
    only while an ask of it is open. A later ask takes its room again before its note is
    sent, and waits where there is none.
 3. **The coordinator chooses for each task.** The model comes from the rules: the mix of
-   models for the role and the task's class, the family that may review a change, and
-   the model of a final review. The account is one that offers that model, by the
-   account order and by what each account has left. An account is one login on one host
+   models for the role and the task's class, the family that may review a change, and the
+   model of a final review. The account is one that offers that model, by the account
+   order and by what each account has left. An account is one login on one host
    ([below](#an-account-is-a-login)), so the account gives the host. Where that leaves
-   more than one, the coordinator takes first a host that holds the task's place, and
-   then, among those with the place and among those without alike: the host of the
-   worker's last binding, the fewest workers bound, the first by name. No account waits
-   for work under a seat of its own. A task is
-   started only while its reviews can still be bound: for each stage that the rules ask
-   of it, a place in the count and an account of a family that wrote none of it, with
-   room in its limit.
+   more than one, the coordinator takes first a host where the task has been worked, by
+   the bindings of its workers, and then, among those and among the others alike: the host
+   of the worker's last binding, the fewest workers bound, the first by name. No account
+   waits for work under a seat of its own. A task is started only while its reviews can
+   still be bound: for each stage that the rules ask of it, a place in the count and an
+   account of a family that wrote none of it, with room in its limit.
 4. **A worker is bound.** Its choice is a binding, with a number. Every turn of the
    worker continues the binding's session, in the task's tree. Nothing is set up again
    from turn to turn. A debugger and a test writer are bound at the task's first ask for
@@ -269,7 +268,9 @@ owner's local session, which types `hgl-ai` and is served by no bridge.
    review starts only from the head that its note names. A reviewer's run may write
    nothing in the tree. A round end that failed is owed: its push did not reach the
    forge. The bridge of that host runs it again, with no model, and the worker's next
-   turn there pushes what is owed. Until then no other worker takes a turn in that tree,
+   turn there pushes what is owed. The work stays the turn's that left it, whoever
+   commits or pushes it: it is recorded under that turn's binding and family, and the
+   next turn starts where it ends. Until then no other worker takes a turn in that tree,
    and the worker is bound again only on its own host: a commit that was not pushed is
    on one host only, and a clean tree does not show it.
 9. **What would disturb the tree has a tree of its own.** Testing that changes code and
@@ -301,11 +302,16 @@ every runtime and not for one as an exception (the owner, 2026-12-19, decision 1
    of that runtime under one user of a host, and a further account of it goes under
    another user of a host.
 4. **A login that is missing or not signed in is refused when its row is written**
-   (hgl-ai#2433). It is never found by a turn that fails.
+   (hgl-ai#2433). It is never found by a turn that fails. A login is set up on its host
+   first, with its runtime and its user (`hgl-ai install login`). The bridge of the host
+   reports it, with what its adaptor can do, and the row is checked against that.
 5. **Every login is an account of its own to usage,** with its own figures. So the
    coordinator chooses among accounts, and not only among models.
-6. **A user of a host that holds logins has a bridge of its own.** Where a host has more
-   than one, the host of a binding, of a place and of a hold is the host and the user.
+6. **A further user of a host is no second host.** The host keeps its one bridge, which
+   starts each turn under the user that the account's row names. That user has no
+   bridge, no hold and no place of its own: the users of a host share its places. So a
+   restart still drains one bridge for the machine. A control seat is placed by its
+   account: its host and its user are the account's.
 
 ### The two levels of state
 
@@ -346,7 +352,7 @@ The bridge drives it and the seat adaptors carry it. A worker never moves its ow
 
 | Step | Whose | What it does |
 | --- | --- | --- |
-| `quiesce` | The bridge of the binding that ends. | Only at a round end: no turn of the worker runs, its trees are committed, and the forge has the push. A worker whose round end is owed, because its push was refused, is bound again only on its own host, where the tree holds the work. That handover does not wait for the push: the bundle names the last head that the forge has and says that a round end is owed. The new binding's first turn pushes it, and the old session is released only after that. From this step on the bridge starts no turn under that binding. |
+| `quiesce` | The bridge of the binding that ends. | Only at a round end: no turn of the worker runs, its trees are committed, and the forge has the push. A worker whose round end is owed, because its push was refused, is bound again only on its own host, where the tree holds the work. That handover does not wait for the push: the bundle names the last head that the forge has and says that a round end is owed. The new binding's first turn pushes it, as the work of the turn that left it, and the old session is released only after that. From this step on the bridge starts no turn under that binding. |
 | `export` | That bridge, which runs its seat adaptor. | Writes the handover's bundle. It holds the task's state by reference: the task, the worker, the pushed head, the revision of the handoff record that the worker's document names as in force, and the versions of the context layers. And it holds the session, in the vendor's own form, tagged with the runtime, the runtime's version, the model and the account. The bridge puts the bundle on the hub, so it reaches another host. |
 | `accepts` | The seat adaptor of the new binding. | Names the levels at which it can take the bundle, best first: `task-only` always, and `full` or `replay` where it has proven them for that pair. |
 | `import` | The same. | Builds the new binding's session at the first of those levels. |

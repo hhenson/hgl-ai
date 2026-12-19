@@ -23,6 +23,13 @@ still speaks of v3's implementor and reviewer seats. Until its text is changed
   models of more than one family, and the mix could give another. The script checks the
   model's family against the one that step 3's list has for the task before it gives
   the step.
+- The same step names what v2 left: the task's head, and each family that v2 recorded
+  as a writer of it (`--carried HEAD`, `--wrote FAMILY`), both from step 3's list. v3
+  holds no turn for a commit of v2. So v3's lander starts the task's chain of turns at
+  that head and counts those families as writers
+  ([lander](3-contracts.md#lander)). A carried task whose step names none has no
+  chain, and its review stays missing until the operator's override. For a marked task
+  the step names every family of the mark, and its block stands as written.
 - Such a step is given while the seats are held. A hold stops the start of a turn and
   not a decision, so the step binds the worker and its note waits at the bridge (the
   architect, hgl-ai#2420, comment 85606; the [coordinator](3-contracts.md#coordinator)

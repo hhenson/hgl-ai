@@ -229,12 +229,15 @@ puts to the owner any that should be the owner's.
    still be bound: a place in N, and an account of a family that wrote none of that
    task, inside its limit, for each stage that the rules ask. Room in N alone does not
    show that. Two implementors can hold the only accounts of two families, each of
-   which the other's review needs, and then neither change lands.
+   which the other's review needs, and then neither change lands. The same is checked
+   again when a writer is bound again: it goes to a family that has not yet written only
+   where a family is still left to review.
 3. **More names by the same rule.** A stage of review beyond the owner's two is
    `review-<stage>-<repo>#N`: the light check of review 2 is `review-light-`. A task has
    one worker of a name at a time. The owner's "tester role" is the role that v3 calls
    the test writer, since the **tester** is a unit, which runs tests and has no model.
-   Its worker is `test-<repo>#N`.
+   Its worker is `test-<repo>#N`. The pin updater's is `pin-<repo>#N`: it runs no model,
+   has no account, and is a writer of no family.
 4. **A worker keeps its name when it is bound again,** and the binding has a number.
    Four things bind a worker again: its account ran out (decision 4), its task moved up
    a class (coordinator 14), a later ask of a debugger or a test writer names a build
@@ -253,9 +256,13 @@ puts to the owner any that should be the owner's.
    (the architect, hgl-ai#2420, comment 85606). A reviewer is of none of them, and an
    implementor is never bound again to a reviewer's family. The lander reads those
    turns and not a Ready. A part of them is not enough: each turn names the head at
-   which it started and the head that it pushed, and a review counts only where the
-   turns make an unbroken chain from `main` to the reviewed head. A lost event, one set
-   aside, or a push by another hand breaks it, and the review is then missing.
+   which it started and the head that its round end left, and a review counts only
+   where the turns make an unbroken chain from `main` to the reviewed head. A lost
+   event, one set aside, or a push by another hand breaks it, and the review is then
+   missing. A link is the turn that wrote and not the turn that pushed: work that a
+   first account could not push is recorded under its own turn, whoever pushes it. A
+   task carried from v2 starts its chain at the head that the operator's step names,
+   with the families that the step names as its writers.
 7. **A note is for a name.** So when a worker is bound again no note is moved and none
    is barred. `req.bridge.bind` takes the place of `req.bridge.release`, and one document
    for each seat, `doc.bridge.seat.<seat>`, the place of
@@ -277,9 +284,10 @@ puts to the owner any that should be the owner's.
 11. **No limit for a host is added.** N and the limits of the accounts bound the load,
     and every run is under **cap**. A limit for a host would be one more row of the same
     kind. An account is one login on one host (decision 15), so the account gives the
-    host. Among accounts that the order leaves level, a host with the task's place comes
-    first, then the host of the worker's last binding, the fewest workers bound, the
-    name.
+    host. Among accounts that the order leaves level, a host where the task has been
+    worked comes first, by the bindings of its workers, then the host of the worker's
+    last binding, the fewest workers bound, the name. **tree** states nothing on the
+    hub, so the preference is by the bindings and not by the places.
 12. **The designer is a control role of its own,** with its own seat and its own layer
     (decisions 5 and 12). It states no sign-off, which is the architect's. **The
     operator is not a seat:** it is the owner's local session, as page 2 has had it.
@@ -362,14 +370,20 @@ puts to the owner any that should be the owner's.
     the bridge make that binding's number void. It refuses on the answer void, finishes
     on the answer bound, and until an answer the outcome is not known. A hold does not
     stand against a `step`: its note waits at the bridge (comment 85606).
-30. **A user of a host that holds logins has a bridge of its own.** Decision 15 places a
-    further account "on another host user". v3 reads a second such user as a second
-    work host: its own bridge, its own logins, its own places. `hgl-ai install login`
-    signs a login in, and the rules document checks an account's row against what the
-    bridge of that host reports.
+30. **A further user of a host is no second host.** Decision 15 places a further account
+    "on another host user". v3 keeps one bridge for a host, which starts a turn under
+    the user that the account's row names. That user has no bridge, no hold and no
+    place of its own. So a restart drains one bridge, and the builder still builds in
+    the task's one tree. `hgl-ai install login`, with the runtime and the user, sets a
+    login up, the bridge reports it, and the rules document checks the account's row
+    against that. A control seat is placed by its account and its row names no host.
 31. **A round end that is owed does not stop a bind on the same host.** The handover
     names the last pushed head and that a round end is owed, the new binding's first
-    turn pushes it, and the old session is kept until then.
+    turn pushes it, and the old session is kept until then. The owed work is recorded
+    under the turn that left it. The coordinator takes only accounts on that host.
+32. **A turn's end is decided before it is published.** The bridge writes the outcome in
+    the worker's document, guarded by the binding, and publishes what the document has.
+    So a turn that was written over has one end on the hub, and it says displaced.
 
 ## The fleet seen by task
 
