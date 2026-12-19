@@ -3394,7 +3394,7 @@ fn ran_to_end(s: &Summary) -> bool {
 /// An earlier failed step keeps its `fail` verdict (hgl-ai#306): the deadline stopped the
 /// later steps, not the failure.
 fn stopped_at_deadline(lane: &Lane, started: Option<Summary>) -> Option<Summary> {
-    let s = started.filter(|_| lane.expired.load(Ordering::SeqCst))?;
+    let s = started.filter(|s| !s.steps.is_empty() && lane.expired.load(Ordering::SeqCst))?;
     Some(stop_at_deadline(s))
 }
 
@@ -5374,6 +5374,15 @@ time = "2m"
         assert!(end.reused.is_none());
         assert!(end.steps.is_empty());
         assert_eq!(leader.steps[0].status, StepStatus::Fail);
+    }
+
+    #[test]
+    fn handover_returns_a_pre_step_interruption_to_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = sdk_lane(&dir, dir.path(), dir.path());
+        lane.expired.store(true, Ordering::SeqCst);
+        let interrupted = driver::interrupted(summary(vec![]), "20261219T180000Z".into());
+        assert!(stopped_at_deadline(&lane, Some(interrupted)).is_none());
     }
 
     #[test]
