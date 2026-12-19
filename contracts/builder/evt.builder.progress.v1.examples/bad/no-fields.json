@@ -20,6 +20,6 @@
       "repo": "hgl-ai",
       "issue": 2448
     },
-    "platform": "linux"
+    "platform": "linux-x86_64"
   }
 }

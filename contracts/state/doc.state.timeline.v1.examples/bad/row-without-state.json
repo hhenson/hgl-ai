@@ -20,7 +20,7 @@
       "state": "QUEUED",
       "note": {
         "id": "note-assign-2448",
-        "kind": "assign",
+        "kind": "note.assign",
         "sender": "coordinator",
         "seat": {
           "kind": "worker",
@@ -28,7 +28,7 @@
           "repo": "hgl-ai",
           "issue": 2448
         },
-        "end": "turn"
+        "state": "taken"
       }
     },
     {

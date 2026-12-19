@@ -604,6 +604,13 @@
             "topics": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
+            },
+            "binding": {
+              "required": [
+                "account",
+                "model"
+              ],
+              "description": "A model role's worker: its account and its model."
             }
           }
         },
@@ -635,7 +642,7 @@
           }
         },
         {
-          "description": "A control seat's topic: its task.",
+          "description": "A control seat's topic: its task; once cleared, the copies still to release, as a worker's (evt.bridge.seat cleared).",
           "required": [
             "parts",
             "task"
@@ -649,10 +656,6 @@
               }
             },
             "topics": {
-              "enum": [],
-              "description": "Absent: no value passes an empty enum."
-            },
-            "pending": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
             }
@@ -712,63 +715,28 @@
               "properties": {
                 "kind": {
                   "const": "worker"
+                },
+                "role": {
+                  "const": "pin"
                 }
               }
             },
             "topics": {
-              "enum": [],
-              "description": "Absent: no value passes an empty enum."
-            }
-          }
-        },
-        {
-          "description": "A control seat: its topics, and no task or binding of its own.",
-          "required": [
-            "parts"
-          ],
-          "properties": {
-            "parts": {
-              "properties": {
-                "kind": {
-                  "const": "control"
-                }
-              }
-            },
-            "task": {
               "enum": [],
               "description": "Absent: no value passes an empty enum."
             },
             "binding": {
-              "enum": [],
-              "description": "Absent: no value passes an empty enum."
-            },
-            "pending": {
-              "enum": [],
-              "description": "Absent: no value passes an empty enum."
-            }
-          }
-        },
-        {
-          "description": "A control seat's topic: its task.",
-          "required": [
-            "parts",
-            "task"
-          ],
-          "properties": {
-            "parts": {
               "properties": {
-                "kind": {
-                  "const": "topic"
+                "account": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "model": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
                 }
-              }
-            },
-            "topics": {
-              "enum": [],
-              "description": "Absent: no value passes an empty enum."
-            },
-            "pending": {
-              "enum": [],
-              "description": "Absent: no value passes an empty enum."
+              },
+              "description": "The pin updater's worker: the host alone."
             }
           }
         }

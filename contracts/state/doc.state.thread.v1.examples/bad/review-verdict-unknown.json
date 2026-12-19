@@ -6,14 +6,14 @@
     "title": "v3 contracts: the flow services, the common shapes and build and test in the worker model (#2445)",
     "body": "Part of #2379.",
     "author": "hgl-bot",
-    "at": "20261219T092000Z"
+    "at": "2026-12-19T09:20:00Z"
   },
   "comments": [
     {
       "id": 87501,
       "author": "hgl-bot",
       "body": "[controller] Ready to dispatch.",
-      "at": "20261219T131300Z"
+      "at": "2026-12-19T13:13:00Z"
     }
   ],
   "reviews": [
@@ -24,7 +24,7 @@
       "author": "hgl-bot",
       "verdict": "lgtm",
       "body": "[gemini] (r4) findings",
-      "at": "20261219T170000Z",
+      "at": "2026-12-19T17:00:00Z",
       "findings": [
         {
           "path": "contracts/rules/doc.rules.v1.schema.json",

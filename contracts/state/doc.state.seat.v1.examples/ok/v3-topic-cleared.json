@@ -1,0 +1,23 @@
+{
+  "parts": {
+    "kind": "topic",
+    "name": "architect",
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "role": "architect",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "claude-opus-5-5",
+  "host": "host-a",
+  "state": "cleared",
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "pending": [],
+  "folded": {
+    "place": 120805,
+    "id": "bridge-seat-architect-2448-cleared"
+  }
+}

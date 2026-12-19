@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping). Added (#2445, hgl-ai#2448): `binding`, for a step that binds a worker; an assign or sendback that binds one names no `to` and no note.",
+  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping). Added (#2445, hgl-ai#2448): `binding`, for a step that binds a worker; an assign or sendback that binds one names no `to` and no note; one to a worker already bound names it in `worker`, with its note; override.over is a boolean for a v3 step.",
   "properties": {
     "trigger": {
       "type": "integer",
@@ -84,9 +84,12 @@
           "description": "A message id: v2's event id rule."
         },
         "over": {
-          "type": "string",
+          "type": [
+            "string",
+            "boolean"
+          ],
           "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-          "description": "--over SEAT."
+          "description": "--over SEAT. A v3 step (#2445): true, `--over`, with no seat (override.coordinator)."
         }
       },
       "required": [
@@ -144,12 +147,21 @@
       "properties": {
         "worker": {
           "$ref": "../bridge/seat-parts.v1.schema.json",
-          "description": "The worker bound, by its parts."
+          "description": "The worker bound, by its parts: a worker, never a control seat or a topic.",
+          "properties": {
+            "kind": {
+              "const": "worker"
+            }
+          },
+          "required": [
+            "kind",
+            "role"
+          ]
         },
         "carried": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
-          "description": "`step --carried HEAD`: the head that v2 left."
+          "description": "`step --carried HEAD`: the head that v2 left. With `wrote`."
         },
         "wrote": {
           "type": "array",
@@ -157,11 +169,106 @@
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]{0,22}$"
           },
-          "description": "`step --wrote FAMILY`: the families that v2 recorded for that head."
+          "description": "`step --wrote FAMILY`: the families that v2 recorded for that head. With `carried`."
         }
       },
       "required": [
         "worker"
+      ],
+      "oneOf": [
+        {
+          "description": "The pin updater's worker: the host alone.",
+          "properties": {
+            "worker": {
+              "properties": {
+                "role": {
+                  "const": "pin"
+                }
+              }
+            },
+            "account": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "model": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          },
+          "oneOf": [
+            {
+              "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+              "required": [
+                "carried",
+                "wrote"
+              ]
+            },
+            {
+              "description": "Not carried.",
+              "properties": {
+                "carried": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "wrote": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            }
+          ]
+        },
+        {
+          "description": "A worker whose role runs a model: its account and model.",
+          "properties": {
+            "worker": {
+              "properties": {
+                "role": {
+                  "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
+                }
+              }
+            }
+          },
+          "required": [
+            "account",
+            "model"
+          ],
+          "oneOf": [
+            {
+              "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+              "required": [
+                "carried",
+                "wrote"
+              ]
+            },
+            {
+              "description": "Not carried.",
+              "properties": {
+                "carried": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "wrote": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "worker": {
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "description": "Added (#2445, hgl-ai#2448): an applied v3 assign or sendback to a worker that is already bound, which this step does not bind again (an ordinary send-back round, workflow 3): the worker, by its parts. A step that binds names the worker in `binding` instead.",
+      "properties": {
+        "kind": {
+          "const": "worker"
+        }
+      },
+      "required": [
+        "kind",
+        "role"
       ]
     }
   },
@@ -190,6 +297,10 @@
         "to": {
           "type": "string",
           "description": "A seat, never null: the note's recipient."
+        },
+        "worker": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -214,10 +325,39 @@
         "note": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "worker": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
         "binding"
+      ]
+    },
+    {
+      "description": "Added (#2445): an applied assign or sendback to a worker that is already bound (a send-back round on findings, workflow 3): it binds nothing, names the worker (`worker`), so `to` is null, and names its note as a v2 one does, the note being published first.",
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "action": {
+          "enum": [
+            "assign",
+            "sendback"
+          ]
+        },
+        "to": {
+          "type": "null"
+        },
+        "binding": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "worker",
+        "note"
       ]
     },
     {

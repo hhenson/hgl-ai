@@ -133,37 +133,72 @@
               "id": {
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{1,160}$",
-                "description": "The note's id."
+                "description": "The note's envelope id (evt.bridge.note `note`)."
               },
               "kind": {
                 "type": "string",
-                "pattern": "^[a-z][a-z0-9_-]*$",
-                "description": "Its kind: assign, review, build."
+                "pattern": "^note\\.[a-z][a-z0-9_-]*$",
+                "description": "Its kind, as envelope.v1 kind (`note.assign`). Absent where evt.bridge.note has none: an end whose note the hub no longer held."
               },
               "sender": {
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
-                "description": "Its sender."
+                "description": "Its sender, where evt.bridge.note has it."
               },
               "seat": {
                 "$ref": "../bridge/seat-parts.v1.schema.json",
                 "description": "The seat it was for, by its parts."
               },
-              "end": {
+              "state": {
                 "type": "string",
                 "enum": [
                   "taken",
-                  "turn",
-                  "moved",
-                  "dropped"
+                  "ended"
                 ],
-                "description": "What evt.bridge.note said: taken for its seat, or its end, a turn, a move or a drop."
+                "description": "As evt.bridge.note: taken for its seat, or ended."
+              },
+              "end": {
+                "type": "string",
+                "enum": [
+                  "turn",
+                  "move",
+                  "drop"
+                ],
+                "description": "ended: as evt.bridge.note, a turn, a move or a drop."
               }
             },
             "required": [
               "id",
-              "kind",
-              "end"
+              "state"
+            ],
+            "oneOf": [
+              {
+                "description": "Taken: its kind and sender, no end.",
+                "properties": {
+                  "state": {
+                    "const": "taken"
+                  },
+                  "end": {
+                    "enum": [],
+                    "description": "Absent: no value passes an empty enum."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "sender"
+                ]
+              },
+              {
+                "description": "Ended: how.",
+                "properties": {
+                  "state": {
+                    "const": "ended"
+                  }
+                },
+                "required": [
+                  "end"
+                ]
+              }
             ]
           },
           "summary": {

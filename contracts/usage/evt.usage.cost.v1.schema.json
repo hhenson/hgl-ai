@@ -34,7 +34,12 @@
         "properties": {
           "worker": {
             "$ref": "../bridge/seat-parts.v1.schema.json",
-            "description": "The worker, by its parts."
+            "description": "The worker, by its parts: a worker, never a control seat or a topic.",
+            "properties": {
+              "kind": {
+                "const": "worker"
+              }
+            }
           },
           "cost": {
             "$ref": "./figure.v1.schema.json",
@@ -71,7 +76,13 @@
         "type": "object",
         "properties": {
           "seat": {
-            "$ref": "../bridge/seat-parts.v1.schema.json"
+            "$ref": "../bridge/seat-parts.v1.schema.json",
+            "description": "The control seat's topic of the task.",
+            "properties": {
+              "kind": {
+                "const": "topic"
+              }
+            }
           },
           "cost": {
             "$ref": "./figure.v1.schema.json"

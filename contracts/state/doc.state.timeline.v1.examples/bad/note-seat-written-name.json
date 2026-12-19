@@ -21,10 +21,10 @@
       "state": "QUEUED",
       "note": {
         "id": "note-assign-2448",
-        "kind": "assign",
+        "kind": "note.assign",
         "sender": "coordinator",
         "seat": "impl-hgl-ai#2448",
-        "end": "turn"
+        "state": "taken"
       }
     },
     {

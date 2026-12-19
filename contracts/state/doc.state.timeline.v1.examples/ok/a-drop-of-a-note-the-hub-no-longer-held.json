@@ -21,14 +21,15 @@
       "state": "QUEUED",
       "note": {
         "id": "note-assign-2448",
-        "kind": "assign",
+        "kind": "note.assign",
         "sender": "coordinator",
         "seat": {
           "kind": "worker",
           "role": "impl",
           "repo": "hgl-ai",
           "issue": 2448
-        }
+        },
+        "state": "taken"
       }
     },
     {
@@ -42,10 +43,23 @@
         "to": "CODING"
       },
       "state": "CODING"
+    },
+    {
+      "place": 120770,
+      "id": "bridge-note-120769",
+      "kind": "evt.bridge.note",
+      "at": "20261219T140000Z",
+      "sender": "bridge.host-a",
+      "state": "CODING",
+      "note": {
+        "id": "note-gone-2448",
+        "state": "ended",
+        "end": "drop"
+      }
     }
   ],
   "folded": {
-    "place": 120761,
-    "id": "bridge-turn-2448-1"
+    "place": 120770,
+    "id": "bridge-note-120769"
   }
 }

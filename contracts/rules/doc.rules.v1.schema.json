@@ -124,17 +124,54 @@
                 ],
                 "oneOf": [
                   {
+                    "description": "Every seat and worker.",
                     "properties": {
                       "kind": {
                         "const": "fleet"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
                       }
-                    },
-                    "description": "Every seat and worker."
+                    }
                   },
                   {
+                    "description": "One host.",
                     "properties": {
                       "kind": {
                         "const": "host"
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
                       }
                     },
                     "required": [
@@ -142,9 +179,26 @@
                     ]
                   },
                   {
+                    "description": "One account.",
                     "properties": {
                       "kind": {
                         "const": "account"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
                       }
                     },
                     "required": [
@@ -152,9 +206,26 @@
                     ]
                   },
                   {
+                    "description": "One role.",
                     "properties": {
                       "kind": {
                         "const": "role"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
                       }
                     },
                     "required": [
@@ -162,9 +233,26 @@
                     ]
                   },
                   {
+                    "description": "One task.",
                     "properties": {
                       "kind": {
                         "const": "task"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "seat": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
                       }
                     },
                     "required": [
@@ -172,9 +260,26 @@
                     ]
                   },
                   {
+                    "description": "One seat.",
                     "properties": {
                       "kind": {
                         "const": "seat"
+                      },
+                      "host": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "account": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "role": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
+                      },
+                      "task": {
+                        "enum": [],
+                        "description": "Absent: no value passes an empty enum."
                       }
                     },
                     "required": [
@@ -1121,6 +1226,14 @@
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
             "description": "Added (#2445, decision 15): the control seat's account, a row of `accounts`, which places it: its host and its user are the account's. Absent: v2's placement, by fleet.bridge_hosts."
+          },
+          "host": {
+            "enum": [],
+            "description": "Added (#2445): absent: a control seat's host is its account's; the row names none."
+          },
+          "user": {
+            "enum": [],
+            "description": "Added (#2445): absent: a control seat's user is its account's; the row names none."
           }
         },
         "required": [
@@ -1215,6 +1328,44 @@
                 "description": "Absent: no value passes an empty enum."
               }
             }
+          },
+          {
+            "description": "Added (#2445, decision 15): a v3 control seat, placed by its account: the account (a row of `accounts`) and the model, and no runtime, tier, host or user of its own: the account gives the runtime, the host and the user.",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen",
+                  "designer"
+                ]
+              },
+              "runtime": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "tier": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "profile": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "fallback": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            },
+            "required": [
+              "account",
+              "model"
+            ]
           }
         ]
       },

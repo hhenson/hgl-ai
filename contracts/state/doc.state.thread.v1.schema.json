@@ -44,8 +44,8 @@
         },
         "at": {
           "type": "string",
-          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-          "description": "The forge's time."
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge's own time, RFC 3339, as the forge adaptor's events give it (evt.forge.issue, doc.state.task closed_at)."
         }
       },
       "required": [
@@ -75,8 +75,8 @@
           },
           "at": {
             "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "The forge's time."
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+            "description": "The forge's own time, RFC 3339, as the forge adaptor's events give it (evt.forge.issue, doc.state.task closed_at)."
           }
         },
         "required": [
@@ -128,8 +128,8 @@
           },
           "at": {
             "type": "string",
-            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "The forge's time."
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+            "description": "The forge's own time, RFC 3339, as the forge adaptor's events give it (evt.forge.issue, doc.state.task closed_at)."
           },
           "findings": {
             "type": "array",

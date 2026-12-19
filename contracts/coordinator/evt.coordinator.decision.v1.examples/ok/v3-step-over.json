@@ -1,0 +1,42 @@
+{
+  "env": {
+    "id": "coord-step-over-2448",
+    "kind": "evt.coordinator.decision",
+    "v": 1,
+    "time": "20261218T172001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "trigger": 87990,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "override",
+    "action": "assign",
+    "reason": "first in the queue; N has room; claude-a has room for claude-opus-5-5",
+    "binding": {
+      "worker": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "carried": "478ce0807bfbc374b9cf8c0e2bf44376be449701",
+      "wrote": [
+        "claude"
+      ]
+    },
+    "override": {
+      "request": "ov-20261219-002",
+      "over": true
+    }
+  }
+}

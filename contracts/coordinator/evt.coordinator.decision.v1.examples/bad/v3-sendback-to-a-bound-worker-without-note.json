@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "coord-sendback-impl-hgl-ai-2448-r2",
+    "kind": "evt.coordinator.decision",
+    "v": 1,
+    "time": "20261218T172001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448,
+      "pr": 2480,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+    }
+  },
+  "body": {
+    "trigger": 87990,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "receipt-findings",
+    "action": "sendback",
+    "reason": "round 1 findings; impl-hgl-ai#2448 stays bound",
+    "worker": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  }
+}

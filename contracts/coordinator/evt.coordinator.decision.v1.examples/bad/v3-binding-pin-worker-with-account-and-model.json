@@ -1,0 +1,34 @@
+{
+  "env": {
+    "id": "coord-bind-pin-hgl-ai-2448",
+    "kind": "evt.coordinator.decision",
+    "v": 1,
+    "time": "20261218T172001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "trigger": 87990,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "landed-pin",
+    "action": "pin",
+    "reason": "first in the queue; N has room; claude-a has room for claude-opus-5-5",
+    "binding": {
+      "worker": {
+        "kind": "worker",
+        "role": "pin",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5"
+    }
+  }
+}

@@ -91,14 +91,12 @@
       "name": "controller",
       "role": "controller",
       "account": "claude-a",
-      "runtime": "claude",
       "model": "claude-opus-5-5"
     },
     {
       "name": "designer",
       "role": "designer",
       "account": "codex-b",
-      "runtime": "codex",
       "model": "gpt-6.2-sol"
     }
   ],

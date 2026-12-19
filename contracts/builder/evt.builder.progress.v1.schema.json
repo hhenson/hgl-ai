@@ -23,8 +23,8 @@
     },
     "platform": {
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$",
-      "description": "The platform the build runs on, as summary.v1 names it."
+      "pattern": "^(linux|macos|windows)-(x86_64|arm64)$",
+      "description": "The platform the build runs on: an operating system and a processor, as file.unit.v1 and evt.lander.status name it, so two builds of one OS on two processors are told apart."
     }
   },
   "required": [
