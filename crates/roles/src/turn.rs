@@ -1765,6 +1765,11 @@ impl<B: CompletionBus, H: TreeLocks> Execution<'_, B, H> {
                 && (matches!(auth, TurnAuth::Native) || refusal.is_some())
             {
                 seat.usage()[&r.runtime].after_turn(r.runtime, refusal);
+            } else if matches!(auth, TurnAuth::Login(..))
+                && let Some(profile) = &r.profile
+            {
+                // A login profile's finished turn refreshes that login's usage row.
+                seat.usage()[&r.runtime].after_login_turn(profile);
             }
         }
         if let Some(provider) = &r.profile

@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
-use super::seatbelt::checked_login_dir;
+use hgl_ai_config::login;
 
 pub fn configured_sources(cfg: &Config) -> Sources {
     Sources::from_env().with_kimi(cfg.usage.kimi.clone())
@@ -36,9 +36,9 @@ impl<'a> FallbackAccounts<'a> {
         mut later: impl Iterator<Item = &'a Binding>,
     ) -> Self {
         let current_source = login_source(cfg, sources, current);
-        let compare_accounts = current.runtime == Runtime::Claude
+        let compare_accounts = login::supported(current.runtime)
             && (current.profile.is_some()
-                || later.any(|b| b.runtime == Runtime::Claude && b.profile.is_some()));
+                || later.any(|b| b.runtime == current.runtime && b.profile.is_some()));
         let current_account =
             if let Some(source) = current_source.as_ref().filter(|_| compare_accounts) {
                 fingerprint(source, current.runtime).await.ok()
@@ -56,19 +56,28 @@ impl<'a> FallbackAccounts<'a> {
 
     /// A fallback must have a usable login from a different account when necessary.
     pub async fn rejection(&self, next: &Binding) -> Option<&'static str> {
-        let both_claude =
-            next.runtime == Runtime::Claude && self.current.runtime == Runtime::Claude;
-        if both_claude
+        // Two logins of one runtime: a fallback must reach a different account.
+        let same_login_runtime =
+            next.runtime == self.current.runtime && login::supported(next.runtime);
+        if same_login_runtime
             && login_profile(self.cfg, self.current)
             && self.current_source.is_none()
             && login_source(self.cfg, self.sources, next).is_some()
         {
             return Some("refused login unavailable");
         }
-        if login_profile(self.cfg, next) && login_source(self.cfg, self.sources, next).is_none() {
-            return Some("invalid login directory");
+        if login_profile(self.cfg, next) {
+            match login_source(self.cfg, self.sources, next) {
+                None => return Some("invalid login directory"),
+                // Whatever the runtimes: a signed-out login cannot start the next turn,
+                // and would hold the seat where quota failover cannot move it on.
+                Some(source) if !source.credentials.present(next.runtime) => {
+                    return Some("login not signed in");
+                }
+                Some(_) => {}
+            }
         }
-        if both_claude
+        if same_login_runtime
             && (next.profile.is_some() || self.current.profile.is_some())
             && self.current_source.is_some()
             && let Some(source) = login_source(self.cfg, self.sources, next)
@@ -93,9 +102,9 @@ fn login_profile(cfg: &Config, binding: &Binding) -> bool {
 fn login_source(cfg: &Config, sources: &Sources, binding: &Binding) -> Option<Sources> {
     match binding.profile.as_ref() {
         None => Some(sources.clone()),
-        Some(name) => checked_login_dir(cfg, name)
+        Some(name) => login::checked_dir(cfg, name)
             .ok()
-            .map(|dir| sources.claude_login(&dir)),
+            .map(|(runtime, dir)| sources.login(runtime, &dir)),
     }
 }
 
@@ -110,21 +119,48 @@ pub struct RefusedTurn {
 
 pub type UsageQueues = BTreeMap<Runtime, RuntimeUsage>;
 
+/// Each login profile's coalesced collector, by profile name (hgl-ai#2453).
+type LoginCollections = Mutex<BTreeMap<String, Arc<CollectionRequests>>>;
+
 #[derive(Clone)]
 pub struct RuntimeUsage {
     collection: Arc<CollectionRequests>,
+    logins: Arc<LoginCollections>,
     refusals: mpsc::UnboundedSender<RefusedTurn>,
 }
 
 impl RuntimeUsage {
     pub fn after_turn(&self, runtime: Runtime, refusal: Option<RefusedTurn>) {
-        if runtime != Runtime::Claude || refusal.is_none() {
-            self.collection.request(CollectRequest::FinishedTurn);
+        // The refusal worker probes a refused Claude login itself. A refused login
+        // profile of another runtime wakes its own collector; the refusal is published
+        // without waiting for that collection (protocol §10).
+        let profile = refusal.as_ref().and_then(|r| r.profile.as_deref());
+        match (&refusal, profile) {
+            (None, _) => self.collection.request(CollectRequest::FinishedTurn),
+            (Some(_), None) if runtime != Runtime::Claude => {
+                self.collection.request(CollectRequest::FinishedTurn)
+            }
+            (Some(_), Some(name)) if runtime != Runtime::Claude => self.after_login_turn(name),
+            _ => {}
         }
         if let Some(refusal) = refusal
             && self.refusals.send(refusal).is_err()
         {
             tracing::warn!(%runtime, "bridge quota-refusal worker stopped");
+        }
+    }
+
+    /// A turn of login profile `profile` ended: collect that login soon, coalesced
+    /// with other turns, so rotation limits do not wait for the periodic collection.
+    pub fn after_login_turn(&self, profile: &str) {
+        let requests = self
+            .logins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(profile)
+            .cloned();
+        if let Some(requests) = requests {
+            requests.request(CollectRequest::FinishedTurn);
         }
     }
 }
@@ -199,6 +235,7 @@ pub struct UsageWorkers {
     queues: UsageQueues,
     collecting: BTreeSet<Runtime>,
     profiles: BTreeSet<String>,
+    logins: Arc<LoginCollections>,
     refusals: RefusalTasks,
 }
 
@@ -208,6 +245,7 @@ impl Default for UsageWorkers {
             queues: BTreeMap::new(),
             collecting: BTreeSet::new(),
             profiles: BTreeSet::new(),
+            logins: Arc::default(),
             refusals: RefusalTasks {
                 close: watch::channel(false).0,
                 tasks: JoinSet::new(),
@@ -270,7 +308,7 @@ impl<P: UsagePublisher> UsageCollector<P> {
         shutdown: watch::Receiver<bool>,
     ) -> (Arc<UsageQueues>, RefusalTasks) {
         let mut workers = UsageWorkers::default();
-        self.ensure_usage(&mut workers, runtimes, true, collectors, shutdown);
+        self.ensure_usage(&mut workers, runtimes, |_| true, collectors, shutdown);
         (Arc::new(workers.queues), workers.refusals)
     }
 
@@ -284,18 +322,22 @@ impl<P: UsagePublisher> UsageCollector<P> {
         let bindings = seats
             .clone()
             .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback));
-        let native_claude = bindings
+        // A runtime that takes login profiles collects its native login only when a
+        // binding uses it; each profile's login has its own collector.
+        let native: BTreeSet<Runtime> = bindings
             .clone()
-            .any(|b| b.runtime == Runtime::Claude && b.profile.is_none());
+            .filter(|b| b.profile.is_none() || !login::supported(b.runtime))
+            .map(|b| b.runtime)
+            .collect();
         let profiles = bindings
             .filter_map(|b| b.profile.clone())
             .filter(|name| workers.profiles.insert(name.clone()))
             .collect();
-        self.start_login_usage(profiles, collectors, shutdown.clone());
+        self.start_login_usage(&workers.logins, profiles, collectors, shutdown.clone());
         self.ensure_usage(
             workers,
             seats.flat_map(SeatConfig::runtimes),
-            native_claude,
+            |runtime| native.contains(&runtime),
             collectors,
             shutdown,
         );
@@ -305,7 +347,7 @@ impl<P: UsagePublisher> UsageCollector<P> {
         &self,
         workers: &mut UsageWorkers,
         runtimes: impl IntoIterator<Item = Runtime>,
-        native_claude: bool,
+        native: impl Fn(Runtime) -> bool,
         collectors: &mut JoinSet<()>,
         shutdown: watch::Receiver<bool>,
     ) {
@@ -324,10 +366,11 @@ impl<P: UsagePublisher> UsageCollector<P> {
                     ));
                 RuntimeUsage {
                     collection,
+                    logins: workers.logins.clone(),
                     refusals: tx,
                 }
             });
-            if (runtime != Runtime::Claude || native_claude) && workers.collecting.insert(runtime) {
+            if native(runtime) && workers.collecting.insert(runtime) {
                 let requests = channel.collection.clone();
                 let collector = Self(self.0.clone());
                 let mut shutdown = shutdown.clone();
@@ -344,6 +387,7 @@ impl<P: UsagePublisher> UsageCollector<P> {
 
     fn start_login_usage(
         &self,
+        logins: &LoginCollections,
         names: BTreeSet<String>,
         collectors: &mut JoinSet<()>,
         shutdown: watch::Receiver<bool>,
@@ -358,27 +402,43 @@ impl<P: UsagePublisher> UsageCollector<P> {
             {
                 continue;
             }
+            let requests = Arc::new(CollectionRequests::default());
+            logins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(name.clone(), requests.clone());
             let collector = Self(self.0.clone());
             let mut shutdown = shutdown.clone();
             collectors.spawn(async move {
-                let (every, minimum) = collector.0.usage_cadence();
-                let mut interval = tokio::time::interval(every.max(minimum));
-                interval.tick().await;
-                loop {
-                    tokio::select! {
-                        _ = down(&mut shutdown) => break,
-                        _ = interval.tick() => {
-                            let Ok(path) = checked_login_dir(collector.0.config(), &name) else { continue; };
-                            let source = collector.0.usage_sources().claude_login(&path);
-                            if let Ok(mut record) = collect_runtime(&source, Runtime::Claude, &collector.0.config().host).await {
-                                record.profile = Some(name.clone());
-                                if let Err(e) = collector.0.usage_put(record).await { tracing::warn!("publishing login usage: {e}"); }
-                            }
-                        }
-                    }
+                tokio::select! {
+                    biased;
+                    _ = down(&mut shutdown) => {}
+                    _ = collector.login_loop(&name, &requests) => {}
                 }
             });
         }
+    }
+
+    /// One login profile's collector: periodic, and soon after each of its turns.
+    async fn login_loop(&self, name: &str, requests: &CollectionRequests) {
+        let collect = |_| async move {
+            let cfg = self.0.config();
+            let Ok((runtime, path)) = login::checked_dir(cfg, name) else {
+                return;
+            };
+            let source = self.0.usage_sources().login(runtime, &path);
+            match collect_runtime(&source, runtime, &cfg.host).await {
+                Ok(mut record) => {
+                    record.profile = Some(name.to_string());
+                    if let Err(e) = self.0.usage_put(record).await {
+                        tracing::warn!("publishing login usage: {e}");
+                    }
+                }
+                Err(e) => tracing::debug!(profile = name, "collecting login usage: {e}"),
+            }
+        };
+        let (every, minimum) = self.0.usage_cadence();
+        requests.run(every, minimum, collect).await;
     }
 
     async fn collect_loop(&self, runtime: Runtime, requests: &CollectionRequests) {
@@ -426,8 +486,14 @@ impl<P: UsagePublisher> UsageCollector<P> {
             let Some(turn) = turn else { return };
             let source = self.0.usage_sources();
             let login_source = match &turn.profile {
-                Some(name) => match checked_login_dir(self.0.config(), name) {
-                    Ok(dir) => Some(source.claude_login(&dir)),
+                Some(name) => match login::checked_dir(self.0.config(), name) {
+                    Ok((login_runtime, dir)) if login_runtime == runtime => {
+                        Some(source.login(runtime, &dir))
+                    }
+                    Ok((login_runtime, _)) => {
+                        tracing::warn!(%runtime, seat = %turn.seat, "refusal login is a {login_runtime} profile");
+                        continue;
+                    }
                     Err(e) => {
                         tracing::warn!(%runtime, seat = %turn.seat, "refusal login unavailable: {e}");
                         continue;
@@ -457,6 +523,8 @@ impl<P: UsagePublisher> UsageCollector<P> {
                 }
                 account
             } else {
+                // A refused login profile's usage comes from its own collector, which
+                // `after_turn` woke; the refusal does not wait for it.
                 fingerprint(source, runtime).await
             };
             match account {

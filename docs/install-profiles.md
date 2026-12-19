@@ -2112,8 +2112,8 @@ fails when it is not JDK 25, so the builder service needs no `JAVA_HOME`, extra
 `[builder] toolchains` with the symlink's `bin` on the service `PATH` to report
 the version in `hgl-ai builder list`.
 
-`client uninstall` removes the services and the skills, keeping the
-configuration unless `--purge`. Both installers take `--dry-run`, and
+`client uninstall` removes the services and the skills, login profiles' copies
+included (their logins stay), keeping the configuration unless `--purge`. Both installers take `--dry-run`, and
 `--linger` to run `loginctl enable-linger` on Linux so services survive logout.
 
 ## Forge (hub host)
@@ -2604,7 +2604,8 @@ Doctor and usage probes run only for configured seat runtimes, including
 fallbacks. Before starting a CLI they check for a credential in the role's
 environment or its credential file. The file locations for subscription
 logins are `.credentials.json` in the Claude config directory, `auth.json` in
-the Codex home, and `antigravity-oauth-token` in the agy usage directory.
+the Codex home, and `antigravity-oauth-token-unified` (agy 1.6) or
+`antigravity-oauth-token` (agy 1.5) in the agy usage directory.
 Doctor checks `gh`
 for the configured bot token, a GitHub token in the environment, or an inline
 token for the active github.com account in `gh/hosts.yml`. Operator commands such
@@ -2679,7 +2680,7 @@ mode to `0600`, use a separate Claude configuration directory, and keep the env
 file outside task and clone writable roots. `hgl-ai doctor` validates the file
 and sends a one-token request to the configured provider; it does not print the
 provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
-its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
+its runtime and model or tier. For a separate Claude or Codex account use a login profile with `config_dir`; `doctor`
 checks its private directory and prints sign-in commands. Login profiles require
 Linux. A daemon without access to the login keychain can instead use a native
 Claude profile with `oauth_token_file`. Run `claude setup-token` as the bridge
@@ -2688,3 +2689,32 @@ outside task and clone writable roots. The bridge loads it per turn and `doctor`
 checks it without printing it. Client installation leaves the file in place and
 does not put its value in a service definition. See the profile examples in
 `docs/design.md`.
+
+To sign a new login in from a remote terminal, as the bridge user, add its
+`[profile.NAME]` table, then create the directory and sign in with the
+runtime's device flow. Each command prints a URL and a code to open in any
+browser:
+
+```sh
+dir="<bridge-config-dir>/logins/codex-b"
+mkdir -p "${dir%/*}" && mkdir -m 700 "$dir"
+env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$dir" codex login --device-auth
+env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME="$dir" codex login status
+hgl-ai bridge handover
+hgl-ai seat add w5 --role implementor --runtime codex --profile codex-b --model MODEL
+```
+
+A running bridge reloads seat edits only: after adding the `[profile.NAME]`
+table, hand the bridge over so it loads the profile before a seat names it.
+The CLI reads its skills from the profile's directory: once the seat is added,
+rerun `hgl-ai client install` to write the hgl-ai skill there. `doctor` warns
+while it is missing.
+
+For Claude use `CLAUDE_CONFIG_DIR="$dir" claude auth login` with
+`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`
+unset. `agy login --no-browser` signs in the native agy login only; agy has
+no login profile yet (hgl-ai#2453). On macOS run
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login --no-browser`: without it agy
+writes the Keychain, which the bridge cannot read, and its seats report not
+signed in. `seat add` and `config check` refuse the
+profile until its directory is signed in.

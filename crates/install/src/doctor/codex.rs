@@ -66,12 +66,42 @@ const NO_SESSION: &str = "00000000-0000-0000-0000-000000000000";
 /// directory under `work_root` writable, writes there; a CLI without profiles ignores the
 /// overrides and runs read-only. `codex config`: the configuration (`config.toml` and the
 /// overrides) loads under `--strict-config`, which every turn passes.
-pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Vec<Check> {
+/// A codex login profile's directory (hgl-ai#2453): the probes run there, as its
+/// turns do, with no inherited API key.
+pub(super) struct CodexLogin<'a> {
+    pub name: &'a str,
+    pub dir: &'a Path,
+}
+
+pub(super) fn codex_checks(
+    sys: &dyn System,
+    bin: &Path,
+    work_root: &Path,
+    login: Option<&CodexLogin<'_>>,
+) -> Vec<Check> {
+    let suffix = login.map_or_else(String::new, |l| format!(" (profile {})", l.name));
     let bad = |name: &str, detail: String, fix: &str| {
-        Check::fail(name, format!("{detail}; a seat uses it"), fix)
+        Check::fail(
+            format!("{name}{suffix}"),
+            format!("{detail}; a seat uses it"),
+            fix,
+        )
     };
-    let unknown = |name: &str, detail: String| Check::new(name, Level::Warn, detail, None);
-    let b = bin.display().to_string();
+    let unknown = |name: &str, detail: String| {
+        Check::new(format!("{name}{suffix}"), Level::Warn, detail, None)
+    };
+    let ok = |name: &str, detail: String| Check::ok(format!("{name}{suffix}"), detail);
+    let codex = || match login {
+        None => Cmd::unattended(bin.display().to_string()),
+        Some(l) => {
+            let mut cmd = Cmd::unattended("/usr/bin/env");
+            for key in hgl_ai_config::login::overriding_credentials(Runtime::Codex) {
+                cmd = cmd.args(["-u", key]);
+            }
+            cmd.arg(bin.display().to_string())
+                .env("CODEX_HOME", l.dir.display().to_string())
+        }
+    };
     let dir = work_root.join(format!(".doctor-codex-{}", std::process::id()));
     let profile = codex_profile(std::slice::from_ref(&dir));
     let overrides: Vec<String> = profile
@@ -85,7 +115,7 @@ pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Ve
     out.push(match sys.mkdir(&dir) {
         Err(e) => unknown(name, format!("no probe directory {}: {e}", dir.display())),
         Ok(()) => {
-            let cmd = Cmd::unattended(b.clone())
+            let cmd = codex()
                 .args(["sandbox", "-P", CODEX_PROFILE, "-C"])
                 .arg(dir.display().to_string())
                 .args(overrides.iter().cloned())
@@ -98,7 +128,7 @@ pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Ve
             match o {
                 Err(e) => unknown(name, format!("`codex sandbox`: {e}")),
                 Ok(o) if o.timed_out => unknown(name, "`codex sandbox` timed out".into()),
-                Ok(o) if o.ok() && wrote => Check::ok(
+                Ok(o) if o.ok() && wrote => ok(
                     name,
                     format!("`codex sandbox -P {CODEX_PROFILE}` writes the task directory"),
                 ),
@@ -117,7 +147,7 @@ pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Ve
     });
 
     let name = "codex config";
-    let cmd = Cmd::unattended(b)
+    let cmd = codex()
         .args(["exec", "resume", "--strict-config"])
         .args(overrides)
         .args(["--skip-git-repo-check", NO_SESSION, "-"])
@@ -138,10 +168,10 @@ pub(super) fn codex_checks(sys: &dyn System, bin: &Path, work_root: &Path) -> Ve
                 bad(
                     name,
                     format!("rejected under `--strict-config`, so every turn fails: {line}"),
-                    "remove the field from codex's `config.toml`, or upgrade codex",
+                    "remove the field from that codex home's `config.toml`, or upgrade codex",
                 )
             } else if text.contains("No prompt provided") {
-                Check::ok(name, "loads under `--strict-config`")
+                ok(name, "loads under `--strict-config`".into())
             } else {
                 unknown(name, format!("could not tell: {}", o.detail()))
             }
