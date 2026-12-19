@@ -92,12 +92,21 @@ async fn service() {
     .await;
     // #2540: kit only sees static Service::consume filters. Exercise the
     // dynamic seat consumers below with the same manifest read limits.
-    let expected: Vec<_> = unit()
-        .consumes
-        .into_iter()
-        .filter(|id| id.starts_with("note."))
-        .map(|id| format!("bridge consumes {id} but reads no subject of it"))
-        .collect();
+    if report.findings.is_empty() {
+        report.assert_clean();
+        return;
+    }
+    let expected: Vec<_> = [
+        "note.build.v1",
+        "note.test.v1",
+        "note.answer.v1",
+        "note.report.v1",
+        "note.closed.v1",
+        "note.landed.v1",
+    ]
+    .into_iter()
+    .map(|id| format!("bridge consumes {id} but reads no subject of it"))
+    .collect();
     assert_eq!(report.findings, expected);
     assert!(report.played.iter().any(|f| f.ends_with("end-wait.json")));
 }
@@ -215,6 +224,22 @@ impl H {
         let errors = self.p.check_published(&unit());
         assert!(errors.is_empty(), "{errors:#?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn declared_reads_cover_a_control_inbox_opened_on_reload() {
+    let mut h = H::new(json!([])).await;
+    h.change(json!({})).await;
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    h.change(rules(json!([]))).await;
+    h.check_loop(&mut running).await;
+    assert!(h.p.hub.refused_reads().is_empty());
+    assert_eq!(h.record().await["serving"], PLAYED_HOST);
+    let place = h.send("reload").await;
+    h.ack(&place).await;
+    running.stop().await.unwrap();
+    h.check();
 }
 
 #[tokio::test(start_paused = true)]
@@ -540,10 +565,12 @@ async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
         h.roles.answer(example).unwrap();
         let place = h.send(id).await;
         h.ack(&place).await;
-        assert_eq!(
-            h.events("evt.bridge.turn").last().unwrap().body["phase"],
-            "failed"
-        );
+        let event = h.events("evt.bridge.turn").pop().unwrap();
+        assert_eq!(event.body["phase"], "failed");
+        if id == "failed" {
+            // The example names a different turn. Never apply its exit code.
+            assert_eq!(event.body["ending"], json!({"kind":"crashed"}));
+        }
     }
     assert!(h.events("evt.roles.ready").is_empty());
     assert_eq!(h.roles.runs().len(), 3);
@@ -592,7 +619,10 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
     );
     h.roles.answer(CLEAN).unwrap();
     builder
-        .answer(request, kit::Reply::accepted().body(id))
+        .answer(
+            request,
+            json!({"id":id,"state":"accepted","value":{"id":request.body["id"]}}),
+        )
         .await
         .unwrap();
     d.ack().await.unwrap();
@@ -1103,15 +1133,26 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     let builder = h.p.connect(&h.p.identity("builder"));
     let mut builds = builder.requests("builder").await.unwrap();
     let owner = h.start().await;
-    let place = h.send("asking").await;
-    let d = builds.next().await.unwrap().unwrap();
-    let build = d.message.as_ref().unwrap();
-    let turn = h.record().await["turn"]["id"].clone();
-    // Keep the owner's kit request consumer busy. Its seat loop is free.
+    h.state("idle", None).await;
+    // Keep the owner's kit request consumer busy. Its seat loop handles
+    // forwarded decisions independently of the shared request consumer.
     let gate = h.p.hub.gate("get:doc.bridge.seat.control.missing");
     h.p.ask("bridge", "run", cancel("other", "missing"))
         .unwrap();
     gate.reached().await;
+    // Queue the end after admission, while the played command has yet
+    // to start. The control channel is live when the owner takes it.
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            "doc.bridge.note.asking",
+            json!({"note":"asking","seat":{"kind":"control","name":"desk"}}),
+        )
+        .await
+        .unwrap();
+    let admitted = h.p.hub.gate("wrote:doc.bridge.note.asking");
+    let place = h.send("asking").await;
+    admitted.reached().await;
+    let turn = h.record().await["turn"]["id"].clone();
     let mut opts = h.opts.clone();
     opts.host = "second".into();
     let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
@@ -1124,13 +1165,19 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
             json!({"turn":turn,"decision":{"action":"end"},"reason":"stop"}),
         )
         .unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes().iter().any(|w| {
+                w.name == format!("doc.bridge.run.{PLAYED_HOST}")
+                    && w.value["request"]["env"]["id"] == end
+            })
+        })
+        .await;
+    admitted.open();
     second.wait(|s| s.answered.contains(&end)).await;
-    // The played command has exited, with a result message still in flight.
-    // Only its owner knows that the control channel is closed.
-    assert_eq!(
-        h.p.reply(&end).unwrap().body["reason"],
-        "turn no longer listening"
-    );
+    assert_eq!(h.p.reply(&end).unwrap().body["state"], "accepted");
+    let d = builds.next().await.unwrap().unwrap();
+    let build = d.message.as_ref().unwrap();
     let wait =
         h.p.ask("bridge", "run", cancel(&build.env.id, "desk"))
             .unwrap();
@@ -1147,4 +1194,66 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     second.stop().await.unwrap();
     owner.stop().await.unwrap();
     h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_reuses_the_ask_id_before_send_and_after_a_lost_reply() {
+    use futures::StreamExt;
+    for sent in [false, true] {
+        let mut h = H::new(json!([])).await;
+        h.roles.answer("assign.json").unwrap();
+        let builder = h.p.connect(&h.p.identity("builder"));
+        let mut requests = builder.requests("builder").await.unwrap();
+        let running = h.start().await;
+        h.state("idle", None).await;
+        let admitted = h.p.hub.gate(&format!("wrote:{SEAT}"));
+        let place = h.send("replay-ask").await;
+        admitted.reached().await;
+        let journaled = h.p.hub.gate(&format!("wrote:{SEAT}"));
+        admitted.open();
+        journaled.reached().await;
+        let ask = h.record().await["asks"][0].clone();
+        assert!(h.events("req.builder.run").is_empty());
+        if sent {
+            journaled.open();
+            let first = requests.next().await.unwrap().unwrap();
+            assert_eq!(first.message.as_ref().unwrap().env.id, ask["id"]);
+            // Taken and acted on, but the reply never reached the bridge.
+            first.ack().await.unwrap();
+        }
+        running.stop().await.unwrap();
+        let running = h.start().await;
+        let retried = requests.next().await.unwrap().unwrap();
+        let m = retried.message.as_ref().unwrap();
+        assert_eq!(m.env.id, ask["id"]);
+        assert_eq!(m.body, ask["request"]["body"]);
+        assert_eq!(
+            m.env.about.as_ref().unwrap().ask.as_deref(),
+            Some(m.env.id.as_str())
+        );
+        let reply = if sent {
+            json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]},"repeated":true})
+        } else {
+            kit::Reply::refused("no builder").body(&m.env.id)
+        };
+        builder.answer(m, reply).await.unwrap();
+        retried.ack().await.unwrap();
+        h.p.hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .rev()
+                    .find(|w| w.name == SEAT)
+                    .is_some_and(|w| w.value["asks"][0].get("request").is_none())
+            })
+            .await;
+        h.ack(&place).await;
+        assert_eq!(
+            h.record().await["asks"].as_array().unwrap().len(),
+            usize::from(sent)
+        );
+        assert_eq!(h.roles.runs().len(), 1);
+        running.stop().await.unwrap();
+        h.check();
+    }
 }

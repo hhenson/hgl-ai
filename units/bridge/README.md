@@ -34,5 +34,22 @@ Only the envelope is inspected. The control seat has no topic here.
 - The restart rule and durable, boot-specific drain answer are new in v3.
   `doc.bridge.drains.<host>` keeps the decisions and publication marks.
 
+A host recovers its retired seat documents under the same lock and
+revision check, without subscribing to their inboxes. A restart hold
+is durable before its first held beat. Wait cancellations save the
+request identity and reply in the seat revision that removes the ask.
+
+The shared request consumer locates a turn or wait by the serving seat
+document. A remote owner receives the request by revision through
+`doc.bridge.run.<host>` and answers in the same slot. A pending build
+or test ask retains its draft until a confirmed reply. The original
+bridge can replay it under the same ID after a cut.
+
 The contract tests use the kit command player and memory hub. The
-`integration` feature reserves the later real-program and live hub tier.
+manifest names the six note kinds used for answer and closure checks.
+The kit player only recognizes static filters (#2540). The tests check
+its six diagnostics and exercise the dynamic inbox under manifest read
+limits. Live delivery order and seat history are tracked in #2538 and
+#2539.
+
+The `integration` feature reserves the later live hub tier.

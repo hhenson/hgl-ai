@@ -126,7 +126,7 @@ impl Handler {
         Ok(())
     }
 
-    async fn record_ask(&self, id: &str, ask: Option<Value>) -> Result<()> {
+    async fn record_ask(&self, id: &str, ask: Value) -> Result<()> {
         let mut doc = self.doc.lock().await;
         ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
         let mut next = doc.value.clone();
@@ -137,12 +137,8 @@ impl Handler {
             .or_insert(json!([]))
             .as_array_mut()
             .unwrap();
-        if let Some(ask) = ask {
-            ensure!(!asks.iter().any(|a| a["id"] == id), "duplicate ask");
-            asks.push(ask);
-        } else {
-            asks.retain(|a| a["id"] != id);
-        }
+        ensure!(!asks.iter().any(|a| a["id"] == id), "duplicate ask");
+        asks.push(ask);
         doc.save(&self.bus, next).await
     }
 
@@ -165,6 +161,22 @@ impl Handler {
             ensure!(
                 body.get("for").is_none() && body.get("ask").is_none(),
                 "worker completion"
+            );
+        }
+        if kind == "evt.roles.signoff" {
+            ensure!(body.is_object(), "invalid signoff");
+            body["reviewer"] = self.cfg.seat();
+            for key in ["family", "model"] {
+                body[key] = self.cfg.binding[key].clone();
+            }
+        }
+        if kind == "evt.roles.question" {
+            let thread = about.ask.as_deref().context("missing thread")?;
+            ensure!(
+                thread
+                    .strip_prefix("q-")
+                    .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+                "invalid thread"
             );
         }
         if kind == "evt.roles.run" {
@@ -213,14 +225,7 @@ impl Handler {
         self.bus.check(&format!("{kind}.v{v}"), &body)?;
         if let Some(ask) = ask {
             let key = if ask == "question" {
-                let thread = about.ask.as_deref().context("missing thread")?;
-                ensure!(
-                    thread
-                        .strip_prefix("q-")
-                        .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())),
-                    "invalid thread"
-                );
-                thread
+                about.ask.as_deref().context("missing thread")?
             } else {
                 &id
             };
@@ -233,8 +238,12 @@ impl Handler {
             if let Some(reference) = body.get("id") {
                 row["ref"] = reference.clone();
             }
-            self.record_ask(key, Some(row)).await?;
-            about.ask = Some(key.to_owned());
+            let key = key.to_owned();
+            about.ask = Some(key.clone());
+            if kind.starts_with("req.") {
+                row["request"] = json!({"sender":self.bus.hub.identity(),"role":self.cfg.role,"body":body,"about":about});
+            }
+            self.record_ask(&key, row).await?;
         }
         let mut draft = Draft::new(kind, body.clone())
             .id(&id)
@@ -244,31 +253,7 @@ impl Handler {
             draft = draft.about(about);
         }
         if kind.starts_with("req.") {
-            let until = self.bus.hub.clock().now() + chrono::Duration::seconds(60);
-            let answer = self.bus.hub.request(draft, until).await;
-            match answer {
-                Ok(kit::Answer::Reply(m)) => {
-                    let (to, reply) = Reply::of(&m.body).context("invalid reply")?;
-                    ensure!(to == id, "foreign reply");
-                    if ask.is_some() && reply.state == kit::State::Refused {
-                        self.record_ask(&id, None).await?;
-                    }
-                    Ok(m.body)
-                }
-                other => {
-                    if ask.is_some()
-                        && matches!(
-                            other,
-                            Err(kit::HubError::NoRoute(_)
-                                | kit::HubError::Denied { .. }
-                                | kit::HubError::Invalid(_))
-                        )
-                    {
-                        self.record_ask(&id, None).await?;
-                    }
-                    anyhow::bail!("request unanswered")
-                }
-            }
+            requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
             self.bus.hub.publish(draft).await?;
             Ok(json!({"id":id}))
@@ -349,14 +334,31 @@ impl Endpoint {
                 if line.len() <= MAX_REQUEST
                     && tokens_equal(request["token"].as_str().unwrap_or_default(), &self.token) =>
             {
-                match handler.handle(&request).await {
-                    Ok(ok) => json!({"ok":ok}),
-                    Err(_) => json!({"error":"command refused for this turn"}),
-                }
+                relay_reply(handler.handle(&request).await)
             }
             _ => json!({"error":"invalid turn request"}),
         };
-        let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+        write_reply(&mut write, &mut stop, &reply).await;
+    }
+}
+
+fn relay_reply(result: Result<Value>) -> Value {
+    match result {
+        Ok(ok) => json!({"ok":ok}),
+        Err(e) if e.is::<requests::Unknown>() => json!({"error":e.to_string()}),
+        Err(_) => json!({"error":"command refused for this turn"}),
+    }
+}
+
+async fn write_reply(
+    write: &mut (impl tokio::io::AsyncWrite + Unpin),
+    stop: &mut watch::Receiver<bool>,
+    reply: &Value,
+) {
+    let line = format!("{reply}\n");
+    tokio::select! {
+        _=stop.changed()=>{},
+        _=write.write_all(line.as_bytes())=>{},
     }
 }
 fn tokens_equal(given: &str, expected: &str) -> bool {
@@ -452,18 +454,17 @@ mod relay_tests {
         assert_eq!(version("triage", "evt.roles.escaped"), Some(1));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_relay_authenticates_stamps_and_records_a_test_before_sending() {
+    fn relay(role: &str) -> (Player, Handler) {
         let paths = [PathBuf::from("../../contracts")];
-        let mut p = Player::new(&paths).unwrap();
+        let p = Player::new(&paths).unwrap();
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
-            role: "designer".into(),
-            binding: json!({}),
+            role: role.into(),
+            binding: json!({"family":"gpt","model":"local-model"}),
             text: String::new(),
         };
         let turn = "20261219T120000Z-host-a-desk-1";
@@ -479,6 +480,139 @@ mod relay_tests {
             turn.into(),
             Arc::new(Mutex::new(None)),
         );
+        (p, handler)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_architect_signs_only_as_its_own_seat_and_model() {
+        let (mut p, handler) = relay("architect");
+        let (examples, _) = p.contracts.examples("evt.roles.signoff.v2").unwrap();
+        let mut body = examples[0].value["body"].clone();
+        body["reviewer"] = json!({"kind":"worker","role":"debug","repo":"demo","issue":12});
+        body["family"] = json!("another");
+        body["model"] = json!("other");
+        let reply = handler
+            .send(&json!({"kind":"evt.roles.signoff","body":body}))
+            .await
+            .unwrap();
+        let event = handler
+            .bus
+            .hub
+            .fetch(reply["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.body["reviewer"], handler.cfg.seat());
+        assert_eq!(event.body["family"], "gpt");
+        assert_eq!(event.body["model"], "local-model");
+        assert!(
+            p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn all_question_variants_need_the_thread_id() {
+        let (p, handler) = relay("designer");
+        let (examples, _) = p.contracts.examples("evt.roles.question.v1").unwrap();
+        for kind in ["ask", "message", "withdraw"] {
+            let body = &examples
+                .iter()
+                .find(|e| e.value["body"]["type"] == kind)
+                .unwrap()
+                .value["body"];
+            let mut message = json!({"kind":"evt.roles.question","body":body});
+            assert!(handler.send(&message).await.is_err());
+            message["about"] = json!({"ask":"not-a-thread"});
+            assert!(handler.send(&message).await.is_err());
+            message["about"]["ask"] = json!("q-1234abcd");
+            handler.send(&message).await.unwrap();
+        }
+        assert_eq!(
+            handler.doc.lock().await.value["asks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turn_stop_interrupts_a_blocked_reply() {
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let (stop, mut stopped) = watch::channel(false);
+        let reply = json!({"ok":"a reply larger than the pipe"});
+        let stop_after_first_byte = async {
+            assert_eq!(reader.read_u8().await.unwrap(), b'{');
+            stop.send_replace(true);
+        };
+        tokio::join!(
+            write_reply(&mut writer, &mut stopped, &reply),
+            stop_after_first_byte
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_outcomes_keep_the_ask_and_tell_the_caller_its_id() {
+        let (_, handler) = relay("designer");
+        let draft = Draft::new("req.builder.run", json!({})).id("request-7");
+        handler.doc.lock().await.value["asks"] =
+            json!([{"kind":"build","id":"request-7","request":{}}]);
+        for answer in [
+            Ok(kit::Answer::NoAnswer {
+                id: "request-7".into(),
+            }),
+            Err(kit::HubError::Invalid("bad reply".into())),
+        ] {
+            let result =
+                requests::submitted(&handler.bus, &handler.doc, &draft, false, answer).await;
+            let reply = relay_reply(result);
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains("unknown") && error.contains("request-7"));
+            assert_eq!(handler.doc.lock().await.value["asks"][0]["id"], "request-7");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_builder_must_accept_the_requested_build_id_or_refuse() {
+        let (p, handler) = relay("designer");
+        let (examples, _) = p.contracts.examples("cmd.roles.turn.v2").unwrap();
+        let send = &examples
+            .iter()
+            .find(|e| e.file.ends_with("assign.json"))
+            .unwrap()
+            .value["result"]["messages"][0];
+        let builder = p.connect(&p.identity("builder"));
+        let mut requests = builder.requests("builder").await.unwrap();
+        for mut body in [
+            json!({"state":"accepted"}),
+            json!({"state":"accepted","value":{"id":"20261219-085000-ffffff"}}),
+            json!({"state":"done"}),
+        ] {
+            let answer = async {
+                let d = requests.next().await.unwrap().unwrap();
+                let msg = d.message.as_ref().unwrap();
+                body["id"] = json!(msg.env.id);
+                builder.answer(msg, body).await.unwrap();
+                d.ack().await.unwrap();
+                msg.env.id.clone()
+            };
+            let (result, id) = tokio::join!(handler.send(send), answer);
+            assert!(relay_reply(result)["error"].as_str().unwrap().contains(&id));
+            assert!(
+                handler.doc.lock().await.value["asks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == id)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_authenticates_stamps_and_records_a_test_before_sending() {
+        let (mut p, handler) = relay("designer");
+        let doc = handler.doc.clone();
         // Both are valid tester requests, but neither is a role's custom run.
         p.hub.answered_by(&[]);
         let (examples, _) = p.contracts.examples("req.tester.run.v1").unwrap();

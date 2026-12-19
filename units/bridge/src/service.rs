@@ -284,9 +284,13 @@ impl Bridge {
                 .as_object_mut()
                 .unwrap()
                 .entry("wait_ends")
-                .or_insert(json!({}));
-            receipts[&msg.env.id] =
-                json!({"sender":msg.env.sender,"wait":wait,"reply":Reply::done()});
+                .or_insert(json!({}))
+                .as_object_mut()
+                .context("invalid wait receipts")?;
+            receipts.insert(
+                msg.env.id.clone(),
+                json!({"env":msg.env.fixed(),"body":body,"reply":Reply::done()}),
+            );
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
@@ -304,8 +308,8 @@ impl Bridge {
 
 pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
     let saved = value.get("wait_ends")?.get(&msg.env.id)?;
-    if saved["sender"] == msg.env.sender
-        && saved["wait"] == msg.body["wait"]
+    if saved["env"] == msg.env.fixed()
+        && saved["body"] == msg.body
         && saved["reply"]["state"] == "done"
     {
         Some(Reply::done().repeated())

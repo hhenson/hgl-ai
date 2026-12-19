@@ -6,6 +6,7 @@ mod dispatch;
 mod dispatch_hold;
 mod lock;
 mod note_send;
+mod requests;
 mod role_service;
 mod routing;
 mod service;
@@ -132,6 +133,7 @@ struct SeatRt {
     activity: Activity,
     doc: Document,
     inbox: kit::Deliveries,
+    replays: requests::Replays,
     pending: VecDeque<Delivery>,
     running: Option<RunningTurn>,
     retiring: bool,
@@ -181,6 +183,13 @@ impl Bridge {
             .hub
             .doc_watch(&routing::mailbox(&self.opts.host))
             .await?;
+        // A host can restart before the rules document exists. Recover
+        // saved decisions without inferring that a pending hold was cleared.
+        if self.bus.hub.doc_get(RULES).await?.is_none() {
+            self.state.invalid = true;
+            self.recover_retired().await?;
+            self.reconcile().await?;
+        }
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         loop {
             // A hanging refresh must release the seat before another host
@@ -194,6 +203,7 @@ impl Bridge {
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
                             seat.refresh(&self.bus).await?;
+                            seat.resume_requests(&self.bus).await?;
                         }
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
@@ -216,7 +226,9 @@ impl Bridge {
                         let _ = r.reply.send(reply);
                     }
                     (seat, d) = next_delivery(&mut self.seats) => {
-                        self.seats.get_mut(&seat).unwrap().on_delivery(&self.bus,d?).await?;
+                        if let Some(d) = d? {
+                            self.seats.get_mut(&seat).unwrap().on_delivery(&self.bus,d).await?;
+                        }
                     }
                 }
                 self.reconcile().await?;
@@ -231,20 +243,18 @@ impl Bridge {
     }
 }
 
-async fn next_delivery(
-    seats: &mut BTreeMap<String, SeatRt>,
-) -> (String, kit::hub::Result<Delivery>) {
+async fn next_delivery(seats: &mut BTreeMap<String, SeatRt>) -> (String, Result<Option<Delivery>>) {
     let mut next: FuturesUnordered<_> = seats
         .iter_mut()
         .filter(|(_, s)| !s.retiring)
         .map(|(name, s)| async move {
-            (
-                name.clone(),
-                s.inbox
-                    .next()
-                    .await
-                    .unwrap_or_else(|| Err(kit::HubError::Invalid("inbox ended".into()))),
-            )
+            let event = tokio::select! {
+                delivery = s.inbox.next() => delivery.context("inbox ended").and_then(|d| Ok(Some(d?))),
+                done = s.replays.join_next(), if !s.replays.is_empty() => {
+                    done.context("replay ended").and_then(|result| result?).map(|()| None)
+                }
+            };
+            (name.clone(), event)
         })
         .collect();
     match next.next().await {

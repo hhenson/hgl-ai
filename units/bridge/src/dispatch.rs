@@ -203,16 +203,18 @@ impl SeatRt {
                 ],
             )
             .await?;
-        let seat = Self {
+        let mut seat = Self {
             cfg,
             _lock: lock,
             activity,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
             inbox,
+            replays: requests::Replays::new(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
         };
+        seat.resume_requests(bus).await?;
         Ok(Some(seat))
     }
 
