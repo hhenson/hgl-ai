@@ -56,48 +56,59 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
             kit::hub::is_seat(host) && !host.contains('_'),
             "invalid host"
         );
-        let clock = bus.hub.clock();
         let until = msg.env.until.context("missing request deadline")?;
-        let key = mailbox(host);
-        return tokio::select! {
-            result = forward(bus,msg,&key) => result.map(Some),
-            () = clock.until(until) => anyhow::bail!("owner did not answer"),
-        };
+        let answer = exchange(bus, &mailbox(host), msg.to_json(), until).await?;
+        return Ok(Some(serde_json::from_value(answer)?));
     }
     Ok(None)
 }
 
-async fn forward(bus: &Bus, msg: &Message, key: &str) -> Result<Reply> {
+pub(super) async fn exchange(bus: &Bus, key: &str, request: Value, until: Time) -> Result<Value> {
+    let clock = bus.hub.clock();
+    tokio::select! {
+        biased;
+        () = clock.until(until) => anyhow::bail!("owner did not answer"),
+        result = forward(bus, key, request, until) => result,
+    }
+}
+
+async fn forward(bus: &Bus, key: &str, request: Value, until: Time) -> Result<Value> {
     let mut watch = bus.hub.doc_watch(key).await?;
-    let mut prev = bus.hub.doc_get(key).await?;
+    let clock = bus.hub.clock();
     let attempt = new_id();
-    let slot = json!({"attempt":attempt,"request":msg.to_json()});
+    let slot = json!({"attempt":attempt,"request":request,"until":utc_stamp(until)});
     // Only overwrite an answered or expired slot. A racing writer waits
     // on the owner's revision, outside its own seat loop.
     loop {
-        let busy = prev
+        let prev = bus.hub.doc_get(key).await?;
+        let expires = prev
             .as_ref()
-            .and_then(|d| d.value["request"]["env"]["until"].as_str())
-            .and_then(kit::clock::parse_stamp)
-            .is_some_and(|t| t > bus.hub.clock().now());
-        if !busy {
-            match bus
-                .put(key, slot.clone(), prev.as_ref().map(|d| d.revision))
-                .await
-            {
-                Ok(_) => break,
-                Err(kit::HubError::Conflict { .. }) => {}
-                Err(e) => return Err(e.into()),
+            .and_then(|d| {
+                d.value["until"]
+                    .as_str()
+                    .or_else(|| d.value["request"]["env"]["until"].as_str())
+            })
+            .and_then(kit::clock::parse_stamp);
+        if let Some(expires) = expires.filter(|t| *t > clock.now()) {
+            // Skipping an expired request need not write a new revision.
+            tokio::select! {
+                next = watch.next() => { next.context("mailbox closed")??; }
+                () = clock.until(expires) => {}
             }
+            continue;
         }
-        prev = Some(watch.next().await.context("mailbox closed")??);
+        match bus.put(key, slot.clone(), prev.map(|d| d.revision)).await {
+            Ok(_) => break,
+            Err(kit::HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
     while let Some(next) = watch.next().await {
         let value = next?.value;
         if value["attempt"] == attempt
             && let Some(reply) = value.get("reply")
         {
-            return Ok(serde_json::from_value(reply.clone())?);
+            return Ok(reply.clone());
         }
     }
     anyhow::bail!("mailbox closed")
@@ -125,10 +136,103 @@ impl Bridge {
         } else {
             Reply::refused("invalid run request")
         };
-        let value = json!({"attempt":doc.value["attempt"],"reply":answer});
-        match self.bus.put(&doc.name, value, Some(doc.revision)).await {
-            Ok(_) | Err(kit::HubError::Conflict { .. }) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        respond(&self.bus, &doc, json!(answer)).await
+    }
+}
+
+pub(super) async fn respond(bus: &Bus, doc: &Doc, answer: Value) -> Result<()> {
+    let value = json!({"attempt":doc.value["attempt"],"reply":answer});
+    match bus.put(&doc.name, value, Some(doc.revision)).await {
+        Ok(_) | Err(kit::HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::{Clock, testing::player::Player};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiter_replaces_an_expired_slot_without_an_owner_write() {
+        let path = PathBuf::from("../../contracts");
+        let p = Player::new(std::slice::from_ref(&path)).unwrap();
+        let client = |host: &str| Bus {
+            hub: p.connect(&format!("bridge.{host}")),
+            contracts: Arc::new(Mutex::new(
+                Contracts::open(std::slice::from_ref(&path)).unwrap(),
+            )),
+        };
+        let (b, c) = (client("second"), client("third"));
+        let owner = p.connect("bridge.first");
+        let seat = json!({"kind":"control","name":"desk"});
+        let task = json!({"repo":"demo","issue":12});
+        let key = "doc.bridge.seat.control.desk";
+        owner.doc_create(key,json!({"seat":seat,"serving":"first","asks":[
+            {"kind":"build","task":task,"id":"early"},{"kind":"build","task":task,"id":"later"}
+        ]})).await.unwrap();
+        p.connect("rules")
+            .doc_create(
+                RULES,
+                json!({
+                    "accounts":{"login":{"host":"first","user":"user","runtime":"codex"}},
+                    "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}]
+                }),
+            )
+            .await
+            .unwrap();
+        let gate = p.hub.gate(&format!("get:{RULES}"));
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            host: "first".into(),
+            roles: "roles".into(),
+            data_dir: dir.path().into(),
+            contracts: path,
+            models: Default::default(),
+        };
+        let running = Bridge::start(owner.clone(), opts, p.clock.now())
+            .await
+            .unwrap();
+        gate.reached().await;
+        let request = |id: &str, seconds| {
+            let (mut env,body) = Draft::new("req.bridge.run",json!({
+                "wait":{"seat":seat,"task":task,"ask":id},"decision":{"action":"end"},"reason":"cancel"
+            })).id(id).stamp("operator",&p.clock);
+            env.until = Some(p.clock.now() + chrono::Duration::seconds(seconds));
+            Message {
+                env,
+                body,
+                place: kit::Place::new("requests", 1),
+            }
+        };
+        let early = request("early", 5);
+        let later = request("later", 20);
+        let slot = mailbox("first");
+        // Drive both memory-hub calls to their first wait in order. The
+        // first owner read remains gated until the second slot is durable.
+        let release = async {
+            p.hub
+                .until(|hub| {
+                    hub.writes()
+                        .iter()
+                        .any(|w| w.name == slot && w.value["request"]["env"]["id"] == "early")
+                })
+                .await;
+            p.clock.advance(chrono::Duration::seconds(6));
+            p.hub
+                .until(|hub| {
+                    hub.writes()
+                        .iter()
+                        .any(|w| w.name == slot && w.value["request"]["env"]["id"] == "later")
+                })
+                .await;
+            gate.open();
+        };
+        let (_, answer, ()) = tokio::join!(biased; route(&b,&early),route(&c,&later),release);
+        assert_eq!(answer.unwrap().unwrap().state, kit::State::Done);
+        let saved = owner.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(saved.value["asks"].as_array().unwrap().len(), 1);
+        assert_eq!(saved.value["asks"][0]["id"], "early");
+        running.stop().await.unwrap();
     }
 }
