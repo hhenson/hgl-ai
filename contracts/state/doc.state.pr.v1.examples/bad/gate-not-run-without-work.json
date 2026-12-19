@@ -18,14 +18,16 @@
         "platform": "linux-arm64",
         "id": "20261218-172959-0c1d2e",
         "reason": "no builder of linux aarch64",
-        "cause": "no-builder"
+        "cause": "no-builder",
+        "main": "dd89230b3cad6c215c3fa63ace259db25906413a"
       },
       {
         "work": "test",
         "platform": "linux-x86_64",
         "id": "20261218-172240-4b5c6d",
         "reason": "no tester on linux x86_64 has nats-server",
-        "cause": "no-tester"
+        "cause": "no-tester",
+        "main": "dd89230b3cad6c215c3fa63ace259db25906413a"
       }
     ]
   },

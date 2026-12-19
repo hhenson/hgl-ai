@@ -138,16 +138,16 @@
         },
         "result": {
           "const": "not-run",
-          "description": "Added (#2399, not_run_wait): evt.builder.not_run or evt.tester.not_run (#2428) of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). The attempt in force is `gate_main` when the lander has named one for the head, else the main of the wait already set: a not-run of that main adds its platform and its work; a not-run of any other main is a late fact of a superseded attempt, or of one the lander has not named, and is ignored, never replacing the wait. Each item is settled only by a result of the same kind of work, head, main and platform: evt.builder.built of purpose gate (by base_sha, platform and arch) settles a `build` item, evt.tester.verdict of purpose gate a `test` item; a result of the other kind, another platform or another main leaves it. The wait ends with its last item, or with the whole gate: the lander's outcome for the head and main (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait); an evt.lander.status or evt.lander.refused for the head naming another main (the lander gated the head again, and `gate_main` moves to it); evt.lander.landed for the pull request; a new head of the row."
+          "description": "Added (#2399, not_run_wait): evt.builder.not_run or evt.tester.not_run (#2428) of purpose gate, whose env.about names this repository, pull request and the row's head, said a platform of the gate was not run (summary.v1 status not-run or stopped). Every such fact is kept as an item with its own `main`, whichever main it names, until the lander settles which main is active, so no evidence of an attempt the lander has not named yet is lost. The active attempt is `waits.main`: `gate_main` when the lander has named one, else the main of the first item folded. The watcher's retry takes only the items of the active main; items of another main are kept and inert. When an evt.lander.status or evt.lander.refused for the head names a main M (`gate_main` moves to M), the items of every other main are dropped and those of M stay, so the wait now stands on M: a gate not-run on B folded before the lander's not_ready status naming B survives that status, and one on A folded after the lander named B stays inert until the next lander fact drops it. Each item is settled only by a result of the same kind of work, head, main and platform: evt.builder.built of purpose gate (by base_sha, platform and arch) settles a `build` item, evt.tester.verdict of purpose gate a `test` item; a result of the other kind, another platform or another main leaves it. The wait ends when no item is left, or with the whole gate: the lander's outcome for the head and main (evt.lander.status with outcome ready or fails; evt.lander.refused with a failure other than build_not_run, which restates the wait on its main); evt.lander.landed for the pull request; a new head of the row."
         },
         "main": {
           "type": "string",
           "pattern": "^[0-9a-f]{40}$",
-          "description": "The gate attempt: the commit of main the head was merged onto, the not-run event's summary.v1 base_sha (the gate req.builder.run's base); evt.lander.status and evt.lander.refused name it as main, evt.lander.landed as merge.previous_main."
+          "description": "The active gate attempt: the commit of main the head was merged onto, as the not-run event's summary.v1 base_sha gives it (the gate req.builder.run's base); evt.lander.status and evt.lander.refused name it as main, evt.lander.landed as merge.previous_main. It is `gate_main` when the lander has named one for the head, else the `main` of the first item folded (`waits.result`)."
         },
         "platforms": {
           "type": "array",
-          "description": "The work of the attempt not run, one item for each kind and platform, in the order their not-run events were folded; never empty (an empty list ends the wait).",
+          "description": "The work not run, one item for each main, kind and platform, in the order their not-run events were folded; never empty (an empty list ends the wait). Those of `waits.main` are the active attempt's.",
           "items": {
             "type": "object",
             "properties": {
@@ -181,13 +181,19 @@
                   "test"
                 ],
                 "description": "The kind of work not run: build from evt.builder.not_run, test from evt.tester.not_run. Only a result of the same kind settles the item: evt.builder.built a build, evt.tester.verdict a test, so a build that succeeds does not settle a test not run on that platform."
+              },
+              "main": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "The attempt this item belongs to: its not-run event's summary.v1 base_sha. An item of a main other than `waits.main` is kept, inert, until a lander fact names a main (`waits.result`)."
               }
             },
             "required": [
               "platform",
               "id",
               "reason",
-              "work"
+              "work",
+              "main"
             ]
           }
         }
@@ -252,7 +258,7 @@
     "gate_main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",
-      "description": "Added (#2399: a gate not-run wait follows the attempt in force): the main of the latest evt.lander.status or evt.lander.refused folded for the row's head, the commit the lander gates that head on. A gate not-run of another main is ignored (`waits.result`). Absent before the lander names one for the head; a new head clears it."
+      "description": "Added (#2399: a gate not-run wait follows the attempt in force): the main of the latest evt.lander.status or evt.lander.refused folded for the row's head, the commit the lander gates that head on. Naming it drops the wait's items of every other main (`waits.result`). Absent before the lander names one for the head; a new head clears it."
     }
   },
   "required": [
