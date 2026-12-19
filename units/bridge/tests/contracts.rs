@@ -258,6 +258,33 @@ async fn a_note_has_one_turn_and_one_end_under_the_reserved_id() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_moved_note_does_not_delay_eligible_work_on_clear() {
+    let mut h = H::new(json!([hold()])).await;
+    let running = h.start().await;
+    let moved = h.send("moved").await;
+    let local = h.send("local").await;
+    h.state("held", Some(2)).await;
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            "doc.bridge.note.moved",
+            json!({"note":"moved","seat":{"kind":"control","name":"elsewhere"}}),
+        )
+        .await
+        .unwrap();
+    let before = h.events("evt.bridge.seat").len();
+    h.change(rules(json!([]))).await;
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() > before)
+        .await;
+    assert_eq!(h.events("evt.bridge.seat")[before].body["state"], "busy");
+    h.ack(&local).await;
+    assert!(h.p.hub.events(&moved).is_empty());
+    assert_eq!(h.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_held_seat_keeps_its_notes_until_the_clear() {
     let mut h = H::new(json!([hold()])).await;
     let running = h.start().await;

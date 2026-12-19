@@ -196,6 +196,8 @@ impl Handler {
                             ),
                         "invalid role build"
                     );
+                } else {
+                    ensure!(body["kind"] == "custom", "invalid role test");
                 }
                 body["notify"] = json!(self.cfg.name);
                 Some(if kind == "req.builder.run" {
@@ -477,6 +479,25 @@ mod relay_tests {
             turn.into(),
             Arc::new(Mutex::new(None)),
         );
+        // Both are valid tester requests, but neither is a role's custom run.
+        p.hub.answered_by(&[]);
+        let (examples, _) = p.contracts.examples("req.tester.run.v1").unwrap();
+        for kind in ["release", "rehearsal"] {
+            let mut body = examples
+                .iter()
+                .find(|e| e.value["body"]["kind"] == kind)
+                .unwrap()
+                .value["body"]
+                .clone();
+            body["repo"] = json!("demo");
+            handler.bus.check("req.tester.run.v1", &body).unwrap();
+            let message =
+                json!({"kind":"req.tester.run","about":{"repo":"demo","issue":7},"body":body});
+            assert!(handler.send(&message).await.is_err());
+            assert!(doc.lock().await.revision.is_none());
+            assert!(p.hub.unrouted().is_empty());
+        }
+        p.hub.answered_by(&["tester".into()]);
         let endpoint = Endpoint::bind().await.unwrap();
         let token = endpoint.token();
         let (stop, rx) = watch::channel(false);

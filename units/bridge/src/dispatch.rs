@@ -23,6 +23,17 @@ pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
     if ask["id"] != id || (ask["task"].is_object() && ask["task"] != task(msg)) {
         return false;
     }
+    if msg.env.kind == "note.report" {
+        return msg
+            .env
+            .sender
+            .strip_prefix("bridge.")
+            .is_some_and(|host| kit::hub::is_seat(host) && !host.contains('_'))
+            && matches!(
+                (ask["kind"].as_str(), msg.env.role.as_deref()),
+                (Some("debug"), Some("debugger")) | (Some("tests"), Some("test-writer"))
+            );
+    }
     matches!(
         (
             ask["kind"].as_str(),
@@ -32,7 +43,6 @@ pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
         (Some("build"), "note.build", "builder")
             | (Some("build" | "test"), "note.test", "tester")
             | (Some("question"), "note.answer", "owner")
-            | (Some("debug" | "tests"), "note.report", _)
     )
 }
 
@@ -225,29 +235,41 @@ impl SeatRt {
         }
         let mut doc = self.doc.lock().await;
         let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
-        let Some(i) = self.pending.iter().position(|d| {
+        // Leave moved notes in place. Scan each delivery at most once so
+        // it cannot block another task in the same admission pass.
+        let mut i = 0;
+        let (key, old, mut note) = loop {
+            let Some(d) = self.pending.get(i) else {
+                return Ok(());
+            };
             let msg = d.message.as_ref().unwrap();
-            state.holding(&self.cfg, &task(msg)).is_none() && !waits(asks, msg)
-        }) else {
-            return Ok(());
-        };
-        let d = self.pending.remove(i).unwrap();
-        let msg = d.message.as_ref().unwrap();
-        let key = note_key(&msg.env.id);
-        let old = bus.hub.doc_get(&key).await?;
-        let mut note = json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq});
-        if let Some(old) = &old {
+            if state.holding(&self.cfg, &task(msg)).is_some() || waits(asks, msg) {
+                i += 1;
+                continue;
+            }
+            let key = note_key(&msg.env.id);
+            let Some(old) = bus.hub.doc_get(&key).await? else {
+                break (
+                    key,
+                    None,
+                    json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
+                );
+            };
             bus.check("doc.bridge.note.v1", &old.value)?;
             ensure!(old.value["note"] == msg.env.id, "wrong note");
             if old.value.get("end").is_some() {
-                return Ok(d.ack().await?);
+                d.ack().await?;
+                self.pending.remove(i);
+                continue;
             }
             if old.value["seat"] != self.cfg.seat() {
-                self.pending.push_back(d);
-                return Ok(());
+                i += 1;
+                continue;
             }
-            note = old.value.clone();
-        }
+            break (key, Some(old.revision), old.value);
+        };
+        let d = self.pending.remove(i).unwrap();
+        let msg = d.message.as_ref().unwrap();
         let job = Job::new(
             &self.cfg,
             state.revision,
@@ -266,7 +288,7 @@ impl SeatRt {
             self.pending.insert(i, d);
             return Ok(());
         }
-        match bus.put(&key, note, old.map(|d| d.revision)).await {
+        match bus.put(&key, note, old).await {
             Err(kit::HubError::Conflict { .. }) => {
                 doc.save(bus, before).await?;
                 drop(doc);
@@ -313,4 +335,36 @@ pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
         .doc_get(RULES)
         .await?
         .is_some_and(|d| d.revision.0 == revision))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_matching_bridge_role_can_answer_a_report_ask() {
+        let report = |sender: &str, role: &str| {
+            let (env, body) = Draft::new("note.report", json!({}))
+                .from_seat("helper", role)
+                .about(kit::About {
+                    ask: Some("asked".into()),
+                    ..Default::default()
+                })
+                .stamp(sender, &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            }
+        };
+        for (kind, role, other) in [
+            ("debug", "debugger", "test-writer"),
+            ("tests", "test-writer", "debugger"),
+        ] {
+            let ask = json!({"id":"asked","kind":kind});
+            assert!(answers(&ask, &report("bridge.local", role)));
+            assert!(!answers(&ask, &report("coordinator", role)));
+            assert!(!answers(&ask, &report("bridge.local", other)));
+        }
+    }
 }
