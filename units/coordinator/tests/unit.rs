@@ -751,6 +751,20 @@ fn the_latest_collected_reading_wins_and_reopens_rotation() {
 }
 
 #[test]
+fn a_later_superseded_record_cannot_hide_the_current_login() {
+    let mut f = fixtures();
+    f.rotation();
+    let mut old = record("a", "a", 99., NOW, NOW);
+    old.account = "fedcba987654".into();
+    old.replaced_by = Some(f.usage[0].account.clone());
+    old.place = f.usage[0].place + 1;
+    f.usage.push(old);
+    assert_eq!(f.select(1, "impl").unwrap().host, "a");
+    f.usage.reverse();
+    assert_eq!(f.select(1, "impl").unwrap().host, "a");
+}
+
+#[test]
 fn missing_and_stale_readings_count_as_over_the_limit() {
     let mut f = fixtures();
     f.rotation();

@@ -89,6 +89,7 @@ impl Policy {
                     && r.runtime == account.runtime
                     && r.user.as_ref() == Some(&account.user)
                     && r.login.as_deref() == Some(login)
+                    && r.replaced_by.is_none()
             })
             .max_by_key(|r| {
                 (
@@ -102,7 +103,7 @@ impl Policy {
         let stale = "usage reading is stale";
         let observed = parse_stamp(&record.observed_at).ok_or(stale)?;
         let collected = parse_stamp(&record.collected_at).ok_or(stale)?;
-        if record.replaced_by.is_some() || observed > collected || collected > now {
+        if observed > collected || collected > now {
             return Err(stale.into());
         }
         if self.reservations.iter().any(|r| {
