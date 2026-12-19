@@ -1,0 +1,176 @@
+//! A login's directory, placed by the account's name (seat adaptors card: no contract
+//! holds a path), and each binding's directory under it.
+//!
+//! The checks are v2's `crates/config/src/provider.rs` `login_dir` (`plain_absolute`,
+//! `private_directory`, apart from the runtime's native directory). Written new: the
+//! place. v2 read each login profile's `config_dir` from the bridge's `config.toml`;
+//! a v3 adaptor places it under the root of its settings, `<logins>/<account>`, so two
+//! accounts are two directories apart by construction.
+
+use std::path::{Path, PathBuf};
+
+use super::binding::Binding;
+
+/// Why a login's directory cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginError {
+    /// There is no directory for the account (`no-login`).
+    Missing(PathBuf),
+    /// It is there but not usable as a login's directory.
+    Unusable(&'static str),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginError::Missing(_) => write!(f, "the login is missing"),
+            LoginError::Unusable(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+pub fn plain_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn private_directory(meta: &std::fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700
+}
+
+/// Where the logins of this adaptor are.
+#[derive(Debug, Clone)]
+pub struct Logins {
+    pub root: PathBuf,
+    /// The CLI's own directory when no variable points it elsewhere (`~/.claude`): no
+    /// login's directory may be in it or hold it.
+    pub native: Option<PathBuf>,
+}
+
+impl Logins {
+    /// The account's directory, whether or not it is there.
+    pub fn dir(&self, account: &str) -> PathBuf {
+        self.root.join(account)
+    }
+
+    /// The checked directory of `account`: private to this user, and apart from the
+    /// native directory.
+    pub fn checked(&self, account: &str) -> Result<PathBuf, LoginError> {
+        let path = self.dir(account);
+        // A relative path or `..` would resolve differently for two callers (hgl-ai#2453).
+        if !plain_absolute(&path) {
+            return Err(LoginError::Unusable(
+                "login directory must be an absolute path without `..`",
+            ));
+        }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(LoginError::Missing(path));
+            }
+            Err(_) => return Err(LoginError::Unusable("cannot inspect login directory")),
+        };
+        // SAFETY: geteuid has no preconditions.
+        if !private_directory(&meta, unsafe { libc::geteuid() }) {
+            return Err(LoginError::Unusable(
+                "login directory must be a private directory owned by this user",
+            ));
+        }
+        let dir = path
+            .canonicalize()
+            .map_err(|_| LoginError::Unusable("cannot inspect login directory"))?;
+        if let Some(native) = self.native.as_deref().and_then(|n| n.canonicalize().ok())
+            && (native.starts_with(&dir) || dir.starts_with(&native))
+        {
+            return Err(LoginError::Unusable("login directories must be separate"));
+        }
+        Ok(dir)
+    }
+
+    /// Make the account's directory, private, if it is not there.
+    pub fn create(&self, account: &str) -> std::io::Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(&self.root)?;
+        let dir = self.dir(account);
+        b.create(&dir)?;
+        Ok(dir)
+    }
+}
+
+/// The directory under a login in which one binding's copy of its session is kept
+/// (`where`).
+pub fn binding_dir(login: &Path, b: &Binding) -> PathBuf {
+    login.join("sessions").join(b.key())
+}
+
+/// Where `forget` notes what it forgot, so that a forgotten session is not continued.
+pub fn forgotten_mark(login: &Path, b: &Binding) -> PathBuf {
+    login.join("sessions").join(".forgotten").join(b.key())
+}
+
+/// Make a private directory and its parents.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// v2's `profiles_sharing_a_directory_are_refused`, as placement has it: two accounts
+    /// are two directories; a relative root, a shared mode or the native directory are
+    /// refused.
+    #[test]
+    fn a_login_is_placed_by_its_account_and_checked() {
+        let d = tempfile::tempdir().unwrap();
+        let logins = Logins {
+            root: d.path().join("logins"),
+            native: Some(d.path().join(".claude")),
+        };
+        assert!(matches!(
+            logins.checked("claude-a"),
+            Err(LoginError::Missing(_))
+        ));
+        let a = logins.create("claude-a").unwrap();
+        let b = logins.create("claude-b").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            logins.checked("claude-a").unwrap(),
+            a.canonicalize().unwrap()
+        );
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            logins.checked("claude-a"),
+            Err(LoginError::Unusable(
+                "login directory must be a private directory owned by this user"
+            ))
+        );
+        let relative = Logins {
+            root: "logins".into(),
+            native: None,
+        };
+        assert!(matches!(
+            relative.checked("claude-a"),
+            Err(LoginError::Unusable(_))
+        ));
+        let inside = Logins {
+            root: d.path().join(".claude/logins"),
+            native: Some(d.path().join(".claude")),
+        };
+        inside.create("claude-c").unwrap();
+        assert_eq!(
+            inside.checked("claude-c"),
+            Err(LoginError::Unusable("login directories must be separate"))
+        );
+    }
+}

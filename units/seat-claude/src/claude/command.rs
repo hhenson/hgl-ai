@@ -1,0 +1,204 @@
+//! The command line of one headless Claude Code run: the `claude` arm of v2's
+//! `command_with_env`, with `cargo_path` (`crates/seats/src/adapter.rs`) and Claude's
+//! half of `model_args` (`crates/config/src/lib.rs`). v2's Seatbelt flag
+//! (`--settings {"sandbox":{"enabled":false}}`) is cap's, with the sandbox.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use crate::shared::proc::CmdSpec;
+
+/// What one run needs: v2's `TurnInput`, with the model and effort that the request
+/// names in place of a seat's resolved binding.
+#[derive(Debug, Clone)]
+pub struct TurnInput<'a> {
+    pub prompt: &'a [u8],
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    /// The session to continue.
+    pub resume: Option<&'a str>,
+    /// The tree's `src/` (or the seat's inbox directory).
+    pub cwd: &'a Path,
+    /// Writable beyond `cwd`: the task directory and the shared clone (worktree metadata).
+    pub writable: &'a [PathBuf],
+}
+
+/// The command line; the caller adds the login's directory.
+pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
+    command_with_env(program, t, |key| std::env::var_os(key))
+}
+
+pub(crate) fn command_with_env(
+    program: &Path,
+    t: &TurnInput,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> CmdSpec {
+    let mut a: Vec<OsString> = Vec::new();
+    let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
+    // `-p` without a prompt argument reads the prompt from stdin.
+    s(
+        &mut a,
+        &["-p", "--output-format", "stream-json", "--verbose"],
+    );
+    s(&mut a, &["--model", t.model]);
+    if let Some(e) = t.effort {
+        s(&mut a, &["--effort", e]);
+    }
+    if let Some(id) = t.resume {
+        s(&mut a, &["--resume", id]);
+    }
+    s(&mut a, &["--permission-mode", "bypassPermissions"]);
+    for d in t.writable {
+        a.push("--add-dir".into());
+        a.push(d.into());
+    }
+    let mut env = cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME"))
+        .map(|path| vec![("PATH".into(), path)])
+        .unwrap_or_default();
+    // Print mode stops background tasks still running 10 minutes after its last
+    // message (hgl-ai#1864). Wait for them; the run's time limit (cap's) bounds the wait.
+    env.push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()));
+    CmdSpec {
+        program: program.to_path_buf(),
+        args: a,
+        env,
+        cwd: t.cwd.to_path_buf(),
+        input: t.prompt.to_vec(),
+    }
+}
+
+// Supply Cargo before the runtime starts so tool shells can inherit it without
+// relying on a login profile. Keep the service's tool search order.
+fn cargo_path(
+    path: Option<OsString>,
+    cargo_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<OsString> {
+    let path = path?;
+    let cargo = cargo_home
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            // v2's `AccountPaths::cargo_home`: `~/.cargo`.
+            home.filter(|p| !p.is_empty())
+                .map(|p| Path::new(&p).join(".cargo"))
+        })?;
+    if !cargo.is_absolute() {
+        return None;
+    }
+    let bin = cargo.join("bin");
+    let mut parts: Vec<_> = std::env::split_paths(&path).collect();
+    if !parts.contains(&bin) {
+        parts.push(bin);
+    }
+    std::env::join_paths(parts).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strs(c: &CmdSpec) -> Vec<String> {
+        c.args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn claude_arguments() {
+        let w = [PathBuf::from("/w/w1/r-1"), PathBuf::from("/w/clones/r")];
+        let t = TurnInput {
+            prompt: b"PROMPT",
+            model: "claude-opus-5-5",
+            effort: Some("high"),
+            resume: Some("S1"),
+            cwd: Path::new("/w/w1/r-1/src"),
+            writable: &w,
+        };
+        let c = command(Path::new("claude"), &t);
+        assert_eq!(c.input, b"PROMPT");
+        assert_eq!(
+            strs(&c),
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "claude-opus-5-5",
+                "--effort",
+                "high",
+                "--resume",
+                "S1",
+                "--permission-mode",
+                "bypassPermissions",
+                "--add-dir",
+                "/w/w1/r-1",
+                "--add-dir",
+                "/w/clones/r",
+            ]
+        );
+        assert_eq!(c.cwd, PathBuf::from("/w/w1/r-1/src"));
+        // Background subagents are waited for, inside the run's time limit (hgl-ai#1864).
+        assert!(
+            c.env
+                .contains(&("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()))
+        );
+        let fresh = TurnInput {
+            resume: None,
+            effort: None,
+            ..t
+        };
+        let fresh = strs(&command(Path::new("claude"), &fresh));
+        assert!(!fresh.contains(&"--resume".to_string()));
+        assert!(!fresh.contains(&"--effort".to_string()));
+        // The prompt is never an argument.
+        assert!(!fresh.iter().any(|a| a.contains("PROMPT")));
+    }
+
+    #[test]
+    fn cargo_path_keeps_service_tools_and_adds_cargo() {
+        let path = cargo_path(Some("/usr/bin:/bin".into()), None, Some("/user".into())).unwrap();
+        assert_eq!(
+            std::env::split_paths(&path).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/user/.cargo/bin")
+            ]
+        );
+        let path = cargo_path(Some(path), Some("/opt/rust".into()), Some("/user".into())).unwrap();
+        assert!(std::env::split_paths(&path).any(|p| p == Path::new("/opt/rust/bin")));
+        let path = cargo_path(
+            Some("/user/.cargo/bin:/bin".into()),
+            None,
+            Some("/user".into()),
+        )
+        .unwrap();
+        assert_eq!(std::env::split_paths(&path).count(), 2);
+        assert!(cargo_path(None, None, Some("/user".into())).is_none());
+    }
+
+    /// v2's `kimi_turn_gets_the_same_cargo_path_as_other_runtimes`, the claude case.
+    #[test]
+    fn a_run_gets_the_cargo_aware_path() {
+        let t = TurnInput {
+            prompt: b"PROMPT",
+            model: "claude-opus-5-5",
+            effort: None,
+            resume: None,
+            cwd: Path::new("/x"),
+            writable: &[],
+        };
+        let c = command_with_env(Path::new("claude"), &t, |key| match key {
+            "PATH" => Some("/usr/bin:/bin".into()),
+            "HOME" => Some("/user".into()),
+            _ => None,
+        });
+        assert!(
+            c.env
+                .contains(&("PATH".into(), "/usr/bin:/bin:/user/.cargo/bin".into()))
+        );
+    }
+}

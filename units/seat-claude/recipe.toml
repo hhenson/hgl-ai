@@ -1,0 +1,15 @@
+# How seat-claude is built (design/v3/5-build-and-change.md). Its format is not settled;
+# until v3's builder reads it, `sh ci/v3-gate.sh seat-claude` runs these steps.
+# No platform is left out.
+
+[[step]]
+name = "fmt"
+run  = "cargo fmt --check"
+
+[[step]]
+name = "clippy"
+run  = "cargo clippy --all-targets --locked -- -D warnings"
+
+[[step]]
+name = "build"
+run  = "cargo build --locked --all-targets --features integration"

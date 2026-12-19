@@ -1,0 +1,137 @@
+#!/bin/sh
+# A stand-in for the `claude` CLI, for the integration tier: no network, no account.
+# It does what seat-claude asks of the real CLI, as this unit expects it to behave
+# (#2450 probes the real one):
+#   --version                      the version line
+#   auth status                    the login of $CLAUDE_CONFIG_DIR, as JSON
+#   auth login                     an address, then a pasted code: `good-code` signs in
+#   -p /usage                      the usage text of the fixtures
+#   -p --output-format stream-json ... < PROMPT
+#                                  one run; a word of the prompt picks the ending:
+#                                  `quota`, `refuse`, `crash`, else it ends well
+# A run keeps its session as the real CLI does:
+#   $CLAUDE_CONFIG_DIR/projects/<cwd, each character not a letter or digit as ->/<id>.jsonl
+# and `--resume ID` continues one there, or fails as the CLI does.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+fixtures=$here/../../fixtures
+version=2.1.0
+
+die() {
+  echo "claude: $*" >&2
+  exit 1
+}
+
+id() {
+  h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  echo "$h" | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)\(.\{12\}\)$/\1-\2-\3-\4-\5/'
+}
+
+signed_in() {
+  [ -n "${CLAUDE_CONFIG_DIR:-}" ] && grep -q accessToken "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null
+}
+
+case "${1:-}" in
+  --version)
+    echo "$version (Claude Code)"
+    exit 0
+    ;;
+  auth)
+    case "${2:-}" in
+      status)
+        if signed_in; then
+          cat "$fixtures/claude-auth.json"
+        else
+          echo '{"loggedIn": false}'
+          exit 1
+        fi
+        ;;
+      login)
+        [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
+        echo "Browser didn't open? Use the url below to sign in:"
+        echo "https://claude.ai/oauth/authorize?code=true&state=stand-in"
+        echo "Paste code here if prompted >"
+        read -r code || die "no code"
+        [ "$code" = good-code ] || die "OAuth error: invalid code"
+        umask 077
+        echo '{"claudeAiOauth":{"accessToken":"stand-in-access","refreshToken":"stand-in-refresh"}}' \
+          >"$CLAUDE_CONFIG_DIR/.credentials.json"
+        echo "Login successful."
+        ;;
+      *) die "auth: ${2:-}" ;;
+    esac
+    exit 0
+    ;;
+esac
+
+[ "${1:-}" = -p ] || die "unknown arguments: $*"
+if [ "${2:-}" = /usage ]; then
+  signed_in || die "not signed in"
+  cat "$fixtures/claude-usage.txt"
+  exit 0
+fi
+
+model=
+resume=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --model) model=$2; shift ;;
+    --resume) resume=$2; shift ;;
+    --effort | --output-format | --permission-mode | --add-dir) shift ;;
+  esac
+  shift
+done
+[ -n "$model" ] || die "no --model"
+[ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
+prompt=$(cat)
+
+project=$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')
+if [ -n "$resume" ]; then
+  session=$resume
+  [ -f "$project/$session.jsonl" ] || {
+    echo "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"No conversation found with session ID: $session\",\"session_id\":\"$session\"}"
+    exit 1
+  }
+else
+  session=$(id)
+fi
+mkdir -p "$project"
+file=$project/$session.jsonl
+
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"claude_code_version\":\"$version\",\"model\":\"$model\"}"
+
+if ! signed_in; then
+  echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\",\"session_id\":\"$session\"}"
+  exit 1
+fi
+
+# The turns before this one: how much of the session the CLI was given.
+turns=0
+[ ! -f "$file" ] || turns=$(grep -c '"type":"user"' "$file" || true)
+parent=$(tail -n 1 "$file" 2>/dev/null | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+user=$(id)
+answer=$(id)
+text="turn $((turns + 1)) of $session"
+echo "{\"type\":\"user\",\"uuid\":\"$user\",\"parentUuid\":${parent:+\"$parent\"}${parent:-null},\"sessionId\":\"$session\",\"version\":\"$version\",\"message\":{\"role\":\"user\",\"content\":\"prompt $((turns + 1))\"}}" >>"$file"
+
+case $prompt in
+  *quota*)
+    echo "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1796364000},\"session_id\":\"$session\"}"
+    echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Claude AI usage limit reached|1796364000\",\"session_id\":\"$session\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}"
+    exit 1
+    ;;
+  *refuse*)
+    echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":400,\"result\":\"API Error: 400 the request was refused\",\"session_id\":\"$session\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}"
+    exit 1
+    ;;
+  *crash*)
+    echo "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}]},\"session_id\":\"$session\"}"
+    echo "segmentation fault" >&2
+    exit 139
+    ;;
+esac
+
+echo "{\"type\":\"assistant\",\"uuid\":\"$answer\",\"parentUuid\":\"$user\",\"sessionId\":\"$session\",\"version\":\"$version\",\"message\":{\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"signed\",\"signature\":\"x\"},{\"type\":\"text\",\"text\":\"$text\"}]}}" >>"$file"
+echo "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"model\":\"$model\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]},\"session_id\":\"$session\"}"
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$text\",\"session_id\":\"$session\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}"
