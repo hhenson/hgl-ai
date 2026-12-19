@@ -119,6 +119,25 @@ fn pr_head_author(job: &BuildJob) -> bool {
         && !job.keep_going
 }
 
+/// Admission runs before path selection. A base-dependent step may run, so neither
+/// an author without a base nor a gate may share the head's base-free identity.
+/// Ordinary requests with a pinned base already include it in their identity.
+pub(crate) fn admission_plan<'a>(
+    job: &BuildJob,
+    recipe: &'a crate::Recipe,
+    platform: hgl_ai_proto::build::Platform,
+) -> Option<Vec<&'a crate::Step>> {
+    let plan = recipe.plan(platform, job.steps.as_deref()).ok()?;
+    if (job.verdict.is_some() || job.base.is_none())
+        && plan
+            .iter()
+            .any(|s| s.env.contains_key("HGL_AI_REQUIRES_BASE"))
+    {
+        return None;
+    }
+    Some(plan)
+}
+
 /// A gate job that may join a pull request head's record (hgl-ai#2354): an ordinary
 /// path-selected verdict on a `base` commit, the current recipe, no projected train base.
 /// The caller proves its prepared checkout is the head itself ([`fast_forward_tree`]).

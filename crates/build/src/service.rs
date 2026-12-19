@@ -3049,12 +3049,7 @@ fn admission_identity(
     if !lane.admission.dedupe {
         return None;
     }
-    let Ok(plan) = stored
-        .recipe
-        .plan(lane.exec.platform(), job.steps.as_deref())
-    else {
-        return None;
-    };
+    let plan = admit::admission_plan(job, &stored.recipe, lane.exec.platform())?;
     let names: Vec<&str> = plan.iter().map(|st| st.name.as_str()).collect();
     let needs: Vec<crate::recipe::Need> = plan.iter().flat_map(|st| st.needs()).collect();
     let r = lane.record();
