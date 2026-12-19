@@ -2414,6 +2414,47 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
 }
 
 #[tokio::test]
+async fn manual_gate_follows_the_coordinators_train_flag_not_the_callers() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    assert!(!t.s.train_allowed("demo"));
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    // The coordinator runs without the train and saves its projection.
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["train_revision"], 0);
+    // The train's own state has a revision, which a caller reading it would
+    // compare against the snapshot's 0 (hgl-ai#2463).
+    bus.state_put("train.demo", r#"{"cars":[],"left":[]}"#)
+        .await
+        .unwrap();
+    let caller = {
+        let mut fx = t.queue_forge(false);
+        fx.s.gates.get_mut("demo").unwrap().train = true;
+        fx
+    };
+    assert!(caller.s.train_allowed("demo"));
+    let read = crate::gate::order::Preference::for_gate(bus, "demo", true)
+        .await
+        .unwrap();
+    assert_ne!(read.train_revision, 0);
+    let report = t.poll(&mut Queue::default(), &caller, "7 8").await.unwrap();
+    assert!(!report.awaiting_refill, "{report:?}");
+    assert!(
+        report
+            .messages
+            .iter()
+            .all(|m| !m.contains("Landing order changed")),
+        "{:?}",
+        report.messages
+    );
+    assert_eq!(report.stopped, None);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_clean_reply_after_interrupted_eviction_still_needs_a_pass() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;

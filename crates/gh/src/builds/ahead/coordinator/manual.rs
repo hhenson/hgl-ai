@@ -104,7 +104,8 @@ impl Replacement<'_> {
         let (bus, repo) = (self.bus, self.repo);
         let (saved, _) = load(bus, repo).await?;
         let mut report = Report::default();
-        let preference = Preference::for_gate(bus, repo, s.train_allowed(repo)).await?;
+        // The coordinator's own choice, never this caller's `train` flag (hgl-ai#2463).
+        let preference = Preference::for_gate(bus, repo, saved.train).await?;
         report.order.clone_from(&preference.prs);
         if !saved.matches_order(&preference) {
             report.messages.push(format!(
@@ -271,7 +272,7 @@ impl Replacement<'_> {
             return Ok(report);
         }
         confirm_main(forge, repo, main).await?;
-        if Preference::for_gate(bus, repo, s.train_allowed(repo)).await? != preference {
+        if Preference::for_gate(bus, repo, saved.train).await? != preference {
             report
                 .messages
                 .push("Landing order changed during manual gate".into());
