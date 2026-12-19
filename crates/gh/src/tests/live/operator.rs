@@ -632,6 +632,203 @@ async fn a_duplicate_land_ask_keeps_its_sol_approval() {
     assert_eq!(queued[0].body, newest.body);
 }
 
+/// The controller turn's Land ask guard, as the bridge runs it, over the fixture forge.
+struct LandGuard {
+    s: crate::Settings,
+    gh: crate::testutil::forgejo::NoGh,
+    bus: std::sync::Arc<Bus>,
+}
+
+impl hgl_ai_roles::LandCheck for LandGuard {
+    fn check<'a>(&'a self, note: &'a Note) -> futures::future::BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let parsed = land::citations::from_note(note, &self.s.controller)
+                .map_err(|e| e.to_string())?
+                .expect("a Land ask");
+            land::citations::check_builds_line(&self.s, &parsed).map_err(|e| e.to_string())?;
+            let forge = crate::forge::for_repo(&self.gh, &self.s, &parsed.ask.repo)
+                .map_err(|e| e.to_string())?;
+            land::citations::guard_ask(&forge, &self.s, &self.bus, &parsed)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+/// A controller turn behind the bridge endpoint. With `lose_reply`, its first
+/// publication never answers, as a bridge that stops after the hub stored the note.
+struct ControllerTurn {
+    bus: std::sync::Arc<Bus>,
+    controller: Seat,
+    guard: std::sync::Arc<LandGuard>,
+    lose_reply: std::sync::atomic::AtomicBool,
+    published: tokio::sync::Notify,
+}
+
+impl hgl_ai_bridge::note_send::Handler for ControllerTurn {
+    fn send<'a>(
+        &'a self,
+        draft: hgl_ai_bridge::note_send::Draft,
+    ) -> futures::future::BoxFuture<'a, Result<hgl_ai_bridge::note_send::Sent, String>> {
+        Box::pin(async move {
+            let sent = hgl_ai_roles::publish_land_fixture(
+                &self.bus,
+                self.controller.clone(),
+                ("claude", "claude-opus-5-5", "claude"),
+                self.guard.clone(),
+                draft,
+            )
+            .await;
+            if self
+                .lose_reply
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.published.notify_one();
+                std::future::pending::<()>().await;
+            }
+            sent
+        })
+    }
+}
+
+/// hgl-ai#2275: an eligible Land ask sent through the bridge endpoint passes the real
+/// guard, with its full Land check, and is retained. A reply lost after publication
+/// reads as an unknown outcome, never a refusal. The same body sent again passes the
+/// guard again; the hub may keep a second copy, and the open queue keeps the one ask
+/// at its first sequence.
+#[tokio::test]
+async fn an_eligible_land_ask_survives_a_lost_reply_and_a_same_body_retry() {
+    use crate::gate::policy::SolApproval;
+    use crate::testutil::forgejo::git::Repos;
+    use hgl_ai_bridge::note_send::{Draft, Endpoint, submit};
+    let (hub, b) = review_hub().await;
+    review_host(&b, &[("r1", "reviewer", "gpt", "gpt-6.2-sol")]).await;
+    let git = Repos::new();
+    let head = git.head(7);
+    let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
+    let mut fx = Fixture::with_clone_url("alpha", &remote.url);
+    authorize_review_hub(&hub, &b, &mut fx.s);
+    fx.api.set(|r| {
+        r.main = git.base.clone();
+        r.pull(7, &head);
+        r.change_file(7, "src/lib.rs", "", "new line");
+        r.set_labels(980, &["complexity:standard"]);
+    });
+    crate::authors::record(&b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
+    let mut body = crate::testutil::json("receipt.json");
+    body["head"] = head.clone().into();
+    body["main"] = git.base.clone().into();
+    body["family"] = "gpt".into();
+    body["model"] = "gpt-6.2-sol".into();
+    let mut receipt = Note::new(
+        Seat::new("r1").unwrap(),
+        fx.s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(head.clone());
+    receipt.receipt_identity = Some((
+        hgl_ai_proto::Role::Reviewer,
+        "gpt".into(),
+        "gpt-6.2-sol".into(),
+    ));
+    assign_review(&b, &fx.s, &mut receipt).await;
+    b.send(&receipt).await.unwrap();
+
+    let bus = std::sync::Arc::new(b);
+    let guard = std::sync::Arc::new(LandGuard {
+        s: fx.s.clone(),
+        gh: fx.gh.clone(),
+        bus: bus.clone(),
+    });
+    let turn = |lose_reply: bool| ControllerTurn {
+        bus: bus.clone(),
+        controller: fx.s.controller.clone(),
+        guard: guard.clone(),
+        lose_reply: lose_reply.into(),
+        published: tokio::sync::Notify::new(),
+    };
+    let draft: Draft = serde_json::from_value(json!({
+        "kind": "note", "to": "operator", "repo": "alpha", "issue": 7, "head": head,
+        "body": format!("Land: alpha#7 head {head}\n"),
+    }))
+    .unwrap();
+    fx.run(async {
+        // The reply is lost after the hub stored the ask.
+        let lost = turn(true);
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let mut server = Box::pin(endpoint.serve(rx, &lost));
+        let address = endpoint.address();
+        let request = submit(&address, endpoint.token(), draft.clone());
+        tokio::pin!(request);
+        tokio::select! {
+            _ = lost.published.notified() => {}
+            result = &mut request => panic!("answered before publication: {result:?}"),
+            () = &mut server => panic!("the endpoint stopped"),
+        }
+        drop(server);
+        let error = request.await.unwrap_err();
+        assert!(error.contains("outcome unknown"), "{error}");
+        assert!(error.contains("hgl-ai land pending"), "{error}");
+        let pending = land::queue::history(&bus, &fx.s).await.unwrap();
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        let first = pending[0].clone();
+        assert_eq!((first.pr, first.head.as_str()), (7, head.as_str()));
+        let approval = bus
+            .state_get(&SolApproval::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        // The clean Sol receipt made the guard run the full Land check, which passed.
+        let saved: Option<SolApproval> = serde_json::from_str(&approval.value).unwrap();
+        let saved = saved.expect("the full check saved its Sol approval");
+        assert_eq!(
+            (saved.head.as_str(), saved.main.as_str()),
+            (head.as_str(), git.base.as_str())
+        );
+
+        // The same body, resubmitted after checking, passes the real guard again.
+        let retry = turn(false);
+        let endpoint = Endpoint::bind().await.unwrap();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let client = async {
+            let sent = submit(&endpoint.address(), endpoint.token(), draft.clone())
+                .await
+                .unwrap();
+            stop.send(true).unwrap();
+            sent
+        };
+        let ((), sent) = tokio::join!(endpoint.serve(rx, &retry), client);
+        assert!(sent.duplicate || sent.seq > first.seq, "{sent:?}");
+        let retained = bus
+            .read_subjects_page(vec![Seat::new("operator").unwrap().subject()], 1, 100, None)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|n| n.note.body == first.body)
+            .count();
+        assert_eq!(retained, if sent.duplicate { 1 } else { 2 });
+        let pending = land::queue::history(&bus, &fx.s).await.unwrap();
+        assert_eq!(pending, [first], "the open queue keeps the first ask");
+        assert_eq!(
+            bus.state_get(&SolApproval::key("alpha", 7))
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            approval.revision,
+            "the retry keeps the saved Land decision"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     use crate::gate::policy::SolApproval;
@@ -709,16 +906,41 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
             Some(&git.base),
         ))
         .await;
+        let inconclusive = inconclusive.unwrap_err().to_string();
         assert!(
-            inconclusive
-                .unwrap_err()
-                .to_string()
-                .contains("Land verification changed")
+            inconclusive.contains("Land verification incomplete: a forge pull list read failed"),
+            "{inconclusive}"
         );
         assert_eq!(
             before.revision,
             b.state_get(&key).await.unwrap().unwrap().revision
         );
+        // hgl-ai#2275 r2: a listed peer whose own read fails is unconfirmed, so
+        // the decision is not saved either.
+        fx.api.set(|r| {
+            r.pull(8, &head);
+        });
+        fx.api
+            .on(Method::Get, "pulls/8", 1, Hook::Fail(Reply::new(502, "{}")));
+        let unread_peer = Box::pin(land::check::record_ask_review(
+            &forge,
+            &fx.s,
+            &b,
+            &ask,
+            Some(&git.base),
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            unread_peer.contains("Land verification incomplete"),
+            "{unread_peer}"
+        );
+        assert_eq!(
+            before.revision,
+            b.state_get(&key).await.unwrap().unwrap().revision
+        );
+        fx.api.set(|r| r.issue(8).closed = true);
         register_author(&b, "alpha", hgl_ai_proto::Family::Gpt).await;
         let mut tree = b.trees().await.unwrap().pop().unwrap();
         tree.seat = receipt.sender.clone();

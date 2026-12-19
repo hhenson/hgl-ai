@@ -83,6 +83,8 @@ impl Candidates {
             git: Ok(dir),
             trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
             stack_ranges: stack::CommitRanges::default(),
+            phases: Phases::default(),
+            registry: Default::default(),
             evidence: &evidence,
         };
         let mut reasons = BTreeMap::new();
@@ -213,6 +215,8 @@ impl Candidates {
             git: Ok(git.path()),
             trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
             stack_ranges: stack::CommitRanges::default(),
+            phases: Phases::default(),
+            registry: Default::default(),
             evidence: &evidence,
             rules,
         };
