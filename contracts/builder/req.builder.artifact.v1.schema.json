@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.builder.artifact: a byte range of one artifact of a build that passed, kept by build (builder card: \"a build's artifacts, to fetch by build\"). From v2's log `Request` (crates/build/src/log.rs: `request`, `serve`, `read`, `parse_response`), whose `read` serves an artifact by its path as it serves a log; a request of its own so that its senders are not the log's (page 3). Left out: `reply` (the envelope's). The reply is `done` with v2's `Response` and two fields added, `{\"data\": \"<base64>\", \"mode\": M, \"size\": N}`: at most 64 KiB decoded, `mode` the file's permission bits as v2's collector keeps them (`mode & 0o777`, crates/build/src/exec/local.rs), `size` its length in bytes. A receiver asks for ranges from 0 until it holds `size` bytes, writes them to the same path under its own directory, and sets `mode`: so a program in an artifact runs where it is fetched. `refused` carries v2's `error` text.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "description": "The build.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "step": {
+      "description": "v2's field: the artifact, by the path that its step's `artifacts` names in the build's summary (`artifacts/<step>/<path>`). Any name that v2 collects, spaces and all; no part of the path is `.` or `..`. The builder serves only a path that the build's summary lists, exactly, and that resolves inside that build's artifact directory.",
+      "type": "string",
+      "pattern": "^artifacts(/([^/.][^/]*|\\.[^/.][^/]*|\\.\\.[^/]+))+$"
+    },
+    "bytes": {
+      "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the file's length and to 64 KiB; the last 64 KiB where null or absent.",
+      "oneOf": [{"type": "string", "pattern": "^\\+?[0-9]+-\\+?[0-9]+$"}, {"type": "null"}]
+    }
+  },
+  "required": ["id", "step"]
+}

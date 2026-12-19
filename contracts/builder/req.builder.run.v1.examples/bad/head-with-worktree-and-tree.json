@@ -1,0 +1,38 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000184",
+    "kind": "req.builder.run",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "bridge.host-a",
+    "seat": "seat-d",
+    "role": "debugger",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-a.16"
+  },
+  "body": {
+    "id": "20261218-170511-b07e42",
+    "repo": "demo",
+    "issue": 12,
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "worktree": true,
+    "steps": [
+      "clippy"
+    ],
+    "keep_going": true,
+    "notify": "seat-d",
+    "purpose": "iterate",
+    "unit": "demo",
+    "test": {
+      "steps": [
+        "unit"
+      ],
+      "times": 3
+    },
+    "tree": "host-a=demo=12=debug-1"
+  }
+}

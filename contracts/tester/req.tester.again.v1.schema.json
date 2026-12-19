@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.tester.again: run again a run that was not run, or one whose work a `fresh` run replaced (tester card). Same build, tests and asker: the tester runs again what the record's `asked` holds. v2 has no message (as `req.builder.again`). The reply is `accepted` with `{\"id\"}`, or `refused`.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "description": "The run to run again.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    }
+  },
+  "required": ["id"]
+}

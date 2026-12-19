@@ -1,0 +1,56 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000069",
+    "kind": "evt.tester.verdict",
+    "v": 1,
+    "time": "20261219T021233Z",
+    "sender": "tester"
+  },
+  "body": {
+    "v": 1,
+    "id": "20261219-020000-1a2b3c",
+    "repo": "hgl-ai",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "recipe_rev": 7,
+    "started_at": "20261219T020001Z",
+    "ended_at": "20261219T021230Z",
+    "wall_ms": 749000,
+    "log_dir": "",
+    "steps": [
+      {
+        "name": "test-schedule",
+        "status": "fail",
+        "wall_ms": 749000,
+        "selection": "nightly"
+      }
+    ],
+    "tests": {
+      "passed": 41,
+      "failed": 1,
+      "skipped": 0,
+      "failures": [
+        {
+          "step": "test-schedule",
+          "name": "schedule::tick_after_restart",
+          "message": "assertion failed: ticks == 1",
+          "start": 10240,
+          "end": 10912
+        }
+      ]
+    },
+    "errors_total": 1,
+    "warnings_total": 0,
+    "status": "fail",
+    "build": "20261127-083000-3fa9c1",
+    "builder": "lab1",
+    "full": true,
+    "kind": "release",
+    "purpose": "nightly",
+    "unit": "builder",
+    "word": "fail",
+    "worktree_trigger": "nightly"
+  }
+}

@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `purpose`, `build`, `times`, `set`. A rehearsal is run for each request. Named `steps` are a custom run's only. The tester also refuses what the schema cannot say: a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker; and a `set` that its verdict could not state: no unit; a unit named twice (deploy would get two versions of one unit; page 3: one commit per unit); a unit with no build, two builds for one platform, or not a build for every platform that any unit of the set has (every unit covers the same platforms); a build that is not of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); or a `deploy` that is not one of the builds of the unit `deploy` in `units`. A rehearsal is run for its own request: one request redelivered is the same run, never another request's.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "description": "The run's id, chosen by the asker as v2's `BuildJob.id`. The reply is `accepted` with `{\"id\"}`.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"},
+    "steps": {
+      "description": "v2 `BuildJob.steps`: the tests, by step of `tests.toml` or by name in the artifact.",
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+    },
+    "keep_going": {"type": "boolean"},
+    "worktree_trigger": {
+      "description": "v2 `Trigger`, under v2's wire name `worktree_trigger` (a name from before v2's version 5, when only a worktree build named one): which steps run by their `on`. `full` where absent. A custom request may name any. Each but `manual` selects among its named lines by their `on`: a custom run gives no verdict, so `nightly` there (on a gate build, say) runs a night-only line and is no night's run, which is `kind` `release` with `purpose` `nightly`. `manual` bypasses `on`, as v2's `plan_by` does: the named lines run whatever their `on`.",
+      "oneOf": [
+        {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "type": "object",
+              "properties": {"base": {"type": ["string", "null"]}, "full": {"type": "boolean"}},
+              "required": ["full"]
+            }
+          },
+          "required": ["pull_request"]
+        }
+      ]
+    },
+    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+    "requester": {"type": "string", "minLength": 1},
+    "kind": {
+      "description": "Added (card): `custom` (a role) or `rehearsal` (deploy). Release tests follow `evt.builder.built` with no request; `release` is asked only for the night's run (`purpose` `nightly`).",
+      "enum": ["custom", "rehearsal", "release"]
+    },
+    "purpose": {
+      "description": "Added: the run's purpose, as in `evt.tester.verdict`. `nightly`: the night's run of the night-only lines of the build's `tests.toml` (#2405), which the scheduler's tick starts and this asks for again (`kind` `release`); `worktree_trigger` `nightly` then selects those lines. Ready, a gate and a roll never read a `nightly` verdict. Where absent, the purpose of the build tested.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]
+    },
+    "build": {
+      "description": "Added (card): the build whose artifacts carry the tests.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "times": {
+      "description": "Added (card): how many times each test is run; 1 where absent.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "set": {
+      "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"enum": ["linux", "macos", "windows"]},
+                    "arch": {"enum": ["x86_64", "aarch64"]},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "arch", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy whose artifact carries the rehearsal's recipe.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    }
+  },
+  "required": ["id", "kind"],
+  "oneOf": [
+    {"properties": {"kind": {"const": "custom"}}, "required": ["build", "steps"]},
+    {
+      "description": "A rehearsal: deploy's recipe, whole, on the whole set, the one before a roll and the one of the night alike. No named subset, no selector and no build purpose.",
+      "properties": {
+        "kind": {"const": "rehearsal"},
+        "steps": {"type": "null"},
+        "worktree_trigger": {"type": "null"},
+        "purpose": {"type": "null"}
+      },
+      "required": ["set"]
+    },
+    {
+      "description": "The night's run: every night-only line of `tests.toml`. No named subset.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "nightly"},
+        "worktree_trigger": {"const": "nightly"},
+        "steps": {"type": "null"}
+      },
+      "required": ["build", "purpose", "worktree_trigger"]
+    }
+  ]
+}
