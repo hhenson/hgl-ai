@@ -1,0 +1,57 @@
+{
+  "args": [
+    "--account",
+    "claude-b",
+    "--serves",
+    "impl-demo#12",
+    "--binding",
+    "binding.json",
+    "--cwd",
+    "src",
+    "--model",
+    "claude-opus-5-5",
+    "--resume",
+    "s-9a1"
+  ],
+  "binding": {
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "number": 2
+  },
+  "env": {
+    "HGL_AI_SEAT": "seat-a",
+    "HGL_AI_ROLE": "implementor",
+    "HGL_AI_TASK_DIR": "work/demo-12"
+  },
+  "exit": 0,
+  "lines": [
+    {
+      "line": "started",
+      "session_id": "s-9a1"
+    },
+    {
+      "line": "usage",
+      "input_tokens": 15954,
+      "output_tokens": 5
+    }
+  ],
+  "result": {
+    "line": "result",
+    "session_id": "s-9a1",
+    "result_ok": true,
+    "quota": false,
+    "rate_limit": false,
+    "network": false,
+    "activity": true,
+    "input_tokens": 15954,
+    "output_tokens": 5,
+    "ended": {
+      "kind": "exited",
+      "status": 0
+    }
+  }
+}

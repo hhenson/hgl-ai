@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "note-0137-7c1e",
+    "kind": "note.moved",
+    "v": 1,
+    "time": "20261219T092000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "note": "note-0011-7c1e"
+    },
+    "to": "controller"
+  },
+  "body": null
+}

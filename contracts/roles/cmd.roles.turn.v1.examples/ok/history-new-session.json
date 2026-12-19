@@ -1,0 +1,150 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T121000Z-host-a-impl-demo-14-2-1",
+    "notes_stream": 1734500000000000000,
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 14
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "codex",
+      "family": "gpt",
+      "model": "gpt-5",
+      "number": 2,
+      "host": "host-a",
+      "account": "codex-a",
+      "level": "task-only"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 14
+    },
+    "notes": [
+      {
+        "seq": 116410,
+        "delivery": 1,
+        "note": {
+          "env": {
+            "id": "note-1410-7c1e",
+            "kind": "note.said",
+            "v": 1,
+            "time": "20261219T120900Z",
+            "sender": "owner",
+            "about": {
+              "repo": "demo",
+              "issue": 14
+            },
+            "to": "seat-a"
+          },
+          "body": {
+            "text": "Keep the old flag working.\n"
+          }
+        }
+      }
+    ],
+    "thread": {
+      "revision": 2,
+      "text": {
+        "issue": {
+          "title": "Drain flag"
+        }
+      }
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "history": [
+      {
+        "env": {
+          "id": "note-1401-7c1e",
+          "kind": "note.assign",
+          "v": 1,
+          "time": "20261219T110000Z",
+          "sender": "coordinator",
+          "about": {
+            "repo": "demo",
+            "issue": 14
+          },
+          "to": "seat-a"
+        },
+        "body": {
+          "text": "Add the drain flag.\n",
+          "class": "simple"
+        }
+      }
+    ],
+    "handoff": {
+      "revision": 1,
+      "record": {
+        "model": {
+          "turn": "20261219T110000Z-host-a-impl-demo-14-1-1",
+          "done": "Flag added.",
+          "next": "Ready build.",
+          "open": "",
+          "found": "",
+          "layer": []
+        },
+        "role": {
+          "turn": "20261219T110000Z-host-a-impl-demo-14-1-1",
+          "head": "09e6bac7c4a6eaddd7ad900d3e670ef135c74d3d",
+          "commits": [
+            "09e6bac7c4a6eaddd7ad900d3e670ef135c74d3d"
+          ],
+          "asked": []
+        }
+      }
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [],
+    "handoff": {
+      "model": {
+        "turn": "20261219T121000Z-host-a-impl-demo-14-2-1",
+        "done": "Old flag kept.",
+        "next": "Ready build.",
+        "open": "",
+        "found": "",
+        "layer": []
+      },
+      "role": {
+        "turn": "20261219T121000Z-host-a-impl-demo-14-2-1",
+        "head": "a853039ca54e5bc22e0bac02f1cc35f03a78e44f",
+        "commits": [
+          "a853039ca54e5bc22e0bac02f1cc35f03a78e44f"
+        ],
+        "asked": []
+      }
+    },
+    "round_end": {
+      "head": "a853039ca54e5bc22e0bac02f1cc35f03a78e44f",
+      "branch": "task",
+      "pushed": true,
+      "commits": [
+        "a853039ca54e5bc22e0bac02f1cc35f03a78e44f"
+      ]
+    },
+    "layers": {
+      "core": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "project": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "role": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+    },
+    "run": {
+      "session": "gpt-5-[impl-demo#14]",
+      "result_ok": true
+    }
+  }
+}

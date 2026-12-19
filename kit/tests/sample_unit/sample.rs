@@ -60,5 +60,5 @@ pub async fn start(
     let service = Service::new("sample", env!("CARGO_PKG_VERSION"), hub)
         .boot(BOOT.parse().unwrap(), None)
         .started(STARTED.parse().unwrap());
-    service.consume(&["evt.feed.>"]).start(sample).await
+    service.consume(&["evt.feed.say"]).start(sample).await
 }

@@ -1,0 +1,54 @@
+{
+  "env": {
+    "id": "evt-1811-7c1e",
+    "kind": "evt.bridge.turn",
+    "v": 1,
+    "time": "20261219T123700Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 18
+    }
+  },
+  "body": {
+    "id": "20261219T120000Z-host-a-impl-demo-18-1-1",
+    "host": "host-a",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 18
+    },
+    "role": "implementor",
+    "runtime": "claude",
+    "family": "claude",
+    "model": "claude-opus-5-5",
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 18,
+      "review": false
+    },
+    "started_at": "20261219T120000Z",
+    "phase": "ended",
+    "ended_at": "20261219T123700Z",
+    "duration_ms": 2220000,
+    "outcome": "displaced",
+    "notes": [
+      {
+        "id": "note-1801-7c1e",
+        "seq": 115923,
+        "kind": "assign",
+        "from": "coordinator"
+      }
+    ],
+    "task": {
+      "repo": "demo",
+      "issue": 18
+    },
+    "binding": 1,
+    "start_head": "85e8437be903a2dc721360183493268674d80a5d",
+    "can_write": true,
+    "account": "claude-a"
+  }
+}

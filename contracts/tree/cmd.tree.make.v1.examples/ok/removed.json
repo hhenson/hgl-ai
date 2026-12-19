@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--request",
+    "make.json",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "the place of demo#12 was removed at its end",
+    "code": "removed"
+  }
+}

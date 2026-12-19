@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "evt-2412-7c1e",
+    "kind": "evt.roles.ready",
+    "v": 1,
+    "time": "20261219T130500Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 24,
+      "pr": 44,
+      "head": "fa523356b2ef823f75069e9e779c685c9378be58"
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "text": "[claude] (seat-a) Ready: demo#44 at fa523356b2ef823f75069e9e779c685c9378be58 by override\n",
+    "override": "req-2495-7c1e"
+  }
+}

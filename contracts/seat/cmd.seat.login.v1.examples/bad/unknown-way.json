@@ -1,0 +1,16 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "claude-b",
+    "by": "email"
+  },
+  "result": {
+    "account": "claude-b",
+    "signed_in": true
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "note-0036-7c1e",
+    "kind": "note.report",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0035-7c1e"
+    },
+    "to": "seat-a",
+    "seat": "seat-tw",
+    "role": "test-writer"
+  },
+  "body": {
+    "of": "tests",
+    "ask": "evt-0035-7c1e",
+    "build": "20261218-164657-83181b",
+    "text": "Three tests of the drain answer; one fails one time in five (run 20261218-171000-1a2b3c).\n",
+    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+  }
+}

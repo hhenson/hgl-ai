@@ -1,0 +1,36 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "req.builder.run",
+      "body": {
+        "id": "20261218-170511-b07e42",
+        "repo": "demo",
+        "issue": 12,
+        "worktree": true,
+        "steps": [
+          "clippy"
+        ],
+        "notify": "seat-a",
+        "purpose": "iterate",
+        "unit": "demo",
+        "test": {
+          "steps": [
+            "unit"
+          ]
+        }
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  },
+  "reply": {
+    "ok": {
+      "id": "req-0101-7c1e",
+      "state": "refused",
+      "reason": "no builder for macos"
+    }
+  }
+}

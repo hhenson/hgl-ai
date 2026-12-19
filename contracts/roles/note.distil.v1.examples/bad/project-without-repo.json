@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-0313-7c1e",
+    "kind": "note.distil",
+    "v": 1,
+    "time": "20261219T090000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo"
+    },
+    "to": "architect"
+  },
+  "body": {
+    "layer": "project",
+    "lines": [
+      {
+        "line": "Drain: ack after publish, key by id.",
+        "rests_on": "demo#12"
+      }
+    ],
+    "from": "impl-demo#12, record 4"
+  }
+}

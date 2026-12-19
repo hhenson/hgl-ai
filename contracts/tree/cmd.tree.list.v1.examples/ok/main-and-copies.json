@@ -1,0 +1,55 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-b",
+      "key": "host-b=demo",
+      "repo": "demo",
+      "path": "main/demo",
+      "branch": "main",
+      "created_at": "20261201T080000Z",
+      "size_bytes": 4200000000,
+      "age_secs": 1500000,
+      "kind": "main",
+      "user": {
+        "kind": "build",
+        "build": "20261219-091500-cd34ef"
+      }
+    },
+    {
+      "host": "host-b",
+      "key": "host-b=demo=12=debug",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": true,
+      "path": "work/demo-12-debug",
+      "branch": null,
+      "created_at": "20261218T171000Z",
+      "age_secs": 600,
+      "kind": "debug"
+    },
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12=gate",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": true,
+      "path": "work/demo-12-gate",
+      "branch": null,
+      "created_at": "20261219T101500Z",
+      "age_secs": 60,
+      "kind": "gate",
+      "user": {
+        "kind": "build",
+        "build": "20261219-090500-ab12cd"
+      }
+    }
+  ]
+}

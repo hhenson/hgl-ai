@@ -1,0 +1,13 @@
+{
+  "args": [
+    "host-a=demo=12=debug",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "key": "work/demo-12-debug",
+    "dir": "work/demo-12-debug",
+    "freed_bytes": 0,
+    "deregistered": true
+  }
+}

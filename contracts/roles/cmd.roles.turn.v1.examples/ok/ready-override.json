@@ -1,0 +1,51 @@
+{
+  "args": [
+    "--request",
+    "turn.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "turn_id": "20261219T130000Z-host-a-impl-demo-24-1-2",
+    "seat": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 24
+    },
+    "role": "implementor",
+    "binding": {
+      "index": 0,
+      "runtime": "claude",
+      "family": "claude",
+      "model": "claude-opus-5-5",
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a"
+    },
+    "target": {
+      "kind": "tree",
+      "repo": "demo",
+      "issue": 24
+    },
+    "override": {
+      "request": "req-2495-7c1e",
+      "way": "ready",
+      "repo": "demo",
+      "issue": 24,
+      "head": "fa523356b2ef823f75069e9e779c685c9378be58"
+    }
+  },
+  "result": {
+    "outcome": "clean",
+    "messages": [
+      {
+        "kind": "evt.roles.ready",
+        "body": {
+          "text": "[claude] (seat-a) Ready: demo#44 at fa523356b2ef823f75069e9e779c685c9378be58\n",
+          "override": "req-2495-7c1e"
+        }
+      }
+    ]
+  }
+}

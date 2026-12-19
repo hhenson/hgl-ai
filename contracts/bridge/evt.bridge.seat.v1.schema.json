@@ -1,0 +1,358 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Added from v2 HostRecord.host: the host's configured label."
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "seat": {
+      "$ref": "./seat-parts.v1.schema.json"
+    },
+    "role": {
+      "enum": [
+        "controller",
+        "architect",
+        "triage",
+        "implementor",
+        "reviewer",
+        "debugger",
+        "test-writer",
+        "pin-updater",
+        "screen",
+        "designer"
+      ],
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), designer (#2445: a control role of its own)."
+    },
+    "runtime": {
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "kimi"
+      ],
+      "description": "v2 Runtime."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,22}$",
+      "description": "A model family."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "effort": {
+      "type": "string",
+      "minLength": 1
+    },
+    "turn": {
+      "type": "object",
+      "properties": {
+        "notes_stream": {
+          "type": "integer",
+          "description": "v2's HGL_NOTES generation (i128)."
+        },
+        "handoff_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "through": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "A stream sequence."
+        },
+        "task": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "v2 TaskKey."
+        },
+        "review": {
+          "type": "boolean"
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        },
+        "runbook": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "const": "controller.runbook"
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "key",
+            "revision"
+          ],
+          "description": "v2 TurnRunbook."
+        }
+      },
+      "required": [
+        "started_at"
+      ],
+      "description": "v2 SeatTurn: the turn the seat runs now."
+    },
+    "held": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
+        },
+        "reason": {
+          "type": "string"
+        },
+        "queued": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Notes the bridge keeps for the clear."
+        },
+        "rules": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Added (card): the revision of the rules document the hold acts on. Required where the hold was read."
+        }
+      },
+      "required": [
+        "reason",
+        "queued"
+      ],
+      "description": "v2 SeatHeld. Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
+      "oneOf": [
+        {
+          "required": [
+            "id",
+            "rules"
+          ],
+          "description": "The hold was read."
+        },
+        {
+          "properties": {
+            "id": {
+              "maximum": -1,
+              "description": "Absent: an id is at least 0, so none passes here."
+            }
+          },
+          "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+        }
+      ]
+    },
+    "activity": {
+      "type": "object",
+      "properties": {
+        "observed_since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        },
+        "last_turn_ended_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+        }
+      },
+      "required": [
+        "observed_since"
+      ],
+      "description": "v2 SeatActivity."
+    },
+    "state": {
+      "enum": [
+        "idle",
+        "busy",
+        "waiting",
+        "stopped",
+        "limited",
+        "off",
+        "held",
+        "bound",
+        "cleared",
+        "released"
+      ],
+      "description": "Added (card). v2 reads it from turn, held and activity. limited: the seat's account is spent; when it resets is the account's fact (evt.bridge.account, UsageRecord resets_at), not this event's, so the event gives no time. Added (#2445), for a worker: `bound` (a binding is written and its handover is done, with the level), `cleared` (its task is over; `pending` names what is still to release) and `released` (one binding's copy of the session was forgotten, stated by the bridge that released it)."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Added (#2445): the account of the seat's binding, one login on the host. None for the pin updater's worker."
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ],
+      "description": "Added (#2445): a worker's or a topic's task."
+    },
+    "binding": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "account": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+        },
+        "model": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
+        },
+        "level": {
+          "enum": [
+            "full",
+            "replay",
+            "task-only"
+          ],
+          "description": "The level at which its session was carried."
+        },
+        "kept": {
+          "type": "boolean",
+          "description": "false: the session was not kept; `reason` says why."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the level is below `full`, or why the session was not kept."
+        },
+        "host": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        }
+      },
+      "required": [
+        "number"
+      ],
+      "description": "Added (#2445): a worker's binding: its number, account, model and the level at which its session was carried, or that it was not kept and why; none of account, model or level for the pin updater's."
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          }
+        },
+        "required": [
+          "number",
+          "host"
+        ]
+      },
+      "description": "Added (#2445), `cleared`: the bindings whose copies of the session are still to be released, each with its host. Empty: the clearing is over."
+    }
+  },
+  "required": [
+    "host",
+    "seat",
+    "role",
+    "state"
+  ],
+  "description": "evt.bridge.seat: one seat's state on its host. From v2 SeatRecord, SeatTurn, SeatHeld and SeatActivity (crates/proto/src/records.rs), the seat rows of the host record. Left out of SeatRecord and SeatTurn: none. Added: host, state, held.rules; for a worker bound to a task (#2445): account, task, binding, pending, and the states bound, cleared and released. `seat` is its parts (seat-parts.v1, point 8), never a written name. runtime, family and model are not required: the pin updater's worker runs no model and has none of them.",
+  "oneOf": [
+    {
+      "properties": {
+        "state": {
+          "const": "held"
+        }
+      },
+      "required": [
+        "held"
+      ],
+      "description": "held names the hold: its id and rules revision, or that it could not be read."
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "bound"
+        }
+      },
+      "required": [
+        "task",
+        "binding"
+      ],
+      "description": "bound: the worker's task and the binding, with its level or that it was not kept."
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "cleared"
+        }
+      },
+      "required": [
+        "task",
+        "pending"
+      ],
+      "description": "cleared: the bindings still to release."
+    },
+    {
+      "properties": {
+        "state": {
+          "const": "released"
+        }
+      },
+      "required": [
+        "task",
+        "binding"
+      ],
+      "description": "released: the binding whose copy was released; its `host` is this bridge's."
+    },
+    {
+      "properties": {
+        "state": {
+          "enum": [
+            "idle",
+            "busy",
+            "waiting",
+            "stopped",
+            "limited",
+            "off"
+          ]
+        }
+      }
+    }
+  ]
+}

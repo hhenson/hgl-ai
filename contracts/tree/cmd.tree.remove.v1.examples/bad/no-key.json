@@ -1,0 +1,13 @@
+{
+  "args": [
+    "seat-a",
+    "demo",
+    "12"
+  ],
+  "exit": 0,
+  "result": {
+    "dir": "d",
+    "freed_bytes": 0,
+    "deregistered": true
+  }
+}

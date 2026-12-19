@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "seat": "seat-a",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "branch": null,
+      "created_at": "20261218T163300Z"
+    }
+  ]
+}

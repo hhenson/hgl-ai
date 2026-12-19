@@ -1,0 +1,12 @@
+{
+  "role": {
+    "turn": "20261219T094000Z-host-a-impl-demo-12-1-4",
+    "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+    "commits": [
+      "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    ],
+    "asked": [
+      "req-0104-7c1e"
+    ]
+  }
+}

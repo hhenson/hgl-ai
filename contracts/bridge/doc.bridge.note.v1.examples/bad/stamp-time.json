@@ -1,0 +1,13 @@
+{
+  "note": "note-0012-7c1e",
+  "seat": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 12
+  },
+  "decision": {
+    "action": "ack"
+  },
+  "decided_at": "20261218T164100Z"
+}

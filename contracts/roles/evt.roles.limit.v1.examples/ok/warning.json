@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "evt-0030-7c1e",
+    "kind": "evt.roles.limit",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "turn": "20261218T163300Z-t42",
+    "note": {
+      "seq": 115923,
+      "kind": "assign",
+      "from": "coordinator"
+    },
+    "progress": "tests written, build asked"
+  }
+}

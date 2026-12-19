@@ -1,0 +1,619 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "task",
+            "main"
+          ],
+          "description": "Added (card): `task` (absent: task) a task's tree; `main` a repository's tree on a build host for builds of main, an artifact or a release, one per repository, with no seat and no task, used by the builder."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "main: the repository (v2 check_repo, as envelope.v1 about.repo)."
+        },
+        "seat": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "v2 Trees::create's seat. v3's tree is the task's and names no seat; a v3 writer leaves it out and names the user in `user`."
+        },
+        "user": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "turn",
+                "build",
+                "run"
+              ]
+            },
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "turn": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+            },
+            "build": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "run": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "turn"
+                }
+              },
+              "required": [
+                "seat",
+                "turn"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "build"
+                }
+              },
+              "required": [
+                "build"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "run"
+                }
+              },
+              "required": [
+                "run"
+              ]
+            }
+          ],
+          "description": "Added (card): the tree's one user: a turn (of a worker or a topic, by its seat and the turn's id), a build (the builder) or a test run (the tester). One at a time; a second is refused (`in-use`) while the first has it."
+        },
+        "task": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+            },
+            "issue": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "repo",
+            "issue"
+          ],
+          "description": "v2 TaskKey."
+        },
+        "create": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "implement",
+                "pull-request",
+                "review"
+              ],
+              "description": "v2 Create, by variant."
+            },
+            "title": {
+              "type": "string",
+              "description": "v2 Create::Implement.title: the branch's title, which may be `\"\"` (v2 writes it where the note's text starts with a newline, crates/roles/src/turn.rs)."
+            },
+            "base": {
+              "type": "string",
+              "minLength": 1
+            },
+            "branch": {
+              "type": "string",
+              "minLength": 1
+            },
+            "verdict_heads": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$",
+                "description": "A full commit."
+              }
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            },
+            "stamp": {
+              "type": "object",
+              "description": "v2 ReviewStamp (contracts/roles note.review)."
+            },
+            "delivery": {
+              "type": "object",
+              "properties": {
+                "stream_created": {
+                  "type": "integer",
+                  "description": "v2 DeliveryStamp.stream_created: v2's HGL_NOTES generation (i128) of the note's stream."
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "v2 DeliveryStamp.seq: the note's stream sequence."
+                }
+              },
+              "required": [
+                "seq"
+              ],
+              "description": "Added: v2's DeliveryStamp, the `seq` that Trees::create_for_checked takes ((stream_created, seq); `stream_created` absent from this request: Trees::create_for's legacy None, written as no `notes_stream` and no `created_stream`) (crates/bus/src/lib.rs), which v2 carries beside the Create (Job.create, each set_trees entry, crates/bridge/src/turn.rs): the delivery of the note that selected this tree. A new tree writes it to task.json (Trees::create_for_checked, crates/tree/src/lib.rs) as `seq`, `notes_stream` (stream_created) and `created_stream` (the same), which `unfinished_assign` and `effective_seq` read; a kept tree keeps its own. In task.json a legacy tree is one with no `notes_stream` (and so no `created_stream`), which `unfinished_assign` and `effective_seq` treat apart (crates/proto/src/task_tree.rs); a tree made from this stamp always writes both, so it is never taken for a legacy one. Absent: v2 Trees::create, with no note."
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "description": "v2 Create. Added: `delivery`.",
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "implement"
+                }
+              },
+              "required": [
+                "title"
+              ],
+              "description": "An implementor tree at the task head on origin, else at base."
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "pull-request"
+                }
+              },
+              "required": [
+                "branch",
+                "verdict_heads"
+              ],
+              "description": "An implementor tree bound to the PR branch."
+            }
+          ]
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Added (card), for a reviewer's turn: the head that the turn names. The tree is given only clean and at this head: on a host where the task is not worked tree puts it there; on the host where it is worked a tree that stands elsewhere is refused (`not-at-head`), and the turn fails with that reason."
+        },
+        "merge": {
+          "type": "object",
+          "properties": {
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The task's head."
+            },
+            "base": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "The commit of `main` that the gate names, a full hash; never the moving branch."
+            }
+          },
+          "required": [
+            "head",
+            "base"
+          ],
+          "description": "Added (#2445), for a gate's build on a host where the task is not worked: the merge of these two commits, which tree makes in the task's tree (workflow 4; the builder card), as cmd.tree.copy has it."
+        }
+      },
+      "description": "What to make or take: v2 Trees::create(seat, task, what); `kind`, `repo`, `user`, `at` and `merge` are added. A task's tree names its task, its user and what to create; a main tree names its repository and its build.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "task"
+            },
+            "at": {
+              "maxLength": 0
+            }
+          },
+          "required": [
+            "user",
+            "task",
+            "create"
+          ],
+          "description": "A task's tree, made or kept for its implementor's turn, a build or a test run: what to create (v2 Create)."
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task"
+            },
+            "create": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "user",
+            "task",
+            "at"
+          ],
+          "description": "A reviewer's turn: the tree clean at exact head `at`, and nothing to create."
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "main"
+            },
+            "user": {
+              "properties": {
+                "kind": {
+                  "const": "build"
+                }
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "repo",
+            "user"
+          ],
+          "description": "A repository's main tree, for a build."
+        }
+      ]
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.tree.make: `hgl-ai tree make --request FILE --json`: take the task's tree for one user (a turn, a build or a test run), making it where there is none; an existing tree is kept, with its build output. A task's tree (v2 Trees::create, crates/tree/src/lib.rs, a library call today), or a repository's main tree on a build host (card). A task's place on a host is named by the task (`hgl-ai#2734`) and by nothing else: not by a seat, an account or the builder; the same name on every host that holds one. In it: the task's one tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`); a main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated (no host, repository or number holds `=`, and no key holds a `#`). v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's. Refused (code `in-use`) while another user has it, and (`removed`) for a task whose place was removed. Exit 0 needs the request and the result; an error (exit 1, 2, 3, 10) may lack the request, where FILE is missing or bad.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "task"
+            }
+          }
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}$",
+              "description": "The task's tree's key, `<host>=<repo>=<issue>`: one per task and host, whoever uses it. Reader check: its repo and issue are the request's task's."
+            },
+            "dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Where the tree is on this host; for this host's use only."
+            },
+            "file": {
+              "type": "object",
+              "properties": {
+                "notes_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "seat": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+                  "description": "v2 TaskFile.seat: v2's. v3's tree is the task's and names no seat, so a v3 writer leaves it out (#2445)."
+                },
+                "repo": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                  "description": "A repository (v2 check_repo, as envelope.v1 about.repo)."
+                },
+                "issue": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "review": {
+                  "type": "boolean"
+                },
+                "head": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "A full commit."
+                },
+                "branch": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "base": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The ref the tree started from."
+                },
+                "main": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "The commit `base` named at creation."
+                },
+                "start": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{40}$",
+                  "description": "HEAD right after creation; commits from here on are the task's."
+                },
+                "created_at": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                  "description": "A UTC stamp, YYYYMMDDTHHMMSSZ (v2 check_stamp). It orders nothing."
+                },
+                "conflicts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "stamp": {
+                  "type": "object",
+                  "description": "v2 ReviewStamp (contracts/roles note.review)."
+                },
+                "earlier_fetched": {
+                  "type": "boolean"
+                },
+                "set": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "pr": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "head": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{40}$",
+                        "description": "A full commit."
+                      }
+                    },
+                    "required": [
+                      "pr",
+                      "head"
+                    ]
+                  }
+                },
+                "sessions": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "Agent session ids by runtime."
+                },
+                "seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "families": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                    "description": "A model family."
+                  }
+                },
+                "class": {
+                  "enum": [
+                    "simple",
+                    "standard",
+                    "complex"
+                  ],
+                  "description": "v2 TaskClass."
+                },
+                "class_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "class_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "created_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "handoff_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "assign_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "assign_done_stream": {
+                  "type": "integer",
+                  "description": "v2's HGL_NOTES generation (i128)."
+                },
+                "assign_done_seq": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "A stream sequence."
+                },
+                "sequence_start": {
+                  "type": "object",
+                  "properties": {
+                    "seq": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "A stream sequence."
+                    },
+                    "message_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "ordinal": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "seq",
+                    "message_id"
+                  ]
+                },
+                "local_branch": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "repo",
+                "issue",
+                "base",
+                "start",
+                "created_at"
+              ],
+              "description": "v2 TaskFile, task.json (crates/proto/src/task_tree.rs). Left out: none. `seat` is v2's and not required: the tree is the task's."
+            },
+            "reused": {
+              "type": "boolean",
+              "description": "The tree existed and was kept."
+            },
+            "pushed_pr_head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "A full commit."
+            }
+          },
+          "required": [
+            "key",
+            "dir",
+            "file",
+            "reused"
+          ],
+          "description": "v2 Created (crates/tree/src/lib.rs), less its TreeRecord; `key` is added."
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ],
+      "description": "A task's tree: made or kept."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "main"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+              "description": "The main tree's key, `<host>=<repo>`. Reader check: its repo is the request's."
+            },
+            "dir": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Where the tree is on this host; for this host's use only."
+            },
+            "reused": {
+              "type": "boolean",
+              "description": "The tree existed and was kept."
+            }
+          },
+          "required": [
+            "key",
+            "dir",
+            "reused"
+          ],
+          "description": "Added (card): a main tree has no task file; the builder checks out the commit it builds."
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ],
+      "description": "A repository's main tree: made or kept."
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            3,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason: `in-use` (another user has it, named in `error`), `not-at-head` (a reviewer's tree stands elsewhere on the host where the task is worked), `not-clean`, `removed` (the place was removed at its task's end: tree makes no place for that task again)."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "description": "An error. Exit 2 is a usage error (clap, crates/hgl-ai/src/main.rs): usage on stderr and no `result`."
+    }
+  ]
+}

@@ -1,7 +1,9 @@
 //! One call that makes the contract tests of page 5 (design/v3/5-build-and-change.md)
 //! from a `unit.toml`: for each contract the unit provides, all it publishes is checked
 //! against the schema; for each it consumes, it accepts every `ok` example, with fields
-//! it does not know, and refuses every `bad` one without failing.
+//! it does not know, and refuses every `bad` one without failing. The unit reads only what
+//! it consumes. [`documents`] and [`files`] give the documents and files it consumes to the
+//! unit's reader.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -14,6 +16,12 @@ use crate::hub::{Hub, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::player::{Answering, Contracts, Player, UnitToml};
 use crate::way::{Reply, State};
+
+/// `contracts/common/` of the checkout: the shapes every unit reads (`envelope.v1`,
+/// `reply.v1`, `health.v1`, ...). A test that has contracts of its own lists them beside it.
+pub fn common() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/common")
+}
 
 /// What a contract test played and found. Empty findings: it passed.
 #[derive(Debug, Default)]
@@ -69,12 +77,14 @@ where
     service_with(contracts, unit_toml, |_| {}, start).await
 }
 
-/// [`service`], with the player's hub first made ready by `prepare`: a test of the
-/// harness cuts what the player answers there.
+/// [`service`], with the player first made ready by `prepare`: it gives the player's
+/// [`Fixtures`](crate::testing::player::Fixtures), the documents under their keys and the
+/// replies of what the unit depends on, and a test of the harness cuts what the player
+/// answers there. The unit reads what its `consumes` names: any other read is a finding.
 pub async fn service_with<F, Fut>(
     contracts: &[PathBuf],
     unit_toml: &Path,
-    prepare: impl FnOnce(&Player),
+    prepare: impl FnOnce(&mut Player),
     start: F,
 ) -> Report
 where
@@ -85,8 +95,10 @@ where
     let Some((unit, mut player)) = open(contracts, unit_toml, &mut r) else {
         return r;
     };
-    prepare(&player);
+    player.limit_reads(&unit);
+    prepare(&mut player);
     // What it depends on: the documents it reads, and an answer to what it asks.
+    r.findings.extend(player.check_fixtures(&unit));
     r.findings.extend(player.supply_docs(&unit).await);
     let answering = player.answer_requests(&unit).await;
     let started = tokio::select! {
@@ -98,11 +110,13 @@ where
         Some(Ok(running)) => running,
         Some(Err(e)) => {
             r.findings.push(format!("{} did not start: {e}", unit.name));
+            r.findings.extend(player.refused_reads(&unit));
             return r;
         }
         None => {
             r.findings.push(format!("{} did not start", unit.name));
             r.findings.extend(answering.findings());
+            r.findings.extend(player.refused_reads(&unit));
             return r;
         }
     };
@@ -327,6 +341,107 @@ async fn ask_examples(
     }
 }
 
+/// The contract tests of the documents that a unit reads: each document of a contract in
+/// its `consumes` (`doc.`) is written by its owner, and the unit's reader, `read`, is
+/// given the hub as the unit connects and the document's name. It accepts each good
+/// document and refuses each bad one, by `Ok` and `Err`. The documents are the contract's
+/// examples under their file names; give others, and their keys, as
+/// [`Fixtures`](crate::testing::player::Fixtures) in [`documents_with`].
+pub async fn documents<F, Fut>(contracts: &[PathBuf], unit_toml: &Path, read: F) -> Report
+where
+    F: Fn(Arc<dyn Hub>, String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    documents_with(contracts, unit_toml, |_| {}, read).await
+}
+
+/// [`documents`], with the player first made ready by `prepare`: it gives the player's
+/// fixtures, the documents of a contract under the keys that the reader takes.
+pub async fn documents_with<F, Fut>(
+    contracts: &[PathBuf],
+    unit_toml: &Path,
+    prepare: impl FnOnce(&mut Player),
+    read: F,
+) -> Report
+where
+    F: Fn(Arc<dyn Hub>, String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut r = Report::default();
+    let Some((unit, mut player)) = open(contracts, unit_toml, &mut r) else {
+        return r;
+    };
+    player.limit_reads(&unit);
+    prepare(&mut player);
+    r.findings.extend(player.check_fixtures(&unit));
+    let (cases, findings) = player.doc_cases(&unit);
+    r.findings.extend(findings);
+    let hub = player.connect(&player.identity(&unit.name));
+    for case in cases {
+        if let Err(e) = player.give_doc(&case).await {
+            r.findings.push(e);
+            continue;
+        }
+        let read = read(Arc::clone(&hub), case.name.clone()).await;
+        r.played.push(case.from.clone());
+        match (case.good, read) {
+            (true, Err(e)) => r.findings.push(format!(
+                "{}: the unit refuses {}: {e}",
+                case.from, case.name
+            )),
+            (false, Ok(())) => r.findings.push(format!(
+                "{}: the unit reads {}, which is bad",
+                case.from, case.name
+            )),
+            _ => {}
+        }
+    }
+    r.findings.extend(player.refused_reads(&unit));
+    r
+}
+
+/// The contract tests of the files that a unit reads: each example of a `file.` contract
+/// in its `consumes` is given to `read`, the unit's reader, as the value that the file
+/// reads as (`contracts/README.md`, "What a schema describes"). It accepts each `ok`
+/// example, with a field it does not know where the schema allows one, and refuses each
+/// `bad` one, by `Ok` and `Err`. The reader takes the value to its own form: a file of
+/// its own path, TOML, or JSON.
+pub fn files(
+    contracts: &[PathBuf],
+    unit_toml: &Path,
+    mut read: impl FnMut(&str, &Value) -> Result<(), String>,
+) -> Report {
+    let mut r = Report::default();
+    let Some((unit, mut player)) = open(contracts, unit_toml, &mut r) else {
+        return r;
+    };
+    for id in unit.consumes.iter().filter(|id| id.starts_with("file.")) {
+        let Ok((ok, bad)) = player
+            .contracts
+            .examples(id)
+            .map_err(|e| r.findings.push(e))
+        else {
+            continue;
+        };
+        for (examples, good) in [(ok, true), (bad, false)] {
+            for ex in examples {
+                let value = match good {
+                    true => player.contracts.with_unknown(id, &ex.value),
+                    false => ex.value.clone(),
+                };
+                r.played.push(ex.file.display().to_string());
+                let file = ex.file.display();
+                match (good, read(id, &value)) {
+                    (true, Err(e)) => r.findings.push(format!("{file}: the unit refuses it: {e}")),
+                    (false, Ok(())) => r.findings.push(format!("{file}: the unit reads it")),
+                    _ => {}
+                }
+            }
+        }
+    }
+    r
+}
+
 /// The contract tests of a unit that is a command. Each example of a `cmd.` contract it
 /// provides is `{"args": [...], "request": ..., "result": ..., "exit": N}`: an `ok` one
 /// is run and what it printed is checked as such an example; a `bad` one must fail.
@@ -511,6 +626,11 @@ mod tests {
     use super::*;
     use crate::service::{Service, Unit};
 
+    fn roots() -> Vec<PathBuf> {
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
+        vec![common(), PathBuf::from(fixtures)]
+    }
+
     struct Idle;
 
     #[async_trait::async_trait]
@@ -520,8 +640,7 @@ mod tests {
     /// as the unit's own wait on that answer would not on a clock that stands still.
     #[tokio::test]
     async fn a_wait_ends_where_the_player_cannot_answer() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let player = Player::new(&[PathBuf::from(fixtures)]).unwrap();
+        let player = Player::new(&roots()).unwrap();
         let unit = UnitToml {
             name: "asker".into(),
             job: String::new(),
@@ -570,8 +689,7 @@ mod tests {
     /// stopped, ends the service rather than the stop waiting for that work.
     #[tokio::test]
     async fn a_failed_answer_ends_a_service_as_it_stops() {
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/contracts");
-        let player = Player::new(&[PathBuf::from(fixtures)]).unwrap();
+        let player = Player::new(&roots()).unwrap();
         let unit = UnitToml {
             name: "asker".into(),
             job: String::new(),

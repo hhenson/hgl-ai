@@ -1,0 +1,12 @@
+{
+  "args": [
+    "--account",
+    "claude-b",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "the login claude-b is not signed in",
+    "code": "not-signed-in"
+  }
+}

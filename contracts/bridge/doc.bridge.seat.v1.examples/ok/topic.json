@@ -1,0 +1,68 @@
+{
+  "seat": {
+    "kind": "topic",
+    "name": "designer",
+    "repo": "hgl-ai",
+    "issue": 2445
+  },
+  "repo": "hgl-ai",
+  "issue": 2445,
+  "bindings": [
+    {
+      "number": 1,
+      "host": "host-a",
+      "account": "claude-a",
+      "model": "claude-opus-5-5",
+      "session": "claude-opus-5-5-[designer-hgl-ai#2445]",
+      "level": "task-only",
+      "level_reason": "first binding: no session before it",
+      "proven": true,
+      "proven_by": "evt-0611-7c1e",
+      "released": false,
+      "rules": {
+        "revision": 12
+      }
+    }
+  ],
+  "turns": [
+    {
+      "id": "evt-0611-7c1e",
+      "body": {
+        "phase": "ended",
+        "id": "20261219T080000Z-host-a-designer-hgl-ai-2445-1-1",
+        "host": "host-a",
+        "seat": {
+          "kind": "topic",
+          "name": "designer",
+          "repo": "hgl-ai",
+          "issue": 2445
+        },
+        "role": "designer",
+        "runtime": "claude",
+        "family": "claude",
+        "model": "claude-opus-5-5",
+        "started_at": "20261219T080000Z",
+        "ended_at": "20261219T081500Z",
+        "duration_ms": 900000,
+        "outcome": "clean",
+        "notes": [
+          {
+            "id": "note-0600-7c1e",
+            "seq": 115900,
+            "kind": "assign",
+            "from": "coordinator"
+          }
+        ],
+        "task": {
+          "repo": "hgl-ai",
+          "issue": 2445
+        },
+        "binding": 1,
+        "account": "claude-a",
+        "can_write": false
+      },
+      "model_ran": true,
+      "published": true
+    }
+  ]
+}

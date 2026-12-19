@@ -1,0 +1,11 @@
+{
+  "args": [
+    "host-a=demo=12",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "build 20261219-090500-ab12cd has host-a=demo=12=gate",
+    "code": "in-use"
+  }
+}

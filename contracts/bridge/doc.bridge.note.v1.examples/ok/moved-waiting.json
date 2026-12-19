@@ -1,0 +1,31 @@
+{
+  "note": "note-0011-7c1e",
+  "seq": 115930,
+  "seat": {
+    "kind": "control",
+    "name": "controller"
+  },
+  "moves": [
+    {
+      "from": {
+        "kind": "worker",
+        "role": "debug",
+        "repo": "demo",
+        "issue": 12
+      },
+      "to": {
+        "kind": "control",
+        "name": "controller"
+      },
+      "request": "req-0032-7c1e",
+      "at": "20261219T092000Z"
+    }
+  ],
+  "overrides": [
+    {
+      "request": "req-0032-7c1e",
+      "way": "move",
+      "outcome": "done"
+    }
+  ]
+}

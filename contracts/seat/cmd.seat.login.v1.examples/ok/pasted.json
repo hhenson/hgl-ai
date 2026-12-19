@@ -1,0 +1,23 @@
+{
+  "args": [
+    "--request",
+    "req.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "account": "claude-b",
+    "by": "pasted"
+  },
+  "lines": [
+    {
+      "line": "code",
+      "address": "https://login.example/authorize"
+    }
+  ],
+  "result": {
+    "account": "claude-b",
+    "signed_in": true
+  },
+  "input": "pasted-code-0f3a"
+}

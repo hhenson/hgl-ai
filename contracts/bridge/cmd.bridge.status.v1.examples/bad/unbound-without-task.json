@@ -1,0 +1,26 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [],
+    "notes": [
+      {
+        "note": "note-0014-7c1e",
+        "seq": 115950,
+        "kind": "build",
+        "sender": "builder.host-a",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 12
+        },
+        "revision": null,
+        "waits": "unbound",
+        "text": "the worker has no binding in force yet"
+      }
+    ]
+  }
+}
