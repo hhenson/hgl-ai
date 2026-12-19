@@ -29,6 +29,8 @@ use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, SNAPSHOTS, parse_task_dir_name
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
 
+#[cfg(test)]
+mod base_tests;
 mod cargo_home;
 
 #[derive(clap::Args)]
@@ -210,8 +212,10 @@ struct RunArgs {
     /// With --platform: the commit to build (default: HEAD of the checkout).
     #[arg(long, value_name = "SHA")]
     head: Option<String>,
-    /// With --platform: merge the head onto this branch or commit first.
-    #[arg(long, value_name = "REF", requires = "platform")]
+    /// With --platform: merge the head onto this branch or commit first. A pull request or a
+    /// branch other than the default takes the default branch's head when none is given
+    /// (printed as `base: main <sha> (defaulted)`); `none` builds with no base, every step.
+    #[arg(long, value_name = "REF|none", requires = "platform")]
     base: Option<String>,
     /// For a local pull request merge checkout: the exact base commit to compare.
     #[arg(long, value_name = "SHA", conflicts_with = "platform")]
@@ -1656,6 +1660,58 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
     (!refs.is_empty()).then_some(head)
 }
 
+/// The default branch of `repo` and its head on the checkout's `origin`, read when the
+/// request is admitted (hgl-ai#2497). None when `origin` is another repository or the
+/// remote cannot be read.
+fn default_head(src: &Path, repo: &str) -> Option<request::DefaultBase> {
+    let origin = git_out(src, &["remote", "get-url", "origin"])?;
+    if !same_repo(&driver::repo_from_url(&origin)?, repo) {
+        return None;
+    }
+    request::parse_default_head(&git_out(src, &["ls-remote", "--symref", "origin", "HEAD"])?)
+}
+
+/// Repository names compare by their one key ([`hgl_ai_proto::repo_key`]).
+fn same_repo(a: &str, b: &str) -> bool {
+    hgl_ai_proto::repo_key(a) == hgl_ai_proto::repo_key(b)
+}
+
+/// The base a pushed request takes at admission (hgl-ai#2497), and the refusal of a seat's
+/// pull-request build that still has none (hgl-ai#2471). `--base none` and a
+/// `--recipe-rev` run with no `--steps` (it names every step of the revision once the
+/// platform is chosen) keep no base; otherwise [`request::admit_base`] decides, with the
+/// checkout's branch and the default head read only when the job wants a base. `seat`:
+/// the sender when it is a seat other than the controller; a revision run is not refused,
+/// as the builder sees its named steps. Err (exit 3): a pull request still base-less.
+fn admit_request_base(
+    job: &mut BuildJob,
+    base: Option<&str>,
+    recipe_rev: Option<u64>,
+    seat: Option<&Seat>,
+    branch: impl FnOnce() -> Option<String>,
+    default: impl FnOnce() -> Option<request::DefaultBase>,
+) -> anyhow::Result<Option<request::DefaultBase>> {
+    let revision_run = recipe_rev.is_some() && job.steps.is_none();
+    let chosen =
+        if base == Some(request::NO_BASE) || revision_run || !request::wants_base(job, true) {
+            None
+        } else {
+            let default = default();
+            let off = match (branch(), &default) {
+                (Some(b), Some(d)) => b != d.branch,
+                _ => true,
+            };
+            request::admit_base(job, off, default, seat.is_some()).map_err(NotReady)?
+        };
+    if let Some(seat) = seat
+        && !revision_run
+        && let Some(why) = job.refused_without_base(seat, true)
+    {
+        return Err(NotReady(why).into());
+    }
+    Ok(chosen)
+}
+
 // Apply before explicit selection and the SDK fallback too. Older builders
 // terminate an unknown envelope without recording a run or sending a receipt.
 fn require_measurement_support(
@@ -1741,7 +1797,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         id: id.clone(),
         repo: repo.clone(),
         head: head.clone(),
-        base: a.base.clone(),
+        base: a.base.clone().filter(|b| b != request::NO_BASE),
         issue,
         steps,
         recipe_rev: Some(stored.revision),
@@ -1759,11 +1815,21 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
-    // The builder refuses it (hgl-ai#2471): say so before a builder is chosen.
+    // With no base nothing is compared and every step runs (hgl-ai#2497): a pull request,
+    // or a branch other than the default, merges onto the default branch's head.
+    // A seat's build the builder would refuse (hgl-ai#2471) is refused before one is chosen.
     let is_seat =
         std::env::var("HGL_AI_SEAT").is_ok_and(|me| !me.is_empty() && me != cfg.github.controller);
-    if let Some(why) = job.refused_without_base(&sender(&cfg)?, is_seat) {
-        return Err(NotReady(why).into());
+    let me = sender(&cfg)?;
+    if let Some(d) = admit_request_base(
+        &mut job,
+        a.base.as_deref(),
+        a.recipe_rev,
+        is_seat.then_some(&me),
+        || git_out(&src, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        || default_head(&src, &repo),
+    )? {
+        eprintln!("hgl-ai: {}", d.line());
     }
     // An ordinary request carries no caller-supplied train parts. The builder
     // recovers them from the gate completion and verifies the projected SHA.

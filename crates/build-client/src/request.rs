@@ -2,6 +2,8 @@
 //! queued summary on the hub, and the note. `build run --platform` and the merge gate's
 //! gate builds (BUILD-15) send through here.
 
+mod base;
+pub use base::{DefaultBase, NO_BASE, admit_base, parse_default_head, wants_base};
 mod load;
 pub use load::{Load, Queued, automatic, committed, live_builders, load, queue_depth};
 use std::collections::BTreeSet;

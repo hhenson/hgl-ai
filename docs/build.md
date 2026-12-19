@@ -548,6 +548,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
+  - Base at admission (hgl-ai#2497). A pushed request with no `--base` that names a
+    pull request or is built off the default branch merges onto the default branch's
+    head, read from `origin` when the request is admitted; it prints `base: main <sha>
+    (defaulted)` and the job carries that commit, so any builder selects its steps by
+    path. Gate, named-step (`--recipe-rev` too), full, measurement and worktree jobs
+    keep theirs.
+    `--base none` builds with no base on purpose (every step runs); a seat's pull-request
+    build is then refused (hgl-ai#2471). A pull-request request whose default head cannot
+    be read is refused instead of running unselected.
   - `--platform auto` selects across platforms for iteration and pre-Ready checks
     (hgl-ai#1657). The plan must include a runnable step, support all requested
     names and have no known missing tool or required SDK. Ready builders
@@ -1206,8 +1215,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     seat that carries no base, none of `--steps`, no verdict and no worktree: nothing
     would be compared, so every step would run (about 23 min for a change in `kit/`). It
     answers `not-run` naming `build gate`; `hgl-ai build run` refuses it before sending.
-    The seat's PR build with a base the hub resolves is not built yet: until then a seat
-    asks `build gate`.
+    `build run` gives a seat's PR build the default branch's head as its base (BUILD-6,
+    hgl-ai#2497), so only `--base none` from a seat reaches this refusal.
   - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
     projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
