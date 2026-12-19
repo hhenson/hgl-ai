@@ -2455,6 +2455,50 @@ async fn manual_gate_follows_the_coordinators_train_flag_not_the_callers() {
 }
 
 #[tokio::test]
+async fn an_idle_queue_saves_once_when_the_coordinators_train_flag_changes() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coordinator = Coordinator::default();
+    // Nothing is clean: the queue is idle and no snapshot exists yet.
+    let plain = t.queue_forge(false);
+    t.look(&mut coordinator, &plain).await.unwrap();
+    assert!(bus.state_get("coord.ahead.demo").await.unwrap().is_none());
+    // The coordinator starts reading the train (revision 0 on both sides).
+    let mut trained = t.queue_forge(false);
+    trained.s.gates.get_mut("demo").unwrap().train = true;
+    t.look(&mut coordinator, &trained).await.unwrap();
+    assert_eq!(t.snapshot().await["train"], true);
+    // An older snapshot (no `train` field) with the train's own state present.
+    let mut older = t.snapshot().await;
+    older.as_object_mut().unwrap().remove("train");
+    bus.state_put("coord.ahead.demo", &older.to_string())
+        .await
+        .unwrap();
+    bus.state_put("train.demo", r#"{"cars":[],"left":[]}"#)
+        .await
+        .unwrap();
+    t.look(&mut coordinator, &trained).await.unwrap();
+    let saved = t.snapshot().await;
+    assert_eq!(saved["train"], true);
+    assert_ne!(saved["train_revision"], 0);
+    // A caller that does not read the train still proceeds.
+    let report = t.poll(&mut Queue::default(), &plain, "7").await.unwrap();
+    assert!(
+        report
+            .messages
+            .iter()
+            .all(|m| !m.contains("Landing order changed")),
+        "{:?}",
+        report.messages
+    );
+    assert!(!report.awaiting_refill, "{report:?}");
+    // Turning the train off again is saved too.
+    t.look(&mut coordinator, &plain).await.unwrap();
+    assert_eq!(t.snapshot().await["train"], false);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn an_order_that_shrinks_to_empty_waits_naming_revisions_until_the_coordinator_saves() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;

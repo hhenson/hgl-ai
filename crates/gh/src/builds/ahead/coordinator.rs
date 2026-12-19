@@ -263,6 +263,8 @@ impl Coordinator {
                 record.coordinator && (!record.targets.is_empty() || !record.running.is_empty());
             if !drift
                 && old.matches_order(&preference)
+                // A flipped train flag needs one save even with revision 0 on both sides.
+                && old.train == s.train_allowed(repo)
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
