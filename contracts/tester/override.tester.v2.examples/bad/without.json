@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000078",
+    "kind": "req.tester.override",
+    "v": 2,
+    "time": "20261218T172500Z",
+    "sender": "operator",
+    "until": "20261218T173000Z",
+    "reply": "_INBOX.operator.78"
+  },
+  "body": {
+    "way": "without",
+    "item": {
+      "id": "20261218-172233-9c04ee"
+    },
+    "reason": "not a way of the tester",
+    "value": "integration"
+  }
+}
