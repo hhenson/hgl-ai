@@ -323,7 +323,7 @@
           "seq"
         ]
       },
-      "description": "Added (#2391: the open work of each repository is folded here): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs): the seats that hold the task now. It does not decide the cap: `slot` does. A later note of another kind does not change it. Two events name such a note, keyed by its NOTE place, and either can be folded first: the applied evt.coordinator.decision that issued it (`note`, with the seat in `to`) and the evt.bridge.turn of that seat that admitted it (`notes`). The first creates the row and the second completes it. From the decision: in flight, with class and branch (v2's fold). From the turn: admitted, with no class or branch (v2's Work::read), which the decision then fills in. A row that ends before the second is folded leaves its place in `ended_early`, and the second then creates no row and takes no slot."
+      "description": "Added (#2391: the open work of each repository is folded here): v2's Snapshot.pending (crates/proto/src/capacity.rs) rows of this task, each assign or sendback to a seat that no end or closed note has ended yet (fold, crates/gh/src/routing/cap.rs): the seats that hold the task now. It does not decide the cap: `slot` does. A later note of another kind does not change it. Two events name such a note, keyed by its NOTE place, and either can be folded first: the applied evt.coordinator.decision that issued it (`note`, with the seat in `to`) and the evt.bridge.turn of that seat that admitted it (`notes`). The first creates the row and the second completes it. From the decision: in flight, with class and branch (v2's fold). From the turn: admitted, with no class or branch (v2's Work::read), which the decision then fills in. A row that ends before the second is folded leaves its place in `ended_early`, and the second then creates no row and takes no slot. While the task is closed (closed_at), no decision or turn creates a row or takes a slot, whether or not its place is in `ended_early`: v2's Closed retires the task's rows (cap.rs fold)."
     },
     "closed_at": {
       "type": "string",
@@ -337,7 +337,7 @@
         "minimum": 1,
         "description": "The note's place: its number in NOTE (note.>), never in EVT."
       },
-      "description": "Added (the two events of an assign or sendback can be folded in either order, `pending`): the NOTE places of rows that ended (an end or a closed note, as `pending` has it) before the second of the two events naming the note was folded. That second event, a late decision or a late turn, finds its place here, removes it, and creates no row and takes no slot: a late decision does not put admitted work back in flight or reopen ended work. Every such note gets its decision, also after a restart between the coordinator's two writes (evt.coordinator.decision `note`). Emptied at the task's closing (closed_at), which also clears a place whose note was dropped before its turn. Absent, empty."
+      "description": "Added (the two events of an assign or sendback can be folded in either order, `pending`): the NOTE places of rows that ended (an end or a closed note, as `pending` has it) before the second of the two events naming the note was folded. That second event, a late decision or a late turn, finds its place here, removes it, and creates no row and takes no slot: a late decision does not put admitted work back in flight or reopen ended work. Every such note gets its decision, also after a restart between the coordinator's two writes (evt.coordinator.decision `note`). The task's closing (closed_at) does not empty it: closing retires every row still in `pending`, each place going here as any ended row's does, and a place stays until its late event removes it, so admission, end, close and then a late decision still find the place. Absent, empty."
     },
     "waits": {
       "type": "object",
@@ -416,5 +416,32 @@
     "repo",
     "issue",
     "folded"
+  ],
+  "oneOf": [
+    {
+      "description": "An open task: no closed_at.",
+      "properties": {
+        "closed_at": {
+          "enum": [],
+          "description": "Absent (no value passes an empty enum)."
+        }
+      }
+    },
+    {
+      "description": "A closed task: closing retires its rows and its slot, and no later decision or turn brings either back (`pending`, `ended_early`).",
+      "required": [
+        "closed_at"
+      ],
+      "properties": {
+        "pending": {
+          "enum": [],
+          "description": "Absent: closing retired every row."
+        },
+        "slot": {
+          "enum": [],
+          "description": "Absent: closing ended the slot."
+        }
+      }
+    }
   ]
 }

@@ -7,18 +7,21 @@
   "unresolved": 0,
   "checks": "pass",
   "updated": "20261218T163000Z",
+  "gate_main": null,
   "waits": {
     "on": "gate",
     "since": "20261218T164107Z",
     "result": "not-run",
     "platforms": [
       {
+        "work": "build",
         "platform": "linux-arm64",
         "id": "20261218-172959-0c1d2e",
         "reason": "no builder of linux aarch64",
         "cause": "no-builder"
       },
       {
+        "work": "test",
         "platform": "linux-x86_64",
         "id": "20261218-172240-4b5c6d",
         "reason": "no tester on linux x86_64 has nats-server",
