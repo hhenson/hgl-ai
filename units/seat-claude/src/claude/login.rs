@@ -27,16 +27,24 @@ const MAX_LINES: usize = 200;
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
 
-/// A refused login, with the contract's code.
+/// A refused login, with the contract's code where one says it; a failure of this
+/// host's settings or files has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failed {
-    pub code: &'static str,
+    pub code: Option<&'static str>,
     pub error: String,
 }
 
 fn failed(code: &'static str, error: impl Into<String>) -> Failed {
     Failed {
-        code,
+        code: Some(code),
+        error: error.into(),
+    }
+}
+
+fn local(error: impl Into<String>) -> Failed {
+    Failed {
+        code: None,
         error: error.into(),
     }
 }
@@ -54,15 +62,17 @@ pub fn request(v: &Value) -> Result<(String, String), String> {
     Ok((account.into(), by.into()))
 }
 
-/// Sign `account` in. `out` gets the `code` line; `pasted` reads the person's code (one
-/// line, `None` at the end of input).
+/// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
+/// line, `None` at the end of input), read off the runtime's thread so that the sign-in
+/// can give up while the person is away. `give_up` ends it: [`TIMEOUT`] after the start
+/// for the program, an event for a test. The CLI is then killed and reaped.
 pub async fn login(
     cfg: &Config,
     account: &str,
     by: &str,
-    timeout: Duration,
+    give_up: impl std::future::Future<Output = ()>,
     mut out: impl FnMut(&Value),
-    pasted: impl FnOnce() -> Option<String>,
+    pasted: impl std::future::Future<Output = Option<String>>,
 ) -> Result<Value, Failed> {
     if !super::LOGIN_DIR {
         return Err(failed(
@@ -76,15 +86,19 @@ pub async fn login(
             "Claude Code signs in by a pasted code, not a device code",
         ));
     }
+    // The place is checked before anything is made of it.
+    cfg.logins
+        .placeable(account)
+        .map_err(|e| local(e.to_string()))?;
+    cfg.logins
+        .create(account)
+        .map_err(|e| local(format!("the login's directory: {e}")))?;
     let dir = cfg
         .logins
-        .create(account)
-        .map_err(|e| failed("refused", format!("the login's directory: {e}")))?;
-    cfg.logins
         .checked(account)
-        .map_err(|e| failed("refused", e.to_string()))?;
+        .map_err(|e| local(e.to_string()))?;
     let base = crate::shared::unattended::command(&cfg.program)
-        .map_err(|e| failed("refused", format!("cannot prepare the CLI: {e}")))?;
+        .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
     for key in std::env::vars_os().map(|(k, _)| k) {
         if !crate::shared::proc::allows(&key) {
@@ -98,12 +112,11 @@ pub async fn login(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| {
-        let why = if e.kind() == std::io::ErrorKind::NotFound {
-            "the CLI is not installed".to_string()
+        if e.kind() == std::io::ErrorKind::NotFound {
+            failed("not-available", "the CLI is not installed")
         } else {
-            format!("could not start the CLI: {e}")
-        };
-        failed("not-available", why)
+            local(format!("could not start the CLI: {e}"))
+        }
     })?;
     let mut stdin = child.stdin.take();
     let stdout = child.stdout.take();
@@ -124,8 +137,8 @@ pub async fn login(
         }
         let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
         out(&json!({"line": "code", "address": address}));
-        // The CLI waits for the code, so reading it here holds up nothing.
-        let code = pasted()
+        let code = pasted
+            .await
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty())
             .ok_or_else(|| failed("refused", "no code was pasted"))?;
@@ -140,12 +153,21 @@ pub async fn login(
         let status = child
             .wait()
             .await
-            .map_err(|e| failed("refused", format!("waiting for the CLI: {e}")))?;
+            .map_err(|e| local(format!("waiting for the CLI: {e}")))?;
         Ok::<_, Failed>((status.success(), address))
     };
-    let (ok, address) = match tokio::time::timeout(timeout, flow).await {
-        Ok(r) => r?,
-        Err(_) => return Err(failed("timed-out", "the sign-in was not done in time")),
+    let done = tokio::select! {
+        r = flow => Some(r),
+        () = give_up => None,
+    };
+    let (ok, address) = match done {
+        Some(r) => r?,
+        None => {
+            // The CLI goes with the sign-in: killed, and waited for.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(failed("timed-out", "the sign-in was not done in time"));
+        }
     };
     if !ok || !auth::present(&dir) {
         return Err(failed("refused", "the CLI did not sign the login in"));
@@ -191,13 +213,44 @@ mod tests {
             &cfg,
             "claude-a",
             "device",
-            TIMEOUT,
+            std::future::pending(),
             |v| lines.push(v.clone()),
-            || None,
+            std::future::pending(),
         )
         .await
         .unwrap_err();
-        assert_eq!(err.code, "not-available");
+        assert_eq!(err.code, Some("not-available"));
         assert!(lines.is_empty());
+    }
+
+    /// Review r26 5: a login whose place is the CLI's own directory (not there yet) is
+    /// refused before anything is made, and with no code of the contract.
+    #[tokio::test]
+    async fn a_login_in_the_native_directory_is_refused_before_anything_is_made() {
+        if !super::super::LOGIN_DIR {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let native = d.path().join(".claude");
+        let mut cfg = Config::resolve(&super::super::Settings {
+            logins: Some(native.join("logins").to_string_lossy().into_owned()),
+            program: Some("/nonexistent/claude".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        cfg.logins.native = Some(native.clone());
+        let err = login(
+            &cfg,
+            "claude-a",
+            "pasted",
+            std::future::pending(),
+            |_| {},
+            async { None },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, None, "{err:?}");
+        assert!(err.error.contains("separate"), "{err:?}");
+        assert!(!native.exists());
     }
 }

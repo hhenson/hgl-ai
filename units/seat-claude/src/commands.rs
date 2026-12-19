@@ -42,11 +42,16 @@ impl Command for SeatClaude {
     }
 
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+        // The arguments are checked here too, for a caller of the kit's `Command` alone.
+        usage(ctx).map_err(|why| refuse(None, why))?;
         let cfg = config(ctx)?;
         let req = ctx.request.clone().unwrap_or(Value::Null);
         let value = match ctx.args.first().map(String::as_str) {
             Some("describe") => describe(&cfg)?,
-            Some("usage") => usage_of(&cfg, &ctx.args[2])?,
+            Some("usage") => match usage_account(&ctx.args[1..]) {
+                Some(account) => usage_of(&cfg, account)?,
+                None => return Err(refuse(None, USAGE_USAGE)),
+            },
             Some("export") => export(&cfg, &req)?,
             Some("accepts") => accepts(&req)?,
             Some("import") => import(&cfg, &req)?,
@@ -73,6 +78,18 @@ fn refuse(code: Option<&str>, error: impl Into<String>) -> anyhow::Error {
     WithValue::new(anyhow!(error), v).into()
 }
 
+const USAGE_USAGE: &str = "usage: seat-claude usage --account NAME --json";
+
+/// The account of `usage --account NAME` (or `--account=NAME`), and nothing else.
+pub fn usage_account(rest: &[String]) -> Option<&str> {
+    let account = match rest {
+        [flag, account] if flag == "--account" => account.as_str(),
+        [one] => one.strip_prefix("--account=")?,
+        _ => return None,
+    };
+    account_ok(account).then_some(account)
+}
+
 /// Whether the arguments and the request are this command's; `Err` is a usage error.
 pub fn usage(ctx: &Ctx) -> Result<(), String> {
     let verb = ctx.args.first().map(String::as_str).unwrap_or("");
@@ -89,14 +106,12 @@ pub fn usage(ctx: &Ctx) -> Result<(), String> {
             return Ok(());
         }
         "usage" => {
-            return match rest {
-                [flag, account] if flag == "--account" && account_ok(account) => {
-                    if ctx.request.is_some() {
-                        return Err("usage takes --account NAME, not a request".into());
-                    }
-                    Ok(())
-                }
-                _ => Err("usage: seat-claude usage --account NAME --json".into()),
+            if ctx.request.is_some() {
+                return Err("usage takes --account NAME, not a request".into());
+            }
+            return match usage_account(rest) {
+                Some(_) => Ok(()),
+                None => Err(USAGE_USAGE.into()),
             };
         }
         _ if needs_request => {}
@@ -172,6 +187,10 @@ pub fn usage(ctx: &Ctx) -> Result<(), String> {
             binding()?;
             tags()?;
             need("in")?;
+            // `model` may be left out (the tags' model); one that is there is a string.
+            if req.get("model").is_some_and(|m| !m.is_string()) {
+                return Err("the request's model is not a model's name".into());
+            }
             match text("level") {
                 Some("full" | "replay") => Ok(()),
                 _ => Err("the request's level is not full or replay".into()),
@@ -214,7 +233,10 @@ pub fn describe_value(
 
 fn describe(cfg: &Config) -> anyhow::Result<Value> {
     let version = runtime(async { crate::claude::version(cfg).await })?;
-    let version = version.map_err(|e| refuse(Some("not-installed"), e))?;
+    let version = version.map_err(|e| {
+        // `not-installed` only where it is so; any other failure has no code.
+        refuse(e.not_installed.then_some("not-installed"), e.why)
+    })?;
     Ok(describe_value(Some(&version), LOGIN_DIR, PROVEN))
 }
 
@@ -265,7 +287,7 @@ fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-session"))?;
     let out = Path::new(str_of(req, "out"));
     let e = session::export(&login, &b, str_of(req, "session"), out)
-        .map_err(|r| refuse(Some(r.code), r.error))?;
+        .map_err(|r| refuse(r.code, r.error))?;
     Ok(json!({
         "tags": {
             "runtime": RUNTIME,
@@ -330,7 +352,15 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         _ => Level::Replay,
     };
     let from = tags["model"].as_str().unwrap_or_default();
-    let model = req["model"].as_str().unwrap_or(from);
+    let model = match req.get("model") {
+        None => from,
+        Some(m) => m.as_str().ok_or_else(|| {
+            refuse(
+                Some("not-accepted"),
+                "the request's model is not a model's name",
+            )
+        })?,
+    };
     if !model_ok(model) {
         return Err(refuse(
             Some("not-accepted"),
@@ -343,7 +373,7 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         read_bundle(Path::new(str_of(req, "in"))).map_err(|e| refuse(Some("bad-bundle"), e))?;
     let version = tags["runtime_version"].as_str().unwrap_or("unknown");
     let tag = session::import(&login, &b, &bytes, level, from, version, model)
-        .map_err(|r| refuse(Some(r.code), r.error))?;
+        .map_err(|r| refuse(r.code, r.error))?;
     Ok(json!({ "session": tag.name, "level": str_of(req, "level") }))
 }
 
@@ -463,6 +493,8 @@ mod tests {
         assert!(usage(&ctx(&["describe", "--bogus"], None)).is_err());
         assert!(usage(&ctx(&["forget", "--bogus"], None)).is_err());
         assert!(usage(&ctx(&["usage", "--account", "claude-a"], None)).is_ok());
+        assert!(usage(&ctx(&["usage", "--account=claude-a"], None)).is_ok());
+        assert!(usage(&ctx(&["usage", "--account=../a"], None)).is_err());
         assert!(usage(&ctx(&["usage", "--account", "../a"], None)).is_err());
         assert!(usage(&ctx(&["usage"], None)).is_err());
         assert!(usage(&ctx(&["nope"], None)).is_err());
@@ -482,6 +514,15 @@ mod tests {
             usage(&ctx(&["import"], Some(imp))).is_err(),
             "task-only needs no import"
         );
+        let imp = json!({"account": "claude-b", "binding": worker(), "level": "replay",
+                         "in": "b", "tags": tags, "model": 123});
+        assert!(
+            usage(&ctx(&["import"], Some(imp))).is_err(),
+            "a model that is no string"
+        );
+        // Review r26 4: the kit's Command alone, with too few arguments, refuses.
+        let e = SeatClaude.run(&ctx(&["usage"], None)).unwrap_err();
+        assert!(e.to_string().contains("usage"), "{e}");
     }
 
     /// Item 14 of the #2416 ruling: an available isolation names its variable, and a

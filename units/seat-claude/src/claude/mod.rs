@@ -102,7 +102,14 @@ impl Config {
                 Some(p) => expand(p)?,
                 None => PathBuf::from("claude"),
             },
-            host: s.host.clone().unwrap_or_else(host_name),
+            host: match &s.host {
+                // A usage record's `host` has at least one character.
+                Some(h) if h.trim().is_empty() => {
+                    anyhow::bail!("[{UNIT}] host: empty; leave it out for the host name")
+                }
+                Some(h) => h.clone(),
+                None => host_name(),
+            },
             limits,
             usage_timeout,
         })
@@ -119,12 +126,32 @@ impl Config {
     }
 }
 
-/// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`); `Err` says why there is
-/// none.
-pub async fn version(cfg: &Config) -> Result<String, String> {
+/// Why there is no version: the CLI is not installed (`not-installed`), or another
+/// failure, which has no code of the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoVersion {
+    pub not_installed: bool,
+    pub why: String,
+}
+
+impl NoVersion {
+    fn other(why: impl Into<String>) -> Self {
+        NoVersion {
+            not_installed: false,
+            why: why.into(),
+        }
+    }
+}
+
+/// The most of `claude --version`'s output read.
+const MAX_VERSION_OUTPUT: u64 = 4096;
+
+/// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`).
+pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
     let base = crate::shared::unattended::command(&cfg.program)
-        .map_err(|e| format!("cannot prepare the CLI: {e}"))?;
+        .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
     for key in std::env::vars_os().map(|(k, _)| k) {
         if !crate::shared::proc::allows(&key) {
@@ -135,25 +162,48 @@ pub async fn version(cfg: &Config) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "the CLI is not installed".to_string(),
-        _ => format!("could not start the CLI: {e}"),
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => NoVersion {
+            not_installed: true,
+            why: "the CLI is not installed".into(),
+        },
+        _ => NoVersion::other(format!("could not start the CLI: {e}")),
     })?;
-    let out = tokio::time::timeout(cfg.usage_timeout, child.wait_with_output())
+    let stdout = child.stdout.take();
+    let read = async {
+        let mut bytes = Vec::new();
+        if let Some(s) = stdout {
+            s.take(MAX_VERSION_OUTPUT)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| NoVersion::other(format!("reading the CLI's version: {e}")))?;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| NoVersion::other(format!("waiting for the CLI: {e}")))?;
+        Ok::<_, NoVersion>((status.success(), bytes))
+    };
+    let (ok, bytes) = tokio::time::timeout(cfg.usage_timeout, read)
         .await
-        .map_err(|_| "the CLI's version was not given in time".to_string())?
-        .map_err(|e| format!("reading the CLI's version: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    version_of(&text)
-        .filter(|_| out.status.success())
-        .ok_or_else(|| "the CLI gave no version".to_string())
+        .map_err(|_| NoVersion::other("the CLI's version was not given in time"))??;
+    version_of(&String::from_utf8_lossy(&bytes))
+        .filter(|_| ok)
+        .ok_or_else(|| NoVersion::other("the CLI gave no version"))
 }
 
-/// The version in `claude --version`'s text: its first word of digits and dots.
+/// The version in `claude --version`'s text: its first word, which begins with a digit
+/// and holds a dot (`2.1.0`, `2.1.0-beta.1`, `2.1.0+abc`).
 pub fn version_of(text: &str) -> Option<String> {
     text.split_whitespace()
         .next()
-        .filter(|w| w.contains('.') && w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .filter(|w| {
+            w.starts_with(|c: char| c.is_ascii_digit())
+                && w.contains('.')
+                && w.len() <= 64
+                && w.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+        })
         .map(str::to_string)
 }
 
@@ -198,6 +248,11 @@ mod tests {
         );
         assert_eq!(version_of("claude: not found"), None);
         assert_eq!(version_of(""), None);
+        assert_eq!(version_of(". (Claude Code)"), None);
+        assert_eq!(
+            version_of("2.1.0-beta.1 (Claude Code)").as_deref(),
+            Some("2.1.0-beta.1")
+        );
     }
 
     #[test]
@@ -220,5 +275,7 @@ mod tests {
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
         std::fs::write(&host, "[seat-claude]\nlogin = \"/l\"\n").unwrap();
         assert!(Config::load(&host).is_err());
+        std::fs::write(&host, "[seat-claude]\nhost = \"\"\n").unwrap();
+        assert!(Config::load(&host).is_err(), "an empty host");
     }
 }

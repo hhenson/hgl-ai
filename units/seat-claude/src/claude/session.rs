@@ -42,20 +42,39 @@ pub struct Tag {
     pub runtime_version: Option<String>,
 }
 
-/// Why a session cannot be used, with the contract's code.
+/// Why a session cannot be used, with the contract's code where one says it; a failure
+/// of this host's files has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    pub code: &'static str,
+    pub code: Option<&'static str>,
     pub error: String,
 }
 
 impl Refusal {
     fn new(code: &'static str, error: impl Into<String>) -> Self {
         Refusal {
-            code,
+            code: Some(code),
             error: error.into(),
         }
     }
+
+    /// A failure of this host's files: no code of the contract.
+    fn io(what: &str, e: impl std::fmt::Display) -> Self {
+        Refusal {
+            code: None,
+            error: format!("{what}: {e}"),
+        }
+    }
+}
+
+/// A session id as the CLI writes it, and so one file name: 1 to 128 letters, digits,
+/// `-` and `_`. Nothing else names a file of a session (no `/`, no `..`).
+pub fn id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// The project directory name of `cwd`, as the CLI writes it.
@@ -94,14 +113,28 @@ pub fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
     std::fs::read_to_string(forgotten_mark(login, b)).is_ok_and(|t| t.lines().any(|l| l == session))
 }
 
-/// The session file of `id` in the binding's directory, in any project directory.
+/// The session file of `id` in the binding's directory, in any project directory; an
+/// id that is not one ([`id_ok`]) names none.
 pub fn find(dir: &Path, id: &str) -> Option<PathBuf> {
+    copies(dir, id).into_iter().next()
+}
+
+/// Every copy of `id`'s session file in the binding's project directories, in order.
+fn copies(dir: &Path, id: &str) -> Vec<PathBuf> {
+    if !id_ok(id) {
+        return Vec::new();
+    }
     let file = format!("{id}.jsonl");
-    std::fs::read_dir(dir.join("projects"))
-        .ok()?
+    let Ok(entries) = std::fs::read_dir(dir.join("projects")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path().join(&file))
-        .find(|p| p.is_file())
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found
 }
 
 /// The id to continue for `resume`, a session's name or id; the session file is moved
@@ -120,12 +153,15 @@ pub fn resume(
         Some(tag) if tag.name == resume => tag.id,
         _ => resume.to_string(),
     };
+    if !id_ok(&id) {
+        return Err(Refusal::new("no-session", "not a session's name or id"));
+    }
     if let Some(found) = find(dir, &id) {
         let want = dir.join("projects").join(project_name(cwd));
         let to = want.join(format!("{id}.jsonl"));
         if found != to {
-            private_dir(&want).map_err(|e| Refusal::new("no-session", e.to_string()))?;
-            std::fs::rename(&found, &to).map_err(|e| Refusal::new("no-session", e.to_string()))?;
+            private_dir(&want).map_err(|e| Refusal::io("the session's project", e))?;
+            std::fs::rename(&found, &to).map_err(|e| Refusal::io("moving the session", e))?;
         }
     }
     Ok(id)
@@ -152,11 +188,11 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
         .filter(|t| t.name == session || t.id == session)
         .ok_or_else(none)?;
     let file = find(&dir, &tag.id).ok_or_else(none)?;
-    let bytes = read_bounded(&file).map_err(|e| Refusal::new("no-session", e))?;
-    let mut f = std::fs::File::create(out)
-        .map_err(|e| Refusal::new("no-session", format!("{}: {e}", out.display())))?;
+    let bytes = read_bounded(&file).map_err(|e| Refusal::io("reading the session", e))?;
+    let mut f =
+        std::fs::File::create(out).map_err(|e| Refusal::io(&out.display().to_string(), e))?;
     f.write_all(&bytes)
-        .map_err(|e| Refusal::new("no-session", format!("{}: {e}", out.display())))?;
+        .map_err(|e| Refusal::io(&out.display().to_string(), e))?;
     let runtime_version = tag
         .runtime_version
         .clone()
@@ -210,11 +246,8 @@ fn entries(bytes: &[u8]) -> Result<(Vec<Value>, String), Refusal> {
         out.push(v);
     }
     let id = id.ok_or_else(|| bad("the bundle names no session"))?;
-    // The id names a file: a path in it is refused.
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    // The id names a file: an empty one or a path in it is refused.
+    if !id_ok(&id) {
         return Err(bad("the bundle's session id is not an id"));
     }
     Ok((out, id))
@@ -240,15 +273,14 @@ pub fn import(
     model: &str,
 ) -> Result<Tag, Refusal> {
     let (lines, id) = entries(bytes)?;
-    let dir = prepare(login, b).map_err(|e| Refusal::new("bad-bundle", e.to_string()))?;
+    if level == Level::Full && model != tags_model {
+        return Err(Refusal::new(
+            "not-accepted",
+            "full keeps the session's model; another model is a replay",
+        ));
+    }
     let (tag, text) = match level {
         Level::Full => {
-            if model != tags_model {
-                return Err(Refusal::new(
-                    "not-accepted",
-                    "full keeps the session's model; another model is a replay",
-                ));
-            }
             let tag = Tag {
                 name: b.session_name(tags_model),
                 id,
@@ -260,6 +292,12 @@ pub fn import(
         Level::Replay => {
             let new = uuid::Uuid::new_v4().to_string();
             let text = replay(&lines, &new, model);
+            if text.is_empty() {
+                return Err(Refusal::new(
+                    "bad-bundle",
+                    "the bundle holds no text of a user or an assistant to replay",
+                ));
+            }
             let tag = Tag {
                 name: b.session_name(model),
                 id: new,
@@ -269,18 +307,25 @@ pub fn import(
             (tag, text)
         }
     };
+    let dir = prepare(login, b).map_err(|e| Refusal::io("the binding's directory", e))?;
+    // One copy of a session in a binding: an older one, in any project, is replaced.
+    for old in copies(&dir, &tag.id) {
+        std::fs::remove_file(&old).map_err(|e| Refusal::io("the older copy", e))?;
+    }
     let project = dir.join("projects").join(IMPORTED);
-    private_dir(&project).map_err(|e| Refusal::new("bad-bundle", e.to_string()))?;
+    private_dir(&project).map_err(|e| Refusal::io("the session's project", e))?;
     std::fs::write(project.join(format!("{}.jsonl", tag.id)), text)
-        .map_err(|e| Refusal::new("bad-bundle", e.to_string()))?;
-    write_tag(&dir, &tag).map_err(|e| Refusal::new("bad-bundle", e.to_string()))?;
+        .map_err(|e| Refusal::io("writing the session", e))?;
+    write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
-    if let Ok(mark) = std::fs::read_to_string(forgotten_mark(login, b)) {
-        let kept: Vec<&str> = mark
+    let mark = forgotten_mark(login, b);
+    if let Ok(text) = std::fs::read_to_string(&mark) {
+        let kept: String = text
             .lines()
             .filter(|l| *l != tag.name && *l != tag.id)
+            .map(|l| format!("{l}\n"))
             .collect();
-        let _ = std::fs::write(forgotten_mark(login, b), kept.join("\n"));
+        std::fs::write(&mark, kept).map_err(|e| Refusal::io("the forgotten mark", e))?;
     }
     Ok(tag)
 }
@@ -436,20 +481,23 @@ mod tests {
         let name = session_name("claude-opus-5-5", "impl-demo#12");
         assert_eq!(
             export(login, &one, &name, &out).unwrap_err().code,
-            "forgotten"
+            Some("forgotten")
         );
         let dir = prepare(login, &one).unwrap();
         assert_eq!(
             resume(login, &one, &dir, "id-1", Path::new("/w/src"))
                 .unwrap_err()
                 .code,
-            "forgotten"
+            Some("forgotten")
         );
         // The other binding's copy exports.
         let e = export(login, &two, &name, &out).unwrap();
         assert_eq!(e.tag.id, "id-2");
         assert_eq!(e.runtime_version, "2.1.0");
         assert_eq!(e.bytes, std::fs::metadata(&out).unwrap().len());
+        // Review r26 6: a file that cannot be written is this host's failure, no code.
+        let nowhere = d.path().join("no/such/dir/bundle");
+        assert_eq!(export(login, &two, &name, &nowhere).unwrap_err().code, None);
     }
 
     #[test]
@@ -534,7 +582,7 @@ mod tests {
             "2.1.0",
             "claude-sonnet-5-5",
         );
-        assert_eq!(other.unwrap_err().code, "not-accepted");
+        assert_eq!(other.unwrap_err().code, Some("not-accepted"));
     }
 
     #[test]
@@ -545,10 +593,88 @@ mod tests {
             b"{\"type\":\"user\"}\n",
             b"{\"sessionId\":\"a\"}\n{\"sessionId\":\"b\"}\n",
             b"{\"sessionId\":\"../x\"}\n",
+            b"{\"sessionId\":\"\"}\n",
             b"\xff\n",
         ] {
             let e = import(d.path(), &binding(1), bad, Level::Full, "m", "1", "m").unwrap_err();
-            assert_eq!(e.code, "bad-bundle", "{}", String::from_utf8_lossy(bad));
+            assert_eq!(
+                e.code,
+                Some("bad-bundle"),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
+    }
+
+    /// Review r26 2: a `--resume` that is not one file name never reaches outside the
+    /// binding's projects, and another binding's session stays where it is.
+    #[test]
+    fn a_resume_that_is_a_path_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let (one, two) = (binding(1), binding(2));
+        let a = prepare(login, &one).unwrap();
+        let b = prepare(login, &two).unwrap();
+        session(&b, "/w/src", "id-2", "claude-opus-5-5");
+        let theirs = b.join("projects").join(project_name(Path::new("/w/src")));
+        for bad in [
+            "../../worker.impl.demo.12.2/projects/-w-src/id-2",
+            "../id-2",
+            "",
+            "a/b",
+        ] {
+            assert!(find(&a, bad).is_none(), "{bad}");
+            let e = resume(login, &one, &a, bad, Path::new("/w/src")).unwrap_err();
+            assert_eq!(e.code, Some("no-session"), "{bad}");
+        }
+        assert!(theirs.join("id-2.jsonl").is_file());
+        assert!(!a.join("projects").exists());
+    }
+
+    /// Review r26 3: an import keeps the forgotten mark's lines whole, and one copy of a
+    /// session in a binding.
+    #[test]
+    fn a_reimport_keeps_one_copy_and_the_forgotten_lines_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let first = prepare(login, &one).unwrap();
+        session(&first, "/w/src", "id-1", "claude-opus-5-5");
+        let bundle = std::fs::read(find(&first, "id-1").unwrap()).unwrap();
+        assert!(forget(login, &one).unwrap());
+        // Imported again, then continued in a cwd: the copy moves out of `imported`.
+        let m = "claude-opus-5-5";
+        import(login, &one, &bundle, Level::Full, m, "2.1.0", m).unwrap();
+        let dir = binding_dir(login, &one);
+        resume(login, &one, &dir, "id-1", Path::new("/w/src")).unwrap();
+        import(login, &one, &bundle, Level::Full, m, "2.1.0", m).unwrap();
+        assert_eq!(copies(&dir, "id-1").len(), 1, "{:?}", copies(&dir, "id-1"));
+        // The import cleared the name it holds again; forgetting it again marks it.
+        assert!(!forgotten(login, &one, &session_name(m, "impl-demo#12")));
+        assert!(forget(login, &one).unwrap());
+        let mark = std::fs::read_to_string(forgotten_mark(login, &one)).unwrap();
+        assert!(mark.ends_with('\n'));
+        assert_eq!(
+            mark.lines().collect::<Vec<_>>(),
+            [session_name(m, "impl-demo#12").as_str(), "id-1"]
+        );
+        assert!(forgotten(login, &one, "id-1"));
+        assert!(forgotten(login, &one, &session_name(m, "impl-demo#12")));
+    }
+
+    /// Review r26 6 and 7: a refused import leaves no binding directory, and a replay
+    /// with no text to carry is refused.
+    #[test]
+    fn a_refused_import_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let login = d.path();
+        let one = binding(1);
+        let bundle = br#"{"type":"user","sessionId":"id-1","message":{"role":"user","content":[{"type":"tool_result","content":"x"}]}}
+"#;
+        let e = import(login, &one, bundle, Level::Full, "m-a", "1", "m-b").unwrap_err();
+        assert_eq!(e.code, Some("not-accepted"));
+        let e = import(login, &one, bundle, Level::Replay, "m-a", "1", "m-b").unwrap_err();
+        assert_eq!(e.code, Some("bad-bundle"));
+        assert!(!binding_dir(login, &one).exists());
     }
 }

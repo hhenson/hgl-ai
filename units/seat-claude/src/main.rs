@@ -3,7 +3,7 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = hgl_ai_seat_claude::cli::main(
         &args,
-        &mut std::io::stdin().lock(),
+        Box::new(std::io::BufReader::new(std::io::stdin())),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     );

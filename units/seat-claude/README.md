@@ -35,7 +35,7 @@ credentials, so a binding signs in as its login and holds no other binding's ses
 
 - `src/shared/`: the shared half, for the next seat units (#2484-#2486): the
   process start, `Masker`, `Ended`, the turn's types, the capture, the binding, the
-  login's place, stamps, the unattended launch. About 1130 lines without tests,
+  login's place, stamps, the unattended launch. About 1155 lines without tests,
   blank lines or comments; 667 of them are the process start (`proc.rs`).
 - `src/claude/`: the Claude arm: the parser, the command line, the capture, the
   credential probe, usage, the session files, `run` and `login`.

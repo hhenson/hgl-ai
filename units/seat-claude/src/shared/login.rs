@@ -36,6 +36,27 @@ pub fn plain_absolute(path: &Path) -> bool {
             .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
+/// `path` resolved through what of it is there, with the rest kept as written: v2's
+/// `canonical_or_missing` (`crates/config/src/provider.rs`), so that a directory that
+/// is not there yet is compared where it would be.
+pub fn canonical_or_missing(path: &Path) -> Result<PathBuf, &'static str> {
+    const BAD: &str = "invalid directory: use an absolute path without `..`";
+    if !plain_absolute(path) {
+        return Err(BAD);
+    }
+    let mut parent = path;
+    let mut tail = Vec::new();
+    while !parent.exists() {
+        tail.push(parent.file_name().ok_or(BAD)?.to_os_string());
+        parent = parent.parent().ok_or(BAD)?;
+    }
+    let mut result = parent.canonicalize().map_err(|_| BAD)?;
+    for part in tail.iter().rev() {
+        result.push(part);
+    }
+    Ok(result)
+}
+
 fn private_directory(meta: &std::fs::Metadata, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.is_dir() && meta.uid() == uid && meta.mode() & 0o7777 == 0o700
@@ -56,9 +77,10 @@ impl Logins {
         self.root.join(account)
     }
 
-    /// The checked directory of `account`: private to this user, and apart from the
-    /// native directory.
-    pub fn checked(&self, account: &str) -> Result<PathBuf, LoginError> {
+    /// Whether `account`'s directory may be placed: an absolute path without `..`, apart
+    /// from the native directory, whether or not either is there yet. A login checks this
+    /// before it makes anything.
+    pub fn placeable(&self, account: &str) -> Result<PathBuf, LoginError> {
         let path = self.dir(account);
         // A relative path or `..` would resolve differently for two callers (hgl-ai#2453).
         if !plain_absolute(&path) {
@@ -66,6 +88,20 @@ impl Logins {
                 "login directory must be an absolute path without `..`",
             ));
         }
+        let dir = canonical_or_missing(&path).map_err(LoginError::Unusable)?;
+        if let Some(native) = self.native.as_deref() {
+            let native = canonical_or_missing(native).map_err(LoginError::Unusable)?;
+            if native.starts_with(&dir) || dir.starts_with(&native) {
+                return Err(LoginError::Unusable("login directories must be separate"));
+            }
+        }
+        Ok(path)
+    }
+
+    /// The checked directory of `account`: private to this user, and apart from the
+    /// native directory.
+    pub fn checked(&self, account: &str) -> Result<PathBuf, LoginError> {
+        let path = self.placeable(account)?;
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -79,15 +115,8 @@ impl Logins {
                 "login directory must be a private directory owned by this user",
             ));
         }
-        let dir = path
-            .canonicalize()
-            .map_err(|_| LoginError::Unusable("cannot inspect login directory"))?;
-        if let Some(native) = self.native.as_deref().and_then(|n| n.canonicalize().ok())
-            && (native.starts_with(&dir) || dir.starts_with(&native))
-        {
-            return Err(LoginError::Unusable("login directories must be separate"));
-        }
-        Ok(dir)
+        path.canonicalize()
+            .map_err(|_| LoginError::Unusable("cannot inspect login directory"))
     }
 
     /// Make the account's directory, private, if it is not there.
@@ -167,6 +196,17 @@ mod tests {
             root: d.path().join(".claude/logins"),
             native: Some(d.path().join(".claude")),
         };
+        // Review r26 5: with the native directory not there yet, still refused, and
+        // before anything is made.
+        assert_eq!(
+            inside.placeable("claude-c"),
+            Err(LoginError::Unusable("login directories must be separate"))
+        );
+        assert!(!d.path().join(".claude").exists());
+        assert_eq!(
+            canonical_or_missing(&d.path().join("x/y")).unwrap(),
+            d.path().canonicalize().unwrap().join("x/y")
+        );
         inside.create("claude-c").unwrap();
         assert_eq!(
             inside.checked("claude-c"),

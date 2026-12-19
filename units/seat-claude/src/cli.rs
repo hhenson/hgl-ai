@@ -21,6 +21,10 @@ const COMMANDS: &str =
 /// The writer of a command's lines.
 pub type Out<'a> = &'a mut (dyn Write + Send);
 
+/// The reader of a command's input: owned, so that a login reads its pasted code on a
+/// thread of its own, and its timeout holds while the person is away.
+pub type Input = Box<dyn BufRead + Send>;
+
 /// One JSON line, flushed: every line of `run` and `login`, and their results, go out
 /// here. A reader that went away does not stop the run: the run ends, and its tree is
 /// reaped, as if the line were read.
@@ -41,7 +45,7 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 }
 
 /// The program on `input`, `out` and `err`; the exit code back.
-pub fn main(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn Write) -> i32 {
+pub fn main(args: &[String], input: Input, out: Out, err: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
         Some("run" | "login") => lines(args, input, out, err),
         Some(_) => kit_command(args, input, out, err),
@@ -51,7 +55,7 @@ pub fn main(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn Wr
 
 /// `run` and `login`: the commands that write lines before their result. `input` is
 /// the prompt of a run and the pasted code of a login.
-pub fn lines(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn Write) -> i32 {
+pub fn lines(args: &[String], input: Input, out: Out, err: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
         Some("run") => run_command(&args[1..], input, out, err),
         Some("login") => login_command(args, input, out, err),
@@ -59,7 +63,7 @@ pub fn lines(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn W
     }
 }
 
-fn run_command(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn Write) -> i32 {
+fn run_command(args: &[String], input: Input, out: Out, err: &mut dyn Write) -> i32 {
     let mut refuse = |why: String| {
         line(out, &run::cannot_start(&why));
         1
@@ -104,7 +108,7 @@ fn run_command(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn
     rt.block_on(run::run(&cfg, &ready, &prompt, |v| line(out, v)))
 }
 
-fn login_command(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut dyn Write) -> i32 {
+fn login_command(args: &[String], input: Input, out: Out, err: &mut dyn Write) -> i32 {
     // Standard input is the pasted code's: the request is a file.
     let ctx = match hgl_ai_kit::command::parse(args, &mut io::empty()) {
         Ok(c) => c,
@@ -135,52 +139,61 @@ fn login_command(args: &[String], input: &mut dyn BufRead, out: Out, err: &mut d
         Ok(rt) => rt,
         Err(e) => return fail(out, err, None, format!("the runtime: {e}")),
     };
-    let pasted = || {
+    // Read off the runtime's thread: the timeout holds while the person is away, and a
+    // thread still waiting on its input when the login ends does not keep the process.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
         let mut code = String::new();
-        match input.take(1 << 12).read_line(&mut code) {
+        let got = match input.take(1 << 12).read_line(&mut code) {
             Ok(n) if n > 0 => Some(code),
             _ => None,
-        }
-    };
+        };
+        let _ = tx.send(got);
+    });
+    let pasted = async { rx.await.ok().flatten() };
     let mut shown = |v: &Value| line(out, v);
-    match rt.block_on(login::login(
-        &cfg,
-        &account,
-        &by,
-        login::TIMEOUT,
-        &mut shown,
-        pasted,
-    )) {
+    let signed = rt.block_on(async {
+        // The timer is the runtime's: made inside it.
+        let give_up = tokio::time::sleep(login::TIMEOUT);
+        login::login(&cfg, &account, &by, give_up, &mut shown, pasted).await
+    });
+    match signed {
         Ok(v) => {
             line(out, &v);
             0
         }
-        Err(f) => fail(out, err, Some(f.code), f.error),
+        Err(f) => fail(out, err, f.code, f.error),
     }
 }
 
-fn kit_command(args: &[String], stdin: &mut dyn BufRead, out: Out, err: &mut dyn Write) -> i32 {
+fn kit_command(args: &[String], stdin: Input, out: Out, err: &mut dyn Write) -> i32 {
+    // cmd.seat.usage.v1 has no exit 2: a usage error of `usage` is a failure with the
+    // reason, also one the kit's own parse finds.
+    let usage_verb = args.first().is_some_and(|v| v == "usage");
+    let mut refused = |why: &str| {
+        if usage_verb {
+            let _ = writeln!(err, "seat-claude: {why}");
+            line(out, &json!({ "error": why }));
+            1
+        } else {
+            usage_error(err, why)
+        }
+    };
     let from_stdin = args.windows(2).any(|w| w[0] == "--request" && w[1] == "-")
         || args.iter().any(|a| a == "--request=-");
     let mut input = Vec::new();
     if from_stdin {
         let limit = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
         if let Err(e) = stdin.take(limit + 1).read_to_end(&mut input) {
-            return usage_error(err, &format!("reading standard input: {e}"));
+            return refused(&format!("reading standard input: {e}"));
         }
     }
     let ctx = match hgl_ai_kit::command::parse(args, &mut input.as_slice()) {
         Ok(c) => c,
-        Err(e) => return usage_error(err, &format!("{e:#}")),
+        Err(e) => return refused(&format!("{e:#}")),
     };
     if let Err(why) = usage(&ctx) {
-        // cmd.seat.usage.v1 has no exit 2: its usage error is a failure with the reason.
-        if ctx.args.first().is_some_and(|v| v == "usage") {
-            let _ = writeln!(err, "seat-claude: {why}");
-            line(out, &json!({ "error": why }));
-            return 1;
-        }
-        return usage_error(err, &why);
+        return refused(&why);
     }
     hgl_ai_kit::command::run(&SeatClaude, args, &mut input.as_slice(), out, err)
 }
@@ -192,7 +205,12 @@ mod tests {
     fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = lines(&args, &mut &input[..], &mut out, &mut err);
+        let code = lines(
+            &args,
+            Box::new(std::io::Cursor::new(input.to_vec())),
+            &mut out,
+            &mut err,
+        );
         let lines = String::from_utf8(out)
             .unwrap()
             .lines()

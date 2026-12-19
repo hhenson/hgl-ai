@@ -841,3 +841,67 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
         (1, code("not-installed"))
     );
 }
+
+/// Review r26 1: a sign-in that is given up while the person is away ends as
+/// `timed-out`, and its CLI is killed and reaped. The test gives up on the event of the
+/// `code` line, never on time.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sign_in_given_up_is_timed_out_and_its_cli_is_gone() {
+    use hgl_ai_seat_claude::claude::{Config, login};
+    let h = Host::new();
+    let cfg = Config::load(&h.host_file).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let mut tx = Some(tx);
+    let mut shown = Vec::new();
+    let out = |v: &Value| {
+        shown.push(v.clone());
+        if v["line"] == "code" {
+            tx.take().map(|t| t.send(()));
+        }
+    };
+    let give_up = async {
+        let _ = rx.await;
+    };
+    let err = login::login(
+        &cfg,
+        "claude-b",
+        "pasted",
+        give_up,
+        out,
+        std::future::pending(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, Some("timed-out"), "{err:?}");
+    assert_eq!(shown.len(), 1);
+    let dir = h.root.join("logins/claude-b");
+    let pid: i32 = std::fs::read_to_string(dir.join("login.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !hgl_ai_seat_claude::shared::proc::alive(pid),
+        "the CLI is gone"
+    );
+    assert!(!dir.join(".credentials.json").exists());
+}
+
+/// Review r26 4: `usage` has no exit 2, also for what the kit's parse refuses, and takes
+/// `--account=NAME` as the other commands take their flags.
+#[test]
+fn usage_fails_with_its_reason_and_reads_flag_equals_value() {
+    let h = Host::new();
+    let out = h.call(
+        &["usage", "--json", "--request", "/nonexistent/req.json"],
+        b"",
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.result()["error"].is_string());
+    let out = h.call(&["usage", "--account=claude-a", "--json"], b"");
+    assert_eq!((out.code, &out.result()["code"]), (1, &json!("no-login")));
+    h.signed_in("claude-a");
+    let out = h.call(&["usage", "--account=claude-a", "--json"], b"");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}

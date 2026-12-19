@@ -50,6 +50,7 @@ case "${1:-}" in
         ;;
       login)
         [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
+        echo $$ >"$CLAUDE_CONFIG_DIR/login.pid"
         echo "Browser didn't open? Use the url below to sign in:"
         echo "https://claude.ai/oauth/authorize?code=true&state=stand-in"
         echo "Paste code here if prompted >"

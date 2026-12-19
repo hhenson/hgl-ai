@@ -182,13 +182,8 @@ pub async fn run(
     prompt: &[u8],
     mut out: impl FnMut(&Value) + Send,
 ) -> i32 {
-    let dir = match session::prepare(&r.login, &r.binding) {
-        Ok(d) => d,
-        Err(e) => {
-            out(&cannot_start(&format!("the binding's directory: {e}")));
-            return 1;
-        }
-    };
+    // A refused `--resume` is refused before the binding's directory is made.
+    let dir = crate::shared::login::binding_dir(&r.login, &r.binding);
     let resume = match &r.resume {
         Some(s) => match session::resume(&r.login, &r.binding, &dir, s, &r.cwd) {
             Ok(id) => Some(id),
@@ -199,6 +194,10 @@ pub async fn run(
         },
         None => None,
     };
+    if let Err(e) = session::prepare(&r.login, &r.binding) {
+        out(&cannot_start(&format!("the binding's directory: {e}")));
+        return 1;
+    }
     let input = TurnInput {
         prompt,
         model: &r.model,
@@ -436,5 +435,30 @@ mod tests {
             json!({"line": "result", "result_ok": null,
                    "ended": {"kind": "cannot-start", "why": "no such program"}})
         );
+    }
+
+    /// Review r26 6: a refused `--resume` leaves no binding directory, so a later
+    /// `forget` has nothing to forget.
+    #[tokio::test]
+    async fn a_refused_resume_makes_no_binding_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding) = setup(d.path());
+        let mut a = full(d.path(), &binding);
+        a.extend(["--resume".to_string(), "../elsewhere".to_string()]);
+        let ready = check(&cfg, &Args::parse(&a).unwrap()).unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(
+            run(&cfg, &ready, b"go on", |v| lines.push(v.clone())).await,
+            1
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0]["ended"]["why"]
+                .as_str()
+                .unwrap()
+                .contains("not a session")
+        );
+        let dir = crate::shared::login::binding_dir(&ready.login, &ready.binding);
+        assert!(!dir.exists());
     }
 }
