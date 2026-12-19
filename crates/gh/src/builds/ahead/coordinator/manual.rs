@@ -105,6 +105,7 @@ impl Replacement<'_> {
         let (saved, _) = load(bus, repo).await?;
         let mut report = Report::default();
         let preference = Preference::for_gate(bus, repo, s.train_allowed(repo)).await?;
+        report.order.clone_from(&preference.prs);
         if !saved.matches_order(&preference) {
             report.messages.push(format!(
                 "Landing order changed to {:?}. Waiting for a fresh projection.",

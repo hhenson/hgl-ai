@@ -61,11 +61,13 @@ impl Nats {
             "seat-host",
             "asker",
             "asker2",
+            "asker3",
             "fetch",
             "docs",
             "watch",
             "rights",
             "stranger",
+            "unread",
         ]
         .iter()
         .map(|u| unit(u, ""))
@@ -85,6 +87,7 @@ impl Nats {
         };
         units.push(unit("answerer", &ask("req.answerer.add", "asker")));
         units.push(unit("late", &ask("req.late.x", "asker2")));
+        units.push(unit("due", &ask("req.due.x", "asker3")));
         let mut ids: Vec<&str> = vec![
             "stamp",
             "once",
@@ -94,14 +97,17 @@ impl Nats {
             "seat-host",
             "asker",
             "asker2",
+            "asker3",
             "fetch",
             "docs",
             "watch",
             "rights",
             "stranger",
+            "unread",
             "noter",
             "answerer",
             "late",
+            "due",
         ];
         ids.push("per-host.host-a");
         let hub = LaidOut::start(&layout(&units), &ids).await;
