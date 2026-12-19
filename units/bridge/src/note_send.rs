@@ -217,7 +217,13 @@ impl Handler {
                 })
             }
             "evt.roles.question" if body["type"] == "ask" => Some("question"),
-            "evt.roles.asked" => body["ask"].as_str(),
+            "evt.roles.asked" => {
+                ensure!(
+                    about.repo.is_some() && about.issue.is_some_and(|issue| issue > 0),
+                    "missing ask task"
+                );
+                body["ask"].as_str()
+            }
             _ => None,
         };
         self.bus.check(&format!("{kind}.v{v}"), &body)?;
@@ -247,6 +253,11 @@ impl Handler {
             .id(&id)
             .v(v)
             .from_seat(&self.cfg.name, &self.cfg.role);
+        let withdrawal = if kind == "evt.roles.question" && body["type"] == "withdraw" {
+            about.ask.clone()
+        } else {
+            None
+        };
         if about != kit::About::default() {
             draft = draft.about(about);
         }
@@ -254,6 +265,16 @@ impl Handler {
             requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
             self.bus.hub.publish(draft).await?;
+            if let Some(thread) = withdrawal {
+                let mut doc = self.doc.lock().await;
+                let mut next = doc.value.clone();
+                if let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) {
+                    asks.retain(|a| a["kind"] != "question" || a["id"] != thread);
+                    if next != doc.value {
+                        doc.save(&self.bus, next).await?;
+                    }
+                }
+            }
             Ok(json!({"id":id}))
         }
     }
@@ -525,14 +546,41 @@ mod relay_tests {
             assert!(handler.send(&message).await.is_err());
             message["about"]["ask"] = json!("q-1234abcd");
             handler.send(&message).await.unwrap();
+            assert_eq!(
+                handler.doc.lock().await.value["asks"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                usize::from(kind != "withdraw")
+            );
         }
-        assert_eq!(
-            handler.doc.lock().await.value["asks"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_debug_or_tests_ask_requires_its_task_before_journaling() {
+        let (p, handler) = relay("designer");
+        let (examples, _) = p.contracts.examples("evt.roles.asked.v1").unwrap();
+        for example in examples {
+            let mut message = json!({"kind":"evt.roles.asked","body":example.value["body"]});
+            for about in [
+                json!({}),
+                json!({"issue":12}),
+                json!({"repo":"demo"}),
+                json!({"repo":"demo","issue":0}),
+            ] {
+                message["about"] = about;
+                assert!(handler.send(&message).await.is_err());
+            }
+            message["about"] = json!({"repo":"demo","issue":12});
+            handler.send(&message).await.unwrap();
+        }
+        let doc = handler.doc.lock().await;
+        let asks = doc.value["asks"].as_array().unwrap();
+        assert!(
+            asks.iter()
+                .all(|a| a["task"] == json!({"repo":"demo","issue":12}))
         );
+        assert_eq!(asks.len(), p.hub.stored().len());
     }
 
     #[tokio::test(start_paused = true)]
