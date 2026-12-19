@@ -1,0 +1,906 @@
+//! The deployment-literals rule for the three v3 directories, with no baseline: no host
+//! name, home path or owner login. v2's `crates/ci/src/deployment.rs`, moved (`Rule`,
+//! `Finder`, `findings`, `synthetic`, `selected`, `AUDITED_VALUES`). What changed, as the
+//! "Source in v2" table of hgl-ai#2389 states it:
+//!
+//! - `selected` narrows to `contracts/`, `kit/` and `units/` (v2 left those out);
+//! - a contract's examples (`<id>.examples`) are left out as v2 left out `examples`;
+//! - `parse_baseline` and the count comparison in `scan` go: a literal is a finding;
+//! - what a protocol needs is `protocol.tsv`, the list of its own, seeded from the rows
+//!   of v2's `ci/deployment-literals.tsv` with the disposition `protocol` and from the
+//!   audited values that name another tool's own files; a literal on it is no finding.
+//!
+//! Dropped with the paths that only v2 has: the generated web assets and their
+//! provenance rows, the `CODEOWNERS`, `HglAiConfig` and `GuidanceGithub` rules. This file
+//! is the rule's own text and is not scanned, as v2's was.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result, bail};
+use hgl_ai_kit::command::{Ctx, Done};
+use regex::Regex;
+
+use crate::{
+    finding::{Finding, Report},
+    options::Options,
+    rust_source::{mask_rust_tests, re},
+    source::Input,
+};
+
+const RULE: &str = "deployment-literal";
+const V3_DIRS: &[&str] = &["contracts/", "kit/", "units/"];
+/// The rule's own text: it names what it looks for.
+const OWN: &str = "units/checks/src/literals.rs";
+/// What a protocol needs (the format is in the file's header).
+const PROTOCOL: &str = include_str!("../protocol.tsv");
+
+const TEXT_SUFFIXES: &[&str] = &[
+    "css",
+    "container",
+    "html",
+    "js",
+    "json",
+    "jsonl",
+    "md",
+    "py",
+    "rb",
+    "rs",
+    "sb",
+    "sh",
+    "toml",
+    "tmpl",
+    "ts",
+    "tsx",
+    "txt",
+    "yaml",
+    "yml",
+];
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "py", "css", "html", "json", "toml", "md", "sh",
+];
+const SYNTHETIC_TLDS: &[&str] = &["example", "invalid", "test"];
+const DOMAIN_TLDS: &[&str] = &[
+    "ai", "biz", "cloud", "cn", "co", "com", "de", "fr", "io", "jp", "me", "net", "org", "rs",
+    "systems", "uk", "us", "xyz", "example", "invalid", "test",
+];
+const NON_OWNERS: &[&str] = &[
+    // The path of the JSON Schema dialect identifier that every `$schema` names.
+    "draft",
+    "api",
+    "assets",
+    "archive",
+    "archives",
+    "auth",
+    "blobs",
+    "code",
+    "coding",
+    "css2",
+    "docs",
+    "download",
+    "downloads",
+    "en",
+    "guide",
+    "latest",
+    "login",
+    "o",
+    "oauth",
+    "oauth2",
+    "organizations",
+    "orgs",
+    "questions",
+    "reference",
+    "releases",
+    "repos",
+    "repositories",
+    "strings",
+    "ubuntu",
+    "uploads",
+    "users",
+    "v1",
+    "v2",
+    "www",
+];
+const AUDITED_VALUES: &[&str] = &[
+    "@codex review",
+    "bridge@hgl-ai.invalid",
+    "builder@hgl-ai.invalid",
+    "chatgpt-codex-connector",
+    "hgl-lander",
+    "_hgl-bot",
+    "_hgl-build",
+    "_hgl-ai",
+    "io.github.hhenson.hgl-ai",
+    "hgl-compiler",
+    "hgl_core",
+    "hgl_spec",
+    "homebrew-hgraph",
+    "hgl-project",
+    "hgl_std",
+    "hgl-runtime",
+    "hgraph",
+    ".claude/skills",
+    ".codex/skills",
+    ".gemini/config/skills",
+    ".kimi-code/skills",
+    ".config/hgl-ai",
+    ".local/share/hgl-ai",
+    ".cache/hgl-ai",
+    ".config/gh",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".kimi-code",
+    ".gitconfig",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6-luna",
+    "gpt-6.1-terra",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "kimi-code/k3.1-pro",
+    "kimi-code/k3",
+    "kimi-code/kimi-for-coding",
+];
+
+struct Hit {
+    line: usize,
+    category: &'static str,
+    literal: String,
+}
+
+fn normalize(text: &str) -> String {
+    text.replace(r"\\", "\\")
+        .replace(r"\.", ".")
+        .replace(r"\/", "/")
+        .replace("[.]", ".")
+}
+
+fn placeholder_segment(value: &str) -> bool {
+    matches!(
+        value,
+        "example" | "examples" | "fixture" | "fixtures" | "name" | "user" | "username" | "service"
+    ) || value.starts_with(['$', '{', '<', '['])
+}
+
+fn synthetic(literal: &str) -> bool {
+    let lower = literal.to_lowercase();
+    let value = lower.trim_end_matches(['.', ',', ';', ':']);
+    if matches!(value, "~" | "~/") {
+        return true;
+    }
+    let path = value.replace('\\', "/");
+    if path.starts_with(['/', '~']) || re!(r"^[a-z]:/users/").is_match(&path) {
+        let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
+        return parts
+            .iter()
+            .any(|part| matches!(*part, "example" | "examples" | "fixture" | "fixtures"))
+            || match parts[..] {
+                ["home" | "users" | "library" | "~", name, ..] | ["var", "lib", name, ..] => {
+                    placeholder_segment(name)
+                }
+                [drive, "users", name, ..] if drive.ends_with(':') => placeholder_segment(name),
+                _ => false,
+            };
+    }
+    if value.contains(['$', '{', '}', '<', '>', '[', ']']) {
+        return true;
+    }
+    let host = value
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    matches!(host, "host" | "hostname" | "authority" | "server")
+        || ["example.com", "example.net", "example.org"]
+            .iter()
+            .any(|suffix| {
+                host == *suffix
+                    || host
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        || host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| SYNTHETIC_TLDS.contains(&tld))
+        || host
+            .split('.')
+            .any(|label| label == "example" || label.ends_with("-example"))
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| {
+            matches!(
+                ip.octets(),
+                [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _]
+            )
+        })
+}
+
+fn boundary(b: Option<u8>, set: &str) -> bool {
+    let Some(b) = b else {
+        return true;
+    };
+    !(set
+        .trim_start_matches("a-z")
+        .trim_start_matches("0-9")
+        .as_bytes()
+        .contains(&b)
+        || (set.contains("a-z") && b.is_ascii_alphabetic())
+        || (set.contains("0-9") && b.is_ascii_digit()))
+}
+
+struct Finder<'a> {
+    protocol: &'a BTreeSet<String>,
+    text: &'a str,
+    lines: Vec<usize>,
+    seen: BTreeSet<(String, usize, usize)>,
+    findings: Vec<Hit>,
+}
+
+impl Finder<'_> {
+    fn apply(&mut self, rule: Rule) {
+        let (regex, category, left, right, quoted) = rule.pattern();
+        let mut pos = 0;
+        while let Some(caps) = regex.captures_at(self.text, pos) {
+            let matched = caps.get(0).unwrap();
+            let bytes = self.text.as_bytes();
+            if !boundary(matched.start().checked_sub(1).map(|i| bytes[i]), left)
+                || !boundary(bytes.get(matched.end()).copied(), right)
+                || (quoted && bytes[matched.start()] != bytes[matched.end() - 1])
+            {
+                // A rejected match must not consume candidates that begin inside it.
+                pos = matched.start()
+                    + self.text[matched.start()..]
+                        .chars()
+                        .next()
+                        .unwrap()
+                        .len_utf8();
+                continue;
+            }
+            pos = matched.end();
+            let value = caps.get(if quoted { 2 } else { 1 }).unwrap();
+            let literal = value.as_str();
+            let lower = literal.to_ascii_lowercase();
+            let tld = lower
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .rsplit('.')
+                .next()
+                .unwrap_or("");
+            if (matches!(rule, Rule::Domain)
+                && (!DOMAIN_TLDS.contains(&tld) || SOURCE_EXTENSIONS.contains(&tld)))
+                || (matches!(rule, Rule::DomainSuffix) && !DOMAIN_TLDS.contains(&tld))
+                || (category == "owner"
+                    && (lower == "owner"
+                        || (matches!(rule, Rule::UrlOwner)
+                            && NON_OWNERS.contains(&lower.as_str()))))
+                || (category == "model" && matches!(lower.as_str(), "none" | "vendor-model"))
+                || (category == "repository" && !matches!(lower.as_str(), "hgl-ai" | "hgraph"))
+            {
+                continue;
+            }
+            let literal = literal.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+            let audited = AUDITED_VALUES
+                .iter()
+                .copied()
+                .find(|word| word.eq_ignore_ascii_case(literal));
+            let canonical = if let Some(audited) = audited {
+                audited.to_owned()
+            } else {
+                if literal.is_empty() || synthetic(literal) {
+                    continue;
+                }
+                match category {
+                    "authority" | "host" | "address" => literal.to_ascii_lowercase(),
+                    _ => literal.to_owned(),
+                }
+            };
+            // What a protocol needs is in the list of its own, and is no finding.
+            if self.protocol.contains(&canonical.to_ascii_lowercase()) {
+                continue;
+            }
+            if self
+                .seen
+                .insert((canonical.clone(), value.start(), value.end()))
+            {
+                self.findings.push(Hit {
+                    line: self
+                        .lines
+                        .partition_point(|&offset| offset < matched.start())
+                        + 1,
+                    category,
+                    literal: canonical,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Rule {
+    Url,
+    Domain,
+    DomainSuffix,
+    UrlOwner,
+    OwnerField,
+    SeatField,
+    ModelField,
+    BranchField,
+    RepoField,
+    SshAuthority,
+    Localhost,
+    Ip,
+    Home,
+    KnownOwner,
+    Seat,
+    QuotedRole,
+    KnownPort,
+    NamedPort,
+    Audited,
+}
+
+impl Rule {
+    fn pattern(
+        self,
+    ) -> (
+        &'static Regex,
+        &'static str,
+        &'static str,
+        &'static str,
+        bool,
+    ) {
+        use Rule::*;
+        match self {
+            Url => (
+                re!(r###"(?i)\b(?:https?|wss?|ssh|git|nats)://([^\s/<>\"'`\\]+)"###),
+                "authority",
+                "",
+                "",
+                false,
+            ),
+            Domain => (
+                re!(
+                    r###"(?i)((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})(?::[1-9][0-9]{0,4})?)"###
+                ),
+                "host",
+                "a-z0-9_.-",
+                "a-z0-9_-",
+                false,
+            ),
+            DomainSuffix => (
+                re!(r###"(?i)((?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})"###),
+                "host",
+                "a-z0-9_-",
+                "a-z0-9_-",
+                false,
+            ),
+            UrlOwner => (
+                re!(
+                    r###"(?i)\b(?:https?|ssh|git)://[^\s/<>\"'`\\]+/([a-z0-9][a-z0-9_-]{0,100})/[^\s<>\"'`]+"###
+                ),
+                "owner",
+                "",
+                "",
+                false,
+            ),
+            OwnerField => (
+                re!(
+                    r###"(?i)\b(?:default_)?(?:github_)?(?:code_)?owner\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9_-]{0,100})[\"']"###
+                ),
+                "owner",
+                "",
+                "",
+                false,
+            ),
+            SeatField => (
+                re!(
+                    r###"(?i)\b(?:seat|recipient|sender|controller|coordinator)(?:_seat)?\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9_-]{0,100})[\"']"###
+                ),
+                "seat",
+                "",
+                "",
+                false,
+            ),
+            ModelField => (
+                re!(
+                    r###"(?i)\bmodel\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9./_-]{0,100})[\"']"###
+                ),
+                "model",
+                "",
+                "",
+                false,
+            ),
+            BranchField => (
+                re!(
+                    r###"(?i)\bbranch_prefix\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([^\"']+)[\"']"###
+                ),
+                "branch",
+                "",
+                "",
+                false,
+            ),
+            RepoField => (
+                re!(
+                    r###"(?i)\b(?:repo|repository|wrapper|source_repo|landing_repo|receipt_carry_repo)\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z0-9][a-z0-9_.-]*)[\"']"###
+                ),
+                "repository",
+                "",
+                "",
+                false,
+            ),
+            SshAuthority => (
+                re!(r###"(?i)\b(?:git|ssh)@([a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?)"###),
+                "authority",
+                "",
+                "",
+                false,
+            ),
+            Localhost => (
+                re!(r###"(?i)(localhost(?::[1-9][0-9]{0,4})?)"###),
+                "host",
+                "a-z0-9_.-",
+                "a-z0-9_-",
+                false,
+            ),
+            Ip => (
+                re!(r###"((?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[1-9][0-9]{0,4})?)"###),
+                "address",
+                "a-z0-9_.-",
+                "a-z0-9_.-",
+                false,
+            ),
+            Home => (
+                re!(
+                    r###"(?i)((?:~|/(?:home|Users)/[^\s/<>\"'`:\[]+|/root|/(?:var/lib|Library)/[^\s/<>\"'`:\[]+|[a-z]:\\Users\\[^\s\\<>\"'`\[]+)(?:[/\\][^\s<>\"'`:\[]*)?)"###
+                ),
+                "home",
+                "a-z0-9_.-",
+                "",
+                false,
+            ),
+            KnownOwner => (
+                re!(r###"(?i)(hhenson)"###),
+                "owner",
+                "a-z0-9_-",
+                "a-z0-9_-",
+                false,
+            ),
+            Seat => (
+                re!(r###"(?i)([\"'`])((?:linux|mac|win)[0-9]+|[wr][0-9]+)["'`]"###),
+                "seat",
+                "",
+                "",
+                true,
+            ),
+            QuotedRole => (
+                re!(r###"(?i)([\"'`])(controller|triage|architect|coord)["'`]"###),
+                "seat",
+                "",
+                "",
+                true,
+            ),
+            KnownPort => (
+                re!(r###":(22|443|3128|4222|4223|8443)"###),
+                "port",
+                "0-9",
+                "0-9",
+                false,
+            ),
+            NamedPort => (
+                re!(
+                    r###"(?i)\b[a-z_]*(?:port|listen|endpoint)[a-z_]*\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']?([1-9][0-9]{1,4})"###
+                ),
+                "port",
+                "",
+                "0-9.",
+                false,
+            ),
+            Audited => (audited_pattern(), "audited", "a-z0-9_-", "a-z0-9_-", false),
+        }
+    }
+}
+
+fn audited_pattern() -> &'static Regex {
+    static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        let mut values = AUDITED_VALUES.to_vec();
+        values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        let alternatives = values
+            .into_iter()
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join("|");
+        Regex::new(&format!("(?i)({alternatives})")).expect("escaped literals form a regex")
+    });
+    &PATTERN
+}
+
+/// The literals that a protocol needs, lower case, from the rows of `protocol.tsv`: a
+/// literal and its reason, with a tab between them. A row without a reason is refused.
+pub fn protocol_list(text: &str) -> Result<BTreeSet<String>> {
+    let mut list = BTreeSet::new();
+    for (i, row) in text.lines().enumerate() {
+        if row.trim().is_empty() || row.starts_with('#') {
+            continue;
+        }
+        let source = format!("protocol.tsv:{}", i + 1);
+        let fields: Vec<_> = row.split('\t').collect();
+        let [literal, reason] = fields[..] else {
+            bail!("{source}: expected a literal and a reason");
+        };
+        if literal.is_empty() || reason.trim().is_empty() {
+            bail!("{source}: empty literal or reason");
+        }
+        if !list.insert(literal.to_ascii_lowercase()) {
+            bail!("{source}: {literal} is listed twice");
+        }
+    }
+    Ok(list)
+}
+
+fn findings(text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
+    use Rule::*;
+    let mut scan = Finder {
+        protocol,
+        text,
+        lines: text.match_indices('\n').map(|(i, _)| i).collect(),
+        seen: BTreeSet::new(),
+        findings: Vec::new(),
+    };
+    scan.apply(Url);
+    for rule in [
+        Domain,
+        DomainSuffix,
+        UrlOwner,
+        OwnerField,
+        SeatField,
+        ModelField,
+        BranchField,
+        RepoField,
+        SshAuthority,
+        Localhost,
+        Ip,
+        Home,
+        KnownOwner,
+        Seat,
+        QuotedRole,
+        KnownPort,
+        NamedPort,
+        Audited,
+    ] {
+        scan.apply(rule);
+    }
+    scan.findings
+}
+
+/// Whether the rule reads a file: one of the three v3 directories, as text, outside test
+/// and example trees (v2's `selected`, narrowed).
+pub fn selected(path: &str) -> bool {
+    if !V3_DIRS.iter().any(|dir| path.starts_with(dir)) || path == OWN {
+        return false;
+    }
+    // A contract's examples are `<id>.examples`: v2 left out a directory named `examples`.
+    if path.split('/').any(|part| {
+        matches!(
+            part,
+            "tests" | "test" | "fixtures" | "fixture" | "examples" | "example"
+        ) || part.ends_with(".examples")
+    }) {
+        return false;
+    }
+    let name = path.rsplit('/').next().unwrap_or("");
+    if matches!(name, "tests.rs" | "test.rs" | "live_tests.rs")
+        || name.contains(".test.")
+        || name.ends_with("_test.rs")
+        || name.starts_with("test_")
+        || name.starts_with("test-")
+    {
+        return false;
+    }
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| TEXT_SUFFIXES.contains(&ext))
+        || name.starts_with("Containerfile")
+}
+
+/// The findings of one file's text; a Rust file's test code is masked first.
+fn file_findings(path: &str, text: &str, protocol: &BTreeSet<String>) -> Vec<Hit> {
+    if text.contains('\0') {
+        return Vec::new();
+    }
+    let text = if path.ends_with(".rs") {
+        normalize(&mask_rust_tests(text))
+    } else {
+        normalize(text)
+    };
+    let mut hits = findings(&text, protocol);
+    // The `repo` of a recipe.toml and a tests.toml is this repository's name
+    // (file.builder.recipe.v1 requires it): in those two files alone.
+    if matches!(path.rsplit('/').next(), Some("recipe.toml" | "tests.toml")) {
+        hits.retain(|hit| {
+            !(hit.category == "repository" && hit.literal.eq_ignore_ascii_case("hgl-ai"))
+        });
+    }
+    hits
+}
+
+pub fn run(ctx: &Ctx) -> Result<Done> {
+    let options = Options::parse(ctx, false)?;
+    check(&Input::read(ctx, &options, false)?)?.finish()
+}
+
+/// The deployment literals in the head's files of the three v3 directories.
+pub fn check(input: &Input) -> Result<Report> {
+    let protocol = protocol_list(PROTOCOL).context("the protocol list")?;
+    let mut report = Report::new("literals");
+    let mut checked = 0;
+    for path in input.head.paths()? {
+        if !selected(&path) {
+            continue;
+        }
+        let Some(text) = input.head.read(&path)? else {
+            continue;
+        };
+        checked += 1;
+        for hit in file_findings(&path, &text, &protocol) {
+            report.push(
+                Finding::new(RULE, &path, format!("{} {}", hit.category, hit.literal)).at(hit.line),
+            );
+        }
+    }
+    report.set("checked", checked.into());
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Mem;
+
+    fn input(files: &[(&str, &str)]) -> Input {
+        Input {
+            head: Box::new(Mem::new(files.iter().copied())),
+            base: None,
+            git: None,
+        }
+    }
+
+    /// `file:line category literal` for each finding of the tree.
+    fn found(files: &[(&str, &str)]) -> Vec<String> {
+        let report = check(&input(files)).unwrap();
+        report
+            .findings()
+            .iter()
+            .map(|f| format!("{}:{} {}", f.file, f.line.unwrap(), f.message))
+            .collect()
+    }
+
+    fn has(found: &[String], fragment: &str) -> bool {
+        found.iter().any(|f| f.contains(fragment))
+    }
+
+    #[test]
+    fn rejects_new_classified_literals_and_names_each_occurrence() {
+        let found = found(&[(
+            "units/demo/runtime.toml",
+            r#"
+base = "nats://primary.corp.net:4222"
+peer = "PRIMARY.CORP.NET:4222"
+owner = "new-owner"
+recipient = "runner"
+model = "vendor/custom"
+branch_prefix = "vendor/"
+path = "/Users/realuser/state"
+address = "10.47.11.24"
+port = 9444
+host = "git@remote.company.io"
+"#,
+        )]);
+        for want in [
+            "units/demo/runtime.toml:2 authority primary.corp.net:4222",
+            "units/demo/runtime.toml:3 host primary.corp.net:4222",
+            "owner new-owner",
+            "seat runner",
+            "model vendor/custom",
+            "branch vendor/",
+            "home /Users/realuser/state",
+            "address 10.47.11.24",
+            "port 9444",
+            "remote.company.io",
+        ] {
+            assert!(has(&found, want), "{want}: {found:#?}");
+        }
+    }
+
+    #[test]
+    fn scopes_out_test_fixtures_but_reads_source_embeds_and_real_homes() {
+        let found = found(&[
+            ("units/demo/examples/config.toml", "owner = 'new-owner'\n"),
+            (
+                "units/demo/src/lib.rs",
+                r###"
+#[cfg(all(unix, test))]
+fn test() {
+    let fake = r#"nats://test.corp.net #[ ] }"#;
+}
+const PROD: &str = r#"https://runtime.corp.net"#;
+const SYNTHETIC: &str = "https://demo.example.net 192.0.2.55 /Users/example/cache";
+const REAL: &str = "/Users/actual/${project}/cache";
+const WINDOWS: &str = "C:\\Users\\actual\\project";
+"###,
+            ),
+        ]);
+        for want in [
+            "runtime.corp.net",
+            "/Users/actual/${project}/cache",
+            "C:\\Users\\actual\\project",
+        ] {
+            assert!(has(&found, want), "{want}: {found:#?}");
+        }
+        for skipped in [
+            "new-owner",
+            "test.corp.net",
+            "192.0.2.55",
+            "demo.example.net",
+            "/Users/example/cache",
+        ] {
+            assert!(!has(&found, skipped), "{skipped}: {found:#?}");
+        }
+    }
+
+    #[test]
+    fn production_scripts_and_audited_names_are_still_read() {
+        let found = found(&[
+            ("units/demo/ci/runner.sh", "repo='hgraph'\n"),
+            ("units/demo/build.py", "owner = 'new-owner'\n"),
+        ]);
+        assert!(
+            has(&found, "units/demo/ci/runner.sh:1 repository hgraph"),
+            "{found:#?}"
+        );
+        assert!(
+            has(&found, "units/demo/build.py:1 owner new-owner"),
+            "{found:#?}"
+        );
+    }
+
+    /// v2 left the three v3 directories to this rule; now they are all it reads.
+    #[test]
+    fn reads_the_three_v3_directories_and_nothing_else() {
+        let source = "const HUB: &str = \"nats://runtime.corp.net\";\n";
+        let files: Vec<(&str, &str)> = [
+            "units/demo/src/main.rs",
+            "kit/src/lib.rs",
+            "contracts/demo/README.md",
+            "crates/demo/src/lib.rs",
+            "unitsx/src/lib.rs",
+            "docs/design.md",
+        ]
+        .into_iter()
+        .map(|path| (path, source))
+        .collect();
+        let found = found(&files);
+        assert_eq!(found.len(), 3, "{found:#?}");
+        for v3 in ["units/", "kit/", "contracts/"] {
+            assert!(found.iter().any(|f| f.starts_with(v3)), "{v3}: {found:#?}");
+        }
+        assert!(
+            !found.iter().any(|f| f.starts_with("crates/")
+                || f.starts_with("unitsx/")
+                || f.starts_with("docs/")),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn a_clean_tree_passes_and_an_owner_literal_fails_it() {
+        let clean = [
+            ("units/demo/src/lib.rs", "fn worker() {}"),
+            ("units/demo/runtime.toml", "enabled = true"),
+        ];
+        let report = check(&input(&clean)).unwrap();
+        assert!(report.findings().is_empty());
+        let mut dirty = clean.to_vec();
+        dirty[1].1 = "owner = 'new-owner'";
+        let report = check(&input(&dirty)).unwrap();
+        assert_eq!(report.findings().len(), 1);
+        assert!(report.finish().is_err());
+    }
+
+    #[test]
+    fn leaves_out_tests_examples_the_rules_own_text_and_binary_files() {
+        let host = "const HUB: &str = \"nats://runtime.corp.net\";\n";
+        let found = found(&[
+            ("units/demo/tests/hub.rs", host),
+            ("units/demo/src/hub_test.rs", host),
+            ("units/demo/src/test_hub.rs", host),
+            ("kit/tests/fixtures/a.toml", "owner = 'new-owner'\n"),
+            (
+                "contracts/demo/a.v1.examples/ok/one.json",
+                "{\"owner\": \"new-owner\"}\n",
+            ),
+            (OWN, host),
+            ("units/demo/blob.json", "nats://runtime.corp.net\0"),
+            (
+                "units/demo/Cargo.lock",
+                "source = \"https://runtime.corp.net\"\n",
+            ),
+        ]);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn a_protocol_literal_is_no_finding_whatever_its_case() {
+        let found = found(&[(
+            "units/demo/src/lib.rs",
+            "const A: &str = \"http://LOCALHOST/\";\nconst B: &str = \".claude/skills\";\nconst C: &str = \"https://json-schema.org/draft/2020-12/schema\";\n",
+        )]);
+        assert!(found.is_empty(), "{found:#?}");
+        let found = found_one("const A: &str = \"https://build01.corp.com/\";\n");
+        assert!(has(&found, "build01.corp.com"), "{found:#?}");
+    }
+
+    #[test]
+    fn what_holds_in_one_kind_of_file_is_not_global() {
+        // The repo of a recipe.toml and a tests.toml is the repository's own name there...
+        for file in ["recipe.toml", "tests.toml"] {
+            let path = format!("units/demo/{file}");
+            let found = found(&[(path.as_str(), "repo = \"hgl-ai\"\nunit = \"demo\"\n")]);
+            assert!(found.is_empty(), "{file}: {found:#?}");
+        }
+        // ...and nowhere else: not in source, and not as another field.
+        let in_source = found_one("const REPO: &str = \"hgl-ai\";\nlet repo = \"hgl-ai\";\n");
+        assert!(has(&in_source, "hgl-ai"), "{in_source:#?}");
+        let in_unit = found(&[("units/demo/unit.toml", "repo = \"hgl-ai\"\n")]);
+        assert!(has(&in_unit, "hgl-ai"), "{in_unit:#?}");
+        // The dialect's path is no owner of a URL; an owner field that says it is one.
+        assert!(
+            found_one("owner = \"draft\"\n")
+                .iter()
+                .any(|f| f.contains("draft"))
+        );
+        // A GraphQL alias of v2 is a seat here, as any role id is.
+        assert!(has(&found_one("let seat = \"r1\";\n"), "r1"));
+    }
+
+    fn found_one(text: &str) -> Vec<String> {
+        found(&[("units/demo/src/lib.rs", text)])
+    }
+
+    #[test]
+    fn the_protocol_list_has_a_reason_for_each_literal() {
+        let list = protocol_list(PROTOCOL).unwrap();
+        assert!(list.contains("localhost") && list.contains(".claude/skills"));
+        assert!(
+            protocol_list("# a\nname\ta reason\n")
+                .unwrap()
+                .contains("name")
+        );
+        for bad in [
+            "name\n",
+            "name\t\n",
+            "\treason\n",
+            "a\tb\tc\n",
+            "Name\tr\nname\tr\n",
+        ] {
+            assert!(protocol_list(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_result_counts_the_files_it_read() {
+        let report = check(&input(&[
+            ("units/demo/src/lib.rs", ""),
+            ("units/demo/Cargo.lock", ""),
+            ("README.md", ""),
+        ]))
+        .unwrap();
+        let done = report.finish().unwrap();
+        assert_eq!(done.value["checked"], 1);
+    }
+}

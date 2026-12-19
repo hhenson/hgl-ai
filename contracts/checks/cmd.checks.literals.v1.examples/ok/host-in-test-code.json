@@ -1,0 +1,15 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "pub fn id() {}\n#[cfg(test)]\nmod tests {\n    const HOST: &str = \"https://build01.corp.com/x\";\n}\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": []
+  }
+}

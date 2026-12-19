@@ -1,0 +1,9 @@
+{
+  "args": [
+    "change",
+    "--no-such-option"
+  ],
+  "request": {
+    "tree": {}
+  }
+}

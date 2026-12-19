@@ -1,0 +1,37 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "kit/Cargo.toml": "b",
+      "kit/Cargo.lock": "b",
+      "kit/src/lib.rs": "b",
+      "units/tree/Cargo.lock": "b",
+      "units/cap/Cargo.lock": "b",
+      "units/checks/Cargo.toml": "[package]"
+    },
+    "base": {
+      "kit/Cargo.toml": "a",
+      "kit/Cargo.lock": "a",
+      "kit/src/lib.rs": "a",
+      "units/tree/Cargo.lock": "a",
+      "units/cap/Cargo.lock": "a",
+      "units/checks/Cargo.toml": "[package]"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "one-area"
+    ],
+    "files": [
+      "units/cap/Cargo.lock"
+    ],
+    "areas": [
+      "kit",
+      "units/cap",
+      "units/tree"
+    ]
+  }
+}

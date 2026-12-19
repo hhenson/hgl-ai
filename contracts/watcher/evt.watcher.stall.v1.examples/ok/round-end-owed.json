@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "watch-3",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "kind": "round_end_owed",
+    "worker": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "binding": 1,
+    "host": "host-b",
+    "turn": "turn-2448-7",
+    "since": "20261219T150000Z",
+    "limit": {
+      "name": "round_end_owed",
+      "seconds": 1200
+    }
+  }
+}

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.usage.account.<id>: v2's UsageRecord (crates/proto/src/usage.rs), key HGL_USAGE/<runtime>.<account>; the id is that key.",
+  "description": "doc.usage.account.<id>: v2's UsageRecord (crates/proto/src/usage.rs), key HGL_USAGE/<runtime>.<account>; the id is that key. Added (#2445, decision 15; hgl-ai#2448): `login` and `user`: the account is one login, with its host and the user there.",
   "properties": {
     "runtime": {
       "type": "string",
@@ -31,7 +31,7 @@
     "host": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate). The account's host (usage card), the host of its login."
     },
     "plan": {
       "type": "string",
@@ -245,6 +245,16 @@
       "type": "integer",
       "minimum": 1,
       "description": "Added (page 3: a unit that keeps the latest of something keeps the place of the message it came from): the fold's checkpoint, the place of the last reading or rewrite folded into this document. A message at or before it is not folded again, so a reading given again later is told from a newer one by place, not by a sender's time. A held window's source is its own operator.windows place; the other buckets are from the last reading folded."
+    },
+    "login": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Added (usage card; decision 15): the account, one login, by its name in the host's set-up and its row in doc.rules accounts, as evt.bridge.account `login`. Every login is an account of its own, with its own figures, also where two logins are of one runtime under one user of a host."
+    },
+    "user": {
+      "type": "string",
+      "pattern": "^[a-z_][a-z0-9_-]{0,31}$",
+      "description": "Added (usage card; decision 15): the user of `host` that the login is under, as evt.bridge.account `user`."
     }
   },
   "required": [

@@ -171,6 +171,10 @@ impl Replacement<'_> {
         let Some(tree) = candidates.landing_tree(self.repo, &c.head).await? else {
             return Ok(false);
         };
+        // A release cut passes alone only with the nightly's steps (hgl-ai#2441).
+        let cut = candidates
+            .cut(self.bus, self.repo, &c.head, self.recipe)
+            .await?;
         for name in &self.names {
             let want = Want {
                 forge: None,
@@ -183,8 +187,10 @@ impl Replacement<'_> {
             };
             // Honor the exact gate key (also legacy and shared dispatches)
             // before trying reuse. Admission always needs a recorded tree.
-            let state =
-                Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &want)).await?;
+            let state = crate::gate::release::judge(
+                Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &want)).await?,
+                &cut,
+            );
             if matches!(state, VerdictState::Fail(_)) {
                 return Ok(false);
             }
@@ -198,7 +204,9 @@ impl Replacement<'_> {
                 continue;
             }
             // A legacy pass without a tree cannot mask a separate proof.
-            if reuse(&tree_verdicts(self.bus, &want, false).await?, &tree).is_none() {
+            let mut found = tree_verdicts(self.bus, &want, false).await?;
+            crate::builds::passes_held(&mut found, &cut);
+            if reuse(&found, &tree).is_none() {
                 return Ok(false);
             }
         }

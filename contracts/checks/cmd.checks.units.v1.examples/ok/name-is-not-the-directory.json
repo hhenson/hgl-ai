@@ -1,0 +1,31 @@
+{
+  "args": [
+    "units"
+  ],
+  "request": {
+    "tree": {
+      "Cargo.lock": "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https:\u002f\u002fgithub\u002ecom\u002frust-lang\u002fcrates\u002eio-index\"\n\n[[package]]\nname = \"anyhow\"\nversion = \"1.0.1\"\nsource = \"registry+https:\u002f\u002fgithub\u002ecom\u002frust-lang\u002fcrates\u002eio-index\"\n",
+      "contracts/tree/evt.tree.changed.v1.schema.json": "{}",
+      "contracts/cap/evt.cap.limited.v1.schema.json": "{}",
+      "units/tree/unit.toml": "name = \"trees\"\njob = \"x\"\nplatforms = [\"linux-x86_64\"]\nprovides = [\"evt.tree.changed.v1\"]\n",
+      "units/tree/recipe.toml": "repo = \"demo\"\nunit = \"tree\"\n\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n",
+      "units/tree/tests.toml": "repo = \"demo\"\nunit = \"tree\"\n\n[[step]]\nname = \"unit\"\nrun = \"tests/unit --format=json\"\n",
+      "units/tree/Cargo.toml": "[package]\nname = \"tree\"\n",
+      "units/tree/Cargo.lock": "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https:\u002f\u002fgithub\u002ecom\u002frust-lang\u002fcrates\u002eio-index\"\n",
+      "units/cap/unit.toml": "name = \"cap\"\njob = \"Does cap.\"\nplatforms = [\"linux-x86_64\", \"macos-arm64\"]\nprovides = [\"evt.cap.limited.v1\"]\nconsumes = [\"evt.tree.changed.v1\"]\n",
+      "units/cap/recipe.toml": "repo = \"demo\"\nunit = \"cap\"\n\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt --check\"\n",
+      "units/cap/tests.toml": "repo = \"demo\"\nunit = \"cap\"\n\n[[step]]\nname = \"unit\"\nrun = \"tests/unit --format=json\"\n",
+      "units/cap/Cargo.toml": "[package]\nname = \"cap\"\n",
+      "units/cap/Cargo.lock": "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.200\"\nsource = \"registry+https:\u002f\u002fgithub\u002ecom\u002frust-lang\u002fcrates\u002eio-index\"\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "unit-toml"
+    ],
+    "files": [
+      "units/tree/unit.toml"
+    ]
+  }
+}

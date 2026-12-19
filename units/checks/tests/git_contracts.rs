@@ -1,0 +1,183 @@
+//! The contracts command in git fixtures (integration tier): the base is a commit, the
+//! change is read with git's own diff. v2's `validates_move_and_split_origins_for_tier_three`
+//! (crates/ci/tests/structure.rs), adapted: a moved file is a gone file and a new one.
+
+mod support;
+
+use support::{Fixture, assert_output};
+
+const ID: &str = "contracts/demo/evt.demo.done.v1";
+
+fn schema(extra: &str) -> String {
+    format!(
+        r#"{{"type":"object","required":["id"],"properties":{{"id":{{"type":"string"}}{extra}}}}}"#
+    )
+}
+
+/// A `main` with one contract, and a branch from it.
+fn repo() -> Fixture {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(&format!("{ID}.schema.json"), &schema(""));
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo
+}
+
+/// New files are staged first: the checkout is git's tracked files.
+fn run(repo: &Fixture, code: i32, fragments: &[&str]) {
+    repo.stage();
+    assert_output(
+        repo.check("contracts", &["--base", "main"]),
+        code,
+        fragments,
+    );
+}
+
+#[test]
+fn a_change_that_only_grows_passes_and_a_loss_is_refused() {
+    let repo = repo();
+    run(&repo, 0, &["contracts: pass"]);
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &schema(r#","note":{"type":"string"}"#),
+    );
+    run(&repo, 3, &["no-example"]);
+    repo.write(
+        &format!("{ID}.examples/ok/two.json"),
+        r#"{"id":"a","note":"x"}"#,
+    );
+    run(&repo, 0, &["contracts: pass"]);
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &schema("").replace(r#""id":{"type":"string"}"#, ""),
+    );
+    run(&repo, 3, &["field-removed"]);
+}
+
+#[test]
+fn an_example_that_is_edited_or_moved_is_refused() {
+    let repo = repo();
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"b"}"#);
+    run(&repo, 3, &["example-changed"]);
+    repo.git(&["checkout", "--", "."]);
+    repo.stage();
+    repo.git(&[
+        "mv",
+        &format!("{ID}.examples/ok/one.json"),
+        &format!("{ID}.examples/ok/renamed.json"),
+    ]);
+    run(&repo, 3, &["example-changed"]);
+}
+
+#[test]
+fn a_major_version_goes_only_when_no_unit_names_it() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(&format!("{ID}.schema.json"), &schema(""));
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    repo.write(
+        "units/tree/unit.toml",
+        "name = \"tree\"\njob = \"x\"\nplatforms = []\nconsumes = [\"evt.demo.done.v1\"]\n",
+    );
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.git(&["rm", "-rq", "contracts/demo"]);
+    run(&repo, 3, &["version-in-use"]);
+    repo.write(
+        "units/tree/unit.toml",
+        "name = \"tree\"\njob = \"x\"\nplatforms = []\n",
+    );
+    run(&repo, 0, &["contracts: pass"]);
+}
+
+#[test]
+fn a_file_that_is_not_json_is_found_without_a_base() {
+    let repo = repo();
+    repo.write(&format!("{ID}.examples/bad/two.json"), "{");
+    repo.stage();
+    assert_output(repo.check("contracts", &[]), 3, &["not-json"]);
+}
+
+/// A contract that is deleted while a kept one takes its place at the kept path: whatever
+/// git shows for it (a rename onto the path, a change), the kept schema and example are
+/// still compared with the base's, content for content.
+#[test]
+fn a_kept_file_that_takes_the_place_of_a_deleted_one_is_still_compared() {
+    let repo = Fixture::new();
+    repo.init();
+    let old = "contracts/demo/evt.demo.old.v1";
+    let wide = r#"{"type":"object","required":["id"],"properties":{"id":{"type":"string"},"n":{"type":"integer"},"m":{"type":"integer"}}}"#;
+    repo.write(&format!("{old}.schema.json"), wide);
+    repo.write(&format!("{old}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    repo.write(&format!("{old}.examples/bad/one.json"), "{}");
+    repo.write(&format!("{ID}.schema.json"), wide);
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"b"}"#);
+    repo.write(&format!("{ID}.examples/bad/one.json"), "{}");
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    // The old contract goes (no unit names it); the kept one loses a field and its example
+    // is changed to what the deleted one had.
+    for file in ["schema", "examples/ok/one", "examples/bad/one"] {
+        let name = if file == "schema" {
+            format!("{old}.schema.json")
+        } else {
+            format!("{old}.{file}.json")
+        };
+        std::fs::remove_file(repo.root().join(name)).unwrap();
+    }
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &wide.replace(r#","m":{"type":"integer"}"#, ""),
+    );
+    repo.write(&format!("{ID}.examples/ok/one.json"), r#"{"id":"a"}"#);
+    run(&repo, 3, &["field-removed", "example-changed"]);
+}
+
+/// A base blob that git lists and cannot read is no absence: the check could not judge.
+#[test]
+fn an_unreadable_base_blob_is_no_pass() {
+    let repo = repo();
+    let blob = {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &format!("main:{ID}.schema.json")])
+            .current_dir(repo.root())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &schema(r#","note":{"type":"string"}"#),
+    );
+    repo.stage();
+    let object = repo
+        .root()
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    std::fs::remove_file(&object).unwrap();
+    assert_output(
+        repo.check("contracts", &["--base", "main"]),
+        1,
+        &["cat-file"],
+    );
+}
+
+/// A schema that becomes a link is a change, not the text it points to.
+#[cfg(unix)]
+#[test]
+fn a_schema_replaced_by_a_link_to_the_same_text_is_refused() {
+    let repo = repo();
+    let path = format!("{ID}.schema.json");
+    repo.write("elsewhere.json", &schema(""));
+    std::fs::remove_file(repo.root().join(&path)).unwrap();
+    std::os::unix::fs::symlink(repo.root().join("elsewhere.json"), repo.root().join(&path))
+        .unwrap();
+    repo.stage();
+    let out = repo.check("contracts", &["--base", "main"]);
+    assert_ne!(out.status.code(), Some(0), "{out:?}");
+}

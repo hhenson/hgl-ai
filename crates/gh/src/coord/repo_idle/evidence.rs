@@ -43,15 +43,34 @@ impl Fleet {
         snapshot: &hgl_ai_proto::capacity::Snapshot,
         work: &crate::cap::Work,
     ) -> Seats {
+        self.seats_with(s, Some(repo), |seat| {
+            worker::round_limit(s, seat, snapshot, work)
+        })
+    }
+
+    /// `seats` with the held-task decision supplied: `limit` names why a seat holds
+    /// work, or `None`. A seat with a turn or held work is recorded in `busy`, never
+    /// in `skipped`, so the intake report is unchanged. With no `repo`, no
+    /// repository narrows the seats (`fleet.intake_seats`).
+    pub fn seats_with(
+        &self,
+        s: &Settings,
+        repo: Option<&str>,
+        limit: impl Fn(&Seat) -> Option<String>,
+    ) -> Seats {
         let mut seats = Seats::default();
         let pool = &s.implementor_pool;
         for h in &self.hosts {
             for r in &h.seats {
-                if r.role != Role::Implementor
-                    || pool.exclude.contains(&r.seat)
-                    || r.turn.is_some()
-                    || worker::round_limit(s, &r.seat, snapshot, work).is_some()
-                {
+                if r.role != Role::Implementor || pool.exclude.contains(&r.seat) {
+                    continue;
+                }
+                if r.turn.is_some() {
+                    seats.busy.insert(r.seat.clone(), "live turn".into());
+                    continue;
+                }
+                if let Some(why) = limit(&r.seat) {
+                    seats.busy.insert(r.seat.clone(), why);
                     continue;
                 }
                 let reason = if let Some(hold) = self.holds.holding(&h.host, &r.seat, &s.controller)
@@ -63,10 +82,10 @@ impl Fleet {
                     Some("outside the enabled implementor pool".into())
                 } else if let Some(why) = self.rotation.get(&r.seat) {
                     Some(why.clone())
-                } else if s
-                    .intake_seats
-                    .get(repo)
-                    .is_some_and(|allowed| !allowed.contains(&r.seat))
+                } else if let Some(repo) = repo
+                    && s.intake_seats
+                        .get(repo)
+                        .is_some_and(|allowed| !allowed.contains(&r.seat))
                 {
                     Some(format!("ineligible for {repo}"))
                 } else if let Err(reason) = worker::live_implementor(&r.seat, pool, &self.hosts) {
@@ -103,6 +122,17 @@ impl Fleet {
 pub(super) struct Seats {
     pub free: BTreeMap<Seat, Family>,
     skipped: BTreeMap<Seat, String>,
+    /// A live turn or held work, with the reason. Not part of the intake report.
+    pub busy: BTreeMap<Seat, String>,
+}
+
+impl Seats {
+    /// Seats that are not free, with why: a turn or held work first, then the rest.
+    pub fn not_free(&self) -> BTreeMap<&Seat, &str> {
+        let skipped = self.skipped.iter().map(|(s, w)| (s, w.as_str()));
+        let busy = self.busy.iter().map(|(s, w)| (s, w.as_str()));
+        skipped.chain(busy).collect()
+    }
 }
 
 pub(super) async fn report(

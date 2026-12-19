@@ -1,0 +1,18 @@
+{
+  "args": [
+    "contracts"
+  ],
+  "request": {
+    "tree": {
+      "contracts/demo/evt.demo.done.v1.schema.json": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"},\"n\":{\"type\":\"integer\",\"minimum\":0}}}",
+      "contracts/demo/evt.demo.done.v1.examples/ok/one.json": "{\"id\":\"abc\"}",
+      "contracts/demo/evt.demo.done.v1.examples/bad/one.json": "{\"n\":1}"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": [],
+    "compared": false
+  }
+}

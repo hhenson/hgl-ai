@@ -494,11 +494,17 @@ fn the_checks_unit_takes_over_the_change_and_lock_rules() {
     let checks = "cargo run --quiet --locked --manifest-path units/checks/Cargo.toml --";
     let change = format!(".: {checks} change --base {}\n", base.trim());
     let units = format!(".: {checks} units\n");
+    // hgl-ai#2389, #2438: the unit's other rules run beside the change and lock rules.
+    let contracts_against_base = format!(".: {checks} contracts --base {}\n", base.trim());
+    let contracts = format!(".: {checks} contracts\n");
+    let literals = format!(".: {checks} literals\n");
     assert_eq!(
         gate.log(),
         [
             change.clone(),
+            contracts_against_base,
             units.clone(),
+            literals.clone(),
             gated("units/cap"),
             gated("units/checks"),
             gated("units/tree"),
@@ -515,7 +521,11 @@ fn the_checks_unit_takes_over_the_change_and_lock_rules() {
     ] {
         let (stdout, _) = assert_output(gate.run(args), 0, &["units/checks: units"]);
         assert!(!stdout.contains("lock files"), "{args:?}: {stdout}");
-        assert_eq!(gate.log(), [units.clone(), gates].concat(), "{args:?}");
+        assert_eq!(
+            gate.log(),
+            [contracts.clone(), units.clone(), literals.clone(), gates].concat(),
+            "{args:?}"
+        );
     }
     // A refused change builds nothing, as with the script's own change rule.
     gate.stub("cargo", "case \"$*\" in *' change '*) exit 1;; esac");

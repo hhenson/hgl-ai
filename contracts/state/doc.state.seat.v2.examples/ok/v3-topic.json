@@ -1,0 +1,22 @@
+{
+  "parts": {
+    "kind": "topic",
+    "name": "architect",
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "role": "architect",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "claude-opus-5-5",
+  "host": "host-a",
+  "state": "busy",
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "folded": {
+    "place": 120804,
+    "id": "bridge-turn-architect-2448"
+  }
+}

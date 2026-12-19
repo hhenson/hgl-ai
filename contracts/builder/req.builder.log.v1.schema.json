@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.builder.log: a byte range of a build's log. An artifact is `req.builder.artifact`. From v2's log `Request` (crates/build/src/log.rs: `request`, `serve`, `read`, `parse_response`). Left out: `reply` (the envelope's). The reply is `done` with v2's `Response` as its value, `{\"data\": \"<base64>\"}`, at most 64 KiB decoded, or `refused` with v2's `error` text as the reason.",
+  "description": "req.builder.log: a byte range of a build's log. An artifact is `req.builder.artifact`. From v2's log `Request` (crates/build/src/log.rs: `request`, `serve`, `read`, `parse_response`). Left out: `reply` (the envelope's). The reply is `done` with v2's `Response` as its value, `{\"data\": \"<base64>\"}`, at most 64 KiB decoded, or `refused` with v2's `error` text as the reason. The value of `done` is build-log.v1: added (#2445, hgl-ai#2448), a log that went with its task says so (`gone`), with the task, and holds no bytes.",
   "type": "object",
   "properties": {
     "id": {

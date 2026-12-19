@@ -1,0 +1,6 @@
+name = "checks"
+job = "Checks the repository's own rules, by tool: the change, the contracts, the units and the deployment literals."
+platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
+provides = ["cmd.checks.change.v1", "cmd.checks.contracts.v1", "cmd.checks.units.v1", "cmd.checks.literals.v1"]
+consumes = []
+commands = ["checks"]

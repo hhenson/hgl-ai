@@ -1,0 +1,281 @@
+//! The Claude Code half of the adaptor: what only this vendor's CLI does.
+//!
+//! The variable, the inherited credentials that a run drops and the sign-in commands are
+//! the claude arm of v2's `crates/config/src/login.rs` (`variable`,
+//! `overriding_credentials`, `sign_in`; PR #2456).
+
+pub mod auth;
+pub mod capture;
+pub mod command;
+pub mod login;
+pub mod parser;
+pub mod run;
+pub mod session;
+pub mod usage;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::shared::login::Logins;
+use crate::shared::proc::Limits;
+
+/// The runtime, as the contracts name it.
+pub const RUNTIME: &str = "claude";
+/// The unit, and its table of the host file.
+pub const UNIT: &str = "seat-claude";
+/// The variable naming the CLI's login directory (v2 `login::variable`).
+pub const VARIABLE: &str = "CLAUDE_CONFIG_DIR";
+
+/// Inherited variables that would override a login directory: a run drops them
+/// (v2 `login::overriding_credentials`). [`crate::shared::proc::allows`] holds them out.
+pub const OVERRIDING_CREDENTIALS: [&str; 3] = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+];
+
+/// Whether this platform keeps a login in a directory of its own: v2's login profiles
+/// require Linux (`login::checked_dir_with`). Elsewhere `describe` says not available.
+pub const LOGIN_DIR: bool = cfg!(target_os = "linux");
+
+/// The commands that sign `quoted_dir` in from a remote terminal, and that show the
+/// result (v2 `login::sign_in`, the claude arm).
+pub fn sign_in(quoted_dir: &str) -> (String, String) {
+    let prefix = format!(
+        "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN {VARIABLE}={quoted_dir} claude auth"
+    );
+    (format!("{prefix} login"), format!("{prefix} status"))
+}
+
+/// `[seat-claude]` of the host file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Where the logins are: account `A`'s directory is `<logins>/A`. `~/` is the home
+    /// directory. Default `$HOME`'s `.config/hgl-ai/seat-claude/logins`.
+    pub logins: Option<String>,
+    /// The CLI; default `claude` on `PATH`.
+    pub program: Option<String>,
+    /// The host's label in a usage record; default the host name.
+    pub host: Option<String>,
+    /// The longest line of the CLI's output kept, in bytes.
+    pub max_line: Option<usize>,
+    /// How long one usage probe may take (`2m`).
+    pub usage_timeout: Option<String>,
+}
+
+/// The settings, resolved.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub logins: Logins,
+    pub program: PathBuf,
+    pub host: String,
+    pub limits: Limits,
+    pub usage_timeout: Duration,
+}
+
+impl Config {
+    pub fn resolve(s: &Settings) -> anyhow::Result<Self> {
+        let expand = |p: &str| hgl_ai_kit::settings::expand(p).map_err(anyhow::Error::from);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let logins = match &s.logins {
+            Some(p) => expand(p)?,
+            None => expand("~")?.join(".config/hgl-ai/seat-claude/logins"),
+        };
+        let usage_timeout = match &s.usage_timeout {
+            Some(t) => hgl_ai_kit::settings::parse_duration(t)
+                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
+            None => Duration::from_secs(120),
+        };
+        let mut limits = Limits::default();
+        if let Some(n) = s.max_line {
+            limits.max_line = n;
+        }
+        Ok(Config {
+            logins: Logins {
+                root: logins,
+                native: home.map(|h| h.join(".claude")),
+            },
+            program: match &s.program {
+                Some(p) => expand(p)?,
+                None => PathBuf::from("claude"),
+            },
+            host: match &s.host {
+                // A usage record's `host` has at least one character.
+                Some(h) if h.trim().is_empty() => {
+                    anyhow::bail!("[{UNIT}] host: empty; leave it out for the host name")
+                }
+                Some(h) => h.clone(),
+                None => host_name(),
+            },
+            limits,
+            usage_timeout,
+        })
+    }
+
+    /// `[seat-claude]` of `path`; a host file that is not there is an empty table.
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let settings = match std::fs::read_to_string(path) {
+            Ok(text) => hgl_ai_kit::settings::parse_at(&text, path, UNIT)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
+        };
+        Self::resolve(&settings)
+    }
+}
+
+/// Why there is no version: the CLI is not installed (`not-installed`), or another
+/// failure, which has no code of the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoVersion {
+    pub not_installed: bool,
+    pub why: String,
+}
+
+impl NoVersion {
+    fn other(why: impl Into<String>) -> Self {
+        NoVersion {
+            not_installed: false,
+            why: why.into(),
+        }
+    }
+}
+
+/// The most of `claude --version`'s output read.
+const MAX_VERSION_OUTPUT: u64 = 4096;
+
+/// The CLI's version (`claude --version`: `2.1.0 (Claude Code)`).
+pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    let base = crate::shared::unattended::command(&cfg.program)
+        .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
+    let mut cmd = tokio::process::Command::from(base);
+    for key in std::env::vars_os().map(|(k, _)| k) {
+        if !crate::shared::proc::allows(&key) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => NoVersion {
+            not_installed: true,
+            why: "the CLI is not installed".into(),
+        },
+        _ => NoVersion::other(format!("could not start the CLI: {e}")),
+    })?;
+    let stdout = child.stdout.take();
+    let read = async {
+        let mut bytes = Vec::new();
+        if let Some(s) = stdout {
+            s.take(MAX_VERSION_OUTPUT)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| NoVersion::other(format!("reading the CLI's version: {e}")))?;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| NoVersion::other(format!("waiting for the CLI: {e}")))?;
+        Ok::<_, NoVersion>((status.success(), bytes))
+    };
+    let (ok, bytes) = tokio::time::timeout(cfg.usage_timeout, read)
+        .await
+        .map_err(|_| NoVersion::other("the CLI's version was not given in time"))??;
+    version_of(&String::from_utf8_lossy(&bytes))
+        .filter(|_| ok)
+        .ok_or_else(|| NoVersion::other("the CLI gave no version"))
+}
+
+/// The version in `claude --version`'s text: its first word, which begins with a digit
+/// and holds a dot (`2.1.0`, `2.1.0-beta.1`, `2.1.0+abc`).
+pub fn version_of(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .next()
+        .filter(|w| {
+            w.starts_with(|c: char| c.is_ascii_digit())
+                && w.contains('.')
+                && w.len() <= 64
+                && w.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+        })
+        .map(str::to_string)
+}
+
+fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname writes at most that.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    match std::str::from_utf8(&buf[..end]) {
+        Ok(h) if ok && !h.is_empty() => h.split('.').next().unwrap_or(h).to_string(),
+        _ => "unknown".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v2's `claude_and_codex_name_their_login_variable_and_sign_in`, the claude arm.
+    #[test]
+    fn claude_names_its_login_variable_and_sign_in() {
+        assert_eq!(VARIABLE, "CLAUDE_CONFIG_DIR");
+        let (login, status) = sign_in("'/state/claude-b'");
+        assert_eq!(
+            login,
+            "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='/state/claude-b' claude auth login"
+        );
+        assert_eq!(
+            status,
+            "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='/state/claude-b' claude auth status"
+        );
+        for key in OVERRIDING_CREDENTIALS {
+            assert!(!crate::shared::proc::allows(key.as_ref()), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_version_is_the_first_word() {
+        assert_eq!(
+            version_of("2.1.332 (Claude Code)\n").as_deref(),
+            Some("2.1.332")
+        );
+        assert_eq!(version_of("claude: not found"), None);
+        assert_eq!(version_of(""), None);
+        assert_eq!(version_of(". (Claude Code)"), None);
+        assert_eq!(
+            version_of("2.1.0-beta.1 (Claude Code)").as_deref(),
+            Some("2.1.0-beta.1")
+        );
+    }
+
+    #[test]
+    fn settings_resolve_and_refuse_what_they_do_not_know() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        assert_eq!(
+            Config::load(&host).unwrap().program,
+            PathBuf::from("claude"),
+            "no host file: the defaults"
+        );
+        std::fs::write(
+            &host,
+            "[seat-claude]\nlogins = \"/l\"\nprogram = \"/bin/claude\"\nhost = \"h\"\nusage_timeout = \"30s\"\n",
+        )
+        .unwrap();
+        let c = Config::load(&host).unwrap();
+        assert_eq!(c.logins.root, PathBuf::from("/l"));
+        assert_eq!(c.host, "h");
+        assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        std::fs::write(&host, "[seat-claude]\nlogin = \"/l\"\n").unwrap();
+        assert!(Config::load(&host).is_err());
+        std::fs::write(&host, "[seat-claude]\nhost = \"\"\n").unwrap();
+        assert!(Config::load(&host).is_err(), "an empty host");
+    }
+}

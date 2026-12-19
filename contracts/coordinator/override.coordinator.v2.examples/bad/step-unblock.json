@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "ov-20261218-030",
+    "kind": "req.coordinator.override",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261218-030"
+  },
+  "body": {
+    "way": "step",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2385
+    },
+    "value": {
+      "step": "unblock",
+      "to": "impl-2",
+      "over": "impl-1"
+    },
+    "reason": "impl-1's host is down",
+    "thread": "q-7a1b2c3d"
+  }
+}

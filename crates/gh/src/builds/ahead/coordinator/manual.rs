@@ -226,6 +226,10 @@ impl Replacement<'_> {
                     report.stopped = Some(format!("{repo} #{pr}: merge conflict on {main}"));
                     return Ok(report);
                 };
+                // A release cut is gated on the nightly's steps whatever the exemption.
+                let cut =
+                    crate::gate::release::position_cut(bus, dir, repo, head, main, self.recipe)
+                        .await?;
                 positions.push(Position {
                     pr: *pr,
                     head: head.clone(),
@@ -235,7 +239,9 @@ impl Replacement<'_> {
                     base_main: None,
                     ahead: Vec::new(),
                     states: Vec::new(),
-                    skip: history::skips_paths(dir, main, head, &patterns).await?,
+                    skip: cut == crate::gate::release::Cut::No
+                        && history::skips_paths(dir, main, head, &patterns).await?,
+                    release: Some(cut),
                 });
                 let why = if draft {
                     "draft"
@@ -294,7 +300,9 @@ impl Replacement<'_> {
                     .and_then(|platform| active.matching(&want, platform, &pos.tree))
                 {
                     match Box::pin(verdict_for(bus, Requests::InspectAhead, None, &want)).await? {
-                        judged @ (VerdictState::Pass(_) | VerdictState::Fail(_)) => judged,
+                        judged @ (VerdictState::Pass(_) | VerdictState::Fail(_)) => {
+                            pos.judge(judged)
+                        }
                         _ => VerdictState::Building(id.into()),
                     }
                 } else if manual {
