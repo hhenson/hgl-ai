@@ -188,19 +188,28 @@ async fn reconcile(
         {
             continue;
         }
+        // Look for our write first, even if another step has since bound
+        // the worker. Otherwise a consumed number can never arrive late.
+        let mut fenced = doc["cleared"] == true;
         for entry in doc["bindings"].as_array().into_iter().flatten() {
             if entry["step"] == step.id() {
                 ensure!(
-                    entry["void"] != true
-                        && serde_json::from_value::<Binding>(entry.clone())? == *binding,
+                    serde_json::from_value::<Binding>(entry.clone())? == *binding,
                     "conflicting binding for step"
                 );
+                if entry["void"] == true {
+                    return Ok(Evidence::Voided);
+                }
                 return Ok(Evidence::Written);
             }
+            fenced |= entry["number"]
+                .as_u64()
+                .is_some_and(|n| n >= binding.number);
         }
-        if doc["voided"]
-            .as_array()
-            .is_some_and(|numbers| numbers.iter().any(|n| *n == binding.number))
+        if fenced
+            || doc["voided"]
+                .as_array()
+                .is_some_and(|numbers| numbers.iter().any(|n| *n == binding.number))
         {
             return Ok(Evidence::Voided);
         }

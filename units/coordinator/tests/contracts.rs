@@ -808,6 +808,61 @@ async fn a_late_retry_refusal_cannot_undo_an_existing_bind() {
 }
 
 #[tokio::test]
+async fn a_fenced_binding_ends_the_retry_without_another_void() {
+    for fence in ["cleared", "other", "later", "void"] {
+        let (mut p, unit, ctx, m) = setup().await;
+        let d = dispatch();
+        let (result, request) = tokio::join!(d.handle(&ctx, &m), async {
+            p.hub.until(|h| !h.stored().is_empty()).await;
+            let req = p.hub.stored()[0].decode().unwrap();
+            p.clock.set(req.env.until.unwrap());
+            req
+        });
+        assert!(matches!(result, Handled::Stuck(_)));
+        let mut binding = request.body;
+        let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+        let mut seat = json!({"seat":worker,"bindings":[]});
+        if fence == "cleared" {
+            seat["cleared"] = json!(true);
+        } else {
+            if fence == "void" {
+                binding["void"] = json!(true);
+            } else {
+                binding["step"] = json!("other-step");
+                if fence == "later" {
+                    binding["number"] = json!(2);
+                }
+            }
+            seat["bindings"] = json!([binding]);
+        }
+        p.connect("bridge.host-a")
+            .doc_create("doc.bridge.seat.fenced", seat)
+            .await
+            .unwrap();
+        p.fixtures = p
+            .fixtures
+            .reply("req.bridge.bind.v1", Reply::refused("late"));
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(
+            d.handle(&ctx, &m).await,
+            Handled::Refused("late".into()),
+            "{fence}"
+        );
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(p.hub.stored().len(), 2);
+        let journal = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(journal.value["row"]["pending"].is_null());
+        assert_eq!(journal.value["reservations"], json!([]));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
     let (p, unit, ctx, m) = setup().await;
     let d = dispatch();
