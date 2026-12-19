@@ -118,10 +118,11 @@ impl ProbeCredentials {
                     })
             }
             Runtime::Agy => self.agy.as_ref().is_some_and(|dir| {
-                read(&dir.join("antigravity-oauth-token"))
-                    .is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
-                    || (self.gemini_env
-                        && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
+                AGY_TOKEN_FILES.iter().any(|name| {
+                    read(&dir.join(name))
+                        .is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
+                }) || (self.gemini_env
+                    && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
             }),
             Runtime::Kimi => self
                 .kimi
@@ -213,6 +214,10 @@ pub fn login_refusal(cfg: &hgl_ai_config::Config, name: &str) -> Option<String> 
     }
 }
 
+/// agy's saved file login: 1.6 writes `-unified` (hgl-ai#2458), 1.5 the plain name.
+pub const AGY_TOKEN_FILES: [&str; 2] =
+    ["antigravity-oauth-token-unified", "antigravity-oauth-token"];
+
 fn token(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())
 }
@@ -265,6 +270,24 @@ mod tests {
         fs::create_dir_all(&agy).unwrap();
         fs::write(agy.join("antigravity-oauth-token"), "fixture").unwrap();
         assert!(probe.present(Runtime::Agy));
+    }
+
+    /// hgl-ai#2458: agy 1.6's `-unified` token file and 1.5's plain one each count as
+    /// a saved login; the session file alone does not.
+    #[test]
+    fn agy_file_login_is_read_in_both_layouts() {
+        for name in AGY_TOKEN_FILES {
+            let d = tempfile::tempdir().unwrap();
+            let probe = ProbeCredentials::new(Some(d.path()), |_| None);
+            let agy = d.path().join(".gemini/antigravity-cli");
+            fs::create_dir_all(&agy).unwrap();
+            fs::write(agy.join("antigravity-oauth-token-unified-session"), "s").unwrap();
+            assert!(!probe.present(Runtime::Agy), "{name}");
+            fs::write(agy.join(name), " \n").unwrap();
+            assert!(!probe.present(Runtime::Agy), "{name}: blank");
+            fs::write(agy.join(name), "fixture").unwrap();
+            assert!(probe.present(Runtime::Agy), "{name}");
+        }
     }
 
     #[cfg(target_os = "linux")]

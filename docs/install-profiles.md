@@ -2604,7 +2604,8 @@ Doctor and usage probes run only for configured seat runtimes, including
 fallbacks. Before starting a CLI they check for a credential in the role's
 environment or its credential file. The file locations for subscription
 logins are `.credentials.json` in the Claude config directory, `auth.json` in
-the Codex home, and `antigravity-oauth-token` in the agy usage directory.
+the Codex home, and `antigravity-oauth-token-unified` (agy 1.6) or
+`antigravity-oauth-token` (agy 1.5) in the agy usage directory.
 Doctor checks `gh`
 for the configured bot token, a GitHub token in the environment, or an inline
 token for the active github.com account in `gh/hosts.yml`. Operator commands such

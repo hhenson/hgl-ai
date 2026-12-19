@@ -4007,6 +4007,31 @@ Max locked memory         8388608              8388608              bytes
         let checks = run(&f, &FakeHub::up()).await;
         let agy = check(&checks, "cli agy").unwrap();
         assert_eq!(agy.level, Level::Ok, "{agy:?}");
+        // hgl-ai#2458: agy 1.6 saves its file login as `-unified`; the doctor probes it.
+        let dir = f.env.home.join(".gemini/antigravity-cli");
+        std::fs::remove_file(dir.join("antigravity-oauth-token")).unwrap();
+        let probes = |f: &Fake| {
+            f.cmds
+                .borrow()
+                .iter()
+                .filter(|(_, c)| c.program == "/usr/bin/agy")
+                .count()
+        };
+        let before = probes(&f);
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Fail, "{agy:?}");
+        assert_eq!(probes(&f), before, "no probe without a file login");
+        f.write(
+            &dir.join("antigravity-oauth-token-unified"),
+            b"fixture-oauth-token",
+            0o600,
+        )
+        .unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Ok, "{agy:?}");
+        assert!(probes(&f) > before, "the unified login is probed");
     }
 
     #[tokio::test]
