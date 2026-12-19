@@ -657,6 +657,97 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_the_original_role_and_turn_can_retry_a_pending_send() {
+        for change_role in [false, true] {
+            let (p, mut handler) = relay("designer");
+            p.hub.cut("evt.roles.question", 0);
+            assert!(handler.send(&question()).await.is_err());
+            if change_role {
+                handler.cfg.role = "architect".into();
+            } else {
+                handler.turn.push('2');
+                let mut doc = handler.doc.lock().await;
+                let mut next = doc.value.clone();
+                next["turn"]["id"] = json!(handler.turn);
+                doc.save(&handler.bus, next).await.unwrap();
+            }
+            assert!(handler.send(&question()).await.is_err());
+            assert!(p.hub.sent_calls().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_retry_keeps_its_id_after_recovery_but_a_new_turn_gets_its_own() {
+        for example in relay("designer")
+            .0
+            .contracts
+            .examples("evt.roles.asked.v1")
+            .unwrap()
+            .0
+        {
+            let (p, mut handler) = relay("designer");
+            let message = json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":12},
+                "body":example.value["body"]});
+            p.hub.cut("evt.roles.asked", 0);
+            assert!(handler.send(&message).await.is_err());
+            let old = events::pending(&handler.doc.lock().await.value)
+                .unwrap()
+                .pop()
+                .unwrap();
+            old.replay(&handler.bus, &handler.doc, "desk")
+                .await
+                .unwrap();
+            assert_eq!(handler.send(&message).await.unwrap()["id"], old.id);
+            assert_eq!(p.hub.sent_calls().len(), 1);
+            handler.turn.push('2');
+            {
+                let mut doc = handler.doc.lock().await;
+                let mut next = doc.value.clone();
+                next["turn"]["id"] = json!(handler.turn);
+                doc.save(&handler.bus, next).await.unwrap();
+            }
+            assert_ne!(handler.send(&message).await.unwrap()["id"], old.id);
+            assert_eq!(p.hub.sent_calls().len(), 2);
+            assert_eq!(
+                handler.doc.lock().await.value["asks"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encoded_event_size_is_checked_before_reserving_a_thread() {
+        let (p, handler) = relay("designer");
+        let mut message = question();
+        message["body"]["context"] = json!("");
+        let draft = Draft::new("evt.roles.question", message["body"].clone())
+            .id(new_id())
+            .from_seat("desk", "designer")
+            .about(serde_json::from_value(message["about"].clone()).unwrap());
+        let (env, body) = draft.stamp(handler.bus.hub.identity(), handler.bus.hub.clock().as_ref());
+        let overhead = Message {
+            env,
+            body,
+            place: kit::Place::new("events", 0),
+        }
+        .encode()
+        .len();
+        let room = kit::hub::nats::MAX_MESSAGE_BYTES - overhead;
+        message["body"]["context"] = json!("a".repeat(room + 1));
+        assert_eq!(
+            relay_reply(handler.send(&message).await)["error"],
+            "command refused for this turn"
+        );
+        assert!(p.hub.writes().is_empty());
+        message["body"]["context"] = json!("a".repeat(room));
+        handler.send(&message).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_closure_retires_only_its_tasks_unsent_asks() {
         let (p, handler) = relay("designer");
         for issue in [12, 13] {
