@@ -13,12 +13,12 @@
     },
     "link": { "description": "Where the owner reads it, such as the console page of the thread.", "type": "string" },
     "source": {
-      "description": "Added: the message it tells of, by its kind, id and stream sequence.",
+      "description": "Added: the message it tells of, by its kind, id and stream sequence. Its `id` is the item's `id`: retry and delivery key the item by one id.",
       "type": "object",
       "required": ["kind", "id"],
       "properties": {
         "kind": { "type": "string" },
-        "id": { "type": "string" },
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
         "seq": { "type": "integer", "minimum": 0 }
       }
     },

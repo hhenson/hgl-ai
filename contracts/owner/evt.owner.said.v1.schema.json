@@ -9,7 +9,7 @@
     "user": { "type": "string" },
     "handle": { "type": "string" },
     "body": { "type": "string" },
-    "seat": { "description": "start: the seat to talk to; absent, the controller.", "type": "string" },
+    "seat": { "description": "start: the seat to talk to; absent, the controller. v2 `Seat` (`Seat::new`), the envelope's `seat` pattern.", "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
     "title": { "description": "start.", "type": "string" },
     "issue": { "description": "start.", "type": "string" },
     "relayed": { "description": "Added: true where the operator relayed the owner's words.", "type": "boolean" }

@@ -56,7 +56,9 @@
       "type": "string"
     },
     "seat": {
-      "type": "string"
+      "description": "start: the seat to talk to. v2 `Seat` (`Seat::new`), the envelope's `seat` pattern.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "relayed": {
       "description": "Added: true from the operator's command line, the owner's words relayed.",

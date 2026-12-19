@@ -164,8 +164,9 @@
       }
     },
     "sender": {
-      "description": "`Status.sender`: the seat that posted the latest status report.",
-      "type": "string"
+      "description": "`Status.sender`: the seat that posted the latest status report. v2 `Seat`, the envelope's `seat` pattern.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "at": {
       "type": "string",
@@ -185,7 +186,9 @@
       ],
       "properties": {
         "controller": {
-          "type": "string"
+          "description": "`ReviewCheckpoint.controller`: v2 `Seat`, the envelope's `seat` pattern.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         },
         "through": {
           "description": "`repo#pr@merge`.",
