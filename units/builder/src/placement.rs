@@ -12,6 +12,16 @@ pub struct ChangeSlot {
 pub struct BuilderRecord {
     pub label: String,
     pub platform: Platform,
+    pub executor: String,
+    #[serde(default)]
+    pub toolchains: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub missing_toolchains: BTreeSet<String>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub running_version: String,
+    pub recipe_schema: Option<u32>,
     pub state: String,
     pub reachable: bool,
     pub busy: u32,
@@ -219,6 +229,35 @@ fn sdk_refusal(
         lacking.join("; ")
     )
 }
+impl ChangeSlot {
+    /// The slot a job of `repo` at `head` for pull request `issue` (0 for none) builds in.
+    pub fn of(repo: &str, issue: u64, head: &str) -> Self {
+        Self {
+            repo: repo.to_string(),
+            change: change_key(issue, head),
+        }
+    }
+}
+/// The change a job builds, which names its build slot: `pr/<n>` for a pull request,
+/// otherwise `head/<sha>`, the head being its own change.
+pub fn change_key(issue: u64, head: &str) -> String {
+    if issue > 0 {
+        format!("pr/{issue}")
+    } else {
+        format!("head/{head}")
+    }
+}
+impl Power {
+    pub fn grace_until(self) -> Option<i64> {
+        match self {
+            Self::Awake => None,
+            Self::Sleeping { grace_until, .. } | Self::PresumedAsleep { grace_until, .. } => {
+                Some(grace_until)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +452,181 @@ mod tests {
         assert!(
             why.starts_with("no macos builder worker_a advertises"),
             "{why}"
+        );
+    }
+}
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
+        serde_json::from_value(serde_json::json!({
+            "label":label,"platform":platform,"reachable":reachable,"busy":busy,
+            "slots":1,"executor":"local","state":"active"
+        }))
+        .unwrap()
+    }
+    #[test]
+    fn sleeping_builders_are_excluded_even_by_label() {
+        let mut b = rec("b", Platform::Linux, true, 0);
+        for p in [
+            Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            b.power = p;
+            assert!(!b.ready());
+            for label in [Some("b"), None] {
+                assert!(choose(std::slice::from_ref(&b), Platform::Linux, label, None).is_none());
+            }
+        }
+    }
+    #[test]
+    fn chooses_a_ready_builder() {
+        let b = vec![
+            rec("a", Platform::Linux, true, 1),
+            rec("b", Platform::Linux, true, 0),
+            rec("c", Platform::Windows, false, 0),
+            rec("d", Platform::Linux, false, 0),
+        ];
+        assert_eq!(choose(&b, Platform::Linux, None, None).unwrap().label, "b");
+        assert_eq!(
+            choose(&b, Platform::Linux, Some("d"), None).unwrap().label,
+            "d"
+        );
+        assert_eq!(
+            choose(&b, Platform::Windows, None, None).unwrap().label,
+            "c",
+            "an unreachable one holds the job"
+        );
+        assert!(choose(&b, Platform::Macos, None, None).is_none());
+        let mut comparison = b[0].clone();
+        comparison.state = "comparison".into();
+        comparison.executor = "container".into();
+        assert!(
+            choose(
+                std::slice::from_ref(&comparison),
+                Platform::Linux,
+                None,
+                None
+            )
+            .is_none()
+        );
+        assert_eq!(
+            choose(&[comparison], Platform::Linux, Some("a"), None)
+                .unwrap()
+                .executor,
+            "container"
+        );
+        let mut r = b.clone();
+        r[1].state = "draining".into();
+        assert_eq!(choose(&r, Platform::Linux, None, None).unwrap().label, "a");
+    }
+
+    /// hgl-ai#1065: a job goes to the ready builder that holds its change's slot, however
+    /// busy, before a less busy one; with no ready holder, to the usual choice (cold).
+    #[test]
+    fn chooses_the_builder_holding_the_change_slot() {
+        let mut b = vec![
+            rec("a", Platform::Linux, true, 0),
+            rec("b", Platform::Linux, true, 1),
+        ];
+        b[1].slots = 4;
+        let slot = ChangeSlot::of("demo", 12, &"a".repeat(40));
+        b[1].change_slots.push(slot.clone());
+        assert_eq!(choose(&b, Platform::Linux, None, None).unwrap().label, "a");
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&slot))
+                .unwrap()
+                .label,
+            "b"
+        );
+        let other = ChangeSlot::of("demo", 13, &"a".repeat(40));
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&other))
+                .unwrap()
+                .label,
+            "a",
+            "no builder holds it: the least busy, cold"
+        );
+        let elsewhere = ChangeSlot::of("tool", 12, &"a".repeat(40));
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&elsewhere))
+                .unwrap()
+                .label,
+            "a"
+        );
+        b[1].busy = 4;
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&slot))
+                .unwrap()
+                .label,
+            "a",
+            "the holder is full: a ready one, cold"
+        );
+        b[0].busy = 1;
+        assert_eq!(choose(&b, Platform::Linux, None, None).unwrap().label, "a");
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&slot))
+                .unwrap()
+                .label,
+            "b",
+            "none ready: the job waits for the holder"
+        );
+    }
+
+    /// hgl-ai#1712: a remote lane taking the remote over from the outgoing builder of a
+    /// handover is reachable with a slot free, yet starts nothing until its adopted builds
+    /// end. A warm job goes to an idle builder of the platform instead; with none, it
+    /// queues on that lane.
+    #[test]
+    fn a_pending_remote_takeover_is_a_fallback_not_a_ready_builder() {
+        let slot = ChangeSlot::of("demo", 12, &"a".repeat(40));
+        let mut promoting = rec("remote-a", Platform::Windows, true, 1);
+        promoting.slots = 2;
+        promoting.takeover_pending = true;
+        promoting.change_slots.push(slot.clone());
+        let idle = rec("remote-b", Platform::Windows, true, 0);
+        assert!(!promoting.ready());
+        assert!(idle.ready());
+        let both = vec![promoting.clone(), idle];
+        for change in [Some(&slot), None] {
+            assert_eq!(
+                choose(&both, Platform::Windows, None, change)
+                    .unwrap()
+                    .label,
+                "remote-b",
+                "{change:?}"
+            );
+        }
+        assert_eq!(
+            choose(
+                std::slice::from_ref(&promoting),
+                Platform::Windows,
+                None,
+                Some(&slot)
+            )
+            .unwrap()
+            .label,
+            "remote-a",
+            "the only one of the platform: the job waits for it"
+        );
+        promoting.takeover_pending = false;
+        assert_eq!(
+            choose(
+                &[promoting, rec("remote-b", Platform::Windows, true, 0)],
+                Platform::Windows,
+                None,
+                Some(&slot)
+            )
+            .unwrap()
+            .label,
+            "remote-a",
+            "promoted: the slot holder builds it warm"
         );
     }
 }

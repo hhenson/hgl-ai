@@ -143,8 +143,8 @@ pub fn asked_body(asked: &Value) -> &Value {
 
 pub fn trigger(body: &Value) -> crate::build::Trigger {
     use crate::build::Trigger;
-    if body["worktree_trigger"] == "manual" {
-        Trigger::Manual
+    if let Ok(trigger) = serde_json::from_value(body["worktree_trigger"].clone()) {
+        trigger
     } else if body["purpose"] == "release" {
         Trigger::ReleaseTag
     } else if body["purpose"] == "artifact" {
@@ -152,7 +152,9 @@ pub fn trigger(body: &Value) -> crate::build::Trigger {
     } else {
         Trigger::PullRequest {
             base: None,
-            full: true,
+            full: body["full"] == true
+                || (matches!(body["purpose"].as_str(), Some("iterate" | "custom"))
+                    && body["steps"].is_array()),
         }
     }
 }
@@ -207,6 +209,43 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_triggers_and_named_steps_follow_the_builders_plan() {
+        use crate::build::Trigger;
+        for t in [
+            Trigger::Manual,
+            Trigger::Nightly,
+            Trigger::ReleaseTag,
+            Trigger::Full,
+            Trigger::WorkflowDispatch,
+            Trigger::PullRequest {
+                base: None,
+                full: false,
+            },
+        ] {
+            assert_eq!(
+                trigger(&json!({"purpose":"iterate","steps":["compile"],"worktree_trigger":t})),
+                t
+            );
+        }
+        assert_eq!(
+            trigger(&json!({"purpose":"iterate","steps":["compile"]})),
+            Trigger::PullRequest {
+                base: None,
+                full: true
+            }
+        );
+        assert_eq!(
+            trigger(&json!({"purpose":"gate","full":false})),
+            Trigger::PullRequest {
+                base: None,
+                full: false
+            }
+        );
+        assert_eq!(trigger(&json!({"purpose":"artifact"})), Trigger::Full);
+        assert_eq!(trigger(&json!({"purpose":"release"})), Trigger::ReleaseTag);
+    }
+
     #[test]
     fn a_retry_changes_delivery_but_not_the_ask() {
         let first = json!({"request":{"env":{"sender":"bridge.host-a","seat":"seat-a","reply":"first"},"body":{"purpose":"ready","unit":"builder"}}});

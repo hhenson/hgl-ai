@@ -51,9 +51,10 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
         }
         doc["asked"] = json!({"request":ask});
         doc["host"] = "host-a".into();
-        if id != gate_id {
-            doc.as_object_mut().unwrap().remove("replaced");
-        }
+        // The kit plays the ways before again in unit.toml order.
+        // Start with the gate in force. The real fresh request marks
+        // it replaced before deploy asks for that build again.
+        doc.as_object_mut().unwrap().remove("replaced");
         if id == skipped_id || id == clippy_id {
             doc["status"] = "not-run".into();
             doc["reason"] = "ended".into();

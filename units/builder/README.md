@@ -11,7 +11,7 @@ and launch boundaries are on #2406.
 | --- | --- |
 | build service, publication, admit and jobs | service, service/owner, lane, admit and the integration proof |
 | build driver, selection, exec, parse, summary, log, store, live and lock | same modules, including the scripted driver, executor and parser tests |
-| build-client recipe, request, summary and selection | recipe, request, client and placement |
+| build-client recipe, request, summary and selection | recipe, request, client (including preflight) and placement |
 | cap remote helper, LAN resolver and process records | cap, lan, procs and exec |
 | build and builder commands, build speed | cli |
 
@@ -43,6 +43,7 @@ Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs, one worker and the kit's hub in memory. The cap,
 checks and tree programs are fixtures. No live JetStream is needed.
 The player asks one worker with saved build records, logs and artifacts.
-The executable tests cover the durable
-records, progress, one result, fetching a program, reuse, replacement
-and asking again. A failing test recipe is packed and never executed.
+The integration test compiles a Cargo binary and a failing test program.
+It checks the packed executables, progress, one result, fetching a
+program, reuse, replacement and asking again. The test program and the
+release test recipe are packed without running either.

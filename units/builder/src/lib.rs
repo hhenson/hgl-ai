@@ -3,6 +3,7 @@ pub mod build;
 pub mod cache;
 pub mod cap;
 pub mod client {
+    pub mod preflight;
     pub mod selection;
     pub mod summary;
 }
