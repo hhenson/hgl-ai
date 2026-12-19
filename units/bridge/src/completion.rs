@@ -161,7 +161,11 @@ impl SeatRt {
         .await?;
         self.activity.turn_ended(bus.hub.clock().now());
         run.delivery.ack().await?;
-        Ok(())
+        if doc.value.get("events").is_none() {
+            return Ok(());
+        }
+        drop(doc);
+        self.resume_sends(bus).await
     }
 }
 

@@ -53,11 +53,19 @@ The sender replays the saved drafts concurrently under their original
 IDs and identity. Only the current holder updates the seat. An
 uncertain outcome leaves the draft for recovery.
 
+The seat records pending question and debug or tests events in `events`
+alongside the ask. A retry of a pending send reuses its event ID. The
+lease holder checks the retained envelope and body before replay and
+uses the same mailbox for a missing event from another host. Confirmation
+clears the draft. An ask stays until its answer, task closure or confirmed
+withdrawal. Only a definite initial denial with a saved rollback is a
+refusal. An unknown outcome names the event ID.
+
 The contract tests use the kit command player and memory hub. The
-manifest names the six note kinds used for answer and closure checks.
-The kit player only recognizes static filters (#2540). The tests check
-its six diagnostics and exercise the dynamic inbox under manifest read
-limits. Live delivery order and seat history are tracked in #2538 and
-#2539.
+manifest names six note kinds and two role events read by ID. The kit
+player only recognizes static filters (#2540). The tests check its
+diagnostics and exercise both the dynamic inbox and event recovery
+under manifest read limits. Live delivery order and seat history are
+tracked in #2538 and #2539.
 
 The `integration` feature reserves the later live hub tier.

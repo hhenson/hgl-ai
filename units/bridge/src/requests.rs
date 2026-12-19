@@ -6,13 +6,13 @@ use super::*;
 pub(super) type Replays = tokio::task::JoinSet<Result<()>>;
 
 #[derive(Debug)]
-pub(super) struct Unknown(String);
+pub(super) struct Unknown(pub(super) String);
 
 impl std::fmt::Display for Unknown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "outcome unknown for request {}. Check that ID before retrying",
+            "outcome unknown for ID {}. Check that ID before retrying",
             self.0
         )
     }
@@ -151,6 +151,15 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
             && record["seat"] == json!({"kind":"control","name":seat}),
         "seat moved"
     );
+    if let Some(id) = reference["event"].as_str() {
+        let event = events::pending(&record)?
+            .into_iter()
+            .find(|e| e.id == id && e.sender == bus.hub.identity())
+            .context("event no longer pending")?;
+        ensure!(bus.hub.clock().now() < until, "replay expired");
+        event.publish_once(bus, seat).await?;
+        return Ok(json!({"event":id}));
+    }
     let ask = record["asks"]
         .as_array()
         .into_iter()
@@ -198,15 +207,28 @@ async fn update_mailbox(bus: &Bus, key: &str, attempt: &str, entry: Value) -> Re
     }
 }
 
-async fn exchange(bus: &Bus, key: &str, reference: Value) -> Result<Value> {
+pub(super) async fn exchange(
+    bus: &Bus,
+    sender: &str,
+    seat: &str,
+    mut reference: Value,
+) -> Result<Value> {
+    let key = mailbox(sender)?;
+    let owner = bus
+        .hub
+        .identity()
+        .strip_prefix("bridge.")
+        .context("invalid owner")?;
+    reference["owner"] = json!(owner);
+    reference["seat"] = json!(seat);
     let clock = bus.hub.clock();
     let until = kit::clock::whole_second_up(clock.now() + chrono::Duration::seconds(60));
     let attempt = new_id();
     let wait = async {
         let entry = json!({"request":reference,"until":utc_stamp(until)});
-        update_mailbox(bus, key, &attempt, entry).await?;
+        update_mailbox(bus, &key, &attempt, entry).await?;
         // A watch starts at the current revision, including an early reply.
-        let mut watch = bus.hub.doc_watch(key).await?;
+        let mut watch = bus.hub.doc_watch(&key).await?;
         while let Some(doc) = watch.next().await {
             if let Some(reply) = doc?.value[&attempt].get("reply") {
                 return Ok(reply.clone());
@@ -288,14 +310,7 @@ async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()
     if sender == bus.hub.identity() {
         submit(bus, record, draft, true).await?;
     } else {
-        let key = mailbox(&sender)?;
-        let owner = bus
-            .hub
-            .identity()
-            .strip_prefix("bridge.")
-            .context("invalid owner")?;
-        let reference = json!({"seat":seat,"owner":owner,"id":id});
-        let reply = exchange(bus, &key, reference)
+        let reply = exchange(bus, &sender, seat, json!({"id":id}))
             .await
             .map_err(|_| Unknown(id.into()))?;
         let message = Message::decode(&serde_json::to_vec(&reply)?, kit::Place::new("replies", 0))
@@ -315,11 +330,25 @@ async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()
 impl SeatRt {
     // Drive recovery alongside the inbox. A silent builder must never
     // prevent a lease refresh, an answer note or a cancellation.
-    pub(super) async fn resume_requests(&mut self, bus: &Bus) -> Result<()> {
+    pub(super) async fn resume_sends(&mut self, bus: &Bus) -> Result<()> {
         if self.retiring || !self.replays.is_empty() {
             return Ok(());
         }
         let doc = self.doc.lock().await;
+        for event in events::pending(&doc.value)? {
+            if self.running.as_ref().is_some_and(|r| event.turn == r.id) {
+                continue;
+            }
+            let seat = self.cfg.name.clone();
+            let record = self.doc.clone();
+            let bus = bus.clone();
+            self.replays.spawn(async move {
+                if let Err(e) = event.replay(&bus, &record, &seat).await {
+                    tracing::warn!("event {} still pending: {e}", event.id);
+                }
+                Ok(())
+            });
+        }
         for ask in doc.value["asks"].as_array().into_iter().flatten() {
             if ask.get("request").is_none()
                 || !dispatch::waiting(ask)

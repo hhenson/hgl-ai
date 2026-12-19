@@ -4,6 +4,7 @@ mod activity;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
+mod events;
 mod lock;
 mod note_send;
 mod requests;
@@ -203,7 +204,7 @@ impl Bridge {
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
                             seat.refresh(&self.bus).await?;
-                            seat.resume_requests(&self.bus).await?;
+                            seat.resume_sends(&self.bus).await?;
                         }
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);

@@ -49,9 +49,14 @@ pub(super) async fn turn(
     let result = result?;
     let mut out = job.outcome(&handler.bus, &result)?;
     for message in result["messages"].as_array().context("missing messages")? {
-        if handler.send(message).await.is_err() {
+        if let Err(error) = handler.send(message).await {
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;
+            if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
+                failed
+                    .diagnostics
+                    .insert("error".into(), json!(unknown.to_string()));
+            }
             out = failed;
             break;
         }

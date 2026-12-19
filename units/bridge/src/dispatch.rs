@@ -145,8 +145,28 @@ fn waits(asks: &[Value], msg: &Message) -> bool {
 }
 
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
-    if let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) {
-        asks.retain(|a| !answers(a, msg) && !closes(a, msg));
+    // Recovery can repeat admission after this turn has sent its own asks.
+    let turn = value["turn"]["id"].clone();
+    let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let cleared: Vec<_> = asks
+        .extract_if(.., |a| {
+            (!turn.is_string() || a["turn"] != turn) && (answers(a, msg) || closes(a, msg))
+        })
+        .collect();
+    // The original sender may still be offline when the task closes.
+    // Retire its ask draft in the same revision, leaving withdrawals intact.
+    if !cleared.is_empty()
+        && let Some(events) = value.get_mut("events").and_then(Value::as_array_mut)
+    {
+        events.retain(|e| {
+            let opens = e["kind"] == "evt.roles.asked" || e["body"]["type"] == "ask";
+            !opens || !cleared.iter().any(|a| a["id"] == e["about"]["ask"])
+        });
+        if events.is_empty() {
+            value.as_object_mut().unwrap().remove("events");
+        }
     }
 }
 
@@ -217,7 +237,7 @@ impl SeatRt {
             running: None,
             retiring: false,
         };
-        seat.resume_requests(bus).await?;
+        seat.resume_sends(bus).await?;
         Ok(Some(seat))
     }
 
