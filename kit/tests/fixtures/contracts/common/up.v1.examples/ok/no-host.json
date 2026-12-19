@@ -1,0 +1,13 @@
+{
+  "env": {
+    "id": "01JFKC00000000000000000042",
+    "kind": "evt.builder.up",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "builder.host-a"
+  },
+  "body": {
+    "running_version": "3.0.0",
+    "boot": "20261218T080000Z"
+  }
+}

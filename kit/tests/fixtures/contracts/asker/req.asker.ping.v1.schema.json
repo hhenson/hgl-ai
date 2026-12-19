@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.asker.ping.v1: the body of `req.asker.ping`. A kit fixture.",
+  "type": "object",
+  "required": [
+    "n"
+  ],
+  "properties": {
+    "n": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

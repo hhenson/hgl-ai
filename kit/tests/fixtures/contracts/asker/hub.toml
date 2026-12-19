@@ -1,0 +1,7 @@
+# A kit fixture.
+unit = "asker"
+identity = "asker"
+
+[[request]]
+name = "req.asker.ping"
+senders = ["operator"]
