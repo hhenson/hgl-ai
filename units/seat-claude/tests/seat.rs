@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
 
 const OPUS: &str = "claude-opus-5-5";
@@ -56,6 +57,22 @@ impl Host {
             host_file,
             cwd,
         }
+    }
+
+    /// The host file, with `program` in place of the stand-in.
+    fn set_program(&self, program: &Path) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        let text: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("program") {
+                    format!("program = \"{}\"\n", program.display())
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&self.host_file, text).unwrap();
     }
 
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
@@ -178,19 +195,18 @@ const ENV: [(&str, &str); 3] = [
     ("HGL_AI_TASK_DIR", "work/demo-12"),
 ];
 
-/// The contract tier, on what the program wrote: each call of a seat command, as its
-/// contract's record (`args`, `exit`, `request`, `lines`, `result`), is checked against
-/// the schema.
+/// The contract tier (#2483, Done when), on what the program wrote: each call of a
+/// seat command, as its contract's record (`args`, what the run was given, its `lines`,
+/// its `result`, its `exit`), passes the schema by the kit's `Contracts::check`.
 fn check_contract(args: &[&str], input: &[u8], out: &Out) {
     let verb = args[0];
     let commands = [
         "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
     ];
-    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let schema = if commands.contains(&verb) {
-        contracts.join(format!("seat/cmd.seat.{verb}.v1.schema.json"))
+    let id = if commands.contains(&verb) {
+        format!("cmd.seat.{verb}.v1")
     } else if verb == "health" {
-        contracts.join("common/health.v1.schema.json")
+        "health.v1".to_string()
     } else {
         return;
     };
@@ -210,6 +226,12 @@ fn check_contract(args: &[&str], input: &[u8], out: &Out) {
         }
         if verb == "run" {
             record["env"] = ENV.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            if let Some(i) = args.iter().position(|a| *a == "--binding")
+                && let Ok(text) = std::fs::read_to_string(args[i + 1])
+                && let Ok(b) = serde_json::from_str::<Value>(&text)
+            {
+                record["binding"] = b;
+            }
         }
         if verb == "login" && !input.is_empty() {
             record["input"] = String::from_utf8_lossy(input).trim().into();
@@ -221,9 +243,10 @@ fn check_contract(args: &[&str], input: &[u8], out: &Out) {
             }
         }
     }
-    let mut schemas = hgl_ai_kit::testing::schema::Schemas::new(&[contracts]);
-    let errors = schemas.validate(&schema, &record);
-    assert!(errors.is_empty(), "{verb}: {record}: {errors:?}");
+    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let mut contracts = Contracts::open(&[contracts]).unwrap();
+    let errors = contracts.check(&id, &record);
+    assert!(errors.is_empty(), "{id}: {record}: {errors:?}");
 }
 
 /// The session file of `id` in a binding's directory, in whichever project it is.
@@ -689,4 +712,132 @@ fn a_capture_is_a_file_that_the_result_names() {
     // Without --capture there is none.
     let plain = h.run("claude-a", 1, OPUS, None, "use a tool");
     assert!(plain.result().get("capture").is_none());
+}
+
+/// Each command, in each arm of its contract that this adaptor can reach, through
+/// `check_contract`: 0 done, 1 failed with each code it gives, 2 a usage error where the
+/// contract has one. A request of another vendor's session is task-only and
+/// not-accepted.
+#[test]
+fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() {
+    let h = Host::new();
+    let exits = |out: &Out| (out.code, out.result().get("code").cloned());
+    let code = |c: &str| Some(json!(c));
+    let bad = |verb: &str| {
+        let out = h.call(&[verb, "--bogus"], b"");
+        assert_eq!(out.code, 2, "{verb}: {}", out.stdout);
+    };
+
+    // describe: 0; 2; 1 not-installed.
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    bad("describe");
+
+    // usage: 1 no-login, 1 not-signed-in, 0, 1 for its usage error.
+    let usage = ["usage", "--account", "claude-a", "--json"];
+    assert_eq!(exits(&h.call(&usage, b"")), (1, code("no-login")));
+    let login = h.signed_in("claude-a");
+    assert_eq!(h.call(&usage, b"").code, 0);
+    std::fs::rename(login.join(".credentials.json"), h.root.join("saved")).unwrap();
+    assert_eq!(exits(&h.call(&usage, b"")), (1, code("not-signed-in")));
+    std::fs::rename(h.root.join("saved"), login.join(".credentials.json")).unwrap();
+    assert_eq!(h.call(&["usage", "--json"], b"").code, 1);
+
+    // login: 1 not-available (device); 1 refused or, off Linux, not-available; 2.
+    let device = h.request("login", json!({"account": "claude-b", "by": "device"}));
+    assert_eq!(exits(&device), (1, code("not-available")));
+    bad("login");
+
+    // run: 0 and 1.
+    let ok = h.run("claude-a", 1, OPUS, None, "do the task");
+    assert_eq!(ok.code, 0);
+    assert_eq!(h.run("claude-a", 1, OPUS, None, "quota").code, 1);
+
+    // where, forget: 0, 1 no-login, 1 without a code (a control seat alone), 2.
+    let control = json!({"seat": {"kind": "control", "name": "controller"}, "number": 1});
+    for verb in ["where", "forget"] {
+        let b = if verb == "forget" { 9 } else { 1 };
+        assert_eq!(
+            h.request(verb, json!({"account": "claude-a", "binding": binding(b)}))
+                .code,
+            0
+        );
+        let none = h.request(verb, json!({"account": "claude-z", "binding": binding(1)}));
+        assert_eq!(exits(&none), (1, code("no-login")));
+        let out = h.request(verb, json!({"account": "claude-a", "binding": control}));
+        assert_eq!(exits(&out), (1, None));
+        bad(verb);
+    }
+
+    // export: 0, 1 no-session, 1 forgotten, 2.
+    let bundle = h.root.join("arm-bundle.jsonl");
+    let export = |session: &str, b: u64| {
+        h.request(
+            "export",
+            json!({"account": "claude-a", "binding": binding(b), "session": session,
+                   "out": bundle.to_string_lossy()}),
+        )
+    };
+    // The binding's session is its last run's, by its name.
+    let done = export("claude-opus-5-5-[impl-demo#12]", 1);
+    assert_eq!(done.code, 0);
+    let tags = done.result()["tags"].clone();
+    assert_eq!(
+        exits(&export("no-such-session", 1)),
+        (1, code("no-session"))
+    );
+    let forget2 = json!({"account": "claude-a", "binding": binding(2)});
+    let two = h.run("claude-a", 2, OPUS, None, "second");
+    h.request("forget", forget2);
+    let gone = two.result()["session_id"].as_str().unwrap().to_string();
+    assert_eq!(exits(&export(&gone, 2)), (1, code("forgotten")));
+    bad("export");
+
+    // accepts: 0 for its own runtime and for another vendor's (task-only), 2.
+    let accepts = |tags: &Value| {
+        h.request(
+            "accepts",
+            json!({"tags": tags, "account": "claude-a", "model": SONNET}),
+        )
+    };
+    assert_eq!(accepts(&tags).result(), &json!({"levels": ["task-only"]}));
+    let codex = json!({"runtime": "codex", "runtime_version": "0.9", "model": "gpt-5",
+                       "account": "codex-a"});
+    assert_eq!(accepts(&codex).result(), &json!({"levels": ["task-only"]}));
+    // `bad-tags` is reached by tags that the schema refuses, so no record of it passes;
+    // the unit tier has it (`accepts_names_task_only_alone_until_a_level_is_proven`).
+    bad("accepts");
+
+    // import: 0 full and replay, 1 not-accepted (another vendor; another model at full),
+    // 1 bad-bundle, 2.
+    let import = |level: &str, tags: &Value, model: &str, b: u64, file: &Path| {
+        h.request(
+            "import",
+            json!({"account": "claude-a", "binding": binding(b), "level": level,
+                   "in": file.to_string_lossy(), "tags": tags, "model": model}),
+        )
+    };
+    assert_eq!(import("full", &tags, OPUS, 3, &bundle).code, 0);
+    assert_eq!(import("replay", &tags, SONNET, 4, &bundle).code, 0);
+    assert_eq!(
+        exits(&import("replay", &codex, SONNET, 5, &bundle)),
+        (1, code("not-accepted"))
+    );
+    assert_eq!(
+        exits(&import("full", &tags, SONNET, 5, &bundle)),
+        (1, code("not-accepted"))
+    );
+    let junk = h.root.join("junk");
+    std::fs::write(&junk, "not a session").unwrap();
+    assert_eq!(
+        exits(&import("full", &tags, OPUS, 5, &junk)),
+        (1, code("bad-bundle"))
+    );
+    bad("import");
+
+    // describe 1: no CLI.
+    h.set_program(&h.root.join("no-such-claude"));
+    assert_eq!(
+        exits(&h.call(&["describe", "--json"], b"")),
+        (1, code("not-installed"))
+    );
 }

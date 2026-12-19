@@ -62,7 +62,7 @@ pub async fn login(
     by: &str,
     timeout: Duration,
     mut out: impl FnMut(&Value),
-    pasted: impl FnOnce() -> Option<String> + Send + 'static,
+    pasted: impl FnOnce() -> Option<String>,
 ) -> Result<Value, Failed> {
     if !super::LOGIN_DIR {
         return Err(failed(
@@ -124,10 +124,8 @@ pub async fn login(
         }
         let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
         out(&json!({"line": "code", "address": address}));
-        let code = tokio::task::spawn_blocking(pasted)
-            .await
-            .ok()
-            .flatten()
+        // The CLI waits for the code, so reading it here holds up nothing.
+        let code = pasted()
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty())
             .ok_or_else(|| failed("refused", "no code was pasted"))?;

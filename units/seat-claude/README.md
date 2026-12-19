@@ -40,10 +40,24 @@ credentials, so a binding signs in as its login and holds no other binding's ses
 - `src/claude/`: the Claude arm: the parser, the command line, the capture, the
   credential probe, usage, the session files, `run` and `login`.
 - `src/commands.rs`, `src/cli.rs`: the commands, through the kit's `command::run`
-  where they answer with one value.
+  where they answer with one value. `run` and `login` write their lines through one
+  function, `cli::lines`, on the reader and writer that it is given; the CLI is the
+  host file's `program`, so a test gives a stand-in (#2483 point 8). #2500 replaces
+  that function with the kit's (#2499).
 - `tests/`: the integration tier (`--features integration`): the built program with
   `tests/stand-in/claude`, which stands in for the CLI, and v2's real-process tests of
-  the process start. Every call's output is checked against its contract's schema.
+  the process start.
+
+## Contract tier
+
+Each record that the integration tier makes of the nine commands (`args`, the request,
+the binding and `env` of a run, its `lines`, its `result`, its `exit`) passes its
+schema by the kit's `testing::player::Contracts::check`, and one test reaches each arm
+of each contract that the adaptor can (`every_arm_of_the_nine_contracts_…`).
+`accepts`' `bad-tags` is reached only by tags that the schema refuses, so no record of
+it can pass; its unit test has it. A session of another vendor is `task-only` to
+`accepts` and `not-accepted` to `import`. The one call `testing::contract::command`
+is #2500's, after #2499.
 
 ## Moved from v2, with their tests
 
@@ -87,9 +101,6 @@ from the credentials that would override a login; a login is placed by its accou
 
 ## Open
 
-- The kit's `testing::contract::command` cannot play the seat contracts (no verb in
-  the examples' args, the request file, lines, exit 2, other vendors' examples): with
-  the designer, on #2483.
 - `where` gives an absolute path; the example's `sessions/impl-demo-12.2` is relative.
 - `--capture` writes v2's `Captured` to `<binding dir>/captures/<uuid>.json`, and the
   result line names it as `capture` (#2395). run.v1 names no field for it, and the
