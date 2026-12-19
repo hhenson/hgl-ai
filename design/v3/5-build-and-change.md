@@ -25,11 +25,16 @@ name      = "bridge"
 job       = "Delivers each note to its seat by starting a turn."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64"]
 provides  = ["bridge.seat.v1", "bridge.turn.v1", "bridge.account.v1", "bridge.drain.v1",
-             "bridge.run.v1", "bridge.override.v1"]
-consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "rules.document.v1",
-             "usage.account.v1", "scheduler.tick.v1"]
+             "bridge.run.v1", "bridge.bind.v1", "bridge.handoff.v1", "bridge.bundle.v1",
+             "bridge.override.v1"]
+consumes  = ["roles.turn-request.v1", "roles.turn-result.v1", "seat.usage.v1",
+             "seat.handover.v1", "tree.command.v1", "rules.document.v1",
+             "usage.account.v1", "state.thread.v1", "scheduler.tick.v1"]
 commands  = ["bridge"]
 ```
+
+The names stand for the contracts of the [bridge card](3-contracts.md#bridge). Their
+spelling is settled with the contracts (hgl-ai#2386).
 
 ## How a unit builds alone
 
@@ -194,6 +199,8 @@ the change that adds the record still builds the package.
 - a contract change inside a major version only adds, and adds an example for what it
   adds; a new major version is new files beside the old; a major version's files are
   removed only when no `unit.toml` names it;
+- a contract that holds state of a task or of a worker names its level, the task's or
+  the model's;
 - the unit's `consumes` and `provides` name contracts that exist;
 - each platform that the unit's `unit.toml` names, or that the release list carries the
   unit on, is built by its recipe or recorded there as left out. A recipe that builds
@@ -203,7 +210,9 @@ the change that adds the record still builds the package.
   that builds x86_64 Linux for the GNU library does not cover the musl target that the
   release publishes;
 - each package of the release list is built by the release unit's recipe, the way the
-  release builds it, or recorded there as left out. Nothing is left out by omission.
+  release builds it, or recorded there as left out. Nothing is left out by omission;
+- a context layer that the change touches is under the cap that its file states, and
+  each of its lines names the record that it rests on.
 
 ## The change unit
 

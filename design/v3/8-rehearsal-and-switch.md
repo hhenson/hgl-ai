@@ -18,13 +18,21 @@ still speaks of v3's implementor and reviewer seats. Until its text is changed
   one task. The pilot's "two seats" are a count of two workers on the accounts of the
   pilot's host.
 - Where a step gives a carried task back "to the seat that had it in v2", it names an
-  account of that family: `step TASK assign --account ACCOUNT`, in place of `--seat SEAT`.
+  account and a model of that family: `step TASK assign --account ACCOUNT --model
+  MODEL`, in place of `--seat SEAT`. The model is named because an account can offer
+  models of more than one family, and the mix could give another. The script checks the
+  model's family against the one that step 3's list has for the task before it gives
+  the step.
+- Such a step is given while the seats are held. A hold stops the start of a turn and
+  not a decision, so the step binds the worker and its note waits at the bridge (the
+  architect, hgl-ai#2420, comment 85606; the [coordinator](3-contracts.md#coordinator)
+  card). By rule the coordinator binds no worker under a hold.
 - A hold or a release "by seat" is by what a hold of v3 covers: the fleet, a host, an
   account, a role, a task or one control seat.
 - `req.bridge.release` is `req.bridge.bind`, and `doc.bridge.task.<seat>.<repo>.<n>` is
   `doc.bridge.seat.<seat>`.
-- A seat adaptor has three commands more, `export`, `accepts` and `import`, for the
-  handover of a worker's session, with `forget`. The fake seat offers them as every
+- A seat adaptor has four commands more, `export`, `accepts`, `import` and `where`, for
+  the handover of a worker's session, with `forget`. The fake seat offers them as every
   adaptor does, so the rehearsal can bind a worker again.
 
 What this page says of v2's seats, of the control seats, of the fake seat and of a seat
