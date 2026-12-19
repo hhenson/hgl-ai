@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.tester.progress: a test run that runs (tester card; page 3, point 7; page 2, the fleet seen by task, 4). Its body is progress.v1, with the work a run (`work.kind` run, `work.id` the run's id). Stated when the run starts and when a suite starts or ends, and not more often, also for a custom run. Its fields: `passed`, `failed` and `left`, counts of tests; `suite`, the suite that runs. Its end is evt.tester.run ended, and for a release run the verdict or evt.tester.not_run. No result: nothing acts on it. v2 has no such event. Level: the task's, where it names a task.",
+  "$ref": "../common/progress.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "work": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "run"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+          "description": "The run: req.tester.run's id (v2's check_build_id)."
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ]
+    }
+  }
+}

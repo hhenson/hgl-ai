@@ -1,0 +1,24 @@
+{
+  "parts": {
+    "kind": "worker",
+    "role": "pin",
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "role": "pin-updater",
+  "host": "host-a",
+  "state": "bound",
+  "task": {
+    "repo": "hgl-ai",
+    "issue": 2448
+  },
+  "binding": {
+    "number": 1,
+    "host": "host-a",
+    "account": "claude-a"
+  },
+  "folded": {
+    "place": 120801,
+    "id": "bridge-seat-impl-hgl-ai-2448-2"
+  }
+}

@@ -1,0 +1,151 @@
+{
+  "tasks_in_hand": -1,
+  "accounts": {
+    "claude-a": {
+      "host": "host-a",
+      "user": "hgl",
+      "runtime": "claude",
+      "plan": "max",
+      "workers": 4,
+      "models": {
+        "claude-opus-5-5": {
+          "workers": 2
+        }
+      }
+    },
+    "claude-b": {
+      "host": "host-a",
+      "user": "hgl2",
+      "runtime": "claude",
+      "plan": "max",
+      "workers": 3
+    },
+    "codex-b": {
+      "host": "host-b",
+      "user": "hgl",
+      "runtime": "codex",
+      "plan": "pro"
+    }
+  },
+  "mix": [
+    {
+      "role": "impl",
+      "class": "standard",
+      "models": [
+        {
+          "model": "claude-opus-5-5",
+          "accounts": [
+            "claude-a",
+            "claude-b"
+          ]
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "accounts": [
+            "codex-b"
+          ]
+        }
+      ]
+    },
+    {
+      "role": "review-final",
+      "class": "complex",
+      "models": [
+        {
+          "model": "gpt-6.2-sol",
+          "accounts": [
+            "codex-b"
+          ]
+        }
+      ]
+    }
+  ],
+  "context": {
+    "core": {
+      "repo": "hgl-ai",
+      "path": "skill/core.md"
+    },
+    "layers": {
+      "architect": {
+        "repo": "hgl-ai",
+        "path": "skill/architect.md"
+      },
+      "impl": {
+        "repo": "hgl-ai",
+        "path": "skill/implementor.md"
+      }
+    },
+    "distil": [
+      "architect",
+      "designer",
+      "controller"
+    ]
+  },
+  "timeline_kept": "30d",
+  "stall_limits": {
+    "handover": "15m",
+    "unbound_work": "30m",
+    "bound_after_task": "1h",
+    "round_end_owed": "20m"
+  },
+  "seat": [
+    {
+      "name": "controller",
+      "role": "controller",
+      "account": "claude-a",
+      "runtime": "claude",
+      "model": "claude-opus-5-5"
+    },
+    {
+      "name": "designer",
+      "role": "designer",
+      "account": "codex-b",
+      "runtime": "codex",
+      "model": "gpt-6.2-sol"
+    }
+  ],
+  "dispatch_hold": {
+    "next": 4,
+    "holds": [
+      {
+        "id": 1,
+        "covers": {
+          "kind": "account",
+          "account": "claude-b"
+        },
+        "reason": "plan change",
+        "by": "operator",
+        "at": "20261219T120000Z",
+        "until": "20261219T180000Z"
+      },
+      {
+        "id": 2,
+        "covers": {
+          "kind": "task",
+          "task": {
+            "repo": "hgl-ai",
+            "issue": 2448
+          }
+        },
+        "reason": "owner question open",
+        "by": "controller",
+        "at": "20261219T120000Z"
+      },
+      {
+        "id": 3,
+        "covers": {
+          "kind": "seat",
+          "seat": {
+            "kind": "worker",
+            "role": "review-final",
+            "repo": "hgl-ai",
+            "issue": 2448
+          }
+        },
+        "reason": "reviewer family away",
+        "by": "operator",
+        "at": "20261219T120000Z"
+      }
+    ]
+  }
+}

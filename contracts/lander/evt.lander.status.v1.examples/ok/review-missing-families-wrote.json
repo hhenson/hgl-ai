@@ -1,0 +1,95 @@
+{
+  "env": {
+    "id": "lander-status-2410-6",
+    "kind": "evt.lander.status",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "repo": "hgl-ai",
+    "pr": 2410,
+    "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
+    "main": "2e1f00112233445566778899aabbccddeeff0011",
+    "outcome": "not_ready",
+    "summary": "hgl-ai#2410 at 1f0d3c4b5a69: missing: gate",
+    "ready_too": [],
+    "lines": [
+      {
+        "item": 1,
+        "name": "pull request",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 2,
+        "name": "receipt",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 3,
+        "name": "sign-off",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 4,
+        "name": "findings",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 5,
+        "name": "gate",
+        "status": "missing",
+        "record": "macos-arm64: not run: no builder of the platform is up"
+      },
+      {
+        "item": 6,
+        "name": "merges",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 7,
+        "name": "holds",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 8,
+        "name": "land ask",
+        "status": "holds",
+        "record": "ok"
+      },
+      {
+        "item": 9,
+        "name": "batch",
+        "status": "holds",
+        "record": "ok"
+      }
+    ],
+    "units": [
+      {
+        "unit": "contracts",
+        "platforms": [
+          "linux-x86_64",
+          "macos-arm64"
+        ]
+      }
+    ],
+    "request": "land-2410-1",
+    "review": {
+      "wrote": [
+        "claude",
+        "gpt"
+      ]
+    }
+  }
+}

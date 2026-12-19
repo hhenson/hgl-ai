@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "binding.v1: a worker's binding (page 2, seats and workers; the architect's row on hgl-ai#2448, from the convergence ruling on hgl-ai#2416). A part, not a message: an example is the value. Its number, which rises with each binding of the worker, its host and, for a worker whose role runs a model, the account (one login on that host, a row of doc.rules accounts) and the model. The pin updater's worker runs no model: its binding is of the host alone. A contract that carries a binding takes this part by `$ref` and adds its own parts beside it, such as the worker (seat-parts.v1) or the level at which a session was carried. req.bridge.bind, doc.bridge.seat, evt.bridge.seat and cmd.roles.turn each still write the binding out; they take this part after hgl-ai#2478 lands, and only grow by it: where one of them accepts a binding today that this part refuses (evt.bridge.seat's binding leaves `host` optional), that contract keeps its own rule.",
+  "type": "object",
+  "properties": {
+    "number": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The binding's number: 1 for the worker's first, and the next one for each binding again."
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host of the binding: the account's (v2 check_host)."
+    },
+    "account": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "The account: one login on `host`, by its row in doc.rules accounts. None for the pin updater's worker."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+      "description": "The model. None for the pin updater's worker."
+    }
+  },
+  "required": [
+    "number",
+    "host"
+  ],
+  "oneOf": [
+    {
+      "description": "A worker whose role runs a model: its account and its model.",
+      "required": [
+        "account",
+        "model"
+      ]
+    },
+    {
+      "description": "The pin updater's worker: the host alone.",
+      "properties": {
+        "account": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "model": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.state.thread.<repo>.<n>: the text of a task (state card; page 2, the two levels of state; #2449): the issue with its thread, and the reviews of its pull request with their findings, as the forge adaptor's events gave them (evt.forge.issue, evt.forge.comment, evt.forge.review), each piece once and in the forge's order. Where it is larger than one document it is held in parts, `doc.state.thread.<repo>.<n>.<part>` (key-token.v1 for each part of a key), part 1 at the bare key naming how many there are. It does not expire while the task is open. A worker's new binding reads it, so the task's text moves with the task. v2 has no such document. Level: the task's.",
+  "type": "object",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "issue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The task's issue."
+    },
+    "part": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Which part this is; 1 where absent."
+    },
+    "parts": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Part 1 only: how many parts there are."
+    },
+    "issue_text": {
+      "type": "object",
+      "description": "The issue as opened, and as last edited.",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "The text, as the forge adaptor's event carried it."
+        },
+        "author": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+          "description": "The forge account that wrote it."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The forge's time."
+        }
+      },
+      "required": [
+        "title",
+        "author"
+      ]
+    },
+    "comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The forge's comment id."
+          },
+          "author": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "description": "The forge account that wrote it."
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 65536,
+            "description": "The text, as the forge adaptor's event carried it."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The forge's time."
+          }
+        },
+        "required": [
+          "id",
+          "author",
+          "body"
+        ]
+      },
+      "description": "The issue's thread and the pull request's comments, in the forge's order."
+    },
+    "reviews": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The forge's review id."
+          },
+          "pr": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The pull request."
+          },
+          "head": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The head it was given at."
+          },
+          "author": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "description": "The forge account that wrote it."
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "approved",
+              "changes-requested",
+              "commented"
+            ],
+            "description": "As evt.forge.review verdict (v2 ReviewVerdict)."
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 65536,
+            "description": "The text, as the forge adaptor's event carried it."
+          },
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The forge's time."
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                },
+                "line": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "body": {
+                  "type": "string",
+                  "maxLength": 65536,
+                  "description": "The text, as the forge adaptor's event carried it."
+                },
+                "resolved": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "body"
+              ]
+            },
+            "description": "Its findings: the review's threads."
+          }
+        },
+        "required": [
+          "id",
+          "pr",
+          "head",
+          "author",
+          "verdict"
+        ]
+      },
+      "description": "The reviews of the pull request, with their findings."
+    },
+    "folded": {
+      "type": "object",
+      "description": "The last event folded.",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "A place in EVT."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "repo",
+    "issue",
+    "folded"
+  ]
+}

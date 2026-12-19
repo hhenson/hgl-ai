@@ -1,0 +1,33 @@
+{
+  "cost": {
+    "input_tokens": 9100000,
+    "output_tokens": 1020000,
+    "cost": 210.5,
+    "currency": "USD"
+  },
+  "findings": 14,
+  "failures": 2,
+  "by": [
+    {
+      "role": "impl",
+      "class": "standard",
+      "tasks": [
+        {
+          "task": {
+            "repo": "hgl-ai",
+            "issue": 2448
+          },
+          "done_at": "20261220T101500Z",
+          "cost": {
+            "input_tokens": 222100,
+            "output_tokens": 29200,
+            "cost": 5.31,
+            "currency": "USD"
+          },
+          "rounds": 2,
+          "findings": 3
+        }
+      ]
+    }
+  ]
+}

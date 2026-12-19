@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "ov-20261219-001",
+    "kind": "req.coordinator.override",
+    "v": 1,
+    "time": "20261218T170000Z",
+    "sender": "operator",
+    "until": "20261218T170500Z",
+    "reply": "_INBOX.operator.ov-20261219-001"
+  },
+  "body": {
+    "way": "step",
+    "item": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "value": {
+      "step": "assign",
+      "account": "claude-a",
+      "carried": "478ce0807bfbc374b9cf8c0e2bf44376be449701",
+      "wrote": [
+        "claude",
+        "gpt"
+      ]
+    },
+    "reason": "carry hgl-ai#2448 from v2",
+    "thread": "q-7a1b2c3d"
+  }
+}

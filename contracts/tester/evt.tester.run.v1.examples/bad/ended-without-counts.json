@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "run-20261219-153000-0d0e0f-e",
+    "kind": "evt.tester.run",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "tester",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "run": "20261219-153000-0d0e0f",
+    "event": "ended",
+    "kind": "custom",
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "passed": false
+  }
+}

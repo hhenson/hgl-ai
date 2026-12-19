@@ -1,0 +1,10 @@
+{
+  "cost": {
+    "input_tokens": 9100000,
+    "output_tokens": 1020000,
+    "cost": 210.5,
+    "currency": "USD"
+  },
+  "findings": 14,
+  "failures": 2
+}

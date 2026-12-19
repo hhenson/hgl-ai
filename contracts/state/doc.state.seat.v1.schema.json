@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.seat.<seat>: one seat, folded from events. v2's SeatRecord, which v2 keeps inside its host's HostRecord, written by the bridge's heartbeat.",
+  "description": "doc.state.seat.<seat>: one seat, folded from events. v2's SeatRecord, which v2 keeps inside its host's HostRecord, written by the bridge's heartbeat. Added (#2445, hgl-ai#2448): a v3 seat by its parts (`parts`, with no `seat`): a worker with its task, its binding and the level at which its session was carried, and for one that was cleared the copies still to release (`pending`); a control seat with its topics; the states bound, cleared and released; the designer role. Level: the task's (a worker's document moves with the task to every binding; the session it names is the model's, and is not here).",
   "properties": {
     "profile": {
       "type": "string",
@@ -11,7 +11,7 @@
     "seat": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-      "description": "A seat name: v2's seat rule."
+      "description": "A seat name: v2's seat rule. v2's name of a standing seat, and a control seat's name. A v3 document names its seat by `parts`."
     },
     "role": {
       "type": "string",
@@ -24,9 +24,10 @@
         "debugger",
         "test-writer",
         "pin-updater",
-        "screen"
+        "screen",
+        "designer"
       ],
-      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
+      "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408). designer is added (#2445: a control role of its own)."
     },
     "runtime": {
       "type": "string",
@@ -197,9 +198,12 @@
         "held",
         "stopped",
         "limited",
-        "off"
+        "off",
+        "bound",
+        "cleared",
+        "released"
       ],
-      "description": "Added (the card's evt.bridge.seat): the seat's state."
+      "description": "Added (the card's evt.bridge.seat): the seat's state. Added (#2445), for a worker, as evt.bridge.seat: bound, cleared and released."
     },
     "waits": {
       "type": "object",
@@ -435,10 +439,114 @@
         "place",
         "id"
       ]
+    },
+    "parts": {
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "description": "Added (#2445; page 3, point 8): the seat by its parts, as the key `doc.state.seat.<seat>` names it (key-token.v1 for each part): a worker, a control seat or a control seat's topic. No reader reads a seat out of a written name."
+    },
+    "task": {
+      "type": "object",
+      "description": "Added (#2445): a worker's task, or a topic's.",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The task's issue."
+        }
+      },
+      "required": [
+        "repo",
+        "issue"
+      ]
+    },
+    "binding": {
+      "$ref": "../common/binding.v1.schema.json",
+      "description": "Added (#2445; state card): a worker's binding in force (binding.v1), folded from evt.bridge.seat bound, with the level at which its session was carried, or that it was not kept and why.",
+      "properties": {
+        "level": {
+          "enum": [
+            "full",
+            "replay",
+            "task-only"
+          ],
+          "description": "The level at which its session was carried, as evt.bridge.seat binding.level."
+        },
+        "kept": {
+          "type": "boolean",
+          "description": "false: the session was not kept; `reason` says why."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why the level is below `full`, or why the session was not kept."
+        }
+      }
+    },
+    "pending": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "number": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+          }
+        },
+        "required": [
+          "number",
+          "host"
+        ]
+      },
+      "description": "Added (#2445; state card): a worker that was cleared: the copies of its session that are still to be released, each by its binding's number and host, as evt.bridge.seat cleared names them and released takes them away. Empty: the clearing is over."
+    },
+    "topics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "object",
+            "description": "A task: its repository and issue.",
+            "properties": {
+              "repo": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$",
+                "description": "A repository name: v2's check_repo."
+              },
+              "issue": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The task's issue."
+              }
+            },
+            "required": [
+              "repo",
+              "issue"
+            ]
+          },
+          "since": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "When the topic opened: the hub's time of the event that opened it."
+          }
+        },
+        "required": [
+          "task"
+        ]
+      },
+      "description": "Added (#2445; state card): a control seat's topics, one for each task that it holds a topic of (a task that it works itself, a question or a sign-off). A topic is closed by the task's landed or closed note."
     }
   },
   "required": [
-    "seat",
     "role",
     "folded"
   ],
@@ -455,7 +563,8 @@
             "reviewer",
             "debugger",
             "test-writer",
-            "screen"
+            "screen",
+            "designer"
           ]
         }
       },
@@ -463,6 +572,92 @@
         "runtime",
         "family",
         "model"
+      ],
+      "oneOf": [
+        {
+          "description": "v2's seat: by its name, with no parts.",
+          "required": [
+            "seat"
+          ],
+          "properties": {
+            "parts": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A worker (#2445): its task and its binding.",
+          "required": [
+            "parts",
+            "task",
+            "binding"
+          ],
+          "properties": {
+            "parts": {
+              "properties": {
+                "kind": {
+                  "const": "worker"
+                }
+              }
+            },
+            "topics": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A control seat: its topics, and no task or binding of its own.",
+          "required": [
+            "parts"
+          ],
+          "properties": {
+            "parts": {
+              "properties": {
+                "kind": {
+                  "const": "control"
+                }
+              }
+            },
+            "task": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "binding": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "pending": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A control seat's topic: its task.",
+          "required": [
+            "parts",
+            "task"
+          ],
+          "properties": {
+            "parts": {
+              "properties": {
+                "kind": {
+                  "const": "topic"
+                }
+              }
+            },
+            "topics": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "pending": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
       ]
     },
     {
@@ -491,7 +686,93 @@
           "enum": [],
           "description": "Absent (no value passes an empty enum)."
         }
-      }
+      },
+      "oneOf": [
+        {
+          "description": "v2's seat: by its name, with no parts.",
+          "required": [
+            "seat"
+          ],
+          "properties": {
+            "parts": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A worker (#2445): its task and its binding.",
+          "required": [
+            "parts",
+            "task",
+            "binding"
+          ],
+          "properties": {
+            "parts": {
+              "properties": {
+                "kind": {
+                  "const": "worker"
+                }
+              }
+            },
+            "topics": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A control seat: its topics, and no task or binding of its own.",
+          "required": [
+            "parts"
+          ],
+          "properties": {
+            "parts": {
+              "properties": {
+                "kind": {
+                  "const": "control"
+                }
+              }
+            },
+            "task": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "binding": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "pending": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "A control seat's topic: its task.",
+          "required": [
+            "parts",
+            "task"
+          ],
+          "properties": {
+            "parts": {
+              "properties": {
+                "kind": {
+                  "const": "topic"
+                }
+              }
+            },
+            "topics": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            },
+            "pending": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        }
+      ]
     }
   ]
 }

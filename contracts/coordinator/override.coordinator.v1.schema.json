@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. v2 has no operator step: a decision is replaced only by a later one (supersedes), and nothing clears a Block by hand. skip and unskip are every service's, in common's override.v1. The item and the value are named as common's override.v1 names them: the task is the item, by the envelope's repo and issue, and what a step takes is the value. step is two branches by its step: one that acts on a change requires the pull request and its head (3-contracts.md, the way out), and the others, such as a task-only assign, do not. unblock is a way of its own, with the revision, and never a step: a delayed step cannot clear a block it was not read for.",
+  "description": "override.coordinator: the body of req.coordinator.override for the ways on the coordinator's card. v2 has no operator step: a decision is replaced only by a later one (supersedes), and nothing clears a Block by hand. skip and unskip are every service's, in common's override.v1. The item and the value are named as common's override.v1 names them: the task is the item, by the envelope's repo and issue, and what a step takes is the value. step is two branches by its step: one that acts on a change requires the pull request and its head (3-contracts.md, the way out), and the others, such as a task-only assign, do not. unblock is a way of its own, with the revision, and never a step: a delayed step cannot clear a block it was not read for. Added (#2445, hgl-ai#2448): a v3 step's value takes `account`, `model`, `over` as a boolean, and `carried` with `wrote`, and no seat and no host.",
   "oneOf": [
     {
       "type": "object",
@@ -54,7 +54,7 @@
         },
         "value": {
           "type": "object",
-          "description": "What the step takes: the step, and the seat it goes to.",
+          "description": "What the step takes: the step, and the seat it goes to. A v2 step names its seat (`to`); a v3 step (#2445) names none, and may name a binding and a task carried from v2.",
           "properties": {
             "step": {
               "type": "string",
@@ -79,14 +79,154 @@
               "description": "The seat the step goes to (RoutingEvent's to)."
             },
             "over": {
+              "type": [
+                "string",
+                "boolean"
+              ],
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "--over SEAT: the first seat's bridge does not answer. A v3 step (#2445): true, `--over`, with no seat: the bridge that takes the bind writes the binding over the turn that the worker's document shows."
+            },
+            "account": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "--over SEAT: the first seat's bridge does not answer."
+              "description": "Added (#2445): `--account ACCOUNT`, a row of doc.rules accounts: the binding's account, which gives its host."
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+              "description": "Added (#2445): `--model MODEL`, with `--account`: the binding's model. Absent: the mix's for the role and the class, on that account."
+            },
+            "carried": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Added (#2445): `--carried HEAD`, for a task carried from v2: the head that v2 left. In the published decision and in the binding; the bridge stamps the worker's first turn with it."
+            },
+            "wrote": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                "description": "A model family."
+              },
+              "description": "Added (#2445): `--wrote FAMILY`, with `--carried`: the families that v2 recorded for that head, which the lander counts as writers."
             }
           },
           "required": [
-            "step",
-            "to"
+            "step"
+          ],
+          "oneOf": [
+            {
+              "description": "v2's step: to a seat by its name (`to`), and `over` that seat; none of a v3 step's parts.",
+              "required": [
+                "to"
+              ],
+              "properties": {
+                "over": {
+                  "type": "string"
+                },
+                "account": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "model": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "carried": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "wrote": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            },
+            {
+              "description": "Added (#2445, hgl-ai#2448): a v3 step. It goes to the worker of its role for the task, by its name, and so names no seat and no host: the account gives the host. Where the worker is not bound, or the operator names a binding, it binds it so: `account`, and where wanted `model`; without an account it names no model. `over` (`--over`) is a boolean: write over a turn on a host whose bridge does not answer.",
+              "properties": {
+                "to": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "host": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "seat": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "over": {
+                  "type": "boolean"
+                }
+              },
+              "oneOf": [
+                {
+                  "description": "A binding named: its account, and its model where wanted.",
+                  "required": [
+                    "account"
+                  ],
+                  "oneOf": [
+                    {
+                      "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+                      "required": [
+                        "carried",
+                        "wrote"
+                      ]
+                    },
+                    {
+                      "description": "Not carried.",
+                      "properties": {
+                        "carried": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        },
+                        "wrote": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "description": "No binding named: the coordinator's own choice.",
+                  "properties": {
+                    "account": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "oneOf": [
+                    {
+                      "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+                      "required": [
+                        "carried",
+                        "wrote"
+                      ]
+                    },
+                    {
+                      "description": "Not carried.",
+                      "properties": {
+                        "carried": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        },
+                        "wrote": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
           ]
         }
       },
@@ -142,7 +282,7 @@
         },
         "value": {
           "type": "object",
-          "description": "What the step takes: the step, and the seat it goes to.",
+          "description": "What the step takes: the step, and the seat it goes to. A v2 step names its seat (`to`); a v3 step (#2445) names none, and may name a binding and a task carried from v2.",
           "properties": {
             "step": {
               "type": "string",
@@ -166,14 +306,154 @@
               "description": "The seat the step goes to (RoutingEvent's to)."
             },
             "over": {
+              "type": [
+                "string",
+                "boolean"
+              ],
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+              "description": "--over SEAT: the first seat's bridge does not answer. A v3 step (#2445): true, `--over`, with no seat: the bridge that takes the bind writes the binding over the turn that the worker's document shows."
+            },
+            "account": {
               "type": "string",
               "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-              "description": "--over SEAT: the first seat's bridge does not answer."
+              "description": "Added (#2445): `--account ACCOUNT`, a row of doc.rules accounts: the binding's account, which gives its host."
+            },
+            "model": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
+              "description": "Added (#2445): `--model MODEL`, with `--account`: the binding's model. Absent: the mix's for the role and the class, on that account."
+            },
+            "carried": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$",
+              "description": "Added (#2445): `--carried HEAD`, for a task carried from v2: the head that v2 left. In the published decision and in the binding; the bridge stamps the worker's first turn with it."
+            },
+            "wrote": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,22}$",
+                "description": "A model family."
+              },
+              "description": "Added (#2445): `--wrote FAMILY`, with `--carried`: the families that v2 recorded for that head, which the lander counts as writers."
             }
           },
           "required": [
-            "step",
-            "to"
+            "step"
+          ],
+          "oneOf": [
+            {
+              "description": "v2's step: to a seat by its name (`to`), and `over` that seat; none of a v3 step's parts.",
+              "required": [
+                "to"
+              ],
+              "properties": {
+                "over": {
+                  "type": "string"
+                },
+                "account": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "model": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "carried": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "wrote": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                }
+              }
+            },
+            {
+              "description": "Added (#2445, hgl-ai#2448): a v3 step. It goes to the worker of its role for the task, by its name, and so names no seat and no host: the account gives the host. Where the worker is not bound, or the operator names a binding, it binds it so: `account`, and where wanted `model`; without an account it names no model. `over` (`--over`) is a boolean: write over a turn on a host whose bridge does not answer.",
+              "properties": {
+                "to": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "host": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "seat": {
+                  "enum": [],
+                  "description": "Absent: no value passes an empty enum."
+                },
+                "over": {
+                  "type": "boolean"
+                }
+              },
+              "oneOf": [
+                {
+                  "description": "A binding named: its account, and its model where wanted.",
+                  "required": [
+                    "account"
+                  ],
+                  "oneOf": [
+                    {
+                      "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+                      "required": [
+                        "carried",
+                        "wrote"
+                      ]
+                    },
+                    {
+                      "description": "Not carried.",
+                      "properties": {
+                        "carried": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        },
+                        "wrote": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "description": "No binding named: the coordinator's own choice.",
+                  "properties": {
+                    "account": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "model": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  },
+                  "oneOf": [
+                    {
+                      "description": "A task carried from v2: the head that v2 left and the families that wrote it, together.",
+                      "required": [
+                        "carried",
+                        "wrote"
+                      ]
+                    },
+                    {
+                      "description": "Not carried.",
+                      "properties": {
+                        "carried": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        },
+                        "wrote": {
+                          "enum": [],
+                          "description": "Absent: no value passes an empty enum."
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
           ]
         }
       },

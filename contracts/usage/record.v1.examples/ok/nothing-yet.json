@@ -1,0 +1,9 @@
+{
+  "cost": {
+    "input_tokens": 0,
+    "output_tokens": 0
+  },
+  "findings": 0,
+  "failures": 0,
+  "by": []
+}

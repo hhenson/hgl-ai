@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "coord-bind-review-final-hgl-ai-2448-1",
+    "kind": "evt.coordinator.decision",
+    "v": 1,
+    "time": "20261218T172001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448,
+      "pr": 2480,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701"
+    }
+  },
+  "body": {
+    "trigger": 87990,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "ready-review",
+    "action": "review",
+    "reason": "first in the queue; N has room; claude-a has room for claude-opus-5-5",
+    "binding": {
+      "worker": {
+        "kind": "worker",
+        "role": "review-final",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "number": 1,
+      "host": "host-b",
+      "account": "codex-b",
+      "model": "gpt-6.2-sol"
+    }
+  }
+}
