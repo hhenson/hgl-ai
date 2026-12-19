@@ -241,9 +241,18 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
         let args = ctx.args.as_slice();
         if args == ["roles", "turn"] || args == ["turn"] {
             let j = job::Job::parse(ctx.request.as_ref().context("missing request")?)?;
+            // The kit consumed --host-file. Give each child the same
+            // override, ahead of the inherited host file and XDG defaults.
+            let mut env = std::borrow::Cow::Borrowed(env);
+            if let Some(path) = &ctx.host_file {
+                env.to_mut().insert(
+                    hgl_ai_kit::settings::HOST_FILE_ENV.into(),
+                    path.as_os_str().to_owned(),
+                );
+            }
             let result = rt.block_on(async {
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
-                let turn = turn::turn(env, &j, out, rx);
+                let turn = turn::turn(&env, &j, out, rx);
                 tokio::pin!(turn);
                 tokio::select! {
                     done = &mut turn => done,
@@ -252,7 +261,7 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
             });
             Ok(hgl_ai_kit::command::Done::new(result, ""))
         } else if args.starts_with(&["note".into(), "send".into()]) {
-            rt.block_on(note_send::send_in_turn(env, &args[2..]))
+            rt.block_on(note_send::send_in_turn(env, &args[2..], input))
         } else {
             anyhow::bail!("expected roles turn or note send")
         }

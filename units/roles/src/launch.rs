@@ -35,7 +35,17 @@ fn command(env: &Env, name: &str) -> Result<Command> {
     let mut cmd = Command::new(name);
     cmd.env_clear().env("PATH", path).kill_on_drop(true);
     // Do not pass a bridge's hub or forge credentials to a model.
-    for key in ["HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TERM", "SHELL"] {
+    for key in [
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "TERM",
+        "SHELL",
+        "XDG_CONFIG_HOME",
+        hgl_ai_kit::settings::HOST_FILE_ENV,
+    ] {
         if let Some(v) = env.get(OsStr::new(key)) {
             cmd.env(key, v);
         }

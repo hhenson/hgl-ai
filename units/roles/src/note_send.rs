@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::command::{self, Done, MAX_REQUEST_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr};
+use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead};
 
 #[derive(Deserialize, Serialize)]
 pub struct Draft {
@@ -44,9 +44,13 @@ impl<'a> TurnSend<'a> {
     }
 }
 
-pub async fn send_in_turn(env: &crate::Env, args: &[String]) -> Result<Done> {
+pub async fn send_in_turn(
+    env: &crate::Env,
+    args: &[String],
+    input: &mut dyn BufRead,
+) -> Result<Done> {
     let turn = TurnSend::detect(env)?;
-    let draft = parse(args)?;
+    let draft = parse(args, input)?;
     let sent = endpoint::submit(turn.endpoint, turn.token, draft).await?;
     let text = if sent["deferred"] == true {
         "Ready build requested at round end"
@@ -56,7 +60,7 @@ pub async fn send_in_turn(env: &crate::Env, args: &[String]) -> Result<Done> {
     Ok(Done::new(sent, text))
 }
 
-fn parse(args: &[String]) -> Result<Draft> {
+fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
     let mut opts = BTreeMap::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -82,6 +86,9 @@ fn parse(args: &[String]) -> Result<Draft> {
     }
     let body = match (opts.remove("--body"), opts.remove("--body-file")) {
         (Some(s), None) => s,
+        (None, Some(p)) if p == "-" => {
+            command::read_bounded(input, "standard input", MAX_REQUEST_BYTES)?
+        }
         (None, Some(p)) => {
             command::read_bounded(std::fs::File::open(p)?, "body file", MAX_REQUEST_BYTES)?
         }
@@ -257,12 +264,27 @@ pub fn stamp_ready(job: &Job, head: &str) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn stdin_body_is_bounded_utf8() {
+        let args = ["--kind", "blocked", "--body-file", "-"].map(String::from);
+        let body = vec![b'x'; MAX_REQUEST_BYTES + 1];
+        assert_eq!(
+            parse(&args, &mut &body[..MAX_REQUEST_BYTES])
+                .unwrap()
+                .body
+                .len(),
+            MAX_REQUEST_BYTES
+        );
+        assert!(parse(&args, &mut body.as_slice()).is_err());
+        assert!(parse(&args, &mut &[0xff][..]).is_err());
+    }
+
+    #[test]
     fn legacy_task_headers_are_dropped() {
         let args = "--kind blocked --body text --repo bad --issue 54 --from other --head forged"
             .split_whitespace()
             .map(String::from)
             .collect::<Vec<_>>();
-        let d = parse(&args).unwrap();
+        let d = parse(&args, &mut std::io::empty()).unwrap();
         check_target(&d).unwrap();
         let v = serde_json::to_value(d).unwrap();
         for k in ["repo", "issue", "from", "head"] {
@@ -283,12 +305,19 @@ mod tests {
                 .split_whitespace()
                 .map(String::from)
                 .collect::<Vec<_>>();
-            assert!(check_target(&parse(&args).unwrap()).is_err(), "{draft}");
+            assert!(
+                check_target(&parse(&args, &mut std::io::empty()).unwrap()).is_err(),
+                "{draft}"
+            );
         }
     }
     #[tokio::test]
     async fn submit_refuses_an_endpoint_off_loopback() {
-        let d = parse(&["--kind", "ready", "--body", "text"].map(String::from)).unwrap();
+        let d = parse(
+            &["--kind", "ready", "--body", "text"].map(String::from),
+            &mut std::io::empty(),
+        )
+        .unwrap();
         assert!(
             endpoint::submit("192.0.2.1:1", "t", d)
                 .await

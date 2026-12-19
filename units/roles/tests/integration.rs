@@ -171,7 +171,8 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
             let kind = msg["kind"].as_str().unwrap();
-            let version = if matches!(kind, "evt.roles.run" | "evt.roles.done") {
+            let version = if matches!(kind, "evt.roles.run" | "evt.roles.done" | "req.builder.run")
+            {
                 2
             } else {
                 1
@@ -215,6 +216,54 @@ fn find<'a>(result: &'a Value, kind: &str) -> Option<&'a Value> {
         .unwrap()
         .iter()
         .find(|m| m["kind"] == kind)
+}
+
+#[test]
+fn child_commands_inherit_the_selected_host_settings_only() {
+    let f = Fixture::new();
+    for program in ["hgl-ai", "seat-claude"] {
+        let path = f.root.join("bin").join(program);
+        fs::rename(&path, path.with_extension("player")).unwrap();
+        script(
+            &path,
+            r#"
+[ -z "${HGL_AI_HUB_CREDENTIAL:-}" ] && [ -z "${FORGE_TOKEN:-}" ] || exit 1
+printf '%s\n%s\n' "${HGL_AI_HOST_FILE:-}" "${XDG_CONFIG_HOME:-}" >"$1.settings"
+exec "$0.player" "$@""#,
+        );
+    }
+    let xdg = f.root.join("custom-config");
+    for (flag, expected) in [(None, "env.toml"), (Some("explicit.toml"), "explicit.toml")] {
+        let mut cmd = f.command(&assign());
+        cmd.env("XDG_CONFIG_HOME", &xdg)
+            .env("HGL_AI_HOST_FILE", "env.toml")
+            .env("FORGE_TOKEN", "must-not-be-inherited");
+        if let Some(file) = flag {
+            cmd.args(["--host-file", file]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for child in ["tree", "where", "cap", "run"] {
+            let got = fs::read_to_string(f.root.join(format!("{child}.settings"))).unwrap();
+            assert_eq!(got, format!("{expected}\n{}\n", xdg.display()), "{child}");
+        }
+    }
+}
+
+#[test]
+fn note_send_reads_dash_from_the_turn_input() {
+    let f = Fixture::new();
+    fs::write(f.root.join("-"), "wrong source").unwrap();
+    f.adaptor(
+        r#"printf 'first\nsecond\n' | hgl-ai note send --kind done --body-file - --json >sent
+exec run/program "$@""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(
+        find(&r, "evt.roles.done").unwrap()["body"]["text"],
+        "first\nsecond\n"
+    );
 }
 
 #[test]
