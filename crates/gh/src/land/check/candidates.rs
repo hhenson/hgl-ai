@@ -6,6 +6,9 @@ use hgl_ai_proto::Kind;
 
 use super::*;
 
+/// A clean, ready PR the coordinator has not yet projected.
+pub(crate) const WAITING_TO_JOIN: &str = "waiting to join";
+
 #[derive(Default)]
 pub struct Candidates {
     /// All open PRs at the last read, including those without a clean review.
@@ -104,7 +107,7 @@ impl Candidates {
             } else if !ready_items(&items, false) {
                 "waiting for landing prerequisites"
             } else {
-                "waiting to join"
+                WAITING_TO_JOIN
             };
             reasons.insert(*pr, reason);
         }

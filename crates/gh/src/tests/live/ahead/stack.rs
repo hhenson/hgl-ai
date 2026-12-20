@@ -29,6 +29,66 @@ impl Rig {
     }
 }
 
+impl Rig {
+    /// The dispatch key whose current attempt is `job`.
+    async fn pair_of(&self, job: &BuildJob) -> String {
+        for key in self.r.b.state_keys("gate.build.").await.unwrap() {
+            let value = self.r.b.state_get(&key).await.unwrap().unwrap().value;
+            let d: Value = serde_json::from_str(&value).unwrap();
+            if d["asked"]["id"] == job.id.as_str() {
+                return key;
+            }
+        }
+        panic!("no dispatch for {}", job.id)
+    }
+
+    /// A landing on the old main asks for #7's pair and adopts its job.
+    /// Like a real landing it reads the forge, so it can restore a retirement.
+    async fn adopt(&self, main: &str) -> VerdictState {
+        let fx = self.queue_forge(false);
+        let builds = controller_builds();
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+            crate::builds::verdict_state_checked(
+                Some(&self.r.b),
+                crate::builds::Requests::Landing(Some(&builds)),
+                None,
+                Some(&forge),
+                "demo",
+                7,
+                self.r.name,
+                &self.r.head,
+                main,
+            )
+            .await
+            .unwrap()
+        })
+        .await
+    }
+
+    /// Three ordered clean cars with running gates, then main moves under them.
+    async fn running_stack(&mut self) -> (Vec<BuildJob>, String) {
+        self.r
+            .b
+            .state_put("train.order.demo", "7 8 9")
+            .await
+            .unwrap();
+        for (pr, head) in [(7, &self.r.head), (8, &self.b), (9, &self.c)] {
+            self.review(pr, head, Verdict::Clean).await;
+        }
+        self.reconcile(&mut Coordinator::default(), false)
+            .await
+            .unwrap();
+        let jobs = self.jobs().await;
+        for (seq, job) in jobs.iter().enumerate() {
+            self.running(job, seq as u64 + 1).await;
+        }
+        let old = self.main.clone();
+        self.main = commit_on(&self.r.seed, "main", &self.main, "other.txt", "other");
+        (jobs, old)
+    }
+}
+
 fn bases(jobs: &[BuildJob]) -> Vec<(u64, Vec<String>)> {
     jobs.iter()
         .map(|j| (j.issue, j.train_base.clone()))
@@ -160,10 +220,37 @@ async fn the_controllers_order_supplies_members_without_receipts() {
     // An unanswered findings receipt at the head still excludes a member.
     t.review(8, &t.b, Verdict::Findings).await;
     t.reconcile(&mut coord, false).await.unwrap();
-    let snapshot = t.snapshot().await;
+    let only_7 = json!([{"pr": 7, "expected": t.r.head}]);
+    assert_eq!(t.snapshot().await["targets"], only_7);
+    // A later clean from the author's own family is no answer.
+    t.review(8, &t.b, Verdict::Clean).await;
+    crate::authors::record(&t.r.b, "demo", 8, [8], [Family::Claude])
+        .await
+        .unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], only_7);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn ready_waits_for_the_stacked_gate_of_a_newly_ordered_pr() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    bus.state_put("train.order.demo", "7").await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 1);
+    // The controller orders #8 after the projection and before its Ready.
+    bus.state_put("train.order.demo", "7 8").await.unwrap();
+    let fx = t.queue_forge(false);
+    super::super::super::at_ready::look_at_ready(&fx, bus, Some((8, &t.b))).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
     assert_eq!(
-        snapshot["targets"],
-        json!([{"pr": 7, "expected": t.r.head}])
+        bases(&jobs),
+        [(7, vec![]), (8, vec![t.main.clone(), t.r.head.clone()])]
     );
     t.r.stop().await;
 }
@@ -194,5 +281,119 @@ async fn a_main_move_stops_running_gates_but_a_landing_keeps_them() {
         let run = t.run(job).await;
         assert_eq!(runs::stop_reason(&run), Some(reason.as_str()), "{}", job.id);
     }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_main_move_stops_a_ready_gate_the_queue_reused() {
+    let mut t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let ready = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(
+        Some(bus),
+        Some(&ready),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    // The queue reuses it as its front gate.
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert!(!jobs[0].requester.ends_with(", ahead"));
+    t.running(&jobs[0], 1).await;
+    t.main = commit_on(&t.r.seed, "main", &t.main, "other.txt", "other");
+    t.reconcile(&mut coord, false).await.unwrap();
+    let reason = format!("cancelled by {}", t.s.coord_seat);
+    assert_eq!(
+        runs::stop_reason(&t.run(&jobs[0]).await),
+        Some(reason.as_str())
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_landing_that_adopts_before_the_fence_keeps_its_gate() {
+    let mut t = Rig::start(false).await;
+    let (jobs, old) = t.running_stack().await;
+    let pair = t.pair_of(&jobs[0]).await;
+    let barrier = t.r.b.pause_write_fixture(&pair, 0);
+    let mut coord = Coordinator::default();
+    let (look, adopted) = tokio::join!(t.reconcile(&mut coord, false), async {
+        barrier.wait().await;
+        let adopted = t.adopt(&old).await;
+        barrier.wait().await;
+        adopted
+    });
+    look.unwrap();
+    assert!(matches!(adopted, VerdictState::Building(id) if id.contains(&jobs[0].id)));
+    assert!(!runs::cancelling(&t.run(&jobs[0]).await));
+    for job in &jobs[1..] {
+        assert!(runs::cancelling(&t.run(job).await), "{}", job.id);
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_landing_that_restores_after_the_fence_keeps_its_gate() {
+    let mut t = Rig::start(false).await;
+    let (jobs, old) = t.running_stack().await;
+    let (arrived, fenced) = tokio::sync::oneshot::channel::<()>();
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    let hook: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+        arrived.send(()).unwrap();
+        resumed.await.unwrap();
+    });
+    let mut coord = Coordinator::default();
+    let look = crate::builds::ahead::AFTER_RETIRING_FENCE.scope(
+        std::cell::Cell::new(Some(hook)),
+        t.reconcile(&mut coord, false),
+    );
+    let (look, adopted) = tokio::join!(look, async {
+        fenced.await.unwrap();
+        let adopted = t.adopt(&old).await;
+        resume.send(()).unwrap();
+        adopted
+    });
+    look.unwrap();
+    assert!(matches!(adopted, VerdictState::Building(id) if id.contains(&jobs[0].id)));
+    assert!(!runs::cancelling(&t.run(&jobs[0]).await));
+    for job in &jobs[1..] {
+        assert!(runs::cancelling(&t.run(job).await), "{}", job.id);
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_stop_lost_with_the_lease_is_retried_on_the_unchanged_main() {
+    let mut t = Rig::start(false).await;
+    let (jobs, _) = t.running_stack().await;
+    let pair = t.pair_of(&jobs[0]).await;
+    let bus = &t.r.b;
+    let barrier = bus.pause_write_fixture(&pair, 0);
+    let name = "lock.gate.ahead.demo";
+    let mut coord = Coordinator::default();
+    let (look, stolen) = tokio::join!(t.reconcile(&mut coord, false), async {
+        barrier.wait().await;
+        let holder = bus.lock_get(name).await.unwrap().unwrap().holder;
+        let stolen = bus.lock_take_over(name, "other", &holder).await.unwrap();
+        barrier.wait().await;
+        stolen
+    });
+    assert!(look.is_err(), "{look:?}");
+    assert!(!runs::cancelling(&t.run(&jobs[0]).await));
+    assert!(stolen.release().await.unwrap());
+    t.reconcile(&mut coord, false).await.unwrap();
+    for job in &jobs {
+        assert!(runs::cancelling(&t.run(job).await), "{}", job.id);
+    }
+    assert_eq!(t.snapshot().await["main"], t.main);
     t.r.stop().await;
 }

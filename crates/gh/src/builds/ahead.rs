@@ -663,7 +663,13 @@ async fn cancel_obsolete(
         };
         let d: Dispatch = serde_json::from_str(&entry.value)
             .map_err(|_| invalid("unreadable gate build request"))?;
-        if !d.asked_ahead || d.repo.as_deref() != Some(repo) {
+        if d.repo.as_deref() != Some(repo) {
+            return Ok(None);
+        }
+        // On a superseded main, also a running Ready job the queue reused.
+        // A landing that adopted either kind clears its ownership.
+        let owned = stop.and_then(|_| d.owned());
+        if !d.asked_ahead && owned.is_none() {
             return Ok(None);
         }
         let id = d.asked.id.clone();
@@ -694,15 +700,22 @@ async fn cancel_obsolete(
             continue;
         }
         if run.status == BuildStatus::Running
-            && let Some(builds) = stop
+            && let (Some(builds), Some(attempt)) = (stop, &owned)
         {
-            if stop_superseded(bus, &d, &id, revision, lock, builds).await? {
+            let retire = Retire {
+                pair,
+                dispatch: &d,
+                dispatch_revision: entry.revision,
+                attempt,
+                run_revision: revision,
+            };
+            if retire.stop(bus, lock, builds, &run).await? {
                 continue;
             }
             return Ok(Some(id));
         }
-        if run.status != BuildStatus::Queued {
-            return Ok(Some(id));
+        if run.status != BuildStatus::Queued || !d.asked_ahead {
+            return Ok((run.status != BuildStatus::Queued).then_some(id));
         }
         lock.confirm("cancel obsolete queued build").await?;
         let reason = if coordinator {
@@ -719,36 +732,76 @@ async fn cancel_obsolete(
     Err(invalid("gate build kept changing during queue replacement"))
 }
 
-/// Ask the builder to stop a running coordinator job on a superseded main.
-/// Only the coordinator's own unadopted attempt qualifies: a landing that
-/// adopted the dispatch clears `asked_ahead`. True asks the caller to reread.
-/// A builder without running stops keeps the job; the queue still tracks it.
-async fn stop_superseded(
-    bus: &Bus,
-    d: &Dispatch,
-    id: &str,
-    revision: u64,
-    lock: &LandLock,
-    builds: &GateBuilds,
-) -> Result<bool> {
-    lock.confirm("stop build on a superseded main").await?;
-    let reason = format!("cancelled by {}", builds.sender);
-    let result = store::cancel_checked(bus, id, Some(revision), Some(&reason), |run, _| {
-        let owned = d.asked_ahead
-            && run.requester.as_deref() == Some(builds.requester.as_str())
-            && run.builder_job
-            && !run.worktree
-            && run.head.as_ref() == Some(&d.asked.head)
-            && run.base.as_ref() == Some(&d.asked.main);
-        std::future::ready(Ok(owned))
-    })
-    .await;
-    match result {
-        Ok(_) => Ok(false),
-        Err(store::StoreError::Bus(BusError::Conflict { .. })) => Ok(true),
-        Err(e) => {
-            tracing::info!(id, "superseded ahead build not stopped: {e}");
-            Ok(false)
+/// A running coordinator job on a superseded main (hgl-ai#2617).
+struct Retire<'a> {
+    pair: &'a str,
+    dispatch: &'a Dispatch,
+    dispatch_revision: u64,
+    attempt: &'a super::Attempt,
+    run_revision: u64,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    /// Runs between the retirement fence and the stop.
+    pub(crate) static AFTER_RETIRING_FENCE:
+        std::cell::Cell<Option<futures::future::BoxFuture<'static, ()>>>;
+}
+
+impl Retire<'_> {
+    /// Fence the dispatch as retiring before asking the builder to stop, as a
+    /// Ready supersession does. A landing that adopts first moves the dispatch
+    /// and the fence fails. A landing after the fence must restore the
+    /// retirement, which rewrites the run, and the stop fails on its
+    /// revision. Either way the caller rereads (true). A refused stop (an
+    /// older builder) keeps the job tracked; a bus or lease fault propagates,
+    /// so the look checkpoints no new main and retries the stop.
+    async fn stop(
+        &self,
+        bus: &Bus,
+        lock: &LandLock,
+        builds: &GateBuilds,
+        run: &hgl_ai_proto::build::Summary,
+    ) -> Result<bool> {
+        if store::cancelling(run) {
+            return Ok(false);
+        }
+        let mut fenced = self.dispatch.clone();
+        if !fenced.retiring {
+            fenced.retiring = true;
+            match super::save_dispatch(bus, self.pair, &fenced, self.dispatch_revision, Some(lock))
+                .await
+            {
+                Ok(_) => {}
+                Err(Error::Bus(BusError::Conflict { .. })) => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+        #[cfg(all(test, feature = "integration-tests"))]
+        if let Ok(Some(hook)) = AFTER_RETIRING_FENCE.try_with(std::cell::Cell::take) {
+            hook.await;
+        }
+        lock.confirm("stop build on a superseded main").await?;
+        let reason = format!("cancelled by {}", builds.sender);
+        let attempt = self.attempt;
+        let result = store::cancel_checked(
+            bus,
+            &attempt.id,
+            Some(self.run_revision),
+            Some(&reason),
+            |run, _| {
+                std::future::ready(Ok(super::at_ready::coordinator_run(&fenced, attempt, run)))
+            },
+        )
+        .await;
+        match result {
+            Ok(_) => Ok(false),
+            Err(store::StoreError::Bus(BusError::Conflict { .. })) => Ok(true),
+            Err(store::StoreError::Other(e)) => {
+                tracing::info!(id = attempt.id, "superseded ahead build not stopped: {e}");
+                Ok(false)
+            }
+            Err(e) => Err(store_err(e)),
         }
     }
 }

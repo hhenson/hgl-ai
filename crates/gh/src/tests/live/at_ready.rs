@@ -924,7 +924,12 @@ async fn repairing_the_order_immediately_releases_an_open_ready() {
     let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
     assert_eq!(ledger["prs"]["demo#7"]["asked"], false);
     assert_eq!(ledger["prs"]["demo#7"]["main"], t.r.m1);
+    // A readable order naming #7 makes it the coordinator's (hgl-ai#2617).
     bus.state_put("train.order.demo", "7").await.unwrap();
+    t.look(&fx).await;
+    assert!(t.jobs().await.is_empty());
+    // One without it releases the Ready at once.
+    bus.state_put("train.order.demo", "8").await.unwrap();
     t.look(&fx).await;
     assert_eq!(t.jobs().await.len(), 1);
     t.look(&fx).await;

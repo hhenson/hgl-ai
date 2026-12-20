@@ -279,12 +279,14 @@ head on current forge `main`.
    case verify order, head, main and the exact merge tree, then go to step 2.
    Otherwise obtain the required verdicts and cite them on `Builds:`.
    With `ahead` enabled, wait for an ordinary clean successor's projection.
-   An out-of-queue request can start a standalone build. For a successor,
+   An out-of-queue request for a PR outside `train.order.<repo>` can start a
+   standalone build; an ordered PR waits for its stacked gate. For a successor,
    request standalone checks only if `coord.ahead.<repo>` shows a projected
-   gate failure still awaiting readmission. Before requesting or retrying,
+   gate failure still awaiting readmission at the current head; a new head
+   readmits it (hgl-ai#2617). Before requesting or retrying,
    verify withdrawal and dependency holds are resolved and no other hold remains.
-   Verify a later clean receipt at the exact head and confirm current forge
-   `main`. Ask only for missing checks on that head merged onto `main` alone
+   Confirm current forge `main`; no later receipt is needed.
+   Ask only for missing checks on that head merged onto `main` alone
    with `hgl-ai build gate REPO --ahead PR@HEAD`
    (one pin), even with `at_ready` disabled. Recheck the head, main and tree
    before counting those passes.

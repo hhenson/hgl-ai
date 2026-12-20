@@ -10,6 +10,30 @@ mod order;
 mod stack;
 
 impl Rig {
+    /// With `ahead` enabled a lone draft is the outsider a manual gate still
+    /// checks on main alone (hgl-ai#2617).
+    async fn ask_draft(&self, pr: u64) -> Report {
+        let fx = self.forge(&self.main);
+        fx.api.set(|r| r.pulls.get_mut(&pr).unwrap().draft = true);
+        self.poll(&mut Queue::default(), &fx, &pr.to_string())
+            .await
+            .unwrap()
+    }
+
+    /// Heads ejected at a gate failure: the outsiders a manual gate still
+    /// checks on main alone, for readmission (hgl-ai#2617).
+    async fn eject(&self, heads: &[(u64, &String)]) {
+        let failed: serde_json::Map<String, Value> = heads
+            .iter()
+            .map(|(pr, head)| (pr.to_string(), json!({"head": head, "ejected_at": 0})))
+            .collect();
+        self.r
+            .b
+            .state_put("coord.ahead.demo", &json!({ "failed": failed }).to_string())
+            .await
+            .unwrap();
+    }
+
     fn queue_forge(&self, landed: bool) -> Fixture {
         let fx = self.forge(&self.main);
         if landed {
@@ -1775,7 +1799,7 @@ async fn approved_front_survives_a_hold_restart_and_competing_manual_gates() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
     // A protected standalone pass already exists for the future front.
-    let front = t.ask("8").await.positions.remove(0);
+    let front = t.ask_draft(8).await.positions.remove(0);
     let protected = &t.jobs().await[0];
     t.finish(protected, &json!(front.tree), BuildStatus::Pass)
         .await;
@@ -1869,7 +1893,7 @@ async fn order_edit_cannot_cross_manual_publication_and_matching_tail_keeps_its_
         )
     };
     let pause = bus.pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
-    let mut manual = Box::pin(t.ask("7"));
+    let mut manual = Box::pin(t.ask_draft(7));
     tokio::select! {
         _ = pause.wait() => {}
         report = &mut manual => panic!("manual gate missed publication barrier: {report:?}"),
@@ -2007,6 +2031,7 @@ async fn manual_and_ready_share_jobs_across_lease_takeover_and_main_changes() {
     use super::super::at_ready::look_at_ready;
 
     let mut t = Rig::start(false).await;
+    t.eject(&[(7, &t.r.head), (8, &t.b), (9, &t.c)]).await;
     let report = t.ask("9").await;
     let job = &t.jobs().await[0];
     // An outsider's Ready job has neither a queue projection nor a checkout.
@@ -2303,7 +2328,7 @@ async fn a_pass_of_a_shared_dispatch_is_judged_for_a_release_cut_by_the_queue_an
     hgl_ai_build::store::recipe_put(bus, &recipe, None)
         .await
         .unwrap();
-    let report = t.ask("7").await;
+    let report = t.ask_draft(7).await;
     let pos = &report.positions[0];
     // The dispatch of the pair belongs to another pull request, whose reduced pass it reads.
     for key in bus.state_keys("gate.build.").await.unwrap() {
@@ -2314,7 +2339,7 @@ async fn a_pass_of_a_shared_dispatch_is_judged_for_a_release_cut_by_the_queue_an
     }
     t.pass(80, t.r.name, &pos.head, &pos.base, &pos.tree).await;
     // The queue's gate, which follows the active job, and the Ready ask on main.
-    let again = t.ask("7").await;
+    let again = t.ask_draft(7).await;
     assert!(
         matches!(&again.positions[0].states[0].1, VerdictState::NotRun(why) if why.contains("release cut")),
         "{:?}",
@@ -2421,7 +2446,7 @@ async fn manual_gate_reuses_then_replaces_an_expired_ready_build_for_a_lone_cand
 }
 
 #[tokio::test]
-async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
+async fn manual_gates_join_the_queue_and_refuse_outsiders_on_main_alone() {
     let t = Rig::start(false).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
@@ -2485,28 +2510,32 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
             assert!(matches!(&pos.states[0].1, VerdictState::Building(id) if id.contains(&job.id)));
         }
     }
+    // An outsider is never gated on main alone (hgl-ai#2617).
     let report = t.ask("7 9").await;
-    assert_eq!(report.stopped, None);
-    assert!(report.messages[1].contains("no clean receipt"));
-    assert_eq!(report.positions[1].base, t.main);
+    assert!(report.stopped.unwrap().contains("no clean receipt"));
+    assert!(report.messages[1].contains("not gated on main alone"));
+    assert!(report.positions.is_empty() && !report.awaiting_refill);
     let fx = t.queue_forge(false);
     fx.api.set(|r| r.set_labels(9, &["hold"]));
     let held = t.poll(&mut Queue::default(), &fx, "9").await.unwrap();
-    assert!(held.messages[1].contains("held"));
+    assert!(held.stopped.unwrap().contains("held"));
     t.review(9, &t.c, Verdict::Clean).await;
-    assert!(t.ask("9").await.messages[1].contains("waiting to join"));
-    let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 3);
-    assert!(jobs[2].train_base.is_empty() && !jobs[2].at_ready);
-    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    let waiting = t.ask("9").await;
+    assert!(waiting.messages[1].contains("waiting to join"));
+    assert!(waiting.awaiting_refill && waiting.positions.is_empty());
+    assert_eq!(t.jobs().await.len(), 2);
     assert_eq!(before, bus.state_last("gate.ahead.demo").await.unwrap().1);
-    for job in &jobs {
-        assert_eq!(t.run(job).await.status, BuildStatus::Queued);
-    }
+    // It joins the stack instead.
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
-    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::Queued);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].issue, 9);
+    assert_eq!(
+        jobs[2].train_base,
+        [&t.main, &t.r.head, &t.b].map(String::clone)
+    );
     t.r.stop().await;
 }
 

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
 use crate::gate::order::Preference;
-use crate::land::check::{Candidate, Candidates};
+use crate::land::check::{Candidate, Candidates, WAITING_TO_JOIN};
 
 mod manual;
 mod order;
@@ -177,7 +177,9 @@ pub(in crate::builds) async fn defer_ready(
 }
 
 /// H1 can precede the coordinator checkpoint. Ejected heads outside both
-/// projections still need standalone proof.
+/// projections still need standalone proof. The controller's order supplies
+/// membership (hgl-ai#2617), so an ordered PR waits for its stacked gate even
+/// before the projection catches up with an order edit.
 async fn projected_or_dropped(
     bus: &Bus,
     repo: &str,
@@ -185,11 +187,8 @@ async fn projected_or_dropped(
     head: &str,
     train: bool,
 ) -> Result<bool> {
-    if train
-        && Preference::for_gate(bus, repo, true)
-            .await?
-            .dropped(pr, head)
-    {
+    let preference = Preference::for_gate(bus, repo, train).await?;
+    if (train && preference.dropped(pr, head)) || preference.prs.contains(&pr) {
         return Ok(true);
     }
     let (saved, _) = load(bus, repo).await?;
