@@ -1,6 +1,7 @@
 {
   "args": [
     "host-a=demo=12",
+    "--salvage",
     "--json"
   ],
   "exit": 0,
@@ -9,12 +10,10 @@
     "dir": "work/demo-12",
     "branch": "q12-fix",
     "local_branch": "q12-fix",
-    "freed_bytes": 912000000,
-    "salvage": "salvage/demo-12.patch",
+    "freed_bytes": 41000000,
+    "salvage": null,
     "deregistered": true,
-    "trees": [
-      "host-a=demo=12"
-    ],
+    "trees": [],
     "marked": true
   }
 }
