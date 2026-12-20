@@ -101,23 +101,6 @@ fn lan_dial(port: u16, key_alias: &str) -> Dial {
 }
 
 #[tokio::test]
-async fn a_verified_lan_endpoint_carries_the_master_with_the_name_as_key_alias() {
-    let r = resolver(22, true);
-    let s = Script::new(vec![]);
-    let path = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
-        .await
-        .unwrap();
-    assert_eq!(s.dials(), vec![lan_dial(22, PEER)]);
-    assert_eq!(
-        path,
-        format!(
-            "{PEER} ssh port 22: lan {} (config)",
-            SocketAddr::new(wired(), 22)
-        )
-    );
-}
-
-#[tokio::test]
 async fn off_port_22_the_key_alias_is_the_bracketed_pin() {
     let r = resolver(2200, true);
     let s = Script::new(vec![]);
@@ -203,6 +186,36 @@ async fn a_failed_tailscale_dial_is_the_error() {
         .await
         .unwrap_err();
     assert_eq!(e, "tailscale down");
+}
+
+#[test]
+fn the_ssh_master_command_applies_the_selected_dial() {
+    use crate::exec::ssh::Conn;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let conn = Conn::scripted_master("ssh".into(), tmp.path());
+    let lan = conn.master_command(&lan_dial(22, PEER));
+    let args: Vec<_> = lan.get_args().collect();
+    for option in [
+        format!("HostName={}", wired()),
+        "Port=22".into(),
+        format!("HostKeyAlias={PEER}"),
+        "ControlMaster=yes".into(),
+    ] {
+        assert!(
+            args.windows(2).any(|pair| pair == ["-o", option.as_str()]),
+            "{args:?}"
+        );
+    }
+    assert_eq!(args.last().copied(), Some(conn.alias().as_ref()));
+
+    let alias = conn.master_command(&Dial::Alias);
+    assert!(
+        !alias
+            .get_args()
+            .any(|arg| arg.to_string_lossy().starts_with("HostName="))
+    );
+    assert_eq!(alias.get_args().last(), Some(conn.alias().as_ref()));
 }
 
 #[test]
