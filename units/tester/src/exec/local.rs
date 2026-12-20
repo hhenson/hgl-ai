@@ -11,23 +11,24 @@ use std::{
 };
 type Identities = Vec<(u64, u64, u32)>;
 
-/// Freeze identities after the pack has reached its final location. Walk
-/// from / through pinned descriptors on retry, never reopening by name.
+/// The supervisor owns the work directory above the writable pack. Start
+/// there so a confined tester never needs to open its host ancestors.
 pub struct Input {
     digest: [u8; 32],
     chain: Identities,
 }
 impl Input {
-    fn open(path: &Path) -> std::io::Result<(std::fs::File, Identities)> {
+    fn open(root: &Path, path: &Path) -> std::io::Result<(std::fs::File, Identities)> {
         use rustix::fs::{Mode, OFlags, open, openat};
         use std::os::unix::fs::MetadataExt;
         let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let mut fd = std::fs::File::from(open("/", flags | OFlags::DIRECTORY, Mode::empty())?);
-        let mut chain = Vec::new();
-        let mut parts = path.components().peekable();
-        if parts.next() != Some(std::path::Component::RootDir) {
-            return Err(std::io::Error::other("expected absolute input"));
-        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::other("input outside work directory"))?;
+        let mut fd = std::fs::File::from(open(root, flags | OFlags::DIRECTORY, Mode::empty())?);
+        let m = fd.metadata()?;
+        let mut chain = vec![(m.dev(), m.ino(), m.mode())];
+        let mut parts = relative.components().peekable();
         while let Some(part) = parts.next() {
             let std::path::Component::Normal(name) = part else {
                 return Err(std::io::Error::other("invalid input path"));
@@ -46,13 +47,13 @@ impl Input {
         }
         Ok((fd, chain))
     }
-    pub fn freeze(path: &Path, digest: [u8; 32]) -> std::io::Result<Self> {
-        let (_, chain) = Self::open(path)?;
+    pub fn freeze(root: &Path, path: &Path, digest: [u8; 32]) -> std::io::Result<Self> {
+        let (_, chain) = Self::open(root, path)?;
         Ok(Self { digest, chain })
     }
-    fn unchanged(&self, path: &Path) -> bool {
+    fn unchanged(&self, root: &Path, path: &Path) -> bool {
         use sha2::{Digest, Sha256};
-        let Ok((mut file, chain)) = Self::open(path) else {
+        let Ok((mut file, chain)) = Self::open(root, path) else {
             return false;
         };
         let mut hash = Sha256::new();
@@ -64,6 +65,7 @@ impl Input {
 
 pub struct Local {
     pub launcher: Launcher,
+    pub input_root: PathBuf,
     pub inputs: BTreeMap<PathBuf, Input>,
     pub sdk: BTreeMap<String, String>,
 }
@@ -183,7 +185,7 @@ impl Executor for Local {
     fn verify_retry(&self) -> bool {
         self.inputs
             .iter()
-            .all(|(path, input)| input.unchanged(path))
+            .all(|(path, input)| input.unchanged(&self.input_root, path))
     }
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
         let create = || -> std::io::Result<String> {
@@ -379,14 +381,33 @@ fn retry_refuses_a_replaced_parent_even_with_identical_file_bytes() {
     let path = tests.join("check");
     std::fs::create_dir(&tests).unwrap();
     std::fs::write(&path, b"test").unwrap();
-    let input = Input::freeze(&path, Sha256::digest(b"test").into()).unwrap();
-    assert!(input.unchanged(&path));
+    let input = Input::freeze(&root, &path, Sha256::digest(b"test").into()).unwrap();
+    assert!(input.unchanged(&root, &path));
+    assert!(Input::open(&tests, &tests.join("../tests/check")).is_err());
     let saved = root.join("saved");
     std::fs::rename(&tests, &saved).unwrap();
     std::os::unix::fs::symlink(&saved, &tests).unwrap();
-    assert!(!input.unchanged(&path));
+    assert!(!input.unchanged(&root, &path));
     std::fs::remove_file(&tests).unwrap();
     std::fs::create_dir(&tests).unwrap();
     std::fs::hard_link(saved.join("check"), &path).unwrap();
-    assert!(!input.unchanged(&path));
+    assert!(Input::open(&tests, &saved.join("check")).is_err());
+    assert!(!input.unchanged(&root, &path));
+}
+
+#[test]
+fn verification_needs_only_search_access_above_the_work_directory() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("restricted");
+    let root = parent.join("work");
+    let path = root.join("program");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&path, b"test").unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let verified = Input::freeze(&root, &path, Sha256::digest(b"test").into())
+        .map(|input| input.unchanged(&root, &path));
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(verified.unwrap());
 }

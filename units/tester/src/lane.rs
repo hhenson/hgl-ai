@@ -399,12 +399,13 @@ impl Lane {
         let inputs = inputs
             .into_iter()
             .map(|(path, digest)| {
-                let frozen = crate::exec::local::Input::freeze(&path, digest)?;
+                let frozen = crate::exec::local::Input::freeze(&root, &path, digest)?;
                 Ok((path, frozen))
             })
             .collect::<Result<_>>()?;
         let exec = Local {
             launcher: self.launcher.clone(),
+            input_root: root,
             inputs,
             sdk: self.cfg.sdk.clone(),
         };
