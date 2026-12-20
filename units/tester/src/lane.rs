@@ -396,6 +396,13 @@ impl Lane {
             log_dir: dir,
             ..Default::default()
         };
+        let inputs = inputs
+            .into_iter()
+            .map(|(path, digest)| {
+                let frozen = crate::exec::local::Input::freeze(&path, digest)?;
+                Ok((path, frozen))
+            })
+            .collect::<Result<_>>()?;
         let exec = Local {
             launcher: self.launcher.clone(),
             inputs,

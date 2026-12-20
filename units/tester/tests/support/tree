@@ -9,6 +9,8 @@ make)
   printf '{"key":"test-a=demo=12","dir":"%s"}\n' "$dir"
   ;;
 free)
+  flag="$(dirname "$4")/fail-free"
+  if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"busy"}'; exit 1; fi
   grep -q '"kind":"run"' "$4"
   echo '{"key":"test-a=demo=12","freed":true}'
   ;;

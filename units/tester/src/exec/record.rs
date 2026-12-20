@@ -19,6 +19,9 @@ use crate::lock::FileLock;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Container {
+    /// The cap supervisor owns the inner session, subreaper or profile.
+    /// Its private result stream survives loss of the tester.
+    Cap { pid: u32, leader: u64 },
     /// A transient slice whose cgroup proves it empty (Linux): a step's.
     Slice { name: String },
     /// A transient scope in `slice`, whose cgroup proves it empty (Linux): any other
@@ -292,6 +295,7 @@ fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    let _ = std::fs::remove_file(file(dir, nonce, "cap"));
     match std::fs::remove_file(file(dir, nonce, "lock")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -299,6 +303,9 @@ fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
 }
 
 impl Held {
+    pub fn evidence(&self) -> PathBuf {
+        file(&self.dir, &self.record.nonce, "cap")
+    }
     /// Keep the lock across retries, including when JSON unlink fails.
     pub(crate) fn try_remove(&self) -> io::Result<()> {
         remove(&self.dir, &self.record.nonce, &self.lock)

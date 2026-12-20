@@ -59,6 +59,7 @@ const PIPED_LOG_BYTES: u64 = 64 << 20;
 /// Starts a lane's children; see the module documentation.
 #[derive(Clone, Default)]
 pub struct Launcher {
+    fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
 }
 
@@ -69,6 +70,7 @@ struct Recorder {
 
 /// One command about to start, recorded or not.
 pub struct Launch {
+    fenced: Arc<std::sync::atomic::AtomicBool>,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
     profile: &'static str,
@@ -100,6 +102,7 @@ impl Launcher {
     /// [`Method::Scope`], else a session.
     pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
         Launcher {
+            fenced: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
                 method,
@@ -117,8 +120,15 @@ impl Launcher {
         self.recorder.as_ref().map(|r| r.method == Method::Scope)
     }
 
+    pub fn fenced(&self) -> bool {
+        self.fenced.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Record a command that is about to start: `what` it is and everything it may write.
     pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
+        if self.fenced() {
+            return Err(io::Error::other("cap recovery required"));
+        }
         let recorded = if let Some(r) = &self.recorder {
             let held = r.records.create(Record {
                 nonce: new_nonce()?,
@@ -135,6 +145,7 @@ impl Launcher {
             None
         };
         Ok(Launch {
+            fenced: self.fenced.clone(),
             recorded,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
             diagnostics: None,
@@ -146,10 +157,9 @@ impl Launcher {
             },
         })
     }
-    /// Take over the commands of former holders, before anything is cleaned: kill what
-    /// each record's container holds, then remove the records proven empty (a slice), and
-    /// those that prove nothing (a session) after the kill. A slice that does not empty
-    /// keeps its record for the next start. Records live processes hold are left alone.
+    /// A session around cap cannot prove anything about its inner command.
+    /// Wait for cap itself to finish draining descendants. Retain unknown
+    /// records and their tree claims, including legacy outer sessions.
     pub fn take_over(&self) -> io::Result<Survey> {
         let Some(r) = &self.recorder else {
             return Ok(Survey::default());
@@ -159,14 +169,37 @@ impl Launcher {
             s.dead += 1;
             let Some(record) = dead.record.clone() else {
                 s.unproven.push(None);
-                dead.remove()?;
                 continue;
             };
             match &record.container {
-                Container::Slice { .. } | Container::Scope { .. } => {
-                    s.killed += container::kill_carriers(&record.nonce);
-                    s.unproven.push(Some(record.roots.clone()));
+                Container::Cap { pid, leader } => {
+                    let path = r.records.dir().join(format!("{}.cap", record.nonce));
+                    let proven = (|| -> io::Result<bool> {
+                        let file = std::fs::File::open(path)?;
+                        if let Ok(process) = crate::procs::Process::open(*pid)
+                            && process.start_token().ok() == Some(*leader)
+                            && process.signal(libc::SIGTERM).is_ok()
+                        {
+                            s.killed += 1;
+                        }
+                        // stderr holds this flock from before exec until cap exits.
+                        file.lock()?;
+                        Ok(matches!(
+                            cap_output(file, Box::new(io::sink()))?,
+                            CapReply::Result(_)
+                        ))
+                    })();
+                    if matches!(proven, Ok(true)) {
+                        dead.remove()?;
+                        s.proven += 1;
+                    } else {
+                        s.unproven.push(Some(record.roots));
+                    }
+                }
+                Container::Session { sid: None, .. } => {
+                    // The gate cannot have received its permit.
                     dead.remove()?;
+                    s.proven += 1;
                 }
                 #[cfg(target_os = "macos")]
                 Container::Profile { sid, leader, .. } => {
@@ -175,21 +208,14 @@ impl Launcher {
                     s.proven += 1;
                     dead.remove()?;
                 }
-                Container::Session { sid, leader } => {
-                    if let Some(sid) = sid {
-                        let session = container::Session {
-                            sid: *sid,
-                            leader: *leader,
-                            nonce: &record.nonce,
-                        };
-                        s.killed += container::empty_session(&session, GRACE);
-                    }
-                    s.unproven.push(Some(record.roots.clone()));
-                    dead.remove()?;
-                }
+                _ => s.unproven.push(Some(record.roots)),
             }
         }
         s.live = r.records.live()?;
+        self.fenced.store(
+            !s.unproven.is_empty() || s.live != 0,
+            std::sync::atomic::Ordering::Release,
+        );
         Ok(s)
     }
 }
@@ -255,31 +281,7 @@ impl Launch {
         c
     }
 
-    /// Run `cmd` under `spec` with stdout and stderr into `log`.
-    pub fn run(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        let mut r = StepRun {
-            cap: Some(spec.mem_bytes),
-            ..StepRun::default()
-        };
-        let file = match std::fs::File::create(log) {
-            Ok(f) => f,
-            Err(e) => {
-                r.error = Some(format!("{}: {e}", log.display()));
-                return r;
-            }
-        };
-        let err = match file.try_clone() {
-            Ok(f) => f,
-            Err(e) => {
-                r.error = Some(format!("{}: {e}", log.display()));
-                return r;
-            }
-        };
-        self.capped(cmd, spec, file.into(), Box::new(err), cancel, r)
-    }
-
-    /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
-    /// A5): its stdout and stderr are the write ends of one pipe, and a supervisor thread
+    /// Test stdout and stderr share one pipe. A supervisor thread
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
@@ -301,18 +303,18 @@ impl Launch {
         let (mut reader, writer) = match std::io::pipe() {
             Ok(p) => p,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the test output: {e}"));
                 return r;
             }
         };
         if let Err(e) = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK) {
-            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            r.error = Some(format!("a pipe for the test output: {e}"));
             return r;
         }
         let err = match writer.try_clone() {
             Ok(w) => w,
             Err(e) => {
-                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                r.error = Some(format!("a pipe for the test output: {e}"));
                 return r;
             }
         };
@@ -373,13 +375,19 @@ impl Launch {
         use std::os::unix::process::CommandExt;
         #[cfg(all(test, feature = "integration"))]
         let mut command = Command::new(
-            std::path::Path::new("tests/support/cap")
-                .canonicalize()
-                .unwrap(),
+            std::env::var_os("HGL_AI_TEST_CAP")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new("tests/support/cap").canonicalize().unwrap()),
         );
         #[cfg(not(all(test, feature = "integration")))]
         let mut command =
             Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
+        if Path::new(command.get_program())
+            .file_name()
+            .is_some_and(|p| p == "hgl-ai")
+        {
+            command.arg("cap");
+        }
         command
             .arg(format!("{}B", spec.mem_bytes))
             .args(["--profile", self.profile]);
@@ -429,10 +437,7 @@ impl Launch {
             command.current_dir(dir);
         }
         let mut gated = gate(&self.tag(&command));
-        gated
-            .stdin(Stdio::piped())
-            .stdout(stdout)
-            .stderr(Stdio::piped());
+        gated.stdin(Stdio::piped()).stdout(stdout);
         // SAFETY: setsid is async signal safe and has no arguments.
         unsafe {
             gated.pre_exec(|| {
@@ -446,6 +451,15 @@ impl Launch {
         let before = children_cpu();
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
+            // A private descriptor for cap only. The trusted redirect above
+            // closes it before invoking the test, even through env -i.
+            let evidence = if let Some((held, _)) = &self.recorded {
+                std::fs::File::create_new(held.evidence())?
+            } else {
+                tempfile::tempfile()?
+            };
+            evidence.lock()?;
+            gated.stderr(evidence.try_clone()?);
             let Some(((mut child, pid), _hook)) = cancel.launch(|| {
                 let child = gated.spawn()?;
                 let pid = Arc::new(std::sync::Mutex::new(Some(child.id())));
@@ -466,9 +480,9 @@ impl Launch {
             drop(gated);
             let permit = (|| -> io::Result<()> {
                 if let Some((held, _)) = &mut self.recorded {
-                    held.set_container(Container::Session {
-                        sid: Some(child.id()),
-                        leader: Some(leader_token(child.id())?),
+                    held.set_container(Container::Cap {
+                        pid: child.id(),
+                        leader: leader_token(child.id())?,
                     })?;
                 }
                 if let Some(registration) = &self.registration {
@@ -483,21 +497,23 @@ impl Launch {
                 return Err(e);
             }
             r.launched = Some(started);
-            // Drain cap concurrently and sweep the session before reaping its leader.
-            let reader = child.stderr.take().unwrap();
-            let output = std::thread::spawn(move || cap_output(reader, stderr));
             let exited = wait_for_exit(&child);
             *pid.lock().unwrap() = None;
-            self.finish(exited.is_ok().then_some(&child));
             let status = child.wait();
-            let line = output
-                .join()
-                .map_err(|_| io::Error::other("cap reader failed"))?;
             exited?;
             let status = status?
                 .code()
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
-            apply_reply(&mut r, status, line?)
+            use std::io::Seek;
+            let mut evidence = evidence;
+            evidence.rewind()?;
+            let reply = cap_output(evidence, stderr)?;
+            let complete = matches!(reply, CapReply::Result(_)) || matches!(status, 2 | 126 | 127);
+            apply_reply(&mut r, status, reply)?;
+            if complete && let Some((held, _)) = self.recorded.take() {
+                held.remove()?;
+            }
+            Ok(())
         })();
         r.wall = started.elapsed();
         r.cpu = Some(children_cpu().saturating_sub(before));
@@ -514,6 +530,11 @@ impl Launch {
             return;
         };
         let record = held.record();
+        if matches!(record.container, Container::Cap { .. }) {
+            self.fenced
+                .store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
         if let Container::Session {
             sid: Some(sid),
             leader,
@@ -738,6 +759,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unproven_takeover_keeps_the_record_and_blocks_new_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let (mut held, _) = launch.recorded.take().unwrap();
+        held.set_container(Container::Cap {
+            pid: std::process::id(),
+            leader: u64::MAX,
+        })
+        .unwrap();
+        let path = held.evidence();
+        std::fs::write(&path, b"incomplete").unwrap();
+        drop(held);
+        for _ in 0..2 {
+            let survey = launcher.take_over().unwrap();
+            assert_eq!(
+                survey.unproven,
+                vec![Some(vec![dir.path().display().to_string()])]
+            );
+            assert!(launcher.start("step", &[]).is_err());
+            assert!(path.exists());
+        }
+    }
+
+    // Installed boundary probe. The ordinary gate plays cap from the unit fixture.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn installed_cap_drains_the_inner_command_after_owner_loss() {
+        use std::io::BufRead;
+        let Some(program) = std::env::var_os("HGL_AI_TEST_CAP") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let (mut held, _) = launch.recorded.take().unwrap();
+        let path = held.evidence();
+        let proof = std::fs::File::create_new(&path).unwrap();
+        proof.lock().unwrap();
+        let mut command = Command::new(program);
+        if Path::new(command.get_program())
+            .file_name()
+            .is_some_and(|p| p == "hgl-ai")
+        {
+            command.arg("cap");
+        }
+        // The read holds the inner session until takeover. With no
+        // nonce on the command, sweeping carriers cannot pass this.
+        let mut child = command
+            .args(["1G", "--profile", "test", "--writable"])
+            .arg(dir.path())
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                r#"exec 2>&1; echo "$$"; read -r line"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(proof)
+            .spawn()
+            .unwrap();
+        drop(command);
+        let mut ready = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        ready.read_line(&mut line).unwrap();
+        let pid = line.trim().parse::<u32>().unwrap();
+        assert_ne!(pid, child.id());
+        held.set_container(Container::Cap {
+            pid: child.id(),
+            leader: leader_token(child.id()).unwrap(),
+        })
+        .unwrap();
+        drop(held); // owner lost without normal cleanup
+        let survey = launcher.take_over().unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert_eq!(survey.proven, 1, "{survey:?}");
+        assert!(!path.exists());
+        assert!(
+            !crate::procs::list()
+                .iter()
+                .any(|p| p.pid == pid && !p.zombie)
+        );
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn test_output_is_a_bounded_pipe_even_for_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"test -p /dev/fd/1 && test -p /dev/fd/2 || exit 12
+            dd if=/dev/zero bs=1048576 count=65 >&2"#,
+        ]);
+        let run = launcher.start("step", &[dir.path()]).unwrap().run_piped(
+            &cmd,
+            CapSpec::new(1 << 30),
+            &log,
+            &Cancel::default(),
+        );
+        assert_eq!(run.exit, Some(0), "{run:?}");
+        assert_eq!(log.metadata().unwrap().len(), PIPED_LOG_BYTES);
+    }
+
+    #[test]
     fn launch_failures_and_host_oom_are_not_build_failures() {
         let mut run = StepRun::default();
         let line = b"hgl-ai cap: cannot start\n";
@@ -784,7 +914,7 @@ mod tests {
 printf '%s\n' '{"cap":"result"}' >&2
 printf unfinished >&2"#,
         ]);
-        let run = launcher.start("step", &[dir.path()]).unwrap().run(
+        let run = launcher.start("step", &[dir.path()]).unwrap().run_piped(
             &cmd,
             CapSpec::new(1 << 30),
             &log,

@@ -233,6 +233,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shared_diagnostics_mask_before_shortening_and_preserve_offsets() {
+        let mut s = sample();
+        let value = format!("token={} {}", "opaque".repeat(80), "é".repeat(300));
+        let mut finding = Found::new(Severity::Error, value.clone(), 8, 99);
+        finding.file = Some(value.clone());
+        finding.code = Some(value.clone());
+        finding.source = Some(value.clone());
+        let mut collect = Collect::default();
+        collect.add(
+            "unit",
+            Parsed {
+                errors: vec![finding],
+                ..Default::default()
+            },
+        );
+        collect.fill(&mut s);
+        s.warnings.insert(value.clone(), 1);
+        let mut step = StepSummary::new("unit", StepStatus::Fail);
+        step.reason = Some(value.clone());
+        s.steps.push(step);
+        s.reason = Some(value);
+        let shared = bounded(&s);
+        let error = &shared.errors[0];
+        assert_eq!((error.start, error.end), (8, 99));
+        for text in [
+            error.file.as_ref().unwrap(),
+            error.code.as_ref().unwrap(),
+            error.source.as_ref().unwrap(),
+            &error.message,
+            shared.warnings.keys().next().unwrap(),
+            shared.steps[0].reason.as_ref().unwrap(),
+            shared.reason.as_ref().unwrap(),
+        ] {
+            assert!(text.starts_with("[redacted]"));
+            assert!(text.len() <= crate::client::summary::HUB_MESSAGE);
+        }
+        assert!(!serde_json::to_string(&shared).unwrap().contains("opaque"));
+    }
+
+    #[test]
     fn bounded_text() {
         let mut s = sample();
         let mut c = Collect::default();
@@ -347,6 +387,8 @@ pub(crate) mod tests {
             text.contains("\n  reused: answered by the recent pass of the identical build 20261211-100000-aaaaaa on lab1;"),
             "{text}"
         );
+        assert!(text.contains("hgl-ai test log 20261211-100000-aaaaaa --step STEP"));
+        assert!(text.contains(&format!("hgl-ai test log {} --step", s.id)));
         let body = crate::store::receipt_body(&s);
         assert!(
             body.contains(

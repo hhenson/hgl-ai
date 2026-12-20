@@ -155,7 +155,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         };
         let _ = writeln!(
             o,
-            "  reused: {how} {} on {}; nothing ran again (logs: `hgl-ai build log {} STEP`)",
+            "  reused: {how} {} on {}; nothing ran again (logs: `hgl-ai test log {} --step STEP`)",
             r.from, r.host, r.from
         );
     }
@@ -350,7 +350,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     };
     let _ = writeln!(
         o,
-        "log: {location}on {} (hgl-ai build log {} STEP|REPORT --bytes START-END)",
+        "log: {location}on {} (hgl-ai test log {} --step STEP|REPORT --bytes START-END)",
         s.proxy.as_deref().unwrap_or(&s.host),
         s.id
     );

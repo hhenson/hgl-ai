@@ -79,12 +79,19 @@ pub fn rates(
     now: DateTime<Utc>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut units = BTreeMap::<String, (Samples, FlakePolicy)>::new();
+    let mut latest = BTreeMap::new();
     for r in rows {
         let s: Summary = serde_json::from_value(r.clone())?;
-        if let Some(sample) = Sample::of(&s) {
+        if let Some(sample) = Sample::of(&s)
+            && Window(now).contains(sample.ended)
+        {
             let key = format!("{}/{}", s.repo, r["unit"].as_str().unwrap_or_default());
-            let (samples, policy) = units.entry(key).or_default();
-            if let Some(p) = r.get("flakes") {
+            let stamp = (sample.ended, s.id.clone());
+            let (samples, policy) = units.entry(key.clone()).or_default();
+            if let Some(p) = r.get("flakes")
+                && latest.get(&key).is_none_or(|prev| prev < &stamp)
+            {
+                latest.insert(key, stamp);
                 *policy = serde_json::from_value(p.clone())?;
             }
             samples.insert(s.id, sample);
@@ -201,6 +208,28 @@ mod tests {
             assert_eq!(row.flakes, u64::from(row.step == "unit"));
         }
     }
+    #[test]
+    fn newest_policy_in_window_wins_in_either_order() {
+        let row = |id: &str, ended: &str, min: u32| {
+            serde_json::json!({
+                "v":1,"id":id,"repo":"demo","unit":"demo","host":"lab1","platform":"linux",
+                "executor":"local","status":"pass","started_at":ended,"ended_at":ended,"log_dir":"",
+                "steps":[{"name":"suite","status":"pass","flaky":true}],
+                "flakes":{"percent":5,"min_runs":min}
+            })
+        };
+        let mut rows = vec![
+            row("20261201-000000-001100", "20261201T000000Z", 50),
+            row("20261217-000000-001101", "20261217T000000Z", 40),
+            row("20261218-000000-001102", "20261218T000000Z", 2),
+        ];
+        let now = parse_stamp("20261218T000000Z").unwrap();
+        let first = rates(rows.clone(), now).unwrap();
+        rows.reverse();
+        assert_eq!(first, rates(rows, now).unwrap());
+        assert_eq!(first["demo/demo"][0]["move_to_integration"], true);
+    }
+
     #[test]
     fn flag_only_above_the_recipe_threshold_with_enough_runs() {
         let policy = FlakePolicy::default();

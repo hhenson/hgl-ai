@@ -20,31 +20,46 @@ pub fn bounded(s: &Summary) -> Summary {
     let mut b = portable(s);
     b.errors.truncate(SHOWN);
     b.tests.failures.truncate(SHOWN);
+    let clean = |field: &mut String| {
+        *field = crate::redact::single_line(field, HUB_MESSAGE);
+    };
+    let optional = |field: &mut Option<String>| {
+        if let Some(text) = field {
+            clean(text)
+        }
+    };
+    optional(&mut b.reason);
+    for step in &mut b.steps {
+        optional(&mut step.reason);
+        clean(&mut step.name);
+        for path in &mut step.artifacts {
+            clean(path)
+        }
+        if let Some(first) = &mut step.first_attempt {
+            optional(&mut first.reason);
+            for path in &mut first.artifacts {
+                clean(path)
+            }
+        }
+    }
     for e in &mut b.errors {
-        e.message = cut(&e.message, HUB_MESSAGE);
+        clean(&mut e.step);
+        clean(&mut e.message);
+        optional(&mut e.file);
+        optional(&mut e.code);
+        optional(&mut e.source);
     }
     for f in &mut b.tests.failures {
-        f.message = cut(&f.message, HUB_MESSAGE);
+        clean(&mut f.step);
+        clean(&mut f.name);
+        clean(&mut f.message);
+        optional(&mut f.source);
+    }
+    for (mut code, count) in std::mem::take(&mut b.warnings).into_iter().take(SHOWN) {
+        clean(&mut code);
+        *b.warnings.entry(code).or_default() += count;
     }
     b
-}
-
-/// One line of at most `width` bytes: newlines become ` | `.
-fn cut(s: &str, width: usize) -> String {
-    let flat: String = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    if flat.len() <= width {
-        return flat;
-    }
-    let mut end = width.saturating_sub(3);
-    while !flat.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &flat[..end])
 }
 
 /// A finished summary of a build that did not run.

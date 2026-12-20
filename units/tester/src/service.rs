@@ -174,6 +174,7 @@ pub struct Worker {
     slots: Arc<tokio::sync::Semaphore>,
     tasks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
     intake: Arc<tokio::sync::Mutex<()>>,
+    stop: tokio::sync::watch::Sender<bool>,
     serving: Arc<std::sync::atomic::AtomicBool>,
 }
 fn closed(t: &Value) -> String {
@@ -189,22 +190,29 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             serving: Default::default(),
+            stop: tokio::sync::watch::channel(false).0,
         }
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
         let launcher = self.lane.launcher.clone();
-        tokio::task::spawn_blocking(move || launcher.take_over()).await??;
+        let survey = tokio::task::spawn_blocking(move || launcher.take_over()).await??;
+        ensure!(
+            survey.live == 0 && survey.unproven.is_empty(),
+            "cap takeover incomplete, retaining run claims"
+        );
         let rows = records(h.as_ref()).await?;
         for r in rows.iter().filter(|r| r["host"] == self.lane.cfg.host) {
-            let id = field(r, "id")?;
-            if r["status"] == "running" {
-                self.finish(h.as_ref(), id, Err(anyhow::anyhow!("tester restarted")))
-                    .await?;
-            } else if !pending(r) {
-                publish::settle(h.as_ref(), r).await?;
+            let Ok(id) = field(r, "id") else { continue };
+            if r["status"] != "queued"
+                && let Err(e) = self.recover(h.as_ref(), id).await
+            {
+                tracing::warn!(%id,%e,"run needs recovery");
+                self.retry(h.clone(), id.into());
             }
-            if r["replacement"].is_object() {
-                self.submit(h.clone(), r["replacement"].clone()).await?;
+            if r["replacement"].is_object()
+                && let Err(e) = self.submit(h.clone(), r["replacement"].clone()).await
+            {
+                tracing::warn!(%id,%e,"replacement could not be restored");
             }
         }
         self.serving
@@ -216,6 +224,41 @@ impl Worker {
         }
         Ok(())
     }
+    async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let r = get(h, id).await?.value;
+        if pending(&r) {
+            self.finish(h, id, Err(anyhow::anyhow!("tester restarted")))
+                .await
+        } else {
+            self.complete(h, &r).await
+        }
+    }
+
+    // One failed delivery must not hold a slot or block other runs. Retry
+    // from the durable flags, using the hub clock even in the scripted tier.
+    fn retry(&self, h: Bus, id: String) {
+        let worker = self.clone();
+        let mut stop = self.stop.subscribe();
+        let mut delay = chrono::Duration::seconds(1);
+        let clock = h.clock();
+        let mut next = clock.now() + delay;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _=stop.wait_for(|s|*s)=>return,
+                    _=clock.until(next)=>{}
+                }
+                match worker.recover(h.as_ref(), &id).await {
+                    Ok(()) => return,
+                    Err(e) => tracing::warn!(%id,%e,"still recovering run"),
+                }
+                delay = (delay * 2).min(chrono::Duration::minutes(1));
+                next = clock.now() + delay;
+            }
+        });
+    }
+
     pub async fn drained(&self) {
         loop {
             let next = self.active.lock().unwrap().values().next().cloned();
@@ -224,6 +267,7 @@ impl Worker {
         }
     }
     pub async fn shutdown(&self) {
+        self.stop.send_replace(true);
         self.serving
             .store(false, std::sync::atomic::Ordering::Release);
         for (cancel, _) in self.active.lock().unwrap().values() {
@@ -244,15 +288,13 @@ impl Worker {
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?.value;
                 ensure!(
-                    old["asked"] == r["asked"]
+                    plan::same_ask(&old["asked"], &r["asked"])
                         && old["replaces"] == r["replaces"]
                         && old["retry_of"] == r["retry_of"],
                     "run id is already taken"
                 );
                 if old["status"] == "queued" {
                     self.dispatch(h, id.into())
-                } else if !pending(&old) {
-                    publish::settle(h.as_ref(), &old).await?
                 }
                 reply.repeated = true;
             }
@@ -273,7 +315,8 @@ impl Worker {
             if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
                 tracing::warn!(%id,%e,"test run needs recovery");
                 if let Err(e) = worker.finish(h.as_ref(), &id, Err(e)).await {
-                    tracing::error!(%id,%e,"publication needs recovery")
+                    tracing::error!(%id,%e,"publication needs recovery");
+                    worker.retry(h.clone(), id.clone());
                 }
             }
             worker.active.lock().unwrap().remove(&id);
@@ -299,10 +342,14 @@ impl Worker {
         ensure!(d.value["host"] == self.lane.cfg.host, "wrong test host");
         let _live = self.lane.live.register(id, d.revision.0)?;
         d.value["status"] = "running".into();
+        d.value["starting"] = true.into();
         d.value["started_at"] = utc_stamp(h.clock().now()).into();
         d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         let r = &d.value;
         publish::started(h.as_ref(), r).await?;
+        d.value["sent_start"] = true.into();
+        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
         ensure!(lane::compatible(r), "no tester for this platform");
         if let Some(t) = task(r) {
@@ -344,7 +391,13 @@ impl Worker {
         taken.value["taking"] = true.into();
         h.doc_update(&taken.name, taken.value, taken.revision)
             .await?;
-        let dir = tokio::task::spawn_blocking(move || lane.take(&record)).await??;
+        self.check_open(h.as_ref(), r, cancel).await?;
+        let guard = cancel.clone();
+        let dir = tokio::task::spawn_blocking(move || {
+            ensure!(!guard.is_cancelled(), "ended");
+            lane.take(&record)
+        })
+        .await??;
         let result = async {
             let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
             let mut updated = get(h.as_ref(), id).await?;
@@ -352,23 +405,26 @@ impl Worker {
             updated.value["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
             h.doc_update(&updated.name, updated.value, updated.revision)
                 .await?;
+            self.check_open(h.as_ref(), r, cancel).await?;
             self.execute(h.clone(), r, job, cancel.clone()).await
         }
         .await;
         self.finish(h.as_ref(), id, result).await
     }
+    async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
+        if let Some(t) = task(r) {
+            ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended");
+        }
+        ensure!(!self.lane.launcher.fenced(), "cap recovery required");
+        ensure!(!cancel.is_cancelled(), "ended");
+        Ok(())
+    }
+
     async fn finish(&self, h: &dyn Hub, id: &str, result: Result<Summary>) -> Result<()> {
         let d = get(h, id).await?;
         let mut r = d.value;
         if !pending(&r) {
-            return publish::settle(h, &r).await;
-        }
-        if r["taking"] == true
-            && let Some(t) = task(&r)
-        {
-            let lane = self.lane.clone();
-            let id = id.to_owned();
-            tokio::task::spawn_blocking(move || lane.free(&t, &id)).await??;
+            return self.complete(h, &r).await;
         }
         let cancelled = self
             .active
@@ -377,6 +433,9 @@ impl Worker {
             .get(id)
             .is_some_and(|(c, _)| c.is_cancelled());
         let result = if cancelled {
+            if let Ok(summary) = &result {
+                r["tests"] = json!(crate::summary::bounded(summary).tests);
+            }
             Err(anyhow::anyhow!("ended"))
         } else {
             result
@@ -409,10 +468,13 @@ impl Worker {
                     r["kept"] = true.into()
                 }
                 if !judged(&r) {
-                    r["reason"] = s
-                        .not_run_reason()
-                        .unwrap_or_else(|| "tests could not run".into())
-                        .into()
+                    r["reason"] = crate::redact::single_line(
+                        &bounded
+                            .not_run_reason()
+                            .unwrap_or_else(|| "tests could not run".into()),
+                        240,
+                    )
+                    .into()
                 }
             }
             Err(e) => {
@@ -429,6 +491,34 @@ impl Worker {
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();
         h.doc_update(&d.name, r.clone(), d.revision).await?;
+        self.complete(h, &r).await
+    }
+
+    async fn complete(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        let id = field(r, "id")?;
+        if r["published"] == true {
+            return Ok(());
+        }
+        if r["taking"] == true {
+            ensure!(
+                !self.lane.launcher.fenced(),
+                "cap recovery required, retaining claim"
+            );
+            if r["freed"] != true
+                && let Some(t) = task(r)
+            {
+                let lane = self.lane.clone();
+                let run = id.to_owned();
+                tokio::task::spawn_blocking(move || lane.free(&t, &run)).await??;
+                publish::mark(h, id, "freed").await?;
+            }
+        }
+        let mut r = r.clone();
+        if r["starting"] == true && r["sent_start"] != true {
+            publish::started(h, &r).await?;
+            publish::mark(h, id, "sent_start").await?;
+            r["sent_start"] = true.into();
+        }
         publish::settle(h, &r).await?;
         if task(&r).is_none() && r["status"] == "pass" && r["taking"] == true {
             let logs = self.lane.cfg.root.join("logs");
@@ -582,25 +672,44 @@ impl Worker {
             {
                 let a = m.env.about.as_ref().context("no task")?;
                 let t = json!({"repo":a.repo,"issue":a.issue});
-                let _lock = self.intake.lock().await;
-                match h.doc_create(&closed(&t), t.clone()).await {
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
+                let lock = self.intake.lock().await;
                 let mut ids = Vec::new();
                 for r in records(h.as_ref()).await? {
                     if task(&r).as_ref() == Some(&t)
                         && r["host"] == self.lane.cfg.host
                         && r["gone"] != true
                     {
-                        let id = field(&r, "id")?.to_owned();
-                        if pending(&r) {
-                            self.end(h.as_ref(), &id).await?;
-                        }
-                        ids.push(id)
+                        ids.push(field(&r, "id")?.to_owned());
+                    }
+                }
+                // Fence every launch before publishing closure. Do not wait
+                // for any tree, child or release while holding intake.
+                let hooks: Vec<_> = {
+                    let active = self.active.lock().unwrap();
+                    ids.iter()
+                        .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
+                        .collect()
+                };
+                let tombstone = h.doc_create(&closed(&t), t.clone()).await;
+                drop(lock);
+                for hook in hooks {
+                    hook();
+                }
+                match tombstone {
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                for id in &ids {
+                    let d = self.end(h.as_ref(), id).await?;
+                    if d.value["taking"] == true
+                        && d.value["freed"] != true
+                        && d.value["published"] != true
+                    {
+                        self.complete(h.as_ref(), &d.value).await?;
                     }
                 }
                 if !ids.is_empty() {
+                    ensure!(!self.lane.launcher.fenced(), "cap recovery required");
                     let lane = self.lane.clone();
                     if tokio::task::spawn_blocking(move || lane.remove(&t)).await?? {
                         for id in ids {
@@ -625,6 +734,120 @@ mod tests {
     use hgl_ai_kit::testing::player::{Player, UnitToml};
 
     #[tokio::test(start_paused = true)]
+    async fn takeover_keeps_tree_claim_and_queued_work_until_cap_is_proven() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let hub = p.connect("tester");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(
+            json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
+        )
+        .unwrap();
+        let lane = Lane::new(cfg).unwrap();
+        let records = lane.launcher.records().unwrap().clone();
+        use crate::exec::record::{Container, Record};
+        let held = records
+            .create(Record {
+                nonce: crate::exec::launch::new_nonce().unwrap(),
+                what: "step".into(),
+                owner: std::process::id(),
+                container: Container::Cap {
+                    pid: std::process::id(),
+                    leader: u64::MAX,
+                },
+                roots: vec![],
+            })
+            .unwrap();
+        drop(held);
+        let worker = Worker::new(lane);
+        let running = "20261218-111111-111111";
+        let queued = "20261218-111111-222222";
+        for (id, status) in [(running, "running"), (queued, "queued")] {
+            hub.doc_create(&key(id),json!({"id":id,"host":"test-a","repo":"demo","about":{"issue":12},"status":status,"taking":status=="running"})).await.unwrap();
+        }
+        assert!(worker.start(hub.clone()).await.is_err());
+        assert_eq!(records.dead().unwrap().len(), 1);
+        assert_eq!(
+            get(hub.as_ref(), running).await.unwrap().value["status"],
+            "running"
+        );
+        assert_eq!(
+            get(hub.as_ref(), queued).await.unwrap().value["status"],
+            "queued"
+        );
+        assert!(p.hub.stored().is_empty());
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn closure_fences_all_launches_before_joining_and_releases_intake() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let cfg=serde_json::from_value(json!({"host":"test-a","root":root.path(),"tree":std::path::Path::new("tests/support/tree").canonicalize().unwrap(),"contracts":"unused"})).unwrap();
+        let worker = Worker::new(Lane::new(cfg).unwrap());
+        let mut signal = Vec::new();
+        let mut done = Vec::new();
+        let ids = ["20261218-111111-111111", "20261218-111111-222222"];
+        for id in ids {
+            let run = json!({"id":id,"host":"test-a","repo":"demo","about":{"issue":12},"kind":"release","status":"running"});
+            h.doc_create(&key(id), run).await.unwrap();
+            let cancel = Cancel::default();
+            let called = Arc::new(tokio::sync::Notify::new());
+            let wake = called.clone();
+            signal.push((called, cancel.hook(move || wake.notify_one())));
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            worker
+                .active
+                .lock()
+                .unwrap()
+                .insert(id.into(), (cancel, rx));
+            done.push(tx);
+        }
+        let mut close = p
+            .contracts
+            .examples("evt.coordinator.decision.v2")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| e.file.ends_with("assign.json"))
+            .unwrap()
+            .value;
+        close["env"]["about"] = json!({"repo":"demo","issue":12});
+        close["body"]["action"] = "closed".into();
+        let m = Message::decode(
+            &serde_json::to_vec(&close).unwrap(),
+            hgl_ai_kit::Place::new("examples", 1),
+        )
+        .unwrap();
+        let w = worker.clone();
+        let bus = h.clone();
+        let cleanup = tokio::spawn(async move { w.handle(bus, &m).await });
+        for (called, _) in &signal {
+            called.notified().await;
+        }
+        let late = json!({"repo":"demo","about":{"issue":12}});
+        assert!(
+            worker
+                .check_open(h.as_ref(), &late, &Cancel::default())
+                .await
+                .is_err()
+        );
+        let unrelated = json!({"id":"20261218-111111-333333","status":"queued","host":"test-a","repo":"demo","about":{"issue":13}});
+        worker.submit(h.clone(), unrelated).await.unwrap();
+        for tx in done {
+            tx.send_replace(true);
+        }
+        cleanup.await.unwrap().unwrap();
+        for id in ids {
+            let doc = get(h.as_ref(), id).await.unwrap();
+            assert_eq!(doc.value["status"], "not-run");
+            assert_eq!(doc.value["gone"], true);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn restart_finishes_only_missing_sends_and_ends_interrupted_runs() {
         let examples = Examples::new();
         let mut p = Player::new(&examples.roots()).unwrap();
@@ -641,6 +864,15 @@ mod tests {
             .value;
         ready["sent_end"] = true.into();
         ready["sent_verdict"] = true.into();
+        // A persistent send failure on an unrelated run must not abort startup.
+        let mut broken = ready.clone();
+        broken["id"] = "20261218-100000-aabbcc".into();
+        broken["sent_verdict"] = false.into();
+        p.hub.cut("evt.tester.verdict", 0);
+        p.hub.cut("evt.tester.verdict", 0);
+        h.doc_create(&key(field(&broken, "id").unwrap()), broken)
+            .await
+            .unwrap();
         h.doc_create(&key(field(&ready, "id").unwrap()), ready.clone())
             .await
             .unwrap();

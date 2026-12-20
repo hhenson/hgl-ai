@@ -130,10 +130,26 @@ echo "test $1 ... ok"
         }
     };
     add(&built).await;
+    // Both sends in the job fail. Recovery must finish publication
+    // without a restart or another delivery of the build event.
+    p.hub.cut("evt.tester.verdict", 0);
+    p.hub.cut("evt.tester.verdict", 0);
     for _ in 0..2 {
         assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
     }
     w.drained().await;
+    assert!(events(&p, "evt.tester.verdict").is_empty());
+    let run = events(&p, "evt.tester.run")[0].body["run"].clone();
+    let name = format!("doc.tester.run.{}", run.as_str().unwrap());
+    let writes = ctx.hub.doc_watch(&name).await.unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    let published = writes
+        .filter(|row| std::future::ready(row.as_ref().unwrap().value["published"] == true))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.value["sent_verdict"], true);
     let verdicts = events(&p, "evt.tester.verdict");
     assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
     let pass = &verdicts[0].body;
@@ -141,7 +157,13 @@ echo "test $1 ... ok"
     assert_eq!(pass["build"], built["body"]["id"]);
     assert_eq!(pass["steps"].as_array().unwrap().len(), 2);
     assert_eq!(pass["tests"]["passed"], 2);
-    assert_eq!(events(&p, "evt.tester.progress").len(), 5);
+    let progress = events(&p, "evt.tester.progress");
+    assert_eq!(progress.len(), 5);
+    let left = &progress[0].body["fields"][2];
+    assert_eq!(
+        left,
+        &json!({"name":"suites_left","value":2,"unit":"suites"})
+    );
     assert_eq!(events(&p, "req.builder.artifact").len(), 3);
     let mut other = built.clone();
     other["env"]["id"] = "another-build".into();
@@ -201,7 +223,12 @@ echo "test $1 ... ok"
     assert_eq!(events(&p, "evt.tester.not_run").len(), 1);
     assert_eq!(events(&p, "evt.tester.verdict").len(), 3);
     assert_eq!(events(&p, "note.test").len(), 1);
-    assert_eq!(events(&p, "evt.tester.run").len(), 9);
+    let runs = events(&p, "evt.tester.run");
+    assert_eq!(runs.len(), 10);
+    assert_eq!(runs[9].body["run"], runs[8].body["run"]);
+    assert_eq!(runs[9].body["event"], "ended");
+    assert_eq!(runs[9].body["passed"], false);
+    assert_eq!(runs[9].body["counts"]["passed"], 0);
     let mut again = fixture(&p, "req.tester.again.v1", "deploy.json");
     again["body"]["id"] = events(&p, "evt.tester.not_run")[0].body["id"].clone();
     assert_eq!(
@@ -240,4 +267,138 @@ echo "test $1 ... ok"
     serving.abort();
     let errors = p.check_published(&manifest);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn reports_are_per_attempt_and_shared_results_are_redacted() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let w = worker(dir.path());
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: p.connect("tester"),
+    };
+    w.start(ctx.hub.clone()).await.unwrap();
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+    let mut built = fixture(&p, "evt.builder.built.v1", "ready-pass-asked.json");
+    let tests = br#"repo="demo"
+unit="demo"
+[[step]]
+name="retry"
+run="tests/check retry"
+parser="junit"
+artifacts=["retry*.xml"]
+[[step]]
+name="repeat"
+run="tests/check repeat"
+parser="junit"
+artifacts=["repeat.xml"]
+[[step]]
+name="changed"
+run="tests/check change"
+"#;
+    let program = br#"#!/bin/sh
+set -eu
+bad='<testsuite><testcase name="password=hiddenname"><failure message="token=hiddenbody">first occurrence</failure></testcase></testsuite>'
+good='<testsuite><testcase name="second"/></testsuite>'
+case "$1" in
+retry)
+    if test -e retry1.xml; then echo "$good" >retry2.xml; else echo "$bad" >retry1.xml; fi ;;
+repeat)
+    if test -e repeat.xml && test ! -e retry1.xml; then echo "$good" >repeat.xml; else echo "$bad" >repeat.xml; exit 127; fi ;;
+change)
+    chmod 600 tests.toml
+    exit 126 ;;
+esac
+"#;
+    let files = BTreeMap::from([
+        ("artifacts/pack/tests.toml".to_owned(), tests.to_vec()),
+        ("artifacts/pack/tests/check".to_owned(), program.to_vec()),
+    ]);
+    built["body"]["steps"] =
+        json!([{"name":"pack","status":"pass","artifacts":files.keys().collect::<Vec<_>>()}]);
+    built["body"]["platform"] = std::env::consts::OS.into();
+    built["body"]["arch"] = std::env::consts::ARCH.into();
+    let serving = builder(&p, files).await;
+    p.connect("builder")
+        .doc_create(
+            &format!(
+                "doc.builder.build.{}",
+                built["body"]["id"].as_str().unwrap()
+            ),
+            built["body"].clone(),
+        )
+        .await
+        .unwrap();
+    // The first free fails after the result was saved. Releasing the claim
+    // again must preserve the verdict and the original failure evidence.
+    std::fs::write(dir.path().join("fail-free"), []).unwrap();
+    assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+    w.drained().await;
+    assert!(!dir.path().join("fail-free").exists());
+    let verdicts = events(&p, "evt.tester.verdict");
+    assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+    let verdict = &verdicts[0].body;
+    let key = format!("doc.tester.run.{}", verdict["id"].as_str().unwrap());
+    let record = ctx.hub.doc_get(&key).await.unwrap().unwrap().value;
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1);
+    for shared in [&record, verdict, &notes[0].body] {
+        assert_eq!(shared["status"], "fail", "{shared}");
+        assert_eq!(shared["steps"][0]["flaky"], true, "{shared}");
+        assert_eq!(shared["steps"][1]["exit"], 127);
+        assert_eq!(shared["steps"][2]["exit"], 126);
+        assert!(
+            shared["steps"][2]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("retry refused")
+        );
+        assert!(!shared.to_string().contains("hidden"));
+        assert!(shared.to_string().contains("[redacted]"));
+    }
+    let mut req = p
+        .contracts
+        .examples("req.tester.run.v1")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.value["env"]["seat"] == "seat-a")
+        .unwrap()
+        .value;
+    req["env"]["about"] = built["env"]["about"].clone();
+    req["body"]["repo"] = "demo".into();
+    req["body"]["build"] = built["body"]["id"].clone();
+    req["body"]["steps"] = json!(["repeat"]);
+    req["body"]["times"] = 2.into();
+    let reply = tester.request(&ctx, &message(&req)).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    w.drained().await;
+    let notes = events(&p, "note.test");
+    let answer = &notes[1].body;
+    assert_eq!(answer["tests"]["failed"], 1, "{answer}");
+    assert_eq!(answer["tests"]["passed"], 1);
+    let failure = &answer["tests"]["failures"][0];
+    let mut log = fixture(&p, "req.tester.log.v1", "step.json");
+    log["body"] = json!({"id":answer["id"],"step":failure["source"],"bytes":format!("{}-{}",failure["start"],failure["end"])});
+    let log = tester.request(&ctx, &message(&log)).await;
+    assert_eq!(log.state, State::Done, "{log:?}");
+    let bytes = STANDARD
+        .decode(log.value.unwrap()["data"].as_str().unwrap())
+        .unwrap();
+    let excerpt = String::from_utf8(bytes).unwrap();
+    assert!(excerpt.contains("first occurrence"), "{excerpt}");
+    assert!(!excerpt.contains("hidden"));
+    let mut renewed = req.clone();
+    renewed["env"]["reply"] = "_INBOX.new.1".into();
+    renewed["env"]["id"] = "renewed-request".into();
+    let reply = tester.request(&ctx, &message(&renewed)).await;
+    assert!(reply.repeated, "{reply:?}");
+    assert_eq!(events(&p, "note.test").len(), 2);
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    serving.abort();
 }

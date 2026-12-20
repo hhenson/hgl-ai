@@ -9,9 +9,62 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+type Identities = Vec<(u64, u64, u32)>;
+
+/// Freeze identities after the pack has reached its final location. Walk
+/// from / through pinned descriptors on retry, never reopening by name.
+pub struct Input {
+    digest: [u8; 32],
+    chain: Identities,
+}
+impl Input {
+    fn open(path: &Path) -> std::io::Result<(std::fs::File, Identities)> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        use std::os::unix::fs::MetadataExt;
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let mut fd = std::fs::File::from(open("/", flags | OFlags::DIRECTORY, Mode::empty())?);
+        let mut chain = Vec::new();
+        let mut parts = path.components().peekable();
+        if parts.next() != Some(std::path::Component::RootDir) {
+            return Err(std::io::Error::other("expected absolute input"));
+        }
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(name) = part else {
+                return Err(std::io::Error::other("invalid input path"));
+            };
+            let flags = if parts.peek().is_some() {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            };
+            fd = openat(&fd, name, flags, Mode::empty())?.into();
+            let m = fd.metadata()?;
+            chain.push((m.dev(), m.ino(), m.mode()));
+        }
+        if !fd.metadata()?.is_file() {
+            return Err(std::io::Error::other("invalid input"));
+        }
+        Ok((fd, chain))
+    }
+    pub fn freeze(path: &Path, digest: [u8; 32]) -> std::io::Result<Self> {
+        let (_, chain) = Self::open(path)?;
+        Ok(Self { digest, chain })
+    }
+    fn unchanged(&self, path: &Path) -> bool {
+        use sha2::{Digest, Sha256};
+        let Ok((mut file, chain)) = Self::open(path) else {
+            return false;
+        };
+        let mut hash = Sha256::new();
+        chain == self.chain
+            && std::io::copy(&mut file, &mut hash).is_ok()
+            && hash.finalize().as_slice() == self.digest
+    }
+}
+
 pub struct Local {
     pub launcher: Launcher,
-    pub inputs: BTreeMap<PathBuf, [u8; 32]>,
+    pub inputs: BTreeMap<PathBuf, Input>,
     pub sdk: BTreeMap<String, String>,
 }
 
@@ -74,7 +127,7 @@ impl Local {
         let mut launch = self.launcher.start("step", &roots)?;
         launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
-        Ok(launch.run(&cmd, spec, log, cancel))
+        Ok(launch.run_piped(&cmd, spec, log, cancel))
     }
 }
 fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
@@ -96,7 +149,7 @@ fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd
 
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
     match Launcher::unrecorded().start("step", &[]) {
-        Ok(launch) => launch.run(cmd, spec, log, cancel),
+        Ok(launch) => launch.run_piped(cmd, spec, log, cancel),
         Err(e) => StepRun {
             error: Some(format!("starting the step: {e}")),
             ..StepRun::default()
@@ -128,15 +181,9 @@ impl Executor for Local {
         )
     }
     fn verify_retry(&self) -> bool {
-        use sha2::{Digest, Sha256};
-        self.inputs.iter().all(|(path, digest)| {
-            let mut hash = Sha256::new();
-            path.symlink_metadata().is_ok_and(|m| m.is_file())
-                && std::fs::File::open(path)
-                    .and_then(|mut f| std::io::copy(&mut f, &mut hash))
-                    .is_ok()
-                && hash.finalize().as_slice() == digest
-        })
+        self.inputs
+            .iter()
+            .all(|(path, input)| input.unchanged(path))
     }
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
         let create = || -> std::io::Result<String> {
@@ -160,45 +207,58 @@ impl Executor for Local {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
-        let mut result = self
-            .run_step_cmd(
-                ws,
-                step,
-                |_| {
-                    let root = Path::new(&ws.src).canonicalize()?;
-                    let cwd = root.join(&step.cwd).canonicalize()?;
-                    if !cwd.starts_with(root) {
-                        return Err(std::io::Error::other("invalid working directory"));
-                    }
-                    let mut env = BTreeMap::from([(
-                        "PATH".to_owned(),
-                        std::env::var("PATH").unwrap_or_default(),
-                    )]);
-                    env.extend(step.env.iter().cloned());
-                    let mut cmd = Command::new("/usr/bin/env");
-                    cmd.current_dir(cwd).arg("-i");
-                    for (k, v) in env {
-                        if k.starts_with('-') || k.contains('=') || k.is_empty() {
-                            return Err(std::io::Error::other("invalid test variable"));
+        self.run_step_cmd(
+            ws,
+            step,
+            |_| {
+                let root = Path::new(&ws.src).canonicalize()?;
+                let cwd = root.join(&step.cwd).canonicalize()?;
+                if !cwd.starts_with(root) {
+                    return Err(std::io::Error::other("invalid working directory"));
+                }
+                let mut env = BTreeMap::from([(
+                    "PATH".to_owned(),
+                    std::env::var("PATH").unwrap_or_default(),
+                )]);
+                env.extend(step.env.iter().cloned());
+                let mut cmd = Command::new("/usr/bin/env");
+                // Check initial program availability before launch. An actual
+                // command_status of 126 or 127 is still the test's result.
+                let script = packed_command(&step.script)?;
+                let words = shlex::split(&script).unwrap();
+                let mut base = cwd.clone();
+                for args in words.split(|s| s == "&&") {
+                    match args {
+                        [cd, path] if cd == "cd" => base.push(path),
+                        [tar, ..] if tar == "tar" => break, // unpacked by this step
+                        [path, ..] => {
+                            use std::os::unix::fs::PermissionsExt;
+                            let m = base.join(path).metadata()?;
+                            if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
+                                return Err(std::io::Error::other("packed test is not executable"));
+                            }
                         }
-                        cmd.arg(format!("{k}={v}"));
+                        _ => return Err(std::io::Error::other("missing test")),
                     }
-                    cmd.args(["/bin/sh", "-c", &packed_command(&step.script)?]);
-                    Ok(cmd)
-                },
-                spec,
-                log,
-                cancel,
-            )
-            .unwrap_or_else(|e| StepRun {
-                error: Some(e.to_string()),
-                ..Default::default()
-            });
-        if matches!(result.exit, Some(126 | 127)) {
-            result.launched = None;
-            result.error = Some("packed program could not start".into());
-        }
-        result
+                }
+                cmd.current_dir(cwd).arg("-i");
+                for (k, v) in env {
+                    if k.starts_with('-') || k.contains('=') || k.is_empty() {
+                        return Err(std::io::Error::other("invalid test variable"));
+                    }
+                    cmd.arg(format!("{k}={v}"));
+                }
+                cmd.args(["/bin/sh", "-c", &script]);
+                Ok(cmd)
+            },
+            spec,
+            log,
+            cancel,
+        )
+        .unwrap_or_else(|e| StepRun {
+            error: Some(e.to_string()),
+            ..Default::default()
+        })
     }
     fn collect(
         &self,
@@ -308,4 +368,25 @@ fn only_packed_programs_are_test_commands() {
     assert!(
         packed_command("tar -xf artifacts/build/test.tar && cd units/demo && tests/check").is_ok()
     );
+}
+
+#[test]
+fn retry_refuses_a_replaced_parent_even_with_identical_file_bytes() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let tests = root.join("tests");
+    let path = tests.join("check");
+    std::fs::create_dir(&tests).unwrap();
+    std::fs::write(&path, b"test").unwrap();
+    let input = Input::freeze(&path, Sha256::digest(b"test").into()).unwrap();
+    assert!(input.unchanged(&path));
+    let saved = root.join("saved");
+    std::fs::rename(&tests, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &tests).unwrap();
+    assert!(!input.unchanged(&path));
+    std::fs::remove_file(&tests).unwrap();
+    std::fs::create_dir(&tests).unwrap();
+    std::fs::hard_link(saved.join("check"), &path).unwrap();
+    assert!(!input.unchanged(&path));
 }

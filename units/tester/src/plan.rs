@@ -171,3 +171,41 @@ pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
     }
     r
 }
+
+/// Only the delivery envelope may change when a caller renews a request.
+/// The first correlation ID and the original requester remain on the run.
+pub fn same_ask(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (&a["request"], &b["request"]);
+    a.is_object()
+        && b.is_object()
+        && a["body"] == b["body"]
+        && ["kind", "v", "sender", "role", "seat", "about"]
+            .iter()
+            .all(|k| a["env"][k] == b["env"][k])
+}
+
+#[test]
+fn a_retry_changes_delivery_but_not_the_ask() {
+    let first = json!({"request":{"env":{"sender":"bridge.host-a","seat":"seat-a","reply":"first"},"body":{"kind":"custom","steps":["test"]}}});
+    let mut next = first.clone();
+    for k in ["reply", "time", "until", "id"] {
+        next["request"]["env"][k] = "new".into();
+    }
+    assert!(same_ask(&first, &next));
+    for (part, key) in [
+        ("env", "seat"),
+        ("env", "role"),
+        ("env", "sender"),
+        ("env", "about"),
+        ("body", "build"),
+        ("body", "steps"),
+        ("body", "times"),
+    ] {
+        let mut changed = next.clone();
+        changed["request"][part][key] = "other".into();
+        assert!(!same_ask(&first, &changed));
+    }
+}

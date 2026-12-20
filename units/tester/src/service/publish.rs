@@ -66,10 +66,10 @@ pub(super) fn progress(
     let mut fields = vec![
         json!({"name":"passed","value":passed,"unit":"tests"}),
         json!({"name":"failed","value":failed,"unit":"tests"}),
-        json!({"name":"left","value":left,"unit":"tests"}),
+        json!({"name":"suites_left","value":left,"unit":"suites"}),
     ];
     if let Some(name) = suite {
-        fields.push(json!({"name":"suite","value":name}))
+        fields.push(json!({"name":"suite","value":crate::redact::single_line(name, 200)}))
     }
     let mut v = json!({"work":{"kind":"run","id":r["id"]},"fields":fields});
     if let Some(t) = task(r) {
@@ -79,7 +79,7 @@ pub(super) fn progress(
         .id(format!("run-{}-p{seq}", work(r)))
         .about(change(r))
 }
-async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
+pub(super) async fn mark(h: &dyn Hub, id: &str, flag: &str) -> Result<()> {
     loop {
         let mut d = get(h, id).await?;
         if d.value[flag] == true {
@@ -106,6 +106,9 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "replacement",
         "replaced",
         "taking",
+        "freed",
+        "sent_start",
+        "starting",
         "gone",
         "kept",
         "retry_of",
@@ -117,6 +120,22 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         body.as_object_mut().unwrap().remove(k);
     }
     let about = change(r);
+    if (r["sent_start"] == true || judged(r)) && r["sent_end"] != true {
+        let mut ended = run(r, "ended");
+        ended["counts"] = json!({
+            "passed":r["tests"]["passed"].as_u64().unwrap_or(0),
+            "failed":r["tests"]["failed"].as_u64().unwrap_or(0),
+            "skipped":r["tests"]["skipped"].as_u64().unwrap_or(0)
+        });
+        ended["passed"] = (r["status"] == "pass").into();
+        h.publish(
+            Draft::new("evt.tester.run", ended)
+                .id(format!("run-{id}-e"))
+                .about(about.clone()),
+        )
+        .await?;
+        mark(h, id, "sent_end").await?;
+    }
     if !judged(r) {
         h.publish(
             Draft::new("evt.tester.not_run", body)
@@ -125,22 +144,6 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         )
         .await?;
     } else {
-        if r["sent_end"] != true {
-            let mut ended = run(r, "ended");
-            ended["counts"] = r["tests"].clone();
-            ended["counts"]
-                .as_object_mut()
-                .context("no test counts")?
-                .remove("failures");
-            ended["passed"] = (r["status"] == "pass").into();
-            h.publish(
-                Draft::new("evt.tester.run", ended)
-                    .id(format!("run-{id}-e"))
-                    .about(about.clone()),
-            )
-            .await?;
-            mark(h, id, "sent_end").await?;
-        }
         if r["kind"] == "release" && r["sent_verdict"] != true {
             let mut verdict = body.clone();
             verdict["word"] = r["status"].clone();

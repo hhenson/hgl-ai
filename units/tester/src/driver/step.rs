@@ -158,7 +158,7 @@ impl StepContext<'_> {
         let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = BTreeSet::new();
         let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
-        let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
+        let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run, 1);
         // An explicit count requests exactly that many executions. Keep
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
@@ -174,8 +174,12 @@ impl StepContext<'_> {
                             break;
                         }
                         let run = self.exec.run_step(self.ws, &spec, &logs, cancel);
+                        // Each repetition owns its reports. Preserve relative
+                        // offsets into every earlier file, even on name reuse.
+                        let mut attempt = st.clone();
+                        attempt.artifacts = vec![];
                         let mut next =
-                            self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
+                            self.finish(step, &spec, attempt, cancel, &mut versions, run, n);
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -203,6 +207,7 @@ impl StepContext<'_> {
                         first.unreachable = next.unreachable;
                         let row = &mut first.summary;
                         let more = next.summary;
+                        row.artifacts.extend(more.artifacts);
                         row.wall_ms += more.wall_ms;
                         row.log_bytes += more.log_bytes;
                         row.peak_bytes = row.peak_bytes.max(more.peak_bytes);
@@ -302,7 +307,7 @@ impl StepContext<'_> {
                 );
             }
         }
-        versions.clear();
+        // Keep the first inventory so an unchanged XML report cannot judge the retry.
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
             exit: failed.exit,
@@ -313,7 +318,7 @@ impl StepContext<'_> {
             warnings: first.parsed.warnings.len() as u64,
             artifacts: failed.artifacts,
         }));
-        let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
+        let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run, 1);
         let result = &mut done.summary;
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
@@ -330,6 +335,7 @@ impl StepContext<'_> {
         done
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &self,
         step: &Step,
@@ -338,6 +344,7 @@ impl StepContext<'_> {
         cancel: &Cancel,
         versions: &mut BTreeSet<(PathBuf, String)>,
         r: StepRun,
+        attempt: u32,
     ) -> Completion {
         let exec = self.exec;
         let ws = self.ws;
@@ -392,7 +399,10 @@ impl StepContext<'_> {
         // Artifacts, then the parse (which may read XML reports among them).
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
-            let dest = log_dir.join("artifacts").join(&step.name);
+            let mut dest = log_dir.join("artifacts").join(&step.name);
+            if self.opts.times > 1 {
+                dest.push(attempt.to_string());
+            }
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
                 seen: versions,

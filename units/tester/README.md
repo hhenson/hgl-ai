@@ -21,7 +21,10 @@ The shared run path uses the landed #2406 port of v2
 The kit owns delivery. The hub run document holds the frozen ask and
 result. The admission document points at the run that did the work.
 Fresh marks that run replaced before dispatching its successor.
-Restart finishes pending sends and ends interrupted work as not run.
+Each run saves its outcome before tree release. Failed sends retry on
+the hub clock. Restart finishes pending sends and ends interrupted work
+as not run. It waits for cap's private result before releasing a claim.
+An absent or invalid result keeps the recovery record and blocks startup.
 
 ## Running
 
@@ -34,4 +37,6 @@ its path. An applied close or landing releases the place through tree.
 Run `cargo test --locked` for unit and contract tests. With
 `--features integration` the suite also runs the installed command and
 packed programs with the kit hub, a simulated builder and test doubles
-for cap and tree. It uses no live JetStream.
+for cap and tree. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
+cap command or its `hgl-ai` binary to exercise the real cap boundary,
+including takeover. It uses no live JetStream.
