@@ -1029,6 +1029,74 @@ mod closed {
     }
 }
 
+struct Router {
+    refuse_pass: bool,
+}
+
+#[async_trait]
+impl Unit for Router {
+    async fn request_host(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+    ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        assert_eq!(ctx.hub.identity(), "service.router.played-host");
+        assert!(m.env.host.is_none());
+        Ok(m.body["owner"].as_str().map(str::to_owned))
+    }
+
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        let Some(owner) = m.body["owner"].as_str() else {
+            return Reply::refused("no owner");
+        };
+        assert_eq!(ctx.hub.identity(), format!("service.router.{owner}"));
+        assert_eq!(m.env.host.as_deref(), Some(owner));
+        assert_eq!(m.env.sender, "operator");
+        if owner == "host-b" && self.refuse_pass {
+            return Reply::refused("destination refused");
+        }
+        Reply::done()
+    }
+}
+
+#[tokio::test]
+async fn the_player_judges_the_answer_of_the_named_or_chosen_instance() {
+    let toml = unit_toml("name = \"router\"\nprovides = [\"req.router.run.v1\"]\n");
+    for (refuse_pass, cut) in [(false, false), (true, false), (false, true)] {
+        let prepare = |player: &mut Player| {
+            if cut {
+                // named.json is answered first. Stop at the reply to pass.json.
+                player.hub.cut("reply.router.run", 1);
+            }
+        };
+        let report = contract::service_with(&contracts(), &toml, prepare, |hub| {
+            Service::new("router", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .history(1)
+                .start(Router { refuse_pass })
+        })
+        .await;
+        if cut {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.contains("pass.json: no reply")),
+                "{report:?}"
+            );
+        } else if refuse_pass {
+            assert_eq!(report.findings.len(), 1, "{report:?}");
+            assert!(
+                report.findings[0].contains("pass.json")
+                    && report.findings[0].contains("destination refused")
+            );
+        } else {
+            report.assert_clean();
+        }
+    }
+}
+
 /// Reads the keeper's shelf and asks the keeper to count, for each thing it is told, in
 /// the count's major version `v`; and answers its own `ping`, or, as `refuses`, refuses
 /// every one.

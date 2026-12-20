@@ -27,10 +27,19 @@ unit reads the request as late from it on. A request row's `roles` hold of a bri
 asks only (`file.hub.v1`), and rows and grants name units by their declared identity,
 the operator by the common `hub.toml`'s.
 
+`Draft::host` addresses a request to one fleet host. `Hub::host` gives the host of
+a per-host identity. A single identity takes every request. For a shared request,
+a per-host service can implement `Unit::request_host` to read who owns the work
+before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to name
+the owner. Only that instance checks the deadline and answers. A named request,
+`health` or `override` skips this step. The player runs a named or passed example
+under the destination identity and checks its reply.
+
 The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
+| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
