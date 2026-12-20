@@ -573,6 +573,36 @@ fn a_marked_step_gets_the_prepared_base_or_the_local_pr_base() {
     }
 }
 
+#[test]
+fn only_implicit_iteration_skips_a_comparison_without_a_base() {
+    let mut build = Build::new(&[("compare", &[]), ("ordinary", &[])]);
+    let step = &mut build.recipe.steps[0];
+    step.env.insert("HGL_AI_REQUIRES_BASE".into(), "1".into());
+    step.paths = Some(vec!["src/**".into()]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let run = |build: &Build| statuses(&build.run::<1>(&exec, &Cancel::default(), |_| {}).summary);
+    use StepStatus::{Pass, Skipped};
+    build.opts.trigger = Trigger::PullRequest {
+        base: None,
+        full: false,
+    };
+    assert_eq!(run(&build), [Skipped, Pass]);
+    build.opts.gate = true;
+    assert_eq!(run(&build), [Pass, Pass]);
+    build.opts.gate = false;
+    build.opts.gate_rerun = true;
+    assert_eq!(run(&build), [Pass, Pass]);
+    build.opts.gate_rerun = false;
+    build.opts.only = Some(vec!["compare".into()]);
+    assert_eq!(run(&build), [Pass]);
+    build.opts.only = None;
+    build.opts.trigger = Trigger::PullRequest {
+        base: Some("invalid".into()),
+        full: false,
+    };
+    assert_eq!(run(&build), [Pass, Pass]);
+}
+
 /// The paths the scripted comparison reports as changed.
 const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
 /// Every changed path, filter or none.
