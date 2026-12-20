@@ -5,6 +5,7 @@
 #
 #   sh ci/v3-gate.sh [--hub]         the change, against its merge base
 #   sh ci/v3-gate.sh [--hub] NAME    one target: `contracts`, `kit` or a unit
+#   sh ci/v3-gate-test.sh            fixture proof for unit recipes
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
 # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main;
@@ -64,6 +65,7 @@ die() {
 # Each list the script reads is a file here, so that every command's status is
 # checked: a failed read never becomes an empty list.
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/v3-gate.XXXXXX") || usage "cannot make a scratch directory"
+case $scratch in /*) ;; *) scratch=$root/$scratch ;; esac
 trap 'rm -rf "$scratch"' EXIT
 trap 'exit 2' HUP INT TERM
 # grep's answer, 0 a match and 1 none; any other status stops the run.
@@ -308,6 +310,7 @@ else
     ci v3-locks --root "$root" $locks || fail "lock files"
   fi
 fi
+stop_on_failure
 
 run() {
   dir=$1
@@ -315,11 +318,46 @@ run() {
   say "$dir: $*"
   (cd "$dir" && "$@") || fail "$dir: $*"
 }
+tests() {
+  run "$1" cargo test --locked
+  run "$1" cargo test --locked --features integration
+}
 gate() {
   run "$1" cargo fmt --check
   run "$1" cargo clippy --all-targets --locked -- -D warnings
-  run "$1" cargo test --locked
-  run "$1" cargo test --locked --features integration
+  tests "$1"
+}
+
+# Add a temporary binary to a scratch copy of checks' locked manifest. Keep
+# the same relative path to the kit and use this checkout's parser unchanged.
+prepare_runner() {
+  runner=$scratch/runner/checks
+  mkdir -p "$runner" &&
+    ln -s "$root/kit" "$scratch/kit" &&
+    ln -s "$root/units/checks/src" "$runner/src" &&
+    cp units/checks/Cargo.toml units/checks/Cargo.lock ci/v3-recipe.rs "$runner/" &&
+    printf '\n[[bin]]\nname = "v3-recipe"\npath = "v3-recipe.rs"\n' >>"$runner/Cargo.toml" ||
+    die "cannot prepare the recipe runner"
+}
+
+gate_unit() {
+  # The original integration fixtures copy only this script and the list,
+  # with stub Cargo and no root manifest. Only the pre-recipe suite (HGL_AI_CI)
+  # expects the kit's fixed commands. CHECKS exercises the file checks alone.
+  if [ ! -f Cargo.toml ] && [ ! -f ci/v3-recipe.rs ] && [ ! -f units/checks/src/recipe.rs ] &&
+    [ "$(cat "units/$1/Cargo.toml")" = "[package]
+[workspace]" ]; then
+    if [ -n "${HGL_AI_CI:-}" ]; then gate "units/$1"; return; fi
+    if [ -n "${CHECKS:-}" ] && [ -f "units/$1/recipe.toml" ]; then tests "units/$1"; return; fi
+  fi
+  [ -n "${runner:-}" ] || prepare_runner
+  say "units/$1: recipe.toml"
+  if cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- "$1" &&
+    [ -d "$HGL_AI_BUILD_DIR" ]; then
+    tests "units/$1"
+  else
+    fail "units/$1: recipe.toml"
+  fi
 }
 
 if [ "$contracts" = 1 ]; then
@@ -333,7 +371,10 @@ if [ "$contracts" = 1 ]; then
   fi
 fi
 [ "$kit" = 0 ] || gate kit
-for unit in $gated; do gate "units/$unit"; done
+runner=
+for unit in $gated; do
+  HGL_AI_BUILD_DIR="$scratch/build-$unit" CARGO_NET_OFFLINE=true gate_unit "$unit"
+done
 
 stop_on_failure
 say "pass:${targets:- nothing to gate}"
