@@ -513,11 +513,16 @@ impl Replacement<'_> {
             if superseded_main {
                 for pos in old.positions.iter().chain(&old.live_positions) {
                     for name in old.names.iter().filter(|_| !pos.skip) {
-                        if let Some(platform) = verdict_platform(name) {
-                            let pair = pos.want(repo, name, old.recipe).pair(platform);
-                            if active.building(&pair) {
-                                stale.insert(pair);
-                            }
+                        // The job may hold an earlier main's pair that the
+                        // projection reused by tree, never recording it.
+                        if let Some(platform) = verdict_platform(name)
+                            && let Some((pair, _)) = active.matching(
+                                &pos.want(repo, name, old.recipe),
+                                platform,
+                                &pos.tree,
+                            )
+                        {
+                            stale.insert(pair.to_owned());
                         }
                     }
                 }

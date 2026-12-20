@@ -315,11 +315,6 @@ impl Active {
             .map(|job| (job.id.as_str(), &job.source))
     }
 
-    /// Whether a live job holds this exact pair.
-    pub fn building(&self, pair: &str) -> bool {
-        self.jobs.iter().any(|j| j.pair == pair)
-    }
-
     /// Exact dispatches can be shared across PRs. Tree verdicts live
     /// under a single PR and verdict name, so only that gate can reuse one.
     pub fn matching(

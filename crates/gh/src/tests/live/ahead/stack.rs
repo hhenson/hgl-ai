@@ -328,6 +328,35 @@ async fn a_main_move_stops_a_lone_ready_gate_the_queue_reused() {
 }
 
 #[tokio::test]
+async fn a_main_move_stops_a_ready_gate_reused_across_an_empty_main_move() {
+    let mut t = Rig::start(false).await;
+    ready_gate(&t).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    t.running(&jobs[0], 1).await;
+    // An empty commit keeps the tree, so the first look reuses the M0 job
+    // under its M0 pair and records the position on M1.
+    git(&t.r.seed, &["checkout", "main"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+    git(&t.r.seed, &["push", "origin", "main"]);
+    t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["main"], t.main.as_str());
+    assert_eq!(t.jobs().await.len(), 1);
+    assert!(!runs::cancelling(&t.run(&jobs[0]).await));
+    t.main = commit_on(&t.r.seed, "main", &t.main, "other.txt", "other");
+    t.reconcile(&mut coord, false).await.unwrap();
+    let reason = format!("cancelled by {}", t.s.coord_seat);
+    assert_eq!(
+        runs::stop_reason(&t.run(&jobs[0]).await),
+        Some(reason.as_str())
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_main_move_cancels_a_queued_ready_gate_and_stops_a_running_follower() {
     let mut t = Rig::start(false).await;
     ready_gate(&t).await;
