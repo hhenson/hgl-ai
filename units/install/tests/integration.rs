@@ -1,0 +1,357 @@
+#![cfg(feature = "integration")]
+use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+fn binary() -> PathBuf {
+    std::env::var_os("HGL_INSTALL_TEST_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_hgl-ai-install").into())
+}
+fn run(home: &Path, args: &[&str], input: &str) -> Output {
+    let mut child = Command::new(binary())
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+fn identity(program: &str, arg: &str) -> String {
+    let o = Command::new(program).arg(arg).output().unwrap();
+    assert!(o.status.success());
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+fn write(path: &Path, data: &str) {
+    fs::write(path, data).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+fn ok(out: &Output) {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn root_steps_are_printed_not_run() {
+    let dir = OwnedDir::new("owner").unwrap();
+    let script = run(dir.path(), &["install", "root", "worker", "more"], "");
+    ok(&script);
+    let text = String::from_utf8(script.stdout).unwrap();
+    assert!(text.contains("worker ALL=(more)") && !text.contains("ALL=(root)"));
+    let path = dir.path().join("plan");
+    write(&path, &text);
+    assert!(
+        Command::new("sh")
+            .arg("-n")
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for bad in ["owner;exit", "root", "-u", "worker"] {
+        assert!(
+            !run(dir.path(), &["install", "root", "worker", bad], "")
+                .status
+                .success()
+        );
+    }
+}
+
+struct Fixture {
+    _dir: OwnedDir,
+    home: PathBuf,
+    base: PathBuf,
+    file: PathBuf,
+    user: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        let dir = OwnedDir::new("install").unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let mac = cfg!(target_os = "macos");
+        let base = if mac {
+            home.clone()
+        } else {
+            home.join(".local/share/hgl-v3")
+        };
+        let file = if mac {
+            home.join("host.toml")
+        } else {
+            base.join("bridge/host.toml")
+        };
+        for name in [
+            "",
+            "queue-bridge",
+            "bin",
+            "logins",
+            "credentials",
+            "nats",
+            "nats/credentials",
+            "bridge",
+        ] {
+            let path = base.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let creds = base.join(if mac {
+            "credentials"
+        } else {
+            "nats/credentials"
+        });
+        let key = Credential::generate("bridge.one").unwrap();
+        write(&creds.join("bridge.one.cred"), &key.render());
+        if !mac {
+            write(&file, "[bridge]\nhost='one'\n");
+            let admin = Credential::generate("admin").unwrap();
+            write(&base.join("nats/admin.cred"), &admin.render());
+            let layout =
+                hgl_ai_kit::testing::layout::Layout::read(Path::new("../../contracts")).unwrap();
+            let mut users = vec![];
+            for role in [
+                "operator",
+                "rules",
+                "state",
+                "usage",
+                "forge",
+                "coordinator",
+                "lander",
+                "builder",
+                "tester",
+                "bridge.one",
+                "deploy",
+                "deploy-agent",
+            ] {
+                let id = if role == "deploy-agent" {
+                    "deploy"
+                } else {
+                    role
+                };
+                let key = Credential::generate(id).unwrap();
+                write(&creds.join(format!("{role}.cred")), &key.render());
+                users.push((id.to_owned(), key.public_key()));
+            }
+            let accounts = layout
+                .render_accounts(&[admin.public_key()], &users)
+                .unwrap();
+            let body = format!("host: 127.0.0.1\nport: 4222\n{accounts}");
+            write(
+                &base.join("nats/generation"),
+                &format!("hgl-v3-{:x}", Sha256::digest(&body)),
+            );
+            write(
+                &base.join("nats/nats.conf"),
+                &format!("server_name: hgl-v3-{:x}\n{body}", Sha256::digest(&body)),
+            );
+        }
+        Fixture {
+            _dir: dir,
+            home,
+            base,
+            file,
+            user: identity("id", "-un"),
+        }
+    }
+
+    fn stage(&self, unit: &str, script: &str) -> String {
+        let role = if unit == "bridge" { "bridge.one" } else { unit };
+        let src = self.home.join("entry");
+        let manifest = self.home.join("manifest");
+        write(&src, script);
+        write(
+            &manifest,
+            &format!(
+                "name='{unit}'\njob='played'\nplatforms=['linux-x86_64','linux-arm64','macos-arm64']\n"
+            ),
+        );
+        format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:4222'\n[program.'{role}']\nmanifest='{}'\npath='{}'\nsha256='{:x}'\n",
+            self.user,
+            identity("uname", "-n"),
+            manifest.display(),
+            src.display(),
+            Sha256::digest(script)
+        )
+    }
+
+    fn adaptor(&self, runtime: &str) {
+        let json = if runtime == "agy" {
+            include_str!(
+                "../../../contracts/seat/cmd.seat.describe.v1.examples/ok/not-available.json"
+            )
+        } else {
+            include_str!("../../../contracts/seat/cmd.seat.describe.v1.examples/ok/available.json")
+        };
+        let desc: Value = serde_json::from_str(json).unwrap();
+        let login: Value = serde_json::from_str(include_str!(
+            "../../../contracts/seat/cmd.seat.login.v1.examples/ok/pasted.json"
+        ))
+        .unwrap();
+        let failed: Value = serde_json::from_str(include_str!(
+            "../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
+        ))
+        .unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+describe) echo '{}' ;;
+health) echo '{}'; exit 1 ;;
+login)
+    [ "$2" = --request ] && [ "$4" = --json ]
+    grep -q '"account":"claude-b"' "$3" || exit 1
+    echo '{}'
+    if grep -q pasted "$3"; then
+        read -r answer
+        [ "$answer" = correct ] || {{ echo secret-on-error >&2; exit 1; }}
+    fi
+    echo '{}' ;;
+*) exit 1 ;;
+esac
+"#,
+            desc["result"], failed, login["lines"][0], login["result"]
+        );
+        ok(&run(
+            &self.home,
+            &["install", "stage"],
+            &self.stage(&format!("seat-{runtime}"), &script),
+        ));
+    }
+    fn login(&self, runtime: &str, account: &str, input: &str) -> Output {
+        run(
+            &self.home,
+            &[
+                "install",
+                "login",
+                account,
+                "--runtime",
+                runtime,
+                "--user",
+                &self.user,
+            ],
+            input,
+        )
+    }
+}
+
+#[test]
+fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
+    let f = Fixture::new();
+    let script = "#!/bin/sh\n[ \"$#\" = 0 ]\n";
+    let stage = f.stage("bridge", script);
+    let args = ["install", "stage"];
+    assert!(
+        !run(&f.home, &args, &stage.replace("bridge.one", "bridge.other"))
+            .status
+            .success()
+    );
+    assert!(
+        !run(&f.home, &args, &stage.replace("sha256='", "sha256='0"))
+            .status
+            .success()
+    );
+    let lock = fs::File::open(if cfg!(target_os = "macos") {
+        f.base.clone()
+    } else {
+        f.base.join("nats")
+    })
+    .unwrap();
+    lock.try_lock().unwrap();
+    assert!(!run(&f.home, &args, &stage).status.success());
+    drop(lock);
+    ok(&run(&f.home, &args, &stage));
+    let ino = f.file.metadata().unwrap().ino();
+    ok(&run(&f.home, &args, &stage));
+    assert_eq!(ino, f.file.metadata().unwrap().ino());
+    for name in ["bridge", "bridge.one"] {
+        let exe = f.base.join("bin").join(name);
+        assert_eq!(exe.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_to_string(exe).unwrap(), script);
+    }
+    assert!(!f.base.join("queue-bridge/ready").exists());
+    assert!(!fs::read_to_string(&f.file).unwrap().contains("seed ="));
+    let bin = f.base.join("bin/bridge");
+    fs::remove_file(&bin).unwrap();
+    symlink(f.base.join("bin/bridge.one"), bin).unwrap();
+    assert!(!run(&f.home, &args, &stage).status.success());
+}
+
+#[test]
+fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
+    let f = Fixture::new();
+    f.adaptor("claude");
+    let before = fs::read(&f.file).unwrap();
+    let out = f.login("claude", "claude-b", "bad-paste\n");
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-on-error"));
+    assert_eq!(fs::read(&f.file).unwrap(), before);
+    ok(&f.login("claude", "claude-b", "correct\n"));
+    let text = fs::read_to_string(&f.file).unwrap();
+    assert!(!text.contains("correct"));
+    assert!(text.contains("[install.logins.claude-b]"));
+    assert_eq!(
+        f.base.join("logins/claude-b").metadata().unwrap().mode() & 0o777,
+        0o700
+    );
+    assert!(!f.login("claude", "../other", "").status.success());
+    // No connection leaves this fixture, including on a host with NATS installed.
+    if cfg!(target_os = "linux") {
+        fs::remove_file(f.base.join("nats/admin.cred")).unwrap();
+    }
+    let out = run(&f.home, &["doctor", "--json"], "");
+    assert!(!out.status.success());
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "seat-claude forge" && c["level"] == "fail")
+    );
+}
+
+#[test]
+fn a_native_login_is_unique_for_the_user_and_runtime() {
+    let f = Fixture::new();
+    f.adaptor("agy");
+    ok(&f.login("agy", "claude-b", ""));
+    assert!(!f.login("agy", "other", "").status.success());
+    assert!(!f.base.join("logins/other").exists());
+}
+
+#[test]
+fn cli_dispatch_layout_is_private_and_repeatable() {
+    let f = Fixture::new();
+    let script = "#!/bin/sh\nexit 0\n";
+    let stage = f.stage("install", script);
+    write(&f.home.join("manifest"), include_str!("../unit.toml"));
+    let args = ["install", "stage"];
+    ok(&run(&f.home, &args, &stage));
+    let unit = f.base.join("units/install");
+    let program = unit.join("bin/hgl-ai-install");
+    assert_eq!(fs::read_to_string(&program).unwrap(), script);
+    let before = program.metadata().unwrap();
+    assert_eq!(before.mode() & 0o777, 0o700);
+    let manifest = unit.join("unit.toml");
+    assert_eq!(manifest.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(manifest).unwrap(),
+        include_str!("../unit.toml")
+    );
+    ok(&run(&f.home, &args, &stage));
+    assert_eq!(before.ino(), program.metadata().unwrap().ino());
+}

@@ -1,0 +1,6 @@
+name = "install"
+job = "Sets up a host once and reports each unit's health."
+platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
+commands = ["install", "doctor"]
+provides = []
+consumes = ["file.hub.v1", "file.unit.v1", "health.v1", "cmd.cap.run.v1", "cmd.seat.usage.v1", "cmd.seat.describe.v1", "cmd.seat.login.v1", "file.lander.landing.v1"]

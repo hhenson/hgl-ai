@@ -1,0 +1,196 @@
+use crate::{
+    client::{Host, Login, Settings},
+    files,
+    sys::{Cmd, RealSystem, System},
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::adaptor::binding::account_ok;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::process::Stdio;
+
+fn valid_user(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && s != "root"
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+        && s.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+fn adaptor(host: &Host, settings: &Settings, user: &str, runtime: &str) -> Result<Cmd> {
+    ensure!(
+        valid_user(user) && account_ok(runtime),
+        "invalid user or runtime"
+    );
+    if user == settings.user {
+        return host.command(settings, &format!("seat-{runtime}"));
+    }
+    Ok(Cmd::new("/usr/bin/sudo")
+        .args([
+            "-n",
+            "-H",
+            "-u",
+            user,
+            "--",
+            "/usr/local/libexec/hgl-v3-seat",
+            runtime,
+        ])
+        .bounded_output(1 << 20))
+}
+
+fn line(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut buf = vec![];
+    if reader.take(65537).read_until(b'\n', &mut buf)? == 0 {
+        return Ok(None);
+    }
+    ensure!(buf.len() <= 65536, "oversized adaptor output");
+    Ok(Some(
+        serde_json::from_slice(&buf).map_err(|_| anyhow::anyhow!("invalid adaptor output"))?,
+    ))
+}
+
+// Only the challenge reaches the terminal. Ignore stderr and never include
+// raw request, result or pasted input in an error or a durable record.
+fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
+    let mut child = cmd
+        .command()
+        .stdin(if pasted {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .spawn()?;
+    let r = (|| -> Result<()> {
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut result = line(&mut reader)?.context("no login result")?;
+        if result["line"] == "code" {
+            let address = result["address"].as_str().context("missing address")?;
+            ensure!(
+                address.starts_with("https://") && !address.chars().any(char::is_control),
+                "invalid login address"
+            );
+            eprintln!("Open {address}");
+            if let Some(code) = result["code"].as_str() {
+                ensure!(!code.chars().any(char::is_control), "invalid device code");
+                eprintln!("Enter {code}");
+            }
+            if pasted {
+                let code = if std::io::stdin().is_terminal() {
+                    crate::tty::read_secret("Paste code: ")?.context("missing terminal")?
+                } else {
+                    let mut line = String::new();
+                    std::io::stdin().lock().take(4097).read_line(&mut line)?;
+                    line.trim_end_matches(['\n', '\r']).to_owned()
+                };
+                ensure!(
+                    !code.is_empty() && code.len() < 4096 && !code.chars().any(char::is_control),
+                    "invalid pasted code"
+                );
+                writeln!(child.stdin.take().context("login input closed")?, "{code}")?;
+            }
+            result = line(&mut reader)?.context("no sign-in result")?;
+        }
+        ensure!(
+            result["account"] == account
+                && result["signed_in"] == true
+                && line(&mut reader)?.is_none(),
+            "login refused"
+        );
+        Ok(())
+    })();
+    if r.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    r?;
+    ensure!(status.success(), "adaptor failed");
+    Ok(())
+}
+
+pub fn install(
+    host: &mut Host,
+    account: &str,
+    runtime: &str,
+    user: &str,
+    pasted: bool,
+) -> Result<()> {
+    ensure!(account_ok(account), "invalid account");
+    let mut settings = host.settings()?;
+    let cmd = adaptor(host, &settings, user, runtime)?;
+    let describe = RealSystem.run(&cmd.clone().args(["describe", "--json"]))?;
+    ensure!(
+        describe.ok() && !describe.stdout_invalid,
+        "adaptor unavailable"
+    );
+    let value: Value = serde_json::from_str(&describe.stdout)
+        .map_err(|_| anyhow::anyhow!("invalid describe result"))?;
+    ensure!(
+        value["runtime"] == runtime && value["proven"].is_array(),
+        "wrong adaptor"
+    );
+    let available = value["login_dir"]["available"]
+        .as_bool()
+        .context("missing login capability")?;
+    for (name, old) in &settings.logins {
+        if name == account {
+            ensure!(
+                old.user == user && old.runtime == runtime && old.login_dir == available,
+                "login collision"
+            );
+        } else if old.user == user && old.runtime == runtime {
+            ensure!(
+                old.login_dir && available,
+                "only one native login per user and runtime"
+            );
+        }
+    }
+    let by = if pasted { "pasted" } else { "device" };
+    let dir = host.base.join("logins");
+    if user == settings.user {
+        let root = files::directory(&dir, false)?;
+        files::child_dir(&root, account, true)?;
+        let path = dir.join(format!(".request-{}", hgl_ai_kit::hub::new_id()));
+        let request = json!({"account":account,"by":by}).to_string();
+        host.managed.write(&path, &request, None)?;
+        let result = interact(
+            cmd.args([
+                "login",
+                "--request",
+                path.to_str().context("invalid login path")?,
+                "--json",
+            ]),
+            account,
+            pasted,
+        );
+        host.managed.remove_temp(&path)?;
+        result?;
+        files::child_dir(&root, account, false)?;
+    } else {
+        interact(cmd.args(["login", account, by]), account, pasted)?;
+    }
+    settings.logins.insert(
+        account.to_owned(),
+        Login {
+            user: user.into(),
+            runtime: runtime.into(),
+            login_dir: available,
+        },
+    );
+    host.save(&settings)
+}
+
+pub fn root_script(bridge: &str, user: &str) -> Result<()> {
+    ensure!(
+        valid_user(bridge) && valid_user(user) && bridge != user,
+        "invalid service accounts"
+    );
+    print!(
+        "{}",
+        include_str!("further-user.sh")
+            .replace("@BRIDGE@", bridge)
+            .replace("@USER@", user)
+    );
+    Ok(())
+}
