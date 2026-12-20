@@ -66,8 +66,17 @@ impl Event {
         ask: Option<Value>,
     ) -> Result<Value> {
         let mut doc = record.lock().await;
-        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
         let operation = self.operation();
+        if let Err(error) = doc.reconcile(bus).await {
+            // The operation can be on either side of the interrupted write.
+            for value in doc.writing.iter().chain([&doc.value]) {
+                if let Some(old) = pending(value)?.iter().find(|e| e.operation() == operation) {
+                    return Err(old.unknown().into());
+                }
+            }
+            return Err(error);
+        }
+        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
         for old in pending(&doc.value)? {
             if old.operation() == operation {
                 drop(doc);
@@ -254,7 +263,7 @@ impl Event {
 
     pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<()> {
         // Admission can resolve the ask before the replay task starts.
-        if !record.lock().await.value["events"]
+        if !bus.record(record).await?.value["events"]
             .as_array()
             .is_some_and(|events| events.iter().any(|event| event["id"] == self.id))
         {
@@ -265,7 +274,7 @@ impl Event {
             {
                 // Closure can win while the sender reads the draft. The CAS
                 // also fences a lost rollback acknowledgement or a lost lease.
-                let mut doc = record.lock().await;
+                let mut doc = bus.record(record).await?;
                 let mut next = doc.value.clone();
                 let Some(row) = next
                     .get_mut("events")
@@ -290,7 +299,7 @@ impl Event {
             self.contact(bus, seat, false).await?;
             ensure!(self.visible(bus, seat).await?, "unconfirmed publication");
         }
-        let mut doc = record.lock().await;
+        let mut doc = bus.record(record).await?;
         self.settle(bus, &mut doc, false).await
     }
 }

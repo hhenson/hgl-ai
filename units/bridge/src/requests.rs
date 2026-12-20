@@ -41,7 +41,7 @@ fn checked(bus: &Bus, request: &Draft, answer: &Message) -> Result<()> {
 }
 
 async fn resolve(bus: &Bus, doc: &Document, id: &str, refused: bool) -> Result<()> {
-    let mut doc = doc.lock().await;
+    let mut doc = bus.record(doc).await?;
     let mut next = doc.value.clone();
     let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
         return Ok(());
@@ -291,7 +291,7 @@ pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
 
 async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()> {
     let (draft, sender) = {
-        let doc = record.lock().await;
+        let doc = bus.record(record).await?;
         let Some(ask) = doc.value["asks"]
             .as_array()
             .into_iter()
@@ -333,7 +333,7 @@ impl SeatRt {
         if self.retiring || !self.replays.is_empty() {
             return Ok(());
         }
-        let doc = self.doc.lock().await;
+        let doc = bus.record(&self.doc).await?;
         for event in events::pending(&doc.value)? {
             if self.running.as_ref().is_some_and(|r| event.turn == r.id) {
                 continue;

@@ -59,6 +59,12 @@ struct Bus {
 }
 
 impl Bus {
+    async fn record<'a>(&self, doc: &'a Document) -> Result<tokio::sync::MutexGuard<'a, Record>> {
+        let mut record = doc.lock().await;
+        record.reconcile(self).await?;
+        Ok(record)
+    }
+
     // On a restart the acknowledgement can be missing well past the
     // deduplication window. Check the retained event before replaying.
     async fn publish_once(&self, kind: &str, v: u32, id: &str, body: &Value) -> Result<()> {
@@ -108,13 +114,58 @@ struct Record {
     name: String,
     revision: Option<Revision>,
     value: Value,
+    writing: Option<Value>,
 }
 
 impl Record {
+    // A cancelled save can leave the commit on the hub. Only adopt the
+    // exact write we attempted under this lease, never rebase a stale
+    // mutation on a successor's revision.
+    async fn reconcile(&mut self, bus: &Bus) -> Result<()> {
+        let Some(writing) = &self.writing else {
+            return Ok(());
+        };
+        let live = bus.hub.doc_get(&self.name).await?;
+        if live.as_ref().map(|d| d.revision) != self.revision {
+            let live = live.context("seat disappeared")?;
+            let host = bus
+                .hub
+                .identity()
+                .strip_prefix("bridge.")
+                .context("wrong bridge")?;
+            ensure!(
+                Some(live.revision) > self.revision
+                    && self.value["serving"] == host
+                    && live.value["serving"] == host
+                    && live.value == *writing,
+                "seat changed during save"
+            );
+            self.revision = Some(live.revision);
+            self.value = live.value;
+        }
+        self.writing = None;
+        Ok(())
+    }
+
     async fn save(&mut self, bus: &Bus, next: Value) -> Result<()> {
         bus.check("doc.bridge.seat.v2", &next)?;
-        self.revision = Some(bus.put(&self.name, next.clone(), self.revision).await?);
-        self.value = next;
+        ensure!(self.writing.is_none(), "unresolved seat write");
+        // Set this before yielding. Both a transport error and a dropped
+        // future can lose the reply after a successful compare-and-set.
+        self.writing = Some(next.clone());
+        match bus.put(&self.name, next, self.revision).await {
+            Ok(revision) => {
+                self.revision = Some(revision);
+                self.value = self.writing.take().unwrap();
+            }
+            Err(e @ (kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))) => {
+                return Err(e.into());
+            }
+            Err(e) => {
+                self.writing = None;
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 }

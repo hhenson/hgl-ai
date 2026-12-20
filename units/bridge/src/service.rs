@@ -266,6 +266,7 @@ impl Bridge {
         ensure!(live.value["seat"] == seat.cfg.seat(), "wrong retired seat");
         doc.value = live.value;
         doc.revision = Some(live.revision);
+        doc.writing = None;
         drop(doc);
         self.retire(seat.doc, seat._lock).await
     }
@@ -280,7 +281,7 @@ impl Bridge {
             else {
                 return Ok(Reply::refused("seat is not served here"));
             };
-            let mut doc = seat.doc.lock().await;
+            let mut doc = self.bus.record(&seat.doc).await?;
             if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }

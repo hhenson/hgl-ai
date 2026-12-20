@@ -42,6 +42,7 @@ impl Bridge {
                 name: key.clone(),
                 revision: Some(old.revision),
                 value: Value::Null,
+                writing: None,
             };
             // Rewriting an unchanged outbox renews the lease even when
             // its sender is offline. A retry with only events left can
@@ -84,7 +85,7 @@ impl Bridge {
     // Keep the lock through replay without making other seats wait for
     // a remote sender. A successor can take over when the lease expires.
     pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
-        let mut doc = record.lock().await;
+        let mut doc = self.bus.record(&record).await?;
         let events = events::pending(&doc.value)?;
         if events.is_empty() {
             // An in-flight write may still commit after the retirement
@@ -110,7 +111,10 @@ impl Bridge {
                 for result in futures::future::join_all(attempts).await {
                     result?;
                 }
-                ensure!(record.lock().await.release(&bus).await?, "seat changed");
+                ensure!(
+                    bus.record(&record).await?.release(&bus).await?,
+                    "seat changed"
+                );
                 Ok(())
             }
             .await;
@@ -282,6 +286,7 @@ impl SeatRt {
             name,
             revision: old.map(|d| d.revision),
             value: Value::Null,
+            writing: None,
         };
         if !record.save_if_current(bus, value).await? {
             return Ok(None);
@@ -319,7 +324,7 @@ impl SeatRt {
     }
 
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
-        let mut doc = self.doc.lock().await;
+        let mut doc = bus.record(&self.doc).await?;
         let next = doc.value.clone();
         doc.save(bus, next).await?;
         for d in &self.pending {
@@ -368,7 +373,7 @@ impl SeatRt {
     }
 
     pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
-        let record = self.doc.lock().await;
+        let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
             "activity":self.activity.advertise()});
         self.cfg.stamp_binding(&mut body);
@@ -417,7 +422,7 @@ impl SeatRt {
         if self.retiring || self.running.is_some() || self.pending.is_empty() {
             return Ok(());
         }
-        let mut doc = self.doc.lock().await;
+        let mut doc = bus.record(&self.doc).await?;
         let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
