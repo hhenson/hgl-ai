@@ -424,35 +424,78 @@ impl Observed {
     }
 }
 
-/// Name the open pull request each assignment with no tree is counted through, as
-/// `Work::recount` pairs them: by the issue's own number, else by the one branch both name.
+/// The pairing `Work::recount` makes between a repository's tasks and its open pull
+/// requests, issue to pull number. A pull takes the task of its own number first; otherwise
+/// it pairs by a branch that exactly one task names (every admitted tree and queued
+/// assignment of the task counted, an in-flight one only while the task is not admitted)
+/// and exactly one pull carries.
+fn paired_pulls(
+    repo: &str,
+    trees: &[TreeRecord],
+    pending: &[Assignment],
+    pulls: &[PullRef],
+) -> BTreeMap<u64, u64> {
+    let mut tasks = BTreeMap::<u64, BTreeSet<&str>>::new();
+    let mut admitted = BTreeSet::new();
+    let queued = pending.iter().filter(|a| !a.in_flight);
+    for (task, branch) in trees
+        .iter()
+        .map(|t| (&t.task, t.branch.as_deref()))
+        .chain(queued.map(|a| (&a.task, a.branch.as_deref())))
+    {
+        if task.repo.eq_ignore_ascii_case(repo) {
+            admitted.insert(task);
+            let names = tasks.entry(task.issue).or_default();
+            names.extend(branch.filter(|b| !b.is_empty()));
+        }
+    }
+    for a in pending.iter().filter(|a| a.in_flight) {
+        if a.task.repo.eq_ignore_ascii_case(repo) && !admitted.contains(&a.task) {
+            tasks
+                .entry(a.task.issue)
+                .or_default()
+                .extend(a.branch.as_deref().filter(|b| !b.is_empty()));
+        }
+    }
+    let mut paired = BTreeMap::new();
+    let mut branches = BTreeMap::<&str, Vec<u64>>::new();
+    for p in pulls {
+        if tasks.remove(&p.number).is_some() {
+            paired.insert(p.number, p.number);
+        } else if let Some(branch) = p.branch.as_deref() {
+            branches.entry(branch).or_default().push(p.number);
+        }
+    }
+    for (branch, numbers) in branches {
+        let mut candidates = tasks.iter().filter(|(_, names)| names.contains(branch));
+        if let Some((&issue, names)) = candidates.next()
+            && candidates.next().is_none()
+            && names.len() == 1
+            && let [number] = numbers[..]
+        {
+            paired.insert(issue, number);
+        }
+    }
+    paired
+}
+
+/// Name the open pull request each assignment with no tree is counted through.
 fn bind_pulls(
     held: &mut BTreeMap<Seat, Vec<Held>>,
+    trees: &[TreeRecord],
     pending: &[Assignment],
     rows: &BTreeMap<String, Vec<PullRef>>,
 ) {
-    for (seat, list) in held.iter_mut() {
-        for h in list.iter_mut().filter(|h| h.assigned_only) {
-            let Some(pulls) = rows.get(&hgl_ai_proto::repo_key(&h.task.repo)) else {
-                continue;
-            };
-            let branch = pending
-                .iter()
-                .find(|a| &a.seat == seat && a.task == h.task)
-                .and_then(|a| a.branch.as_deref())
-                .filter(|b| !b.is_empty());
-            h.pr = if pulls.iter().any(|p| p.number == h.task.issue) {
-                Some(h.task.issue)
-            } else {
-                let mut named = pulls
-                    .iter()
-                    .filter(|p| branch.is_some() && p.branch.as_deref() == branch);
-                named
-                    .next()
-                    .filter(|_| named.next().is_none())
-                    .map(|p| p.number)
-            };
-        }
+    let mut cache = BTreeMap::<String, BTreeMap<u64, u64>>::new();
+    for h in held.values_mut().flatten().filter(|h| h.assigned_only) {
+        let key = hgl_ai_proto::repo_key(&h.task.repo);
+        let Some(pulls) = rows.get(&key) else {
+            continue;
+        };
+        let paired = cache
+            .entry(key)
+            .or_insert_with(|| paired_pulls(&h.task.repo, trees, pending, pulls));
+        h.pr = paired.get(&h.task.issue).copied();
     }
 }
 
@@ -493,7 +536,12 @@ pub async fn read<F: Forge>(
         ));
     }
     let mut held = held_tasks(&observed.trees, &observed.pending);
-    bind_pulls(&mut held, &observed.pending, &observed.rows);
+    bind_pulls(
+        &mut held,
+        &observed.trees,
+        &observed.pending,
+        &observed.rows,
+    );
     // The snapshot is only as fresh as its last round. Where an observation read a
     // repository's row (capped or not), it already dropped the closed tasks; elsewhere read
     // the forge for each assignment that has no tree before it can hold a seat.

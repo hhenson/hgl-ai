@@ -480,6 +480,26 @@ fn assigned_on(seat: &str, repo: &str, issue: u64, branch: Option<&str>) -> Assi
     .unwrap()
 }
 
+/// A queued assignment of generation `seq`, optionally still in flight to its bridge.
+fn queued(issue: u64, seq: u64, branch: &str, in_flight: bool) -> Assignment {
+    serde_json::from_value(json!({
+        "task": {"repo": "a", "issue": issue}, "seat": "w1", "seq": seq, "class": null,
+        "branch": branch, "in_flight": in_flight,
+    }))
+    .unwrap()
+}
+
+/// What `held_tasks` and `bind_pulls` name for the seat's holds in `a`.
+fn bound(pending: &[Assignment], pulls: &[(u64, &str, bool)]) -> Vec<String> {
+    let s = settings(&["w1"], &[("a", 4)]);
+    let rows = BTreeMap::from([("a".to_owned(), row_of_pulls(Some(4), pulls))]);
+    let mut seen = Observed::default();
+    seen.absorb(&s, "a", &[], pending, &rows);
+    let mut held = held_tasks(&seen.trees, &seen.pending);
+    bind_pulls(&mut held, &seen.trees, &seen.pending, &seen.rows);
+    held[&seat("w1")].iter().map(Held::name).collect()
+}
+
 /// A snapshot row with open pull requests `(number, branch, owner)`.
 fn row_of_pulls(cap: Option<u32>, pulls: &[(u64, &str, bool)]) -> capacity::Row {
     let pulls: Vec<_> = pulls
@@ -543,7 +563,7 @@ fn an_uncapped_row_with_a_matching_pull_still_holds_and_names_it() {
     let mut seen = Observed::default();
     seen.absorb(&s, "b", &[], &pending, &rows);
     let mut held = held_tasks(&seen.trees, &seen.pending);
-    bind_pulls(&mut held, &seen.pending, &seen.rows);
+    bind_pulls(&mut held, &seen.trees, &seen.pending, &seen.rows);
     assert!(unreconciled(&held, &seen.rows).is_empty());
     let (held, unsettled) = settle(&s, held, &BTreeSet::new());
     assert!(unsettled.is_empty());
@@ -581,7 +601,7 @@ fn an_assignment_is_bound_to_its_pull_by_number_or_one_branch() {
     let mut seen = Observed::default();
     seen.absorb(&s, "a", &[], &pending, &rows);
     let mut held = held_tasks(&seen.trees, &seen.pending);
-    bind_pulls(&mut held, &seen.pending, &seen.rows);
+    bind_pulls(&mut held, &seen.trees, &seen.pending, &seen.rows);
     let names: Vec<_> = held[&seat("w1")].iter().map(Held::name).collect();
     // A branch two pulls share, an owner's pull and an unmatched branch bind nothing.
     assert_eq!(
@@ -593,6 +613,35 @@ fn an_assignment_is_bound_to_its_pull_by_number_or_one_branch() {
             "a#8 (assigned)",
             "a#9 (assigned)",
         ]
+    );
+}
+
+#[test]
+fn competing_generations_and_shared_pulls_bind_nothing_as_recount_pairs_none() {
+    let topic = [(22, "topic", false)];
+    // A queued sendback naming another branch leaves the task with two names.
+    assert_eq!(
+        bound(
+            &[queued(7, 1, "topic", false), queued(7, 2, "other", false)],
+            &topic
+        ),
+        ["a#7 (assigned)"]
+    );
+    // An in-flight generation is ignored while the task is admitted by a queued one.
+    assert_eq!(
+        bound(
+            &[queued(7, 1, "topic", false), queued(7, 2, "other", true)],
+            &topic
+        ),
+        ["a#7 (PR #22)"]
+    );
+    // Two tasks naming one branch cannot both take its pull request.
+    assert_eq!(
+        bound(
+            &[queued(7, 1, "topic", false), queued(8, 2, "topic", false)],
+            &topic
+        ),
+        ["a#7 (assigned)", "a#8 (assigned)"]
     );
 }
 
