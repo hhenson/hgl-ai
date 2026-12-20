@@ -2995,7 +2995,7 @@ async fn log(
                     } else if redact {
                         bail!("redacted excerpts require a local build log");
                     } else {
-                        hgl_ai_build::log::request(
+                        hgl_ai_build::log::request_for_attempt(
                             &bus,
                             sender(&cfg)?,
                             owner,
@@ -3025,7 +3025,16 @@ async fn log(
             .context("build log is unavailable")
             .with_context(hint)?;
         let owner = hgl_ai_build::log::owner(&s, step.as_deref());
-        hgl_ai_build::log::request(&bus, sender(&cfg)?, owner, id, s.attempt, step, bytes).await
+        hgl_ai_build::log::request_for_attempt(
+            &bus,
+            sender(&cfg)?,
+            owner,
+            id,
+            s.attempt,
+            step,
+            bytes,
+        )
+        .await
     }
     .map_err(anyhow::Error::msg)
     .with_context(hint)?;

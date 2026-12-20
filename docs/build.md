@@ -491,6 +491,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `previous_attempts` (last two, up to 256 steps each on the hub). Only the
   current steps count toward the result. Read an earlier log with
   `hgl-ai build log ID attempt-N/STEP`. Plain `STEP` selects the current log.
+  For a plain request the CLI sends the hub's attempt number when available.
+  Until the builder saves a matching status, it replies `build log is unavailable`.
+  Older clients omit the number and older servers ignore it. In either case
+  a plain request can still return the previous attempt's log.
   On a move, the destination continues the numbering. Each earlier attempt
   names the builder that serves its logs. The original builder keeps its
   local index until the logs are pruned.

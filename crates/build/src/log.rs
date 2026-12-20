@@ -21,6 +21,7 @@ pub(crate) const MAX_STATUS: u64 = 4 << 20;
 #[derive(Serialize, Deserialize)]
 struct Request {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     expected_attempt: Option<u32>,
     step: Option<String>,
     bytes: Option<String>,
@@ -549,7 +550,20 @@ pub fn parse_response(response: &Note, expected_sender: &Seat) -> Result<Vec<u8>
     }
 }
 
+/// Request a log without a hub attempt, using the original wire format.
 pub async fn request(
+    bus: &Bus,
+    sender: Seat,
+    label: &str,
+    id: &str,
+    step: Option<String>,
+    bytes: Option<String>,
+) -> Result<Vec<u8>, String> {
+    request_for_attempt(bus, sender, label, id, None, step, bytes).await
+}
+
+/// Pin unnumbered reads to the attempt observed on the hub.
+pub async fn request_for_attempt(
     bus: &Bus,
     sender: Seat,
     label: &str,
