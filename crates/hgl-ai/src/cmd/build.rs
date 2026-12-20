@@ -2962,19 +2962,46 @@ async fn log(
             "reading build {id} log (use --log-dir DIR on the build host for moved logs, or rerun the build if they expired)"
         )
     };
-    let local_only = log_dir.is_some() || redact;
+    let explicit = log_dir.is_some();
     let data = if let Some(dir) = find_local(id, log_dir, cfg.as_ref()) {
-        let s = local_status(&dir)
+        let s = hgl_ai_build::log::local_summary(&dir)
             .context("build has no summary")
             .with_context(hint)?;
-        let owner = hgl_ai_build::log::owner(&s, step.as_deref());
-        if !local_only && owner != s.host {
-            let (cfg, bus) = connect(ctx).await?;
-            hgl_ai_build::log::request(&bus, sender(&cfg)?, owner, id, step, bytes).await
-        } else if redact {
-            hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
+        let local = || {
+            if redact {
+                hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
+            } else {
+                hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+            }
+        };
+        if explicit || !s.builder_job {
+            local()
+        } else if step
+            .as_deref()
+            .is_some_and(|name| name.starts_with("attempt-") && name.contains('/'))
+            && let Ok(data) = local()
+        {
+            // A retained numbered log is unambiguous even after the hub
+            // drops its attempt from the bounded history.
+            Ok(data)
         } else {
-            hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+            // A former builder's status cannot tell us who ran later steps.
+            let (cfg, bus) = connect(ctx).await?;
+            match store::run_get(&bus, id).await? {
+                Some(current) => {
+                    let owner = hgl_ai_build::log::owner(&current, step.as_deref());
+                    if owner == s.host && current.attempt == s.attempt {
+                        local()
+                    } else if redact {
+                        bail!("redacted excerpts require a local build log");
+                    } else {
+                        hgl_ai_build::log::request(&bus, sender(&cfg)?, owner, id, step, bytes)
+                            .await
+                    }
+                }
+                None if s.status.is_final() => local(),
+                None => Err("the current builder is unknown".into()),
+            }
         }
     } else if redact {
         bail!("redacted excerpts require a local build log");
