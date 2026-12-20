@@ -533,6 +533,37 @@ fn captured_steps_keep_passed_and_skipped_counts() {
 }
 
 #[test]
+fn incomplete_xml_keeps_completed_failures_across_reports_and_logs() {
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for tail in [
+            "<testcase name='cut'><failure>",
+            "<testcase name='cut",
+            "</testsuite",
+            "</wrong>",
+            "</testsuite><!--",
+            "<![CDATA[",
+            "",
+        ] {
+            let xml = format!("<testsuite><testcase name='bad'><failure/></testcase>{tail}");
+            let reports = Reports {
+                files: vec![
+                    ("broken.xml".into(), xml.as_bytes()),
+                    ("complete.xml".into(), b"<testsuite/>"),
+                ],
+            };
+            for p in [
+                parse(kind, b"", None, &reports),
+                parse(kind, xml.as_bytes(), None, &Reports { files: vec![] }),
+            ] {
+                assert!(p.incomplete_xml, "{tail:?}");
+                assert_eq!(p.tests.len(), 1);
+                assert_eq!(p.tests[0].outcome, Outcome::Fail);
+            }
+        }
+    }
+}
+
+#[test]
 fn junit_from_reports_and_log() {
     for (file, kind) in [
         ("catch2.xml", ParserKind::Catch2),
@@ -552,6 +583,7 @@ fn junit_from_reports_and_log() {
         let mut log = b"running tests\n".to_vec();
         log.extend_from_slice(&xml);
         let q = parse(kind, &log, None, &Reports { files: vec![] });
+        assert!(!p.incomplete_xml && !q.incomplete_xml, "{file}");
         assert_eq!(p.tests.len(), q.tests.len(), "{file}");
         let failed: Vec<_> = p
             .tests

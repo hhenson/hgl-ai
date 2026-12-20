@@ -7,6 +7,7 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
 done
 shift
 result() {
+  trap '' TERM
   printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s}\n' "$1" "$1" "$2" >&2
   exit "$1"
 }

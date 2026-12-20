@@ -100,6 +100,8 @@ pub struct TestCase {
 /// What one step's output said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Parsed {
+    /// XML input ended early or was structurally incomplete. Completed cases remain usable.
+    pub incomplete_xml: bool,
     pub errors: Vec<Found>,
     pub warnings: Vec<Found>,
     pub tests: Vec<TestCase>,
@@ -202,6 +204,7 @@ pub fn parse(
                 let mut all = Parsed::default();
                 for (name, bytes) in xml {
                     let p = junit::parse(bytes, Some(name));
+                    all.incomplete_xml |= p.incomplete_xml;
                     all.errors.extend(p.errors);
                     all.tests.extend(p.tests);
                 }

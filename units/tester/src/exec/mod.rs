@@ -273,7 +273,7 @@ pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
 }
 
 /// `*` and `?` within one path segment.
-pub fn wildcard(pattern: &str, name: &str) -> bool {
+pub fn wildcard(pattern: &str, name: impl AsRef<[u8]>) -> bool {
     fn go(p: &[u8], n: &[u8]) -> bool {
         match (p.first(), n.first()) {
             (None, None) => true,
@@ -283,7 +283,7 @@ pub fn wildcard(pattern: &str, name: &str) -> bool {
             _ => false,
         }
     }
-    go(pattern.as_bytes(), name.as_bytes())
+    go(pattern.as_bytes(), name.as_ref())
 }
 
 /// Bound on the artifacts kept of one step.

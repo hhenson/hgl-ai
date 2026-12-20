@@ -455,7 +455,10 @@ impl StepContext<'_> {
         {
             st.status = StepStatus::Fail;
             st.reason = Some("test report contains failures".into());
-        } else if st.status == StepStatus::Pass && uses_xml && reports_incomplete {
+        } else if st.status == StepStatus::Pass
+            && uses_xml
+            && (reports_incomplete || parsed.incomplete_xml)
+        {
             st.status = StepStatus::NotRun;
             st.reason = Some("incomplete XML reports for verdict".into());
         } else if st.status == StepStatus::Pass
@@ -556,6 +559,53 @@ fn packed_suite(
     spec.log_budget = budget;
     let initial = StepSummary::new("suite", StepStatus::Running);
     ctx.execute(step, spec, initial, &cancel, || {}).summary
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn incomplete_xml_cannot_clear_a_failure_or_produce_a_pass() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
+        for (result, expected) in [("", StepStatus::NotRun), ("<failure/>", StepStatus::Fail)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+out=first.xml
+if test -f "$out"; then out=second.xml; fi
+echo '<testsuite><testcase name="done">{result}</testcase><testcase name="cut"><failure>' >"$out"
+"#
+            );
+            let got = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert_eq!(got.status, expected, "{got:?}");
+            assert!(!got.flaky);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn rejected_artifact_directory_only_affects_possible_xml_globs() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    for parser in ["junit", "catch2"] {
+        for (glob, expected) in [("*.txt", StepStatus::Pass), ("*.x?l", StepStatus::NotRun)] {
+            let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['report.xml','notes/{glob}']")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("pack")).unwrap();
+            std::fs::create_dir(root.join("outside")).unwrap();
+            std::fs::write(root.join("outside/note.txt"), "private").unwrap();
+            std::os::unix::fs::symlink("../outside", root.join("pack/notes")).unwrap();
+            let script =
+                "#!/bin/sh\necho '<testsuite><testcase name=\"ok\"/></testsuite>' >report.xml\n";
+            let got = packed_suite(root, &recipe, script, 1, PIPED_LOG_BYTES);
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert_eq!(got.status, expected, "{got:?}");
+            assert_eq!(got.artifacts.len(), 1);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]

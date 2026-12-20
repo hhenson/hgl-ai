@@ -850,15 +850,32 @@ fn leader_token(pid: u32) -> io::Result<u64> {
 
 const NO_START: &[u8; 21] = b"tester-gate:no-start\n";
 
-/// What a session's leader runs first: it waits for its owner's word on stdin, then
-/// becomes the command; on end of file (the owner gone) it runs nothing.
-const GATE: &str = r#"if ! IFS= read -r go || [ "$go" != go ]; then echo tester-gate:no-start >&2; exit 125; fi; exec "$@""#;
+/// On owner loss before permission, leave proof that no command ran.
+/// SIG_IGN survives exec. Cap replaces it with its forwarding handler before
+/// spawning the command and restores it after draining the tree. Late TERM
+/// from cancellation or takeover must let cap finish writing its result.
+const GATE: &str = r#"
+if ! IFS= read -r go || [ "$go" != go ]; then
+    echo tester-gate:no-start >&2
+    exit 125
+fi
+trap '' TERM
+"#;
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
+    let handoff = r#"exec "$@""#;
+    // A shell started with TERM ignored cannot install a trap. Source the
+    // shell double in this gate so it can model cap's sigaction calls.
+    #[cfg(all(test, feature = "integration"))]
+    let handoff = if Path::new(cmd.get_program()).ends_with("tests/support/cap") {
+        r#"fixture=$1; shift; . "$fixture""#
+    } else {
+        handoff
+    };
     let mut g = Command::new("/bin/sh");
     g.arg("-c")
-        .arg(GATE)
+        .arg(format!("{GATE}{handoff}"))
         .arg("hgl-ai-gate")
         .arg(cmd.get_program())
         .args(cmd.get_args());
@@ -972,6 +989,56 @@ mod tests {
 
     #[cfg(feature = "integration")]
     #[test]
+    fn cancellation_after_forwarding_preserves_the_result_for_takeover() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let cancel = Cancel::default();
+        let proof =
+            std::fs::File::create_new(launch.recorded.as_ref().unwrap().0.evidence()).unwrap();
+        proof.lock().unwrap();
+        // Model cap after it has restored the disposition inherited across
+        // exec. Hold publication until the real cancellation hook has fired.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", r#"
+            printf R
+            IFS= read -r run && test "$run" = run || exit 1
+            printf D
+            IFS= read -r publish || exit 1
+            echo '{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false}' >&2
+        "#]);
+        let mut child = gate(&cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(proof)
+            .spawn()
+            .unwrap();
+        let leader = launch.permit_gate(&mut child, &cancel).unwrap().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let mut ack = [0];
+        output.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, *b"R");
+        let (pid, _hook) = launch
+            .start_command(child.id(), leader, &mut input, &cancel)
+            .unwrap()
+            .unwrap();
+        output.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, *b"D");
+        cancel.cancel();
+        input.write_all(b"publish\n").unwrap();
+        wait_for_exit(&child).unwrap();
+        *pid.lock().unwrap() = None;
+        assert!(child.wait().unwrap().success());
+        drop(launch.recorded.take());
+        let survey = launcher.take_over().unwrap();
+        assert_eq!(survey.proven, 1, "{survey:?}");
+        assert!(!launcher.fenced());
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
     fn gate_proves_owner_loss_before_permit() {
         let dir = tempfile::tempdir().unwrap();
         let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
@@ -1029,8 +1096,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
         let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let (mut held, _) = launch.recorded.take().unwrap();
-        let path = held.evidence();
+        let path = launch.recorded.as_ref().unwrap().0.evidence();
         let proof = std::fs::File::create_new(&path).unwrap();
         proof.lock().unwrap();
         let mut command = Command::new(program);
@@ -1042,7 +1108,7 @@ mod tests {
         }
         // The read holds the inner session until takeover. With no
         // nonce on the command, sweeping carriers cannot pass this.
-        let mut child = command
+        command
             .args(["1G", "--profile", "test", "--writable"])
             .arg(dir.path())
             .args([
@@ -1050,13 +1116,20 @@ mod tests {
                 "/bin/sh",
                 "-c",
                 r#"exec 2>&1; echo "$$"; read -r line"#,
-            ])
+            ]);
+        // Verify that cap still forwards TERM while supervising a live child
+        // when the production gate supplied SIG_IGN on entry.
+        let mut child = gate(&command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(proof)
             .spawn()
             .unwrap();
-        drop(command);
+        let leader = launch
+            .permit_gate(&mut child, &Cancel::default())
+            .unwrap()
+            .unwrap();
+        let (mut held, _) = launch.recorded.take().unwrap();
         let mut ready = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         ready.read_line(&mut line).unwrap();
@@ -1064,7 +1137,7 @@ mod tests {
         assert_ne!(pid, child.id());
         held.set_container(Container::Cap {
             pid: child.id(),
-            leader: leader_token(child.id()).unwrap(),
+            leader,
         })
         .unwrap();
         drop(held); // owner lost without normal cleanup

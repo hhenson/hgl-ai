@@ -259,27 +259,27 @@ impl Executor for Local {
                 base.join(&p)
             };
             let (Some(dir), Some(pat)) = (full.parent(), full.file_name()) else {
-                out.reports_incomplete = true;
                 continue;
             };
             let pat = pat.to_string_lossy();
+            let selects_xml = can_match_xml(&pat);
             let directory = match artifact_directory(ws, dir) {
                 Ok(fd) => fd,
                 // A glob in a directory that was never produced has no matches.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {
-                    out.reports_incomplete = true;
+                    out.reports_incomplete |= selects_xml;
                     continue;
                 }
             };
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
-                out.reports_incomplete = true;
+                out.reports_incomplete |= selects_xml;
                 continue;
             };
             let mut names = Vec::new();
             for entry in entries {
                 let Ok(entry) = entry else {
-                    out.reports_incomplete = true;
+                    out.reports_incomplete |= selects_xml;
                     continue;
                 };
                 let name = entry.file_name();
@@ -287,7 +287,7 @@ impl Executor for Local {
                     if n != "." && n != ".." && wildcard(&pat, n) {
                         names.push(n.to_owned());
                     }
-                } else if name.to_bytes().ends_with(b".xml") {
+                } else if name.to_bytes().ends_with(b".xml") && wildcard(&pat, name.to_bytes()) {
                     out.reports_incomplete = true;
                 }
             }
@@ -317,6 +317,31 @@ impl Executor for Local {
             }
         }
         out
+    }
+}
+
+/// Match the required suffix backwards. A star can absorb any remaining
+/// suffix bytes, and the rest of the glob can match an arbitrary prefix.
+fn can_match_xml(pattern: &str) -> bool {
+    let mut pattern = pattern.bytes().rev();
+    for byte in b".xml".iter().rev() {
+        match pattern.next() {
+            Some(b'*') => return true,
+            Some(b'?') => {}
+            Some(c) if c == *byte => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn xml_globs_allow_wildcards_in_the_suffix() {
+    for glob in ["*.xml", "*", "report.???", "a*x?l", "????", ".xml"] {
+        assert!(can_match_xml(glob), "{glob}");
+    }
+    for glob in ["*.txt", "report.xml.bak", "*.x?z", "xml", "???"] {
+        assert!(!can_match_xml(glob), "{glob}");
     }
 }
 

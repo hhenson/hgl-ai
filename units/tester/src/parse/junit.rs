@@ -9,15 +9,35 @@ use super::{Found, Outcome, Parsed, Severity, TestCase, clip};
 pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut p = Parsed::default();
     // In a log, the report starts at its declaration or its first element.
-    let from = find(xml, b"<?xml")
-        .or_else(|| find(xml, b"<testsuite"))
-        .unwrap_or(xml.len());
+    let from = if source.is_some() {
+        0
+    } else {
+        find(xml, b"<?xml")
+            .into_iter()
+            .chain(find(xml, b"<testsuite"))
+            .min()
+            .unwrap_or(xml.len())
+    };
+    let mut elements = Vec::new();
+    let mut suite = false;
     let mut r = Reader { b: xml, pos: from };
     let mut case: Option<Case> = None;
     // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
     // far, apart from the case's message (a second failure must not touch the first's).
     let mut in_result: Option<(Outcome, String, String, String)> = None;
     while let Some(tok) = r.next() {
+        // Check nesting independently of case extraction so a broken tail
+        // cannot hide a failure from a completed case.
+        match &tok {
+            Tok::Open { name, empty, .. } => {
+                suite |= matches!(name.as_str(), "testsuite" | "testsuites");
+                if !empty {
+                    elements.push(name.clone());
+                }
+            }
+            Tok::Close { name, .. } => p.incomplete_xml |= elements.pop().as_ref() != Some(name),
+            Tok::Text(_) => {}
+        }
         match tok {
             Tok::Open {
                 name,
@@ -91,7 +111,13 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             },
         }
     }
-    if from == xml.len() && source.is_some() {
+    // The reader leaves pos at the start of any unterminated token.
+    p.incomplete_xml |=
+        r.pos != xml.len() || !elements.is_empty() || case.is_some() || in_result.is_some();
+    if !suite && (source.is_some() || from != xml.len()) {
+        p.incomplete_xml = true;
+    }
+    if !suite && source.is_some() {
         let mut f = Found::new(Severity::Error, "the report is not JUnit XML", 0, 0);
         f.source = source.map(String::from);
         p.errors.push(f);
@@ -186,26 +212,26 @@ impl Reader<'_> {
             }
             let rest = &self.b[self.pos..];
             if rest.starts_with(b"<!--") {
-                self.skip_past(b"-->");
+                self.skip_past(b"-->")?;
                 continue;
             }
             if rest.starts_with(b"<![CDATA[") {
                 let s = self.pos + 9;
-                let e = find(&self.b[s..], b"]]>").map_or(self.b.len(), |i| s + i);
-                self.pos = (e + 3).min(self.b.len());
+                let e = s + find(&self.b[s..], b"]]>")?;
+                self.pos = e + 3;
                 return Some(Tok::Text(
                     String::from_utf8_lossy(&self.b[s..e]).into_owned(),
                 ));
             }
             if rest.starts_with(b"<?") || rest.starts_with(b"<!") {
-                self.skip_past(b">");
+                self.skip_past(if rest.starts_with(b"<?") { b"?>" } else { b">" })?;
                 continue;
             }
             if rest.starts_with(b"</") {
                 let s = self.pos + 2;
-                let e = find(&self.b[s..], b">").map_or(self.b.len(), |i| s + i);
+                let e = s + find(&self.b[s..], b">")?;
                 let name = String::from_utf8_lossy(&self.b[s..e]).trim().to_string();
-                self.pos = (e + 1).min(self.b.len());
+                self.pos = e + 1;
                 return Some(Tok::Close {
                     name,
                     end: self.pos as u64,
@@ -213,9 +239,9 @@ impl Reader<'_> {
             }
             if rest.starts_with(b"<") {
                 let start = self.pos as u64;
-                let e = self.tag_end(self.pos + 1);
+                let e = self.tag_end(self.pos + 1)?;
                 let inner = &self.b[self.pos + 1..e];
-                self.pos = (e + 1).min(self.b.len());
+                self.pos = e + 1;
                 let empty = inner.ends_with(b"/");
                 let inner = if empty {
                     &inner[..inner.len() - 1]
@@ -239,7 +265,7 @@ impl Reader<'_> {
     }
 
     /// The `>` that ends a start tag, past quoted attribute values.
-    fn tag_end(&self, mut i: usize) -> usize {
+    fn tag_end(&self, mut i: usize) -> Option<usize> {
         let mut quote = None;
         while i < self.b.len() {
             let c = self.b[i];
@@ -247,17 +273,17 @@ impl Reader<'_> {
                 Some(q) if c == q => quote = None,
                 Some(_) => {}
                 None if c == b'"' || c == b'\'' => quote = Some(c),
-                None if c == b'>' => return i,
+                None if c == b'>' => return Some(i),
                 None => {}
             }
             i += 1;
         }
-        self.b.len()
+        None
     }
 
-    fn skip_past(&mut self, end: &[u8]) {
-        self.pos =
-            find(&self.b[self.pos..], end).map_or(self.b.len(), |i| self.pos + i + end.len());
+    fn skip_past(&mut self, end: &[u8]) -> Option<()> {
+        self.pos += find(&self.b[self.pos..], end)? + end.len();
+        Some(())
     }
 }
 
