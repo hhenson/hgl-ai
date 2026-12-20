@@ -221,8 +221,8 @@ impl<'a> Event<'a> {
         let b = self.b;
         match self.kind {
             "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment" => {
-                repo && text(&b["title"]).len() <= 1024
-                    && text(&b["body"]).len() <= 262144
+                repo && text(self.field("title")).len() <= 1024
+                    && text(self.field("body")).len() <= 262144
                     && match self.kind {
                         "evt.forge.issue" => !pr,
                         "evt.forge.comment" => !pr || self.about["pr"] == b["number"],
@@ -303,17 +303,27 @@ fn admitted_notes(e: &Event) -> Option<Vec<Value>> {
         {
             return None;
         }
-        let index = notes
-            .iter()
-            .position(|n| n["seq"] == source["seq"])
-            .or_else(|| (notes.len() == 1 && notes[0]["seq"].is_null()).then_some(0))?;
-        let note = &mut notes[index];
-        for key in ["seq", "kind", "from"] {
-            if !note[key].is_null() && !source[key].is_null() && note[key] != source[key] {
-                return None;
-            }
+        // A trigger may use zero for an unknown place. Never use it
+        // as evidence of NOTE identity, even in a single-note turn.
+        let known = source["seq"] != 0;
+        let exact = known && notes.iter().any(|n| n["seq"] == source["seq"]);
+        let mut candidates = notes.iter_mut().filter(|n| {
+            (if exact {
+                n["seq"] == source["seq"]
+            } else {
+                !known || n["seq"].is_null()
+            }) && ["kind", "from"]
+                .iter()
+                .all(|&k| n[k].is_null() || n[k] == source[k])
+        });
+        let note = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
         }
-        extend(note, pick(source, &["seq", "kind", "from"]));
+        if known {
+            note["seq"] = source["seq"].clone();
+        }
+        extend(note, pick(source, &["kind", "from"]));
         if trigger {
             extend(note, pick(source, &["to", "at"]));
         }
@@ -360,15 +370,14 @@ impl Picture {
                 && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
             {
                 self.fleet.skip(e, *seq, wire(&doc.value).clone());
-            } else if e.unit == "state"
-                && let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await?
-            {
-                // A skip may follow failure of the very first index write.
+            } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
+                // Even when the first index write failed, the kit keeps
+                // state's original wire and place for every unit's skip.
                 let aside: hgl_ai_kit::way::Aside = serde_json::from_value(doc.value)?;
                 ensure!(
                     aside.message().map_err(anyhow::Error::msg)?.env.id == id
                         && aside.place.stream == EVENTS
-                        && aside.place.seq > 0,
+                        && (1..e.msg.place.seq).contains(&aside.place.seq),
                     "invalid state aside"
                 );
                 self.fleet.skip(e, aside.place.seq, aside.message);
@@ -441,16 +450,35 @@ impl Picture {
 fn wire(v: &Value) -> &Value {
     v.get("message").unwrap_or(v)
 }
-fn disposition(msg: &Message) -> Option<(&str, bool)> {
-    if msg.env.kind != "evt.state.override" || msg.body["outcome"] != "done" {
+enum Disposition {
+    Skip,
+    Unskip,
+    Refused,
+}
+fn disposition(msg: &Message) -> Option<(&str, Disposition)> {
+    if msg.env.kind != "evt.state.override" {
         return None;
     }
     let id = msg.body["item"]["id"].as_str()?;
-    match text(&msg.body["way"]) {
-        "skip" => Some((id, false)),
-        "unskip" => Some((id, true)),
+    match (text(&msg.body["way"]), text(&msg.body["outcome"])) {
+        ("skip", "done") => Some((id, Disposition::Skip)),
+        ("unskip", "done") => Some((id, Disposition::Unskip)),
+        ("unskip", "refused") => Some((id, Disposition::Refused)),
         _ => None,
     }
+}
+
+// Between the handler and the override record the kit's aside records
+// the outcome. A failed attempt can still have committed its index CAS.
+async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bool> {
+    let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? else {
+        // Direct deliveries only have the EVT evidence.
+        return Ok(matches_skip);
+    };
+    let aside: hgl_ai_kit::way::Aside = serde_json::from_value(doc.value)?;
+    // A previous refusal can reach the EVT consumer after a later
+    // request has already succeeded. The kit knows which attempt won.
+    Ok(aside.unskip.is_some_and(|take| take.given))
 }
 
 const WRITER: &str = "doc.state.event.writer";
@@ -496,8 +524,21 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
             .map(str::to_owned)
             .unwrap_or_else(|| utc_stamp(doc.created));
         let applied = doc.value["pending"] != true || Some(seq) == delivering;
-        if applied && let Some((id, take)) = disposition(&msg) {
-            decisions.insert(id.to_owned(), (take, seq, msg.env.id.clone()));
+        if applied && let Some((id, outcome)) = disposition(&msg) {
+            // A refusal only fences provisional retries of an outstanding
+            // skip. It cannot undo a completed unskip or create a new skip.
+            if !matches!(outcome, Disposition::Refused)
+                || matches!(decisions.get(id), Some((false, _, _)))
+            {
+                decisions.insert(
+                    id.to_owned(),
+                    (
+                        matches!(outcome, Disposition::Unskip),
+                        seq,
+                        msg.env.id.clone(),
+                    ),
+                );
+            }
         }
         history.push((at, msg, applied, doc.value["retried_after"].as_u64()));
     }
@@ -509,7 +550,10 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
             // The kit gives the original to handle before recording unskip.
             // A successful retry must also survive a restart in that gap.
             let retry = delivering == Some(msg.place.seq);
-            *applied = *take || retry || *retried == Some(*skip);
+            *applied = *take
+                || retry
+                || (retried.is_some()
+                    && retry_applied(hub, &msg.env.id, *retried == Some(*skip)).await?);
             if !take && retry {
                 picture.retry_after = Some(*skip);
             }
@@ -532,9 +576,7 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
             picture.ids.insert(msg.env.id.clone(), msg.place.seq);
         }
     }
-    if !excluded.is_empty() {
-        repair_partial(hub, &mut picture, &excluded).await?;
-    }
+    repair_partial(hub, &mut picture, &excluded).await?;
     Ok(picture)
 }
 
@@ -547,6 +589,9 @@ async fn repair_partial(
     picture: &mut Picture,
     excluded: &BTreeMap<String, Value>,
 ) -> Result<()> {
+    let Some(last_skip) = excluded.values().max_by_key(|v| v["place"].as_u64()) else {
+        return Ok(());
+    };
     for kind in ["thread", "timeline", "task", "pr", "seat", "host", "unit"] {
         for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
             if picture.docs.contains_key(&key) {
@@ -555,9 +600,19 @@ async fn repair_partial(
             let Some(old) = hub.doc_get(&key).await? else {
                 continue;
             };
-            let Some(folded) = excluded.get(text(&old.value["folded"]["id"])) else {
+            // A skipped link can orphan a review with a different
+            // folded id. Only withdraw rows covered by this replay.
+            let previous = &old.value["folded"];
+            let id = text(&previous["id"]);
+            if old.value["withdrawn"] == true
+                || !picture
+                    .ids
+                    .get(id)
+                    .is_some_and(|seq| previous["place"] == *seq)
+            {
                 continue;
-            };
+            }
+            let folded = excluded.get(id).unwrap_or(last_skip);
             let mut v = pick(
                 &old.value,
                 match kind {
@@ -675,7 +730,10 @@ impl Projector {
         // A successor can have scanned our pending entry while its
         // commit was in flight and restored the pre-delivery picture.
         if !owns(hub, picture.writer).await? {
-            picture = restore(hub, None).await?;
+            // During an unskip the kit cannot mark this attempt given
+            // until we return Done. Include it in our own takeover replay.
+            picture = restore(hub, retry.map(|_| msg.place.seq)).await?;
+            picture.retry_after = None;
             publish(hub, &mut picture).await?;
             check_writer(hub, picture.writer).await?;
         }

@@ -12,27 +12,32 @@ pub struct Thread {
 impl Thread {
     pub fn fold(&mut self, t: &Task, e: &Event, out: &mut BTreeMap<String, Value>) {
         let b = e.b;
-        let mut piece = pick(
-            b,
-            &[
-                "author",
-                "at",
-                "body",
-                "cut",
-                "revision",
-                "title",
-                "title_cut",
-                "verdict",
-            ],
-        );
+        let mut piece = json!({});
+        for field in [
+            "author",
+            "at",
+            "body",
+            "cut",
+            "revision",
+            "title",
+            "title_cut",
+            "verdict",
+        ] {
+            let value = e.field(field);
+            if !value.is_null() {
+                piece[field] = value.clone();
+            }
+        }
         match (e.kind, text(&b["kind"])) {
             ("evt.forge.issue", "issue-opened" | "issue-edited")
-                if b["title"].is_string() || b["body"].is_string() || b["author"].is_string() =>
+                if piece["title"].is_string()
+                    || piece["body"].is_string()
+                    || piece["author"].is_string() =>
             {
                 update(&mut self.issue, piece);
             }
             ("evt.forge.review", "review")
-                if b.get("author").is_some() && e.about.get("head").is_some() =>
+                if piece.get("author").is_some() && e.about.get("head").is_some() =>
             {
                 let Some(id) = b["review"].as_u64() else {
                     return;
@@ -42,16 +47,17 @@ impl Thread {
                 self.reviews.insert(id, piece);
             }
             ("evt.forge.comment", "comment-created" | "comment-edited")
-                if b.get("body").is_some() =>
+                if piece.get("body").is_some() =>
             {
                 let Some(id) = b["comment"].as_u64() else {
                     return;
                 };
                 piece["id"] = json!(id);
-                if b.get("review").is_some() {
+                if e.field("review").is_u64() {
                     piece["review"] = b["review"].clone();
                 }
-                if let Some(thread) = b.get("thread") {
+                let thread = e.field("thread");
+                if thread.is_object() {
                     piece["thread"] = thread["id"].clone();
                     extend(&mut piece, pick(thread, &["path", "line"]));
                 }

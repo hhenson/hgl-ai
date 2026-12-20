@@ -9,6 +9,8 @@ pub struct Table {
     replaced: BTreeMap<String, Vec<Value>>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
+    review_heads: BTreeMap<((String, u64), u64), String>,
+    comment_reviews: BTreeMap<((String, u64), u64), u64>,
     closed: BTreeSet<(String, u64)>,
     pub orphans: BTreeSet<(String, u64)>,
 }
@@ -57,6 +59,33 @@ impl Table {
             self.links.entry(key).or_insert(t);
         }
     }
+    // Inline comments name a review without a head. Edits and deletions
+    // name only the comment. Follow those identities for history alone.
+    fn historical_task(&mut self, key: &(String, u64), e: &Event) -> Option<Task> {
+        let mut head = e.head();
+        match e.kind {
+            "evt.forge.review" => {
+                if let (Some(review), Some(h)) = (e.field("review").as_u64(), head) {
+                    self.review_heads.insert((key.clone(), review), h.into());
+                }
+            }
+            "evt.forge.comment" => {
+                let comment = (key.clone(), e.b["comment"].as_u64()?);
+                if let Some(review) = e.field("review").as_u64() {
+                    self.comment_reviews.insert(comment.clone(), review);
+                }
+                if let Some(review) = self.comment_reviews.get(&comment) {
+                    head = self
+                        .review_heads
+                        .get(&(key.clone(), *review))
+                        .map(String::as_str)
+                        .or(head);
+                }
+            }
+            _ => {}
+        }
+        self.history.get(&(key.clone(), head?.into())).cloned()
+    }
     pub fn task_prs(&self, t: &Task) -> Option<Value> {
         self.rows
             .iter()
@@ -89,6 +118,8 @@ impl Table {
         if !hgl_ai_kit::hub::is_repo(repo) {
             return None;
         }
+        let pr = e.pr();
+        let historical = pr.as_ref().and_then(|key| self.historical_task(key, e));
         let replaced = self.replaced.entry(repo.into()).or_default();
         if matches!(
             e.kind,
@@ -109,7 +140,7 @@ impl Table {
                 }
             }
         }
-        let key = e.pr()?;
+        let key = pr?;
         let pr = key.1;
         let head = e.head();
         let action = forge_action(e);
@@ -117,9 +148,6 @@ impl Table {
         let closes = matches!(action, "pull-request-closed" | "pull-request-merged")
             || e.kind == "evt.lander.landed";
         let authoritative = names_head(action);
-        let historical = head
-            .and_then(|h| self.history.get(&(key.clone(), h.into())))
-            .cloned();
         let was_closed = self.closed.contains(&key);
         if opens {
             self.closed.remove(&key);

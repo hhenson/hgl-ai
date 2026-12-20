@@ -34,14 +34,16 @@ The single writer indexes accepted events under private
 `doc.state.event.<place>` keys. An entry stays pending until the document
 writes succeed. Recovery replays committed entries in order, excluding
 events set aside by state. The kit retries an unskip at the original place.
-The index records which skip the retry satisfied before acknowledging it.
+The index marks a retry provisionally. Replay checks the kit's aside for
+the attempt outcome until the unskip record arrives. A refusal keeps the
+original aside and invalidates the provisional retry.
 A writer checks its generation, replay coverage and the document revision
 before replacing a row. If ownership changes during the index commit, it
 replays before acknowledging. A late event can lower the row's last
 contributing place.
 
 Parts precede their header and the timeline precedes the task. If skip
-removes the only contributor to an interrupted first write, state clears
+removes the only contributor or the link that joined it, state clears
 the projection to its required identity fields and marks it withdrawn.
 The CLI hides these keys until the next contribution.
 Closed PRs stay available for historical joins and leave the task's

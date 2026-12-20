@@ -671,18 +671,19 @@ async fn closed_pr_and_late_comments_cannot_displace_the_open_link() {
     assert!(get(&c, "task.demo.17").await.get("pr").is_none());
 }
 
+async fn apply_owed(p: &Projector, c: &Ctx) {
+    // The done event refers to this exact end by its envelope id.
+    let end = example("evt.bridge.turn.v2", "failed-round-end-owed");
+    let m = Message::decode(&serde_json::to_vec(&end).unwrap(), Place::new("EVT", 1)).unwrap();
+    assert_eq!(p.handle(c, &m).await, Handled::Done);
+}
+
 #[tokio::test]
 async fn specific_waits_survive_unrelated_activity_until_their_matching_end() {
     let (_, c) = context();
     let p = Projector::default();
     let key = "task.demo.12";
-    apply(
-        &p,
-        &c,
-        example("evt.bridge.turn.v2", "failed-round-end-owed"),
-        1,
-    )
-    .await;
+    apply_owed(&p, &c).await;
     let mut note = example("evt.bridge.note.v1", "taken");
     apply(&p, &c, note.clone(), 2).await;
     assert_eq!(get(&c, key).await["state"]["for"], "push");
@@ -692,19 +693,23 @@ async fn specific_waits_survive_unrelated_activity_until_their_matching_end() {
     apply(&p, &c, done.clone(), 3).await;
     assert_eq!(get(&c, key).await["state"]["for"], "push");
     done["body"]["id"] = id;
-    apply(&p, &c, done, 4).await;
+    let mut unrelated = done.clone();
+    unrelated["body"]["from_turn"] = json!("wrong-end");
+    apply(&p, &c, unrelated, 4).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "push");
+    apply(&p, &c, done, 5).await;
     assert_eq!(get(&c, key).await["state"]["for"], "review");
     note["body"]["state"] = json!("ended");
     note["body"]["end"] = json!("drop");
     note["body"]["reason"] = json!("cleared");
-    apply(&p, &c, note, 5).await;
+    apply(&p, &c, note, 6).await;
     assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
     let mut test = example("evt.tester.not_run.v1", "no-tester");
     test["env"]["about"]["issue"] = json!(12);
-    apply(&p, &c, test.clone(), 6).await;
+    apply(&p, &c, test.clone(), 7).await;
     let mut build = example("evt.builder.built.v1", "gate-pass-fresh");
     build["env"]["about"] = test["env"]["about"].clone();
-    apply(&p, &c, build, 7).await;
+    apply(&p, &c, build, 8).await;
     assert_eq!(get(&c, "task.hgl-ai.12").await["state"]["for"], "test");
 }
 
@@ -1009,19 +1014,37 @@ async fn delayed_first_link_recovers_history_without_moving_the_forge_head() {
     let p = Projector::default();
     let review = example("evt.forge.review.v1", "changes-with-text");
     apply(&p, &c, review, 1).await;
+    apply(&p, &c, example("evt.forge.comment.v1", "finding"), 2).await;
     let mut push = example("evt.forge.pr.v1", "synchronized");
     push["env"]["about"] = json!({"repo":"demo","pr":18,"head":"b".repeat(40)});
-    apply(&p, &c, push, 2).await;
+    apply(&p, &c, push, 3).await;
     let a = "a".repeat(40);
     let late = ready(18, &a);
-    apply(&p, &c, late.clone(), 3).await;
+    apply(&p, &c, late.clone(), 4).await;
     assert_eq!(get(&c, "pr.demo.18").await["head"], "b".repeat(40));
     assert_eq!(get(&c, "timeline.demo.17").await["rows"][0]["place"], 1);
     assert_eq!(get(&c, "thread.demo.17").await["reviews"][0]["head"], a);
+    assert_eq!(get(&c, "timeline.demo.17").await["rows"][1]["place"], 2);
+    assert_eq!(
+        get(&c, "thread.demo.17").await["reviews"][0]["findings"][0]["id"],
+        502
+    );
     assert!(get(&c, "task.demo.17").await.get("waits").is_none());
     let before = picture(&c).await;
-    apply(&Projector::default(), &c, late, 3).await;
+    apply(&Projector::default(), &c, late, 4).await;
     assert_eq!(picture(&c).await, before);
+
+    let mut edit = example("evt.forge.comment.v1", "edited-reply");
+    edit["body"]["comment"] = json!(502);
+    edit["body"]["author"] = json!("other");
+    edit["body"]["review"] = json!(99);
+    let restarted = Projector::default();
+    apply(&restarted, &c, edit.clone(), 5).await;
+    let thread = get(&c, "thread.demo.17").await;
+    let finding = &thread["reviews"][0]["findings"][0];
+    assert_eq!(finding["body"], edit["body"]["body"]);
+    assert_eq!(finding["author"], "sam");
+    assert_eq!(get(&c, "pr.demo.18").await["head"], "b".repeat(40));
 }
 
 #[tokio::test]
@@ -1097,13 +1120,7 @@ async fn only_the_matching_reviewer_retires_a_review_wait() {
 async fn settling_the_owing_turn_after_rebind_keeps_the_new_binding() {
     let (_, c) = context();
     let p = Projector::default();
-    apply(
-        &p,
-        &c,
-        example("evt.bridge.turn.v2", "failed-round-end-owed"),
-        1,
-    )
-    .await;
+    apply_owed(&p, &c).await;
     let mut bound = example("evt.bridge.seat.v1", "bound");
     bound["body"]["host"] = json!("host-a");
     bound["body"]["binding"]["host"] = json!("host-a");
@@ -1151,4 +1168,249 @@ async fn status_orders_queue_by_rules_instant_and_fallback_repo_then_number() {
         .map(|v| v["issue"].as_u64().unwrap())
         .collect();
     assert_eq!(ids, [8, 9, 3, 11, 10, 2]);
+}
+
+#[tokio::test]
+async fn refused_retry_after_index_commit_cannot_reinstate_a_slot() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    let m = msg(example("evt.coordinator.decision.v2", "assign"), 1);
+    bus.cut("doc.state.task.hgl-ai.2399", 0);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    apply(&p, &c, skip_first(), 2).await;
+    let gate = bus.gate("put:doc.state.event.00000000000000000001");
+    let (result, ()) = tokio::join!(p.handle(&c, &m), async {
+        gate.reached().await;
+        apply(
+            &Projector::default(),
+            &c,
+            example("evt.forge.pr.v1", "read"),
+            3,
+        )
+        .await;
+        bus.cut("doc.state.event.writer", 0);
+        gate.open();
+    });
+    assert!(matches!(result, Handled::Stuck(_)));
+    let mut refused = skip_first();
+    refused["body"]["way"] = json!("unskip");
+    refused["body"]["request"] = json!("retry-1");
+    refused["body"]["outcome"] = json!("refused");
+    refused["body"]["refusal"] = json!("write failed");
+    refused["body"].as_object_mut().unwrap().remove("aside");
+    apply(&Projector::default(), &c, refused, 4).await;
+    apply(
+        &Projector::default(),
+        &c,
+        example("evt.forge.pr.v1", "read"),
+        5,
+    )
+    .await;
+    assert_eq!(get(&c, "unit.state").await["aside"][0]["place"]["seq"], 1);
+    assert!(
+        c.hub
+            .doc_get("doc.state.task.hgl-ai.2399")
+            .await
+            .unwrap()
+            .is_none_or(|d| d.value.get("slot").is_none())
+    );
+    assert_eq!(p.handle(&c, &m).await, Handled::Done);
+    apply(
+        &Projector::default(),
+        &c,
+        example("evt.forge.pr.v1", "read"),
+        6,
+    )
+    .await;
+    assert_eq!(get(&c, "task.hgl-ai.2399").await["slot"]["seq"], 88010);
+}
+
+#[tokio::test]
+async fn skipping_only_link_withdraws_earlier_review() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    apply(
+        &p,
+        &c,
+        example("evt.forge.review.v1", "changes-with-text"),
+        1,
+    )
+    .await;
+    bus.cut("doc.state.task.demo.17", 0);
+    let m = msg(ready(18, &"a".repeat(40)), 2);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    assert_eq!(get(&c, "thread.demo.17").await["folded"]["id"], "event-1");
+    let mut skip = skip_first();
+    skip["body"]["item"]["id"] = json!("event-2");
+    skip["body"]["aside"] = json!("event-2");
+    apply(&p, &c, skip, 3).await;
+    apply(
+        &Projector::default(),
+        &c,
+        example("evt.forge.pr.v1", "read"),
+        4,
+    )
+    .await;
+    assert!(
+        command::run(
+            c.hub.as_ref(),
+            &["state".into(), "get".into(), "thread.demo.17".into()]
+        )
+        .await
+        .is_err()
+    );
+    assert!(get(&c, "thread.demo.17").await.get("reviews").is_none());
+    assert_eq!(p.handle(&c, &m).await, Handled::Done);
+    assert_eq!(get(&c, "thread.demo.17").await["reviews"][0]["id"], 45);
+}
+
+#[tokio::test]
+async fn missing_index_recovers_the_same_wire_for_each_units_skip() {
+    use hgl_ai_kit::Hub;
+    let (bus, c) = context();
+    let p = Projector::default();
+    let m = msg(example("evt.lander.landed.v1", "by-rules"), 1);
+    bus.cut("doc.state.event.00000000000000000001", 0);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    for (unit, seq) in [("state", 2), ("forge", 3)] {
+        let mut skip = skip_first();
+        skip["env"]["kind"] = json!(format!("evt.{unit}.override"));
+        skip["env"]["sender"] = json!(unit);
+        skip["body"]["request"] = json!(format!("skip-{unit}"));
+        bus.connect(unit)
+            .doc_create(
+                &format!("doc.{unit}.aside.event-1"),
+                json!({"message":m.to_json(),"place":m.place,"skip":skip["body"]["request"]}),
+            )
+            .await
+            .unwrap();
+        apply(&p, &c, skip, seq).await;
+    }
+    for projector in [&p, &Projector::default()] {
+        apply(projector, &c, example("evt.forge.pr.v1", "read"), 4).await;
+        let status = command::run(c.hub.as_ref(), &["status".into()])
+            .await
+            .unwrap();
+        assert_eq!(status.value["aside"].as_array().unwrap().len(), 2);
+        for unit in ["state", "forge"] {
+            let row = get(&c, &format!("unit.{unit}")).await;
+            assert_eq!(row["aside"][0]["message"], m.to_json());
+            assert_eq!(row["aside"][0]["place"]["seq"], 1);
+        }
+        assert!(
+            c.hub
+                .doc_get("doc.state.task.hgl-ai.1007")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_trigger_sequence_is_never_a_note_place() {
+    let (_, c) = context();
+    let mut end = example("evt.bridge.turn.v2", "ended");
+    end["body"]["notes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("seq");
+    end["body"]["trigger"][0]["seq"] = json!(0);
+    for _ in 0..2 {
+        apply(&Projector::default(), &c, end.clone(), 1).await;
+        let row = get(&c, "task.demo.12").await;
+        assert!(row.get("slot").is_none() && row.get("last").is_none());
+    }
+}
+
+#[tokio::test]
+async fn coalesced_cause_supplies_the_unique_missing_note_place() {
+    let (_, c) = context();
+    let mut start = example("evt.bridge.turn.v2", "started");
+    start["body"]["notes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("seq");
+    start["body"]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"second","kind":"sendback","seq":115924,"from":"coordinator"}));
+    apply(&Projector::default(), &c, start, 1).await;
+    let row = get(&c, "task.demo.12").await;
+    assert_eq!(row["slot"]["seq"], 115923);
+    assert_eq!(row["state"]["name"], "FIXING");
+    assert_eq!(row["pending"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reviewer_with_underscore_matches_the_same_raw_name_only() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut review = decision("review", 115924);
+    review["body"]["to"] = json!("rev_a");
+    let mut receipt = example("evt.roles.receipt.v2", "findings");
+    review["env"]["about"] = receipt["env"]["about"].clone();
+    apply(&p, &c, review, 1).await;
+    receipt["body"]["reviewer"] = json!("rev_5fa");
+    apply(&p, &c, receipt.clone(), 2).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "review");
+    receipt["body"]["reviewer"] = json!("rev_a");
+    apply(&p, &c, receipt, 3).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+}
+
+#[tokio::test]
+async fn issue_edits_cannot_rewrite_opening_author() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.forge.issue.v1", "opened-with-text"), 1).await;
+    let mut edit = example("evt.forge.issue.v1", "edited-with-text");
+    edit["body"]["author"] = json!("other");
+    let mut metadata = edit.clone();
+    metadata["body"].as_object_mut().unwrap().remove("body");
+    metadata["body"].as_object_mut().unwrap().remove("title");
+    apply(&p, &c, metadata, 2).await;
+    assert_eq!(
+        get(&c, "thread.demo.17").await["issue_text"]["author"],
+        "alex"
+    );
+    apply(&p, &c, edit, 3).await;
+    assert_eq!(
+        get(&c, "thread.demo.17").await["issue_text"]["author"],
+        "alex"
+    );
+}
+
+#[tokio::test]
+async fn replay_between_retry_and_record_uses_the_kits_attempt_outcome() {
+    for given in [false, true] {
+        let (bus, c) = context();
+        let p = Projector::default();
+        let m = msg(example("evt.coordinator.decision.v2", "assign"), 1);
+        let key = "doc.state.task.hgl-ai.2399";
+        bus.cut(key, 0);
+        assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+        let skip = skip_first();
+        let mut aside = json!({"message":m.to_json(),"place":m.place,"skip":skip["body"]["request"],
+            "unskip":{"request":"give-again","attempt":"one","until":"20261220T110000Z"}});
+        let name = "doc.state.aside.event-1";
+        let rev = c.hub.doc_create(name, aside.clone()).await.unwrap();
+        apply(&p, &c, skip, 2).await;
+        assert_eq!(p.handle(&c, &m).await, Handled::Done);
+        if given {
+            aside["unskip"]["given"] = json!(true);
+        } else {
+            aside["unskip"]["refused"] = json!("could not commit");
+        }
+        c.hub.doc_update(name, aside, rev).await.unwrap();
+        apply(
+            &Projector::default(),
+            &c,
+            example("evt.forge.pr.v1", "read"),
+            3,
+        )
+        .await;
+        let row = c.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(row.value["slot"]["seq"] == 88010, given);
+    }
 }

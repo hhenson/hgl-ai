@@ -57,7 +57,12 @@ enum Wait {
     Note(String, String),
     Bound(String),
     Allowance(String),
-    Push(String, String, Option<u64>),
+    Push {
+        turn: String,
+        end: String,
+        seat: String,
+        binding: Option<u64>,
+    },
     Work {
         unit: String,
         id: String,
@@ -116,7 +121,9 @@ impl Work {
         if !decision {
             self.started.insert(id.into());
         }
-        let Some(seq) = n["seq"].as_u64() else { return };
+        let Some(seq) = n["seq"].as_u64().filter(|&s| s > 0) else {
+            return;
+        };
         let at = n["time"].as_str().or(n["at"].as_str()).unwrap_or(stamp);
         let from = if decision {
             "coordinator"
@@ -228,13 +235,16 @@ impl Work {
         let action = text(&b["action"]);
         let note = &b["note"];
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
-        let to = b["to"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| fleet::address(worker));
+        let to = fleet::address(b.get("to").filter(|v| v.is_string()).unwrap_or(worker));
         self.bind(worker, &b["binding"]);
         if note.is_object() {
-            self.note(note, action, &to, true, &e.stamp);
+            self.note(
+                note,
+                action,
+                b["to"].as_str().unwrap_or(&to),
+                true,
+                &e.stamp,
+            );
         }
         match action {
             "land" => self.landing = true,
@@ -299,7 +309,12 @@ impl Work {
                 self.turns.remove(&id);
                 if b["forge_has"] == false {
                     self.wait(
-                        Wait::Push(id, seat, b["binding"].as_u64()),
+                        Wait::Push {
+                            turn: id,
+                            end: e.msg.env.id.clone(),
+                            seat,
+                            binding: b["binding"].as_u64(),
+                        },
                         "push",
                         "round end",
                     );
@@ -579,11 +594,12 @@ impl Work {
                 | "evt.tester.not_run"
         ) || (e.kind == "evt.tester.run" && e.b["event"] == "ended");
         if e.kind == "evt.bridge.turn" && e.b["phase"] == "round-end-done" {
-            self.waiting.remove(&Wait::Push(
-                text(&e.b["id"]).into(),
-                fleet::address(&e.b["seat"]),
-                e.b["binding"].as_u64(),
-            ));
+            self.waiting.remove(&Wait::Push {
+                turn: text(&e.b["id"]).into(),
+                end: text(&e.b["from_turn"]).into(),
+                seat: fleet::address(&e.b["seat"]),
+                binding: e.b["binding"].as_u64(),
+            });
         } else if completion
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {

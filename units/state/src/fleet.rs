@@ -204,7 +204,7 @@ impl Fleet {
                         {
                             for n in rows(&b["trigger"]) {
                                 let Some(s) = n["to"].as_str() else { continue };
-                                let Some(seq) = n["seq"].as_u64() else {
+                                let Some(seq) = n["seq"].as_u64().filter(|&s| s > 0) else {
                                     continue;
                                 };
                                 let key = (host.into(), t.clone(), s.into(), false);
