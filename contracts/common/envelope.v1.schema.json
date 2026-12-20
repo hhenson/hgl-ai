@@ -95,7 +95,8 @@
         },
         "issue": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 1,
+          "maximum": 18446744073709551615
         }
       },
       "oneOf": [
@@ -141,7 +142,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
     "seat_parts": {
-      "description": "The worker or topic a role's message is from. The bridge stamps it.",
+      "description": "The worker or topic a role's message is from. The bridge stamps it together with `role`.",
       "$ref": "#/properties/to_parts"
     },
     "role": {
@@ -182,10 +183,52 @@
       ]
     },
     {
+      "description": "Only notes can carry `to_parts`.",
+      "required": [
+        "to_parts"
+      ],
+      "properties": {
+        "kind": {
+          "pattern": "^(evt|req|reply)\\."
+        }
+      }
+    },
+    {
       "required": [
         "seat",
         "seat_parts"
       ]
+    },
+    {
+      "description": "A worker or topic stamp without the outer role.",
+      "required": [
+        "seat_parts"
+      ],
+      "properties": {
+        "role": {
+          "enum": []
+        }
+      }
+    },
+    {
+      "description": "The pin updater's worker cannot carry an account and model.",
+      "required": [
+        "seat_parts",
+        "account",
+        "model"
+      ],
+      "properties": {
+        "seat_parts": {
+          "required": [
+            "role"
+          ],
+          "properties": {
+            "role": {
+              "const": "pin"
+            }
+          }
+        }
+      }
     },
     {
       "description": "Only half of a worker's binding.",

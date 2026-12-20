@@ -1,0 +1,16 @@
+{
+  "id": "01JFKC00000000000000000016",
+  "kind": "evt.roles.blocked",
+  "v": 1,
+  "time": "20261218T163356Z",
+  "sender": "bridge.host-a",
+  "seat_parts": {
+    "kind": "worker",
+    "role": "pin",
+    "repo": "app",
+    "issue": 13
+  },
+  "role": "pin-updater",
+  "account": "worker-a",
+  "model": "vendor/model-1"
+}

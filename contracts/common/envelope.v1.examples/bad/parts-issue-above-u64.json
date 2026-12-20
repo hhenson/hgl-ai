@@ -1,0 +1,13 @@
+{
+  "id": "01JFKC00000000000000000018",
+  "kind": "note.assign",
+  "v": 1,
+  "time": "20261218T163356Z",
+  "sender": "coordinator",
+  "to_parts": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 18446744073709551616
+  }
+}
