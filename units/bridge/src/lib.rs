@@ -4,6 +4,7 @@ mod activity;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
+mod events;
 mod lock;
 mod note_send;
 mod requests;
@@ -58,6 +59,12 @@ struct Bus {
 }
 
 impl Bus {
+    async fn record<'a>(&self, doc: &'a Document) -> Result<tokio::sync::MutexGuard<'a, Record>> {
+        let mut record = doc.lock().await;
+        record.reconcile(self).await?;
+        Ok(record)
+    }
+
     // On a restart the acknowledgement can be missing well past the
     // deduplication window. Check the retained event before replaying.
     async fn publish_once(&self, kind: &str, v: u32, id: &str, body: &Value) -> Result<()> {
@@ -107,13 +114,88 @@ struct Record {
     name: String,
     revision: Option<Revision>,
     value: Value,
+    writing: Option<PendingWrite>,
+}
+
+struct PendingWrite {
+    value: Value,
+    fence_pending: bool,
 }
 
 impl Record {
+    // A cancelled save may still commit after the read. Fence its expected
+    // revision before discarding the attempt, even for a read-only caller.
+    async fn reconcile(&mut self, bus: &Bus) -> Result<()> {
+        let Some(writing) = &mut self.writing else {
+            return Ok(());
+        };
+        let host = bus
+            .hub
+            .identity()
+            .strip_prefix("bridge.")
+            .context("wrong bridge")?;
+        ensure!(self.value["serving"] == host, "seat not held");
+        let mut live = bus.hub.doc_get(&self.name).await?;
+        if live.as_ref().map(|d| d.revision) == self.revision {
+            // The fence can itself lose a reply. Remember both possible
+            // commits across cancellation, without replacing the draft.
+            let prior = writing.fence_pending;
+            writing.fence_pending = true;
+            match bus.put(&self.name, self.value.clone(), self.revision).await {
+                Ok(revision) => {
+                    self.revision = Some(revision);
+                    self.writing = None;
+                    return Ok(());
+                }
+                Err(e @ (kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))) => {
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    writing.fence_pending = prior;
+                    if !matches!(e, kit::HubError::Conflict { .. }) {
+                        return Err(e.into());
+                    }
+                    live = bus.hub.doc_get(&self.name).await?;
+                }
+            }
+        }
+        // Only our exact write or an earlier unconfirmed fence may win.
+        let live = live.context("seat disappeared")?;
+        ensure!(
+            Some(live.revision) > self.revision
+                && live.value["serving"] == host
+                && (live.value == writing.value
+                    || (writing.fence_pending && live.value == self.value)),
+            "seat changed during save"
+        );
+        self.revision = Some(live.revision);
+        self.value = live.value;
+        self.writing = None;
+        Ok(())
+    }
+
     async fn save(&mut self, bus: &Bus, next: Value) -> Result<()> {
         bus.check("doc.bridge.seat.v2", &next)?;
-        self.revision = Some(bus.put(&self.name, next.clone(), self.revision).await?);
-        self.value = next;
+        ensure!(self.writing.is_none(), "unresolved seat write");
+        // Set this before yielding. Both a transport error and a dropped
+        // future can lose the reply after a successful compare-and-set.
+        self.writing = Some(PendingWrite {
+            value: next.clone(),
+            fence_pending: false,
+        });
+        match bus.put(&self.name, next, self.revision).await {
+            Ok(revision) => {
+                self.revision = Some(revision);
+                self.value = self.writing.take().unwrap().value;
+            }
+            Err(e @ (kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))) => {
+                return Err(e.into());
+            }
+            Err(e) => {
+                self.writing = None;
+                return Err(e.into());
+            }
+        }
         Ok(())
     }
 }
@@ -147,6 +229,7 @@ struct RunState {
     stopped: bool,
     unavailable: Vec<SeatConfig>,
     retiring_docs: Vec<String>,
+    retirements: tokio::task::JoinSet<(String, Result<()>)>,
 }
 
 type Turns = tokio::task::JoinSet<(String, Result<TurnOut>)>;
@@ -203,7 +286,7 @@ impl Bridge {
                         for seat in self.seats.values_mut() {
                             seat.activity.serving(clock.now());
                             seat.refresh(&self.bus).await?;
-                            seat.resume_requests(&self.bus).await?;
+                            seat.resume_sends(&self.bus).await?;
                         }
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
@@ -218,6 +301,13 @@ impl Bridge {
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
                         self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
+                    }
+                    Some(retired) = self.state.retirements.join_next() => {
+                        let (key, result) = retired?;
+                        if let Err(error) = result {
+                            tracing::warn!("retirement of {key} still pending: {error}");
+                            self.state.retiring_docs.push(key);
+                        }
                     }
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {

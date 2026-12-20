@@ -1927,9 +1927,11 @@ the fix with a targeted run, then confirm the full suite before closing.
 ### Compiler test tiers
 
 Activate the recipe and enable the compiler schedule before landing the
-compiler test split. Verify both platforms dispatch and run `test-full`
-and `sdk-full` (`macos-sdk-full` on macOS). These steps replace `test`
-and the plain SDK sample on nightly and release builds. Older checkouts
+compiler test split. Linux and macOS share `clippy`, `test` and `test-full`.
+On nightly and release builds, verify that `test-full` replaces `test` and
+that `sdk-full` (`macos-sdk-full` on macOS) replaces the plain SDK sample.
+The macOS SDK steps run one case per admitted job, up to 12 plain or 10
+sanitized cases, with one native build job per case. Older checkouts
 already run the full suite without the new flags. On PRs touching native
 inputs, the runtime sanitizer build and ctest run alongside the SDK
 sanitizer sample from `gate.txt`. Nightly and release builds replace that
@@ -1954,8 +1956,9 @@ pass of the same tree must carry it too. A change that cannot be classified (no 
 a conflict) accepts no `pass`. A release cut is gated whatever `verdicts_skip_paths` says,
 at dispatch as at the gate. Other pull requests keep the reduced gate. A recipe with
 `[release]` needs builders of recipe schema 7: activation refuses it while an older
-reader is live. A recipe declares `[release]` only after a builder that reads it is
-deployed (a follow-up for the compiler). The merge gate, `build gate`, the ahead and
+reader is live, so a recipe declares `[release]` only after a builder that reads it is
+deployed; the compiler's recipe declares its release notes (`docs/releases`) and the
+nightly's steps of each platform. The merge gate, `build gate`, the ahead and
 Ready schedulers, the land check and the Land citations all classify the cut, and a cut
 precedes a `verdicts_skip_paths` exemption in each. Only a caller that gives the verdict
 read no landing trees (`InspectAhead`) does not.

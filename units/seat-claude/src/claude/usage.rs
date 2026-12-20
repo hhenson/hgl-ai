@@ -280,6 +280,7 @@ impl Skipped {
 
 /// Where the sources are: the CLI and the login's directory.
 pub struct Sources<'a> {
+    pub env: &'a [(std::ffi::OsString, std::ffi::OsString)],
     pub claude: &'a Path,
     pub dir: &'a Path,
     pub timeout: Duration,
@@ -319,20 +320,21 @@ async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped>
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 128 * 1024;
-    let base = crate::shared::unattended::command(src.claude)
+    let base = crate::shared::unattended::command(src.claude, src.env)
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;
     let mut cmd = tokio::process::Command::from(base);
-    for key in std::env::vars_os().map(|(k, _)| k) {
-        if !crate::shared::proc::allows(&key) {
-            cmd.env_remove(key);
-        }
-    }
     cmd.env(super::VARIABLE, src.dir);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    if let Some(h) = std::env::var_os("HOME").filter(|h| Path::new(h).is_dir()) {
+    if let Some(h) = src
+        .env
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v)
+        .filter(|h| Path::new(h).is_dir())
+    {
         cmd.current_dir(h);
     }
     let mut child = cmd.spawn().map_err(|e| {

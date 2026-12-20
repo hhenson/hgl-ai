@@ -1,19 +1,17 @@
-//! The commands that answer with one JSON value, through the kit's `command::run`:
-//! describe, usage, export, accepts, import, where, forget and health. `run` and
-//! `login` write lines before their result: `main` runs them itself.
-//!
-//! A usage error (exit 2, no result) is found before the kit runs ([`usage`]): the
-//! kit has no exit 2.
+//! The nine seat commands and health. The kit writes every line and final result.
 
+use std::ffi::OsStr;
+use std::io::{self, BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
-use hgl_ai_kit::command::{Command, Ctx, Done, WithValue};
+use hgl_ai_kit::command::{self, Command, Ctx, Done, WithValue};
 use hgl_ai_kit::way::Check;
 use serde_json::{Value, json};
 
 use crate::claude::session::{self, Level};
-use crate::claude::{Config, LOGIN_DIR, RUNTIME, UNIT, VARIABLE};
+use crate::claude::{Config, RUNTIME, UNIT, VARIABLE, login, run};
+use crate::cli::{MAX_CODE, Paste};
 use crate::shared::binding::{Binding, account_ok, model_ok};
 use crate::shared::login::{LoginError, binding_dir};
 
@@ -21,14 +19,57 @@ use crate::shared::login::{LoginError, binding_dir};
 /// for a pair of models: none until #2450 probes them.
 pub const PROVEN: &[(&str, &str, &str)] = &[];
 
-/// The verbs of the kit's run, and what each takes.
 pub const VERBS: &[&str] = &[
-    "describe", "usage", "export", "accepts", "import", "where", "forget", "health",
+    "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
 ];
 
-pub struct SeatClaude;
+#[derive(Default)]
+pub struct SeatClaude<'a> {
+    paste: Option<&'a Paste>,
+    #[cfg(feature = "integration")]
+    stand_in: Option<crate::claude::Settings>,
+}
 
-impl Command for SeatClaude {
+impl<'a> SeatClaude<'a> {
+    pub(crate) fn with_paste(paste: &'a Paste) -> Self {
+        Self {
+            paste: Some(paste),
+            #[cfg(feature = "integration")]
+            stand_in: None,
+        }
+    }
+
+    /// The contract CLI supplies both sign-in methods on either test platform.
+    #[cfg(feature = "integration")]
+    pub fn stand_in(program: &Path, logins: &Path) -> Self {
+        Self {
+            stand_in: Some(crate::claude::Settings {
+                program: Some(program.to_str().unwrap().to_owned()),
+                logins: Some(logins.to_str().unwrap().to_owned()),
+                host: Some("test-host".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn config(&self, ctx: &Ctx) -> anyhow::Result<Config> {
+        #[cfg(feature = "integration")]
+        if let Some(settings) = &self.stand_in {
+            let mut cfg = Config::resolve(settings, ctx)?;
+            cfg.login_dir = true;
+            cfg.device = true;
+            return Ok(cfg);
+        }
+        let host = match &ctx.host_file {
+            Some(p) => p.clone(),
+            None => hgl_ai_kit::settings::host_file_from(|k| ctx.env.get(OsStr::new(k)).cloned())?,
+        };
+        Config::load(&host, ctx)
+    }
+}
+
+impl Command for SeatClaude<'_> {
     fn unit(&self) -> &str {
         UNIT
     }
@@ -38,34 +79,146 @@ impl Command for SeatClaude {
     }
 
     fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        checks(ctx)
+        checks(self.config(ctx))
+    }
+
+    fn words(&self, id: &str) -> Vec<String> {
+        id.strip_prefix("cmd.seat.")
+            .and_then(|s| s.strip_suffix(".v1"))
+            .filter(|verb| VERBS.contains(verb))
+            .map(String::from)
+            .into_iter()
+            .collect()
     }
 
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
-        // The arguments are checked here too, for a caller of the kit's `Command` alone.
-        usage(ctx).map_err(|why| refuse(None, why))?;
-        let cfg = config(ctx)?;
-        let req = ctx.request.clone().unwrap_or(Value::Null);
-        let value = match ctx.args.first().map(String::as_str) {
+        self.run_with_io(ctx, &mut io::empty(), &mut io::sink())
+    }
+
+    fn run_with_io(
+        &self,
+        ctx: &Ctx,
+        stdin: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> anyhow::Result<Done> {
+        let verb = ctx.args.first().map(String::as_str);
+        if verb == Some("run") {
+            return self.turn(ctx, stdin, out);
+        }
+        usage(ctx).map_err(|why| invalid(verb, why))?;
+        let req = ctx.request.as_ref().unwrap_or(&Value::Null);
+        let cfg = self.config(ctx)?;
+        let value = match verb {
+            Some("login") => self.sign_in(&cfg, req, stdin, out)?,
             Some("describe") => describe(&cfg)?,
             Some("usage") => match usage_account(&ctx.args[1..]) {
                 Some(account) => usage_of(&cfg, account)?,
                 None => return Err(refuse(None, USAGE_USAGE)),
             },
-            Some("export") => export(&cfg, &req)?,
-            Some("accepts") => accepts(&req)?,
-            Some("import") => import(&cfg, &req)?,
-            Some("where") => where_(&cfg, &req)?,
-            Some("forget") => forget(&cfg, &req)?,
-            other => return Err(anyhow!("not a command: {other:?}")),
+            Some("export") => export(&cfg, req)?,
+            Some("accepts") => accepts(req)?,
+            Some("import") => import(&cfg, req)?,
+            Some("where") => where_(&cfg, req)?,
+            Some("forget") => forget(&cfg, req)?,
+            _ => return Err(invalid(verb, "no command".into())),
         };
-        let text = value.to_string();
-        Ok(Done::new(value, text))
+        Ok(done(value))
     }
 }
 
-pub fn config(ctx: &Ctx) -> anyhow::Result<Config> {
-    Config::load(&ctx.host_file()?)
+fn done(value: Value) -> Done {
+    let text = value.to_string();
+    Done::new(value, text)
+}
+
+/// Run and usage have no exit 2. A run always returns its final result.
+pub(crate) fn invalid(verb: Option<&str>, why: String) -> anyhow::Error {
+    match verb {
+        Some("run") => cannot_start(format!("{why}\n{}", run::USAGE)),
+        Some("usage") => refuse(None, why),
+        _ => command::Usage(format!("{why}\nusage: {UNIT} {}|health", VERBS.join("|"))).into(),
+    }
+}
+
+fn cannot_start(why: String) -> anyhow::Error {
+    let mut value = run::cannot_start(&why);
+    // run.v1 bounds error, while ended.why and stderr keep the full diagnostic.
+    value["error"] = why.chars().take(500).collect::<String>().into();
+    WithValue::new(anyhow!(why), value).into()
+}
+
+impl SeatClaude<'_> {
+    fn turn(
+        &self,
+        ctx: &Ctx,
+        stdin: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> anyhow::Result<Done> {
+        if ctx.request.is_some() {
+            return Err(invalid(Some("run"), "run takes no request".into()));
+        }
+        let args = run::Args::parse(&ctx.args[1..]).map_err(|e| invalid(Some("run"), e.0))?;
+        let cfg = self
+            .config(ctx)
+            .map_err(|e| cannot_start(format!("{e:#}")))?;
+        let ready = run::check(&cfg, &args).map_err(cannot_start)?;
+        let mut prompt = Vec::new();
+        stdin
+            .take(run::MAX_PROMPT as u64 + 1)
+            .read_to_end(&mut prompt)
+            .map_err(|e| cannot_start(format!("reading the prompt: {e}")))?;
+        if prompt.len() > run::MAX_PROMPT {
+            return Err(cannot_start(format!(
+                "the prompt is over {} bytes",
+                run::MAX_PROMPT
+            )));
+        }
+
+        // Finish the run and reap its process tree even after a reader goes away.
+        let mut written = Ok(());
+        let (success, value) = runtime(run::run(&cfg, &ready, &prompt, |v| {
+            if written.is_ok() {
+                written = command::write_line(out, v);
+            }
+        }))
+        .map_err(|e| cannot_start(format!("the runtime: {e}")))?;
+        written?;
+        if success {
+            Ok(done(value))
+        } else {
+            Err(WithValue::new(anyhow!("run failed"), value).into())
+        }
+    }
+
+    fn sign_in(
+        &self,
+        cfg: &Config,
+        req: &Value,
+        stdin: &mut dyn BufRead,
+        out: &mut dyn Write,
+    ) -> anyhow::Result<Value> {
+        let account = str_of(req, "account");
+        let by = str_of(req, "by");
+        let written = std::cell::RefCell::new(Ok(()));
+        let shown = |v: &Value| *written.borrow_mut() = command::write_line(out, v);
+        let pasted = async {
+            if written.borrow().is_err() {
+                return None;
+            }
+            if let Some(paste) = self.paste {
+                paste.prepare().await;
+            }
+            let mut code = String::new();
+            let n = stdin.take(MAX_CODE + 1).read_line(&mut code).ok()?;
+            (n > 0 && n <= MAX_CODE as usize).then_some(code)
+        };
+        let signed = runtime(async {
+            let give_up = tokio::time::sleep(login::TIMEOUT);
+            login::login(cfg, account, by, give_up, shown, pasted).await
+        })?;
+        written.into_inner()?;
+        signed.map_err(|f| refuse(f.code, f.error))
+    }
 }
 
 /// A refusal with its value: `{error, code?}`.
@@ -167,10 +320,7 @@ pub fn usage(ctx: &Ctx) -> Result<(), String> {
             .ok_or_else(|| format!("the request has no {k}"))
     };
     match verb {
-        "login" => {
-            account()?;
-            need("by")
-        }
+        "login" => login::request(req).map(|_| ()),
         "export" => {
             account()?;
             binding()?;
@@ -237,7 +387,7 @@ fn describe(cfg: &Config) -> anyhow::Result<Value> {
         // `not-installed` only where it is so; any other failure has no code.
         refuse(e.not_installed.then_some("not-installed"), e.why)
     })?;
-    Ok(describe_value(Some(&version), LOGIN_DIR, PROVEN))
+    Ok(describe_value(Some(&version), cfg.login_dir, PROVEN))
 }
 
 fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
@@ -267,6 +417,7 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     let src = crate::claude::usage::Sources {
         claude: &cfg.program,
+        env: &cfg.env,
         dir: &login,
         timeout: cfg.usage_timeout,
     };
@@ -408,8 +559,8 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     Ok(json!({ "forgotten": forgotten }))
 }
 
-fn checks(ctx: &Ctx) -> Vec<Check> {
-    let cfg = match config(ctx) {
+fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
+    let cfg = match config {
         Ok(c) => c,
         Err(e) => {
             return vec![Check::fail(
@@ -423,7 +574,7 @@ fn checks(ctx: &Ctx) -> Vec<Check> {
     let spec = crate::shared::proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),
-        env: Vec::new(),
+        env: cfg.env.clone(),
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         input: Vec::new(),
     };
@@ -431,7 +582,7 @@ fn checks(ctx: &Ctx) -> Vec<Check> {
         None => Check::ok("cli", format!("{} is there", cfg.program.display())),
         Some(why) => Check::warn("cli", why, "install Claude Code, or set program"),
     });
-    out.push(if LOGIN_DIR {
+    out.push(if cfg.login_dir {
         Check::ok("login-dir", format!("{VARIABLE} places each login"))
     } else {
         Check::warn(
@@ -474,12 +625,15 @@ mod tests {
     }
 
     fn cfg(root: &Path) -> Config {
-        Config::resolve(&crate::claude::Settings {
-            logins: Some(root.join("logins").to_string_lossy().into_owned()),
-            program: Some("/nonexistent/claude".into()),
-            host: Some("h".into()),
-            ..Default::default()
-        })
+        Config::resolve(
+            &crate::claude::Settings {
+                logins: Some(root.join("logins").to_string_lossy().into_owned()),
+                program: Some("/nonexistent/claude".into()),
+                host: Some("h".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
         .unwrap()
     }
 
@@ -521,7 +675,9 @@ mod tests {
             "a model that is no string"
         );
         // Review r26 4: the kit's Command alone, with too few arguments, refuses.
-        let e = SeatClaude.run(&ctx(&["usage"], None)).unwrap_err();
+        let e = SeatClaude::default()
+            .run(&ctx(&["usage"], None))
+            .unwrap_err();
         assert!(e.to_string().contains("usage"), "{e}");
     }
 
@@ -551,7 +707,7 @@ mod tests {
             assert!(!p.1.is_empty() && !p.2.is_empty());
         }
         assert_eq!(
-            describe_value(None, LOGIN_DIR, PROVEN)["login_dir"]["available"],
+            describe_value(None, crate::claude::LOGIN_DIR, PROVEN)["login_dir"]["available"],
             cfg!(target_os = "linux")
         );
     }

@@ -967,13 +967,27 @@ time = "40m"
         let text = toml::to_string(&r).unwrap();
         assert!(!text.contains("release"), "{text}");
         assert_eq!(Recipe::parse(&text).unwrap(), r);
-        // The shipped recipes are such recipes and still parse.
-        for text in [
-            include_str!("../../../recipes/hgl-ai.toml"),
-            include_str!("../../../recipes/hgl-compiler.toml"),
-        ] {
-            assert_eq!(Recipe::parse(text).unwrap().release, None);
-        }
+        // The fleet's own recipe is such a recipe and still parses.
+        let ours = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+        assert_eq!(ours.release, None);
+    }
+
+    /// hgl-ai#2441: the compiler's release cut is a change to a release note, gated on the
+    /// full suites of the nightly on each platform.
+    #[test]
+    fn the_compilers_release_notes_gate_on_the_full_suites_of_each_platform() {
+        let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+        let release = r.release.as_ref().expect("a release declaration");
+        assert!(release.covers("docs/releases/2026.12.7.md"));
+        assert!(!release.covers("docs/design.md"));
+        assert_eq!(
+            release.steps_on(&r, Platform::Linux),
+            ["test-full", "sdk-full", "sdk-sanitize-full"]
+        );
+        assert_eq!(
+            release.steps_on(&r, Platform::Macos),
+            ["test-full", "macos-sdk-full", "macos-sdk-sanitize-full"]
+        );
     }
 
     /// hgl-ai#2441: a release declaration names real nightly steps and plain paths.

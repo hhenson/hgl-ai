@@ -53,11 +53,25 @@ The sender replays the saved drafts concurrently under their original
 IDs and identity. Only the current holder updates the seat. An
 uncertain outcome leaves the draft for recovery.
 
+The bridge checks encoded size before saving a role event in `events`
+alongside the ask. Identical sends by the same role and sender in one
+turn reuse the event ID while the ask is open, even after confirmation
+clears the draft. An answer, task closure or confirmed withdrawal ends
+the ask. An unknown outcome names the ID. An initial denial becomes a
+refusal once rollback is durable.
+
+The holder checks the retained envelope and body. For a missing event,
+the sender first reads the pending draft, using the replay mailbox after
+a move. Closure can still cancel it. The holder then marks `publishing`
+by revision. The sender checks that mark before publishing and admission
+defers a matching closure until confirmation. Retired seats finish their
+events before release without taking new notes.
+
 The contract tests use the kit command player and memory hub. The
-manifest names the six note kinds used for answer and closure checks.
-The kit player only recognizes static filters (#2540). The tests check
-its six diagnostics and exercise the dynamic inbox under manifest read
-limits. Live delivery order and seat history are tracked in #2538 and
-#2539.
+manifest names six note kinds and two role events read by ID. The kit
+player only recognizes static filters (#2540). The tests check its
+diagnostics and exercise both the dynamic inbox and event recovery
+under manifest read limits. Live delivery order and seat history are
+tracked in #2538 and #2539.
 
 The `integration` feature reserves the later live hub tier.

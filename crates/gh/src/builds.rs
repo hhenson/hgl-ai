@@ -831,6 +831,61 @@ fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
     same.first().map(|(raw, _)| VerdictState::Pass(raw.clone()))
 }
 
+/// The gate's read of verdict `name` for `head` on `main` under the pinned `recipe`,
+/// asking for nothing (hgl-ai#2553), with each pass it could rest on: the one it chose
+/// first, then, for a same-tree reuse, the other passes of that tree reuse accepts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn landing_passes(
+    bus: &Bus,
+    trees: &LandingTrees,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> Result<(VerdictState, Vec<String>)> {
+    let w = Want {
+        forge: None,
+        repo,
+        pr,
+        name,
+        head,
+        main,
+        recipe,
+    };
+    let state = Box::pin(verdict_for(bus, Requests::Landing(None), Some(trees), &w)).await?;
+    let VerdictState::Pass(chosen) = &state else {
+        return Ok((state, Vec::new()));
+    };
+    let mut passes = vec![chosen.clone()];
+    // An exact pass of the pair, or a shared dispatch's, is the only one.
+    let (raw, value) = Box::pin(read(bus, &w.key(), &w)).await?;
+    if judged(&raw, &value, &w).is_none() {
+        let mut found = Box::pin(tree_verdicts(bus, &w, false)).await?;
+        if trees.release_marked(head, main) {
+            only_release_passes(&mut found);
+        }
+        let cut = crate::gate::release::cut_of(bus, trees, repo, head, main, Some(recipe)).await?;
+        passes_held(&mut found, &cut);
+        if found.iter().any(|(r, _)| r == chosen)
+            && let Some(tree) = trees.of(head, main).await
+        {
+            passes.extend(
+                found
+                    .into_iter()
+                    .filter(|(r, v)| {
+                        r != chosen
+                            && v.word == VerdictWord::Pass
+                            && v.tree.as_deref() == Some(tree.as_str())
+                    })
+                    .map(|(r, _)| r),
+            );
+        }
+    }
+    Ok((state, passes))
+}
+
 /// The value in `key`: its text and what it says.
 async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<VerdictValue>)> {
     let (raw, value) = Box::pin(read_recorded(bus, key, w)).await?;

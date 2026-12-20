@@ -121,10 +121,7 @@ impl Handler {
         Ok(())
     }
 
-    async fn record_ask(&self, id: &str, ask: Value) -> Result<()> {
-        let mut doc = self.doc.lock().await;
-        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
-        let mut next = doc.value.clone();
+    pub(super) fn insert_ask(next: &mut Value, ask: Value) -> Result<()> {
         let asks = next
             .as_object_mut()
             .unwrap()
@@ -132,9 +129,9 @@ impl Handler {
             .or_insert(json!([]))
             .as_array_mut()
             .unwrap();
-        ensure!(!asks.iter().any(|a| a["id"] == id), "duplicate ask");
+        ensure!(!asks.iter().any(|a| a["id"] == ask["id"]), "duplicate ask");
         asks.push(ask);
-        doc.save(&self.bus, next).await
+        Ok(())
     }
 
     pub async fn send(&self, message: &Value) -> Result<Value> {
@@ -224,7 +221,7 @@ impl Handler {
             _ => None,
         };
         self.bus.check(&format!("{kind}.v{v}"), &body)?;
-        if let Some(ask) = ask {
+        let row = if let Some(ask) = ask {
             let key = if ask == "question" {
                 about.ask.as_deref().context("missing thread")?
             } else {
@@ -239,22 +236,38 @@ impl Handler {
             if let Some(reference) = body.get("id") {
                 row["ref"] = reference.clone();
             }
-            let key = key.to_owned();
-            about.ask = Some(key.clone());
+            about.ask = Some(key.to_owned());
             if kind.starts_with("req.") {
                 row["request"] = json!({"sender":self.bus.hub.identity(),"role":self.cfg.role,"body":body,"about":about});
             }
-            self.record_ask(&key, row).await?;
-        }
-        let mut draft = Draft::new(kind, body.clone())
-            .id(&id)
-            .v(v)
-            .from_seat(&self.cfg.name, &self.cfg.role);
-        let withdrawal = if kind == "evt.roles.question" && body["type"] == "withdraw" {
-            about.ask.clone()
+            Some(row)
         } else {
             None
         };
+        if matches!(kind, "evt.roles.question" | "evt.roles.asked") {
+            let event = events::Event {
+                id,
+                kind: kind.into(),
+                v,
+                turn: self.turn.clone(),
+                sender: self.bus.hub.identity().into(),
+                role: self.cfg.role.clone(),
+                about,
+                body,
+            };
+            return event.send(&self.bus, &self.doc, &self.cfg.name, row).await;
+        }
+        if let Some(row) = row {
+            let mut doc = self.bus.record(&self.doc).await?;
+            ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+            let mut next = doc.value.clone();
+            Self::insert_ask(&mut next, row)?;
+            doc.save(&self.bus, next).await?;
+        }
+        let mut draft = Draft::new(kind, body)
+            .id(&id)
+            .v(v)
+            .from_seat(&self.cfg.name, &self.cfg.role);
         if about != kit::About::default() {
             draft = draft.about(about);
         }
@@ -262,16 +275,6 @@ impl Handler {
             requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
             self.bus.hub.publish(draft).await?;
-            if let Some(thread) = withdrawal {
-                let mut doc = self.doc.lock().await;
-                let mut next = doc.value.clone();
-                if let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) {
-                    asks.retain(|a| a["kind"] != "question" || a["id"] != thread);
-                    if next != doc.value {
-                        doc.save(&self.bus, next).await?;
-                    }
-                }
-            }
             Ok(json!({"id":id}))
         }
     }
@@ -487,7 +490,8 @@ mod relay_tests {
         let doc = Arc::new(tokio::sync::Mutex::new(Record {
             name: "doc.bridge.seat.control.desk".into(),
             revision: None,
-            value: json!({"seat":cfg.seat(),"turn":{"id":turn,"end_id":"end","notes":["one"],"started_at":"20261219T120000Z"}}),
+            writing: None,
+            value: json!({"seat":cfg.seat(),"serving":kit::testing::player::PLAYED_HOST,"turn":{"id":turn,"end_id":"end","notes":["one"],"started_at":"20261219T120000Z"}}),
         }));
         let handler = Handler::new(
             bus,
@@ -578,6 +582,632 @@ mod relay_tests {
                 .all(|a| a["task"] == json!({"repo":"demo","issue":12}))
         );
         assert_eq!(asks.len(), p.hub.stored().len());
+    }
+
+    fn question() -> Value {
+        json!({"kind":"evt.roles.question","about":{"ask":"q-0123abcd"},
+            "body":{"type":"ask","priority":"p2","title":"Check","question":"Continue?"}})
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retrying_an_uncertain_role_event_uses_the_original_id() {
+        for sent in [false, true] {
+            for message in [
+                question(),
+                json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":12},
+                    "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}}),
+                json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":12},
+                    "body":{"ask":"tests","build":"20261218-164657-83181b","text":"Cover"}}),
+            ] {
+                let (p, handler) = relay("designer");
+                if sent {
+                    p.hub.cut(&handler.doc.lock().await.name, 1);
+                } else {
+                    p.hub.cut(message["kind"].as_str().unwrap(), 0);
+                }
+                let reply = relay_reply(handler.send(&message).await);
+                let staged = handler.doc.lock().await.value.clone();
+                let id = staged["events"][0]["id"].as_str().unwrap();
+                let error = reply["error"].as_str().unwrap();
+                assert!(error.contains("unknown") && error.contains(id));
+                assert_eq!(p.hub.stored().len(), usize::from(sent));
+                assert_eq!(handler.send(&message).await.unwrap()["id"], id);
+                let saved = handler.doc.lock().await.value.clone();
+                assert_eq!(saved["asks"], staged["asks"]);
+                assert_eq!(saved["asks"].as_array().unwrap().len(), 1);
+                assert!(saved.get("events").is_none());
+                assert_eq!(p.hub.sent_calls().len(), 1);
+                assert_eq!(p.hub.stored()[0].decode().unwrap().env.id, id);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_denied_publication_is_refused_only_after_rollback() {
+        for cut in [false, true] {
+            let (_, mut handler) = relay("designer");
+            let (hub, _) = kit::hub::memory::MemoryHub::scripted();
+            hub.unit("bridge", "bridge", true);
+            handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+            handler.doc.lock().await.value["serving"] = json!("first");
+            let other = json!({"id":"other","kind":"debug"});
+            handler.doc.lock().await.value["asks"] = json!([other]);
+            if cut {
+                hub.cut(&handler.doc.lock().await.name, 1);
+            }
+            let reply = relay_reply(handler.send(&question()).await);
+            let staged = handler.doc.lock().await.value.clone();
+            if cut {
+                let id = staged["events"][0]["id"].as_str().unwrap();
+                let error = reply["error"].as_str().unwrap();
+                assert!(error.contains("unknown") && error.contains(id));
+            } else {
+                assert_eq!(reply["error"], "command refused for this turn");
+                assert_eq!(staged["asks"], json!([other]));
+                assert!(staged.get("events").is_none());
+            }
+            hub.grant("bridge", "evt.roles.>");
+            let reply = handler.send(&question()).await.unwrap();
+            if cut {
+                assert_eq!(reply["id"], staged["events"][0]["id"]);
+            }
+            let saved = handler.doc.lock().await.value.clone();
+            assert_eq!(saved["asks"].as_array().unwrap().len(), 2);
+            assert_eq!(saved["asks"][0], other);
+            assert_eq!(hub.stored().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_cannot_publish_after_a_committed_rollback_loses_its_reply() {
+        let (_, mut handler) = relay("designer");
+        let (hub, _) = kit::hub::memory::MemoryHub::scripted();
+        hub.unit("bridge", "bridge", true);
+        handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+        handler.doc.lock().await.value["serving"] = json!("first");
+        let name = handler.doc.lock().await.name.clone();
+        let message = question();
+        // Staging creates the document. Drop the first update's reply after
+        // the denied send has been rolled back, leaving the cached draft.
+        let rollback = hub.gate(&format!("wrote:{name}"));
+        tokio::select! {
+            result = handler.send(&message) => panic!("rollback did not stop: {result:?}"),
+            () = rollback.reached() => {}
+        }
+        let live = handler.bus.hub.doc_get(&name).await.unwrap().unwrap();
+        assert_eq!(live.value["asks"], json!([]));
+        assert!(live.value.get("events").is_none());
+        let old = events::pending(&handler.doc.lock().await.value)
+            .unwrap()
+            .pop()
+            .unwrap();
+        hub.grant("bridge", "evt.roles.>");
+        let _ = old.replay(&handler.bus, &handler.doc, "desk").await;
+        assert!(hub.sent_calls().is_empty());
+        let retry = handler.send(&message).await.unwrap();
+        assert_ne!(retry["id"], old.id);
+        assert_eq!(hub.stored().len(), 1);
+        assert_eq!(hub.stored()[0].decode().unwrap().env.id, retry["id"]);
+    }
+
+    async fn interrupted_update(handler: &Handler) -> (Revision, Value) {
+        let doc = handler.doc.lock().await;
+        (
+            doc.revision.unwrap(),
+            doc.writing.as_ref().unwrap().value.clone(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_write_replies_preserve_the_ask_across_retry_refresh_and_finish() {
+        for (stage, delayed) in [(true, false), (false, false), (true, true), (false, true)] {
+            for next in ["retry", "refresh", "finish"] {
+                let (p, mut handler) = relay("designer");
+                let bus = &handler.bus;
+                let now = bus.hub.clock().now();
+                handler.cfg.binding = json!({"host":kit::testing::player::PLAYED_HOST,
+                    "account":"login","runtime":"codex","family":"gpt","model":"model-a"});
+                let (env, body) = Draft::new("note.assign", json!({}))
+                    .stamp("coordinator", bus.hub.clock().as_ref());
+                let note = Message {
+                    env,
+                    body,
+                    place: kit::Place::new("notes", 1),
+                };
+                let job = Job::new(&handler.cfg, 1, &note, 1, now);
+                handler.turn = job.id.clone();
+                let mut doc = handler.doc.lock().await;
+                doc.value["turn"] = job.turn;
+                // Only updates pass the gates. Make staging an update
+                // for the first cut and a create for the settlement cut.
+                if stage {
+                    let initial = doc.value.clone();
+                    doc.save(bus, initial).await.unwrap();
+                }
+                let key = doc.name.clone();
+                drop(doc);
+                let point = if delayed { "put" } else { "wrote" };
+                let cut = p.hub.gate(&format!("{point}:{key}"));
+                let message = question();
+                tokio::select! {
+                    result = handler.send(&message) => panic!("missed cut: {result:?}"),
+                    () = cut.reached() => {}
+                }
+                let (revision, attempted) = interrupted_update(&handler).await;
+                if !delayed {
+                    assert_eq!(
+                        bus.hub.doc_get(&key).await.unwrap().unwrap().value,
+                        attempted
+                    );
+                }
+                assert_eq!(attempted.get("events").is_some(), stage);
+                let id = &attempted["asks"][0]["event_id"];
+                let dir = tempfile::tempdir().unwrap();
+                let mut seat = SeatRt {
+                    cfg: handler.cfg.clone(),
+                    _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
+                        .unwrap()
+                        .unwrap(),
+                    activity: Activity::default(),
+                    doc: handler.doc.clone(),
+                    inbox: Box::pin(futures::stream::empty()),
+                    replays: requests::Replays::new(),
+                    pending: VecDeque::new(),
+                    running: Some(RunningTurn {
+                        id: job.id,
+                        delivery: Delivery::detached(note),
+                        decision: mpsc::channel(1).0,
+                        warning: handler.warning.clone(),
+                        ending: false,
+                    }),
+                    retiring: false,
+                };
+                let resume = async {
+                    if delayed && next != "retry" {
+                        seat.beat(bus, &RunState::default()).await.unwrap();
+                    }
+                    match next {
+                        "retry" => assert_eq!(handler.send(&message).await.unwrap()["id"], *id),
+                        "refresh" => seat.refresh(bus).await.unwrap(),
+                        _ => {}
+                    }
+                    seat.finish(bus, Ok(TurnOut::failed("crashed")))
+                        .await
+                        .unwrap();
+                };
+                if delayed {
+                    // Deliver the cancelled request after the retry or the
+                    // read-only beat has already taken its snapshot at R.
+                    let snapshot = p.hub.gate(&format!("get:{key}"));
+                    let commit = async {
+                        snapshot.reached().await;
+                        bus.hub
+                            .doc_update(&key, attempted.clone(), revision)
+                            .await
+                            .unwrap();
+                        snapshot.open();
+                    };
+                    tokio::join!(commit, resume);
+                } else {
+                    resume.await;
+                }
+                if stage && next != "retry" {
+                    seat.replays.join_next().await.unwrap().unwrap().unwrap();
+                }
+                let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+                assert_eq!(saved["asks"], attempted["asks"]);
+                assert!(saved.get("events").is_none());
+                assert!(saved.get("turn").is_none());
+                assert_eq!(saved["turns"][0]["published"], true);
+                let calls = p.hub.sent_calls();
+                let mut ids = calls
+                    .iter()
+                    .filter(|(kind, _)| kind == "evt.roles.question");
+                assert_eq!(ids.next().unwrap().1, *id);
+                assert!(ids.next().is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_uncertain_fence_keeps_the_original_write_until_one_commit_wins() {
+        for fence_won in [false, true] {
+            let (p, handler) = relay("designer");
+            let bus = &handler.bus;
+            let mut doc = handler.doc.lock().await;
+            let initial = doc.value.clone();
+            doc.save(bus, initial).await.unwrap();
+            let key = doc.name.clone();
+            drop(doc);
+            let message = question();
+            p.hub.cut(&key, 0);
+            let error = handler.send(&message).await.unwrap_err();
+            let original = &error.downcast_ref::<requests::Unknown>().unwrap().0;
+            let (revision, attempted) = interrupted_update(&handler).await;
+            if fence_won {
+                let committed = p.hub.gate(&format!("wrote:{key}"));
+                tokio::select! {
+                    _ = bus.record(&handler.doc) => panic!("missed fence"),
+                    () = committed.reached() => {}
+                }
+                assert!(matches!(
+                    bus.hub.doc_update(&key, attempted, revision).await,
+                    Err(kit::HubError::Conflict { .. })
+                ));
+            } else {
+                p.hub.cut(&key, 0);
+                let retry = handler.send(&message).await.unwrap_err();
+                assert_eq!(
+                    &retry.downcast_ref::<requests::Unknown>().unwrap().0,
+                    original
+                );
+                bus.hub.doc_update(&key, attempted, revision).await.unwrap();
+            }
+            let id = handler.send(&message).await.unwrap()["id"].clone();
+            assert_eq!(id == *original, !fence_won);
+            assert_eq!(p.hub.sent_calls().len(), 1);
+            let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(saved["asks"].as_array().unwrap().len(), 1);
+            assert_eq!(saved["asks"][0]["event_id"], id);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_staging_reply_cannot_transfer_the_successors_lease_back() {
+        let (p, handler) = relay("designer");
+        let mut doc = handler.doc.lock().await;
+        let initial = doc.value.clone();
+        doc.save(&handler.bus, initial).await.unwrap();
+        let key = doc.name.clone();
+        drop(doc);
+        let message = question();
+        let committed = p.hub.gate(&format!("wrote:{key}"));
+        tokio::select! {
+            result = handler.send(&message) => panic!("missed cut: {result:?}"),
+            () = committed.reached() => {}
+        }
+        let successor = p.connect("bridge.second");
+        let mut live = successor.doc_get(&key).await.unwrap().unwrap();
+        live.value["serving"] = json!("second");
+        let id = live.value["events"][0]["id"].as_str().unwrap().to_owned();
+        let revision = successor
+            .doc_update(&key, live.value, live.revision)
+            .await
+            .unwrap();
+        let error = handler.send(&message).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
+        assert_eq!(
+            successor.doc_get(&key).await.unwrap().unwrap().revision,
+            revision
+        );
+        assert!(p.hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_cannot_publish_an_event_retired_by_a_new_holder() {
+        let (p, handler) = relay("designer");
+        p.hub.cut("evt.roles.question", 0);
+        assert!(handler.send(&question()).await.is_err());
+        let doc = handler.doc.lock().await;
+        let old = events::pending(&doc.value).unwrap().pop().unwrap();
+        let retired = json!({"seat":handler.cfg.seat(),"serving":"second","asks":[]});
+        p.connect("bridge.second")
+            .doc_update(&doc.name, retired, doc.revision.unwrap())
+            .await
+            .unwrap();
+        drop(doc);
+        let _ = old.replay(&handler.bus, &handler.doc, "desk").await;
+        assert!(p.hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_original_role_and_turn_can_retry_a_pending_send() {
+        for change_role in [false, true] {
+            let (p, mut handler) = relay("designer");
+            p.hub.cut("evt.roles.question", 0);
+            assert!(handler.send(&question()).await.is_err());
+            if change_role {
+                handler.cfg.role = "architect".into();
+            } else {
+                handler.turn.push('2');
+                let mut doc = handler.doc.lock().await;
+                let mut next = doc.value.clone();
+                next["turn"]["id"] = json!(handler.turn);
+                doc.save(&handler.bus, next).await.unwrap();
+            }
+            assert!(handler.send(&question()).await.is_err());
+            assert!(p.hub.sent_calls().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_retry_keeps_its_id_after_recovery_but_a_new_turn_gets_its_own() {
+        for example in relay("designer")
+            .0
+            .contracts
+            .examples("evt.roles.asked.v1")
+            .unwrap()
+            .0
+        {
+            let (p, mut handler) = relay("designer");
+            let message = json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":12},
+                "body":example.value["body"]});
+            p.hub.cut("evt.roles.asked", 0);
+            assert!(handler.send(&message).await.is_err());
+            let old = events::pending(&handler.doc.lock().await.value)
+                .unwrap()
+                .pop()
+                .unwrap();
+            old.replay(&handler.bus, &handler.doc, "desk")
+                .await
+                .unwrap();
+            assert_eq!(handler.send(&message).await.unwrap()["id"], old.id);
+            assert_eq!(p.hub.sent_calls().len(), 1);
+            handler.turn.push('2');
+            {
+                let mut doc = handler.doc.lock().await;
+                let mut next = doc.value.clone();
+                next["turn"]["id"] = json!(handler.turn);
+                doc.save(&handler.bus, next).await.unwrap();
+            }
+            assert_ne!(handler.send(&message).await.unwrap()["id"], old.id);
+            assert_eq!(p.hub.sent_calls().len(), 2);
+            assert_eq!(
+                handler.doc.lock().await.value["asks"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encoded_event_size_is_checked_before_reserving_a_thread() {
+        let (p, handler) = relay("designer");
+        let mut message = question();
+        message["body"]["context"] = json!("");
+        let draft = Draft::new("evt.roles.question", message["body"].clone())
+            .id(new_id())
+            .from_seat("desk", "designer")
+            .about(serde_json::from_value(message["about"].clone()).unwrap());
+        let (env, body) = draft.stamp(handler.bus.hub.identity(), handler.bus.hub.clock().as_ref());
+        let overhead = Message {
+            env,
+            body,
+            place: kit::Place::new("events", 0),
+        }
+        .encode()
+        .len();
+        let room = kit::hub::nats::MAX_MESSAGE_BYTES - overhead;
+        message["body"]["context"] = json!("a".repeat(room + 1));
+        assert_eq!(
+            relay_reply(handler.send(&message).await)["error"],
+            "command refused for this turn"
+        );
+        assert!(p.hub.writes().is_empty());
+        message["body"]["context"] = json!("a".repeat(room));
+        handler.send(&message).await.unwrap();
+        assert_eq!(p.hub.stored().len(), 1);
+    }
+
+    async fn closure_during_replay(moved: bool) {
+        let (p, handler) = relay("designer");
+        let mut message = question();
+        message["about"]["repo"] = json!("demo");
+        message["about"]["issue"] = json!(12);
+        p.hub.cut("evt.roles.question", 0);
+        assert!(handler.send(&message).await.is_err());
+        let mut owner = handler.bus.clone();
+        if moved {
+            owner.hub = p.connect("bridge.second");
+        }
+        let mut doc = handler.doc.lock().await;
+        let mut next = doc.value.clone();
+        next.as_object_mut().unwrap().remove("turn");
+        next["serving"] = json!(owner.hub.identity().strip_prefix("bridge.").unwrap());
+        doc.save(&owner, next).await.unwrap();
+        let event = events::pending(&doc.value).unwrap().pop().unwrap();
+        let snapshot = p.hub.gate(&format!("get:{}", doc.name));
+        drop(doc);
+        let close = async {
+            snapshot.reached().await;
+            let (env, body) = Draft::new("note.closed", json!({}))
+                .about(kit::About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    ..Default::default()
+                })
+                .stamp("coordinator", owner.hub.clock().as_ref());
+            let msg = Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 2),
+            };
+            let mut doc = handler.doc.lock().await;
+            let mut next = doc.value.clone();
+            dispatch::clear_answers(&mut next, &msg);
+            doc.save(&owner, next).await.unwrap();
+            snapshot.open();
+        };
+        let race = async {
+            let replay = event.replay(&owner, &handler.doc, "desk");
+            tokio::pin!(replay);
+            tokio::select! {
+                () = close => {}
+                result = &mut replay => panic!("replay bypassed live seat: {result:?}"),
+            }
+            let _ = replay.await;
+        };
+        tokio::select! {
+            () = race => {}
+            result = requests::serve_replays(handler.bus.clone()) => panic!("sender stopped: {result:?}"),
+        }
+        let doc = handler.doc.lock().await;
+        assert_eq!(doc.value["asks"], json!([]));
+        assert!(doc.value.get("events").is_none());
+        assert!(p.hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closure_can_win_after_the_remote_sender_reads_the_draft() {
+        closure_during_replay(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closure_can_win_after_the_local_sender_reads_the_draft() {
+        closure_during_replay(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closure_retires_only_its_tasks_unsent_asks() {
+        let (p, handler) = relay("designer");
+        for issue in [12, 13] {
+            p.hub.cut("evt.roles.asked", 0);
+            let message = json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":issue},
+                "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+            assert!(
+                handler
+                    .send(&message)
+                    .await
+                    .unwrap_err()
+                    .is::<requests::Unknown>()
+            );
+        }
+        let (env, body) = Draft::new("note.closed", json!({}))
+            .about(kit::About {
+                repo: Some("demo".into()),
+                issue: Some(12),
+                ..Default::default()
+            })
+            .stamp("coordinator", handler.bus.hub.clock().as_ref());
+        let close = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 2),
+        };
+        let mut doc = handler.doc.lock().await;
+        let mut next = doc.value.clone();
+        let pending = events::pending(&next).unwrap();
+        // Recovering admission of the sending turn cannot cancel its own asks.
+        dispatch::clear_answers(&mut next, &close);
+        assert_eq!(next, doc.value);
+        next.as_object_mut().unwrap().remove("turn");
+        dispatch::clear_answers(&mut next, &close);
+        assert_eq!(next["asks"], json!([doc.value["asks"][1]]));
+        assert_eq!(next["events"], json!([doc.value["events"][1]]));
+        doc.save(&handler.bus, next).await.unwrap();
+        drop(doc);
+        for event in &pending {
+            event
+                .replay(&handler.bus, &handler.doc, "desk")
+                .await
+                .unwrap();
+        }
+        assert_eq!(p.hub.stored().len(), 1);
+        assert_eq!(p.hub.stored()[0].decode().unwrap().env.id, pending[1].id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_different_sender_cannot_confirm_a_pending_event() {
+        let (p, handler) = relay("designer");
+        let ask = question();
+        p.hub.cut("evt.roles.question", 0);
+        assert!(handler.send(&ask).await.is_err());
+        let staged = handler.doc.lock().await.value.clone();
+        let id = staged["events"][0]["id"].as_str().unwrap();
+        p.connect("bridge.other")
+            .publish(
+                Draft::new("evt.roles.question", ask["body"].clone())
+                    .id(id)
+                    .about(serde_json::from_value(ask["about"].clone()).unwrap())
+                    .from_seat("desk", "designer"),
+            )
+            .await
+            .unwrap();
+        let reply = relay_reply(handler.send(&ask).await);
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains("unknown") && error.contains(id));
+        assert_eq!(handler.doc.lock().await.value, staged);
+        assert_eq!(p.hub.sent_calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_messages_and_withdrawals_keep_their_ids_after_lost_replies() {
+        for body in [
+            json!({"type":"message","text":"Update"}),
+            json!({"type":"withdraw"}),
+        ] {
+            let (p, handler) = relay("designer");
+            let mut message = question();
+            handler.send(&message).await.unwrap();
+            message["body"] = body;
+            let point = format!("wrote:{}", handler.doc.lock().await.name);
+            p.hub.gate(&point).open(); // Let staging complete.
+            let settled = p.hub.gate(&point);
+            tokio::select! {
+                result = handler.send(&message) => panic!("missed settlement: {result:?}"),
+                () = settled.reached() => {}
+            }
+            let id = p.hub.stored()[1].decode().unwrap().env.id;
+            assert_eq!(handler.send(&message).await.unwrap()["id"], id);
+            assert_eq!(p.hub.sent_calls().len(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopening_a_question_resets_only_that_threads_retry_ids() {
+        let (p, handler) = relay("designer");
+        let ask = question();
+        let mut message = ask.clone();
+        message["body"] = json!({"type":"message","text":"Update"});
+        let mut withdraw = ask.clone();
+        withdraw["body"] = json!({"type":"withdraw"});
+        let mut other = message.clone();
+        other["about"]["ask"] = json!("q-12345678");
+        let other_id = handler.send(&other).await.unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            for send in [&ask, &message, &withdraw] {
+                let receipt = handler.send(send).await.unwrap();
+                assert!(ids.insert(receipt["id"].as_str().unwrap().to_owned()));
+                assert_eq!(handler.send(send).await.unwrap(), receipt);
+            }
+            assert_eq!(handler.send(&other).await.unwrap(), other_id);
+            assert_eq!(handler.doc.lock().await.value["asks"], json!([]));
+        }
+        assert_eq!(p.hub.sent_calls().len(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_withdrawal_replay_cannot_remove_a_reopened_question() {
+        let (p, handler) = relay("designer");
+        let ask = question();
+        let mut withdraw = ask.clone();
+        withdraw["body"] = json!({"type":"withdraw"});
+        handler.send(&ask).await.unwrap();
+        p.hub.cut(&handler.doc.lock().await.name, 1);
+        assert!(
+            handler
+                .send(&withdraw)
+                .await
+                .unwrap_err()
+                .is::<requests::Unknown>()
+        );
+        let old = events::pending(&handler.doc.lock().await.value)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(handler.send(&ask).await.is_err());
+        handler.send(&withdraw).await.unwrap();
+        handler.send(&ask).await.unwrap();
+        old.replay(&handler.bus, &handler.doc, "desk")
+            .await
+            .unwrap();
+        let saved = handler.doc.lock().await.value.clone();
+        assert_eq!(saved["asks"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["asks"][0]["id"], ask["about"]["ask"]);
+        assert_eq!(p.hub.sent_calls().len(), 3);
     }
 
     #[tokio::test(start_paused = true)]

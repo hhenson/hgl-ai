@@ -34,7 +34,7 @@ impl Bridge {
                 .data_dir
                 .join("seats")
                 .join(format!("{name}.lock"));
-            let Some(_lock) = FileLock::try_exclusive(&path)? else {
+            let Some(lock) = FileLock::try_exclusive(&path)? else {
                 self.state.retiring_docs.push(key);
                 continue;
             };
@@ -42,8 +42,28 @@ impl Bridge {
                 name: key.clone(),
                 revision: Some(old.revision),
                 value: Value::Null,
+                writing: None,
             };
-            if !doc.claim(&self.bus, old.value).await? {
+            // Rewriting an unchanged outbox renews the lease even when
+            // its sender is offline. A retry with only events left can
+            // use this revision directly. Replay and release are guarded.
+            let only_events = old.value.get("turn").is_none()
+                && !old.value["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|end| end["published"] == false)
+                && old.value["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty());
+            if only_events {
+                self.bus.check("doc.bridge.seat.v2", &old.value)?;
+                doc.value = old.value;
+                self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+                    .await?;
+                continue;
+            }
+            if !doc.save_if_current(&self.bus, old.value).await? {
                 self.state.retiring_docs.push(key);
                 continue;
             }
@@ -55,16 +75,64 @@ impl Bridge {
                 self.bus.hub.clock().now(),
             );
             completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
-            let mut released = doc.value.clone();
-            released.as_object_mut().unwrap().remove("serving");
-            doc.save(&self.bus, released).await?;
+            self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+                .await?;
         }
+        Ok(())
+    }
+
+    // A retired seat has no inbox and may never have another holder.
+    // Keep the lock through replay without making other seats wait for
+    // a remote sender. A successor can take over when the lease expires.
+    pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
+        let mut doc = self.bus.record(&record).await?;
+        let events = events::pending(&doc.value)?;
+        if events.is_empty() {
+            // An in-flight write may still commit after the retirement
+            // read. Recheck ownership on the next beat if it won the CAS.
+            if !doc.release(&self.bus).await? {
+                self.state.retiring_docs.push(doc.name.clone());
+            }
+            return Ok(());
+        }
+        let key = doc.name.clone();
+        let seat = doc.value["seat"]["name"]
+            .as_str()
+            .context("missing seat")?
+            .to_owned();
+        drop(doc);
+        let bus = self.bus.clone();
+        self.state.retirements.spawn(async move {
+            let _lock = lock;
+            let result = async {
+                let attempts = events
+                    .iter()
+                    .map(|event| event.replay(&bus, &record, &seat));
+                for result in futures::future::join_all(attempts).await {
+                    result?;
+                }
+                ensure!(
+                    bus.record(&record).await?.release(&bus).await?,
+                    "seat changed"
+                );
+                Ok(())
+            }
+            .await;
+            (key, result)
+        });
         Ok(())
     }
 }
 
 impl Record {
-    async fn claim(&mut self, bus: &Bus, value: Value) -> Result<bool> {
+    async fn release(&mut self, bus: &Bus) -> Result<bool> {
+        ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
+        let mut released = self.value.clone();
+        released.as_object_mut().unwrap().remove("serving");
+        self.save_if_current(bus, released).await
+    }
+
+    async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),
             Err(e)
@@ -144,9 +212,42 @@ fn waits(asks: &[Value], msg: &Message) -> bool {
             .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
 }
 
+// Once the sender has permission to publish, defer only the notes that
+// could retire that publication. Replay completion wakes admission.
+fn publishing(value: &Value, msg: &Message) -> bool {
+    value["events"].as_array().into_iter().flatten().any(|e| {
+        e["publishing"] == true
+            && value["asks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["event_id"] == e["id"] && (answers(a, msg) || closes(a, msg)))
+    })
+}
+
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
-    if let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) {
-        asks.retain(|a| !answers(a, msg) && !closes(a, msg));
+    // Recovery can repeat admission after this turn has sent its own asks.
+    let turn = value["turn"]["id"].clone();
+    let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let cleared: Vec<_> = asks
+        .extract_if(.., |a| {
+            (!turn.is_string() || a["turn"] != turn) && (answers(a, msg) || closes(a, msg))
+        })
+        .collect();
+    // The original sender may still be offline when the task closes.
+    // Retire its ask draft in the same revision, leaving withdrawals intact.
+    if !cleared.is_empty()
+        && let Some(events) = value.get_mut("events").and_then(Value::as_array_mut)
+    {
+        events.retain(|e| {
+            let opens = e["kind"] == "evt.roles.asked" || e["body"]["type"] == "ask";
+            !opens || !cleared.iter().any(|a| a["id"] == e["about"]["ask"])
+        });
+        if events.is_empty() {
+            value.as_object_mut().unwrap().remove("events");
+        }
     }
 }
 
@@ -185,8 +286,9 @@ impl SeatRt {
             name,
             revision: old.map(|d| d.revision),
             value: Value::Null,
+            writing: None,
         };
-        if !record.claim(bus, value).await? {
+        if !record.save_if_current(bus, value).await? {
             return Ok(None);
         }
         let mut activity = Activity::load(
@@ -217,12 +319,12 @@ impl SeatRt {
             running: None,
             retiring: false,
         };
-        seat.resume_requests(bus).await?;
+        seat.resume_sends(bus).await?;
         Ok(Some(seat))
     }
 
     pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
-        let mut doc = self.doc.lock().await;
+        let mut doc = bus.record(&self.doc).await?;
         let next = doc.value.clone();
         doc.save(bus, next).await?;
         for d in &self.pending {
@@ -271,7 +373,7 @@ impl SeatRt {
     }
 
     pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
-        let record = self.doc.lock().await;
+        let record = bus.record(&self.doc).await?;
         let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
             "activity":self.activity.advertise()});
         self.cfg.stamp_binding(&mut body);
@@ -280,6 +382,10 @@ impl SeatRt {
         }
         let status = if self.running.is_some() {
             body["turn"] = record.value["turn"].clone();
+            // Retry receipts are private to the relay.
+            if let Some(turn) = body["turn"].as_object_mut() {
+                turn.remove("question_receipts");
+            }
             "busy"
         } else if self.retiring {
             "off"
@@ -320,7 +426,7 @@ impl SeatRt {
         if self.retiring || self.running.is_some() || self.pending.is_empty() {
             return Ok(());
         }
-        let mut doc = self.doc.lock().await;
+        let mut doc = bus.record(&self.doc).await?;
         let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
@@ -330,7 +436,10 @@ impl SeatRt {
                 return Ok(());
             };
             let msg = d.message.as_ref().unwrap();
-            if state.holding(&self.cfg, &task(msg)).is_some() || waits(asks, msg) {
+            if state.holding(&self.cfg, &task(msg)).is_some()
+                || waits(asks, msg)
+                || publishing(&doc.value, msg)
+            {
                 i += 1;
                 continue;
             }

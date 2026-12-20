@@ -13,7 +13,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
+| `service` | `up`, `health`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -74,6 +74,19 @@ One example describes one run. Its input is `args` after the command's name, plu
 any `request`, `binding`, `env` and `input`. Its output is `lines` before the
 `result`, and `exit`. A usage error (`command::Usage`) exits 2 with usage on
 standard error and nothing on standard output, even with `--json`.
+
+For a command that supplies its own streams or maps parse errors by verb, call
+`command::parse_process(args, stdin)`, map the result and pass it along with
+the arguments and streams to `command::run_parsed`. Wrapping a parse error in
+`WithValue` gives exit 1 and a result, even for a missing flag value.
+`parse_process` fills `ctx.env` as `command::main` does. For tests,
+`command::parse` leaves `ctx.env` empty.
+
+Give `parse_process` the full request stream. It checks `--request -` against
+`MAX_REQUEST_BYTES` by reading one extra byte. Bound the command input passed
+to `run_parsed` separately. Use `command::raw_stdout()` when cleanup must survive
+a closed pipe. A closed output that interrupts a line ends the command quietly
+with exit 0. A closed output on the final write preserves the command's status.
 
 `testing::contract::command` runs each example's input and checks the record
 against the schema, except when a `bad` example exits nonzero. The record pairs

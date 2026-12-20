@@ -39,6 +39,7 @@ hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, prin
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land verify-builds REPO PR HEAD BUILD...  check cited builds against the live merge tree
 hgl-ai land verify-builds REPO PR HEAD --tree TREE  recheck the open ask and validated tree
+hgl-ai land verify-builds REPO PR HEAD  every required gate passed on the live merge tree
 hgl-ai land pending                     open operator Land asks, oldest first, with age
 hgl-ai land check REPO PR [HEAD]        the Land prerequisites at HEAD, each holds|missing|fails;
                                         reads only; exit 0 ready, 3 missing or batch required,

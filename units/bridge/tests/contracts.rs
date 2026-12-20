@@ -91,7 +91,7 @@ async fn service() {
     )
     .await;
     // #2540: kit only sees static Service::consume filters. Exercise the
-    // dynamic seat consumers below with the same manifest read limits.
+    // dynamic inbox and fetch by ID with the same manifest read limits.
     if report.findings.is_empty() {
         report.assert_clean();
         return;
@@ -103,6 +103,8 @@ async fn service() {
         "note.report.v1",
         "note.closed.v1",
         "note.landed.v1",
+        "evt.roles.question.v1",
+        "evt.roles.asked.v1",
     ]
     .into_iter()
     .map(|id| format!("bridge consumes {id} but reads no subject of it"))
@@ -1452,6 +1454,441 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     second.stop().await.unwrap();
     first.stop().await.unwrap();
     h.check();
+}
+
+// Give the command player a real turn example with one checked message.
+fn event_turn(h: &mut H, message: Value) {
+    let id = "cmd.roles.turn.v2";
+    let root = h._dir.path().join("event");
+    let ok = root.join(format!("{id}.examples/ok"));
+    std::fs::create_dir_all(&ok).unwrap();
+    let schema = h.p.contracts.schema(id).unwrap();
+    std::fs::copy(schema, root.join(schema.file_name().unwrap())).unwrap();
+    let mut turn =
+        h.p.contracts
+            .examples(id)
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| e.file.ends_with(CLEAN))
+            .unwrap()
+            .value;
+    turn["result"]["messages"] = json!([message]);
+    std::fs::write(ok.join(CLEAN), turn.to_string()).unwrap();
+    let player = CommandPlayer::new(&[root], id, &h._dir.path().join("event-player")).unwrap();
+    player.answer(CLEAN).unwrap();
+    h.opts.roles = player.program().into();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_reports_the_uncertain_event_and_recovers_without_restart() {
+    let mut h = H::new(json!([])).await;
+    event_turn(
+        &mut h,
+        json!({"kind":"evt.roles.question","about":{"ask":"q-0123abcd"},
+        "body":{"type":"ask","priority":"p2","title":"Check","question":"Continue?"}}),
+    );
+    let running = h.start().await;
+    h.p.hub.cut("evt.roles.question", 0);
+    let place = h.send("question").await;
+    h.ack(&place).await;
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value.get("events").is_none())
+        })
+        .await;
+    let record = h.record().await;
+    let events = h.events("evt.roles.question");
+    assert_eq!(events.len(), 1);
+    let error = record["turns"][0]["body"]["error"].as_str().unwrap();
+    assert!(error.contains("unknown") && error.contains(&events[0].env.id));
+    assert_eq!(record["asks"][0]["id"], "q-0123abcd");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
+    let mut h = H::new(json!([])).await;
+    let sender = h.p.identity("bridge");
+    let id = "pending";
+    let task = json!({"repo":"demo","issue":12});
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":id,"role":"designer","sender":sender,
+        "turn":"20261219T120000Z-host-a-desk-1","about":{"repo":"demo","issue":12,"ask":id},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    h.p.connect(&sender)
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+        "asks":[{"kind":"debug","id":id,"task":task,"event_id":id}],"events":[event]}),
+        )
+        .await
+        .unwrap();
+    let claimed = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let running = h.start().await;
+    claimed.reached().await;
+    let authorized = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    claimed.open();
+    authorized.reached().await;
+    let publish = h.p.hub.gate(&format!("get:{SEAT}"));
+    authorized.open();
+    publish.reached().await;
+    let closed =
+        h.p.contracts
+            .examples("note.closed.v1")
+            .unwrap()
+            .0
+            .remove(0)
+            .value;
+    assert_eq!(closed["env"]["about"], task);
+    h.p.seat = "desk".into();
+    let (_, closure) = h.p.give(&closed, false).unwrap();
+    let another = h.send("unrelated").await;
+    h.ack(&another).await;
+    assert_eq!(h.record().await["events"][0]["publishing"], true);
+    assert!(h.events("evt.roles.asked").is_empty());
+    publish.open();
+    h.ack(&closure).await;
+    assert_eq!(h.events("evt.roles.asked").len(), 1);
+    assert_eq!(h.record().await["asks"], json!([]));
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn role_asks_recover_on_either_side_of_publication() {
+    for kind in ["question", "debug", "tests"] {
+        for sent in [false, true] {
+            recover_event(kind, sent, false).await;
+            recover_event(kind, sent, true).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
+    let mut h = H::new(json!([])).await;
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
+        "sender":"bridge.first","turn":"20261219T120000Z-first-desk-1",
+        "about":{"repo":"demo","issue":12,"ask":"pending"},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    let ask = json!({"id":"pending","kind":"debug","event_id":"pending",
+        "task":{"repo":"demo","issue":12}});
+    let holder = h.p.connect(&h.p.identity("bridge"));
+    holder
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+        "serving":PLAYED_HOST,"asks":[ask],"events":[event]}),
+        )
+        .await
+        .unwrap();
+
+    // The middle host retires the seat while its original sender is down.
+    h.change(json!({})).await;
+    let mut middle = h.start().await;
+    let mailbox = "doc.bridge.replay.first";
+    h.p.hub
+        .until(|hub| hub.writes().iter().any(|w| w.name == mailbox))
+        .await;
+    let lease = holder.doc_get(SEAT).await.unwrap().unwrap().revision;
+    h.p.clock.advance(chrono::Duration::minutes(1));
+    h.check_loop(&mut middle).await;
+
+    // Retry after a failed exchange, now with a successor in the rules.
+    let mut config = rules(json!([]));
+    config["accounts"]["login"]["host"] = json!("third");
+    h.change(config).await;
+    h.check_loop(&mut middle).await;
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    h.p.hub
+        .until(|hub| hub.writes().iter().filter(|w| w.name == mailbox).count() >= 2)
+        .await;
+    assert_eq!(holder.doc_get(SEAT).await.unwrap().unwrap().revision, lease);
+    h.p.clock.advance(chrono::Duration::minutes(1));
+
+    let start = |host: &str| {
+        let mut opts = h.opts.clone();
+        opts.host = host.into();
+        opts.data_dir.push(host);
+        Bridge::start(
+            h.p.connect(&format!("bridge.{host}")),
+            opts,
+            h.p.clock.now(),
+        )
+    };
+    let third = start("third").await.unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes().iter().any(|w| {
+                w.name == mailbox
+                    && w.value
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|entry| entry["request"]["owner"] == "third")
+            })
+        })
+        .await;
+    assert_eq!(h.record().await["serving"], "third");
+    assert_eq!(h.record().await["events"], json!([event]));
+    let work = h.send("after-move").await;
+    h.ack(&work).await;
+    let first = start("first").await.unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes().iter().any(|w| {
+                w.name == SEAT && w.value["serving"] == "third" && w.value.get("events").is_none()
+            })
+        })
+        .await;
+    assert_eq!(h.record().await["asks"], json!([ask]));
+    let events = h.events("evt.roles.asked");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.id, "pending");
+    assert_eq!(events[0].env.sender, "bridge.first");
+    first.stop().await.unwrap();
+    middle.stop().await.unwrap();
+    third.stop().await.unwrap();
+    h.check();
+}
+
+async fn retire_with_a_pending_withdrawal(restart: bool) {
+    let mut h = H::new(json!([])).await;
+    let other = json!({"kind":"question","id":"q-fedcba98"});
+    h.p.connect(&h.p.identity("bridge"))
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+            "asks":[other,{"kind":"question","id":"q-0123abcd"}]}),
+        )
+        .await
+        .unwrap();
+    event_turn(
+        &mut h,
+        json!({"kind":"evt.roles.question",
+        "about":{"ask":"q-0123abcd"},"body":{"type":"withdraw"}}),
+    );
+    let running = h.start().await;
+    h.state("idle", None).await;
+    let admitted = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    h.send("withdraw").await;
+    admitted.reached().await;
+    let staged = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    admitted.open();
+    staged.reached().await;
+    let record = h.record().await;
+    let id = record["events"][0]["id"].as_str().unwrap();
+    let running = if restart {
+        running.stop().await.unwrap();
+        h.change(json!({})).await;
+        h.start().await
+    } else {
+        h.change(json!({})).await;
+        h.p.hub.cut("evt.roles.question", 0);
+        staged.open();
+        running
+    };
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value.get("serving").is_none())
+        })
+        .await;
+    let released = h.record().await;
+    assert!(released.get("events").is_none());
+    assert_eq!(released["asks"], json!([other]));
+    let events = h.events("evt.roles.question");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.id, id);
+    assert_eq!(events[0].body["type"], "withdraw");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_recovers_a_retired_seats_withdrawal_before_release() {
+    retire_with_a_pending_withdrawal(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_retirement_recovers_a_withdrawal_before_release() {
+    retire_with_a_pending_withdrawal(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_moved_seat_finishes_only_the_intended_withdrawal() {
+    for sent in [false, true] {
+        recover_event("withdraw", sent, true).await;
+    }
+}
+
+async fn recover_event(kind: &str, sent: bool, moved: bool) {
+    let mut h = H::new(json!([])).await;
+    let question = matches!(kind, "question" | "withdraw");
+    let subject = if question {
+        "evt.roles.question"
+    } else {
+        "evt.roles.asked"
+    };
+    let example =
+        h.p.contracts
+            .examples(&format!("{subject}.v1"))
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| match kind {
+                "question" => e.value["body"]["type"] == "ask",
+                "withdraw" => e.value["body"]["type"] == "withdraw",
+                _ => e.value["body"]["ask"] == kind,
+            })
+            .unwrap()
+            .value;
+    let mut about = example["env"]["about"].clone();
+    event_turn(
+        &mut h,
+        json!({"kind":subject,"about":about,"body":example["body"]}),
+    );
+    let other = json!({"kind":"question","id":"q-fedcba98"});
+    let mut asks = vec![other.clone()];
+    if kind == "withdraw" {
+        asks.push(json!({"kind":"question","id":about["ask"]}));
+    }
+    let sender = h.p.identity("bridge");
+    let hub = h.p.connect(&sender);
+    hub.doc_create(
+        SEAT,
+        json!({"seat":{"kind":"control","name":"desk"},"asks":asks}),
+    )
+    .await
+    .unwrap();
+    let running = h.start().await;
+    h.state("idle", None).await;
+    let admitted = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    h.send("role-event").await;
+    admitted.reached().await;
+    let staged = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    admitted.open();
+    staged.reached().await;
+    let record = h.record().await;
+    let id = record["events"][0]["id"].as_str().unwrap();
+    if !question {
+        about["ask"] = json!(id);
+    }
+    assert_eq!(record["asks"][1]["id"], about["ask"]);
+    assert!(h.events(subject).is_empty());
+    if sent {
+        let confirming = h.p.hub.gate(&format!("put:{SEAT}"));
+        staged.open();
+        confirming.reached().await;
+        assert_eq!(h.events(subject)[0].env.id, id);
+    }
+    running.stop().await.unwrap();
+    h.opts.roles = h.roles.program().into();
+    let mut original = None;
+    let running = if moved {
+        let mut config = rules(json!([]));
+        config["accounts"]["login"]["host"] = json!("second");
+        config["seat"][0]["role"] = json!("architect");
+        h.change(config).await;
+        h.p.clock.advance(chrono::Duration::minutes(3));
+        let mut opts = h.opts.clone();
+        opts.host = "second".into();
+        opts.data_dir.push("second");
+        let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+            .await
+            .unwrap();
+        if !sent {
+            // The original sender is down until the new owner asks it to replay.
+            h.p.hub
+                .until(|hub| {
+                    hub.writes().iter().any(|w| {
+                        w.name == format!("doc.bridge.replay.{PLAYED_HOST}")
+                            && w.value
+                                .as_object()
+                                .unwrap()
+                                .values()
+                                .any(|e| e["request"]["event"] == id)
+                    })
+                })
+                .await;
+            assert!(h.events(subject).is_empty());
+            original = Some(h.start().await);
+        }
+        second
+    } else {
+        h.start().await
+    };
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .rev()
+                .find(|w| w.name == SEAT)
+                .is_some_and(|w| w.value.get("events").is_none())
+        })
+        .await;
+    let saved = h.record().await;
+    assert_eq!(saved["serving"], if moved { "second" } else { PLAYED_HOST });
+    let events = h.events(subject);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.env.id, id);
+    assert_eq!(event.env.sender, sender);
+    assert_eq!(event.env.seat.as_deref(), Some("desk"));
+    assert_eq!(event.env.role.as_deref(), Some("designer"));
+    assert_eq!(json!(event.env.about), about);
+    assert_eq!(event.body, example["body"]);
+    assert_eq!(
+        h.p.hub
+            .sent_calls()
+            .iter()
+            .filter(|(_, call)| call == id)
+            .count(),
+        1
+    );
+    // Check this bridge's output before injecting a worker bridge's report.
+    // The player attributes all bridge identities' outputs to this unit.
+    h.check();
+    if kind != "withdraw" {
+        assert_eq!(saved["asks"], record["asks"]);
+        assert_eq!(saved["asks"].as_array().unwrap().len(), 2);
+        assert_eq!(saved["asks"][1]["kind"], kind);
+        let contract = if question {
+            "note.answer.v1"
+        } else {
+            "note.report.v1"
+        };
+        let mut answer =
+            h.p.contracts
+                .examples(contract)
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|e| question || e.value["body"]["of"] == kind)
+                .unwrap()
+                .value;
+        answer["env"]["about"] = about.clone();
+        if !question {
+            answer["body"]["ask"] = about["ask"].clone();
+        }
+        h.p.seat = "desk".into();
+        let (_, place) = h.p.give(&answer, false).unwrap();
+        h.ack(&place).await;
+    }
+    assert_eq!(h.record().await["asks"], json!([other]));
+    running.stop().await.unwrap();
+    if let Some(original) = original {
+        original.stop().await.unwrap();
+    }
+    assert!(h.p.hub.refused_reads().is_empty());
 }
 
 async fn replay_after_cut(sent: bool, moved: bool) {
