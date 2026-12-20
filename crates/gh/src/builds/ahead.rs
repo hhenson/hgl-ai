@@ -411,6 +411,7 @@ impl Queue {
             lock,
             ref names,
             recipe,
+            ..
         } = *request;
         let key = format!("gate.ahead.{repo}");
         let (entry, revision) = bus.state_last(&key).await?;
@@ -560,6 +561,7 @@ pub(super) struct Replacement<'a> {
     lock: &'a LandLock,
     names: Vec<String>,
     recipe: u64,
+    base_required: BTreeSet<Platform>,
 }
 
 impl<'a> Replacement<'a> {
@@ -570,18 +572,23 @@ impl<'a> Replacement<'a> {
         lock: &'a LandLock,
         names: Vec<String>,
     ) -> Result<Self> {
-        let recipe = store::recipe_get(bus, repo, None)
+        let stored = store::recipe_get(bus, repo, None)
             .await
             .map_err(store_err)?
-            .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
-            .revision;
+            .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?;
+        let base_required = names
+            .iter()
+            .filter_map(|name| verdict_platform(name))
+            .filter(|&p| super::requires_base(&stored.recipe, Some(p)))
+            .collect();
         Ok(Self {
             bus,
             repo,
             builds,
             lock,
             names,
-            recipe,
+            recipe: stored.revision,
+            base_required,
         })
     }
 
@@ -590,7 +597,7 @@ impl<'a> Replacement<'a> {
     /// an in-flight send to a different builder (GateBuilds::dispatch).
     async fn admission_scan(&self, forge: &impl Forge, record: &Record) -> Result<active::Active> {
         self.bus.reserve_note_position().await?;
-        active::Active::read(self.bus, forge, None, self.repo, self.recipe, record).await
+        active::Active::read(self.bus, forge, None, self, record).await
     }
 
     /// A manual request may already have sent this tree for a different pair.

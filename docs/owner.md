@@ -609,6 +609,34 @@ document is published: an `AGENTS.md` in the controller seat's inbox directory.
   `hgl-ai screen log --since SEQ` to inspect the suggested replies. Originals
   still arrive on the controller inbox on their usual schedule.
 
+### Review policy
+
+Which review receipts let a change land is one hub document (hgl-ai#2526):
+`review.policy` holds the current revision and `review.policy.r<N>` keeps each one.
+Its text is TOML: reviewer groups, then rules whose `when` picks the change and whose
+paths list the stages a receipt must take. A revision is in force only when it equals
+its archive; otherwise the judge reports `missing: review policy not readable`.
+
+```
+hgl-ai review policy set --file F --reason "..." [--thread ID] [--if-revision N] [--dry-run]
+hgl-ai review policy show [--revision N]   the document; without N, whether it is in force
+hgl-ai review policy log                   the revisions, newest first
+hgl-ai review policy revert N --reason "..."   N's text as the next revision
+```
+
+`set` refuses text that does not parse, an unknown key at any level, a value outside
+the closed sets of `proof`, `main` and `carry`, a reviewer that names no group, an `after`
+or `stage:<id>` that is not an earlier stage of its path, two rules, paths or stages with
+one id, a rule with no path and a path with no stage, so no revision removes the review.
+The file carries no revision: `set` writes the current revision plus one, archive first
+(create-only, so of two `set`s at one revision one wins and the other exits 3), then
+`review.policy r<N> <date> by <author>: <reason>` in `decisions.log`, then compare-and-sets
+`review.policy` on the revision read. It refuses a base without its archive or unlike it.
+A `set` stopped before the current key is finished by the same text set again; other
+text waits until it is. `--dry-run` validates and writes nothing. As for the runbook,
+only the lander's hub user writes `review.policy` and `review.policy.>`; every other
+role reads them.
+
 ### Landing gates
 
 1. Require the repository's builder verdicts for the PR head on current `main`

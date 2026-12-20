@@ -55,6 +55,65 @@ fn builder(label: &str) -> BuilderRecord {
     .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn implicit_builder_log_follows_the_job_away_from_local_logs() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+    let (hub, bus, job) = setup("moved-logs").await;
+    let mut cfg = Config::load(&hub.config).unwrap();
+    let local = cfg
+        .work_root()
+        .unwrap()
+        .join("builder/logs/source")
+        .join(&job.id);
+    cfg.paths.work_root = hub.dir.0.join("remote").display().to_string();
+    let lane = hgl_ai_build::service::lanes(&cfg, "ssh".into())
+        .unwrap()
+        .remove(0);
+    let remote = lane.logs.join(&job.id);
+    let save = |dir: &std::path::Path, run: &mut Summary, bytes: &[u8]| {
+        let logs = if run.attempt == Some(2) {
+            dir.join("attempt-2")
+        } else {
+            dir.to_owned()
+        };
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("check.log");
+        std::fs::write(&path, bytes).unwrap();
+        let mut step = StepSummary::new("check", StepStatus::Stopped);
+        step.log = Some(path.display().to_string());
+        run.steps.push(step);
+        store::write_status(dir, run).unwrap();
+    };
+    let mut first = request::queued(&job, &builder("source"));
+    first.status = BuildStatus::Running;
+    first.attempt = Some(1);
+    save(&local, &mut first, b"old");
+    let mut next = request::handoff(&job, &lane.record(), &first);
+    next.status = BuildStatus::Pass;
+    save(&remote, &mut next, b"current");
+    store::run_put(&bus, &next).await.unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let serve = tokio::spawn(hgl_ai_build::log::serve(std::sync::Arc::new(bus), lane, rx));
+    for (name, expected) in [
+        ("check", "current"),
+        ("attempt-2/check", "current"),
+        ("attempt-1/check", "old"),
+    ] {
+        let out = hub.run(&["build", "log", &job.id, name]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+    }
+    let explicit = hub
+        .cmd(&["build", "log", &job.id, "check", "--log-dir"])
+        .arg(&local)
+        .output()
+        .unwrap();
+    assert!(explicit.status.success(), "{}", text(&explicit));
+    assert_eq!(explicit.stdout, b"old\n");
+    stop.send(true).unwrap();
+    serve.await.unwrap().unwrap();
+}
+
 async fn deliver(bus: &Bus, job: &BuildJob, lane: &BuilderRecord) -> u64 {
     static NEXT_DELIVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = NEXT_DELIVERY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
