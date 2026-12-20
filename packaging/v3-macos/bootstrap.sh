@@ -97,6 +97,8 @@ field build_home; build_home=$value
 field git_dir; git_dir=$value
 field min_free_kib; minimum=$value
 field endpoint; endpoint=$value
+field multi_host; multi_host=$value
+case "$multi_host" in none|builder|tester|both) ;; *) exit 1 ;; esac
 if IFS= read -r line <&4 || [ -n "$line" ]; then exit 1; fi
 exec 4<&-
 printf '%s\n' "$endpoint" | awk -F: '
@@ -237,10 +239,12 @@ job_state() {
     label=org.hgl-ai.v3.$job
     program=$stage/bin/$job
     plist=$daemons/$label.plist
-    role=$seat home=$seat_home path=$git_dir:$PATH cargo= session=
+    role=$seat home=$seat_home path=$git_dir:$PATH cargo= session= held=no
     case "$job" in
         bridge) session='<key>SessionCreate</key><true/>' ;;
         builder|tester)
+            # The initial profile runs these singletons on Linux (#2544).
+            case "$multi_host" in both|"$job") ;; *) held=yes ;; esac
             role=$build home=$build_home
             path=$home/toolchain/bin:$path
             cargo="<key>CARGO_HOME</key><string>$home/cargo</string>" ;;
@@ -263,6 +267,10 @@ job_state() {
         [ "$available" = yes ] || exit 1
         active=yes
     fi
+    if [ "$held" = yes ]; then
+        step="$job requires multi-host support"
+        [ "$active" = no ] && [ "$target" != "$job" ] || exit 1
+    fi
 }
 
 install_job() {
@@ -282,6 +290,8 @@ install_job() {
     fi
     if [ "$active" = yes ]; then
         echo "unchanged $job loaded"
+    elif [ "$held" = yes ]; then
+        echo "pending $job multi-host support"
     elif [ "$available" = no ]; then
         echo "pending $job program"
     elif [ "$target" = "$job" ]; then
@@ -312,3 +322,4 @@ for job in $jobs; do
     job_state
     install_job
 done
+echo 'pending automatic rolls require a native deploy helper'

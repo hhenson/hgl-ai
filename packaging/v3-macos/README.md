@@ -34,6 +34,7 @@ build_home=<absolute home>
 git_dir=<directory containing git>
 min_free_kib=<positive storage budget>
 endpoint=nats://<DNS name>:<port>
+multi_host=none
 ```
 
 With `script` set to the absolute staged script path, run on the target over SSH.
@@ -57,13 +58,24 @@ Stage each reviewed standalone executable or fixed launcher at
 user for bridge/deploy or build user for builder/tester. Use `HOME` with
 `work/`, `logs/`, `cache/`, `credentials/` and seat `logins/`. The build
 pair gets the offline toolchain first on PATH and `CARGO_HOME=$HOME/cargo`.
-Read `HGL_V3_ENDPOINT` and fresh role-private configuration. Keep credentials
-out of plists, arguments and logs. Finish vendor sign-in separately (#2412).
+Use the single Linux client endpoint from #2675 comment 96071 through
+`HGL_V3_ENDPOINT`. Supply fresh 0600 kit credentials privately. Keep admin,
+operator and signing keys off this host. Finish vendor sign-in separately
+(#2412).
 
-After configuration, run `sudo -n "$script" start bridge </dev/null` and repeat
-for each ready job using `builder`, `tester` or `deploy`. Recheck with
-`verify`. Loaded means registered with launchd. Check service health separately.
-Rerunning start leaves a loaded job alone.
+- After configuring the host-specific bridge identity, run
+  `sudo -n "$script" start bridge </dev/null`.
+- For #2668 leave `multi_host=none`. Only Linux runs builder and tester.
+  Do not issue Mac build or test credentials yet. After each unit supports
+  multi-host routing (#2544 follow-ups), stage its reviewed configuration,
+  set the protected field to `builder`, `tester` or `both` as appropriate
+  and run the same start command for each released job.
+- Use `start deploy` for the deploy **agent** with its own deploy key.
+  Automatic rolls are pending #2667 and a native Mac helper. The Linux
+  helper does not apply. This script grants no sudo access.
+
+Recheck with `verify`. Loaded means registered with launchd. Check service
+health separately. Rerunning start leaves a loaded job alone.
 
 ## Provenance and test
 

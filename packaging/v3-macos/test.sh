@@ -30,7 +30,7 @@ grep -F "PATH=$fixture/commands:" "$runner" >/dev/null
 
 printf '%s\n' host=fixture seat=_v3seat seat_uid=471 seat_home="$parent/a" \
     build=_v3build build_uid=472 build_home="$parent/b" git_dir="$stage/tools" \
-    min_free_kib=500 endpoint=nats://private.invalid:1234 > "$stage/profile"
+    min_free_kib=500 endpoint=nats://private.invalid:1234 multi_host=none > "$stage/profile"
 cp "$stage/profile" "$state/profile"
 echo 0 > "$state/root"
 echo 472 > "$state/build-owner"
@@ -59,7 +59,7 @@ out=$fixture/result
 fail() { echo "FAIL $case_name" >&2; cat "$out" >&2; exit 1; }
 run() {
     rc=0
-    /usr/bin/env -i /bin/sh "$runner" "$@" <&- >"$out" 2>&1 || rc=$?
+    "$runner" "$@" <&- >"$out" 2>&1 || rc=$?
     [ ! -e "$state/forbidden" ] || fail
     if grep -Eq 'private.invalid|_v3|credential-value|/Library/' "$out"; then fail; fi
 }
@@ -121,12 +121,14 @@ reject interrupted apply
 rm "$state/interrupt.$label.tester"
 pass apply
 grep -q 'changed tester definition' "$out" || fail
-grep -q 'pending tester program' "$out" || fail
+grep -q 'pending tester multi-host support' "$out" || fail
+grep -q 'pending bridge program' "$out" || fail
+grep -q 'pending automatic rolls' "$out" || fail
 [ -d "$parent/a/logins" ] && [ -d "$parent/b/credentials" ] || fail
 pass apply
 if grep -q '^changed' "$out"; then fail; fi
 pass verify
-reject missing start builder
+reject missing start bridge
 [ "$(wc -l < "$state/writes")" -eq 5 ] || fail
 for job in bridge builder tester deploy; do
     plist=$daemons/$label.$job.plist
@@ -136,6 +138,13 @@ for job in bridge builder tester deploy; do
     [ "$(stat -f %Lp "$plist")" = 600 ] || fail
     install -m 755 doubles.sh "$stage/bin/$job"
 done
+pass apply
+reject singleton start builder
+reject singleton start tester
+sed 's/multi_host=none/multi_host=builder/' "$state/profile" > "$stage/profile"
+reject singleton start tester
+[ "$(wc -l < "$state/writes")" -eq 5 ] || fail
+sed 's/multi_host=none/multi_host=both/' "$state/profile" > "$stage/profile"
 touch "$state/refuse"
 reject refused start bridge
 rm "$state/refuse"
