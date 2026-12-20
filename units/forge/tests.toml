@@ -1,0 +1,15 @@
+repo = "hgl-ai"
+unit = "forge"
+
+[[step]]
+name = "unit"
+run = "tests/hgl_ai_forge --format=json"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["tool:nats-server", "step:unit"]
+time = "10m"

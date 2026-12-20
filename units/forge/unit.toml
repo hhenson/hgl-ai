@@ -1,0 +1,9 @@
+name = "forge"
+job = "Translates between the hub and the forge."
+platforms = ["linux-x86_64", "linux-arm64"]
+provides = [
+  "evt.forge.issue.v1", "evt.forge.pr.v1", "evt.forge.comment.v1",
+  "evt.forge.review.v1", "override.forge.v1"
+]
+consumes = []
+commands = []

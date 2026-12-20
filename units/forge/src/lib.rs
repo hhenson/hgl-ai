@@ -1,0 +1,233 @@
+//! Forge adaptor. Only the adaptor holds the API token.
+use hgl_ai_kit::hub::is_repo;
+use http::{Reply, Request, Transport};
+use serde_json::Value;
+use std::{collections::BTreeSet, sync::Arc};
+pub mod adaptor;
+mod fact;
+pub mod http;
+mod merge_event;
+mod private_text;
+
+type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Auth(String),
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+    #[error("{what}: {msg}")]
+    Response { what: String, msg: String },
+    #[error("response too large")]
+    ResponseTooLarge,
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::Invalid(msg.into())
+}
+
+const PAGE_LIMIT: usize = 50;
+const MAX_JSON: usize = 8 << 20;
+const MAX_LIST: usize = 64 << 20;
+
+fn resp(what: &str, msg: &str) -> Error {
+    Error::Response {
+        what: what.into(),
+        msg: msg.into(),
+    }
+}
+
+fn not_found(what: &str) -> Error {
+    resp(what, "HTTP 404 not found")
+}
+
+/// A read's status: `Ok(true)` for 200, `Ok(false)` for 404, an error for any other.
+fn read_status(what: &str, reply: &Reply) -> Result<bool> {
+    match reply.status {
+        200 => Ok(true),
+        404 => Ok(false),
+        401 | 403 => Err(Error::Auth(format!(
+            "the forge refused the read credential for {what} (HTTP {})",
+            reply.status
+        ))),
+        429 => Err(Error::RateLimited(format!("forge {what}"))),
+        status => Err(resp(what, &format!("HTTP {status}"))),
+    }
+}
+
+fn sha_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
+    v.pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|s| fact::exact_commit(s))
+}
+
+/// Where Forgejo keeps a pull request's head.
+fn pull_ref(number: u64) -> String {
+    format!("refs/pull/{number}/head")
+}
+
+struct ForgejoForge {
+    owner: String,
+    repo: String,
+    api_base: String,
+    transport: Arc<dyn Transport>,
+    token: String,
+}
+
+impl ForgejoForge {
+    fn full(&self, repo: &str) -> String {
+        format!("{}/{repo}", self.owner)
+    }
+
+    /// `repos/OWNER/REPO` for `repo` under the resolved owner, validated.
+    fn repo_api(&self, repo: &str) -> Result<String> {
+        if !is_repo(repo) || repo != self.repo {
+            return Err(invalid("invalid repository name"));
+        }
+        Ok(format!("repos/{}", self.full(repo)))
+    }
+
+    fn url(&self, relative: &str) -> String {
+        format!("{}/{}", self.api_base, relative.trim_start_matches('/'))
+    }
+
+    /// The `Authorization` header's value for a read.
+    fn read_authorization(&self) -> String {
+        format!("token {}", self.token)
+    }
+
+    /// One authenticated read. `Ok(None)` is HTTP 404; any status but 200 and 404 is an
+    /// error (a partial 206 included). Errors carry no reply body.
+    async fn fetch(
+        &self,
+        url: &str,
+        accept: &str,
+        max: usize,
+        what: &str,
+    ) -> Result<Option<Reply>> {
+        let authorization = self.read_authorization();
+        let reply = self
+            .transport
+            .send(Request::get(url, accept, Some(&authorization), max))
+            .await?;
+        Ok(read_status(what, &reply)?.then_some(reply))
+    }
+
+    async fn get_opt(&self, what: &str, relative: &str, max: usize) -> Result<Option<Value>> {
+        match self
+            .fetch(&self.url(relative), http::JSON, max, what)
+            .await?
+        {
+            None => Ok(None),
+            Some(reply) => serde_json::from_str(&reply.body)
+                .map(Some)
+                .map_err(|_| resp(what, "invalid JSON")),
+        }
+    }
+
+    async fn get(&self, what: &str, relative: &str, max: usize) -> Result<Value> {
+        self.get_opt(what, relative, max)
+            .await?
+            .ok_or_else(|| not_found(what))
+    }
+
+    async fn list(&self, what: &str, relative: &str) -> Result<Vec<Value>> {
+        self.list_opt(what, relative)
+            .await?
+            .ok_or_else(|| not_found(what))
+    }
+
+    /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404.
+    async fn list_opt(&self, what: &str, relative: &str) -> Result<Option<Vec<Value>>> {
+        let sep = if relative.contains('?') { '&' } else { '?' };
+        let first = self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}"));
+        let authorization = self.read_authorization();
+        let mut items = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut total: Option<usize> = None;
+        let mut pages = http::Pages::new(
+            first,
+            http::Paging {
+                what,
+                links: http::Links::Scoped(&self.api_base),
+                max_pages: http::MAX_PAGES,
+                max_total: MAX_LIST,
+                over_cap: None,
+            },
+        );
+        while let Some(url) = pages.next_url()? {
+            let reply = self
+                .transport
+                .send(Request::get(
+                    &url,
+                    http::JSON,
+                    Some(&authorization),
+                    MAX_JSON,
+                ))
+                .await?;
+            if !read_status(what, &reply)? {
+                pages.absent()?;
+                return Ok(None);
+            }
+            pages.receive(&reply)?;
+            let count = reply
+                .header("x-total-count")
+                .and_then(|t| t.trim().parse::<usize>().ok())
+                .ok_or_else(|| resp(what, "no X-Total-Count; the list cannot be shown complete"))?;
+            if total.replace(count).is_some_and(|prev| prev != count) {
+                return Err(resp(what, "X-Total-Count changed between pages"));
+            }
+            let page = match serde_json::from_str::<Value>(&reply.body) {
+                Ok(Value::Array(page)) => page,
+                // An empty list some endpoints (an issue's timeline) give as `null`.
+                Ok(Value::Null) if count == 0 => Vec::new(),
+                _ => return Err(resp(what, "page is not a JSON array")),
+            };
+            if page.is_empty() && items.len() < count {
+                return Err(resp(what, "empty page before the list was complete"));
+            }
+            for item in page {
+                if let Some(id) = item.get("id").and_then(Value::as_u64)
+                    && !ids.insert(id)
+                {
+                    return Err(resp(what, "an item repeats across pages"));
+                }
+                items.push(item);
+            }
+            if items.len() > count {
+                return Err(resp(what, "more items than X-Total-Count"));
+            }
+            pages.advance(&reply, http::Flow::Follow)?;
+        }
+        if Some(items.len()) != total {
+            return Err(resp(
+                what,
+                "incomplete list (fewer items than X-Total-Count)",
+            ));
+        }
+        Ok(Some(items))
+    }
+
+    async fn pr_value(&self, repo: &str, number: u64, max: usize) -> Result<Value> {
+        let api = self.repo_api(repo)?;
+        self.get("pull request", &format!("{api}/pulls/{number}"), max)
+            .await
+    }
+}
+
+#[cfg(test)]
+fn provider(script: Arc<http::scripted::Scripted>) -> ForgejoForge {
+    ForgejoForge {
+        owner: "Owner".into(),
+        repo: "alpha".into(),
+        api_base: script.base().into(),
+        transport: script,
+        token: "fixture-token".into(),
+    }
+}
