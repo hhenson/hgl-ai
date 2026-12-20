@@ -23,6 +23,7 @@ use std::{
 };
 mod admin;
 pub use admin::Admin;
+mod inventory;
 mod landing;
 mod owner;
 mod progress;
@@ -398,7 +399,7 @@ impl Worker {
         {
             r["fingerprint"] = proof["fingerprint"].clone();
             r["work_key"] = proof["work_key"].clone();
-            return Self::complete(h.as_ref(), d, summary, cancel).await;
+            return self.complete(h.as_ref(), d, summary, cancel).await;
         }
         if r["purpose"] == "gate" {
             r["gate_place"] = records(h.as_ref())
@@ -495,9 +496,15 @@ impl Worker {
             self.free(&tree_key, id).await?;
         }
         r.as_object_mut().unwrap().remove("taking_tree");
-        Self::complete(h.as_ref(), d, summary, cancel).await
+        self.complete(h.as_ref(), d, summary, cancel).await
     }
-    async fn complete(h: &dyn Hub, mut d: Doc, summary: Summary, cancel: &Cancel) -> Result<()> {
+    async fn complete(
+        &self,
+        h: &dyn Hub,
+        mut d: Doc,
+        summary: Summary,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let r = &mut d.value;
         let mut portable = crate::summary::bounded(&summary);
         portable.started_at = field(r, "started_at")?.to_owned();
@@ -509,6 +516,9 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         if cancel.is_cancelled() {
             return finish(h, d, Some("ended")).await;
+        }
+        if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
+            r["package_present"] = self.has_package(work(r)).into();
         }
         if r["status"] == "pass"
             && let Some(t) = request::handoff(asked_body(&r["asked"]))
@@ -545,6 +555,9 @@ impl Worker {
         }
     }
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {
+        if h.host().is_some() {
+            self.share_placements(h.as_ref(), None).await?;
+        }
         for name in h.doc_keys(PREFIX).await? {
             let Some(d) = h.doc_get(&name).await? else {
                 continue;
@@ -553,6 +566,10 @@ impl Worker {
                 continue;
             }
             let id = field(&d.value, "id")?;
+            if h.host().is_some() && d.value["status"] == "pass" && d.value["purpose"] == "artifact"
+            {
+                self.refresh_presence(h.as_ref(), id).await?;
+            }
             if let Some(next) = d.value["replaced"]["by"].as_str()
                 && h.doc_get(&key(next)).await?.is_none()
             {
@@ -795,6 +812,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "published",
         "artifact_source",
+        "package_present",
         "landing",
         "fingerprint",
         "replaced",
@@ -1243,6 +1261,9 @@ impl Worker {
                 let name = unit.clone();
                 let _guard = self.main_tree.acquire().await?;
                 tokio::task::spawn_blocking(move || admin.refresh(&name)).await??;
+                if h.host().is_some() {
+                    self.share_placements(h.as_ref(), Some(&unit)).await?;
+                }
                 change.after = Some(json!({"unit":unit}));
             }
             way => {

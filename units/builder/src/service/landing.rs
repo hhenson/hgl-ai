@@ -48,9 +48,9 @@ impl Worker {
         self.submit_owned(h, &name, &asked, issue).await
     }
 
-    // The election is revisable until the conditional build create.
-    // Only its winner dispatches. If a concurrent election crossed that
-    // create, repair the claim from the immutable owner in the build.
+    // Commit the entire queue entry (or terminal result) on the same
+    // revision as the election. The build key is an idempotent projection
+    // of that decision, including after a crash between the two writes.
     async fn submit_owned(&self, h: Bus, name: &str, asked: &Value, issue: u64) -> Result<()> {
         let body = asked_body(asked);
         let id = field(body, "id")?;
@@ -66,15 +66,17 @@ impl Worker {
                     d.value["asked"] == *asked && d.value["landing"] == issue,
                     "artifact id already taken"
                 );
-                if d.value["host"] != claim.value["host"] {
-                    claim.value["host"] = d.value["host"].clone();
-                    claim.value["unsupported"] = (d.value["not_run_cause"] == "no-builder").into();
-                    match h.doc_update(name, claim.value, claim.revision).await {
-                        Ok(_) => {}
-                        Err(HubError::Conflict { .. }) => continue,
-                        Err(e) => return Err(e.into()),
-                    }
+                if d.value["host"] != claim.value["host"]
+                    && h.doc_get(name)
+                        .await?
+                        .is_some_and(|current| current.revision != claim.revision)
+                {
+                    continue;
                 }
+                ensure!(
+                    d.value["host"] == claim.value["host"],
+                    "wrong artifact owner"
+                );
                 if d.value["host"] == *here
                     && d.value["not_run_cause"] == "no-builder"
                     && d.value["published"] != true
@@ -85,6 +87,24 @@ impl Worker {
                 return Ok(());
             }
             let owner = field(&claim.value, "host")?;
+            if let Some(submission) = claim.value.get("submission") {
+                if owner != here {
+                    return Ok(());
+                }
+                match h.doc_create(&key(id), submission.clone()).await {
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => {
+                        self.retry_claim(name);
+                        return Err(e.into());
+                    }
+                    Ok(_) if submission["not_run_cause"] == "no-builder" => {
+                        publish(h.as_ref(), submission).await?;
+                        self.artifact_ended(h.as_ref(), id).await?;
+                    }
+                    Ok(_) => self.dispatch(h, id.into()),
+                }
+                return Ok(());
+            }
             if claim.value["unsupported"] != true
                 && self
                     .select(h.as_ref(), body, None, Some(owner))
@@ -117,16 +137,11 @@ impl Worker {
             if unavailable {
                 unsupported(h.as_ref(), &mut r);
             }
-            match h.doc_create(&key(id), r.clone()).await {
-                Err(HubError::Conflict { .. }) => continue,
+            claim.value["submission"] = r;
+            match h.doc_update(name, claim.value, claim.revision).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
-                Ok(_) if unavailable => {
-                    publish(h.as_ref(), &r).await?;
-                    self.artifact_ended(h.as_ref(), id).await?;
-                }
-                Ok(_) => self.dispatch(h, id.into()),
             }
-            return Ok(());
         }
     }
 
@@ -206,8 +221,11 @@ impl Worker {
         let build = get(h, id).await?;
         if let Some(issue) = build.value["landing"].as_u64() {
             let repo = field(&build.value, "repo")?;
-            if h.host().is_some() {
-                owner::replace(h, WAKE, json!({"repo":repo, "issue":issue})).await?;
+            if h.host().is_some()
+                && let Err(error) =
+                    owner::replace(h, WAKE, json!({"repo":repo, "issue":issue})).await
+            {
+                tracing::warn!(%error, "completion wake failed, pending joins will retry");
             }
             let _lock = self.cleanup.lock().await;
             self.attempt_remove(h, &landing(h, repo, issue)).await;
@@ -260,6 +278,7 @@ impl Worker {
                 .doc_get(&key(id.as_str().context("bad artifact id")?))
                 .await?
             else {
+                self.retry_landing.notify_one();
                 return Ok(());
             };
             if h.host().is_some() {
@@ -280,6 +299,8 @@ impl Worker {
                     r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
                 })
             {
+                // The result may be saved even if its wake never arrives.
+                self.retry_landing.notify_one();
                 return Ok(());
             }
         }

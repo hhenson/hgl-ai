@@ -43,6 +43,9 @@ pub struct Settings {
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub git_urls: BTreeMap<String, String>,
+    // Optional read-only Git object stores on the executor, by repository.
+    #[serde(default)]
+    pub placement_sources: BTreeMap<String, String>,
     #[serde(default)]
     pub remote: Option<Remote>,
     #[serde(default)]
@@ -112,6 +115,13 @@ fn clean(p: &Path) -> bool {
             )
         })
 }
+pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static str> {
+    let main = matches!(purpose, "artifact" | "release");
+    ["change", "contracts", "units", "literals"]
+        .into_iter()
+        .filter(move |check| !main || *check != "change")
+}
+
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
@@ -722,10 +732,7 @@ impl Lane {
         if repo == "hgl-ai" {
             let checks = self.exec.step_dialect().quote(self.checks()?);
             let mut steps = Vec::new();
-            for check in ["change", "contracts", "units", "literals"] {
-                if check == "change" && matches!(purpose, "artifact" | "release") {
-                    continue;
-                }
+            for check in generated_checks(purpose) {
                 let base = if matches!(check, "change" | "contracts") {
                     format!(" --base {main}")
                 } else {
@@ -921,6 +928,24 @@ impl Lane {
         self.free_owned(&id)?;
         build
     }
+    pub(crate) fn package_versions(&self, src: &str, rev: &str) -> Result<Value> {
+        crate::check_head(rev)?;
+        let list: Value = toml::from_str(
+            &self.git(src, &["show", &format!("{rev}:units/release/release.toml")])?,
+        )?;
+        let mut versions = json!({});
+        for os in ["linux", "macos"] {
+            for arch in ["x86_64", "aarch64"] {
+                let mut inputs = json!({});
+                for unit in crate::service::release_units(&list, os, arch)? {
+                    inputs[unit] = self.version_at(src, &format!("units/{unit}"), rev)?.into();
+                }
+                versions[format!("{os}-{arch}")] = inputs;
+            }
+        }
+        Ok(versions)
+    }
+
     fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let object = self.git(
@@ -942,20 +967,7 @@ impl Lane {
             let placement = self.cfg.root.join("placement");
             crate::check_head(rev)?;
             if unit == "release" {
-                let list: Value = toml::from_str(
-                    &self.git(src, &["show", &format!("{rev}:units/release/release.toml")])?,
-                )?;
-                let mut versions = json!({});
-                for os in ["linux", "macos"] {
-                    for arch in ["x86_64", "aarch64"] {
-                        let mut inputs = json!({});
-                        for unit in crate::service::release_units(&list, os, arch)? {
-                            inputs[unit] =
-                                self.version_at(src, &format!("units/{unit}"), rev)?.into();
-                        }
-                        versions[format!("{os}-{arch}")] = inputs;
-                    }
-                }
+                let versions = self.package_versions(src, rev)?;
                 self.install(
                     &placement.join(rev),
                     "packages.json",

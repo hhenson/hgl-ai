@@ -14,6 +14,8 @@ pub struct Plan {
     pub measurement: bool,
     pub arch: Option<String>,
     pub without: Option<String>,
+    /// The lane prepends these SDK-free checks to an applicable unit plan.
+    pub generated_checks: bool,
 }
 pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
     b.provisions.contains("hgraph-sdks")
@@ -92,12 +94,12 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         return false;
     };
     let trigger = job.trigger.clone();
+    let mut any = job.generated_checks && steps.iter().any(|s| s.on_arch(b.arch.as_deref()));
     let steps = steps
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
         .collect();
     let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
-    let mut any = false;
     for (step, selected) in plan {
         if selected.is_skipped() {
             continue;

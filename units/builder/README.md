@@ -53,23 +53,31 @@ Keep each service root outside checkouts. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
 Run `recipe activate UNIT --host HOST` on behalf of each instance to
 refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.
-Activate `release` on all instances at the release commit to index the
-exact unit versions in `packages.json`. A release needs its packages
-together on one host. Without that index, placement prefers complete
-artifacts for the requested head, then earlier versions. The lane
-verifies the actual versions and local directories at checkout.
+Activation and startup share commit-specific snapshots on the hub.
+Ready uses the installed main recipe. A request that names a recipe
+commit uses only data for that commit. The lane verifies the checkout.
 
-Ready uses the installed main recipe. For requests that name a recipe
-commit, an older copy guides placement but cannot rule out new steps
-or platforms. The lane always reads the recipe at the required commit.
+For pre-activation lookups, set `[builder.placement_sources]` entries
+by repository to existing, up-to-date Git object stores on each
+executor. Use full repositories with the required commits and history.
+Placement reads them without making a tree or fetching. Without an
+exact recipe, the lane resolves candidate steps and SDKs at checkout.
+
+A release needs an exact package list from the configured Git source
+or from `recipe activate release --host HOST` at the release commit.
+Activation saves the required versions in `packages.json`. Placement
+requires all inputs on one host. Owners record directory presence at
+completion and startup. The destination rechecks local directories
+before admission and verifies versions and files at checkout.
 
 The kit forwards a shared request once. Saved work owns reads and
 retries. A worker defaults to its own installed builder, a tree pins its
 host and a custom build follows the named artifact. Each landed platform
-has one hub claim. A revision check allows reassignment until the first
-build record fixes the execution host. Each host waits for all platforms
-before removing its own task place. A completion wakes all pending
-cleanups. The builder retries temporary refusals after 30 seconds.
+has one hub claim. Its revision fences reassignment, submission and
+terminal settlement. The committed claim can restore a missing build
+record on restart. Each host waits for all platforms before removing
+its own task place. Completion wakes pending cleanups. A pending join
+also retries after 30 seconds if a wake fails or tree removal is busy.
 
 ## Compiler cache
 

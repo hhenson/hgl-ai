@@ -16,6 +16,14 @@ pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
 }
 
 impl Worker {
+    pub(super) async fn retry_due(&self, h: &dyn Hub) {
+        self.retry_landing.notified().await;
+        let clock = h.clock();
+        clock
+            .until(clock.now() + chrono::Duration::seconds(30))
+            .await;
+    }
+
     pub async fn shutdown_remote(&self) {
         self.lane.disconnect().await;
     }
@@ -73,11 +81,7 @@ impl Worker {
                 loop {
                     tokio::select! {
                         change = artifacts.next() => { change.context("lost artifact watch")??; }
-                        _ = async {
-                            worker.retry_landing.notified().await;
-                            let clock = h.clock();
-                            clock.until(clock.now() + chrono::Duration::seconds(30)).await;
-                        } => {}
+                        _ = worker.retry_due(h.as_ref()) => {}
                     }
                     // KV watches can coalesce updates. Each is a hint to
                     // reconcile all pending joins, including other tasks.

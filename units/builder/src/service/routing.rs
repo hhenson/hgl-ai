@@ -2,7 +2,6 @@
 //! destination only eligibility matters, even if the load has changed.
 use super::*;
 use crate::{
-    Recipe,
     lane::Peer,
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
@@ -47,49 +46,6 @@ impl Worker {
             }))?);
         }
         Ok(builders)
-    }
-
-    // A placement recipe is a hint only. The lane still proves the tree
-    // and resolves the exact recipe from the checked commit.
-    fn plan(&self, b: &Value, without: Option<&str>) -> Result<(Option<Recipe>, bool, sdk::Plan)> {
-        let unit = field(b, "unit")?;
-        ensure!(crate::recipe::name_ok(unit), "bad unit");
-        let dir = self.lane.cfg.root.join("placement");
-        let rev = match b["purpose"].as_str() {
-            Some("gate") => b["base"].as_str(),
-            Some("iterate" | "custom" | "artifact" | "release") => b["head"].as_str(),
-            _ => None,
-        };
-        let mut bound = false;
-        let mut path = dir.join(unit);
-        if let Some(rev) = rev {
-            crate::check_head(rev)?;
-            let exact = dir.join(rev).join(unit);
-            if exact.is_file() {
-                path = exact;
-                bound = true;
-            }
-        }
-        let recipe = match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let recipe = Recipe::parse(&text)?;
-                ensure!(
-                    recipe.unit.as_deref() == Some(unit) && b["repo"] == recipe.repo,
-                    "wrong placement recipe"
-                );
-                Some(recipe)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && rev.is_some() => None,
-            Err(e) => return Err(e).context("missing installed placement recipe"),
-        };
-        let job = sdk::Plan {
-            trigger: request::trigger(b),
-            steps: serde_json::from_value(b["steps"].clone())?,
-            measurement: b["measurement"] == true,
-            arch: b["arch"].as_str().map(String::from),
-            without: without.map(String::from),
-        };
-        Ok((recipe, bound || rev.is_none(), job))
     }
 
     pub(super) async fn select(
@@ -160,11 +116,19 @@ impl Worker {
         if rows.is_empty() {
             return Ok(None);
         }
-        let (recipe, bound, mut plan) = self.plan(b, without)?;
-        // A different commit may add a step/platform or drop an SDK.
-        // Use hints to rank candidates, never as proof no host exists.
-        let recipe =
-            recipe.filter(|recipe| bound || rows.iter().any(|r| sdk::can_serve(recipe, &plan, r)));
+        let (recipe, packages) = self.placement_data(h, b).await?;
+        let trigger = request::trigger(b);
+        let mut plan = sdk::Plan {
+            generated_checks: b["repo"] == "hgl-ai"
+                && trigger != crate::build::Trigger::Manual
+                && crate::lane::generated_checks(field(b, "purpose")?)
+                    .any(|check| without != Some(format!("checks-{check}").as_str())),
+            trigger,
+            steps: serde_json::from_value(b["steps"].clone())?,
+            measurement: b["measurement"] == true,
+            arch: b["arch"].as_str().map(String::from),
+            without: without.map(String::from),
+        };
         if let Some(recipe) = &recipe {
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
@@ -176,7 +140,7 @@ impl Worker {
         if rows.len() > 1 || b["unit"] == "release" {
             let saved = records(h).await?;
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
-                self.prefer_packages(b, &mut rows, &saved)?;
+                self.prefer_packages(b, &mut rows, &saved, &packages)?;
             }
             for r in saved {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
@@ -233,30 +197,21 @@ impl Worker {
         b: &Value,
         rows: &mut Vec<BuilderRecord>,
         saved: &[Value],
+        packages: &Value,
     ) -> Result<()> {
         let head = field(b, "head")?;
-        crate::check_head(head)?;
-        let path = self
-            .lane
-            .cfg
-            .root
-            .join("placement")
-            .join(head)
-            .join("packages.json");
-        let packages: Value = match std::fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
-            Err(e) => return Err(e.into()),
-        };
-        // Keep packages together on each platform. With an activated
-        // release manifest, require every exact input for a release.
-        // Otherwise prefer complete artifacts at this head, then those
-        // from earlier landings (unchanged units keep their version).
+        // Keep artifacts together, but never guess a release's inputs
+        // from unrelated builds or their relative age.
+        let release = b["unit"] == "release";
         let mut scores = HashMap::new();
         for row in rows.iter() {
             let os = row.platform.as_str();
             let arch = row.arch.as_deref().context("missing arch")?;
             let required = packages[format!("{os}-{arch}")].as_object();
+            ensure!(
+                !release || required.is_some(),
+                "missing release inputs for {head}, activate release or configure placement_sources"
+            );
             let mut current = BTreeSet::new();
             let mut available = BTreeSet::new();
             for v in saved {
@@ -268,12 +223,17 @@ impl Worker {
                 }
                 if required.is_none_or(|m| m.get(unit) == Some(&v["version"]))
                     && package_available(saved, v, b, &row.label, os, arch)
+                    && (if row.label == self.lane.cfg.host {
+                        self.has_package(work(v))
+                    } else {
+                        v["package_present"] == true
+                    })
                 {
                     available.insert(unit);
                     if v["head"] == head {
                         current.insert(unit);
                     }
-                } else if b["unit"] != "release"
+                } else if !release
                     && v["purpose"] == "artifact"
                     && pending(v)
                     && v["repo"] == b["repo"]
@@ -286,10 +246,13 @@ impl Worker {
                     current.insert(unit);
                 }
             }
-            if b["unit"] == "release" && required.is_some_and(|m| available.len() != m.len()) {
+            if release {
+                if required.is_some_and(|m| available.len() == m.len()) {
+                    scores.insert(row.label.clone(), (0, 0));
+                }
                 continue;
             }
-            if b["unit"] != "release" && required.is_none() {
+            if required.is_none() {
                 // Unrelated historical artifacts must not override the load policy.
                 available.clear();
             }

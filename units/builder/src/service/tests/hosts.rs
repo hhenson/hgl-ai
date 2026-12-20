@@ -4,6 +4,7 @@ use crate::{build::Platform, exec::local::Local};
 use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
+mod election;
 #[path = "../../../tests/support/examples.rs"]
 mod examples;
 
@@ -447,8 +448,9 @@ async fn competing_consumers_restart_after_election_before_any_queue_write() {
                 .iter()
                 .filter(|d| d.name == format!("doc.builder.artifact-owner.{id}"))
                 .collect();
-            assert_eq!(claims.len(), 1);
-            assert!(claims[0].revision.0 < builds[0].revision.0);
+            assert_eq!(claims.len(), 2);
+            assert_eq!(claims[1].value["submission"], builds[0].value);
+            assert!(claims[1].revision.0 < builds[0].revision.0);
         }
         for worker in [&mac.worker, &restarted] {
             worker.quiesce();
@@ -623,10 +625,9 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
     input["version"] = "b".repeat(40).into();
     input["head"] = b["head"].clone();
     h.doc_create(&key(FIRST), input.clone()).await.unwrap();
-    assert_eq!(
-        pair.select(h, &b, None, None).await.unwrap().as_deref(),
-        Some(LINUX)
-    );
+    assert!(pair.select(h, &b, None, None).await.is_err());
+    fs::create_dir_all(linux.worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+    linux.worker.refresh_presence(h, FIRST).await.unwrap();
     let exact = dir.join("a".repeat(40));
     fs::create_dir(&exact).unwrap();
     fs::write(
@@ -736,7 +737,13 @@ mod execution {
         linux.control("draining").await;
         linux.checkout(repo.path(), false);
         other.checkout(repo.path(), false);
-        let pair = second_linux(&other, &linux).await;
+        let mut cfg = other.worker.lane.cfg.clone();
+        cfg.placement_sources
+            .insert("demo".into(), repo.path().to_str().unwrap().into());
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.arch = "x86_64".into();
+        lane.exec = linux.worker.lane.exec.clone();
+        let pair = Worker::new(lane);
         let mut input = record(FIRST, "pass");
         input["purpose"] = "artifact".into();
         input["version"] = version.into();
@@ -746,13 +753,19 @@ mod execution {
             .await
             .unwrap();
         fs::create_dir_all(linux.worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+        linux
+            .worker
+            .refresh_presence(linux.h.as_ref(), FIRST)
+            .await
+            .unwrap();
         input["id"] = THIRD.into();
         input["host"] = MAC.into();
-        input["version"] = "e".repeat(40).into();
-        other.h.doc_create(&key(THIRD), input).await.unwrap();
-        for worker in [&pair, &linux.worker] {
-            worker.lane.refresh_recipe("release").unwrap();
-        }
+        input["head"] = head.clone().into();
+        let mut unrelated = input.clone();
+        unrelated["unit"] = "unrelated".into();
+        let local = pair.lane.cfg.root.join("artifacts").join(THIRD);
+        fs::create_dir_all(&local).unwrap();
+        other.h.doc_create(&key(THIRD), unrelated).await.unwrap();
         let b = json!({"repo":"demo","unit":"release","id":SECOND,"head":head,
              "purpose":"release","platform":"linux","arch":"x86_64"});
         assert_eq!(
@@ -762,7 +775,27 @@ mod execution {
                 .as_deref(),
             Some(LINUX)
         );
+        // A passing row, even one that once had files, cannot stand in for the directory.
+        input["package_present"] = true.into();
+        owner::replace(other.h.as_ref(), &key(THIRD), input)
+            .await
+            .unwrap();
+        fs::remove_dir(&local).unwrap();
+        for worker in [&pair, &linux.worker] {
+            worker.lane.refresh_recipe("release").unwrap();
+        }
+        assert_eq!(
+            pair.select(other.h.as_ref(), &b, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(LINUX)
+        );
         let h = linux.h.as_ref();
+        pair.refresh_presence(other.h.as_ref(), THIRD)
+            .await
+            .unwrap();
+        assert_eq!(get(h, THIRD).await.unwrap().value["package_present"], false);
         let r = linux
             .worker
             .initial(h, SECOND, json!({"request":{"body":b}}));
@@ -774,6 +807,53 @@ mod execution {
         let job = linux.worker.prepare(h, &r).await.unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
         linux.worker.free(&job.tree_key, SECOND).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_completion_wake_needs_no_other_event_or_restart() {
+        let repo = tempfile::tempdir().unwrap();
+        origin(repo.path());
+        let (memory, clock) = fleet();
+        let peer = Site::new(&memory, MAC).await;
+        let worker = Site::new(&memory, LINUX).await;
+        peer.checkout(repo.path(), false);
+        let h = peer.h.as_ref();
+        let mut r = record(FIRST, "running");
+        r["landing"] = 12.into();
+        r["asked"] = json!({"event":{"body":{"id":FIRST}}});
+        worker
+            .h
+            .doc_create(
+                &format!("doc.builder.artifact-owner.{FIRST}"),
+                json!({"host":LINUX,"landing":12,"asked":r["asked"]}),
+            )
+            .await
+            .unwrap();
+        let rev = worker.h.doc_create(&key(FIRST), r.clone()).await.unwrap();
+        peer.worker
+            .record_landing(h, "demo", 12, json!({"ended":true,"builds":[FIRST]}))
+            .await
+            .unwrap();
+        let retry = peer.worker.retry_due(h);
+        tokio::pin!(retry);
+        assert!(retry.as_mut().now_or_never().is_none());
+        r["status"] = "pass".into();
+        r["published"] = true.into();
+        worker.h.doc_update(&key(FIRST), r, rev).await.unwrap();
+        memory.cut(landing::WAKE, 0);
+        worker
+            .worker
+            .artifact_ended(worker.h.as_ref(), FIRST)
+            .await
+            .unwrap();
+        assert!(h.doc_get(landing::WAKE).await.unwrap().is_none());
+        clock.advance(chrono::Duration::seconds(30));
+        assert!(retry.as_mut().now_or_never().is_some());
+        peer.worker.resume_landings(h).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(peer.root.path().join("removed")).unwrap(),
+            "host-b=demo=12\n"
+        );
     }
 
     #[tokio::test]
