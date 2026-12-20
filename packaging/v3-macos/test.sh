@@ -5,7 +5,12 @@ cd "$(dirname "$0")"
 /bin/sh -n bootstrap.sh
 /bin/sh -n doubles.sh
 fixture=$(mktemp -d "${TMPDIR:?}/bootstrap.XXXXXXXX")
-trap 'rm -rf "$fixture"' EXIT
+cleanup() {
+    # The intermediate Git directory is deliberately read-only in one test.
+    if [ -d "$fixture/Library/versions" ]; then chmod u+w "$fixture/Library/versions"; fi
+    rm -rf "$fixture"
+}
+trap cleanup EXIT
 fixture=$(cd "$fixture" && pwd -P)
 library=$fixture/Library
 daemons=$library/LaunchDaemons
@@ -22,8 +27,8 @@ done
 # in the actual installer. Include the whole mock Library in ancestor checks.
 sed -e "s|^library=/Library$|library=$library|" \
     -e "s|^export PATH=|export PATH=$fixture/commands:|" \
-    -e "s|/bin/test ! -w|$fixture/commands/access ! -w|" \
-    -e "s|while \[ -n \"\$entry\" \]|while [ \"\$entry\" != \"$fixture\" ]|" \
+    -e "s|/bin/test |$fixture/commands/access |" \
+    -e "s|^        root=/$|        root=$fixture/|" \
     -e "s|while \[ -n \"\$dir\" \]|while [ \"\$dir\" != \"$fixture\" ]|" \
     bootstrap.sh > "$runner"
 chmod 755 "$runner"
@@ -61,9 +66,19 @@ for file in "$parent/b/toolchain/bin/cargo" "$parent/b/toolchain/bin/rustc"; do
     chmod 755 "$file"
     owner "$file" 472
 done
-# An admin-managed Git symlink to a hardlinked executable. Never run it.
+# An admin-managed Git symlink to a hardlinked executable. Only the roles
+# may probe it, and output from the probe must not reach the transcript.
 mkdir "$library/package"
-printf '#!/bin/sh\ntouch "%s/forbidden"\n' "$state" > "$library/package/git"
+printf '%s\n' '#!/bin/sh' "state=$state" '
+uid=$(id -u)
+case "$uid:$*" in
+    471:--version|472:--version) ;;
+    *) touch "$state/forbidden"; exit 1 ;;
+esac
+echo "$uid" >> "$state/git-probes"
+echo credential-value
+echo credential-value >&2
+[ ! -e "$state/git-error.$uid" ]' > "$library/package/git"
 chmod 755 "$library/package/git"
 ln "$library/package/git" "$library/package/git-link"
 ln -s "$library/package/git" "$stage/tools/git"
@@ -101,6 +116,7 @@ pass() {
 }
 
 pass plan
+[ "$(cat "$state/git-probes")" = "$(printf "471\n472")" ] || fail
 grep -q 'pending tester definition' "$out" || fail
 [ ! -e "$parent/a/work" ] && [ ! -e "$state/writes" ] || fail
 echo 501 > "$state/root"; before_writes authority; echo 0 > "$state/root"
@@ -135,11 +151,34 @@ owner "$parent/b/toolchain/bin/cargo" 471; before_writes tool-owner; owner "$par
 owner "$parent/b/toolchain" 0; before_writes toolchain-owner; owner "$parent/b/toolchain" 472
 chmod 777 "$library/package"; before_writes writable-git; chmod 775 "$library/package"
 chmod 600 "$library/package/git"; before_writes non-executable-git; chmod 755 "$library/package/git"
+for uid in 471 472; do
+    touch "$state/git-error.$uid"
+    before_writes "git-version-$uid"
+    rm "$state/git-error.$uid"
+done
+cp "$state/git-probes" "$state/probes-before"
+for uid in 471 472; do
+    touch "$state/stat-error.$uid"
+    before_writes "git-stat-$uid"
+    rm "$state/stat-error.$uid"
+done
+owner "$library/package/git" invalid; before_writes git-nonnumeric; owner "$library/package/git" 501
+chmod 700 "$library"; before_writes inaccessible-ancestor; chmod 755 "$library"
+cmp "$state/git-probes" "$state/probes-before" || fail
 rm "$stage/tools/git"
 ln "$library/package/git" "$stage/tools/git"
 pass plan
 rm "$stage/tools/git"
-ln -s "$library/package/git" "$stage/tools/git"
+mkdir -m 755 "$library/versions"
+ln -s ../package "$library/versions/current"
+ln -s "$library/versions/current/git" "$stage/tools/git"
+chmod 777 "$library/versions"; before_writes writable-hop; chmod 555 "$library/versions"
+for uid in 471 472; do
+    owner "$library/versions" "$uid"
+    before_writes "git-hop-owner-$uid"
+done
+owner "$library/versions" 501
+pass plan
 ln -s "$old/data" "$parent/launch-deploy"; before_writes executable; rm "$parent/launch-deploy"
 echo other > "$daemons/$label.deploy.plist"; before_writes occupied; rm "$daemons/$label.deploy.plist"
 touch "$state/unreadable"; before_writes inspection; rm "$state/unreadable"
@@ -177,6 +216,13 @@ pass verify
 cp "$state/loaded.$label.builder" "$state/ours"
 echo other > "$state/loaded.$label.builder"
 reject foreign verify
+mv "$state/ours" "$state/loaded.$label.builder"
+
+# Lose registration after the first inspection, before verify reports it.
+cp "$state/loaded.$label.builder" "$state/ours"
+touch "$state/unload.$label.builder"
+reject lost-registration verify
+grep -q '^failed builder registration' "$out" || fail
 mv "$state/ours" "$state/loaded.$label.builder"
 
 # A disabled override survives loading. Repair just that override on apply.

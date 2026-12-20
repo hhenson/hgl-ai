@@ -41,12 +41,19 @@ case "${0##*/}" in
         if [ "$2" != %u ]; then exec /usr/bin/stat "$@"; fi
         if [ "$3" = /dev/console ]; then echo 501; exit 0; fi
         owner_path "$3"
+        if [ "$3" = "$library/package/git" ] && [ -e "$state/stat-error.${ROLE:-0}" ]; then
+            echo 501
+            exit 1
+        fi
         if [ -f "$owner" ]; then cat "$owner"; else echo 0; fi ;;
     access)
-        [ "$1" = '!' ] && [ "$2" = -w ] || exit 1
         # Neither role is in the package manager group.
-        bits=$(/usr/bin/stat -L -f %Lp "$3")
-        [ "$((0$bits & 002))" = 0 ] ;;
+        bits=$(/usr/bin/stat -L -f %Lp "${3:-$2}")
+        case "$1" in
+            '!') [ "$2" = -w ] && [ "$((0$bits & 002))" = 0 ] ;;
+            -x) [ "$((0$bits & 001))" != 0 ] ;;
+            *) exit 1 ;;
+        esac ;;
     mkdir)
         [ "$1" = -m ] && [ "$2" = 700 ] || exit 1
         /bin/mkdir "$@"
@@ -93,6 +100,9 @@ case "${0##*/}" in
             [ ! -e "$state/unreadable" ] || exit 5
             [ -f "$state/loaded.$key" ] || exit 113
             cat "$state/loaded.$key"
+            if [ -e "$state/unload.$key" ]; then
+                rm "$state/loaded.$key" "$state/unload.$key"
+            fi
             exit 0
         fi
         echo "$1 $key" >> "$state/writes"

@@ -155,6 +155,52 @@ step='build account and home'
 check_account "$build" "$build_uid" "$build_home" "$build_gid"
 echo "unchanged $step"
 
+# Check link parents before following the next link. A final realpath alone
+# loses intermediate directories where one role could redirect the other.
+check_git_path() {
+    step="$1 Git path"
+    sudo -n -H -u "#$2" /usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/sh -efu -c '
+        [ "$(id -u)" = "$1" ] || exit 1
+        root=/
+        base=${root%/}
+        rest=${3#"$root"}/git
+        links=0
+        while [ -n "$rest" ]; do
+            part=${rest%%/*}
+            case "$rest" in */*) rest=${rest#*/} ;; *) rest= ;; esac
+            case "$part" in
+                ""|.) continue ;;
+                ..)
+                    [ "$base" != "${root%/}" ] || exit 1
+                    base=${base%/*}
+                    continue ;;
+            esac
+            entry=$base/$part
+            owner=$(stat -f %u "$entry") || exit 1
+            case "$owner" in ""|*[!0-9]*|0?*|"$1"|"$2") exit 1 ;; esac
+            if [ -L "$entry" ]; then
+                links=$((links + 1))
+                [ "$links" -le 32 ] || exit 1
+                # Preserve trailing newlines so the path grammar rejects them.
+                target=$(readlink -n "$entry" && printf .) || exit 1
+                target=${target%.}
+                case "$target" in ""|*[!a-zA-Z0-9_./@+-]*) exit 1 ;; esac
+                case "$target" in
+                    "$root"*) base=${root%/}; target=${target#"$root"} ;;
+                    /*) exit 1 ;;
+                esac
+                rest=$target${rest:+/$rest}
+                continue
+            fi
+            /bin/test ! -w "$entry"
+            /bin/test -x "$entry"
+            if [ -n "$rest" ]; then [ -d "$entry" ] || exit 1; fi
+            base=$entry
+        done
+        [ -f "$base" ] && [ -r "$base" ] && [ "$base" -ef "$3/git" ] || exit 1
+    ' sh "$2" "$3" "$git_dir"
+}
+
 # Never create or repair anything in a role-writable tree as root. Drop
 # privileges even to inspect children. Only direct children are created.
 directories() {
@@ -164,17 +210,9 @@ directories() {
         [ "$(id -u)" = "$2" ] || exit 1
         cd -P "$3"
         [ "$(pwd -P)" = "$3" ] || exit 1
-        # Git is only on the service PATH. Permit package manager symlinks
-        # and system hardlinks, but neither role may replace the shared tool.
-        [ -f "$5/git" ] && [ -r "$5/git" ] && [ -x "$5/git" ] || exit 1
-        resolved=$(realpath "$5/git")
-        for entry in "$5" "$resolved"; do
-            while [ -n "$entry" ]; do
-                /bin/test ! -w "$entry"
-                [ "$(stat -f %u "$entry")" != "$2" ] || exit 1
-                entry=${entry%/*}
-            done
-        done
+        if [ "$4" = check ]; then
+            HOME="$3" GIT_TERMINAL_PROMPT=0 "$5/git" --version >/dev/null 2>&1 || exit 1
+        fi
         dirs="work logs cache credentials bin"
         if [ "$1" = seat ]; then
             dirs="$dirs logins queue-bridge queue-deploy"
@@ -357,7 +395,11 @@ job_state() {
         active=yes
     fi
     boot_override
-    if [ "$mode" = verify ] && [ "$disabled" = yes ]; then exit 1; fi
+    if [ "$mode" = verify ]; then
+        [ "$disabled" = no ] || exit 1
+        step="$job registration"
+        [ "$available" = yes ] && [ "$installed" = yes ] && [ "$active" = yes ] || exit 1
+    fi
 }
 
 install_job() {
@@ -414,10 +456,10 @@ install_job() {
 registered=
 for job in $jobs; do
     job_state
-    if [ "$active" = yes ]; then registered="$registered $job"
-    elif [ "$mode" = verify ]; then exit 1
-    fi
+    if [ "$active" = yes ]; then registered="$registered $job"; fi
 done
+check_git_path seat "$seat_uid" "$build_uid"
+check_git_path build "$build_uid" "$seat_uid"
 directories seat "$seat_uid" "$seat_home" check
 directories build "$build_uid" "$build_home" check
 directories seat "$seat_uid" "$seat_home" "$mode"

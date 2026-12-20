@@ -7,8 +7,9 @@ role grants. No GUI, broker, vendor login or grant changes required.
    owner directory as `bootstrap.sh` and `profile`. Record both SHA-256 values
    independently. Select an existing complete Git installation accessible
    to both roles, including its HTTPS helpers. Homebrew symlinks and Apple
-   hardlinks are supported. Neither role may write the Git path. Only the
-   service PATH includes it. Keep protected inputs free of symlinks and ACLs.
+   hardlinks are supported. Neither role may own or write any part of the
+   link chain. After both checks each role runs `git --version` offline.
+   Keep protected inputs free of symlinks and ACLs.
 2. As the build user stage the complete native Rust distribution offline in
    `$HOME/toolchain`, including libraries and real executable `bin/cargo` and
    `bin/rustc` (no download shims). Set the toolchain and bin directories to
