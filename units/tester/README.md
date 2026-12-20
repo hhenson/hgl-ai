@@ -25,8 +25,10 @@ Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
 sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
-private result or the gate's proof that it never received permission
-to start. Missing or ambiguous evidence keeps the claim and blocks startup.
+private result when the test may have started. Before authorizing the
+test, the launcher atomically replaces the setup record. A surviving
+setup record proves the test was never authorized, so recovery can
+release the claim once cap exits. Ambiguous records still block startup.
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -39,7 +41,8 @@ and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
 both attempts and a fresh pass for each failed XML case. Matching uses
 suite, class and case names. When these collide, a unique match in the
-same report is required. Separate XML elements retain their own results
+same report is required. Renaming or hard-linking a previous report
+does not make it fresh. Separate XML elements retain their own results
 and byte ranges even when inline reports reuse a case name.
 
 The host keeps the full report inventory and streams individual entries

@@ -1,11 +1,12 @@
 //! Preparation, execution and parsing of an individual recipe step.
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use super::{Options, read_log};
 use crate::build::{FailedAttempt, StepStatus, StepSummary};
-use crate::exec::{Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars};
+use crate::exec::{
+    ArtifactVersions, Cancel, Executor, HostError, StepRun, StepSpec, Workspace, expand_vars,
+};
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 
@@ -157,7 +158,7 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
-        let mut versions = BTreeSet::new();
+        let mut versions = ArtifactVersions::new();
         let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run, 1);
         // An explicit count requests exactly that many executions. Keep
@@ -359,7 +360,7 @@ impl StepContext<'_> {
         spec: &StepSpec,
         mut st: StepSummary,
         cancel: &Cancel,
-        versions: &mut BTreeSet<(PathBuf, String)>,
+        versions: &mut ArtifactVersions,
         r: StepRun,
         attempt: u32,
     ) -> Completion {
@@ -738,9 +739,24 @@ fn colliding_xml_cases_need_a_fresh_pass_in_the_failed_report() {
         let recipe = Recipe::parse(&format!(
             "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
         )).unwrap();
-        for (target, expected) in [
-            ("copy.xml", StepStatus::NotRun),
-            ("b.xml", StepStatus::Pass),
+        for (retry, expected, fresh) in [
+            (
+                r#"echo "$pass" >a.xml; echo "$pass" >copy.xml"#,
+                StepStatus::NotRun,
+                2,
+            ),
+            (
+                r#"echo "$pass" >a.xml; echo "$pass" >b.xml"#,
+                StepStatus::Pass,
+                2,
+            ),
+            ("mv -f a.xml b.xml", StepStatus::NotRun, 0),
+            ("ln -f a.xml b.xml", StepStatus::NotRun, 0),
+            (
+                r#"mv -f a.xml b.xml; echo "$pass" >a.xml"#,
+                StepStatus::NotRun,
+                1,
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let script = format!(
@@ -748,8 +764,7 @@ fn colliding_xml_cases_need_a_fresh_pass_in_the_failed_report() {
 set -eu
 pass='<testsuite name="s"><testcase classname="c" name="x"/></testsuite>'
 if test -f b.xml; then
-  echo "$pass" >a.xml
-  echo "$pass" >{target}
+  {retry}
 else
   echo "<!--initial-->$pass" >a.xml
   echo '<testsuite name="s"><testcase classname="c" name="x"><failure/></testcase></testsuite>' >b.xml
@@ -765,8 +780,8 @@ fi
             );
             assert_eq!(got.exit, Some(0), "{got:?}");
             assert!(got.first_attempt.is_some());
-            assert_eq!(got.artifacts.len(), 2);
-            assert_eq!(got.status, expected, "{got:?}");
+            assert_eq!(got.artifacts.len(), fresh, "{retry}: {got:?}");
+            assert_eq!(got.status, expected, "{retry}: {got:?}");
             assert_eq!(got.flaky, expected == StepStatus::Pass);
         }
     }

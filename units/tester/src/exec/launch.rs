@@ -244,7 +244,7 @@ impl Launcher {
                 continue;
             };
             match &record.container {
-                Container::Gate | Container::Cap { .. } => {
+                Container::Gate | Container::CapSetup | Container::Cap { .. } => {
                     let path = r.records.dir().join(format!("{}.cap", record.nonce));
                     let proven = (|| -> io::Result<bool> {
                         let file = std::fs::File::open(path)?;
@@ -257,6 +257,11 @@ impl Launcher {
                         }
                         // stderr holds this flock from before exec until cap exits.
                         file.lock()?;
+                        if record.container == Container::CapSetup {
+                            // The supervisor exited without authorization to run
+                            // the test. A setup refusal has no cap result line.
+                            return Ok(true);
+                        }
                         if record.container == Container::Gate
                             && file.metadata()?.len() == NO_START.len() as u64
                         {
@@ -549,7 +554,18 @@ impl Launch {
                 drop(reader);
                 child.wait()
             };
-            let status = status?
+            let status = status?;
+            // Retire a reaped setup even if it exited before readiness with
+            // only a diagnostic. A Cap record still requires the drain proof.
+            if self
+                .recorded
+                .as_ref()
+                .is_some_and(|(held, _)| held.record().container == Container::CapSetup)
+                && let Some((held, _)) = self.recorded.take()
+            {
+                held.remove()?;
+            }
+            let status = status
                 .code()
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
             use std::io::Seek;
@@ -559,7 +575,7 @@ impl Launch {
             let missing_launch = self.packed
                 && matches!(&reply, CapReply::Result(out)
                 if !out.stopped && !out.memory_limit && !out.time_limit && out.packed_exit != Some(out.command_status));
-            let complete = matches!(reply, CapReply::Result(_)) || matches!(status, 2 | 126 | 127);
+            let complete = matches!(reply, CapReply::Result(_));
             apply_reply(&mut r, status, reply)?;
             if missing_launch || (r.launched.is_none() && r.error.is_none()) {
                 r.launched = None;
@@ -591,7 +607,7 @@ impl Launch {
         let decision = (|| {
             let leader = if let Some((held, _)) = &mut self.recorded {
                 let leader = leader_token(child.id())?;
-                held.set_container(Container::Gate)?;
+                held.set_container(Container::CapSetup)?;
                 leader
             } else {
                 0
@@ -657,7 +673,10 @@ impl Launch {
             return;
         };
         let record = held.record();
-        if matches!(record.container, Container::Cap { .. } | Container::Gate) {
+        if matches!(
+            record.container,
+            Container::Cap { .. } | Container::CapSetup | Container::Gate
+        ) {
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
@@ -1039,6 +1058,74 @@ mod tests {
 
     #[cfg(feature = "integration")]
     #[test]
+    fn cap_setup_refusal_does_not_fence_the_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        // A regular file is an invalid writable grant. Cap exits 1 before
+        // the inner helper can acknowledge readiness.
+        let invalid = root.join("file");
+        std::fs::write(&invalid, []).unwrap();
+        let run = |grant: &Path| {
+            launcher.start("step", &[grant]).unwrap().run_piped(
+                Command::new("/bin/sh").args(["-c", "exit 0"]),
+                CapSpec::new(1 << 30),
+                &root.join("log"),
+                &Cancel::default(),
+            )
+        };
+        let result = run(&invalid);
+        assert!(
+            result.launched.is_none() && result.exit.is_none(),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("directory")),
+            "{result:?}"
+        );
+        assert!(!launcher.fenced());
+        assert_eq!(launcher.take_over().unwrap(), Survey::default());
+        let next = run(&root);
+        assert_eq!(next.exit, Some(0), "{next:?}");
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn takeover_recognizes_a_refusal_before_the_run_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("records");
+        let launcher = Launcher::recorded(records.clone(), Method::Rlimit);
+        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let path = launch.recorded.as_ref().unwrap().0.evidence();
+        let proof = std::fs::File::create_new(&path).unwrap();
+        proof.lock().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo 'cap: setup refused' >&2; exit 1"]);
+        let mut child = gate(&cmd)
+            .stdin(Stdio::piped())
+            .stderr(proof)
+            .spawn()
+            .unwrap();
+        launch
+            .permit_gate(&mut child, &Cancel::default())
+            .unwrap()
+            .unwrap();
+        drop(launch.recorded.take()); // owner lost before reading the refusal
+        drop(child.stdin.take());
+        let restart = Launcher::recorded(records, Method::Rlimit);
+        let survey = restart.take_over().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert_eq!(survey.proven, 1, "{survey:?}");
+        assert!(!path.exists());
+        assert!(!restart.fenced());
+        assert!(restart.start("step", &[]).is_ok());
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
     fn gate_proves_owner_loss_before_permit() {
         let dir = tempfile::tempdir().unwrap();
         let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
@@ -1062,26 +1149,30 @@ mod tests {
 
     #[test]
     fn unproven_takeover_keeps_the_record_and_blocks_new_launches() {
-        let dir = tempfile::tempdir().unwrap();
-        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
-        let (mut held, _) = launch.recorded.take().unwrap();
-        held.set_container(Container::Cap {
-            pid: std::process::id(),
-            leader: u64::MAX,
-        })
-        .unwrap();
-        let path = held.evidence();
-        std::fs::write(&path, b"incomplete").unwrap();
-        drop(held);
-        for _ in 0..2 {
-            let survey = launcher.take_over().unwrap();
-            assert_eq!(
-                survey.unproven,
-                vec![Some(vec![dir.path().display().to_string()])]
-            );
-            assert!(launcher.start("step", &[]).is_err());
-            assert!(path.exists());
+        for container in [
+            Container::Gate,
+            Container::Cap {
+                pid: std::process::id(),
+                leader: u64::MAX,
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+            let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+            let (mut held, _) = launch.recorded.take().unwrap();
+            held.set_container(container).unwrap();
+            let path = held.evidence();
+            std::fs::write(&path, b"cap: setup refused\n").unwrap();
+            drop(held);
+            for _ in 0..2 {
+                let survey = launcher.take_over().unwrap();
+                assert_eq!(
+                    survey.unproven,
+                    vec![Some(vec![dir.path().display().to_string()])]
+                );
+                assert!(launcher.start("step", &[]).is_err());
+                assert!(path.exists());
+            }
         }
     }
 

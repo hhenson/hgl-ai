@@ -365,18 +365,26 @@ fn copy_artifact(
         Mode::empty(),
     )?);
     let meta = file.metadata()?;
-    let version = format!(
-        "{}:{}:{}:{}:{}",
+    let version = (
         meta.dev(),
         meta.ino(),
         meta.len(),
         meta.mtime(),
-        meta.mtime_nsec()
+        meta.mtime_nsec(),
     );
     // Inventory every version even at the limit, so retries
     // continue to exclude unchanged first-attempt reports.
-    if !target.seen.insert((dir.join(name), version)) {
-        return Ok(None);
+    let path = dir.join(name);
+    match target.seen.entry(version) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(path);
+        }
+        std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &path => {
+            return Ok(None);
+        }
+        std::collections::btree_map::Entry::Occupied(_) => {
+            return Err(std::io::Error::other("artifact version moved or aliased"));
+        }
     }
     if count >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
         return Err(std::io::Error::other("artifact unavailable or over limit"));

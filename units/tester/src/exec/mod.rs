@@ -184,9 +184,13 @@ pub enum HostError {
     Unreachable(String),
     Failed(String),
 }
+/// File identity and content version survive rename and hard-link creation.
+/// Keep the path as the value so an alias cannot be counted as fresh output.
+pub type ArtifactVersions = std::collections::BTreeMap<(u64, u64, u64, i64, i64), PathBuf>;
+
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
-    pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+    pub seen: &'a mut ArtifactVersions,
 }
 #[derive(Default)]
 pub struct Collected {
