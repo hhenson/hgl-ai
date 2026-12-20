@@ -58,12 +58,18 @@ the projection to its required identity fields and marks it withdrawn.
 The CLI hides these keys until the next contribution.
 Closed PRs stay available for historical joins and leave the task's
 current PR selection. The rebuild override restores
-one task, PR, seat, host or unit. It refuses before replacing the target
+one task, PR, seat, host or unit. It saves the original values in
+`doc.state.rebuild.<request>` before replacing the target, then records
+the resulting revision. A successor checks the writer's pending repair
+before publishing newer rows. A redelivered override returns the saved
+change even when the target has moved on.
+
+Rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
-Preserve the index with the durable
-consumer. The kit has no bounded EVT scan or acceptance timestamp, so the
+Preserve the index and rebuild journals with the durable consumer.
+The kit has no bounded EVT scan or acceptance timestamp, so the
 index grows with history and its first hub write supplies the observation time.
 The CLI applies timeline retention using the hub clock. Expired documents
 remain in storage because the kit has no delete operation.

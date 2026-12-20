@@ -3,6 +3,7 @@
 pub mod command;
 mod fleet;
 mod pipeline;
+mod rebuild;
 mod redact;
 mod schema;
 mod tasks;
@@ -285,15 +286,17 @@ fn valid_turn(b: &Value) -> bool {
 
 // An admission names the note by id. The cause and trigger can supply
 // missing NOTE evidence, but must agree on both identity and task.
-fn admitted_notes(e: &Event, prior: Option<&tasks::Work>) -> Option<Vec<Value>> {
+fn admitted_notes(e: &Event, prior: Option<&tasks::Admissions>) -> Option<Vec<Value>> {
     let b = e.b;
     let mut notes: Vec<_> = rows(&b["notes"])
         .iter()
         .map(|n| pick(n, &["id", "seq", "kind", "from"]))
         .collect();
-    if let Some(work) = prior {
+    if let Some(prior) = prior {
         for note in &mut notes {
-            work.complete_admission(note);
+            if let Some(evidence) = prior.get(text(&note["id"])) {
+                evidence.complete(note);
+            }
         }
     }
     let task = e.task();
@@ -361,12 +364,46 @@ struct Picture {
     docs: BTreeMap<String, Value>,
     dirty: BTreeSet<String>,
     work: BTreeMap<Task, tasks::Work>,
+    inbox: BTreeMap<(String, String), tasks::Admissions>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
     threads: BTreeMap<Task, thread::Thread>,
     running: BTreeMap<(String, String), Task>,
 }
+fn turn_key(e: &Event) -> (String, String) {
+    (fleet::address(&e.b["seat"]), text(&e.b["id"]).into())
+}
+
 impl Picture {
+    fn admissions(&self, e: &Event) -> Option<&tasks::Admissions> {
+        match e.task() {
+            Some(task) => self.work.get(&task).map(|work| &work.evidence),
+            None => self.inbox.get(&turn_key(e)),
+        }
+    }
+
+    // An inbox has no task row. Keep the resolved start until its own
+    // end so an ID-only admission can be matched after a restart too.
+    fn inbox_turn(&mut self, e: &Event) {
+        let key = turn_key(e);
+        match text(&e.b["phase"]) {
+            "started" => {
+                let mut evidence = tasks::Admissions::new();
+                for note in admitted_notes(e, None).unwrap_or_default() {
+                    evidence
+                        .entry(text(&note["id"]).into())
+                        .or_default()
+                        .observe(&note, text(&note["kind"]), true);
+                }
+                self.inbox.insert(key, evidence);
+            }
+            "ended" | "failed" => {
+                self.inbox.remove(&key);
+            }
+            _ => {}
+        }
+    }
+
     fn publish(&mut self, key: String, v: Value) {
         if self.docs.get(&key) != Some(&v) {
             self.dirty.insert(key.clone());
@@ -403,6 +440,9 @@ impl Picture {
                 );
                 self.fleet.skip(e, aside.place.seq, aside.message);
             }
+        }
+        if e.kind == "evt.bridge.turn" && e.task().is_none() {
+            self.inbox_turn(e);
         }
         let mut tasks = self.fleet.fold(e, &mut changes);
         if let Some(t) = e.task() {
@@ -519,7 +559,10 @@ async fn check_writer(hub: &dyn Hub, writer: u64) -> Result<()> {
 // a correction even when both covered the same last stream place.
 async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
     let writer = match hub.doc_get(WRITER).await? {
-        Some(d) => hub.doc_update(WRITER, json!({}), d.revision).await?,
+        Some(d) => {
+            rebuild::before_takeover(hub, &d.value).await?;
+            hub.doc_update(WRITER, json!({}), d.revision).await?
+        }
         None => hub.doc_create(WRITER, json!({})).await?,
     }
     .0;
@@ -709,53 +752,6 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
     Ok(())
 }
 
-// Service::record writes the full before/after pair to KV and publishes
-// that same record inside an EVT envelope. Both must fit before the CAS.
-fn check_rebuild_record(
-    hub: &dyn Hub,
-    req: &Message,
-    ov: &Override,
-    changed: Changed,
-) -> Result<Changed> {
-    use hgl_ai_kit::{
-        Draft,
-        hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
-        way::{Outcome, Record},
-    };
-    let record = Record {
-        request: req.env.id.clone(),
-        by: req.env.sender.clone(),
-        way: ov.way.clone(),
-        item: ov.item.clone(),
-        reason: ov.reason.clone(),
-        thread: ov.thread.clone(),
-        outcome: Outcome::Done,
-        refusal: None,
-        changed,
-    };
-    let body = serde_json::to_value(&record)?;
-    ensure!(
-        serde_json::to_vec(&body)?.len() <= MAX_DOC_BYTES,
-        "rebuild record exceeds the document limit"
-    );
-    // The kit chooses the claim's event id. Reserve the full id allowed
-    // by envelope.v1 and the widest possible revision.
-    let (env, body) = Draft::new("evt.state.override", body)
-        .v(1)
-        .id("x".repeat(160))
-        .stamp("state", hub.clock().as_ref());
-    let event = Message {
-        env,
-        body,
-        place: Place::new(EVENTS, 0),
-    };
-    ensure!(
-        event.encode().len() <= MAX_MESSAGE_BYTES,
-        "rebuild record exceeds the event limit"
-    );
-    Ok(record.changed)
-}
-
 #[derive(Default)]
 pub struct Projector(Mutex<Option<Picture>>);
 
@@ -773,8 +769,7 @@ impl Projector {
                         &prefix
                     }
                 };
-                let work = e.task().and_then(|task| prior.work.get(&task));
-                if admitted_notes(&e, work).is_none() {
+                if admitted_notes(&e, prior.admissions(&e)).is_none() {
                     return Ok(Handled::Refused(
                         "inconsistent or ambiguous turn notes".into(),
                     ));
@@ -845,37 +840,9 @@ impl Projector {
         Ok(Handled::Done)
     }
     async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
-        let key = ov.item.id.as_deref().context("missing rebuild key")?;
         let mut guard = self.0.lock().await;
         *guard = None;
-        let mut p = restore(hub, None).await?;
-        let value = p.docs.remove(key).context("no events for that key")?;
-        let old = hub.doc_get(key).await?;
-        ensure!(
-            old.as_ref()
-                .and_then(|d| d.value["folded"]["place"].as_u64())
-                <= Some(p.through),
-            "newer fold already published"
-        );
-        let mut changed = check_rebuild_record(
-            hub,
-            req,
-            ov,
-            Changed {
-                before: old.as_ref().map(|d| d.value.clone()),
-                after: Some(value.clone()),
-                revision: Some(u64::MAX),
-                ..Default::default()
-            },
-        )?;
-        check_writer(hub, p.writer).await?;
-        let revision = match &old {
-            Some(d) if d.value == value => d.revision,
-            Some(d) => hub.doc_update(key, value, d.revision).await?,
-            None => hub.doc_create(key, value).await?,
-        };
-        changed.revision = Some(revision.0);
-        Ok(changed)
+        rebuild::run(hub, req, ov).await
     }
 }
 #[async_trait::async_trait]

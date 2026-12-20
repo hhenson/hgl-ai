@@ -192,6 +192,17 @@ async fn rebuild_rewrites_only_the_named_record() {
     assert_eq!(change.before.unwrap()["corrupt"], true);
     assert_eq!(change.after.unwrap(), d.value);
     assert_eq!(get(&c, "pr.hgl-ai.2410").await, d.value);
+
+    let next = msg(example("override.state.v1", "rebuild"), 3);
+    let hgl_ai_kit::WayOutcome::Done(unchanged) = p.way(&c, &next, &ov).await else {
+        panic!("rebuild of an intact row failed")
+    };
+    assert_eq!(unchanged.before, unchanged.after);
+    assert_eq!(unchanged.revision, change.revision);
+    assert_eq!(
+        Some(c.hub.doc_get(key).await.unwrap().unwrap().revision.0),
+        change.revision
+    );
 }
 
 #[tokio::test]
@@ -1775,4 +1786,230 @@ async fn rebuild_counts_the_event_envelope_even_when_the_record_fits() {
         .unwrap();
     assert!(matches!(p.way(&c,&req,&ov).await,WayOutcome::Refused(s) if s.contains("event limit")));
     assert_eq!(c.hub.doc_get(key).await.unwrap().unwrap().revision, rev);
+}
+
+#[tokio::test]
+async fn restart_after_repair_records_the_original_change_once() {
+    for (size, cut_completion) in [(600_000, false), (100, false), (100, true)] {
+        let (bus, c) = context();
+        let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let mut merge = example("override-record.v1", "merge-done");
+        merge["body"]["reason"] = json!("x".repeat(size));
+        let place = bus.inject("evt.lander.override", serde_json::to_vec(&merge).unwrap());
+        service
+            .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+            .await;
+        let key = "doc.state.unit.lander";
+        let original = c.hub.doc_get(key).await.unwrap().unwrap();
+        let damage = json!({"damaged":true});
+        let broken = c
+            .hub
+            .doc_update(key, damage.clone(), original.revision)
+            .await
+            .unwrap();
+        let mut req = example("override.state.v1", "rebuild");
+        req["body"]["item"]["id"] = json!(key);
+        let id = req["env"]["id"].as_str().unwrap();
+        let record = format!("doc.state.override.{id}");
+        if cut_completion {
+            bus.cut(&format!("doc.state.rebuild.{id}"), 1);
+        }
+        bus.cut(&record, 0);
+        let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+        assert!(
+            service
+                .join()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(&record)
+        );
+        let repaired = c.hub.doc_get(key).await.unwrap().unwrap();
+        assert!(repaired.revision > broken && repaired.value == original.value);
+        assert!(c.hub.doc_get(&record).await.unwrap().is_none());
+
+        let mut restarted = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        bus.redeliver(&request);
+        restarted.wait(|s| s.settled.contains(&request)).await;
+        restarted.stop().await.unwrap();
+        let saved = c.hub.doc_get(&record).await.unwrap().unwrap().value;
+        assert_eq!(saved["outcome"], "done", "{}", saved["refusal"]);
+        assert!(saved["before"] == damage);
+        assert!(saved["after"] == original.value);
+        assert_eq!(saved["revision"], repaired.revision.0);
+        assert_eq!(
+            c.hub.doc_get(key).await.unwrap().unwrap().revision,
+            repaired.revision
+        );
+        let events: Vec<_> = bus
+            .stored()
+            .into_iter()
+            .filter(|s| s.subject == "evt.state.override")
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].decode().unwrap().body == saved);
+    }
+}
+
+fn inbox_turn(phase: &str) -> Value {
+    let mut v = example("evt.bridge.turn.v2", phase);
+    let env = v["env"].as_object_mut().unwrap();
+    env.remove("about");
+    env.insert("seat".into(), json!("controller"));
+    env.insert("role".into(), json!("controller"));
+    let b = &mut v["body"];
+    for key in [
+        "task",
+        "binding",
+        "start_head",
+        "end_head",
+        "forge_has",
+        "account",
+    ] {
+        b.as_object_mut().unwrap().remove(key);
+    }
+    b["role"] = json!("controller");
+    b["seat"] = json!({"kind":"control","name":"controller"});
+    b["target"] = json!({"kind":"inbox"});
+    b["can_write"] = json!(false);
+    let from = json!({"kind":"control","name":"designer"});
+    if phase == "started" {
+        b["note"] = json!({"seq":115923,"kind":"note","from":from});
+        b["notes"] = json!([
+            {"id":"first","seq":115923,"kind":"note","from":from},
+            {"id":"second","seq":115924,"kind":"note","from":from}
+        ]);
+    } else {
+        b["notes"] = json!([{"id":"first"},{"id":"second"}]);
+        b["trigger"] = json!([115924, 115923].map(
+            |seq| json!({"seq":seq,"delivery":1,"kind":"note","from":from,
+            "to":b["seat"],"at":"20261219T082900Z","preview":"inbox"})
+        ));
+    }
+    v
+}
+
+#[tokio::test]
+async fn taskless_end_uses_the_matching_seat_and_turn_after_restart() {
+    for cold in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, inbox_turn("started"), 1).await;
+        let key = "seat.control.controller";
+        assert_eq!(get(&c, key).await["state"], "busy");
+        for wrong in ["seat", "turn"] {
+            let mut end = inbox_turn("ended");
+            if wrong == "turn" {
+                end["body"]["id"] = json!("20261219T083000Z-another");
+            } else {
+                end["body"]["seat"]["name"] = json!("architect");
+                end["body"]["role"] = json!("architect");
+                end["env"]["seat"] = json!("architect");
+                end["env"]["role"] = json!("architect");
+                for trigger in end["body"]["trigger"].as_array_mut().unwrap() {
+                    trigger["to"]["name"] = json!("architect");
+                }
+            }
+            assert!(matches!(
+                p.handle(&c, &msg(end, 2)).await,
+                Handled::Refused(_)
+            ));
+        }
+        let restarted = Projector::default();
+        let end = inbox_turn("ended");
+        apply(if cold { &restarted } else { &p }, &c, end.clone(), 2).await;
+        assert_eq!(get(&c, key).await["state"], "idle");
+        apply(&Projector::default(), &c, end, 2).await;
+        assert_eq!(get(&c, key).await["state"], "idle");
+    }
+}
+
+#[tokio::test]
+async fn restart_between_inbox_start_and_end_recovers_the_admissions() {
+    let (bus, c) = context();
+    for phase in ["started", "ended"] {
+        let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let bytes = serde_json::to_vec(&inbox_turn(phase)).unwrap();
+        let place = bus.inject("evt.bridge.turn", bytes);
+        let status = service
+            .wait(|s| s.stuck.is_some() || s.handled.iter().any(|(p, _, _)| p == &place))
+            .await;
+        assert!(
+            status
+                .handled
+                .iter()
+                .any(|(p, _, h)| p == &place && h == &Handled::Done)
+        );
+        service.stop().await.unwrap();
+    }
+    let service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    assert_eq!(get(&c, "seat.control.controller").await["state"], "idle");
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_repair_is_settled_before_later_events_replace_the_target() {
+    use hgl_ai_kit::WayOutcome;
+    let (bus, c) = context();
+    let p = Projector::default();
+    let merge = example("override-record.v1", "merge-done");
+    apply(&p, &c, merge.clone(), 1).await;
+    let key = "doc.state.unit.lander";
+    let original = c.hub.doc_get(key).await.unwrap().unwrap();
+    let damage = json!({"damaged":true});
+    c.hub
+        .doc_update(key, damage.clone(), original.revision)
+        .await
+        .unwrap();
+    let mut v = example("override.state.v1", "rebuild");
+    v["body"]["item"]["id"] = json!(key);
+    let req = msg(v, 2);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    let gate = bus.gate(&format!("wrote:{key}"));
+    tokio::select! {
+        _ = gate.reached()=>{},
+        _ = p.way(&c,&req,&ov)=>panic!("repair did not reach target CAS"),
+    }
+    gate.open();
+    let repaired = c.hub.doc_get(key).await.unwrap().unwrap();
+    assert_eq!(repaired.value, original.value);
+    let next = Projector::default();
+    apply(&next, &c, merge, 3).await;
+    let latest = c.hub.doc_get(key).await.unwrap().unwrap();
+    assert!(latest.revision > repaired.revision);
+    let WayOutcome::Done(change) = next.way(&c, &req, &ov).await else {
+        panic!("lost repair")
+    };
+    assert_eq!(change.before, Some(damage));
+    assert_eq!(change.after, Some(original.value));
+    assert_eq!(change.revision, Some(repaired.revision.0));
+    assert_eq!(
+        c.hub.doc_get(key).await.unwrap().unwrap().revision,
+        latest.revision
+    );
+}
+
+#[tokio::test]
+async fn failure_to_prepare_a_rebuild_leaves_the_target_untouched() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 1).await;
+    let key = "doc.state.pr.hgl-ai.2410";
+    let doc = c.hub.doc_get(key).await.unwrap().unwrap();
+    let revision = c
+        .hub
+        .doc_update(key, json!({"damaged":true}), doc.revision)
+        .await
+        .unwrap();
+    let req = msg(example("override.state.v1", "rebuild"), 2);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    bus.cut("doc.state.rebuild.event-2", 0);
+    assert!(matches!(
+        p.way(&c, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Refused(_)
+    ));
+    assert_eq!(
+        c.hub.doc_get(key).await.unwrap().unwrap().revision,
+        revision
+    );
 }

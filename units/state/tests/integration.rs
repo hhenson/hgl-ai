@@ -145,3 +145,46 @@ async fn oversized_rebuild_keeps_the_live_document_unchanged() {
     };
     support::oversized_rebuild(&c).await;
 }
+
+#[tokio::test]
+async fn live_rebuild_redelivery_returns_the_original_revision() {
+    use hgl_ai_kit::{Message, Place, WayOutcome};
+    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let live = LaidOut::start(&layout, &["state"]).await;
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(live.connect("state", Arc::new(UtcClock)).await.unwrap()),
+    };
+    let mut merge = Message::decode(
+        include_bytes!("../../../contracts/common/override-record.v1.examples/ok/merge-done.json"),
+        Place::new("EVT", 1),
+    )
+    .unwrap();
+    merge.body["reason"] = json!("x".repeat(600_000));
+    let p = hgl_ai_state::Projector::default();
+    assert_eq!(p.handle(&c, &merge).await, Handled::Done);
+    let key = "doc.state.unit.lander";
+    let original = c.hub.doc_get(key).await.unwrap().unwrap();
+    let damage = json!({"damaged":true});
+    c.hub
+        .doc_update(key, damage.clone(), original.revision)
+        .await
+        .unwrap();
+    let mut req = Message::decode(
+        include_bytes!("../../../contracts/state/override.state.v1.examples/ok/rebuild.json"),
+        Place::new("REQ", 1),
+    )
+    .unwrap();
+    req.body["item"]["id"] = json!(key);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    let WayOutcome::Done(first) = p.way(&c, &req, &ov).await else {
+        panic!("repair refused")
+    };
+    assert!(first.before == Some(damage) && first.after == Some(original.value));
+    let retry = hgl_ai_state::Projector::default().way(&c, &req, &ov).await;
+    assert_eq!(
+        c.hub.doc_get(key).await.unwrap().unwrap().revision.0,
+        first.revision.unwrap()
+    );
+    assert!(retry == WayOutcome::Done(first));
+}

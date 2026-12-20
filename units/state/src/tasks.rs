@@ -48,13 +48,44 @@ impl NotesIndex {
 // A restarted turn may have only an envelope id for an admitted
 // note. Keep its retirement even before its NOTE place becomes known.
 #[derive(Default)]
-struct NoteEvidence {
+pub(super) struct NoteEvidence {
     seq: Option<u64>,
     from: Value,
     kind: String,
     seat: String,
     admitted: bool,
     ended: bool,
+}
+
+pub(super) type Admissions = BTreeMap<String, NoteEvidence>;
+
+impl NoteEvidence {
+    pub(super) fn observe(&mut self, note: &Value, kind: &str, admission: bool) {
+        if let Some(seq) = note["seq"].as_u64().filter(|&s| s > 0) {
+            self.seq = Some(seq);
+        }
+        if !kind.is_empty() {
+            self.kind = kind.into();
+        }
+        self.admitted |= admission;
+        if admission && !note["from"].is_null() {
+            self.from = note["from"].clone();
+        }
+    }
+
+    pub(super) fn complete(&self, note: &mut Value) {
+        if note["seq"].is_null()
+            && let Some(seq) = self.seq
+        {
+            note["seq"] = json!(seq);
+        }
+        if note["kind"].is_null() && !self.kind.is_empty() {
+            note["kind"] = json!(self.kind);
+        }
+        if note["from"].is_null() && !self.from.is_null() {
+            note["from"] = self.from.clone();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -91,7 +122,7 @@ pub(super) struct Work {
     row: Value,
     notes: NotesIndex,
     pending: BTreeMap<u64, Assignment>,
-    evidence: BTreeMap<String, NoteEvidence>,
+    pub(super) evidence: Admissions,
     closed_through: u64,
     started: BTreeSet<String>,
     sendbacks: BTreeSet<String>,
@@ -130,49 +161,21 @@ impl Work {
         remove(&mut self.row, &["slot", "queue"]);
         self.end("all");
     }
-    // A turn end can repeat just the ids of the notes its start admitted.
-    // Resolve missing fields before matching coalesced triggers.
-    pub(super) fn complete_admission(&self, note: &mut Value) {
-        let Some(prior) = self.evidence.get(text(&note["id"])) else {
-            return;
-        };
-        if note["seq"].is_null()
-            && let Some(seq) = prior.seq
-        {
-            note["seq"] = json!(seq);
-        }
-        if note["kind"].is_null() && !prior.kind.is_empty() {
-            note["kind"] = json!(prior.kind);
-        }
-        if note["from"].is_null() && !prior.from.is_null() {
-            note["from"] = prior.from.clone();
-        }
-    }
-
     // v2 scan_notes. Decision and admission can race and a turn end can
     // repeat the start's notes. Retain both bits after retirement.
     fn note(&mut self, n: &Value, kind: &str, seat: &str, decision: bool, stamp: &str) {
         let id = text(&n["id"]);
         let evidence = self.evidence.entry(id.into()).or_default();
         if !decision {
-            evidence.admitted = true;
-            if !n["from"].is_null() {
-                evidence.from = n["from"].clone();
-            }
             self.started.insert(id.into());
         }
         if decision || evidence.seat.is_empty() {
             evidence.seat = seat.into();
         }
-        if !kind.is_empty() {
-            evidence.kind = kind.into();
-        }
+        evidence.observe(n, kind, !decision);
         let kind = evidence.kind.as_str();
         if kind == "sendback" && self.sendbacks.insert(id.into()) {
             self.fixing = true;
-        }
-        if let Some(seq) = n["seq"].as_u64().filter(|&s| s > 0) {
-            evidence.seq = Some(seq);
         }
         let Some(seq) = evidence.seq else { return };
         let at = n["time"].as_str().or(n["at"].as_str()).unwrap_or(stamp);
@@ -332,7 +335,7 @@ impl Work {
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
         for n in admitted_notes(e, None)
-            .or_else(|| admitted_notes(e, Some(self)))
+            .or_else(|| admitted_notes(e, Some(&self.evidence)))
             .unwrap_or_default()
         {
             let recipient = n["to"]
