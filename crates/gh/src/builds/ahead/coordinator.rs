@@ -504,11 +504,24 @@ impl Replacement<'_> {
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
             let trees = LandingTrees::for_repo(round.s, repo, forge.git_read_token());
-            active
-                .recover_ready(&report.positions, round.candidates.checkout(repo), &trees)
-                .await;
             // A first or lost snapshot has no main to compare.
             let superseded_main = !old.main.is_empty() && old.main != next.main;
+            // A Ready the old projection reused by tree needs its tree even
+            // when the new main leaves its PR without a position (a conflict).
+            let recover: Vec<Position> = if superseded_main {
+                report
+                    .positions
+                    .iter()
+                    .chain(&old.positions)
+                    .chain(&old.live_positions)
+                    .cloned()
+                    .collect()
+            } else {
+                report.positions.clone()
+            };
+            active
+                .recover_ready(&recover, round.candidates.checkout(repo), &trees)
+                .await;
             let mut stale = BTreeSet::new();
             if superseded_main {
                 for pos in old.positions.iter().chain(&old.live_positions) {

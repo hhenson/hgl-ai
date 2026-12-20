@@ -329,6 +329,16 @@ async fn a_main_move_stops_a_lone_ready_gate_the_queue_reused() {
 
 #[tokio::test]
 async fn a_main_move_stops_a_ready_gate_reused_across_an_empty_main_move() {
+    ready_gate_reused_across_an_empty_main_move("other.txt").await;
+}
+
+/// M2 conflicts with #7, so the new projection holds no position for it.
+#[tokio::test]
+async fn a_conflicting_main_move_stops_a_ready_gate_reused_across_an_empty_one() {
+    ready_gate_reused_across_an_empty_main_move("g.txt").await;
+}
+
+async fn ready_gate_reused_across_an_empty_main_move(file: &str) {
     let mut t = Rig::start(false).await;
     ready_gate(&t).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -346,7 +356,7 @@ async fn a_main_move_stops_a_ready_gate_reused_across_an_empty_main_move() {
     assert_eq!(t.snapshot().await["main"], t.main.as_str());
     assert_eq!(t.jobs().await.len(), 1);
     assert!(!runs::cancelling(&t.run(&jobs[0]).await));
-    t.main = commit_on(&t.r.seed, "main", &t.main, "other.txt", "other");
+    t.main = commit_on(&t.r.seed, "main", &t.main, file, "other");
     t.reconcile(&mut coord, false).await.unwrap();
     let reason = format!("cancelled by {}", t.s.coord_seat);
     assert_eq!(
