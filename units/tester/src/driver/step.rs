@@ -335,7 +335,7 @@ impl StepContext<'_> {
             && !first.parsed.xml_failures_covered_by(&done.parsed)
         {
             result.status = StepStatus::NotRun;
-            result.reason = Some("retry lacks a fresh pass for each failed XML case".into());
+            result.reason = Some("incomplete or ambiguous XML evidence for retry".into());
         }
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
@@ -457,6 +457,10 @@ impl StepContext<'_> {
                     .collect(),
             },
         );
+        // A known failure wins this attempt, but the unobserved cases must
+        // still prevent a retry from establishing complete coverage.
+        let output_incomplete = r.output_incomplete || bytes.len() as u64 != st.log_bytes;
+        parsed.incomplete_xml |= uses_xml && (reports_incomplete || output_incomplete);
         st.cache = parsed.cache.map(String::from);
         if st.status == StepStatus::Pass
             && (parsed.unnamed.1 > 0
@@ -467,15 +471,10 @@ impl StepContext<'_> {
         {
             st.status = StepStatus::Fail;
             st.reason = Some("test report contains failures".into());
-        } else if st.status == StepStatus::Pass
-            && uses_xml
-            && (reports_incomplete || parsed.incomplete_xml)
-        {
+        } else if st.status == StepStatus::Pass && uses_xml && parsed.incomplete_xml {
             st.status = StepStatus::NotRun;
             st.reason = Some("incomplete XML reports for verdict".into());
-        } else if st.status == StepStatus::Pass
-            && (r.output_incomplete || bytes.len() as u64 != st.log_bytes)
-        {
+        } else if st.status == StepStatus::Pass && output_incomplete {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
             st.status = StepStatus::NotRun;
@@ -648,6 +647,11 @@ fn inline_suites_keep_separate_results_and_require_all_failures_to_pass() {
         for (second, retry, expected) in [
             (pass, "", StepStatus::Fail),
             (fail, pass, StepStatus::NotRun),
+            (
+                fail,
+                "<testsuite><testcase name=\"x\"/><testcase name=\"x\"/></testsuite>",
+                StepStatus::NotRun,
+            ),
             (other, pass, StepStatus::NotRun),
             (other, both, StepStatus::Pass),
         ] {
@@ -670,6 +674,99 @@ fi
             assert_eq!(got.exit, Some(0), "{got:?}");
             assert!(got.first_attempt.is_some(), "{got:?}");
             assert_eq!(got.status, expected, "{parser} {second} {retry} {got:?}");
+            assert_eq!(got.flaky, expected == StepStatus::Pass);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn incomplete_first_xml_cannot_be_cleared_by_passing_the_visible_case() {
+    use crate::exec::{ARTIFACT_FILES, launch::PIPED_LOG_BYTES};
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        let overflow = format!(
+            r#"
+echo "$bad</testsuite>" >a.xml
+i=1
+while test "$i" -lt {ARTIFACT_FILES}; do
+  echo '<testsuite/>' >"b$i.xml"
+  i=$((i+1))
+done
+echo '<testsuite><testcase name="y"><failure/></testcase></testsuite>' >z.xml"#
+        );
+        for first in [
+            overflow.as_str(),
+            r#"echo "$bad<testcase name='y'><failure>""#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+if test -f ran; then
+  echo '<testsuite><testcase name="x"/></testsuite>' >fresh.xml
+else
+  touch ran
+  bad='<testsuite><testcase name="x"><failure/></testcase>'
+  {first}
+fi
+"#
+            );
+            let got = packed_suite(
+                dir.path().canonicalize().unwrap(),
+                &recipe,
+                &script,
+                1,
+                PIPED_LOG_BYTES,
+            );
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert!(got.first_attempt.is_some(), "{got:?}");
+            assert_eq!(got.artifacts.len(), 1);
+            assert_eq!(got.status, StepStatus::NotRun, "{got:?}");
+            assert!(!got.flaky);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn colliding_xml_cases_need_a_fresh_pass_in_the_failed_report() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        for (target, expected) in [
+            ("copy.xml", StepStatus::NotRun),
+            ("b.xml", StepStatus::Pass),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+pass='<testsuite name="s"><testcase classname="c" name="x"/></testsuite>'
+if test -f b.xml; then
+  echo "$pass" >a.xml
+  echo "$pass" >{target}
+else
+  echo "<!--initial-->$pass" >a.xml
+  echo '<testsuite name="s"><testcase classname="c" name="x"><failure/></testcase></testsuite>' >b.xml
+fi
+"#
+            );
+            let got = packed_suite(
+                dir.path().canonicalize().unwrap(),
+                &recipe,
+                &script,
+                1,
+                PIPED_LOG_BYTES,
+            );
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert!(got.first_attempt.is_some());
+            assert_eq!(got.artifacts.len(), 2);
+            assert_eq!(got.status, expected, "{got:?}");
             assert_eq!(got.flaky, expected == StepStatus::Pass);
         }
     }

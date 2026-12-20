@@ -297,10 +297,10 @@ run="tests/check repeat"
 parser="junit"
 artifacts=["repeat.xml"]
 [[step]]
-name="collision"
+name="collision-with-long-report-filename-test"
 run="tests/check collision"
 parser="junit"
-artifacts=["left/out.xml","right/out.xml"]
+artifacts=["left/*.xml","right/*.xml"]
 [[step]]
 name="changed"
 run="tests/check change"
@@ -320,8 +320,9 @@ repeat)
     if test -e repeat.xml && test ! -e retry1.xml; then echo "$good" >repeat.xml; else echo "$bad" >repeat.xml; exit 127; fi ;;
 collision)
     mkdir -p left right
-    echo "$bad" >left/out.xml
-    echo "$good" >right/out.xml ;;
+    name=$(printf '%0251d.xml' 0)
+    echo "$bad" >"left/$name"
+    echo "$good" >"right/$name" ;;
 change)
     chmod 600 tests.toml
     exit 126 ;;
@@ -401,8 +402,14 @@ esac
         .as_array()
         .unwrap()
         .iter()
-        .find(|f| f["step"] == "collision")
+        .find(|f| f["step"] == "collision-with-long-report-filename-test")
         .unwrap();
+    let reference = collision["source"].as_str().unwrap();
+    assert!(reference.starts_with("artifacts/@"), "{reference}");
+    assert!(reference.len() <= crate::client::summary::HUB_MESSAGE);
+    for shared in [&record, &notes[0].body] {
+        assert_eq!(shared["tests"]["failures"], verdict["tests"]["failures"]);
+    }
     for (result, failure) in [
         (verdict, collision),
         (answer, &answer["tests"]["failures"][0]),

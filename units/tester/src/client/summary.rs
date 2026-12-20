@@ -28,6 +28,18 @@ pub fn bounded(s: &Summary) -> Summary {
             clean(text)
         }
     };
+    // Clipping, escaping or masking a filename would break byte-range
+    // lookup. Publish an opaque selector in those cases.
+    let source = |field: &mut Option<String>| {
+        if let Some(path) = field {
+            let cleaned = crate::redact::single_line(path, HUB_MESSAGE);
+            *path = if path.starts_with("artifacts/") && cleaned != *path {
+                crate::log::report_reference(path)
+            } else {
+                cleaned
+            };
+        }
+    };
     optional(&mut b.reason);
     for step in &mut b.steps {
         optional(&mut step.reason);
@@ -45,13 +57,13 @@ pub fn bounded(s: &Summary) -> Summary {
         clean(&mut e.message);
         optional(&mut e.file);
         optional(&mut e.code);
-        optional(&mut e.source);
+        source(&mut e.source);
     }
     for f in &mut b.tests.failures {
         clean(&mut f.step);
         clean(&mut f.name);
         clean(&mut f.message);
-        optional(&mut f.source);
+        source(&mut f.source);
     }
     for (mut code, count) in std::mem::take(&mut b.warnings).into_iter().take(SHOWN) {
         clean(&mut code);

@@ -36,13 +36,16 @@ The tester records program exits separately from launch errors.
 A suite shares 64 MiB of log space across attempts. Lost output makes
 an otherwise passing attempt inconclusive. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
-unreadable or truncated. A retry needs a fresh pass for each failed XML
-case to count as flaky. Matching uses suite, class and case names.
-Separate XML elements retain their own results and byte ranges even
-when inline reports reuse a case name.
+unreadable or truncated. A flaky pass requires complete evidence from
+both attempts and a fresh pass for each failed XML case. Matching uses
+suite, class and case names. When these collide, a unique match in the
+same report is required. Separate XML elements retain their own results
+and byte ranges even when inline reports reuse a case name.
+
 The host keeps the full report inventory and streams individual entries
-from a separate index when status exceeds 4 MiB. Shared diagnostics identify
-reports by attempt, artifact pattern and filename.
+from a separate index when status exceeds 4 MiB. Shared diagnostics use
+a short reference for report paths that would be clipped or redacted.
+Pass the published source unchanged to `hgl-ai test log --step`.
 
 ## Running
 

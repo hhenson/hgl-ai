@@ -25,27 +25,40 @@ fn identity(parent: Option<&[u8; 32]>, names: &[&str]) -> [u8; 32] {
 
 impl Parsed {
     pub(crate) fn xml_failures_covered_by(&self, retry: &Self) -> bool {
-        // A single passing occurrence cannot settle several indistinguishable
-        // cases. Where names collide, require the whole group to pass again.
-        let mut needed = HashMap::new();
-        for test in &self.tests {
-            if let Some(id) = test.xml_id.as_ref() {
-                let (count, failed) = needed.entry(id).or_insert((0usize, false));
-                *count += 1;
-                *failed |= test.outcome == Outcome::Fail;
-            }
+        if self.incomplete_xml || retry.incomplete_xml {
+            return false;
         }
-        for test in &retry.tests {
-            if test.outcome == Outcome::Pass
-                && let Some(id) = test.xml_id.as_ref()
-                && let Some((count, _)) = needed.get_mut(id)
-            {
-                *count = count.saturating_sub(1);
+        // Index both the logical case and its occurrence in a named report.
+        // A repeated key is ambiguous, even if all copies happen to pass.
+        type Key<'a> = (&'a [u8; 32], Option<&'a str>);
+        fn index(p: &Parsed) -> HashMap<Key<'_>, Option<Outcome>> {
+            let mut cases = HashMap::new();
+            for t in &p.tests {
+                let Some(id) = &t.xml_id else { continue };
+                for source in std::iter::once(None).chain(t.source.as_deref().map(Some)) {
+                    cases
+                        .entry((id, source))
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(t.outcome));
+                }
             }
+            cases
         }
-        needed
-            .values()
-            .all(|&(count, failed)| !failed || count == 0)
+        let first = index(self);
+        let fresh = index(retry);
+        self.tests
+            .iter()
+            .filter(|t| t.outcome == Outcome::Fail)
+            .all(|t| {
+                let Some(id) = &t.xml_id else { return false };
+                // Unique cases may move between reports. For a collision only
+                // the original report can identify the failed occurrence.
+                let covered = |source| {
+                    first.get(&(id, source)) == Some(&Some(Outcome::Fail))
+                        && fresh.get(&(id, source)) == Some(&Some(Outcome::Pass))
+                };
+                covered(None) || t.source.as_deref().is_some_and(|path| covered(Some(path)))
+            })
     }
 }
 

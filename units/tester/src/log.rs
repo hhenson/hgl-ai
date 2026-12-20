@@ -10,6 +10,20 @@ pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
 const MAX_REDACTION_LINE: u64 = 4 << 20;
 pub(crate) const MAX_STATUS: u64 = 4 << 20;
+
+// The extra component separator of a real artifact path distinguishes it
+// from these opaque references. Resolve only against the local inventory.
+const REFERENCE: &str = "artifacts/@";
+
+pub(crate) fn report_reference(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{REFERENCE}{}", hex::encode(Sha256::digest(path)))
+}
+
+fn match_report(request: &str, path: &str) -> bool {
+    request == path || (request.starts_with(REFERENCE) && report_reference(path) == request)
+}
+
 pub fn read(
     dir: &Path,
     summary: &Summary,
@@ -92,6 +106,21 @@ fn read_in(
                 .ok_or("build has run no step yet")?
                 .name
         }
+    };
+    let step = if step.starts_with(REFERENCE) {
+        summary
+            .steps
+            .iter()
+            .flat_map(|row| {
+                row.artifacts
+                    .iter()
+                    .chain(row.first_attempt.iter().flat_map(|a| &a.artifacts))
+            })
+            .find(|path| match_report(step, path))
+            .ok_or("unknown report reference")?
+            .as_str()
+    } else {
+        step
     };
     let rel = if let Some(s) = summary
         .steps
@@ -291,7 +320,7 @@ fn read_index(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Option
                 return Ok(None);
             }
             let (i, earlier, name): (usize, bool, String) = serde_json::from_slice(&line)?;
-            if name == path {
+            if match_report(path, &name) {
                 let Some(row) = summary.steps.get_mut(i) else {
                     return Ok(None);
                 };
@@ -411,6 +440,8 @@ mod tests {
         let excerpt = |step: &str| saved_redacted(&dir, "id", "host", Some(step), Some("5-11"));
         assert_eq!(excerpt("suite").unwrap(), b"output");
         assert_eq!(excerpt(&report).unwrap(), b"report");
+        assert_eq!(excerpt(&report_reference(&report)).unwrap(), b"report");
+        assert!(excerpt(&report_reference("artifacts/suite/other")).is_err());
         assert!(excerpt("artifacts/suite/other").is_err());
     }
 
@@ -435,6 +466,15 @@ mod tests {
         );
         assert!(read(dir.path(), &s, Some("secret"), None).is_err());
         assert!(read(dir.path(), &s, Some("artifacts/other/report"), None).is_err());
+        assert!(
+            read(
+                dir.path(),
+                &s,
+                Some(&report_reference("artifacts/other/report")),
+                None
+            )
+            .is_err()
+        );
         s.steps[0].name = "nested/step".into();
         assert!(read(dir.path(), &s, Some("nested/step"), None).is_err());
     }
