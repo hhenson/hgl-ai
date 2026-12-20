@@ -73,18 +73,25 @@ impl NoteEvidence {
         }
     }
 
-    pub(super) fn complete(&self, note: &mut Value) {
-        if note["seq"].is_null()
-            && let Some(seq) = self.seq
-        {
-            note["seq"] = json!(seq);
+    pub(super) fn complete(&self, note: &mut Value) -> Option<()> {
+        for (key, known) in [
+            ("seq", json!(self.seq)),
+            ("kind", json!((!self.kind.is_empty()).then_some(&self.kind))),
+            ("from", self.from.clone()),
+        ] {
+            if known.is_null() {
+                continue;
+            }
+            if !note[key].is_null() && note[key] != known {
+                return None;
+            }
+            note[key] = known;
         }
-        if note["kind"].is_null() && !self.kind.is_empty() {
-            note["kind"] = json!(self.kind);
-        }
-        if note["from"].is_null() && !self.from.is_null() {
-            note["from"] = self.from.clone();
-        }
+        Some(())
+    }
+
+    pub(super) fn place(&self) -> Option<u64> {
+        self.seq
     }
 }
 
@@ -334,16 +341,13 @@ impl Work {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
-        for n in admitted_notes(e, None)
-            .or_else(|| admitted_notes(e, Some(&self.evidence)))
-            .unwrap_or_default()
-        {
+        for n in &e.admitted {
             let recipient = n["to"]
                 .as_str()
                 .or(e.msg.env.seat.as_deref())
                 .unwrap_or(&seat);
             self.retire_note(text(&n["id"]));
-            self.note(&n, text(&n["kind"]), recipient, false, &e.stamp);
+            self.note(n, text(&n["kind"]), recipient, false, &e.stamp);
         }
         match text(&b["phase"]) {
             "started" => {

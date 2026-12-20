@@ -46,9 +46,7 @@ impl Thread {
                 extend(&mut piece, pick(&e.about, &["pr", "head"]));
                 self.reviews.insert(id, piece);
             }
-            ("evt.forge.comment", "comment-created" | "comment-edited")
-                if piece.get("body").is_some() =>
-            {
+            ("evt.forge.comment", "comment-created" | "comment-edited") => {
                 let Some(id) = b["comment"].as_u64() else {
                     return;
                 };
@@ -80,7 +78,9 @@ impl Thread {
         let mut reviews = self.reviews.clone();
         let mut comments = Vec::new();
         for v in self.comments.values() {
-            if v.get("author").is_none() {
+            // A later edit can supply text for a metadata-only creation.
+            // Findings need only text. A standalone comment needs its author too.
+            if !v["body"].is_string() {
                 continue;
             }
             if let Some(id) = v["review"].as_u64() {
@@ -89,7 +89,7 @@ impl Thread {
                     remove(&mut finding, &["review"]);
                     push(review, "findings", finding);
                 }
-            } else {
+            } else if v["author"].is_string() {
                 comments.push(v.clone());
             }
         }

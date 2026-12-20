@@ -236,8 +236,10 @@ pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<C
             Ok(repair) => return repair.answer(),
             Err(err) => match err.downcast_ref::<HubError>() {
                 Some(HubError::Conflict { .. }) => continue,
-                Some(HubError::Unreachable { .. }) => failure = Some(err),
-                _ => return Err(err),
+                // JetStream can reject an operation while connected. No
+                // hub error proves that a competing attempt did not act.
+                Some(_) => failure = Some(err),
+                None => return Err(err),
             },
         }
     }

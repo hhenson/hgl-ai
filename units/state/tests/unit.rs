@@ -2271,3 +2271,253 @@ async fn rebuild_decision_survives_repeated_target_failures() {
         assert_eq!(journal["change"]["revision"], written.revision.0);
     }
 }
+
+#[path = "support/rejection.rs"]
+mod rejection;
+
+#[tokio::test]
+async fn connected_rejection_cannot_refuse_an_installed_rebuild() {
+    for completion in [false, true] {
+        let (bus, c) = context();
+        let rejecting = rejection::RejectOnce::new(c.hub.clone());
+        let mut service = hgl_ai_state::start(rejecting.clone()).await.unwrap();
+        let (req, original) = damage_lander(&bus, &c, 100).await;
+        let id = req["env"]["id"].as_str().unwrap();
+        let journal = format!("doc.state.rebuild.{id}");
+        rejecting.arm(if completion { &journal } else { LANDER });
+        let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+        service.wait(|s| s.settled.contains(&request)).await;
+        service.stop().await.unwrap();
+        assert!(rejecting.fired());
+        hgl_ai_state::start(c.hub.clone())
+            .await
+            .unwrap()
+            .stop()
+            .await
+            .unwrap();
+        let written = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+        check_repair(&bus, &c, id, &original, written.revision.0).await;
+        assert_eq!(
+            get(&c, &format!("rebuild.{id}")).await["change"]["revision"],
+            written.revision.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn connected_replay_rejection_must_join_the_competing_prepare() {
+    let (bus, c) = context();
+    let rejecting = rejection::RejectOnce::new(c.hub.clone());
+    let a = hgl_ai_state::start(rejecting.clone()).await.unwrap();
+    let b = hgl_ai_state::start(rejecting.clone()).await.unwrap();
+    let (req, original) = damage_lander(&bus, &c, 100).await;
+    let id = req["env"]["id"].as_str().unwrap();
+    let read = bus.gate(&format!("get:{LANDER}"));
+    let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+    read.reached().await;
+    let install = bus.gate("put:doc.state.event.writer");
+    read.open();
+    install.reached().await;
+    let joined = bus.gate(&format!("get:doc.state.rebuild.{id}"));
+    rejecting.arm("doc.state.event.");
+    bus.redeliver(&request);
+    joined.reached().await;
+    let recording = bus.gate(&format!("get:doc.state.override-claim.{id}"));
+    joined.open();
+    recording.reached().await;
+    install.open();
+    bus.until(|h| !h.events(&request).is_empty()).await;
+    recording.open();
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+    assert!(rejecting.fired());
+    let written = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    check_repair(&bus, &c, id, &original, written.revision.0).await;
+}
+
+#[tokio::test]
+async fn landing_precedes_observation_of_its_head() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.bridge.turn.v2", "started"), 1).await;
+    apply(&p, &c, example("evt.bridge.turn.v2", "ended"), 2).await;
+    let mut read = example("evt.forge.pr.v1", "read");
+    read["env"]["about"] = json!({"repo":"demo","pr":40,"head":"a".repeat(40)});
+    apply(&p, &c, read, 3).await;
+    let mut landed = example("evt.lander.landed.v1", "by-rules");
+    landed["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40,"head":"b".repeat(40)});
+    apply(&p, &c, landed.clone(), 4).await;
+    let mut merged = example("evt.forge.pr.v1", "merged");
+    merged["env"]["about"] = json!({"repo":"demo","pr":40,"head":"b".repeat(40)});
+    for (projector, event, seq) in [
+        (&p, None, 4),
+        (&p, Some(merged.clone()), 5),
+        (&Projector::default(), Some(merged), 5),
+    ] {
+        if let Some(v) = event {
+            apply(projector, &c, v, seq).await;
+        }
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["state"]["name"], "DONE");
+        assert_eq!(task["landed"]["place"], 4);
+        assert!(task.get("slot").is_none() && task.get("pending").is_none());
+        let pr = get(&c, "pr.demo.40").await;
+        assert_eq!(pr["head"], "b".repeat(40));
+        assert_eq!(pr["closed"], true);
+        assert_eq!(
+            pr["landed"]["merge"],
+            landed["body"]["merge"]["merge_commit"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn turn_end_cannot_rewrite_an_admitted_note() {
+    for cold in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, example("evt.bridge.turn.v2", "started"), 1).await;
+        let fresh = Projector::default();
+        let handler = if cold { &fresh } else { &p };
+        for (field, value) in [
+            ("kind", json!("closed")),
+            ("seq", json!(115925)),
+            ("from", json!("owner")),
+            ("id", json!("different")),
+        ] {
+            for explicit in [false, true] {
+                let mut end = example("evt.bridge.turn.v2", "ended");
+                let id = end["body"]["notes"][0]["id"].clone();
+                end["body"]["notes"] = json!([{"id":id}]);
+                if field != "id" {
+                    end["body"]["trigger"][0][field] = value.clone();
+                }
+                if explicit || field == "id" {
+                    end["body"]["notes"][0][field] = value.clone();
+                }
+                assert!(
+                    matches!(handler.handle(&c, &msg(end, 2)).await, Handled::Refused(_)),
+                    "{field} explicit={explicit} cold={cold}"
+                );
+            }
+        }
+        assert!(
+            c.hub
+                .doc_get("doc.state.event.00000000000000000002")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(get(&c, "task.demo.12").await["slot"]["seq"], 115923);
+        assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
+        apply(handler, &c, example("evt.bridge.turn.v2", "ended"), 2).await;
+    }
+}
+
+#[tokio::test]
+async fn partial_findings_keep_the_review_link_and_only_require_text() {
+    for missing in ["body", "author"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, ready(18, &"a".repeat(40)), 1).await;
+        apply(
+            &p,
+            &c,
+            example("evt.forge.review.v1", "changes-with-text"),
+            2,
+        )
+        .await;
+        let mut finding = example("evt.forge.comment.v1", "finding");
+        finding["body"].as_object_mut().unwrap().remove(missing);
+        let mut last = finding.clone();
+        let mut seq = 3;
+        apply(&p, &c, finding, seq).await;
+        if missing == "body" {
+            assert!(
+                get(&c, "thread.demo.17").await["reviews"][0]
+                    .get("findings")
+                    .is_none()
+            );
+            last = example("evt.forge.comment.v1", "edited-reply");
+            last["body"]["comment"] = json!(502);
+            seq += 1;
+            apply(&p, &c, last.clone(), seq).await;
+        }
+        for cold in [false, true] {
+            if cold {
+                apply(&Projector::default(), &c, last.clone(), seq).await;
+            }
+            let thread = get(&c, "thread.demo.17").await;
+            let f = &thread["reviews"][0]["findings"][0];
+            assert_eq!(f["body"], last["body"]["body"]);
+            assert_eq!(f["thread"], "502");
+            assert_eq!(f["line"], 42);
+            if missing == "body" {
+                assert_eq!(f["author"], "sam");
+            } else {
+                assert!(f.get("author").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn progress_extensions_cannot_redirect_completion() {
+    for key in ["run", "event"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let done = example("evt.builder.built.v1", "gate-pass-fresh");
+        let mut progress = example("evt.builder.progress.v1", "step-starts");
+        progress["env"]["about"]["head"] = done["env"]["about"]["head"].clone();
+        progress["body"]["work"]["id"] = done["body"]["id"].clone();
+        progress["body"][key] = json!("ended");
+        apply(&p, &c, progress, 1).await;
+        assert_eq!(
+            get(&c, "task.hgl-ai.2448").await["state"]["name"],
+            "BUILDING"
+        );
+        for projector in [&p, &Projector::default()] {
+            apply(projector, &c, done.clone(), 2).await;
+            assert!(
+                get(&c, "task.hgl-ai.2448").await.get("progress").is_none(),
+                "{key}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn earlier_start_disqualifies_a_contradictory_end_on_replay() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut end = example("evt.bridge.turn.v2", "ended");
+    end["body"]["notes"] = json!([{"id":"note-0007-7c1e"}]);
+    end["body"]["trigger"][0]["kind"] = json!("closed");
+    apply(&p, &c, end, 2).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "DONE");
+    for projector in [&p, &Projector::default()] {
+        apply(projector, &c, example("evt.bridge.turn.v2", "started"), 1).await;
+        assert_eq!(get(&c, "task.demo.12").await["slot"]["seq"], 115923);
+        assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
+    }
+}
+
+#[tokio::test]
+async fn tester_progress_uses_work_until_the_matching_run_ends() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut progress = example("evt.tester.progress.v1", "suite-ends");
+    progress["body"]["event"] = json!("ended");
+    progress["body"]["run"] = json!("other");
+    apply(&p, &c, progress, 1).await;
+    let key = "task.hgl-ai.2448";
+    assert_eq!(get(&c, key).await["state"]["name"], "TESTING");
+    let mut done = example("evt.tester.run.v1", "custom-ended");
+    done["env"].as_object_mut().unwrap().remove("about");
+    done["body"].as_object_mut().unwrap().remove("task");
+    done["body"]["work"] = json!({"id":"other"});
+    for projector in [&p, &Projector::default()] {
+        apply(projector, &c, done.clone(), 2).await;
+        assert!(get(&c, key).await.get("progress").is_none());
+    }
+}

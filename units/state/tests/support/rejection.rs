@@ -1,0 +1,99 @@
+//! A connected JetStream operation can be rejected as Invalid. MemoryHub's
+//! cut models a disconnect, so delegate everything except one chosen call.
+use hgl_ai_kit::{
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
+    SendReceipt, Time, hub::Result,
+};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+pub struct RejectOnce {
+    hub: Arc<dyn Hub>,
+    point: Mutex<Option<String>>,
+}
+
+impl RejectOnce {
+    pub fn new(hub: Arc<dyn Hub>) -> Arc<Self> {
+        Arc::new(Self {
+            hub,
+            point: Mutex::default(),
+        })
+    }
+
+    pub fn arm(&self, point: &str) {
+        *self.point.lock().unwrap() = Some(point.into());
+    }
+
+    pub fn fired(&self) -> bool {
+        self.point.lock().unwrap().is_none()
+    }
+
+    fn check(&self, key: &str) -> Result<()> {
+        let mut point = self.point.lock().unwrap();
+        if point.as_deref() == Some(key) {
+            *point = None;
+            return Err(HubError::Invalid(format!("operation rejected on {key}")));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Hub for RejectOnce {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        self.hub.publish(event).await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.hub.doc_get(name).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.doc_create(name, value).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.check(name)?;
+        self.hub.doc_update(name, value, revision).await
+    }
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.check(prefix)?;
+        self.hub.doc_keys(prefix).await
+    }
+}

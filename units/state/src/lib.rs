@@ -96,6 +96,7 @@ struct Event<'a> {
     at: String,
     stamp: String,
     folded: Value,
+    admitted: Vec<Value>,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
@@ -108,6 +109,7 @@ impl<'a> Event<'a> {
             at,
             stamp: utc_stamp(m.env.time),
             folded: json!({"id":m.env.id,"place":m.place.seq}),
+            admitted: Vec::new(),
         }
     }
     fn field(&self, name: &str) -> &Value {
@@ -286,17 +288,32 @@ fn valid_turn(b: &Value) -> bool {
 
 // An admission names the note by id. The cause and trigger can supply
 // missing NOTE evidence, but must agree on both identity and task.
-fn admitted_notes(e: &Event, prior: Option<&tasks::Admissions>) -> Option<Vec<Value>> {
+fn admitted_notes(
+    e: &Event,
+    prior: Option<&tasks::Admissions>,
+    start: Option<&tasks::Admissions>,
+) -> Option<Vec<Value>> {
     let b = e.b;
     let mut notes: Vec<_> = rows(&b["notes"])
         .iter()
         .map(|n| pick(n, &["id", "seq", "kind", "from"]))
         .collect();
-    if let Some(prior) = prior {
-        for note in &mut notes {
-            if let Some(evidence) = prior.get(text(&note["id"])) {
-                evidence.complete(note);
-            }
+    // The same turn must name its original admissions. An end may omit
+    // their optional fields, but cannot replace a known id or fact.
+    if start.is_some_and(|s| s.len() != notes.len()) {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for note in &mut notes {
+        let id = text(&note["id"]).to_owned();
+        if let Some(start) = start {
+            start.get(&id)?.complete(note)?;
+        }
+        if let Some(evidence) = prior.and_then(|p| p.get(&id)) {
+            evidence.complete(note)?;
+        }
+        if !ids.insert(id) {
+            return None;
         }
     }
     let task = e.task();
@@ -352,6 +369,23 @@ fn admitted_notes(e: &Event, prior: Option<&tasks::Admissions>) -> Option<Vec<Va
         }
         sources = deferred;
     }
+    let mut places = BTreeMap::new();
+    for note in &notes {
+        if let Some(seq) = note["seq"].as_u64()
+            && places.insert(seq, text(&note["id"])).is_some()
+        {
+            return None;
+        }
+    }
+    if let Some(prior) = prior {
+        for (id, evidence) in prior {
+            if let Some(owner) = evidence.place().and_then(|seq| places.get(&seq))
+                && *owner != id
+            {
+                return None;
+            }
+        }
+    }
     Some(notes)
 }
 
@@ -364,7 +398,7 @@ struct Picture {
     docs: BTreeMap<String, Value>,
     dirty: BTreeSet<String>,
     work: BTreeMap<Task, tasks::Work>,
-    inbox: BTreeMap<(String, String), tasks::Admissions>,
+    turn_starts: BTreeMap<(String, String), tasks::Admissions>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
     threads: BTreeMap<Task, thread::Thread>,
@@ -375,30 +409,30 @@ fn turn_key(e: &Event) -> (String, String) {
 }
 
 impl Picture {
-    fn admissions(&self, e: &Event) -> Option<&tasks::Admissions> {
-        match e.task() {
-            Some(task) => self.work.get(&task).map(|work| &work.evidence),
-            None => self.inbox.get(&turn_key(e)),
-        }
+    fn admissions(&self, e: &Event) -> Option<Vec<Value>> {
+        let prior = e
+            .task()
+            .and_then(|task| self.work.get(&task))
+            .map(|work| &work.evidence);
+        admitted_notes(e, prior, self.turn_starts.get(&turn_key(e)))
     }
 
-    // An inbox has no task row. Keep the resolved start until its own
-    // end so an ID-only admission can be matched after a restart too.
-    fn inbox_turn(&mut self, e: &Event) {
+    // Retain the start for this seat and turn, including taskless inboxes.
+    fn track_turn(&mut self, e: &Event) {
         let key = turn_key(e);
         match text(&e.b["phase"]) {
             "started" => {
                 let mut evidence = tasks::Admissions::new();
-                for note in admitted_notes(e, None).unwrap_or_default() {
+                for note in &e.admitted {
                     evidence
                         .entry(text(&note["id"]).into())
                         .or_default()
-                        .observe(&note, text(&note["kind"]), true);
+                        .observe(note, text(&note["kind"]), true);
                 }
-                self.inbox.insert(key, evidence);
+                self.turn_starts.insert(key, evidence);
             }
             "ended" | "failed" => {
-                self.inbox.remove(&key);
+                self.turn_starts.remove(&key);
             }
             _ => {}
         }
@@ -410,7 +444,7 @@ impl Picture {
             self.docs.insert(key, v);
         }
     }
-    async fn fold(&mut self, hub: &dyn Hub, e: &Event<'_>) -> Result<()> {
+    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<()> {
         self.through = e.msg.place.seq;
         if self.ids.contains_key(&e.msg.env.id) {
             return Ok(());
@@ -441,8 +475,14 @@ impl Picture {
                 self.fleet.skip(e, aside.place.seq, aside.message);
             }
         }
-        if e.kind == "evt.bridge.turn" && e.task().is_none() {
-            self.inbox_turn(e);
+        if e.kind == "evt.bridge.turn" {
+            // Earlier evidence may become visible on out-of-order replay.
+            // Never fold a contradictory end into either the seat or task.
+            let Some(notes) = self.admissions(e) else {
+                return Ok(());
+            };
+            e.admitted = notes;
+            self.track_turn(e);
         }
         let mut tasks = self.fleet.fold(e, &mut changes);
         if let Some(t) = e.task() {
@@ -454,9 +494,14 @@ impl Picture {
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
         match e.kind {
-            "evt.builder.progress" | "evt.tester.progress" | "evt.tester.run" => {
-                let id = e.b["run"].as_str().unwrap_or(text(&e.b["work"]["id"]));
-                let key = (e.unit.to_owned(), id.to_owned());
+            "evt.builder.progress" | "evt.tester.progress" => {
+                if let Some(t) = e.task() {
+                    self.running
+                        .insert((e.unit.into(), text(&e.b["work"]["id"]).into()), t);
+                }
+            }
+            "evt.tester.run" => {
+                let key = (e.unit.into(), text(&e.b["run"]).into());
                 if e.b["event"] == "ended" {
                     tasks.extend(self.running.remove(&key));
                 } else if let Some(t) = e.task() {
@@ -641,7 +686,7 @@ async fn replay(
     }
     for (at, msg, applied, _) in history {
         if applied {
-            picture.fold(hub, &Event::new(&msg, at)).await?;
+            picture.fold(hub, &mut Event::new(&msg, at)).await?;
         } else {
             // Keep the original wire available for the unit's aside.
             picture.through = msg.place.seq;
@@ -753,20 +798,18 @@ impl Projector {
         let mut slot = self.0.lock().await;
         if msg.env.kind == "evt.bridge.turn" {
             let e = Event::new(msg, String::new());
-            if admitted_notes(&e, None).is_none() {
-                let mut prefix = Picture::default();
-                let prior = match slot.as_ref() {
-                    Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
-                    _ => {
-                        replay(hub, &mut prefix, None, Some(msg.place.seq)).await?;
-                        &prefix
-                    }
-                };
-                if admitted_notes(&e, prior.admissions(&e)).is_none() {
-                    return Ok(Handled::Refused(
-                        "inconsistent or ambiguous turn notes".into(),
-                    ));
+            let mut prefix = Picture::default();
+            let prior = match slot.as_ref() {
+                Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
+                _ => {
+                    replay(hub, &mut prefix, None, Some(msg.place.seq)).await?;
+                    &prefix
                 }
+            };
+            if prior.admissions(&e).is_none() {
+                return Ok(Handled::Refused(
+                    "inconsistent or ambiguous turn notes".into(),
+                ));
             }
         }
         let key = format!("doc.state.event.{:020}", msg.place.seq);
@@ -783,7 +826,7 @@ impl Projector {
             *wire(&saved.value) == msg.to_json(),
             "EVT place reused by a different event"
         );
-        let e = Event::new(
+        let mut e = Event::new(
             msg,
             saved.value["at"]
                 .as_str()
@@ -803,7 +846,7 @@ impl Projector {
                     && !(e.task().is_some()
                         && e.pr().is_some_and(|k| p.table.orphans.contains(&k))) =>
             {
-                p.fold(hub, &e).await?;
+                p.fold(hub, &mut e).await?;
                 p
             }
             _ => restore(hub, Some(msg.place.seq)).await?,

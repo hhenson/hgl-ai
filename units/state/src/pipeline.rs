@@ -30,14 +30,16 @@ fn forge_action<'a>(e: &'a Event) -> &'a str {
         ""
     }
 }
-fn names_head(action: &str) -> bool {
-    matches!(
-        action,
-        "pull-request-read"
-            | "pull-request-synchronized"
-            | "pull-request-opened"
-            | "pull-request-merged"
-    )
+// The lander can report the merged head before the forge reports its push.
+fn names_head(e: &Event) -> bool {
+    e.kind == "evt.lander.landed"
+        || matches!(
+            forge_action(e),
+            "pull-request-read"
+                | "pull-request-synchronized"
+                | "pull-request-opened"
+                | "pull-request-merged"
+        )
 }
 impl Table {
     // A link can arrive after comments or reviews. Discover it before
@@ -45,7 +47,7 @@ impl Table {
     pub fn discover(&mut self, e: &Event, heads: &mut BTreeMap<(String, u64), String>) {
         let Some(key) = e.pr() else { return };
         if let Some(h) = e.head() {
-            if names_head(forge_action(e)) {
+            if names_head(e) {
                 heads.insert(key.clone(), h.to_owned());
             }
             if let Some(t) = e.task().filter(|t| t.repo == key.0) {
@@ -147,7 +149,7 @@ impl Table {
         let opens = action == "pull-request-opened";
         let closes = matches!(action, "pull-request-closed" | "pull-request-merged")
             || e.kind == "evt.lander.landed";
-        let authoritative = names_head(action);
+        let authoritative = names_head(e);
         let was_closed = self.closed.contains(&key);
         if opens {
             self.closed.remove(&key);
