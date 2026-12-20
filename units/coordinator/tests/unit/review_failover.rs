@@ -155,9 +155,10 @@ fn first_bind_preserves_the_landing_order_after_a_handover() {
         .unwrap();
 
     // C will release only c. Binding A now would strand B without b.
-    assert_eq!(
-        f.select(1, "review").unwrap_err(),
-        "would leave no order in which all tasks can land"
+    let why = f.select(1, "review").unwrap_err();
+    assert!(
+        why.contains("no landing order") && why.contains("1 of 3"),
+        "{why}"
     );
     land(&mut f, 3, &[]);
     assert!(f.select(1, "review").is_err());
@@ -166,8 +167,7 @@ fn first_bind_preserves_the_landing_order_after_a_handover() {
     assert!(f.snapshot.in_hand().is_empty());
 }
 
-#[test]
-fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
+fn two_finals() -> Fixture {
     let mut f = fixtures();
     f.limit("a", 4);
     f.limit("c", 1);
@@ -182,62 +182,22 @@ fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
         [("frontier", "a"), ("final", "b")],
     );
     cut(&mut f, 3);
+    f
+}
+
+#[test]
+fn a_spent_reviewer_can_trade_its_final_slot_for_another_tasks_final() {
+    let mut f = two_finals();
     handover(&mut f, "c");
     land(&mut f, 2, &[("review-final", "b")]);
     land(&mut f, 1, &[("review-final", "a")]);
 }
 
-// Independent oracle: charge existing workers up front. Each task needs
-// all remaining stages together, then releases all its workers on landing.
-fn landing_order(
-    mut free: [usize; 4],
-    held: [Vec<usize>; 3],
-    stages: [&[usize]; 3],
-) -> Option<[usize; 3]> {
-    for &account in held.iter().flatten() {
-        free[account] = free[account].checked_sub(1)?;
-    }
-    [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ]
-    .into_iter()
-    .find(|order| {
-        let mut free = free;
-        for &n in order {
-            let mut room = free;
-            for &account in stages[n] {
-                if room[account] == 0 {
-                    return false;
-                }
-                room[account] -= 1;
-            }
-            for &account in &held[n] {
-                free[account] += 1;
-            }
-        }
-        true
-    })
-}
+#[path = "oracle.rs"]
+mod oracle;
+use oracle::Case;
 
-fn can_finish(
-    target: usize,
-    free_a: usize,
-    mut stages: [&[usize]; 3],
-    bound: Option<usize>,
-) -> bool {
-    let mut held = [vec![0, target], vec![0], vec![0]];
-    if let Some(task) = bound {
-        held[task].push(stages[task][0]);
-        stages[task] = &stages[task][1..];
-    }
-    landing_order([3 + free_a, 1, 1, 1], held, stages).is_some()
-}
-
+const CLASSES: [Complexity; 3] = [CLASS, Complexity::Complex, Complexity::Simple];
 const HOSTS: [&str; 4] = ["a", "b", "c", "d"];
 
 fn each_cut(mut check: impl FnMut(Fixture, usize, [&[usize]; 3])) {
@@ -257,31 +217,90 @@ fn each_cut(mut check: impl FnMut(Fixture, usize, [&[usize]; 3])) {
 }
 
 #[track_caller]
-fn check_failover(f: &Fixture, targets: &[(usize, bool)], context: std::fmt::Arguments<'_>) {
-    let pick = move_reviewer(f).map(|binding| binding.host);
-    if targets.iter().any(|&(_, safe)| safe) {
-        assert!(
-            targets
-                .iter()
-                .any(|&(i, safe)| safe && pick.as_deref() == Ok(HOSTS[i])),
-            "{context}, targets={targets:?}, pick={pick:?}"
-        );
+fn check(
+    f: &Fixture,
+    case: &Case,
+    n: usize,
+    role: &str,
+    request: Request,
+    expected: Option<usize>,
+) -> bool {
+    let worker = task(n as u64 + 1).worker(role);
+    let answer = f.pool().recommend(&worker, CLASSES[n], request, None);
+    assert_eq!(
+        answer.as_ref().ok().map(|pick| pick.binding.host.as_str()),
+        expected.map(|i| HOSTS[i]),
+        "{case:?}, {worker:?} {request:?}: {answer:?}"
+    );
+    answer.is_ok()
+}
+
+fn due_reviews(f: &Fixture, case: &Case) {
+    let mut progress = false;
+    for (n, stages) in case.stages.iter().enumerate() {
+        let role = match stages.len() {
+            2 => "review",
+            1 => "review-final",
+            // With both stages bound, landing itself is already possible.
+            _ => {
+                progress = true;
+                continue;
+            }
+        };
+        let expected = case.choice(n, None, true, &stages[..1]);
+        progress |= check(f, case, n, role, Request::Bind, expected);
+    }
+    assert!(case.longest().0 != 3 || progress, "stalled: {case:?}");
+}
+
+fn check_cut(f: &Fixture, free: usize, stages: [&[usize]; 3], current: usize) {
+    let case = Case {
+        limits: [3 + free, 1, 1, 1],
+        held: [vec![0, current], vec![0], vec![0]],
+        stages: stages.map(Vec::from),
+    };
+    due_reviews(f, &case);
+    // frontier on b is spent. After either handover, the current
+    // host is familiar and preferred on Rebind.
+    let targets = if current == 3 { [3, 2] } else { [2, 3] };
+    for request in [Request::Failover, Request::Rebind] {
+        let offers = if request == Request::Failover && current != 1 {
+            &targets[1..]
+        } else {
+            &targets[..]
+        };
+        let expected = case.choice(0, Some(current), false, offers);
+        check(f, &case, 0, "review", request, expected);
     }
 }
 
 #[test]
 fn failover_keeps_a_landing_order_whenever_one_exists() {
+    let mut count = 0;
     each_cut(|f, free, stages| {
-        check_failover(
-            &f,
-            &[2, 3].map(|i| (i, can_finish(i, free, stages, None))),
-            format_args!("stages={stages:?}, free={free}"),
-        );
+        check_cut(&f, free, stages, 1);
+        count += 1;
     });
+    assert_eq!(count, 1152);
 }
 
 #[test]
-fn review_11257_only_waiting_preserves_the_order_after_the_cut() {
+fn first_review_never_takes_the_last_landing_order() {
+    each_cut(|mut f, free, stages| {
+        let reviewer = task(1).worker("review");
+        let first = f.snapshot.workers[&reviewer].current.clone().unwrap();
+        for target in [2, 3] {
+            let host = HOSTS[target];
+            f.snapshot
+                .seat(json!({"seat":reviewer.parts(),"bindings":[first,
+                {"number":2,"host":host,"account":host,"model":"frontier"}]}))
+                .unwrap();
+            check_cut(&f, free, stages, target);
+        }
+    });
+}
+
+fn review_11257() -> Fixture {
     let mut f = four_accounts();
     f.rules.mix[1].models[0].accounts = vec!["d".into(), "c".into()];
     f.rules.mix[2].models[0].accounts = vec!["a".into()];
@@ -306,50 +325,300 @@ fn review_11257_only_waiting_preserves_the_order_after_the_cut() {
     ]))
     .unwrap();
 
-    // Accounts a..d are 0..3. Only task 3 can release b for task 2.
-    let order = |c, reviewer| {
-        landing_order(
-            [2, 2, c, 1],
-            [vec![0, reviewer], vec![0], vec![1, 1]],
-            [&[0], &[2, 1], &[]],
-        )
-    };
-    assert_eq!(order(1, 3), Some([2, 1, 0]));
-    assert_eq!(order(1, 2), None);
-    // d is spent. Waiting is outside C2's candidate set (#2567).
-    // With one extra slot on c the same fixture exercises C2 positively.
+    for (host, limit) in HOSTS.into_iter().zip([2, 2, 1, 1]) {
+        f.limit(host, limit);
+    }
+    f
+}
+
+fn unbind_first(f: &mut Fixture) {
+    f.snapshot.workers.remove(&task(1).worker("review"));
+    f.rules.mix[1].models[0]
+        .accounts
+        .retain(|login| login != "d");
+}
+
+#[test]
+fn review_11257_only_waiting_preserves_the_order_after_the_cut() {
+    let mut f = review_11257();
     for c in [1, 2] {
-        for (host, limit) in HOSTS.into_iter().zip([2, 2, c, 1]) {
-            f.limit(host, limit);
+        f.limit("c", c);
+        let case = Case {
+            limits: [2, 2, c, 1],
+            held: [vec![0, 3], vec![0], vec![1, 1]],
+            stages: [vec![0], vec![2, 1], vec![]],
+        };
+        assert_eq!(case.longest(), (3, [2, 1, 0]));
+        let expected = case.choice(0, Some(3), false, &[2]);
+        assert_eq!(expected, (c == 2).then_some(2));
+        check(&f, &case, 0, "review", Request::Failover, expected);
+        check(&f, &case, 0, "review", Request::Rebind, expected);
+    }
+    f.limit("c", 1);
+    unbind_first(&mut f);
+    assert!(
+        f.select(1, "review")
+            .unwrap_err()
+            .contains("no landing order")
+    );
+    land(&mut f, 3, &[]);
+    land(&mut f, 2, &[("review", "c"), ("review-final", "b")]);
+    land(&mut f, 1, &[("review", "c"), ("review-final", "a")]);
+}
+
+#[test]
+fn review_11257_prefer_three_landings_to_one_when_four_is_impossible() {
+    let mut f = review_11257();
+    f.rules.tasks_in_hand = Some(4);
+    for login in ["e", "f"] {
+        f.rules.accounts.insert(
+            login.into(),
+            serde_json::from_value(json!({
+                "host":login, "user":"user", "runtime":"codex", "workers":1
+            }))
+            .unwrap(),
+        );
+        f.usage.push(record(login, login, 50., NOW, NOW));
+    }
+    f.rules.mix[1].models[0].accounts.push("e".into());
+    // Task 4 needs another place on f, held by its own author.
+    add_reviews(
+        &mut f,
+        4,
+        Complexity::Any,
+        [("frontier", "f"), ("final", "e")],
+    );
+    f.bound(4, "impl", "f", "balanced");
+    f.snapshot.tasks.get_mut(&task(4)).unwrap().class = Some(Complexity::Any);
+    assert_eq!(move_reviewer(&f).unwrap().host, "e");
+    f.rules.mix[1].models[0]
+        .accounts
+        .retain(|login| login != "e");
+    let why = move_reviewer(&f).unwrap_err();
+    assert!(
+        why.contains("no landing order") && why.contains("1 of 4") && why.contains("account limit"),
+        "{why}"
+    );
+    f.rules.mix[1].models[0].accounts.push("e".into());
+    unbind_first(&mut f);
+    assert_eq!(f.select(1, "review").unwrap().host, "e");
+    f.bound(1, "review", "e", "frontier");
+    land(&mut f, 3, &[]);
+    land(&mut f, 2, &[("review", "c"), ("review-final", "b")]);
+    land(&mut f, 1, &[("review-final", "a")]);
+    assert!(f.snapshot.in_hand().contains(&task(4)));
+}
+
+#[test]
+fn review_11237_rebind_on_class_change_leaves_b_able_to_land_first() {
+    let mut three = three_tasks("a", ["b", "c"], ["a", "d"]);
+    cut(&mut three, 3);
+    for (mut f, target) in [(three, "d"), (two_finals(), "c")] {
+        // The new class offers c (and d in the three-task case), never b.
+        f.usage[1].exhaustion.clear();
+        for row in &mut f.rules.mix[1..=2] {
+            row.class = Complexity::Any;
         }
-        let safe = order(c, 2).is_some();
-        assert_eq!(safe, c == 2);
-        check_failover(&f, &[(2, safe)], format_args!("review 11257, c={c}"));
+        f.rules.mix[1].models[0].accounts.retain(|a| a != "b");
+        let reviewer = task(1).worker("review");
+        let next = f
+            .pool()
+            .recommend(&reviewer, Complexity::Any, Request::Rebind, None)
+            .unwrap()
+            .binding;
+        assert_eq!(next.host, target);
+        let first = &f.snapshot.workers[&reviewer].current;
+        f.snapshot
+            .seat(json!({"seat":reviewer.parts(),"bindings":[first,next]}))
+            .unwrap();
+        f.snapshot.tasks.get_mut(&task(1)).unwrap().class = Some(Complexity::Any);
+        if target == "d" {
+            land(&mut f, 2, &[("review", "b"), ("review-final", "c")]);
+            land(&mut f, 1, &[("review-final", "a")]);
+            land(&mut f, 3, &[("review", "a"), ("review-final", "d")]);
+        } else {
+            land(&mut f, 2, &[("review-final", "b")]);
+            land(&mut f, 1, &[("review-final", "a")]);
+        }
+    }
+}
+
+// Each worker with a choice has a separate offer per account, all of
+// one model. This makes the tie order explicit, even on a handover.
+const ORDER: [usize; 4] = [2, 3, 1, 0];
+const ROLES: [&str; 5] = ["impl", "review", "review-final", "debug", "test"];
+
+fn offer_roles(f: &mut Fixture, class: Complexity, role: usize, accounts: &[usize]) {
+    let model = ["balanced", "frontier", "final", "frontier", "frontier"][role];
+    f.rules.mix.push(Row {
+        class,
+        role: ROLES[role].into(),
+        models: accounts
+            .iter()
+            .map(|&i| Offer {
+                model: model.into(),
+                accounts: vec![HOSTS[i].into()],
+            })
+            .collect(),
+    });
+}
+
+fn check_workers(authors: [usize; 3], unbound: [usize; 3], spare: usize) {
+    let mut f = four_accounts();
+    f.rules.mix.clear();
+    let mut case = Case {
+        limits: [0; 4],
+        held: authors.map(|a| vec![a]),
+        stages: [vec![2, 0], vec![1, 2], vec![0, 3]],
+    };
+    for (n, class) in CLASSES.into_iter().enumerate() {
+        let issue = n as u64 + 1;
+        let stages = &mut case.stages[n];
+        case.held[n].extend(stages.drain(..2 - unbound[n]));
+        for (role, &old) in case.held[n].iter().enumerate() {
+            f.bound(
+                issue,
+                ROLES[role],
+                HOSTS[old],
+                ["balanced", "frontier", "final"][role],
+            );
+            offer_roles(&mut f, class, role, &ORDER);
+        }
+        for (i, account) in stages.iter().enumerate() {
+            offer_roles(
+                &mut f,
+                class,
+                i + 3 - unbound[n],
+                std::slice::from_ref(account),
+            );
+        }
+        for role in [3, 4] {
+            offer_roles(&mut f, class, role, &ORDER);
+        }
+        // The split-author family also has an open debug and test ask.
+        if authors[2] != 0 && n < 2 {
+            let role = ROLES[n + 3];
+            f.bound(issue, role, "d", "frontier");
+            case.held[n].push(3);
+            f.snapshot
+                .tasks
+                .get_mut(&task(issue))
+                .unwrap()
+                .asks
+                .insert(role.into(), ["ask".into()].into());
+        }
+        f.snapshot.tasks.get_mut(&task(issue)).unwrap().class = Some(class);
+    }
+    for (i, occupied) in case.occupied().into_iter().enumerate() {
+        case.limits[i] = occupied + ((spare >> i) & 1);
+        f.limit(HOSTS[i], case.limits[i]);
+    }
+
+    due_reviews(&f, &case);
+    for (n, held) in case.held.iter().enumerate() {
+        let bound = 3 - unbound[n];
+        for (role, &old) in held[..bound].iter().enumerate() {
+            let other = ORDER.into_iter().filter(|&i| i != old).collect::<Vec<_>>();
+            for (request, offers) in [
+                (Request::Failover, other.as_slice()),
+                (Request::Rebind, &ORDER[..]),
+            ] {
+                let expected = case.choice(n, Some(old), false, offers);
+                check(&f, &case, n, ROLES[role], request, expected);
+            }
+        }
+        for role in ["debug", "test"] {
+            if held.len() > bound && role == ROLES[3 + n] {
+                let expected = case.choice(n, Some(3), false, &[2, 1, 0]);
+                check(&f, &case, n, role, Request::Failover, expected);
+            } else {
+                let expected = case.choice(n, None, false, &ORDER);
+                check(&f, &case, n, role, Request::Bind, expected);
+            }
+        }
     }
 }
 
 #[test]
-fn first_review_never_takes_the_last_landing_order() {
-    each_cut(|mut f, free, stages| {
-        let reviewer = task(1).worker("review");
-        let first = f.snapshot.workers[&reviewer].current.clone().unwrap();
-        for target in [2, 3] {
-            let host = HOSTS[target];
-            f.snapshot
-                .seat(json!({"seat":reviewer.parts(),"bindings":[first,
-                {"number":2,"host":host,"account":host,"model":"frontier"}]}))
-                .unwrap();
-            let before = can_finish(target, free, stages, None);
-            for (n, class) in [(1, Complexity::Complex), (2, Complexity::Simple)] {
-                let w = task(n as u64 + 1).worker("review");
-                let answer = f.pool().recommend(&w, class, Request::Bind, None);
-                if before && !can_finish(target, free, stages, Some(n)) {
-                    assert!(
-                        answer.is_err(),
-                        "stages={stages:?}, free={free}, host={host}, worker={w:?}, answer={answer:?}"
-                    );
-                }
+fn every_due_worker_preserves_the_best_landing_count_and_offer_order() {
+    // 2 author layouts × every 0/1/2 unbound stage count per task ×
+    // every combination of zero or one spare place per account.
+    for authors in [[0, 0, 0], [0, 1, 2]] {
+        for pattern in 0..27 {
+            let unbound = [pattern % 3, pattern / 3 % 3, pattern / 9];
+            for spare in 0..16 {
+                check_workers(authors, unbound, spare);
             }
         }
-    });
+    }
+}
+
+#[test]
+fn idle_helpers_hold_no_room_until_a_repeat_ask_or_host_change() {
+    for role in ["debug", "test"] {
+        let mut f = four_accounts();
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, role, "c", "frontier");
+        f.limit("b", 1);
+        f.limit("c", 1);
+        let row = f.rules.mix.iter_mut().find(|r| r.role == role).unwrap();
+        row.models[0].accounts.extend(["c".into(), "d".into()]);
+        let worker = task(1).worker(role);
+        let ask = |f: &Fixture, host| {
+            f.pool()
+                .recommend(&worker, CLASS, Request::Rebind, Some(host))
+        };
+        // Both b and c are needed. Reusing c would take the only order,
+        // just as a build that requires b would.
+        assert!(f.select(1, role).unwrap_err().contains("no landing order"));
+        assert!(ask(&f, "b").unwrap_err().contains("no landing order"));
+        assert_eq!(ask(&f, "d").unwrap().binding.host, "d");
+        assert_eq!(f.select(1, "review").unwrap().host, "c");
+    }
+}
+
+#[test]
+fn a_replacement_author_can_share_the_last_final_slot_in_turn() {
+    let mut f = four_accounts();
+    f.limit("b", 1);
+    f.limit("c", 2);
+    for n in [1, 2] {
+        f.bound(n, "impl", "a", "balanced");
+        f.bound(n, "review", "c", "frontier");
+    }
+    // Neither author may take b. Moving to d leaves each final room
+    // in turn, though admission would require both to fit at once.
+    f.rules.mix[0].models = ["b", "d"]
+        .map(|login| serde_json::from_value(offer("balanced", &[login])).unwrap())
+        .into();
+    for request in [Request::Failover, Request::Rebind] {
+        let answer = f
+            .pool()
+            .recommend(&task(1).worker("impl"), CLASS, request, None)
+            .unwrap();
+        assert_eq!(answer.binding.host, "d");
+    }
+}
+
+#[test]
+fn a_runnable_final_does_not_break_an_equal_landing_count_tie() {
+    let mut f = fixtures();
+    f.limit("a", 3);
+    f.limit("b", 1);
+    f.rules.mix[1].models = ["b", "c"]
+        .map(|login| serde_json::from_value(offer("frontier", &[login])).unwrap())
+        .into();
+    f.rules.mix[2].models[0].accounts = vec!["a".into()];
+    f.bound(1, "impl", "a", "balanced");
+    f.bound(2, "review", "c", "frontier");
+    add_reviews(
+        &mut f,
+        2,
+        Complexity::Complex,
+        [("frontier", "c"), ("final", "b")],
+    );
+    // c would let task 2 bind its final immediately. Both choices let
+    // both tasks land, so the first offer b wins.
+    land(&mut f, 1, &[("review", "b"), ("review-final", "a")]);
+    land(&mut f, 2, &[("review-final", "b")]);
 }

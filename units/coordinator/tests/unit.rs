@@ -264,9 +264,10 @@ fn a_blocked_review_leaves_another_task_room_to_land() {
 
         f.limit("a", 2);
         f.limit("b", 1);
-        assert_eq!(
-            f.select(1, "review").unwrap_err(),
-            "would block reviews for demo#2"
+        let why = f.select(1, "review").unwrap_err();
+        assert!(
+            why.contains("no landing order") && why.contains("account limit"),
+            "{why}"
         );
         for (role, login) in [("review", first), ("review-final", last)] {
             let worker = task(2).worker(role);
@@ -706,6 +707,12 @@ fn an_outgoing_author_only_excludes_its_family_if_it_wrote() {
         .unwrap();
     assert!(f.select(1, "review").is_err());
     f.snapshot.workers.get_mut(&w).unwrap().cleared = false;
+    // Rule 4 permits a tie at zero. With frontier also offered for
+    // review, waiting can land and switching would lose both families.
+    assert!(pick(&f).is_ok());
+    f.rules.mix[1]
+        .models
+        .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
     assert!(pick(&f).unwrap_err().contains("independent"));
 }
 
@@ -867,6 +874,9 @@ fn account_order_then_usage_then_history_load_and_name() {
     f.bound(2, "impl", "b", "balanced");
     assert_eq!(choose(&f), "c");
     f.bound(1, "test", "b", "frontier");
+    // Familiarity only wins once b has room for task 2's final as well.
+    assert_eq!(choose(&f), "c");
+    f.limit("b", 3);
     assert_eq!(choose(&f), "b");
     f.usage[2].buckets[0].used_pct = 10.;
     assert_eq!(choose(&f), "c");
