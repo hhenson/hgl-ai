@@ -134,3 +134,14 @@ async fn two_large_skips_fit_live_jetstream_and_replay() {
     };
     support::large_skips(&c).await;
 }
+
+#[tokio::test]
+async fn oversized_rebuild_keeps_the_live_document_unchanged() {
+    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let live = LaidOut::start(&layout, &["state"]).await;
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(live.connect("state", Arc::new(UtcClock)).await.unwrap()),
+    };
+    support::oversized_rebuild(&c).await;
+}

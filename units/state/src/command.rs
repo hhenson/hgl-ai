@@ -31,6 +31,20 @@ pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<i64>> {
     }))
 }
 
+fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
+    ensure!(
+        first["withdrawn"] != true
+            && part["withdrawn"] != true
+            && part["part"] == n
+            && part["unit"] == first["unit"]
+            && part["folded"] == first["folded"]
+            && first["set_id"].is_string()
+            && part["set_id"] == first["set_id"],
+        "unit parts changed"
+    );
+    Ok(())
+}
+
 async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
     let name = key.strip_prefix("doc.state.").unwrap_or(key);
     ensure!(
@@ -58,10 +72,7 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
             "no such part"
         );
         if unit_part {
-            ensure!(
-                doc.value["part"] == n && doc.value["folded"] == first.value["folded"],
-                "unit parts changed"
-            );
+            check_unit_part(&first.value, &doc.value, n)?;
         }
         Some(first)
     } else {
@@ -109,12 +120,7 @@ async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
                         .await?
                         .context("missing unit part")?
                         .value;
-                    ensure!(
-                        part["withdrawn"] != true
-                            && part["part"] == n
-                            && part["folded"] == values[index]["folded"],
-                        "unit parts changed"
-                    );
+                    check_unit_part(&values[index], &part, n)?;
                     values.push(part);
                 }
             }
@@ -210,7 +216,19 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
             // The full wire stays in the unit document. Status lists
             // identifiers and positions only, never a note or event body.
             let mut aside = Vec::new();
+            let mut overrides = Vec::new();
             for unit in all(hub, "unit").await? {
+                for record in rows(&unit["overrides"]) {
+                    let mut summary = pick(
+                        record,
+                        &["request", "way", "by", "outcome", "time", "place"],
+                    );
+                    summary["unit"] = unit["unit"].clone();
+                    summary["item"] = pick(&record["item"], &["id", "repo", "pr", "head", "at"]);
+                    sanitize(&mut summary);
+                    summary["reason"] = json!(single_line(text(&record["reason"]), 200));
+                    overrides.push(summary);
+                }
                 for item in rows(&unit["aside"]) {
                     let id = &item["message"]["env"]["id"];
                     let place = &item["place"];
@@ -230,6 +248,21 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
             }
             let mut result = json!({"tasks":tasks,"hosts":hosts,"seats":seats,"aside":aside});
             sanitize(&mut result);
+            overrides.sort_by_key(|v| v["place"]["seq"].as_u64());
+            for r in &overrides {
+                writeln!(
+                    lines,
+                    "{} override {} {} {} by {} at EVT/{} {}",
+                    text(&r["unit"]),
+                    text(&r["request"]),
+                    text(&r["way"]),
+                    text(&r["outcome"]),
+                    text(&r["by"]),
+                    r["place"]["seq"],
+                    text(&r["reason"])
+                )?;
+            }
+            result["overrides"] = Value::Array(overrides);
             Ok(Done::new(result, lines))
         }
         _ => Err(Usage("status [REPO#N] | state get KEY".into()).into()),

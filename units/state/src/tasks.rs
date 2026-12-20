@@ -50,6 +50,7 @@ impl NotesIndex {
 #[derive(Default)]
 struct NoteEvidence {
     seq: Option<u64>,
+    from: Value,
     kind: String,
     seat: String,
     admitted: bool,
@@ -129,6 +130,25 @@ impl Work {
         remove(&mut self.row, &["slot", "queue"]);
         self.end("all");
     }
+    // A turn end can repeat just the ids of the notes its start admitted.
+    // Resolve missing fields before matching coalesced triggers.
+    pub(super) fn complete_admission(&self, note: &mut Value) {
+        let Some(prior) = self.evidence.get(text(&note["id"])) else {
+            return;
+        };
+        if note["seq"].is_null()
+            && let Some(seq) = prior.seq
+        {
+            note["seq"] = json!(seq);
+        }
+        if note["kind"].is_null() && !prior.kind.is_empty() {
+            note["kind"] = json!(prior.kind);
+        }
+        if note["from"].is_null() && !prior.from.is_null() {
+            note["from"] = prior.from.clone();
+        }
+    }
+
     // v2 scan_notes. Decision and admission can race and a turn end can
     // repeat the start's notes. Retain both bits after retirement.
     fn note(&mut self, n: &Value, kind: &str, seat: &str, decision: bool, stamp: &str) {
@@ -136,6 +156,9 @@ impl Work {
         let evidence = self.evidence.entry(id.into()).or_default();
         if !decision {
             evidence.admitted = true;
+            if !n["from"].is_null() {
+                evidence.from = n["from"].clone();
+            }
             self.started.insert(id.into());
         }
         if decision || evidence.seat.is_empty() {
@@ -308,7 +331,10 @@ impl Work {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
-        for n in admitted_notes(e).unwrap_or_default() {
+        for n in admitted_notes(e, None)
+            .or_else(|| admitted_notes(e, Some(self)))
+            .unwrap_or_default()
+        {
             let recipient = n["to"]
                 .as_str()
                 .or(e.msg.env.seat.as_deref())

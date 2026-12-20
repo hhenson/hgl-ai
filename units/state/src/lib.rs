@@ -236,7 +236,7 @@ impl<'a> Event<'a> {
             "evt.bridge.host" => rows(&b["trees"])
                 .iter()
                 .all(|tree| valid_tree(text(&b["host"]), tree)),
-            "evt.bridge.turn" => valid_turn(b) && admitted_notes(self).is_some(),
+            "evt.bridge.turn" => valid_turn(b),
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
@@ -285,12 +285,17 @@ fn valid_turn(b: &Value) -> bool {
 
 // An admission names the note by id. The cause and trigger can supply
 // missing NOTE evidence, but must agree on both identity and task.
-fn admitted_notes(e: &Event) -> Option<Vec<Value>> {
+fn admitted_notes(e: &Event, prior: Option<&tasks::Work>) -> Option<Vec<Value>> {
     let b = e.b;
     let mut notes: Vec<_> = rows(&b["notes"])
         .iter()
         .map(|n| pick(n, &["id", "seq", "kind", "from"]))
         .collect();
+    if let Some(work) = prior {
+        for note in &mut notes {
+            work.complete_admission(note);
+        }
+    }
     let task = e.task();
     let mut sources = Vec::new();
     if let Some(cause) = b.get("note") {
@@ -522,6 +527,18 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
         writer,
         ..Default::default()
     };
+    replay(hub, &mut picture, delivering, None).await?;
+    Ok(picture)
+}
+
+// A cold validation of an ambiguous turn uses only the earlier fold.
+// It must not claim the writer, index the turn or repair any documents.
+async fn replay(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    delivering: Option<u64>,
+    before: Option<u64>,
+) -> Result<()> {
     let mut keys = hub.doc_keys("doc.state.event.").await?;
     keys.sort();
     let mut history = Vec::new();
@@ -529,6 +546,9 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
     let mut excluded = BTreeMap::new();
     for key in keys.into_iter().filter(|k| k != WRITER) {
         let seq = key.rsplit('.').next().unwrap().parse()?;
+        if before.is_some_and(|limit| seq >= limit) {
+            break;
+        }
         let doc = hub.doc_get(&key).await?.context("missing event")?;
         let msg = Message::decode(
             &serde_json::to_vec(wire(&doc.value))?,
@@ -592,8 +612,10 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
             picture.ids.insert(msg.env.id.clone(), msg.place.seq);
         }
     }
-    repair_partial(hub, &mut picture, &excluded).await?;
-    Ok(picture)
+    if before.is_none() {
+        repair_partial(hub, picture, &excluded).await?;
+    }
+    Ok(())
 }
 
 // Replay already replaces keys that still have contributors. A failed
@@ -687,12 +709,78 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
     Ok(())
 }
 
+// Service::record writes the full before/after pair to KV and publishes
+// that same record inside an EVT envelope. Both must fit before the CAS.
+fn check_rebuild_record(
+    hub: &dyn Hub,
+    req: &Message,
+    ov: &Override,
+    changed: Changed,
+) -> Result<Changed> {
+    use hgl_ai_kit::{
+        Draft,
+        hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES},
+        way::{Outcome, Record},
+    };
+    let record = Record {
+        request: req.env.id.clone(),
+        by: req.env.sender.clone(),
+        way: ov.way.clone(),
+        item: ov.item.clone(),
+        reason: ov.reason.clone(),
+        thread: ov.thread.clone(),
+        outcome: Outcome::Done,
+        refusal: None,
+        changed,
+    };
+    let body = serde_json::to_value(&record)?;
+    ensure!(
+        serde_json::to_vec(&body)?.len() <= MAX_DOC_BYTES,
+        "rebuild record exceeds the document limit"
+    );
+    // The kit chooses the claim's event id. Reserve the full id allowed
+    // by envelope.v1 and the widest possible revision.
+    let (env, body) = Draft::new("evt.state.override", body)
+        .v(1)
+        .id("x".repeat(160))
+        .stamp("state", hub.clock().as_ref());
+    let event = Message {
+        env,
+        body,
+        place: Place::new(EVENTS, 0),
+    };
+    ensure!(
+        event.encode().len() <= MAX_MESSAGE_BYTES,
+        "rebuild record exceeds the event limit"
+    );
+    Ok(record.changed)
+}
+
 #[derive(Default)]
 pub struct Projector(Mutex<Option<Picture>>);
 
 impl Projector {
-    async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<()> {
+    async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {
         let mut slot = self.0.lock().await;
+        if msg.env.kind == "evt.bridge.turn" {
+            let e = Event::new(msg, String::new());
+            if admitted_notes(&e, None).is_none() {
+                let mut prefix = Picture::default();
+                let prior = match slot.as_ref() {
+                    Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
+                    _ => {
+                        replay(hub, &mut prefix, None, Some(msg.place.seq)).await?;
+                        &prefix
+                    }
+                };
+                let work = e.task().and_then(|task| prior.work.get(&task));
+                if admitted_notes(&e, work).is_none() {
+                    return Ok(Handled::Refused(
+                        "inconsistent or ambiguous turn notes".into(),
+                    ));
+                }
+            }
+        }
         let key = format!("doc.state.event.{:020}", msg.place.seq);
         let created = match hub
             .doc_create(&key, json!({"message":msg.to_json(),"pending":true}))
@@ -754,32 +842,40 @@ impl Projector {
             check_writer(hub, picture.writer).await?;
         }
         *slot = Some(picture);
-        Ok(())
+        Ok(Handled::Done)
     }
-    async fn rebuild(&self, hub: &dyn Hub, key: &str) -> Result<Changed> {
+    async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
+        let key = ov.item.id.as_deref().context("missing rebuild key")?;
         let mut guard = self.0.lock().await;
         *guard = None;
         let mut p = restore(hub, None).await?;
         let value = p.docs.remove(key).context("no events for that key")?;
         let old = hub.doc_get(key).await?;
-        check_writer(hub, p.writer).await?;
         ensure!(
             old.as_ref()
                 .and_then(|d| d.value["folded"]["place"].as_u64())
                 <= Some(p.through),
             "newer fold already published"
         );
+        let mut changed = check_rebuild_record(
+            hub,
+            req,
+            ov,
+            Changed {
+                before: old.as_ref().map(|d| d.value.clone()),
+                after: Some(value.clone()),
+                revision: Some(u64::MAX),
+                ..Default::default()
+            },
+        )?;
+        check_writer(hub, p.writer).await?;
         let revision = match &old {
             Some(d) if d.value == value => d.revision,
-            Some(d) => hub.doc_update(key, value.clone(), d.revision).await?,
-            None => hub.doc_create(key, value.clone()).await?,
+            Some(d) => hub.doc_update(key, value, d.revision).await?,
+            None => hub.doc_create(key, value).await?,
         };
-        Ok(Changed {
-            before: old.map(|d| d.value),
-            after: Some(value),
-            revision: Some(revision.0),
-            ..Default::default()
-        })
+        changed.revision = Some(revision.0);
+        Ok(changed)
     }
 }
 #[async_trait::async_trait]
@@ -789,7 +885,7 @@ impl Unit for Projector {
             return Handled::Refused("invalid event".into());
         }
         match self.apply(ctx.hub.as_ref(), msg).await {
-            Ok(()) => Handled::Done,
+            Ok(handled) => handled,
             Err(e) => Handled::Stuck(e.to_string()),
         }
     }
@@ -797,10 +893,7 @@ impl Unit for Projector {
         if !schema::accepts("override.state.v1", &req.body) {
             return WayOutcome::Refused("invalid rebuild".into());
         }
-        match self
-            .rebuild(ctx.hub.as_ref(), ov.item.id.as_deref().unwrap_or_default())
-            .await
-        {
+        match self.rebuild(ctx.hub.as_ref(), req, ov).await {
             Ok(c) => WayOutcome::Done(c),
             Err(e) => WayOutcome::Refused(e.to_string()),
         }

@@ -43,11 +43,14 @@ replays before acknowledging. A late event can lower the row's last
 contributing place.
 
 Unit history keeps whole overrides and skipped messages in stream
-order within each array, splitting by encoded size. When the history needs several
-documents, `doc.state.unit.<unit>` gives the `parts` count. Read suffixes
-`.2` through that count in order with the same `folded` event. Status lists
-the skipped message IDs and places across those parts. These additive
-fields await a contract update tracked on #2391.
+order within each array, splitting by encoded size. When the history
+needs several documents, `doc.state.unit.<unit>` gives the `parts` count.
+Read suffixes `.2` through that count in order. Each must match both the
+header's `folded` event and its `set_id`, a digest of the ordered parts.
+An unskip can change earlier history while leaving the last event intact.
+Status lists skipped message IDs and places, and summarizes overrides
+in stream order across units. The part fields await a contract update
+tracked on #2391.
 
 Parts precede their header and the timeline precedes the task. If skip
 removes the only contributor or the link that joined it, state clears
@@ -55,7 +58,11 @@ the projection to its required identity fields and marks it withdrawn.
 The CLI hides these keys until the next contribution.
 Closed PRs stay available for historical joins and leave the task's
 current PR selection. The rebuild override restores
-one task, PR, seat, host or unit. Preserve the index with the durable
+one task, PR, seat, host or unit. It refuses before replacing the target
+if the complete before/after record or its event envelope would exceed
+the kit limits. Recording larger repairs is tracked on #2391.
+
+Preserve the index with the durable
 consumer. The kit has no bounded EVT scan or acceptance timestamp, so the
 index grows with history and its first hub write supplies the observation time.
 The CLI applies timeline retention using the hub clock. Expired documents

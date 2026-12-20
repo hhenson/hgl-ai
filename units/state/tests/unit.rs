@@ -1605,3 +1605,174 @@ async fn override_parts_count_encoded_bytes_and_preserve_order() {
         );
     }
 }
+
+#[tokio::test]
+async fn coalesced_end_uses_admitted_ids_after_restart() {
+    for restart in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut start = example("evt.bridge.turn.v2", "started");
+        start["body"]["notes"] = json!([
+            {"id":"first","kind":"assign","seq":115923,"from":"coordinator"},
+            {"id":"second","kind":"sendback","seq":115924,"from":"coordinator"}
+        ]);
+        apply(&p, &c, start, 1).await;
+        let key = "task.demo.12";
+        assert_eq!(get(&c, key).await["state"]["name"], "FIXING");
+        let mut end = example("evt.bridge.turn.v2", "ended");
+        end["body"]["notes"] = json!([{"id":"first"},{"id":"second"}]);
+        let mut second = end["body"]["trigger"][0].clone();
+        second["seq"] = json!(115924);
+        second["kind"] = json!("sendback");
+        let triggers = end["body"]["trigger"].as_array_mut().unwrap();
+        triggers.push(second);
+        if restart {
+            triggers.reverse();
+        }
+        let fresh = Projector::default();
+        apply(if restart { &fresh } else { &p }, &c, end.clone(), 2).await;
+        let task = get(&c, key).await;
+        assert_ne!(task["state"]["name"], "FIXING");
+        assert_eq!(task["last"]["at"], "20261219T082900Z");
+        assert_eq!(task["last"]["seq"], 115924);
+        assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "idle");
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, end, 2).await;
+        assert_eq!(picture(&c).await, before);
+    }
+}
+
+#[tokio::test]
+async fn oversized_rebuild_does_not_repair_before_recording() {
+    let (_, c) = context();
+    support::oversized_rebuild(&c).await;
+}
+
+#[tokio::test]
+async fn status_lists_bounded_override_summaries_in_stream_order() {
+    let (_, c) = context();
+    let p = Projector::default();
+    for seq in 1..=3 {
+        let mut v = example("override-record.v1", "merge-done");
+        if seq == 2 {
+            v["env"]["kind"] = json!("evt.forge.override");
+            v["env"]["sender"] = json!("forge");
+        }
+        v["body"]["reason"] = json!("x".repeat(600_000));
+        v["body"]["request"] = json!(format!("request-{seq}"));
+        v["body"]["item"]["extra"] = json!("never-print-this");
+        apply(&p, &c, v, seq).await;
+    }
+    let status = command::run(c.hub.as_ref(), &["status".into()])
+        .await
+        .unwrap();
+    let summaries = status.value["overrides"].as_array().unwrap();
+    assert_eq!(summaries.len(), 3);
+    let mut offset = 0;
+    for (index, row) in summaries.iter().enumerate() {
+        let request = format!("request-{}", index + 1);
+        assert_eq!(row["request"], request);
+        assert_eq!(row["way"], "merge");
+        assert_eq!(row["outcome"], "done");
+        assert_eq!(row["unit"], if index == 1 { "forge" } else { "lander" });
+        offset += status.text[offset..].find(&request).unwrap() + request.len();
+    }
+    assert!(!status.value.to_string().contains("never-print-this"));
+    assert!(status.text.len() < 4096 && status.value.to_string().len() < 4096);
+}
+
+#[tokio::test]
+async fn interrupted_unskip_cannot_mix_unit_parts_at_the_same_last_place() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    let key = "doc.state.unit.lander";
+    let mut retry = None;
+    for seq in [1, 4, 6] {
+        let mut turn = example("evt.bridge.turn.v2", "ended");
+        turn["body"]["thinking"] =
+            json!({"kind":"full","runtime":"claude","text":"x".repeat(600_000)});
+        apply(&p, &c, turn, seq).await;
+        let mut skip = skip_first();
+        skip["env"]["kind"] = json!("evt.lander.override");
+        skip["env"]["sender"] = json!("lander");
+        skip["body"]["request"] = json!(format!("skip-{seq}"));
+        skip["body"]["item"]["id"] = json!(format!("event-{seq}"));
+        skip["body"]["aside"] = skip["body"]["item"]["id"].clone();
+        if seq == 1 {
+            let m = msg(skip, 2);
+            bus.cut(key, 0);
+            assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+            retry = Some(m);
+            let mut aside = skip_first();
+            aside["body"]["item"]["id"] = json!("event-2");
+            aside["body"]["aside"] = json!("event-2");
+            apply(&p, &c, aside, 3).await;
+        } else {
+            apply(&p, &c, skip, seq + 1).await;
+        }
+    }
+    let places = |v: &Value| {
+        v["aside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["unit"] == "lander")
+            .map(|a| a["place"]["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let args = ["status".into()];
+    assert_eq!(
+        places(&command::run(c.hub.as_ref(), &args).await.unwrap().value),
+        [4, 6]
+    );
+    let retry = retry.unwrap();
+    bus.cut(key, 0);
+    assert!(matches!(p.handle(&c, &retry).await, Handled::Stuck(_)));
+    assert_eq!(
+        get(&c, "unit.lander").await["folded"],
+        get(&c, "unit.lander.2").await["folded"]
+    );
+    assert!(command::run(c.hub.as_ref(), &args).await.is_err());
+    assert!(
+        command::run(c.hub.as_ref(), &["get".into(), "unit.lander.2".into()])
+            .await
+            .is_err()
+    );
+    assert_eq!(p.handle(&c, &retry).await, Handled::Done);
+    assert_eq!(
+        places(&command::run(c.hub.as_ref(), &args).await.unwrap().value),
+        [1, 4, 6]
+    );
+    let id = get(&c, "unit.lander").await["set_id"].clone();
+    assert!(id.is_string());
+    assert_eq!(Projector::default().handle(&c, &retry).await, Handled::Done);
+    assert_eq!(get(&c, "unit.lander.2").await["set_id"], id);
+}
+
+#[tokio::test]
+async fn rebuild_counts_the_event_envelope_even_when_the_record_fits() {
+    use hgl_ai_kit::{WayOutcome, hub::nats::MAX_MESSAGE_BYTES};
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 1).await;
+    let req = msg(example("override.state.v1", "rebuild"), 2);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    let key = "doc.state.pr.hgl-ai.2410";
+    let d = c.hub.doc_get(key).await.unwrap().unwrap();
+    // Leave 32 bytes for the envelope. KV and the bare body both fit.
+    let mut record = req.body.clone();
+    record["request"] = json!(req.env.id);
+    record["by"] = json!(req.env.sender);
+    record["outcome"] = json!("done");
+    record["before"] = json!({"damaged":""});
+    record["after"] = d.value;
+    record["revision"] = json!(u64::MAX);
+    let pad = MAX_MESSAGE_BYTES - 32 - serde_json::to_vec(&record).unwrap().len();
+    let rev = c
+        .hub
+        .doc_update(key, json!({"damaged":"x".repeat(pad)}), d.revision)
+        .await
+        .unwrap();
+    assert!(matches!(p.way(&c,&req,&ov).await,WayOutcome::Refused(s) if s.contains("event limit")));
+    assert_eq!(c.hub.doc_get(key).await.unwrap().unwrap().revision, rev);
+}

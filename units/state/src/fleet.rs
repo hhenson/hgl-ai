@@ -481,8 +481,8 @@ impl Fleet {
 fn unit_parts(v: &Value) -> Vec<Value> {
     use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
     let base = pick(v, &["unit", "folded"]);
-    // Reserve both array names, brackets and a full-width part number.
-    let overhead = serde_json::to_vec(&base).unwrap().len() + 96;
+    // Reserve both arrays, a full-width part number and a set digest.
+    let overhead = serde_json::to_vec(&base).unwrap().len() + 176;
     let mut parts = Vec::new();
     let mut part = base.clone();
     let mut size = overhead;
@@ -504,6 +504,15 @@ fn unit_parts(v: &Value) -> Vec<Value> {
     }
     parts.push(part);
     if parts.len() > 1 {
+        // An unskip can change the prefix without changing the last
+        // event. Bind all parts to the same ordered history on replay.
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &parts).unwrap();
+        let id = format!("{:x}", hash.finalize());
+        for part in &mut parts {
+            part["set_id"] = json!(id);
+        }
         parts[0]["parts"] = json!(parts.len());
     }
     parts

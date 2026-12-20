@@ -88,3 +88,37 @@ pub async fn large_skips(c: &Ctx) {
     assert_eq!(status.value["aside"].as_array().unwrap().len(), 1);
     assert_eq!(status.value["aside"][0]["id"], "turn-1");
 }
+
+pub async fn oversized_rebuild(c: &Ctx) {
+    use hgl_ai_kit::WayOutcome;
+    let p = Projector::default();
+    let key = "doc.state.unit.lander.2";
+    for seq in 1..=2 {
+        let mut v: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/common/override-record.v1.examples/ok/merge-done.json"
+        ))
+        .unwrap();
+        v["env"]["id"] = json!(format!("merge-{seq}"));
+        v["body"]["request"] = json!(format!("request-{seq}"));
+        v["body"]["reason"] = json!("x".repeat(600_000));
+        assert_eq!(p.handle(c, &event(&v, seq)).await, Handled::Done);
+    }
+    let mut old = c.hub.doc_get(key).await.unwrap().unwrap();
+    old.value["overrides"][0]["outcome"] = json!("refused");
+    let revision = c
+        .hub
+        .doc_update(key, old.value.clone(), old.revision)
+        .await
+        .unwrap();
+    let mut v: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/state/override.state.v1.examples/ok/rebuild.json"
+    ))
+    .unwrap();
+    v["body"]["item"]["id"] = json!(key);
+    let req = event(&v, 3);
+    let ov = serde_json::from_value(req.body.clone()).unwrap();
+    assert!(matches!(p.way(c, &req, &ov).await, WayOutcome::Refused(_)));
+    let current = c.hub.doc_get(key).await.unwrap().unwrap();
+    assert_eq!(current.revision, revision);
+    assert!(current.value == old.value);
+}
