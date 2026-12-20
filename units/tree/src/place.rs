@@ -253,23 +253,28 @@ impl Place {
     /// Update the proof before releasing the claim, under the place lock.
     /// Inspection and storage failures must never strand the user.
     pub fn remember_head(&self, trees: &Trees) {
-        if self.task.is_none() || self.suffix == Some("gate") {
-            return;
-        }
-        if self.record_pushed_head(trees).is_err() {
+        if let Some(task) = &self.task
+            && self.suffix != Some("gate")
+            && self.record_pushed_head(trees, task).is_err()
+        {
             let _ = std::fs::remove_file(self.dir.join(PUSHED_HEAD));
         }
     }
 
-    fn record_pushed_head(&self, trees: &Trees) -> Result<()> {
+    fn record_pushed_head(&self, trees: &Trees, task: &TaskKey) -> Result<()> {
         let _guard = trees.lock_clone(&self.repo)?;
+        let file = self.file(task)?;
         let head = trees.clean_head(&self.dir, &self.repo)?;
-        if self.kept_head(&head) {
+        let src = self.dir.join("src");
+        if self.kept_head(&head) && trees.local_tip(&src, &file)?.is_none_or(|tip| tip == head) {
             return Ok(());
         }
-        let src = self.dir.join("src");
         let (_, tips) = trees.pushed_heads(&src, &self.repo, "")?;
-        trees.prove_pushed(&src, &head, &tips, "unpushed HEAD")?;
+        if !trees.published(&self.dir, &file, &head, &tips)? {
+            return Err(TreeError::BranchBlocked(
+                "unpushed commit in checkout or local branch".into(),
+            ));
+        }
         clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 

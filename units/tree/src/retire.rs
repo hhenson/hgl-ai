@@ -87,13 +87,8 @@ impl Trees {
             let kept = !salvage && recorded && tree.kept_head(&head);
             let other_tip = tip.as_deref().filter(|oid| *oid != head);
             if (!kept || other_tip.is_some()) && tips.is_none() {
-                tips = Some(match self.pushed_heads(&clone, &tree.repo, "") {
-                    Ok((_, tips)) => tips,
-                    // No live proof is enough to refuse plain removal.
-                    // Salvage must have an actual snapshot for its bundles.
-                    Err(e) if salvage => return Err(e),
-                    Err(_) => Vec::new(),
-                });
+                // Callers retry a failed lookup but park work reported as not-on-forge.
+                tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1);
             }
             let tips = tips.as_deref().unwrap_or_default();
             let commits = match (&file, kept, other_tip) {

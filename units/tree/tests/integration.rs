@@ -585,6 +585,30 @@ fn closed_task_can_retire_after_branch_deletion() {
 }
 
 #[test]
+fn gate_merge_and_replays_can_retire_after_branch_deletion() {
+    let f = Fixture::new();
+    let mut req = make();
+    req["user"] = build();
+    req["merge"] = f.merge();
+    let primary = dir(&f.ok(&["make"], req));
+    let parents = f
+        .git
+        .run(&primary.join("src"), ["show", "-s", "--format=%P", "HEAD"])
+        .unwrap();
+    assert_eq!(parents.trim(), format!("{} {}", f.base, f.head));
+    f.free(KEY, build());
+    for purpose in ["test", "debug"] {
+        let replay = json!({"purpose":purpose,"task":task(),"user":turn(purpose),
+            "merge":f.merge(),"from_build":ID});
+        f.ok(&["copy"], replay);
+        f.free(&format!("{KEY}={purpose}"), turn(purpose));
+    }
+    f.delete_topic();
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
+    assert!(!primary.parent().unwrap().exists());
+}
+
+#[test]
 fn unchanged_build_keeps_the_previous_proof_offline() {
     let f = Fixture::new();
     f.topic();
@@ -626,7 +650,7 @@ fn offline_free_releases_the_user_without_proving_a_head() {
     f.disconnect();
     assert_eq!(f.free(KEY, turn("impl")), true);
     assert_eq!(f.free(KEY, turn("impl")), false);
-    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    f.err(&["remove", KEY], Value::Null, "not-clean");
     fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
     f.delete_topic();
     f.err(&["remove", KEY], Value::Null, "not-on-forge");
@@ -665,13 +689,30 @@ fn dirty_free_invalidates_the_previous_proof() {
 }
 
 #[test]
-fn kept_detached_head_does_not_cover_a_private_local_branch() {
+fn detached_free_invalidates_proof_when_the_local_branch_advanced_privately() {
     let f = Fixture::new();
     let worker = f.topic();
+    let proof = worker.join("pushed-head.json");
+    f.free(KEY, turn("impl"));
+    assert!(proof.is_file());
+    f.topic();
     let src = worker.join("src");
     commit(&f.git, &src, "draft", "keep", "private");
     f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
     f.free(KEY, turn("impl"));
+    assert!(!proof.exists());
+    f.delete_topic();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+}
+
+#[test]
+fn kept_detached_head_does_not_cover_a_private_local_branch() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    let src = worker.join("src");
+    commit(&f.git, &src, "draft", "keep", "private");
+    f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
     f.delete_topic();
     f.err(&["remove", KEY], Value::Null, "not-on-forge");
 }

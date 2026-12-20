@@ -23,14 +23,17 @@ Test and debug copies use a pushed commit or replay a gate with
 commits against Git and requires the replay base to be on the forge's
 `main`. It has no hub identity and stores no build records.
 
-`free` keeps a clean task, test or debug tree's pushed head in
-`pushed-head.json` beside `user.json`. An unchanged clean head needs no
-forge lookup. Edits or a failed proof clear the record and still free the tree.
+`free` keeps a clean task, test or debug tree's verified head in
+`pushed-head.json` beside `user.json`. A gate merge or replay qualifies
+when both recorded parents are pushed. An unchanged clean head needs no
+forge lookup unless the local branch points elsewhere. Edits or a failed
+proof clear the record and still free the tree.
 
 `remove KEY` checks every claim and reports unpublished commits and edits
 in each worker tree as `not-on-forge`. It accepts the exact head kept by
 `free` even after branch deletion. It still checks for edits and verifies
-any separate local branch tip against the forge. For an override,
+any separate local branch tip against the forge. A failed forge lookup
+returns `not-clean` so the caller can retry. For an override,
 `remove KEY --salvage` saves work missing from the forge now, outside the
 place, even for a kept head. The result's `salvage` is null,
 a patch path, or a JSON file mapping each affected key to its patch.
