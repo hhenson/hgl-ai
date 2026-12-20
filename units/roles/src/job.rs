@@ -156,6 +156,10 @@ impl Job {
         }
         if reviewer {
             j.review = Some(crate::review::Review::parse(&j)?);
+            ensure!(
+                j.resume().is_some() || j.thread.is_some(),
+                "new session needs the task thread"
+            );
             return Ok(j);
         }
         if let Some(create) = &j.create {
@@ -214,7 +218,7 @@ impl Job {
                 "deliver a Ready test pass separately"
             );
             ensure!(
-                j.pass().is_some() || !j.new_session() || j.thread.is_some(),
+                j.pass().is_some() || j.resume().is_some() || j.thread.is_some(),
                 "new session needs the task thread"
             );
         } else {
@@ -222,8 +226,13 @@ impl Job {
         }
         Ok(j)
     }
-    pub fn new_session(&self) -> bool {
-        self.binding.session.is_none()
+    pub fn resume(&self) -> Option<&str> {
+        // The bridge records every run, even if it produced no receipt.
+        // A first review (including a retry) always starts with the thread.
+        if self.review.as_ref().is_some_and(|r| r.stamp.round == 1) {
+            return None;
+        }
+        self.binding.session.as_deref()
     }
     pub fn repo(&self) -> &str {
         self.seat["repo"].as_str().unwrap_or_default()

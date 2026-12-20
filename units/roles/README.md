@@ -37,8 +37,8 @@ The PR number comes from the note. Only the binding's session directory
 is writable. A later round can resume that worker's session. It checks
 the delta only when the earlier commit is available, the head changed
 and both main and the stack predecessor match the earlier scope.
-The first successful receipt makes the session resumable. A failed
-first round leaves the binding fresh for the coordinator's next note.
+Roles returns run proof even when the receipt fails. Round one always
+starts fresh with the task thread, including a retry with that binding.
 
 Roles pins a branch base from origin once per review or uses the requested
 commit directly. It supplies the Git patch on stdin so the model needs no

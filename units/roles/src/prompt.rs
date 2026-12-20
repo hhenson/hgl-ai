@@ -1,7 +1,7 @@
 //! The task portions of v2 prompt::build.
 use crate::{
     job::Job,
-    redact::single_line,
+    redact::{escape, redact, single_line},
     review::{Review, Scope},
 };
 use serde_json::{Value, json};
@@ -157,8 +157,8 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
             "- Findings receipt {} by {} ({}): {}",
             f.seq,
             single_line(&f.reviewer.to_string(), 256),
-            single_line(&f.link, 512),
-            single_line(&f.text, 1200)
+            escape(&redact(&f.link)),
+            escape(&redact(&f.text))
         );
     }
 }
@@ -170,7 +170,7 @@ fn context(j: &Job, s: &mut String) {
     if let Some(hold) = &j.hold {
         let _ = writeln!(s, "Hold in effect. {hold}");
     }
-    if j.new_session() {
+    if j.resume().is_none() {
         let _ = writeln!(s, "Task thread\n{}", j.thread.as_ref().unwrap()["text"]);
     }
     if let Some(history) = &j.history {

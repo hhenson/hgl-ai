@@ -90,22 +90,16 @@ impl Review {
                 && (stamp.earlier.is_some() || stamp.findings.is_empty())
                 && stamp.stream.as_deref() != Some("")
                 && stamp.findings.len() <= 6
-                && stamp
-                    .findings
-                    .iter()
-                    .all(|f| f.link.len() <= 515 && f.text.len() <= 1200 && seat_ref(&f.reviewer)),
+                && stamp.findings.iter().all(|f| f.link.chars().count() <= 515
+                    && f.text.chars().count() <= 1200
+                    && seat_ref(&f.reviewer)),
             "bad review stamp"
         );
         for hash in stamp.earlier.iter().chain(&stamp.review_base) {
             check_head(hash)?;
         }
         if let Some(session) = &j.binding.session {
-            ensure!(
-                stamp.round > 1 && session == &j.session_name(),
-                "foreign reviewer session"
-            );
-        } else {
-            ensure!(j.thread.is_some(), "new session needs the task thread");
+            ensure!(session == &j.session_name(), "foreign reviewer session");
         }
         Ok(Self {
             pr,
@@ -224,6 +218,8 @@ impl Scope {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--ignore-submodules=none",
+            "--submodule=short",
             "--binary",
         ];
         let head = &review.head;
@@ -250,6 +246,15 @@ impl Scope {
 
     pub fn check(&self, trees: &Trees, review: &Review) -> Result<()> {
         let src = &trees.checkout;
+        let git_dir = trees
+            .git
+            .checkout_git_dir(src)?
+            .context("missing Git directory")?;
+        ensure!(
+            crate::work::operation(&git_dir).is_none()
+                && !git_dir.join("sequencer").try_exists()?,
+            "Git operation in progress"
+        );
         let on = trees.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
         ensure!(
             match &self.branch {
@@ -258,22 +263,35 @@ impl Scope {
             },
             "different task branch"
         );
+        let pinned = |args: &[&str]| {
+            trees.git.run(
+                src,
+                [
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.untrackedCache=false",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+        };
+        // Status can silently skip entries with either index flag.
+        for entry in pinned(&["ls-files", "-v", "-z"])?.split_terminator('\0') {
+            ensure!(
+                !matches!(entry.as_bytes().first(), Some(b'S' | b'a'..=b'z')),
+                "skip-worktree or assume-unchanged in review checkout"
+            );
+        }
         ensure!(
-            trees
-                .git
-                .run(
-                    src,
-                    [
-                        "--no-optional-locks",
-                        "-c",
-                        "core.fsmonitor=false",
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=all",
-                        "--ignore-submodules=none"
-                    ]
-                )?
-                .is_empty(),
+            pinned(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none"
+            ])?
+            .is_empty(),
             "dirty review checkout"
         );
         ensure!(trees.head()? == review.head, "different review head");
@@ -431,9 +449,11 @@ mod tests {
             .unwrap()
             .push(j["notes"][0].clone());
         assert!(Job::parse(&bad).is_err());
-        let mut bad = j;
-        bad["binding"]["session"] = json!(job.session_name());
-        assert!(Job::parse(&bad).is_err());
+        let mut retry = j;
+        retry["binding"]["session"] = json!(job.session_name());
+        assert!(Job::parse(&retry).unwrap().resume().is_none());
+        retry.as_object_mut().unwrap().remove("thread");
+        assert!(Job::parse(&retry).is_err());
     }
 
     fn scope() -> Scope {
@@ -465,6 +485,23 @@ mod tests {
         for reviewer in [json!("seat-r"), j["seat"].clone()] {
             j["notes"][0]["note"]["body"]["review"]["findings"][0]["reviewer"] = reviewer;
             assert!(Job::parse(&j).is_ok());
+        }
+    }
+
+    #[test]
+    fn finding_limits_count_characters_and_the_prompt_keeps_them() {
+        let mut j = request();
+        let link = "界".repeat(515);
+        let text = "è".repeat(1200);
+        j["notes"][0]["note"]["body"]["review"] = json!({"round":2, "earlier":"d".repeat(40),
+            "findings":[{"seq":41,"reviewer":j["seat"],"link":link,"text":text}]});
+        let job = Job::parse(&j).unwrap();
+        let prompt = prompt::review(&job, job.review.as_ref().unwrap(), &scope());
+        assert!(prompt.contains(&link) && prompt.contains(&text));
+        for (field, value) in [("link", link), ("text", text)] {
+            let mut bad = j.clone();
+            bad["notes"][0]["note"]["body"]["review"]["findings"][0][field] = json!(value + "x");
+            assert!(Job::parse(&bad).is_err());
         }
     }
 

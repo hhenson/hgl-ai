@@ -167,7 +167,11 @@ exec run/program "$@"
         );
         assert_eq!(
             args.windows(2).find(|w| w[0] == "--resume").map(|w| &w[1]),
-            req["binding"].get("session")
+            if req["notes"][0]["note"]["body"]["review"]["round"] == 1 {
+                None
+            } else {
+                req["binding"].get("session")
+            }
         );
         let receipt = find(&r, "evt.roles.receipt").unwrap();
         assert_eq!(receipt["about"], req["notes"][0]["note"]["env"]["about"]);
@@ -223,6 +227,96 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     last["binding"].as_object_mut().unwrap().remove("session");
     f.review_run(&last, "clean", 2);
     assert!(prompt().contains("Read the whole diff") && !prompt().contains("drain answers early"));
+}
+
+#[test]
+fn full_and_focused_patches_include_ignored_submodule_pins() {
+    let f = Fixture::reviewer();
+    fs::create_dir(f.src.join("dep")).unwrap();
+    fs::write(
+        f.src.join(".gitmodules"),
+        "[submodule \"dep\"]\npath = dep\nurl = ../dep\nignore = all\n",
+    )
+    .unwrap();
+    f.git.run(&f.src, ["add", ".gitmodules"]).unwrap();
+    f.git
+        .run(&f.src, ["config", "diff.submodule", "log"])
+        .unwrap();
+    let pin = |oid: &str| {
+        f.git
+            .run(
+                &f.src,
+                ["update-index", "--add", "--cacheinfo", "160000", oid, "dep"],
+            )
+            .unwrap();
+        f.git.run(&f.src, ["commit", "-qm", "pin"]).unwrap();
+        f.head()
+    };
+    let old = f.head();
+    let main = pin(&old);
+    f.git
+        .run(&f.src, ["push", "-q", "origin", "HEAD:main"])
+        .unwrap();
+    fs::write(f.root.join("task-main"), &main).unwrap();
+    let earlier = pin(&main);
+    let check = |before: &str, after: &str| {
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(
+            prompt.contains(&format!("-Subproject commit {before}")),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("+Subproject commit {after}")),
+            "{prompt}"
+        );
+    };
+    let first = f.review("review", "findings");
+    f.review_run(&first, "findings", 0);
+    check(&old, &main);
+    pin(&earlier);
+    let mut second = f.review("review", "clean");
+    second["notes"][0]["note"]["body"]["review"] =
+        json!({"round":2,"earlier":earlier,"earlier_scope":[main,null]});
+    f.review_run(&second, "clean", 1);
+    check(&main, &earlier);
+}
+
+#[test]
+fn hidden_changes_and_unfinished_operations_refuse_review() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        f.git
+            .run(&f.src, ["update-index", &format!("--{flag}"), "file"])
+            .unwrap();
+        fs::write(f.src.join("file"), "hidden").unwrap();
+        let r = f.checked_review(&req, "prep-failed");
+        assert!(r["why"].as_str().unwrap().contains(flag));
+        fs::write(f.src.join("file"), "first").unwrap();
+        f.git
+            .run(&f.src, ["update-index", &format!("--no-{flag}"), "file"])
+            .unwrap();
+    }
+    let dir = f
+        .git
+        .run(&f.src, ["rev-parse", "--absolute-git-dir"])
+        .unwrap();
+    for state in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        let path = Path::new(dir.trim()).join(state);
+        fs::write(&path, format!("{}\n", f.head())).unwrap();
+        let r = f.checked_review(&req, "prep-failed");
+        assert_eq!(r["why"], "Git operation in progress", "{state}");
+        fs::remove_file(path).unwrap();
+    }
+    assert!(f.cap.runs().is_empty());
 }
 
 #[test]
@@ -304,13 +398,24 @@ fn only_one_checked_receipt_can_leave_a_successful_turn() {
 fn reviewer_cannot_grant_the_task_as_its_session_or_publish_after_a_lost_release() {
     let f = Fixture::reviewer();
     let req = f.review("review", "clean");
-    fs::write(f.root.join("session"), "work/demo-12").unwrap();
-    f.checked_review(&req, "failed");
+    for path in [
+        "work/demo-12",
+        "shared/.git/worktrees/src",
+        "shared/.git/objects",
+        "shared",
+    ] {
+        fs::write(f.root.join("session"), path).unwrap();
+        let r = f.checked_review(&req, "failed");
+        assert_eq!(
+            r["failure"]["why"],
+            "reviewer session overlaps the task tree"
+        );
+    }
     assert!(f.cap.runs().is_empty());
     let req = f.review("review", "clean");
     f.free.answer("read-error.json").unwrap();
     let r = f.checked_review(&req, "failed");
-    assert!(r.get("run").is_none());
+    assert_eq!(r["run"]["result_ok"], true);
     assert!(r["failure"]["why"].as_str().unwrap().contains("tree free"));
 }
 
@@ -413,25 +518,32 @@ fn a_moved_main_widens_the_scope_and_a_pinned_base_stays_pinned() {
 }
 
 #[test]
-fn first_round_failure_leaves_a_fresh_binding_for_the_new_note() {
-    let f = Fixture::reviewer();
-    let mut req = f.review("review", "clean");
-    fs::rename(f.root.join("receipt"), f.root.join("saved")).unwrap();
-    let result = f.checked_review(&req, "failed");
-    assert_eq!(result["failure"]["why"], "missing review receipt");
-    assert!(result.get("run").is_none());
-    assert!(find(&result, "evt.roles.run").is_some());
-    req["notes"][0]["note"]["env"]["id"] = json!("note-retry");
-    req["notes"][0]["seq"] = json!(116030);
-    req["turn_id"] = json!("20261219T110000Z-host-a-review-demo-12-1-2");
-    fs::rename(f.root.join("saved"), f.root.join("receipt")).unwrap();
-    let retried = f.review_run(&req, "clean", 1);
-    assert!(retried["run"]["session"].is_string());
-    assert!(
-        fs::read_to_string(f.root.join("prompt"))
-            .unwrap()
-            .contains("Read the whole diff")
-    );
+fn first_round_keeps_run_proof_but_retries_fresh() {
+    for (outcome, ok) in [("failed", true), ("quota", false)] {
+        let f = Fixture::reviewer();
+        let mut req = f.review("review", "clean");
+        fs::rename(f.root.join("receipt"), f.root.join("saved")).unwrap();
+        if !ok {
+            f.run.answer("claude-quota.json").unwrap();
+        }
+        let result = f.checked_review(&req, outcome);
+        if ok {
+            assert_eq!(result["failure"]["why"], "missing review receipt");
+        }
+        assert_eq!(result["run"]["result_ok"], ok);
+        assert_eq!(result["run"]["session"], "claude-opus-5-5-[review-demo#12]");
+        assert!(find(&result, "evt.roles.run").is_some());
+        req["binding"]["session"] = result["run"]["session"].clone();
+        req["notes"][0]["note"]["env"]["id"] = json!("note-retry");
+        req["notes"][0]["seq"] = json!(116030);
+        req["turn_id"] = json!("20261219T110000Z-host-a-review-demo-12-1-2");
+        fs::rename(f.root.join("saved"), f.root.join("receipt")).unwrap();
+        f.run.answer("codex-ok.json").unwrap();
+        let retried = f.review_run(&req, "clean", 1);
+        assert_eq!(retried["run"]["session"], result["run"]["session"]);
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(prompt.contains("Read the whole diff") && prompt.contains("Task thread"));
+    }
 }
 
 #[test]

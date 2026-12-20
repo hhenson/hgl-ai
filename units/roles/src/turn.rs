@@ -236,15 +236,7 @@ pub async fn turn(
     replies: crate::soft_limit::Replies,
 ) -> Value {
     match execute(env, j, out, replies).await {
-        Ok(mut v) => {
-            // The coordinator retries a failed review with a new note, still
-            // round one. Publish a resumable first session only together with
-            // its checked receipt, including when release failed after launch.
-            if j.review.as_ref().is_some_and(|r| r.stamp.round == 1) && v["outcome"] != "clean" {
-                v.as_object_mut().unwrap().remove("run");
-            }
-            v
-        }
+        Ok(v) => v,
         Err(e) => {
             json!({"messages":[],"outcome":if e.to_string()=="in-use"{"busy"}else{"prep-failed"},"why":single_line(&e.to_string(),512)})
         }

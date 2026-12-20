@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
     io::Write,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Stdio,
 };
@@ -124,7 +125,7 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
     if let Some(effort) = &b.effort {
         cmd.args(["--effort", effort]);
     }
-    if let Some(resume) = &b.session {
+    if let Some(resume) = j.resume() {
         cmd.args(["--resume", resume]);
     }
     cmd.arg("--capture");
@@ -423,12 +424,26 @@ pub async fn launch(
         session = session
             .canonicalize()
             .context("missing binding directory")?;
+        let git = &handler.trees.git;
+        let git_dir = git
+            .checkout_git_dir(cwd)?
+            .context("missing Git directory")?;
+        let common = git.run_bytes_env(
+            cwd,
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &[],
+        )?;
+        let common = OsStr::from_bytes(
+            common
+                .strip_suffix(b"\n")
+                .context("missing common Git directory")?,
+        );
+        let common = Path::new(common).canonicalize()?;
         ensure!(
             session.is_dir()
-                && !session.starts_with(dir)
-                && !dir.starts_with(&session)
-                && !session.starts_with(cwd)
-                && !cwd.starts_with(&session),
+                && [dir, cwd, &git_dir, &common]
+                    .into_iter()
+                    .all(|path| !session.starts_with(path) && !path.starts_with(&session)),
             "reviewer session overlaps the task tree"
         );
     }
