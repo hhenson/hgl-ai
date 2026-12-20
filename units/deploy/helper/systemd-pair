@@ -1,0 +1,37 @@
+#!/usr/bin/env -S -i /bin/sh
+# Fixed system pair. Install supplies two Type=notify services with a
+# graceful stop and a root-owned 'labels' file alongside this executable.
+set -efu
+case $0 in /*/systemd-pair) base=${0%/*} ;; *) exit 2 ;; esac
+. "$base/common.sh"
+protected "$base/labels" f
+read -r a b extra < "$base/labels"
+[ -z "$extra" ] && [ "$a" != "$b" ] || die 'bad pair'
+for label in "$a" "$b"; do
+    case $label in -*|*[!a-zA-Z0-9@_.-]*) die 'bad label' ;; *.service) ;; *) exit 2 ;; esac
+done
+case $2 in a) unit=$a; other=$b ;; b) unit=$b; other=$a ;; *) exit 2 ;; esac
+case $1 in
+    settled)
+        # v2 standby::settled. Check both slots and outstanding jobs in
+        # one manager snapshot, including jobs queued on inactive units.
+        rows=$(/usr/bin/busctl --timeout=5 --json=short call org.freedesktop.systemd1 \
+            /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+            ListUnitsByNames as 2 "$unit" "$other")
+        printf '%s\n' "$rows" | /usr/bin/jq -e --arg active "$unit" --arg standby "$other" '
+            def matches($name; $state; $sub):
+              any(.[]; length == 10 and .[0] == $name and .[2] == "loaded" and
+                  .[3] == $state and .[4] == $sub and .[5] == "" and .[7] == 0);
+            .type == "a(ssssssouso)" and (.data | length == 1) and
+            (.data[0] | length == 2 and matches($active; "active"; "running")
+              and matches($standby; "inactive"; "dead"))' >/dev/null ;;
+    start) /usr/bin/systemctl start "$unit" ;;
+    ready) /usr/bin/systemctl is-active --quiet "$unit" ;;
+    retire)
+        /usr/bin/systemctl enable "$other"
+        /usr/bin/systemctl disable "$unit"
+        /usr/bin/systemctl stop "$unit" ;;
+    abandon) /usr/bin/systemctl stop "$unit" ;;
+    restore) /usr/bin/systemctl restart "$unit" ;;
+    *) exit 2 ;;
+esac

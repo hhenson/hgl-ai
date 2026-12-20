@@ -1,0 +1,143 @@
+use hgl_ai_deploy::{Deploy, Options, Schemas, proto::HostKeys};
+use hgl_ai_kit::{
+    Ctx, Handled, Message, Place, State, Unit,
+    hub::memory::MemoryHub,
+    testing::{
+        contract,
+        player::{Contracts, UnitToml},
+    },
+};
+use nkeys::KeyPair;
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+fn root() -> PathBuf {
+    PathBuf::from("../../contracts")
+}
+fn unit() -> &'static Path {
+    Path::new("unit.toml")
+}
+#[tokio::test(start_paused = true)]
+async fn files_and_documents() {
+    let schemas = Arc::new(Schemas::open(root()).unwrap());
+    contract::files(&[root()], unit(), |id, v| {
+        schemas.check(id, v).map_err(|e| e.to_string())
+    })
+    .assert_clean();
+    contract::documents(&[root()], unit(), |h, name| {
+        let schemas = schemas.clone();
+        async move {
+            let id = if name.starts_with("doc.rules.") {
+                "doc.rules.v2"
+            } else if name.starts_with("doc.builder.") {
+                "doc.builder.build.v2"
+            } else {
+                "doc.tester.run.v1"
+            };
+            schemas
+                .check(id, &h.doc_get(&name).await.unwrap().unwrap().value)
+                .map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .assert_clean();
+}
+
+// Player::give_example changes env.id, invalidating the order signature.
+// Deliver the original envelope with unknown fields, including its signed id.
+#[tokio::test(start_paused = true)]
+async fn every_contract_of_the_service() {
+    let mut c = Contracts::open(&[root()]).unwrap();
+    let u = UnitToml::load(unit()).unwrap();
+    let signer = KeyPair::new_user();
+    let mut keys = HostKeys {
+        install: vec![signer.public_key()],
+        ..Default::default()
+    };
+    keys.install.push(
+        c.examples("req.deploy.roll.v1")
+            .unwrap()
+            .0
+            .iter()
+            .find_map(|e| e.value["body"]["signer"].as_str())
+            .unwrap()
+            .into(),
+    );
+    let options = Options {
+        contracts: root(),
+        repo: "hgl-ai".into(),
+        host: "demo".into(),
+        keys,
+        manifests: PathBuf::new(),
+        hub: String::new(),
+        credential: PathBuf::new(),
+        agent: None,
+        signer: None,
+    };
+    let deploy = Deploy::new(options, signer).unwrap();
+    let mut seq = 0;
+    for id in u.provides.iter().chain(&u.consumes) {
+        let (ok, bad) = c.examples(id).unwrap();
+        assert!(!ok.is_empty() && !bad.is_empty());
+        for (good, examples) in [(true, ok), (false, bad)] {
+            for e in examples {
+                let v = e.value;
+                assert_eq!(c.check(id, &v).is_empty(), good, "{}", e.file.display());
+                if !id.starts_with("evt.")
+                    && id != "req.deploy.roll.v1"
+                    && id != "override.deploy.v1"
+                {
+                    continue;
+                }
+                let Ok(mut env) = serde_json::from_value::<hgl_ai_kit::Envelope>(v["env"].clone())
+                else {
+                    assert!(!good);
+                    continue;
+                };
+                if env.check().is_err() {
+                    assert!(!good);
+                    continue;
+                }
+                env.extra.insert("later".into(), json!(1));
+                let mut body = v["body"].clone();
+                if good {
+                    body["later"] = json!(1);
+                }
+                let (mem, _) = MemoryHub::scripted();
+                let ctx = Ctx {
+                    unit: "deploy".into(),
+                    hub: Arc::new(mem.connect("deploy")),
+                };
+                seq += 1;
+                let m = Message {
+                    env,
+                    body,
+                    place: Place::new("EVT", seq),
+                };
+                let accepted = if id == "req.deploy.roll.v1" {
+                    deploy.request(&ctx, &m).await.state == State::Accepted
+                } else if id.starts_with("evt.deploy.") || id == "override.deploy.v1" {
+                    deploy.schemas.check(id, &m.body).is_ok()
+                } else {
+                    matches!(deploy.handle(&ctx, &m).await, Handled::Done)
+                };
+                assert_eq!(accepted, good, "{}", e.file.display());
+                if let Some(d) = ctx.hub.doc_get("doc.deploy.set").await.unwrap() {
+                    assert!(c.check_value("doc.deploy.set.v1", &d.value).is_empty());
+                }
+            }
+        }
+    }
+    for (file, id) in [
+        ("unit.toml", "file.unit.v1"),
+        ("recipe.toml", "file.builder.recipe.v1"),
+        ("tests.toml", "file.tester.tests.v1"),
+    ] {
+        let v: toml::Value = toml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let errors = c.check_value(id, &json!(v));
+        assert!(errors.is_empty(), "{file} {errors:?}");
+    }
+}

@@ -1,0 +1,687 @@
+//! Recovery follows the helper's journal, never the exit code of a switch.
+use super::*;
+use agent::{Daemon, Status};
+use futures::StreamExt;
+use hgl_ai_kit::service::{BUILD_COMMIT, started_at};
+use local::{Helper, Image, Inspection};
+use proof::{Flight, Proof};
+
+use std::time::Duration;
+
+async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
+    budget: Duration,
+    every: Duration,
+    mut observe: impl FnMut() -> F,
+) -> Option<T> {
+    let mut retry = tokio::time::interval(every);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::time::timeout(budget, async {
+        loop {
+            retry.tick().await;
+            if let Some(result) = observe().await {
+                return result;
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
+
+pub struct Store<'a> {
+    hub: &'a dyn Hub,
+    name: String,
+    revision: Revision,
+    host: Host,
+}
+impl<'h> Store<'h> {
+    pub async fn load(hub: &'h dyn Hub, label: &str) -> Result<Self> {
+        let name = host_key(label);
+        let doc = hub.doc_get(&name).await?.context("missing host report")?;
+        Ok(Self {
+            hub,
+            name,
+            revision: doc.revision,
+            host: serde_json::from_value(doc.value)?,
+        })
+    }
+    pub async fn apply(
+        &mut self,
+        p: &Plan,
+        options: &Options,
+        schemas: &Schemas,
+        local: &dyn Helper,
+    ) -> Result<()> {
+        let f = p.flight.as_ref().context("missing order")?;
+        ensure!(
+            options.host == f.op().host && self.name == host_key(&options.host),
+            "wrong order subject"
+        );
+        let unit = &f.op().unit;
+        let record = self.host.units.remove(unit).context("missing unit")?;
+        let hub = self.hub;
+        let mut d = Deployer {
+            store: self,
+            record,
+            local,
+            flight: f,
+            plan: p,
+            proof: Proof {
+                hub,
+                schemas,
+                repo: &options.repo,
+            },
+        };
+        let result = d.recover(&options.keys).await;
+        let record = d.record;
+        self.host.units.insert(unit.clone(), record);
+        result
+    }
+    async fn save(&mut self) -> Result<()> {
+        self.host.updated_at = stamp(self.hub);
+        self.host.active = self
+            .host
+            .units
+            .values()
+            .flat_map(|r| {
+                r.journal
+                    .active()
+                    .map(|id| (id.to_owned(), r.journal.report(id).state.clone()))
+            })
+            .collect();
+        self.revision = put(self.hub, &self.name, json!(self.host), self.revision).await?;
+        Ok(())
+    }
+}
+
+fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &str) {
+    host.running_version = env!("CARGO_PKG_VERSION").into();
+    host.running_commit = commit
+        .filter(|s| hgl_ai_kit::hub::is_head(&s.to_ascii_lowercase()))
+        .map(str::to_ascii_lowercase);
+    host.started_at = started.into();
+    host.pid = std::process::id();
+    host.boot = boot.into();
+}
+
+pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()> {
+    ensure!(h.identity() == "deploy", "requires deploy identity");
+    let cfg = options
+        .agent
+        .as_ref()
+        .context("missing agent configuration")?;
+    let _reservation = reserve_handover(&cfg.lock)?;
+    let schemas = Schemas::open(options.contracts.clone())?;
+    let name = host_key(&options.host);
+    let (mut host, revision) = match h.doc_get(&name).await? {
+        Some(d) => (serde_json::from_value::<Host>(d.value)?, d.revision),
+        None => (Host::default(), Revision(0)),
+    };
+    report_body(&mut host, BUILD_COMMIT, started_at(), boot);
+    host.platform = cfg.platform.clone();
+    host.services.clear();
+    for (unit, local) in &cfg.units {
+        if local.service {
+            host.services.insert(unit.clone());
+        }
+        if !host.units.contains_key(unit) {
+            let Inspection::Complete {
+                installed,
+                previous,
+            } = local.inspect().await?
+            else {
+                bail!("cannot bootstrap incomplete {unit}")
+            };
+            let mut r = Record {
+                build: installed.build,
+                ..Default::default()
+            };
+            r.installed = Some(installed.version);
+            if let Some(prev) = previous {
+                r.prior = Some(prev.version);
+                r.prior_build = Some(prev.build);
+            }
+            host.units.insert(unit.clone(), r);
+        }
+    }
+    let mut store = Store {
+        hub: h.as_ref(),
+        name,
+        revision,
+        host,
+    };
+    store.save().await?;
+    let mut feed = h.doc_watch(SET).await?;
+    let mut watch = upgrade::watch_binary();
+    loop {
+        tokio::select! {
+            _=upgrade::fired(&mut watch)=>return Ok(()),
+            next=feed.next()=>{next.context("set watch ended")??;}
+        }
+        let (p, _) = Plan::load(h.as_ref()).await?;
+        for r in store.host.units.values_mut() {
+            r.last_round = stamp(h.as_ref());
+        }
+        if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
+            let unit = &f.op().unit;
+            let local = cfg.units.get(unit).context("unknown unit")?;
+            store.apply(&p, options, &schemas, local).await?;
+        } else {
+            if let Some(path) = restart::step(h.as_ref(), &mut store.host, &p, options).await? {
+                store.save().await?;
+                local::reboot(&path).await?;
+            }
+            store.save().await?;
+        }
+    }
+}
+
+fn reserve_handover(path: &std::path::Path) -> Result<std::fs::File> {
+    let f = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    f.try_lock()?;
+    Ok(f)
+}
+
+struct Deployer<'a, 'h> {
+    store: &'a mut Store<'h>,
+    record: Record,
+    local: &'a dyn Helper,
+    flight: &'a Flight,
+    plan: &'a Plan,
+    proof: Proof<'a>,
+}
+
+impl Deployer<'_, '_> {
+    fn now(&self) -> i64 {
+        self.proof.hub.clock().now().timestamp_micros()
+    }
+    async fn save(&mut self) -> Result<()> {
+        let unit = &self.flight.op().unit;
+        self.store
+            .host
+            .units
+            .insert(unit.clone(), std::mem::take(&mut self.record));
+        let result = self.store.save().await;
+        self.record = self.store.host.units.remove(unit).unwrap();
+        result
+    }
+    async fn enter(&mut self, state: State) -> Result<()> {
+        let now = self.now();
+        if let Some(stage) = self.record.state.stage() {
+            let elapsed = now.saturating_sub(self.record.since_us).max(0) as u64;
+            self.record
+                .seconds
+                .insert(stage.into(), elapsed / 1_000_000);
+        }
+        self.record.since_us = now;
+        self.record.state = state;
+        self.save().await
+    }
+
+    fn change(&self) -> (Image, Image) {
+        let op = self.flight.op();
+        (
+            Image {
+                version: op.version.clone(),
+                build: op.build.clone(),
+            },
+            Image {
+                version: op.prior.clone(),
+                build: self.flight.prior_build.clone(),
+            },
+        )
+    }
+
+    async fn verify(&self) -> Result<Value> {
+        let f = self.flight;
+        let op = f.op();
+        let (p, _) = Plan::load(self.proof.hub).await?;
+        ensure!(
+            p.flight
+                .as_ref()
+                .is_some_and(|active| json!(active) == json!(f)),
+            "lost reservation"
+        );
+        ensure!(
+            p.landed
+                .get(&op.unit)
+                .is_some_and(|versions| versions.contains_key(&op.version)),
+            "not landed"
+        );
+        ensure!(self.store.host.platform == f.platform, "wrong platform");
+        if f.force.is_none() {
+            let rules = self
+                .proof
+                .schemas
+                .doc(self.proof.hub, RULES, "doc.rules.v2")
+                .await?
+                .value;
+            service::allowed(op, &self.record, &rules, &stamp(self.proof.hub))?;
+            ensure!(p.candidate()? == p.release, "release set changed");
+            ensure!(
+                p.wanted.get(&op.unit) == Some(&op.version)
+                    && p.release
+                        .units
+                        .get(&op.unit)
+                        .is_some_and(|e| e.version == op.version
+                            && e.builds.get(&f.platform) == Some(&op.build))
+                    && f.without.is_empty(),
+                "changed target"
+            );
+            self.proof.check(&p, true).await?;
+        }
+        self.proof.build(op, &f.platform, &f.without).await
+    }
+
+    async fn recover(&mut self, keys: &proto::HostKeys) -> Result<()> {
+        let f = self.flight;
+        let op = f.op();
+        let id = f.id();
+        f.signed
+            .verify(&op.host, keys)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(self.store.name == host_key(&op.host), "wrong host");
+        if self.record.completed.as_deref() == Some(id) || self.record.state == State::Broken {
+            return Ok(());
+        }
+        if self.record.pending.is_some() {
+            return self.notify().await;
+        }
+        if self.record.state != State::Idle {
+            ensure!(
+                self.record
+                    .journal
+                    .results
+                    .get(id)
+                    .and_then(|o| o.operation.as_ref())
+                    == Some(op),
+                "different active order"
+            );
+            return self.reconcile(false).await;
+        }
+        if self.record.journal.results.contains_key(id) {
+            bail!("repeated completed order");
+        }
+        if serde_json::to_vec(&self.store.host)?.len() + serde_json::to_vec(&self.record)?.len()
+            > ADMIT_LIMIT
+        {
+            return self.halt(proto::DEPLOY_HISTORY_FULL).await;
+        }
+        let (main, base) = self.change();
+        let known = self.record.build == base.build
+            && self.record.installed.as_ref() == Some(&base.version);
+        let interrupted = match self.local.inspect().await? {
+            Inspection::Complete { installed, .. } if known && installed == base => false,
+            Inspection::Incomplete { candidate, prior }
+                if known && candidate == main && prior == base =>
+            {
+                true
+            }
+            _ => {
+                self.record.installed = None;
+                self.record.prior = None;
+                self.record.prior_build = None;
+                return self
+                    .halt("unknown or ambiguous installed transaction")
+                    .await;
+            }
+        };
+        // Confirm delivery on req.deploy.roll under the signed envelope id.
+        // The service and its agents share one identity and request consumer.
+        let mut body = json!(op);
+        body["signer"] = json!(f.signed.signer);
+        body["signature"] = json!(f.signed.signature);
+        ask(self.proof.hub, Draft::new("req.deploy.roll", body).id(id)).await?;
+        let status = Status {
+            installed: base.version.clone(),
+            previous: self.record.prior.clone(),
+            daemon: None,
+        };
+        ensure!(
+            self.record
+                .journal
+                .accept(f.signed.clone(), &op.host, keys, &status)
+                .is_some(),
+            "order refused"
+        );
+        self.record.status = Some(status);
+        self.record.seconds.clear();
+        self.record.work = Some(main.version.clone());
+        self.record.reason = None;
+        self.enter(State::Checking).await?;
+        if interrupted {
+            // The privileged journal survived a lost report. Only repair
+            // the exact signed pair, never issue a new install over it.
+            return self.reconcile(false).await;
+        }
+        let build = match self.verify().await {
+            Ok(v) => v,
+            Err(e) => return self.cancel(&e.to_string()).await,
+        };
+        if self
+            .local
+            .check(self.proof.hub, &build, &main, &base)
+            .await
+            .is_err()
+        {
+            return self.cancel("check refused").await;
+        }
+        self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
+        self.enter(State::Installing).await?;
+        // The ticket and intent can both outlive an earlier proof.
+        if let Err(e) = self.verify().await {
+            return self.cancel(&e.to_string()).await;
+        }
+        let _ = self.local.install().await;
+        self.reconcile(true).await
+    }
+
+    async fn cancel(&mut self, why: &str) -> Result<()> {
+        self.record.reason = Some(why.chars().take(200).collect());
+        self.record.journal.finish("not installed");
+        self.record.completed = Some(self.flight.id().into());
+        self.record.work = None;
+        self.enter(State::Idle).await
+    }
+
+    async fn halt(&mut self, why: &str) -> Result<()> {
+        self.record.reason = Some(why.into());
+        self.record.journal.finish("broken");
+        self.enter(State::Broken).await
+    }
+
+    // A dying probe can retain the lock. Retry observations only, sharing
+    // one deadline across them, never the mutating command on a read error.
+    async fn inspect(&self) -> Option<Inspection> {
+        let budget = Duration::from_secs(150);
+        let deadline = tokio::time::Instant::now() + budget;
+        wait_for_evidence(budget, Duration::from_secs(5), || async {
+            self.local.inspect_before(deadline).await.ok()
+        })
+        .await
+    }
+
+    async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
+        let (main, base) = self.change();
+        if self.record.state == State::Installing && self.local.install_in_flight()? {
+            return Ok(());
+        }
+        let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
+        let Some(status) = self.inspect().await else {
+            self.record.installed = None;
+            return self.halt("install status unavailable").await;
+        };
+        match status {
+            Inspection::Incomplete { candidate, prior } if candidate == main && prior == base => {
+                self.record.installed = None;
+                self.record.reason = Some("incomplete transaction".into());
+            }
+            Inspection::Complete {
+                installed,
+                previous,
+            } if installed == main && previous.as_ref() == Some(&base) => {
+                self.record.installed = Some(main.version.clone());
+                if self.record.build != main.build {
+                    self.record.prior = Some(base.version.clone());
+                    self.record.prior_build = Some(base.build.clone());
+                    self.record.prior_without =
+                        std::mem::replace(&mut self.record.without, self.flight.without.clone());
+                    self.record.build = main.build.clone();
+                }
+                if !reverting {
+                    if self.record.state != State::Verifying {
+                        if self.local.hand_over().await.is_err() {
+                            self.record.reason = Some("incoming service failed".into());
+                            return self.restore(false).await;
+                        }
+                        self.enter(State::Verifying).await?;
+                    }
+                    match self.healthy(&main).await {
+                        Some(true) => {
+                            self.local.settle(true).await?;
+                            return self.finish(false).await;
+                        }
+                        None => return self.save().await,
+                        Some(false) => {
+                            self.record.reason = Some("daemon verification failed".into())
+                        }
+                    }
+                }
+            }
+            Inspection::Complete {
+                installed,
+                previous,
+            } if reverting && installed == base && previous.as_ref() == Some(&main) => {
+                return self.restore(true).await;
+            }
+            Inspection::Complete { installed, .. }
+                if matches!(self.record.state, State::Checking | State::Installing)
+                    && installed == base =>
+            {
+                return self
+                    .cancel(if just_invoked {
+                        "install did not commit"
+                    } else {
+                        "interrupted ticket"
+                    })
+                    .await;
+            }
+            _ => {
+                self.record.installed = None;
+                return self.halt("cannot identify installed transaction").await;
+            }
+        }
+        self.restore(false).await
+    }
+
+    async fn restore(&mut self, already_restored: bool) -> Result<()> {
+        let (main, base) = self.change();
+        if !already_restored {
+            if self.record.state != State::RollingBack {
+                self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
+                self.enter(State::RollingBack).await?;
+            }
+            let _ = self.local.rollback().await;
+        }
+        let Some(Inspection::Complete {
+            installed,
+            previous,
+        }) = self.inspect().await
+        else {
+            self.record.installed = None;
+            return self.halt("rollback status failed").await;
+        };
+        if installed != base || previous.as_ref() != Some(&main) {
+            return self.halt("rollback failed").await;
+        }
+        if self.record.state != State::Restoring {
+            self.local.settle(false).await?;
+            if self.record.build != base.build {
+                self.record.without = std::mem::take(&mut self.record.prior_without);
+            }
+            self.record.installed = Some(base.version);
+            self.record.build = base.build;
+            self.record.prior = Some(main.version);
+            self.record.prior_build = Some(main.build);
+            self.record.prior_without = self.flight.without.clone();
+            self.enter(State::Restoring).await?;
+        }
+        let (_, base) = self.change();
+        match self.healthy(&base).await {
+            Some(true) => self.finish(true).await,
+            None => self.save().await,
+            Some(false) => {
+                self.halt("previous daemon not healthy after rollback")
+                    .await
+            }
+        }
+    }
+
+    async fn healthy(&mut self, image: &Image) -> Option<bool> {
+        let op = self.flight.op();
+        let h = self.proof.hub;
+        let service = self.store.host.services.contains(&op.unit);
+        let up = self
+            .plan
+            .up
+            .get(&op.host)
+            .and_then(|u| u.get(&op.unit))
+            .filter(|u| {
+                u["boot"] == self.store.host.boot
+                    && u["running_commit"] == image.version
+                    && u["seq"]
+                        .as_u64()
+                        .is_some_and(|seq| seq > self.record.switch_seq)
+            });
+        let mut status = Status {
+            installed: image.version.clone(),
+            previous: self.record.prior.clone(),
+            daemon: None,
+        };
+        if service && up.is_none() {
+            let now = self.now();
+            self.record.status = Some(status.clone());
+            if self.record.state == State::Verifying
+                && self
+                    .record
+                    .journal
+                    .observe(&status, now / 1_000_000)
+                    .is_some()
+            {
+                return Some(false);
+            }
+            if now.saturating_sub(self.record.since_us) >= 300_000_000 {
+                return Some(false);
+            }
+            return None;
+        }
+        let result = if service {
+            ask(h, Draft::new(format!("req.{}.health", op.unit), json!({}))).await
+        } else {
+            self.local.command_health().await
+        };
+        let healthy = result.is_ok_and(|v| {
+            self.proof.schemas.check("health.v1", &v).is_ok()
+                && (v["unit"].is_null() || v["unit"] == op.unit)
+                && up.is_none_or(|u| u["running_version"] == v["version"])
+                && v["checks"]
+                    .as_array()
+                    .is_some_and(|checks| checks.iter().all(|c| c["level"] != "fail"))
+        });
+        status.daemon = up.map(|u| Daemon {
+            running_version: image.version.clone(),
+            pid: u["pid"].as_u64().unwrap_or_default() as u32,
+            started_at: string(&u["started_at"]).into(),
+            ready: healthy,
+            work: vec![],
+        });
+        self.record.status = Some(status);
+        Some(healthy)
+    }
+
+    // Commit an outbox entry before either publication. Reuse the same id
+    // after a crash, including a lost reply from the rules unit.
+    async fn finish(&mut self, restored: bool) -> Result<()> {
+        let op = self.flight.op();
+        if restored {
+            let why = self
+                .record
+                .reason
+                .clone()
+                .unwrap_or_else(|| "interrupted deploy".into());
+            self.record.failed.insert(op.version.clone(), why.clone());
+            self.record.failed_builds.insert(op.build.clone());
+            self.record.rollback =
+                Some(json!({"version":op.version,"build":op.build,"reason":why}));
+            self.record.journal.finish("rolled back");
+        } else {
+            if self
+                .record
+                .rollback
+                .as_ref()
+                .is_some_and(|r| r["version"] != op.version)
+            {
+                self.record.rollback = None;
+            }
+            self.record.journal.finish("running");
+        }
+        self.record.pending = Some(self.flight.id().into());
+        self.enter(State::Idle).await?;
+        self.notify().await
+    }
+
+    async fn notify(&mut self) -> Result<()> {
+        let f = self.flight;
+        let op = f.op();
+        ensure!(
+            self.record.pending.as_deref() == Some(f.id()),
+            "wrong outbox"
+        );
+        let mut body = json!(op);
+        body["platform"] = json!(f.platform);
+        if let Some(id) = &f.force {
+            body["override"] = json!(id);
+        }
+        let h = self.proof.hub;
+        let event = if self.record.build == op.build {
+            if !f.without.is_empty() {
+                body["without"] = json!(f.without);
+            }
+            "evt.deploy.rolled"
+        } else {
+            let why = self
+                .record
+                .reason
+                .as_deref()
+                .unwrap_or("interrupted deploy");
+            body["reason"] = json!(why);
+            body["prior_build"] = json!(f.prior_build);
+            let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
+            let request =
+                json!({"key":format!("pins.{}",op.unit),"value":pin,"by":"deploy","reason":why});
+            ask(
+                h,
+                Draft::new("req.rules.set", request).id(digest(("pin", f.id()))),
+            )
+            .await?;
+            "evt.deploy.rolled_back"
+        };
+        self.proof.schemas.check(&format!("{event}.v1"), &body)?;
+        h.publish(Draft::new(event, body).id(digest((event, f.id()))))
+            .await?;
+        self.record.completed = self.record.pending.take();
+        self.record.work = None;
+        self.save().await
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn host_report_only_includes_a_known_running_commit() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let started_at = "19700101T000000Z";
+        for commit in [None, Some(sha)] {
+            let mut host = Host::default();
+            report_body(&mut host, commit, started_at, started_at);
+            let body = json!(host);
+            assert_eq!(body["started_at"], started_at);
+            assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(body.get("running_commit"), commit.map(Value::from).as_ref());
+        }
+    }
+    #[test]
+    fn competing_local_installers_cannot_change_the_selection_together() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("selection");
+        let reservation = reserve_handover(&path).unwrap();
+        assert!(reserve_handover(&path).is_err());
+        drop(reservation);
+        assert!(reserve_handover(&path).is_ok());
+    }
+}

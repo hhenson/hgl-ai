@@ -1,0 +1,62 @@
+use anyhow::{Context, Result};
+use hgl_ai_deploy::{Deploy, Options, command, serve, upgrade};
+use hgl_ai_kit::{
+    UtcClock,
+    clock::utc_stamp,
+    hub::{cred::Credential, nats::NatsHub},
+};
+use std::sync::Arc;
+
+use hgl_ai_kit::command::{self as cli, Command, Ctx, Done};
+
+struct Cli;
+impl Command for Cli {
+    fn unit(&self) -> &str {
+        "deploy"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn run(&self, ctx: &Ctx) -> Result<Done> {
+        let options: Options = hgl_ai_kit::settings::load_from(&ctx.host_file()?, "deploy")?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let value = runtime.block_on(run(options, &ctx.args))?;
+        Ok(Done::new(
+            value.clone(),
+            serde_json::to_string_pretty(&value)?,
+        ))
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    cli::main(&Cli)
+}
+
+async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
+    let hub =
+        Arc::new(NatsHub::connect(&options.hub, &options.credential, Arc::new(UtcClock)).await?);
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["serve"] => {
+            let signer =
+                Credential::read(options.signer.as_deref().context("missing signer")?)?.keypair();
+            let boot = hgl_ai_kit::way::boot().context("cannot read boot")?;
+            let mut running = Deploy::new(options, signer)?.start(hub, boot).await?;
+            let mut watch = upgrade::watch_binary();
+            tokio::select! {_=upgrade::fired(&mut watch)=>running.stop().await?,_=running.wait(|_|false)=>running.join().await?,}
+            std::process::exit(upgrade::EXIT_RESTART);
+        }
+        ["agent"] => {
+            let boot = hgl_ai_kit::way::boot().context("cannot read boot")?;
+            serve(hub, &options, &utc_stamp(boot)).await?;
+            std::process::exit(upgrade::EXIT_RESTART);
+        }
+        _ => command(hub.as_ref(), args).await,
+    }
+}

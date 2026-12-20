@@ -1,0 +1,53 @@
+# Deploy
+
+Moved from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
+The host journal, order signing, deployment rounds, command deadlines,
+A/B selection, binary watcher and privileged helper come from that tree.
+The unit links the kit and has its own Cargo workspace.
+
+## Operation
+
+Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
+The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
+`hub`, `credential` and `keys.install` (public NKeys). The service also needs
+a separate signing credential at `signer` and the manifest archive at
+`manifests/<commit>/<unit>/unit.toml`. Agents need no signing seed.
+
+The service stores the current set, proof references, pending requests and
+one signed order in `doc.deploy.set`. It rereads the underlying work before
+rehearsal. The agent watches the set, verifies its order, confirms delivery
+through `req.deploy.roll` and rechecks the work after staging. The host
+report journals each transition and the event still owed. The service waits
+for completion before signing the next order. Rollback pins the prior build.
+
+Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
+`hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
+way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
+marked artifact, give `--build BUILD` for each platform.
+
+## Host boundary
+
+`[deploy.agent]` supplies `platform`, a local instance `lock` and a fixed
+`reboot` helper. Each `[deploy.agent.units.UNIT]` supplies an absolute
+`helper`, private `stage`, installed `binary`, builder `artifact` path and
+`service` boolean. Install provisions the initial image and journal, fixed
+helpers and narrow sudo grants. The agent never takes a path from an order.
+
+The exported root helper is Linux-specific. Each unit has its own protected
+directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
+`deploy_user`, `binary`, `stage` and optionally `manager`, one key and value
+per line. `systemd-pair` expects a protected `labels` file with the two
+notify service names. The service manager must drain on stop. A macOS
+installation needs a native helper implementing the same verbs and receipts.
+The agent checks a fresh host/boot-specific up event and the kit health
+reply. The current kit routes health by unit (#2544).
+
+## Verification
+
+Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
+exercise interruption, replacement, pins and reboot decisions. Integration
+starts the real service on JetStream with played peers and an in-process
+host helper. Linux also runs the privileged helper under mapped Podman
+users. `rehearsal.toml` names the required stories (#2421, #2424).
+Fleet health exposes durable conditions for the coordinator and notifier
+(#2399, #2400).
