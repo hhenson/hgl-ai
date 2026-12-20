@@ -615,7 +615,9 @@ fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
     // An up-to-date checkout has the head as its base. Ignore stale ORIG_HEAD.
     check(Some(head.trim()), false, Some("uses = 2\n"));
     check(None, false, None);
-    check(Some("none"), true, None);
+    // An explicit `none` base still fails, warm or cold.
+    check(Some("none"), false, Some("!"));
+    check(Some("none"), true, Some("!"));
     git(&["update-ref", "-d", "ORIG_HEAD"]);
     check(Some(head.trim()), true, Some("uses = 2\n"));
     // A cold checkout with no ORIG_HEAD to fall back on still fails.

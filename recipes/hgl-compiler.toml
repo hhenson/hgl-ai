@@ -101,7 +101,10 @@ run.default = '''
 set -e
 ref=${HGL_AI_BASE_SHA:-}
 if [ -z "$ref" ] && [ "${HGL_AI_BUILD_COLD:-}" = 1 ]; then ref=ORIG_HEAD; fi
-case "$ref" in ''|none) echo 'check-analyser-layers: skipped, this builder passes no build base (pre-2026.12.13, hgl-ai#2626)' >&2; exit 0 ;; esac
+case "$ref" in
+  '') echo 'check-analyser-layers: skipped, this builder passes no build base (pre-2026.12.13, hgl-ai#2626)' >&2; exit 0 ;;
+  none) echo 'check-analyser-layers requires a build base' >&2; exit 1 ;;
+esac
 base=$(git merge-base HEAD "$ref")
 table="$HGL_AI_BUILD_DIR/base-layers.toml"
 git show "$base:crates/hgl_analyser/layers.toml" > "$table"
@@ -110,7 +113,8 @@ cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "$t
 run.windows = '''
 $ref = $env:HGL_AI_BASE_SHA
 if (!$ref -and $env:HGL_AI_BUILD_COLD -eq '1') { $ref = 'ORIG_HEAD' }
-if (!$ref -or $ref -eq 'none') { Write-Error 'check-analyser-layers: skipped, this builder passes no build base (pre-2026.12.13, hgl-ai#2626)' -ErrorAction Continue; exit 0 }
+if ($ref -eq 'none') { throw 'check-analyser-layers requires a build base' }
+if (!$ref) { Write-Error 'check-analyser-layers: skipped, this builder passes no build base (pre-2026.12.13, hgl-ai#2626)' -ErrorAction Continue; exit 0 }
 $base = git merge-base HEAD $ref
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 # Redirect bytes without PowerShell's UTF-16 conversion or cmd.exe quoting.
