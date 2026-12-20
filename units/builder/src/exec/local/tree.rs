@@ -3,7 +3,7 @@
 use super::Local;
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -112,26 +112,43 @@ fn tree_lock(common: &Path, repo: &str) -> Result<Option<File>> {
 }
 
 impl Local {
-    pub(super) fn read_index_tree(&self, src: &Path, repo: &str) -> Result<std::process::Output> {
-        let mut cmd = self.git_command(src, super::super::INDEX_TREE);
+    pub(super) fn proof_tree(
+        &self,
+        src: &Path,
+        repo: &str,
+        args: &[&str],
+    ) -> Result<std::process::Output> {
+        let mut cmd = self.git_command(src, args);
         let Some(linked) = linked_tree(src, repo)? else {
             return Ok(self.capture_git(&cmd)?);
         };
-        // write-tree takes a mandatory lock even for a clean index. Give
-        // it a private copy, leaving the shared gitdir and objects read-only.
+        // merge-tree starts an object transaction even for a fast-forward.
+        // write-tree may recreate loose trees when the cache-tree is stale.
         let tmp = tempfile::tempdir()?;
         let scratch = tmp.path().canonicalize()?;
-        let index = scratch.join("index");
-        match open_file(&linked.gitdir.join("index")) {
-            Ok(mut file) => {
-                ensure!(file.metadata()?.is_file(), "invalid Git index");
-                io::copy(&mut file, &mut File::create_new(&index)?)?;
+        let objects = scratch.join("objects");
+        fs::create_dir_all(objects.join("info"))?;
+        // The file uses one absolute path per line, so colons in the clone
+        // path are literal (unlike GIT_ALTERNATE_OBJECT_DIRECTORIES).
+        let alternate = linked.common.join("objects");
+        let path = alternate.to_str().context("invalid Git object path")?;
+        ensure!(!path.contains(['\n', '\r']), "invalid Git object path");
+        fs::write(objects.join("info/alternates"), format!("{path}\n"))?;
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
+        if args == super::super::INDEX_TREE {
+            // write-tree takes a mandatory lock even for a clean index.
+            let index = scratch.join("index");
+            match open_file(&linked.gitdir.join("index")) {
+                Ok(mut file) => {
+                    ensure!(file.metadata()?.is_file(), "invalid Git index");
+                    io::copy(&mut file, &mut File::create_new(&index)?)?;
+                }
+                // A missing index represents an empty tree. A zero-byte file does not.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
-            // A missing index represents an empty tree. A zero-byte file does not.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            cmd.env("GIT_INDEX_FILE", index);
         }
-        cmd.env("GIT_INDEX_FILE", index);
         Ok(self.launcher.start("git", &[&scratch])?.capture(&cmd)?)
     }
 

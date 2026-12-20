@@ -636,38 +636,75 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
     }
 }
 
-#[tokio::test]
-async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
-    use std::sync::Barrier;
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().canonicalize().unwrap();
-    let origin = root.join("origin");
-    let store = root.join("tree root");
-    let common = store.join("clones/hgl-ai");
-    fs::create_dir_all(origin.join("units/demo")).unwrap();
-    fs::write(origin.join("units/demo/unit.toml"), "name='demo'\n").unwrap();
-    fs::write(origin.join("units/demo/tests.toml"), "").unwrap();
-    fs::write(
-        origin.join("units/demo/recipe.toml"),
-        "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n",
-    )
-    .unwrap();
-    git(&origin, &["init", "-b", "main"]);
-    git(&origin, &["add", "."]);
-    git(&origin, &["commit", "-m", "first"]);
-    let head = git(&origin, &["rev-parse", "HEAD"]);
-    fs::create_dir_all(&common).unwrap();
-    git(&common, &["init", "--bare", "-b", "main"]);
-    git(
-        &common,
-        &["remote", "add", "origin", origin.to_str().unwrap()],
-    );
-    git(&common, &["fetch", "origin"]);
+struct LinkedFixture {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    common: std::path::PathBuf,
+    lane: Lane,
+    head: String,
+    empty: String,
+}
 
-    // Register two detached worktrees of the fixture's bare repository.
+impl LinkedFixture {
+    async fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let origin = root.join("origin");
+        let store = root.join("tree root: shared");
+        let common = store.join("clones/hgl-ai");
+        fs::create_dir_all(origin.join("units/demo")).unwrap();
+        fs::write(origin.join("units/demo/unit.toml"), "name='demo'\n").unwrap();
+        fs::write(origin.join("units/demo/tests.toml"), "").unwrap();
+        fs::write(
+            origin.join("units/demo/recipe.toml"),
+            "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n",
+        )
+        .unwrap();
+        git(&origin, &["init", "-b", "main"]);
+        git(&origin, &["commit", "--allow-empty", "-m", "empty"]);
+        let empty = git(&origin, &["rev-parse", "HEAD"]);
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "first"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        fs::create_dir_all(&common).unwrap();
+        git(&common, &["init", "--bare", "-b", "main"]);
+        git(
+            &common,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&common, &["-c", "fetch.unpackLimit=100", "fetch", "origin"]);
+        // Only this disposable clone opts in to the cap stub's permission changes.
+        fs::write(common.join("protect-objects"), common.to_str().unwrap()).unwrap();
+        let locks = store.join("clones/.locks");
+        fs::create_dir(&locks).unwrap();
+        fs::write(locks.join("hgl-ai.lock"), "").unwrap();
+        let tree = root.join("tree");
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            &tree,
+        )
+        .unwrap();
+        fs::write(root.join("list.json"), "[]").unwrap();
+        let checks = Path::new("tests/support/checks").canonicalize().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
+        "contracts":"unused","tree":tree,"checks":checks,"toolchain":"fixture"}))
+        .unwrap();
+        let lane = Lane::new(cfg).await.unwrap();
+        Self {
+            _temp: temp,
+            root,
+            common,
+            lane,
+            head,
+            empty,
+        }
+    }
+
+    // Register a detached worktree of the fixture's bare repository.
     // Git reads the backlinks and shares objects and remote-tracking refs.
-    let linked = |name: &str, dir: &str| {
-        let src = store.join(dir).join("src");
+    fn linked(&self, name: &str, dir: &str, head: &str) -> std::path::PathBuf {
+        let common = &self.common;
+        let src = self.root.join("tree root: shared").join(dir).join("src");
         let registration = common.join("worktrees").join(name);
         fs::create_dir_all(&registration).unwrap();
         fs::create_dir_all(&src).unwrap();
@@ -689,53 +726,92 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
             common.to_str().unwrap()
         );
         src
-    };
-    let task = linked("task", ".tasks/hgl-ai#12/hgl-ai#12-debug");
-    let main = linked("main", ".main/hgl-ai");
-    git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
-    let expected = git(&origin, &["rev-parse", "HEAD"]);
-    let locks = store.join("clones/.locks");
-    fs::create_dir(&locks).unwrap();
-    fs::write(locks.join("hgl-ai.lock"), "").unwrap();
-    let tree = root.join("tree");
-    std::os::unix::fs::symlink(
-        Path::new("tests/support/tree").canonicalize().unwrap(),
-        &tree,
-    )
-    .unwrap();
-    let key = "host-a=hgl-ai=12=debug";
-    for (command, key, src) in [("make", "host-a=hgl-ai", &main), ("copy", key, &task)] {
+    }
+
+    fn play(&self, command: &str, key: &str, src: &Path) {
         fs::write(
-            root.join(format!("{command}-response.json")),
+            self.root.join(format!("{command}-response.json")),
             json!({"key":key,"dir":src.parent().unwrap()}).to_string(),
         )
         .unwrap();
     }
-    fs::write(root.join("list.json"), "[]").unwrap();
-    let checks = Path::new("tests/support/checks").canonicalize().unwrap();
-    let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
-        "contracts":"unused","tree":tree,"checks":checks,"toolchain":"fixture"}))
-    .unwrap();
-    let lane = Lane::new(cfg).await.unwrap();
+}
+
+fn assert_proofs(src: &Path, expected: &[&str]) {
+    let proofs = fs::read_to_string(src.parent().unwrap().join("proofs")).unwrap();
+    let ops: Vec<_> = proofs
+        .lines()
+        .map(|line| {
+            let (op, dir) = line.split_once(' ').unwrap();
+            assert!(!Path::new(dir).try_exists().unwrap());
+            op
+        })
+        .collect();
+    assert_eq!(ops, expected);
+}
+
+#[tokio::test]
+async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
+    use std::sync::Barrier;
+    let fixture = LinkedFixture::new().await;
+    let LinkedFixture {
+        common, head, lane, ..
+    } = &fixture;
+    let origin = fixture.root.join("origin");
+    let task = fixture.linked("task", ".tasks/hgl-ai#12/hgl-ai#12-debug", head);
+    let main = fixture.linked("main", ".main/hgl-ai", head);
+    git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
+    let expected = git(&origin, &["rev-parse", "HEAD"]);
+    let key = "host-a=hgl-ai=12=debug";
+    fixture.play("make", "host-a=hgl-ai", &main);
+    fixture.play("copy", key, &task);
     let record = json!({"id":"20261218-163500-4c2a19","repo":"hgl-ai","issue":12,"head":head,
         "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"tree":key,
         "issue":12,"repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+    let registration = common.join("worktrees/task");
+    // Rebuild the index from paths without read-tree's cached TREE extension.
+    // Fetch left the tree loose, so write-tree must use a writable object store.
+    fs::remove_file(registration.join("index")).unwrap();
+    git(
+        &task,
+        &[
+            "update-index",
+            "--add",
+            "units/demo/recipe.toml",
+            "units/demo/tests.toml",
+            "units/demo/unit.toml",
+        ],
+    );
+    let tree = git(&task, &["rev-parse", "HEAD^{tree}"]);
+    assert!(
+        common
+            .join("objects")
+            .join(&tree[..2])
+            .join(&tree[2..])
+            .is_file()
+    );
     // Even a clean write-tree needs an exclusive index lock. Keep the live
     // one unavailable for both checkout proofs, including when running as root.
-    let registration = common.join("worktrees/task");
     let original = fs::read(registration.join("index")).unwrap();
     fs::write(registration.join("index.lock"), "held").unwrap();
     let start = Barrier::new(2);
-    let job = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let activate = scope.spawn(|| {
             start.wait();
             lane.refresh_recipe("demo").unwrap();
         });
         start.wait();
-        let job = lane.prepare(&record, Value::Null).unwrap();
+        lane.take(&record).unwrap();
         activate.join().unwrap();
-        job
     });
+    assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
+    let fetches = fs::read_to_string(common.join("fetches")).unwrap();
+    assert_eq!(fetches.lines().count(), 2);
+    for src in [&main, &task] {
+        assert!(fetches.lines().any(|line| Path::new(line) == src));
+    }
+    // The cap stub can now protect the shared objects without racing fetch.
+    let job = lane.prepare(&record, Value::Null).unwrap();
     let summary = lane
         .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
         .unwrap();
@@ -744,21 +820,9 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
         crate::build::BuildStatus::Pass,
         "{summary:?}"
     );
-    let proofs = fs::read_to_string(task.parent().unwrap().join("proofs")).unwrap();
-    assert_eq!(proofs.lines().count(), 2);
-    assert!(
-        proofs
-            .lines()
-            .all(|dir| !Path::new(dir).try_exists().unwrap())
-    );
+    assert_proofs(&task, &["write-tree", "write-tree"]);
     assert_eq!(fs::read(registration.join("index")).unwrap(), original);
     assert_eq!(fs::read(registration.join("index.lock")).unwrap(), b"held");
-    assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
-    let fetches = fs::read_to_string(common.join("fetches")).unwrap();
-    assert_eq!(fetches.lines().count(), 2);
-    for src in [&main, &task] {
-        assert!(fetches.lines().any(|line| Path::new(line) == src));
-    }
     // Neither a foreign checkout nor a redirected common directory may
     // cause a writable grant.
     assert!(lane.fetch_main(task.to_str().unwrap(), "other").is_err());
@@ -768,4 +832,60 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     )
     .unwrap();
     assert!(lane.fetch_main(task.to_str().unwrap(), "hgl-ai").is_err());
+}
+
+#[tokio::test]
+async fn linked_gate_verifies_merge_with_read_only_objects() {
+    let fixture = LinkedFixture::new().await;
+    let origin = fixture.root.join("origin");
+    git(&origin, &["switch", "-c", "candidate"]);
+    fs::write(origin.join("candidate"), "new file").unwrap();
+    git(&origin, &["add", "candidate"]);
+    git(&origin, &["commit", "-m", "candidate"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "main"]);
+    fs::write(origin.join("landed"), "another file").unwrap();
+    git(&origin, &["add", "landed"]);
+    git(&origin, &["commit", "-m", "landed"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["merge", "-m", "gate", "candidate"]);
+    let merged = git(&origin, &["rev-parse", "HEAD"]);
+    git(&fixture.common, &["fetch", "origin"]);
+    let gate = fixture.linked("gate", ".tasks/hgl-ai#12", &merged);
+    fixture.play("make", "host-a=hgl-ai=12", &gate);
+    let record = json!({"id":"20261218-163500-4c2a20","repo":"hgl-ai","issue":34,"head":head,
+        "base":base,"unit":"demo","purpose":"gate","asked":{"request":{
+        "env":{"about":{"issue":12,"pr":34}},"body":{"issue":34,"repo":"hgl-ai",
+        "base":base,"head":head,"unit":"demo","purpose":"gate"}}}});
+    let job = fixture.lane.prepare(&record, Value::Null).unwrap();
+    assert_eq!(job.tree, git(&origin, &["rev-parse", "HEAD^{tree}"]));
+    assert_proofs(&gate, &["merge-tree", "write-tree"]);
+}
+
+#[tokio::test]
+async fn linked_empty_commit_without_index_uses_private_objects() {
+    let fixture = LinkedFixture::new().await;
+    let src = fixture.linked("empty", ".tasks/hgl-ai#13", &fixture.empty);
+    let index = fixture.common.join("worktrees/empty/index");
+    fs::remove_file(&index).unwrap();
+    fixture.play("make", "host-a=hgl-ai=13", &src);
+    let record = json!({"id":"20261218-163500-4c2a21","repo":"hgl-ai","issue":13,
+        "head":fixture.empty,"purpose":"iterate"});
+    let (ws, _) = fixture.lane.take(&record).unwrap();
+    let meta = crate::driver::Meta {
+        repo: "hgl-ai".into(),
+        head: Some(fixture.empty.clone()),
+        ..Default::default()
+    };
+    let tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+    crate::driver::verify_input(
+        fixture.lane.exec.as_ref(),
+        &ws,
+        &meta,
+        &fixture.empty,
+        &tree,
+    )
+    .unwrap();
+    assert!(!index.try_exists().unwrap());
+    assert_proofs(&src, &["write-tree"]);
 }

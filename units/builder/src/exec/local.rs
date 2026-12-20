@@ -511,6 +511,8 @@ impl Local {
             .env_remove("GIT_COMMON_DIR")
             .envs(self.git.env.iter().map(|(k, v)| (k, v)))
             .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env_remove("GIT_AUTHOR_NAME")
             .env_remove("GIT_AUTHOR_EMAIL")
             .env_remove("GIT_COMMITTER_NAME")
@@ -1408,7 +1410,13 @@ impl Executor for Local {
     }
 
     fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
-        self.read_index_tree(Path::new(src), repo)
+        self.proof_tree(Path::new(src), repo, super::INDEX_TREE)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn merge_tree(&self, src: &str, repo: &str, start: &str, head: &str) -> Result<Out, HostError> {
+        self.proof_tree(Path::new(src), repo, &super::merge_tree_args(start, head))
             .map(Out::from)
             .map_err(|e| HostError::Failed(e.to_string()))
     }

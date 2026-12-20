@@ -406,6 +406,17 @@ pub struct ArtifactTarget<'a> {
 }
 
 const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
+fn merge_tree_args<'a>(start: &'a str, head: &'a str) -> [&'a str; 6] {
+    [
+        "--no-replace-objects",
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        start,
+        head,
+    ]
+}
+
 const FETCH_MAIN: &[&str] = &[
     "fetch",
     "--no-auto-maintenance",
@@ -456,6 +467,16 @@ pub trait Executor: Send + Sync {
     /// Read the tree represented by the checkout's index.
     fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
         self.git(src, INDEX_TREE)
+    }
+    /// Compute the expected tree for a checkout merged onto a base.
+    fn merge_tree(
+        &self,
+        src: &str,
+        _repo: &str,
+        start: &str,
+        head: &str,
+    ) -> Result<Out, HostError> {
+        self.git(src, &merge_tree_args(start, head))
     }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str) -> Result<(), HostError> {

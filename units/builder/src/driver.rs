@@ -568,14 +568,7 @@ pub(crate) fn verify_input(
     if let Some(base) = &meta.base {
         let start = ws.base_sha.as_deref().ok_or_else(fail)?;
         if (crate::check_head(base).is_ok() && base != start)
-            || read(&[
-                "--no-replace-objects",
-                "merge-tree",
-                "--write-tree",
-                "--no-messages",
-                start,
-                head,
-            ])? != tree
+            || value(exec.merge_tree(&ws.src, &meta.repo, start, head)?)? != tree
         {
             return Err(fail());
         }
