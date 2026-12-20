@@ -346,7 +346,7 @@ async fn execute(
     let head = end["head"].as_str().unwrap();
     // A rewind or a failed rev-list can leave an empty commit list despite
     // a changed head. Only a completed round at the same head needs launch evidence.
-    let can_write = !committed || head != start || run.can_write();
+    let can_write = end["pushed"] != true || head != start || run.can_write();
     if end["pushed"] == true && result.get("owed_end").is_some() {
         // work_turn_end requires the pushed commit to hold the earlier debt.
         let previous = result["owed_end"].as_object_mut().unwrap();

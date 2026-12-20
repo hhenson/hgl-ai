@@ -1206,6 +1206,22 @@ fn an_owed_commit_keeps_the_writer_even_on_start_failure() {
 }
 
 #[test]
+fn an_owed_push_at_the_start_head_keeps_the_writer_on_start_failure() {
+    let f = Fixture::new();
+    fs::write(f.root.join("not-started"), "").unwrap();
+    script(&f.forge.join("hooks/pre-receive"), "exit 1");
+    let start = f.head();
+    let j = assign();
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_eq!(r["record"]["end_head"], start);
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert_eq!(r["round_end"]["pushed"], false);
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
 fn cap_denying_a_start_beside_provider_output_keeps_usage_without_proof() {
     let f = Fixture::new();
     f.adaptor(
