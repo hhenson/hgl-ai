@@ -573,6 +573,7 @@ fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
     git(&["switch", "-q", "-"]);
     git(&["merge", "--ff-only", "change"]);
 
+    // expected: Some(table) runs the check; None skips (no base); Some("!") fails.
     let check = |base: Option<&str>, cold: bool, expected: Option<&str>| {
         let mut sh = Command::new("sh");
         sh.current_dir(dir.path())
@@ -587,12 +588,21 @@ fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
 {run}"#
         );
         let result = sh.args(["-c", &script]).output().unwrap();
-        if let Some(table) = expected {
+        if expected == Some("!") {
+            assert!(
+                !result.status.success() && result.stdout.is_empty(),
+                "{result:?}"
+            );
+        } else if let Some(table) = expected {
             assert_eq!(result.status.code(), Some(17), "{result:?}");
             assert_eq!(result.stdout, table.as_bytes());
         } else {
+            // A builder that passes no base predates HGL_AI_BASE_SHA: the step
+            // skips there instead of failing every gate (hgl-ai#2626).
             assert!(
-                !result.status.success() && result.stdout.is_empty(),
+                result.status.success()
+                    && result.stdout.is_empty()
+                    && String::from_utf8_lossy(&result.stderr).contains("skipped"),
                 "{result:?}"
             );
         }
@@ -608,7 +618,8 @@ fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
     check(Some("none"), true, None);
     git(&["update-ref", "-d", "ORIG_HEAD"]);
     check(Some(head.trim()), true, Some("uses = 2\n"));
-    check(None, true, None);
+    // A cold checkout with no ORIG_HEAD to fall back on still fails.
+    check(None, true, Some("!"));
 }
 
 /// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one
