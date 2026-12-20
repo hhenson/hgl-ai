@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::clock::{parse_stamp, utc_stamp};
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Hub, Message, Place, check_name, unit_of};
+use crate::hub::{Hub, Message, Place, check_name, host_subject, is_host, unit_of};
 use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
@@ -544,7 +544,22 @@ impl Player {
     }
 
     pub fn connect(&self, identity: &str) -> Arc<dyn Hub> {
-        Arc::new(self.hub.connect(identity))
+        let client = self.hub.connect(identity);
+        if client.host() == Some(PLAYED_HOST) {
+            Arc::new(client.playing())
+        } else {
+            Arc::new(client)
+        }
+    }
+
+    fn inject(&self, subject: &str, v: &Value) -> Result<Place, String> {
+        let bytes = serde_json::to_vec(v).map_err(|e| e.to_string())?;
+        if subject.starts_with("req.")
+            && let Some(host) = v["env"]["host"].as_str().filter(|h| is_host(h))
+        {
+            return Ok(self.hub.inject(&host_subject(subject, host, false), bytes));
+        }
+        Ok(self.hub.inject(subject, bytes))
     }
 
     fn until(&self) -> Time {
@@ -588,8 +603,7 @@ impl Player {
                 body.insert(UNKNOWN.into(), json!(1));
             }
         }
-        let bytes = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
-        Ok((id, self.hub.inject(&subject, bytes)))
+        Ok((id, self.inject(&subject, &v)?))
     }
 
     /// The subject that a message of the contract `id` is given on: a unit's ways out,
@@ -608,8 +622,7 @@ impl Player {
     /// `bad` example with no envelope to stamp. Returns the place.
     pub fn give_raw(&mut self, id: &str, example: &Value) -> Result<Place, String> {
         let subject = self.subject_of(id)?;
-        let bytes = serde_json::to_vec(example).map_err(|e| e.to_string())?;
-        Ok(self.hub.inject(&subject, bytes))
+        self.inject(&subject, example)
     }
 
     /// Give one example of the contract `id` on that contract's subject, whatever its
@@ -682,8 +695,7 @@ impl Player {
                 v["body"] = more;
             }
         }
-        let bytes = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
-        let place = self.hub.inject(&subject, bytes);
+        let place = self.inject(&subject, &v)?;
         Ok(Given {
             id: given_id,
             place,
@@ -917,7 +929,7 @@ impl Player {
         let replies = Arc::new(self.fixtures.replies.clone());
         for other in others {
             let replies = Arc::clone(&replies);
-            let hub = self.hub.connect(&self.identity(&other));
+            let hub = self.connect(&self.identity(&other));
             let mut taken = match hub.requests(&other).await {
                 Ok(taken) => taken,
                 Err(e) => {
@@ -935,7 +947,9 @@ impl Player {
                             bad.subject, bad.place, bad.reason
                         )),
                         Ok(m) if m.env.reply.is_some() => {
-                            let answered = hub.answer(m, reply_to(&replies, m).body(&m.env.id));
+                            let instance = d.instance.as_ref().unwrap_or(&hub);
+                            let answered =
+                                instance.answer(m, reply_to(&replies, m).body(&m.env.id));
                             let failed = answered.await.err();
                             failed.map(|e| format!("{} {}: no answer: {e}", m.env.kind, m.env.id))
                         }
@@ -1001,7 +1015,7 @@ impl Player {
         let mine = |identity: &str| hub.unit_of(identity).as_deref() == Some(&unit.name);
         let requests: BTreeMap<String, String> = stored
             .iter()
-            .filter(|s| s.subject.starts_with("req."))
+            .filter(|s| s.place.stream == crate::hub::memory::REQUESTS)
             .filter_map(|s| s.decode().ok())
             .map(|m| (m.env.id, m.env.kind))
             .collect();
@@ -1064,7 +1078,7 @@ impl Player {
             let own = key.is_some();
             // The kit's own private documents, which no contract names.
             if key.is_some_and(|k| {
-                ["override-claim.", "stuck."]
+                ["override-claim.", "stuck.", "request-host."]
                     .iter()
                     .any(|p| k.starts_with(p))
             }) {

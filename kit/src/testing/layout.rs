@@ -14,7 +14,8 @@
 //! replies ([`crate::hub::nats`]) in place of those listed in code.
 //!
 //! A unit publishes `evt.<unit>.>`, writes `doc.<unit>.>`, takes `req.<unit>.>` through
-//! its one consumer and answers on `_reply.<unit>.>`. It sends each request whose row
+//! its shared consumer and addressed requests through its host consumer, and
+//! answers on `_reply.<unit>.>`. It sends each request whose row
 //! names it and reads the replies to its own identity only; its `access` rows add what
 //! v2's `Target`s give. It reads every event, note and document: `unit.toml`'s
 //! `consumes`, which would narrow that, is of no unit yet.
@@ -35,10 +36,10 @@ use serde::Deserialize;
 use crate::clock::Clock;
 use crate::hub::cred::{Credential, inbox_of};
 use crate::hub::nats::{
-    API_PREFIX, HISTORY, IDENTITY_MARK, MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub, REPLIES,
-    REPLY_PREFIX, REQUESTS, USER_INFO, bucket, request_consumer,
+    API_PREFIX, HISTORY, HOST_MARK, IDENTITY_MARK, MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub,
+    REPLIES, REPLY_PREFIX, REQUESTS, USER_INFO, bucket, host_consumer, request_consumer,
 };
-use crate::hub::{HubError, is_sender};
+use crate::hub::{HOST_PREFIX, HubError, host_subject, is_host, is_sender};
 use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
 
 /// The account that holds the streams and buckets, and the administrator.
@@ -143,7 +144,7 @@ fn overlap(a: (&str, bool), b: (&str, bool)) -> bool {
     let host_of = |per: &str, id: &str| {
         id.strip_prefix(per)
             .and_then(|h| h.strip_prefix('.'))
-            .is_some_and(|h| !h.is_empty() && !h.contains('.'))
+            .is_some_and(is_host)
     };
     match (a, b) {
         ((a, false), (b, false)) | ((a, true), (b, true)) => a == b,
@@ -157,6 +158,13 @@ fn feed_pull(stream: &str, consumer: &str) -> [Service; 3] {
         api_stream(&format!("CONSUMER.MSG.NEXT.{stream}.{consumer}")),
         plain(format!("$JS.ACK.{stream}.{consumer}.>")),
     ]
+}
+
+/// Grant creation only with the exact filter, and pulls only from that durable.
+fn addressed(unit: &str, host: Option<&str>) -> impl Iterator<Item = Service> {
+    let (name, filter) = host_consumer(unit, host);
+    let create = api(&format!("CONSUMER.CREATE.{REQUESTS}.{name}.{filter}"));
+    std::iter::once(create).chain(feed_pull(REQUESTS, &name))
 }
 
 impl Target {
@@ -392,6 +400,16 @@ impl Layout {
                 _ => {}
             }
             let (identity, per_host, access) = (file.identity, file.per_host, file.access);
+            for row in &access {
+                if let Target::Subjects { subject } = &row.target
+                    && row.access.writes()
+                    && matches!(subject.split('.').next(), Some(HOST_PREFIX | "*" | ">"))
+                {
+                    return bad(format!(
+                        "{subject:?} may cover the kit's private request subjects"
+                    ));
+                }
+            }
             units.push(UnitRights {
                 unit,
                 identity,
@@ -440,7 +458,7 @@ impl Layout {
             let id = u.identity.as_deref()?;
             let host = identity.strip_prefix(id).and_then(|h| h.strip_prefix('.'));
             let of = match u.per_host {
-                true => host.is_some_and(|h| !h.is_empty() && !h.contains('.')),
+                true => host.is_some_and(is_host),
                 false => identity == id,
             };
             of.then(|| u.unit.clone())
@@ -474,12 +492,9 @@ impl Layout {
             rows.push((Target::Keys { bucket, keys }, access));
         }
         for r in self.asks(account) {
-            rows.push((
-                Target::Subjects {
-                    subject: r.name.clone(),
-                },
-                Access::W,
-            ));
+            for subject in [r.name.clone(), host_subject(&r.name, "*", false)] {
+                rows.push((Target::Subjects { subject }, Access::W));
+            }
         }
         let unit = self.units.iter().find(|u| u.unit == account);
         if let Some(u) = unit {
@@ -492,13 +507,18 @@ impl Layout {
             rows.extend(u.access.iter().map(|a| (a.target.clone(), a.access)));
         }
         let mut out: BTreeSet<Service> = rows.iter().flat_map(|(t, a)| t.services(*a)).collect();
-        // Its requests: its one consumer, created with its filter only.
-        if unit.is_some() {
+        // A per-host key's second consumer is added when the layout knows the key.
+        if let Some(u) = unit {
             let c = request_consumer(account);
             out.insert(api(&format!(
                 "CONSUMER.CREATE.{REQUESTS}.{c}.req.{account}.>"
             )));
             out.extend(feed_pull(REQUESTS, &c));
+            if u.per_host {
+                out.insert(plain(format!("{HOST_PREFIX}.{account}.*.pass.>")));
+            } else {
+                out.extend(addressed(account, None));
+            }
         }
         if self.asks(account).next().is_some() {
             out.insert(plain(REPLY_READERS.into()));
@@ -545,10 +565,20 @@ impl Layout {
         users: &[(String, String)],
     ) -> Result<String, String> {
         let mut by_account: BTreeMap<String, Vec<&(String, String)>> = BTreeMap::new();
+        let mut exports = self.exports();
+        let mut hosts = BTreeMap::new();
         for user in users {
             let account = self.account_of(&user.0);
             let account =
                 account.ok_or_else(|| format!("{} is no identity of the layout", user.0))?;
+            if self.units.iter().any(|u| u.unit == account && u.per_host) {
+                let (_, host) = user.0.rsplit_once('.').expect("a per-host identity");
+                if hosts.insert(&user.0, host).is_none() {
+                    for svc in addressed(&account, Some(host)) {
+                        exports.entry(svc).or_default().push(account.clone());
+                    }
+                }
+            }
             by_account.entry(account).or_default().push(user);
         }
         let mut s =
@@ -557,31 +587,41 @@ impl Layout {
             s += &format!("      {{ nkey: {} }}  # administrator\n", conf_str(key));
         }
         s += "    ]\n    exports: [\n";
-        for (svc, accounts) in self.exports() {
+        for (svc, accounts) in &exports {
             let stream = if svc.stream {
                 ", response_type: stream"
             } else {
                 ""
             };
-            let (subject, accounts) = (conf_str(&svc.subject), conf_list(&accounts));
+            let (subject, accounts) = (conf_str(&svc.subject), conf_list(accounts));
             s += &format!("      {{ service: {subject}, accounts: {accounts}{stream} }}\n");
         }
         s += "    ]\n  }\n";
         for account in self.accounts() {
             s += &format!("  {} {{\n    users: [\n", conf_str(&account));
             for (identity, nkey) in by_account.get(&account).into_iter().flatten() {
-                let publish = conf_list(&self.publish_allow(&account, nkey));
+                let mut allow = self.publish_allow(&account, nkey);
+                let mut marks = vec![format!("{IDENTITY_MARK}.{identity}")];
+                if let Some(host) = hosts.get(identity) {
+                    allow
+                        .extend(addressed(&account, Some(host)).map(|s| local_subject(&s.subject)));
+                    marks.push(format!("{HOST_MARK}.{host}"));
+                }
+                let publish = conf_list(&allow);
                 let subscribe = conf_list(&[format!("{}.>", inbox_of(nkey))]);
                 // The mark by which the hub names the identity of this key: denied, so it
                 // grants nothing.
-                let mark = conf_list(&[format!("{IDENTITY_MARK}.{identity}")]);
+                let mark = conf_list(&marks);
                 s += &format!(
                     "      {{ nkey: {}, permissions: {{ publish: {{ allow: {publish} }}, subscribe: {{ allow: {subscribe}, deny: {mark} }} }} }}  # {identity}\n",
                     conf_str(nkey),
                 );
             }
             s += "    ]\n    imports: [\n";
-            for svc in self.services(&account) {
+            for (svc, _) in exports
+                .iter()
+                .filter(|(_, accounts)| accounts.contains(&account))
+            {
                 let to = local_subject(&svc.subject);
                 let to = match to == svc.subject {
                     true => String::new(),
@@ -624,7 +664,7 @@ impl Layout {
         streams.push(stream::Config {
             retention: stream::RetentionPolicy::WorkQueue,
             max_age: Duration::ZERO,
-            ..stream(REQUESTS, vec!["req.>".into()])
+            ..stream(REQUESTS, vec!["req.>".into(), format!("{HOST_PREFIX}.>")])
         });
         streams.push(stream::Config {
             max_messages_per_subject: 1,
@@ -924,6 +964,31 @@ mod tests {
         assert!(!allow("operator").iter().any(|a| a.starts_with("evt.")));
         // Every export names its accounts.
         assert!(l.exports().values().all(|a| !a.is_empty()));
+    }
+
+    #[test]
+    fn only_the_unit_can_pass_and_each_host_pulls_its_own_queue() {
+        let l = layout(&[
+            "unit = \"worker\"\nidentity = \"svc.pool\"\nper_host = true\n[[request]]\nname = \"req.worker.run.item\"\nsenders = [\"asker\"]\n",
+            "unit = \"asker\"\nidentity = \"asker.one\"\n",
+        ]);
+        let pass = host_subject("req.worker.run.item", "b", true);
+        for account in l.accounts() {
+            let grants = l.publish_allow(&account, "UKEY");
+            let allows = |s: &str| grants.iter().any(|g| crate::hub::matches(g, s));
+            assert_eq!(allows(&pass), account == "worker");
+            assert_eq!(allows("_req.worker.b.ask.run.item"), account == "asker");
+            assert!(!allows("_req.worker.b.ask.run"));
+        }
+        let users = [
+            ("svc.pool.a".into(), "UA".into()),
+            ("svc.pool.b".into(), "UB".into()),
+        ];
+        let conf = l.render_accounts(&[], &users).unwrap();
+        let a = conf.lines().find(|l| l.ends_with("# svc.pool.a")).unwrap();
+        assert!(a.contains("MSG.NEXT.REQ.req_worker~a"));
+        assert!(!a.contains("MSG.NEXT.REQ.req_worker~b"));
+        assert!(l.account_of("svc.pool.bad_host").is_none());
     }
 
     #[test]
