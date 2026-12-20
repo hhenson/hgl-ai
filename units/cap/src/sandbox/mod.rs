@@ -127,7 +127,11 @@ impl LaunchOptions {
             }
             // The adaptor links its binding to the login's credential.
             // Never follow a binding-controlled link to some other session.
-            if let Some(dir) = writable.get(1)
+            let binding = match (profile, writable.as_slice()) {
+                (Profile::Reviewer, [session]) => Some(session),
+                _ => writable.get(1),
+            };
+            if let Some(dir) = binding
                 && let Some(sessions) = dir.parent()
                 && sessions.file_name() == Some(OsStr::new("sessions"))
                 && let Some(login) = sessions.parent()
@@ -286,11 +290,68 @@ impl Launch {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn reviewer_only_reads_a_regular_login_file_linked_from_its_binding() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let login = dir.path().canonicalize().unwrap();
+    let program = login.join("seat-example");
+    let credential = login.join(".credentials.json");
+    let mine = login.join("sessions/mine");
+    let other = login.join("sessions/other");
+    let tree = login.join("trees/mine");
+    for path in [&mine, &other, &tree] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(&program, []).unwrap();
+    fs::write(&credential, "fixture").unwrap();
+    let link = mine.join(".credentials.json");
+    symlink(&credential, &link).unwrap();
+    symlink(&credential, tree.join(".credentials.json")).unwrap();
+    let reads = |profile, grants: &[PathBuf]| {
+        LaunchOptions::new(profile, grants, &program, &[])
+            .unwrap()
+            .read
+    };
+    let sole = std::slice::from_ref(&mine);
+    let program_only = std::slice::from_ref(&program);
+    assert_eq!(
+        reads(Profile::Reviewer, sole),
+        [program.clone(), credential.clone()]
+    );
+    assert_eq!(reads(Profile::Implementor, sole), program_only);
+    assert_eq!(
+        reads(Profile::Reviewer, &[mine.clone(), tree.clone()]),
+        program_only
+    );
+    assert_eq!(reads(Profile::Reviewer, &[tree]), program_only);
+
+    let sibling = other.join(".credentials.json");
+    fs::write(&sibling, "other").unwrap();
+    fs::remove_file(&link).unwrap();
+    symlink(&sibling, &link).unwrap();
+    assert_eq!(reads(Profile::Reviewer, sole), program_only);
+    fs::remove_file(&link).unwrap();
+    symlink(&credential, &link).unwrap();
+    fs::remove_file(&credential).unwrap();
+    symlink(&sibling, &credential).unwrap();
+    assert_eq!(reads(Profile::Reviewer, sole), program_only);
+}
+
 // Inspect the actual sandbox-exec arguments even in a confined builder step,
 // where the kernel will not let the test apply a second profile.
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn reviewer_seatbelt_grants_the_checkout_read_only() {
+    check_reviewer_seatbelt(false);
+    check_reviewer_seatbelt(true);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn check_reviewer_seatbelt(with_test_tree: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let task = root.join("task");
@@ -303,9 +364,18 @@ fn reviewer_seatbelt_grants_the_checkout_read_only() {
     }
     let program = root.join("seat-example");
     std::fs::write(&program, []).unwrap();
+    let credential = root.join(".credentials.json");
+    std::fs::write(&credential, "fixture").unwrap();
+    std::os::unix::fs::symlink(&credential, mine.join(".credentials.json")).unwrap();
+    let grants = [test, mine.clone()];
+    let writable = if with_test_tree {
+        &grants[..]
+    } else {
+        &grants[1..]
+    };
     let mut opts = LaunchOptions::new(
         Profile::Reviewer,
-        &[test.clone(), mine.clone()],
+        writable,
         &program,
         &["run".into(), "--cwd".into(), task.clone().into_os_string()],
     )
@@ -333,14 +403,29 @@ fn reviewer_seatbelt_grants_the_checkout_read_only() {
         assert_eq!(flag, "-D");
         let (key, value) = assignment.split_once('=').unwrap();
         let path = Path::new(value);
-        assert!(path != root && path != sessions && path != other);
-        if path == task || path == host {
+        assert!(path != root && path != sessions && !path.starts_with(&other));
+        if path == task || path == host || path == credential {
             readable.push(path);
             assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
         }
     }
-    assert!(readable.contains(&task.as_path()) && readable.contains(&host.as_path()));
-    for (key, path) in [("WORK", &test), ("CACHE", &test), ("CLI_STATE", &mine)] {
+    for path in [&task, &host, &credential] {
+        assert!(
+            readable.contains(&path.as_path()),
+            "missing read grant for {path:?}"
+        );
+    }
+    let work = &writable[0];
+    let state = if with_test_tree {
+        mine
+    } else {
+        let tmp = params
+            .iter()
+            .find_map(|arg| arg.strip_prefix("TMP="))
+            .unwrap();
+        Path::new(tmp).join("home")
+    };
+    for (key, path) in [("WORK", work), ("CACHE", work), ("CLI_STATE", &state)] {
         let param = format!("{key}={}", path.display());
         assert!(params.contains(&param.as_str()));
     }
