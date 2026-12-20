@@ -9,7 +9,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
-fn git(src: &Path, args: &[&str]) -> String {
+pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
             "-c",

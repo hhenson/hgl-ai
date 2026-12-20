@@ -1,7 +1,7 @@
 //! Fence the v2 remote owner before reclaiming interrupted work.
 use super::*;
 
-async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
+pub(super) async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
     loop {
         let wrote = match h.doc_get(name).await? {
             Some(d) => h.doc_update(name, v.clone(), d.revision).await,
@@ -20,6 +20,7 @@ impl Worker {
         self.lane.disconnect().await;
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        self.check_identity(h.as_ref())?;
         let host = &self.lane.cfg.host;
         let owner = format!("doc.builder.owner.{host}");
         let epoch = h
@@ -49,18 +50,35 @@ impl Worker {
                 .is_some_and(|d| d.revision.0 == generation),
             "successor took over"
         );
+        let mut artifacts = if h.host().is_some() {
+            h.doc_watch(landing::WAKE).await?
+        } else {
+            futures::stream::pending().boxed()
+        };
         self.reconcile_runs(h.clone()).await?;
         let worker = self.clone();
         Ok(tokio::spawn(async move {
-            while let Some(changed) = ownership.next().await {
-                if changed?.revision.0 != generation {
-                    for c in worker.active.lock().unwrap().values() {
-                        c.cancel();
+            let fence = async {
+                while let Some(changed) = ownership.next().await {
+                    if changed?.revision.0 != generation {
+                        for c in worker.active.lock().unwrap().values() {
+                            c.cancel();
+                        }
+                        bail!("successor took over")
                     }
-                    bail!("successor took over")
                 }
+                bail!("lost ownership")
+            };
+            let joins = async {
+                while let Some(change) = artifacts.next().await {
+                    worker.changed(h.as_ref(), &change?.value).await?;
+                }
+                bail!("lost artifact watch")
+            };
+            tokio::select! {
+                result = fence => result,
+                result = joins => result,
             }
-            bail!("lost ownership")
         }))
     }
 }

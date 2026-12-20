@@ -80,7 +80,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
 }
 /// Automatic placement needs a nonempty plan. Include every potentially
 /// matched path, but not steps excluded by the trigger.
-fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
+pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     use crate::build::StepSelection;
     if job.arch.is_some() && job.arch != b.arch {
         return false;

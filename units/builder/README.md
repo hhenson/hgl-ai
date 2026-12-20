@@ -38,6 +38,31 @@ awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
 `resources.step_pool_gib` caps the pool after the host reserve.
 
+## Placement
+
+With one hub identity leave `peers` empty. For the per-host layout
+(#2680), `host` must match the suffix of the builder's hub identity.
+In each host file add one `[builder.peers.<host>]` per other installed
+builder. Set `platform` (`linux` or `macos`), `arch` (`x86_64` or
+`aarch64`), `slots` (default one) and `sdks` (an array of SDK keys,
+default empty). Match the peer's actual settings. The local row comes
+from the executor. Drain is a queue fallback. Retired and handing-over
+builders take no new work.
+
+Keep each service root outside checkouts. On every per-host instance
+install each unit's landed recipe as `<root>/placement/<unit>`.
+Recipe activation refreshes this copy on the receiving instance. It
+guides selection before any checkout. The lane still reads the recipe
+at the required commit. A missing placement recipe blocks selection.
+
+The kit forwards a shared request once. Saved work owns reads and
+retries. A worker defaults to its own installed builder, a tree pins its
+host and a custom build follows the named artifact. Each landed platform
+has one hub claim. Each host waits for all platforms before removing its
+own task place.
+
+## Compiler cache
+
 Set `sccache` to the local wrapper executable and run a server outside
 the step sandbox per compiler and platform. Set its `SCCACHE_DIR` to
 `<root>/sccache/<namespace>` and `SCCACHE_SERVER_UDS` to `socket` there.
@@ -45,6 +70,8 @@ The namespace is the hex SHA-256 of the platform, toolchain fingerprint
 and trimmed Git listing of the root and unit Rust pins, separated by NUL.
 Cold and measurement builds and lanes without a listening server bypass
 the wrapper.
+
+## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
 `list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT`
@@ -76,9 +103,12 @@ the same target kind go under `pack/variants/<index>/`.
 ## Proof
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
-and child programs, one worker and the kit's hub in memory. The cap,
+and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. No live JetStream is needed.
-The player asks one worker with saved build records, logs and artifacts.
+The two-instance tests use independent roots and simulated Linux and
+macOS execution platforms. They exercise both delivery orders, recovery
+and cleanup. No per-host layout is enabled by these tests.
+The contract player asks one worker with saved build records, logs and artifacts.
 The integration test compiles a Cargo binary and a failing test program.
 It checks the packed executables, progress, one result, fetching a
 program, reuse, replacement and asking again. The test program and the

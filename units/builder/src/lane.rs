@@ -28,6 +28,8 @@ use std::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     pub host: String,
+    #[serde(default)]
+    pub peers: BTreeMap<String, Peer>,
     pub root: PathBuf,
     pub contracts: PathBuf,
     pub tree: PathBuf,
@@ -45,6 +47,16 @@ pub struct Settings {
     pub remote: Option<Remote>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub platform: Platform,
+    pub arch: String,
+    #[serde(default)]
+    pub sdks: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub slots: u32,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Remote {
@@ -150,6 +162,15 @@ impl Lane {
             regex::Regex::new("^[a-z0-9][a-z0-9-]{0,23}$")?.is_match(&cfg.host),
             "bad host"
         );
+        for (host, peer) in &cfg.peers {
+            ensure!(
+                host != &cfg.host
+                    && hgl_ai_kit::hub::is_host(host)
+                    && host.len() <= 24
+                    && crate::recipe::arch_ok(&peer.arch),
+                "invalid builder peer"
+            );
+        }
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
@@ -911,6 +932,9 @@ impl Lane {
         };
         let r = Recipe::parse(&text)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
+        if refresh {
+            self.install(&self.cfg.root.join("placement"), unit, text.as_bytes())?;
+        }
         Ok(r)
     }
 }

@@ -27,6 +27,7 @@ mod landing;
 mod owner;
 mod progress;
 mod queue;
+mod routing;
 #[cfg(test)]
 mod tests;
 type Bus = Arc<dyn Hub>;
@@ -128,6 +129,24 @@ impl Unit for Builder {
             vec![Check::ok("executor", &lane.cfg.host)]
         }
     }
+    async fn request_host(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+    ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        // Bad asks must reach request() for a refusal. A hub read failure,
+        // however, must leave the shared delivery unclaimed for retry.
+        if self.check(m).is_err() {
+            return Ok(None);
+        }
+        match self.jobs.route(ctx.hub.as_ref(), m).await {
+            Ok(host) => Ok(host),
+            Err(e) => match e.downcast::<HubError>() {
+                Ok(err) => Err(err),
+                Err(_) => Ok(None),
+            },
+        }
+    }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
@@ -217,17 +236,21 @@ impl Worker {
             ..Reply::accepted()
         };
         match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.dispatch(h, id.into()),
+            Ok(_) if r["status"] == "queued" => self.dispatch(h, id.into()),
+            Ok(_) => publish(h.as_ref(), &r).await?,
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 ensure!(
-                    request::same_ask(&old.value["asked"], &r["asked"])
+                    old.value["host"] == self.lane.cfg.host
+                        && request::same_ask(&old.value["asked"], &r["asked"])
                         && old.value["without"] == r["without"]
                         && old.value["replaces"] == r["replaces"],
                     "build id is already taken"
                 );
                 if old.value["status"] == "queued" {
                     self.dispatch(h, id.into());
+                } else if old.value["not_run_cause"] == "no-builder" {
+                    publish(h.as_ref(), &old.value).await?;
                 }
                 reply.repeated = true;
             }
@@ -323,7 +346,7 @@ impl Worker {
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["status"] != "queued" {
+        if d.value["host"] != self.lane.cfg.host || d.value["status"] != "queued" {
             return Ok(());
         }
         let tree_lock = self.tree_lock(&d.value);
@@ -341,23 +364,8 @@ impl Worker {
             || b["arch"].as_str().is_some_and(|a| a != self.lane.arch)
             || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {
-            if !b["platform"].is_null() {
-                r["platform"] = b["platform"].clone();
-            }
-            let b = asked_body(&r["asked"]);
-            if let Some(a) = b["arch"].as_str() {
-                r["arch"] = a.into();
-            } else {
-                // v3's advertised defaults where only the OS was requested.
-                r["arch"] = if r["platform"] == "macos" {
-                    "aarch64"
-                } else {
-                    "x86_64"
-                }
-                .into();
-            }
-            r["not_run_cause"] = "no-builder".into();
-            return finish(h.as_ref(), d, Some("no eligible builder")).await;
+            unsupported(h.as_ref(), r);
+            return finish(h.as_ref(), d, None).await;
         }
         ensure!(!cancel.is_cancelled(), "ended");
         if let Some(id) = r["for"].as_str() {
@@ -546,10 +554,14 @@ impl Worker {
                 self.recover(h.as_ref(), id, "builder restarted").await?;
             }
         }
+        if h.host().is_some() {
+            self.resume_artifacts(h.clone()).await?;
+        }
         self.resume_landings(h.as_ref()).await
     }
     async fn recover(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
         let mut d = get(h, id).await?;
+        ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
             if d.value
                 .as_object_mut()
@@ -697,6 +709,25 @@ async fn admit_while(
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+// Unsupported requests have a durable answer but consume no queue or tree slot.
+fn unsupported(h: &dyn Hub, r: &mut Value) {
+    let b = asked_body(&r["asked"]);
+    let os = b.get("platform").unwrap_or(&r["platform"]).clone();
+    let cpu = b["arch"]
+        .as_str()
+        .unwrap_or(if os == "macos" { "aarch64" } else { "x86_64" })
+        .to_owned();
+    if let Some(test) = b.get("test").cloned() {
+        r["test"] = test;
+    }
+    r["platform"] = os;
+    r["arch"] = cpu.into();
+    r["status"] = "not-run".into();
+    r["not_run_cause"] = "no-builder".into();
+    r["reason"] = "no eligible builder".into();
+    r["ended_at"] = utc_stamp(h.clock().now()).into();
 }
 
 async fn finish(h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
@@ -957,6 +988,13 @@ impl Worker {
         let id = next_id(m, way);
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let mut leader = get(h.as_ref(), work(old)).await?;
+        ensure!(
+            leader.value["host"] == self.lane.cfg.host,
+            "different builder"
+        );
+        if h.doc_get(&key(&id)).await?.is_none() {
+            self.validate_local(h.as_ref(), &r["asked"]).await?;
+        }
         if !old["without"].is_null() {
             r["without"] = old["without"].clone();
         }
@@ -1063,10 +1101,27 @@ impl Worker {
 
 impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
+        self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
-                let r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                if let Some(here) = h.host() {
+                    if h.doc_get(&key(id)).await?.is_some() {
+                        return self.submit(h, r).await;
+                    }
+                    if m.env.host.is_some() {
+                        self.validate_local(h.as_ref(), &r["asked"]).await?;
+                    } else {
+                        match self.route(h.as_ref(), m).await? {
+                            Some(host) => ensure!(host == here, "placement changed"),
+                            None => {
+                                unsupported(h.as_ref(), &mut r);
+                                return self.submit(h, r).await;
+                            }
+                        }
+                    }
+                }
                 if let Some(tree) = m.body["tree"].as_str() {
                     ensure!(
                         tree.split('=').next() == Some(&self.lane.cfg.host),
@@ -1084,6 +1139,7 @@ impl Worker {
         }
     }
     async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+        self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
             let main = field(&b["merge"], "resulting_main")?;
@@ -1102,13 +1158,14 @@ impl Worker {
                     let (os, arch) = platform.split_once('-').context("bad platform")?;
                     let id = next_id(m, &format!("{name}-{platform}"));
                     let body = json!({"repo":repo,"id":id,"unit":name,"head":main,"purpose":"artifact","platform":os,"arch":if arch=="arm64"{"aarch64"}else{arch}});
-                    let mut r = self.initial(
-                        h.as_ref(),
-                        &id,
-                        json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}}),
-                    );
-                    r["landing"] = issue.into();
-                    self.submit(h.clone(), r).await?;
+                    let asked = json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}});
+                    if h.host().is_some() {
+                        self.place_artifact(h.clone(), &id, issue, asked).await?;
+                    } else {
+                        let mut r = self.initial(h.as_ref(), &id, asked);
+                        r["landing"] = issue.into();
+                        self.submit(h.clone(), r).await?;
+                    }
                     builds.push(id);
                 }
             }
@@ -1130,6 +1187,7 @@ impl Worker {
         Ok(())
     }
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
+        self.check_identity(h.as_ref())?;
         let item = &m.body["item"];
         let mut change = Changed::default();
         match ov.way.as_str() {

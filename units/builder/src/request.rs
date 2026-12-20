@@ -181,7 +181,7 @@ pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
     let (a, b) = (&a["request"], &b["request"]);
     a.is_object()
         && b.is_object()
-        && ["kind", "v", "sender", "role", "seat", "about"]
+        && ["kind", "v", "sender", "role", "seat", "seat_parts", "about"]
             .iter()
             .all(|k| a["env"][k] == b["env"][k])
         && [
@@ -261,6 +261,7 @@ mod tests {
         assert!(same_ask(&first, &next));
         for (part, key) in [
             ("env", "seat"),
+            ("env", "seat_parts"),
             ("env", "role"),
             ("env", "sender"),
             ("env", "about"),
