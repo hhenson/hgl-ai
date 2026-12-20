@@ -11,6 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+mod review;
 
 fn roots() -> [PathBuf; 1] {
     [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")]
@@ -35,6 +36,7 @@ struct Fixture {
     forge: PathBuf,
     git: Git,
     tree: CommandPlayer,
+    free: CommandPlayer,
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
@@ -66,6 +68,7 @@ impl Fixture {
             p
         };
         let tree = player("tree", "cmd.tree.make.v1", "implement.json");
+        let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
         let cap = player("cap", "cmd.cap.run.v1", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
@@ -76,7 +79,20 @@ impl Fixture {
             &root.join("bin/hgl-ai"),
             r#"
 case "$1" in
-tree) exec tree/program "$@" ;;
+tree)
+    if [ "$2" = free ]; then
+        free/program "$@" >released || { cat released; exit 1; }
+        sed 's/=gate"/"/' released
+    elif [ -f task-main ]; then
+        tree/program "$@" >made || { cat made; exit 1; }
+        if [ -f detached ]; then
+            cat detached
+        else
+            sed "s/a1b2c3d4e5f60718293a4b5c6d7e8f9011223344/$(cat task-main)/g" made
+        fi
+    else
+        exec tree/program "$@"
+    fi ;;
 note) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
@@ -122,6 +138,7 @@ esac"#,
             forge,
             git,
             tree,
+            free,
             cap,
             location,
             run,
@@ -155,6 +172,7 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-roles"));
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
+            .env("XDG_STATE_HOME", self.root.join("state"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
@@ -187,8 +205,10 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
             let kind = msg["kind"].as_str().unwrap();
-            let version = if matches!(kind, "evt.roles.run" | "evt.roles.done" | "req.builder.run")
-            {
+            let version = if matches!(
+                kind,
+                "evt.roles.run" | "evt.roles.done" | "evt.roles.receipt" | "req.builder.run"
+            ) {
                 2
             } else {
                 1
@@ -1367,7 +1387,8 @@ fn the_kit_caller_supplies_the_live_turns_input() {
         r#"
 cd "$(dirname "$0")/.."
 case "$1" in
-tree) tree/program "$@" | sed "s|work/demo-12|$PWD/work/demo-12|" ;;
+tree) if [ "$2" = free ]; then free/program "$@" | sed 's/=gate"/"/'
+      else tree/program "$@" | sed "s|work/demo-12|$PWD/work/demo-12|"; fi ;;
 cap) exec cap/program "$@" </dev/null >&2 ;;
 esac"#,
     );
@@ -1400,4 +1421,53 @@ exec location/program "$@""#,
         json!({"kind":"controller-ended","reason":"in-process stop"}),
         "{response}"
     );
+}
+
+#[test]
+fn a_failed_free_keeps_push_facts_and_the_prior_handoff_waits() {
+    let f = Fixture::new();
+    let mut j = assign();
+    let first = f.turn(&j);
+    let prior = first["handoff"]["role"]["asked"].clone();
+    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    j["handoff"]["record"]["model"] = json!({"turn":j["turn_id"],"done":"earlier summary"});
+    j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    f.free.answer("read-error.json").unwrap();
+    f.adaptor(r#"run/program "$@" | sed '/"line":"result"/s|^{|{"summary":"new summary",|'"#);
+    let failed = f.turn(&j);
+    assert_eq!(failed["outcome"], "failed");
+    assert!(find(&failed, "req.builder.run").is_none());
+    assert!(find(&failed, "evt.roles.run").is_some());
+    assert_eq!(failed["handoff"]["role"]["asked"], prior);
+    assert!(failed["handoff"].get("model").is_none());
+    assert_eq!(failed["handoff"]["role"]["commits"], json!([f.head()]));
+    f.pushed(&failed);
+}
+
+#[test]
+fn a_failed_free_does_not_retire_the_ready_wait() {
+    let f = Fixture::new();
+    let mut j = assign();
+    let first = f.turn(&j);
+    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
+    pass["body"]["head"] = json!(f.head());
+    pass["env"]["about"]["head"] = json!(f.head());
+    pass["body"]["build"] = find(&first, "req.builder.run").unwrap()["body"]["id"].clone();
+    j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    j["notes"][0]["note"] = pass;
+    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    f.free.answer("read-error.json").unwrap();
+    let failed = f.turn(&j);
+    assert_eq!(failed["outcome"], "failed");
+    assert!(find(&failed, "evt.roles.ready").is_none());
+    assert_eq!(
+        failed["handoff"]["role"]["asked"],
+        first["handoff"]["role"]["asked"]
+    );
+    f.pushed(&failed);
+    f.free.answer("gate-builder.json").unwrap();
+    j["handoff"]["record"] = failed["handoff"].clone();
+    let retry = f.turn(&j);
+    assert!(find(&retry, "evt.roles.ready").is_some());
+    assert_eq!(retry["handoff"]["role"]["asked"], json!([]));
 }
