@@ -17,7 +17,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -125,11 +125,6 @@ fn secret_key(key: &std::ffi::OsStr) -> bool {
 /// The masker of one launch: every secret the child can see.
 pub fn launch_masker(spec: &CmdSpec) -> Masker {
     let mut masker = Masker::default();
-    for (key, value) in std::env::vars_os() {
-        if allows(&key) && secret_key(&key) {
-            masker.add(value.to_string_lossy().as_bytes());
-        }
-    }
     for (key, value) in &spec.env {
         if secret_key(key) {
             masker.add(value.to_string_lossy().as_bytes());
@@ -216,19 +211,13 @@ pub fn allows(key: &std::ffi::OsStr) -> bool {
         )
 }
 
-fn configure_child_env(
-    cmd: &mut Command,
-    spec: &CmdSpec,
-    inherited: impl Iterator<Item = OsString>,
-) {
-    for key in inherited {
-        if !allows(&key) {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.envs(unattended::ENV.iter().copied());
-    // Explicit settings override any removals of inherited values.
-    cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
+/// Filter the kit's environment before adding the adaptor's own settings.
+pub fn inherited(ctx: &hgl_ai_kit::command::Ctx) -> Vec<(OsString, OsString)> {
+    ctx.env
+        .iter()
+        .filter(|(key, _)| allows(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 /// Run `spec`; see the module notes. `marker` tags the run's processes, and each line
@@ -238,16 +227,15 @@ pub async fn run(
     masker: &Masker,
     limits: Limits,
     marker: &str,
-    mut on_line: impl FnMut(&str) + Send,
+    mut on_line: impl FnMut(&str),
 ) -> Run {
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
     }
-    let mut cmd = match unattended::command(&spec.program) {
+    let mut cmd = match unattended::command(&spec.program, &spec.env) {
         Ok(cmd) => cmd,
         Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
     };
-    configure_child_env(&mut cmd, spec, std::env::vars_os().map(|(key, _)| key));
     cmd.args(&spec.args).current_dir(&spec.cwd);
     cmd.env(MARKER, marker);
     cmd.stdin(Stdio::piped())
@@ -374,9 +362,8 @@ pub fn missing_program(spec: &CmdSpec) -> Option<String> {
             .iter()
             .rev()
             .find(|(k, _)| k == "PATH")
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var_os("PATH"))?;
-        std::env::split_paths(&path).any(|d| executable(&d.join(p)))
+            .map(|(_, v)| v)?;
+        std::env::split_paths(path).any(|d| executable(&d.join(p)))
     } else {
         executable(&spec.cwd.join(p))
     };
@@ -699,7 +686,7 @@ pub mod testing {
         CmdSpec {
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
-            env: vec![],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             cwd: cwd.to_path_buf(),
             input: vec![],
         }
@@ -723,16 +710,22 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::*;
     use super::*;
 
-    /// v2's `provider_policy_removes_native_credentials`, on every platform: v2 kept an
-    /// allow-list on macOS, whose Seatbelt profile was the bridge's (see [`allows`]).
+    fn context(keys: &[&str]) -> hgl_ai_kit::command::Ctx {
+        hgl_ai_kit::command::Ctx {
+            env: keys
+                .iter()
+                .map(|k| ((*k).into(), "caller".into()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// v2's `provider_policy_removes_native_credentials`.
     #[test]
     fn a_login_run_removes_inherited_credentials() {
-        let spec = sh("", std::path::Path::new("."));
-        let mut cmd = unattended::command(&spec.program).unwrap();
-        let inherited = [
+        let keys = [
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_DIR",
             "ANTHROPIC_API_KEY",
@@ -743,76 +736,51 @@ mod tests {
             "DBUS_SESSION_BUS_ADDRESS",
             "CARGO_HOME",
         ];
-        configure_child_env(&mut cmd, &spec, inherited.into_iter().map(OsString::from));
+        let env = inherited(&context(&keys));
+        let cmd = unattended::command("claude", &env).unwrap();
         let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
-        for key in &inherited[..4] {
-            assert_eq!(edits.get(std::ffi::OsStr::new(key)).copied(), Some(None));
+        for key in &keys[..4] {
+            assert!(!edits.contains_key(std::ffi::OsStr::new(key)));
         }
-        for key in &inherited[4..] {
-            assert!(
-                !edits.contains_key(std::ffi::OsStr::new(key)),
-                "{key} must be inherited"
-            );
+        for key in &keys[4..] {
+            assert_eq!(edits[std::ffi::OsStr::new(key)], Some("caller".as_ref()));
         }
     }
 
-    /// v2's `codex_login_turn_drops_inherited_keys_and_sets_its_home`, for Claude's
-    /// variable: inherited keys and the native `CLAUDE_CONFIG_DIR` are removed and the
-    /// login's directory is set.
+    /// The login directory overrides any inherited directory.
     #[test]
     fn a_login_run_drops_inherited_keys_and_sets_its_directory() {
-        let mut spec = sh("", std::path::Path::new("."));
-        spec.env = vec![("CLAUDE_CONFIG_DIR".into(), "logins/claude-b".into())];
-        let mut cmd = unattended::command(&spec.program).unwrap();
-        cmd.env("ANTHROPIC_API_KEY", "bridge-anthropic-key")
-            .env("CLAUDE_CODE_OAUTH_TOKEN", "bridge-oauth-token")
-            .env("CLAUDE_CONFIG_DIR", "native/.claude");
-        configure_child_env(
-            &mut cmd,
-            &spec,
-            [
-                "ANTHROPIC_API_KEY",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                "CLAUDE_CONFIG_DIR",
-                "PATH",
-            ]
-            .into_iter()
-            .map(OsString::from),
-        );
+        let mut env = inherited(&context(&[
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+        ]));
+        env.push(("CLAUDE_CONFIG_DIR".into(), "logins/claude-b".into()));
+        let cmd = unattended::command("claude", &env).unwrap();
         let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
-        assert_eq!(edit("ANTHROPIC_API_KEY"), Some(None));
-        assert_eq!(edit("CLAUDE_CODE_OAUTH_TOKEN"), Some(None));
+        assert_eq!(edit("ANTHROPIC_API_KEY"), None);
+        assert_eq!(edit("CLAUDE_CODE_OAUTH_TOKEN"), None);
         assert_eq!(
             edit("CLAUDE_CONFIG_DIR"),
             Some(Some("logins/claude-b".as_ref()))
         );
-        assert_eq!(edit("PATH"), None);
     }
 
-    /// v2's `macos_seat_keeps_task_environment_after_filtering_inherited_values`: the
-    /// task's environment reaches the CLI after the filter.
     #[test]
     fn the_task_environment_is_kept_after_filtering() {
-        let mut spec = sh("", std::path::Path::new("."));
-        spec.env = vec![
-            ("CARGO_TARGET_DIR".into(), "task/build".into()),
-            ("HGL_AI_TASK_DIR".into(), "task".into()),
-        ];
-        let mut cmd = unattended::command(&spec.program).unwrap();
-        configure_child_env(
-            &mut cmd,
-            &spec,
-            ["CARGO_TARGET_DIR", "HGL_AI_TASK_DIR", "HGL_AI_SEAT"]
-                .into_iter()
-                .map(OsString::from),
-        );
+        let mut env = inherited(&context(&[
+            "HGL_AI_TASK_DIR",
+            "HGL_AI_SEAT",
+            "CARGO_TARGET_DIR",
+        ]));
+        env.push(("HGL_AI_TASK_DIR".into(), "task".into()));
+        let cmd = unattended::command("claude", &env).unwrap();
         let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
-        assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
+        assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("caller".as_ref())));
         assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
-        // Passed on unchanged: no edit.
-        assert_eq!(edit("HGL_AI_SEAT"), None);
+        assert_eq!(edit("HGL_AI_SEAT"), Some(Some("caller".as_ref())));
     }
 
     /// v2's `stderr_masks_split_reads_before_log_and_tail`, the tail half (no log).
@@ -870,6 +838,14 @@ mod tests {
 
     #[test]
     fn the_turn_note_token_is_a_masked_credential() {
-        assert!(secret_key(std::ffi::OsStr::new(NOTE_TOKEN_ENV)));
+        let mut ctx = context(&[]);
+        ctx.env
+            .insert(NOTE_TOKEN_ENV.into(), "example-token".into());
+        let mut spec = testing::sh("", std::path::Path::new("."));
+        spec.env = inherited(&ctx);
+        assert_eq!(
+            launch_masker(&spec).line("a example-token b"),
+            "a [redacted] b"
+        );
     }
 }

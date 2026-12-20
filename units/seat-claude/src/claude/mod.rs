@@ -13,6 +13,8 @@ pub mod run;
 pub mod session;
 pub mod usage;
 
+use hgl_ai_kit::command::Ctx;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -67,8 +69,11 @@ pub struct Settings {
 }
 
 /// The settings, resolved.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
+    pub env: Vec<(OsString, OsString)>,
+    pub login_dir: bool,
+    pub device: bool,
     pub logins: Logins,
     pub program: PathBuf,
     pub host: String,
@@ -77,9 +82,25 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn resolve(s: &Settings) -> anyhow::Result<Self> {
-        let expand = |p: &str| hgl_ai_kit::settings::expand(p).map_err(anyhow::Error::from);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+    pub fn resolve(s: &Settings, ctx: &Ctx) -> anyhow::Result<Self> {
+        let home = ctx
+            .env
+            .get(OsStr::new("HOME"))
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        let expand = |p: &str| -> anyhow::Result<PathBuf> {
+            if p == "~" || p.starts_with("~/") {
+                let dir = home
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+                Ok(match p.strip_prefix("~/") {
+                    Some(rest) => dir.join(rest),
+                    None => dir.clone(),
+                })
+            } else {
+                Ok(p.into())
+            }
+        };
         let logins = match &s.logins {
             Some(p) => expand(p)?,
             None => expand("~")?.join(".config/hgl-ai/seat-claude/logins"),
@@ -94,9 +115,12 @@ impl Config {
             limits.max_line = n;
         }
         Ok(Config {
+            env: crate::shared::proc::inherited(ctx),
+            login_dir: LOGIN_DIR,
+            device: false,
             logins: Logins {
                 root: logins,
-                native: home.map(|h| h.join(".claude")),
+                native: home.as_ref().map(|h| h.join(".claude")),
             },
             program: match &s.program {
                 Some(p) => expand(p)?,
@@ -116,13 +140,13 @@ impl Config {
     }
 
     /// `[seat-claude]` of `path`; a host file that is not there is an empty table.
-    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+    pub fn load(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
         let settings = match std::fs::read_to_string(path) {
             Ok(text) => hgl_ai_kit::settings::parse_at(&text, path, UNIT)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
         };
-        Self::resolve(&settings)
+        Self::resolve(&settings, ctx)
     }
 }
 
@@ -150,14 +174,9 @@ const MAX_VERSION_OUTPUT: u64 = 4096;
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
-    let base = crate::shared::unattended::command(&cfg.program)
+    let base = crate::shared::unattended::command(&cfg.program, &cfg.env)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
-    for key in std::env::vars_os().map(|(k, _)| k) {
-        if !crate::shared::proc::allows(&key) {
-            cmd.env_remove(key);
-        }
-    }
     cmd.arg("--version")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -259,8 +278,10 @@ mod tests {
     fn settings_resolve_and_refuse_what_they_do_not_know() {
         let d = tempfile::tempdir().unwrap();
         let host = d.path().join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
         assert_eq!(
-            Config::load(&host).unwrap().program,
+            Config::load(&host, &ctx).unwrap().program,
             PathBuf::from("claude"),
             "no host file: the defaults"
         );
@@ -269,13 +290,13 @@ mod tests {
             "[seat-claude]\nlogins = \"/l\"\nprogram = \"/bin/claude\"\nhost = \"h\"\nusage_timeout = \"30s\"\n",
         )
         .unwrap();
-        let c = Config::load(&host).unwrap();
+        let c = Config::load(&host, &ctx).unwrap();
         assert_eq!(c.logins.root, PathBuf::from("/l"));
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
         std::fs::write(&host, "[seat-claude]\nlogin = \"/l\"\n").unwrap();
-        assert!(Config::load(&host).is_err());
+        assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-claude]\nhost = \"\"\n").unwrap();
-        assert!(Config::load(&host).is_err(), "an empty host");
+        assert!(Config::load(&host, &ctx).is_err(), "an empty host");
     }
 }
