@@ -501,6 +501,13 @@ impl Message {
             }
         } else if subject.starts_with("note.worker.") || subject.starts_with("note.topic.") {
             return Err("a worker or topic subject requires env.to_parts".into());
+        } else if let Some(name) = &m.env.to
+            && subject.starts_with("note.")
+        {
+            let control = Seat::Control { name: name.clone() };
+            if !control.note_filters()?.iter().any(|s| s == subject) {
+                return Err("env.to does not match the note subject".into());
+            }
         }
         if let Some(host) = &m.env.host {
             m.env.passed = subject == host_subject(&m.env.kind, host, true);

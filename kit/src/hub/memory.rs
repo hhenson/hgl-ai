@@ -436,15 +436,15 @@ impl MemoryHub {
     }
 
     /// Store raw bytes on `subject` as if a sender had published them, checking nothing:
-    /// how the player gives a unit an example, `bad` ones included. An event or a note
-    /// that has an id the hub has not stored is fetched by it, as one published is.
+    /// how the player gives a unit an example, `bad` ones included. Index the first
+    /// readable envelope for each event or note id. Delivery and fetch check the subject.
     pub fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
         let stream = stream_of(subject).expect("evt., note. or req.");
         let place = {
             let mut state = self.lock();
             let stored = state.store(subject, bytes, stream, None);
             if stream != REQUESTS
-                && let Ok(m) = stored.decode()
+                && let Ok(m) = Message::decode(&stored.bytes, stored.place.clone())
             {
                 let at = (stored.place.clone(), stored.order);
                 state.ids.entry((stream, m.env.id)).or_insert(at);

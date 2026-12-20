@@ -77,6 +77,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(delivers_by_parts(f)).await;
     delivers_a_note_to_its_seat(f).await;
     refuses_a_misaddressed_note(f).await;
+    checks_explicit_control_recipients(f).await;
     refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
     Box::pin(requests_by_host(f)).await;
@@ -349,6 +350,50 @@ pub async fn refuses_a_misaddressed_note(f: &dyn Fixture) {
     let note = got.message.as_ref().unwrap();
     assert_eq!(note.env.from_seat(), Some(pin));
     assert_eq!(reader.fetch(&sent.id).await.unwrap().as_ref(), Some(note));
+    got.ack().await.unwrap();
+}
+
+pub async fn checks_explicit_control_recipients(f: &dyn Fixture) {
+    let reader = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::Control {
+        name: "desk_a".into(),
+    };
+    let filters = seat.note_filters().unwrap();
+    let mut inbox = reader.consume("desk", &filters).await.unwrap();
+    let note = || {
+        let (env, body) = Draft::new("note.assign", json!({})).stamp("noter", f.clock());
+        Message {
+            env,
+            body,
+            place: Place::new("NOTE", 0),
+        }
+    };
+    for subject in &filters {
+        let mut wrong = note();
+        wrong.env.to = Some("desk_b".into());
+        f.inject_note(subject, &wrong).await;
+        let got = next(&mut inbox).await;
+        assert_eq!(got.message.as_ref().unwrap_err().bytes, wrong.encode());
+        assert_eq!(reader.fetch(&wrong.env.id).await.unwrap(), None);
+        // A duplicate proves the ID was indexed even though fetch refused the subject.
+        let retry = Draft::new("note.assign", json!({})).id(wrong.env.id);
+        let receipt = sender.send_note_to(&seat, retry).await.unwrap();
+        assert!(receipt.duplicate);
+        assert_eq!(&receipt.place, got.place());
+        got.ack().await.unwrap();
+    }
+
+    // The bridge also accepts a control note addressed by the subject alone.
+    let implicit = note();
+    f.inject_note("note.control.desk_5fa", &implicit).await;
+    let got = next(&mut inbox).await;
+    let read = got.message.as_ref().unwrap();
+    assert_eq!(read.env, implicit.env);
+    assert_eq!(
+        reader.fetch(&implicit.env.id).await.unwrap().as_ref(),
+        Some(read)
+    );
     got.ack().await.unwrap();
 }
 
