@@ -1,6 +1,7 @@
 {
   "args": [
     "host-a=demo=12",
+    "--salvage",
     "--json"
   ],
   "exit": 0,
