@@ -6,7 +6,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::super::{ForgejoForge, MAX_LIST};
+use super::super::{ForgejoForge, MAX_JSON, MAX_LIST};
 use super::normalize::id;
 
 mod creation;
@@ -18,6 +18,75 @@ const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 struct Push {
     is_force_push: bool,
     commit_ids: Vec<String>,
+}
+
+// Page zero asks for the full visible timeline, bounded by MAX_LIST.
+async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, StatusCode> {
+    repo.get(
+        "adaptor PR timeline",
+        &format!("{api}/issues/{pr}/timeline?page=0"),
+        MAX_LIST,
+    )
+    .await
+    .map_err(|_| UPSTREAM)
+}
+
+/// A branch tip can move after closure and several status changes can
+/// share a second. The latest status row identifies the current closure.
+pub(super) async fn close_id(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+) -> Result<u64, StatusCode> {
+    let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
+    let rows = timeline(repo, &api, pr).await?;
+    let closed = date(&pull["closed_at"]).ok_or(UPSTREAM)?;
+    let mut latest = None;
+    let mut ids = BTreeSet::new();
+    let mut same_second_reopen = false;
+    for row in rows.as_array().ok_or(UPSTREAM)? {
+        if !matches!(
+            row["type"].as_str(),
+            Some("close" | "reopen" | "merge_pull")
+        ) {
+            continue;
+        }
+        let row_id = id(&row["id"]).map_err(|_| UPSTREAM)?;
+        if !ids.insert(row_id) {
+            return Err(UPSTREAM);
+        }
+        if row["type"] == "reopen" && date(&row["created_at"]).ok_or(UPSTREAM)? >= closed {
+            same_second_reopen = true;
+        }
+        if latest.is_none_or(|(last, _)| row_id > last) {
+            latest = Some((row_id, row));
+        }
+    }
+    let (id, row) = latest.ok_or(UPSTREAM)?;
+    // Forgejo sets closed_at before inserting the timeline row. The
+    // insert can cross a second boundary, but an older row cannot prove it.
+    let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
+    if row["type"] != "close" || created < closed {
+        // The PR and timeline reads disagree. Never guess an identity.
+        return Err(UPSTREAM);
+    }
+    // A reclose may have occurred *between* reading the PR and reading
+    // the timeline. Do not bind the earlier head to the new close ID.
+    if same_second_reopen || created > closed {
+        let current = repo
+            .pr_value(&repo.repo, pr, MAX_JSON)
+            .await
+            .map_err(|_| UPSTREAM)?;
+        if current["number"] != pr
+            || current["state"] != "closed"
+            || current["merged"] == true
+            || date(&current["closed_at"]) != Some(closed)
+            || current["head"]["sha"] != pull["head"]["sha"]
+        {
+            return Err(UPSTREAM);
+        }
+    }
+    Ok(id)
 }
 
 pub(super) async fn observe(
@@ -32,15 +101,7 @@ pub(super) async fn observe(
     let opener = actor(&pull["user"]).ok_or(BAD)?;
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     // Forgejo writes the push row before notifying the synchronized hook.
-    // Page zero asks for the full visible timeline, bounded by MAX_LIST.
-    let timeline = repo
-        .get(
-            "adaptor PR push timeline",
-            &format!("{api}/issues/{pr}/timeline?page=0"),
-            MAX_LIST,
-        )
-        .await
-        .map_err(|_| UPSTREAM)?;
+    let timeline = timeline(repo, &api, pr).await?;
 
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();

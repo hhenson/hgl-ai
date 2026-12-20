@@ -165,7 +165,12 @@ async fn closed_items_still_publish_edits_and_labels() {
         row["body"] = json!("updated");
         row["base"] = json!({"ref":"main"});
         row["labels"] = json!([{"id":2,"name":"done"}]);
-        let ingress = scripted(&bus, Scripted::new(API).ok(path, &row.to_string()));
+        let ingress = scripted(
+            &bus,
+            Scripted::new(API)
+                .ok(path, &row.to_string())
+                .ok(TIMELINE, &json!([close_row(18, DATE)]).to_string()),
+        );
         for action in ["edited", "label_updated"] {
             let mut payload = json!({"action":action});
             payload[key] = json!({"number":row["number"]});
@@ -221,10 +226,127 @@ fn sync() -> Request {
     )
 }
 
-fn timeline() -> String {
+fn timeline(closed: bool) -> String {
     let push = json!({"is_force_push":false,"commit_ids":[B]});
-    json!([{"id":17,"type":"pull_push","user":{"id":2},"created_at":DATE,"body":push.to_string()}])
-        .to_string()
+    let mut rows = vec![
+        json!({"id":17,"type":"pull_push","user":{"id":2},"created_at":DATE,"body":push.to_string()}),
+    ];
+    if closed {
+        rows.push(close_row(18, DATE));
+    }
+    json!(rows).to_string()
+}
+
+fn closed_pr(head: &str, date: &str) -> Value {
+    let mut row = local(head);
+    row["state"] = json!("closed");
+    row["merged"] = json!(false);
+    row["closed_at"] = json!(date);
+    row
+}
+
+fn close_row(id: u64, date: &str) -> Value {
+    json!({"type":"close","id":id,"created_at":date})
+}
+
+#[tokio::test(start_paused = true)]
+async fn inconsistent_status_rows_leave_the_close_for_retry() {
+    let (bus, _) = MemoryHub::scripted();
+    let closed = closed_pr(HEAD, DATE);
+    let script = Scripted::new(API)
+        .ok(PR, &closed.to_string())
+        .ok(TIMELINE, "[]")
+        .ok(
+            TIMELINE,
+            &json!([close_row(18, "2026-12-18T16:59:59Z")]).to_string(),
+        )
+        .ok(
+            TIMELINE,
+            &json!([close_row(18, DATE), {"type":"reopen","id":19,"created_at":DATE}]).to_string(),
+        )
+        .ok(
+            TIMELINE,
+            &json!([close_row(20, "2026-12-18T17:00:01Z")]).to_string(),
+        );
+    let ingress = scripted(&bus, script);
+    let hook = || {
+        signed(
+            "pull_request",
+            json!({"action":"closed","pull_request":closed}),
+        )
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            delivery(&ingress, hook()).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+    }
+    assert!(bus.writes().is_empty());
+    delivery(&ingress, hook()).await.unwrap();
+    delivery(&ingress, hook()).await.unwrap();
+    assert_eq!(bus.stored().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_reopen_distinguishes_two_closes_in_one_second() {
+    for (second_head, racing) in [(C, false), (HEAD, false), (C, true)] {
+        let (bus, _) = MemoryHub::scripted();
+        let first = closed_pr(HEAD, DATE);
+        let second = closed_pr(second_head, DATE);
+        let initial = json!([close_row(18, DATE)]);
+        let later = json!([
+            close_row(18, DATE),
+            {"id":19,"type":"reopen","created_at":DATE},
+            close_row(20, DATE),
+            {"id":21,"type":"comment","created_at":DATE}
+        ]);
+        let during = if racing { &first } else { &second };
+        let script = Scripted::new(API)
+            .ok(PR, &first.to_string())
+            .ok(PR, &during.to_string())
+            .ok(PR, &second.to_string())
+            .ok(TIMELINE, &initial.to_string())
+            .ok(TIMELINE, &later.to_string());
+        let ingress = scripted(&bus, script);
+        let hook = |action: &str, pr: &Value| {
+            signed("pull_request", json!({"action":action,"pull_request":pr}))
+        };
+        delivery(&ingress, hook("closed", &first)).await.unwrap();
+        // If the timeline advanced between reads, retry without recording
+        // the stale head against the second timeline ID.
+        if racing {
+            assert_eq!(
+                delivery(&ingress, hook("reopened", &local(second_head))).await,
+                Err(StatusCode::BAD_GATEWAY)
+            );
+            assert_eq!(bus.stored().len(), 1);
+        }
+        // The signed reopen arrives when REST already sees the second close.
+        for _ in 0..2 {
+            delivery(&ingress, hook("reopened", &local(second_head)))
+                .await
+                .unwrap();
+            delivery(&ingress, hook("closed", &second)).await.unwrap();
+        }
+        delivery(&ingress, hook("closed", &first)).await.unwrap();
+        let events = bus
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].env.id, events[1].env.id);
+        for (event, head) in events.iter().zip([HEAD, second_head]) {
+            assert_eq!(
+                event.body,
+                json!({"kind":"pull-request-closed","closed_at":DATE})
+            );
+            assert_eq!(
+                event.env.about.as_ref().unwrap().head.as_deref(),
+                Some(head)
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -250,7 +372,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
         let script = Scripted::new(API)
             .ok(PR, &closed.to_string())
             .ok(PR, &later.to_string())
-            .ok(TIMELINE, &timeline())
+            .ok(TIMELINE, &timeline(true))
             .ok(
                 "repos/Owner/alpha/git/refs/pull/40/head",
                 &json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":HEAD}}])
@@ -333,24 +455,22 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
 #[tokio::test(start_paused = true)]
 async fn repeated_reads_keep_the_closed_head_until_a_new_closure() {
     let (bus, _) = MemoryHub::scripted();
-    let closed = |head: &str, date: &str| {
-        let mut row = local(head);
-        row["state"] = json!("closed");
-        row["merged"] = json!(false);
-        row["closed_at"] = json!(date);
-        row
-    };
-    let first = closed(HEAD, DATE);
-    let mut moved = closed(C, DATE);
+    let first = closed_pr(HEAD, DATE);
+    let mut moved = closed_pr(C, DATE);
     moved["title"] = json!("corrected after closure");
     moved["body"] = json!("edited");
     moved["base"] = json!({"ref":"main"});
     let reopened = local(C);
-    let next = closed(B, "2026-12-18T17:01:00Z");
+    let later = "2026-12-18T17:01:00Z";
+    let next = closed_pr(B, later);
     let script = Scripted::new(API).ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#);
     let script = [&first, &moved, &moved, &moved, &reopened, &moved, &next]
         .into_iter()
         .fold(script, |s, row| s.ok(PR, &row.to_string()));
+    let script = [18, 18, 18, 18, 20, 22].into_iter().fold(script, |s, id| {
+        let at = if id == 22 { later } else { DATE };
+        s.ok(TIMELINE, &json!([close_row(id, at)]).to_string())
+    });
     let ingress = scripted(&bus, script);
     for request in [None, None, Some("reread")] {
         read(&ingress, 40, request).await.unwrap();
@@ -388,7 +508,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(HEAD).to_string())
-            .ok(TIMELINE, &timeline());
+            .ok(TIMELINE, &timeline(false));
         let ingress = scripted(&bus, script);
         read(&ingress, 40, None).await.unwrap();
         if delayed {

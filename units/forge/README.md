@@ -25,9 +25,11 @@ the signed revision followed by the current PR if it differs. If a close
 or merge is already on the stream, a late push goes only in its durable
 `doc.forge.seen.*` receipt, with the timeline ID and original head.
 Publishing a v1 sync there would move the head after closure. For an
-ordinary close, the adaptor keeps the first head it recorded for that
-`closed_at` until a reopen or a new closure, even if the source branch
-moves. A fork sync uses only the base repository's current PR. A merge
+unmerged PR, the close timeline ID distinguishes closures that share a
+`closed_at` timestamp. The adaptor keeps the first head recorded for
+each close, even if the source branch moves. Missing or conflicting
+timeline evidence fails the read for retry. A fork sync uses only
+the base repository's current PR. A merge
 outside `main_branch` records an ordinary closure.
 
 Run one instance. It stages a batch in `doc.forge.part.*` and commits its

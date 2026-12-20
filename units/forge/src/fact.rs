@@ -15,6 +15,8 @@ pub(crate) struct Event {
     pub commit: Option<String>,
     pub forge: ForgeFact,
     pub review: Option<serde_json::Value>,
+    /// Provider evidence for a closed PR, kept out of the v1 body.
+    pub close_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +151,7 @@ impl ForgeFact {
             commit: commit.map(str::to_owned),
             forge: self,
             review: None,
+            close_id: None,
         };
         event.forge.check_event(&event)?;
         Ok(event)

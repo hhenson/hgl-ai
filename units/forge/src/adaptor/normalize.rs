@@ -222,7 +222,14 @@ impl Delivery {
                 pull_fact(action, pull)?
             }
         };
-        event(repo, pr, commit.as_deref(), fact).map(|event| vec![event])
+        let mut observed = event(repo, pr, commit.as_deref(), fact)?;
+        if matches!(self, Self::PullRequest | Self::PullLabel)
+            && pull["state"] == "closed"
+            && pull["merged"] != true
+        {
+            observed.close_id = Some(sync::close_id(repo, pr.ok_or(BAD)?, pull).await?);
+        }
+        Ok(vec![observed])
     }
 }
 

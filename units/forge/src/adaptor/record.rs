@@ -80,7 +80,12 @@ struct Record {
 
 // A closed PR's REST head can follow its source branch. For field changes
 // and explicit reads, reuse the head recorded for this particular closure.
-async fn restore_closed_head(hub: &dyn Hub, about: &mut About, pull: &Value) -> Outcome<()> {
+async fn restore_closed_head(
+    hub: &dyn Hub,
+    about: &mut About,
+    pull: &Value,
+    close_id: Option<u64>,
+) -> Outcome<()> {
     let Some(last) = hub
         .doc_get(&state_key(about, "open"))
         .await
@@ -90,10 +95,11 @@ async fn restore_closed_head(hub: &dyn Hub, about: &mut About, pull: &Value) -> 
     };
     let cursor = last.value;
     let same_closure = if let Some(at) = cursor.get("closed_at") {
-        pull["closed_at"]
-            .as_str()
-            .and_then(timestamp)
-            .is_some_and(|s| *at == s)
+        cursor["close_id"].as_u64() == close_id
+            && pull["closed_at"]
+                .as_str()
+                .and_then(timestamp)
+                .is_some_and(|s| *at == s)
     } else {
         cursor
             .get("merge_commit")
@@ -127,7 +133,7 @@ async fn draft(
         _ => false,
     };
     if use_recorded_head && pull["state"] == "closed" {
-        restore_closed_head(hub, &mut about, pull).await?;
+        restore_closed_head(hub, &mut about, pull, event.close_id).await?;
     }
     match &event.forge {
         IssueOpened { .. } | IssueEdited { .. } => {
@@ -202,9 +208,13 @@ async fn draft(
     .and_then(timestamp);
     let state = field.map(|field| State {
         key: state_key(&about, &field),
+        close_id: event.close_id,
         value: match event.forge {
-            // The cursor is scoped to the PR. Its closure is identified
-            // by closed_at, even if REST now shows a different branch tip.
+            // Ordinary closes have a timeline ID even when timestamps
+            // coincide. A merge outside main can close the PR only once.
+            PullRequestClosed { .. } if event.close_id.is_some() => {
+                digest(&(&body, event.close_id))
+            }
             PullRequestClosed { .. } => digest(&body),
             // At the same head, a push already supplies the open snapshot.
             // Keep the timeline ID out of this comparison, but in its receipt.
@@ -271,6 +281,8 @@ pub(super) async fn superseded(
 struct State {
     key: String,
     value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    close_id: Option<u64>,
 }
 
 pub(super) const PENDING: &str = "doc.forge.pending.";
@@ -290,6 +302,7 @@ impl Record {
         if self.body["kind"] == "pull-request-closed" {
             cursor["closed_head"] = json!(self.about.head);
             cursor["closed_at"] = self.body["closed_at"].clone();
+            cursor["close_id"] = json!(state.close_id);
         } else if self.body["kind"] == "pull-request-merged" {
             cursor["closed_head"] = json!(self.about.head);
             cursor["merge_commit"] = self.body["merge"]["merge_commit"].clone();
