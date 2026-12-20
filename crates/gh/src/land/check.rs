@@ -134,6 +134,9 @@ pub struct Report {
     /// Other pull requests of the repository that pass 1 to 7.
     pub ready_too: Vec<u64>,
     pub lines: Vec<Line>,
+    /// One fact record for each clean original at the head (hgl-ai#2588).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<hgl_ai_proto::review_facts::Receipt>,
     #[serde(skip)]
     sol: Option<policy::SolApproval>,
     #[serde(skip)]
@@ -172,6 +175,17 @@ pub struct Review {
     pub review_base: Option<String>,
 }
 
+/// A clean typed review receipt the stamp and live seat check refuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    pub seq: u64,
+    pub reviewer: String,
+    pub family: Family,
+    pub model: String,
+    pub head: String,
+    pub why: &'static str,
+}
+
 /// An architect's sign-off: a typed `signoff` receipt, or a note whose first line is
 /// `Signoff: REPO#PR`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -199,6 +213,9 @@ pub struct Evidence {
     /// Unparseable review records must not turn an older clean into free capacity.
     pub unread: Vec<Option<String>>,
     pub reviews: Vec<Review>,
+    /// Clean review receipts the stamp and live seat check refuses (item 2 names them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     pub signoffs: Vec<Signed>,
     pub objections: Vec<Objection>,
 }
@@ -259,6 +276,15 @@ impl Seats {
         self.review_identity(&item.note, r, item.signed_sender())
     }
 
+    /// Why [`Self::accepts_review`] refuses the receipt, or `None`.
+    pub(crate) fn review_refusal(
+        &self,
+        item: &StreamNote,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> Option<&'static str> {
+        self.identity_refusal(&item.note, r, item.signed_sender())
+    }
+
     /// Check the recorded identity without assuming the live model is unchanged.
     pub(crate) fn review_stamp_matches(
         note: &hgl_ai_proto::Note,
@@ -279,22 +305,36 @@ impl Seats {
         r: &hgl_ai_proto::ReviewReceipt,
         signed_sender: bool,
     ) -> bool {
+        self.identity_refusal(note, r, signed_sender).is_none()
+    }
+
+    /// The stamp and live seat check, the same for every family and model
+    /// (hgl-ai#2588): no model name changes it.
+    fn identity_refusal(
+        &self,
+        note: &hgl_ai_proto::Note,
+        r: &hgl_ai_proto::ReviewReceipt,
+        signed_sender: bool,
+    ) -> Option<&'static str> {
         if !Self::review_stamp_matches(note, r) {
-            return false;
+            return Some("the receipt's stamp does not match its role, family and model");
         }
         if note.receipt_identity.is_some() && signed_sender {
-            return true;
+            return None;
         }
         // Ordinary intake and legacy receipts cannot establish the historic
         // role after reassignment. Keep the bound objection until a later
         // eligible review answers it, without granting approval authority.
         if r.verdict == Verdict::Findings {
-            return true;
+            return None;
         }
-        if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
-            return self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) != Some(false);
+        // A legacy receipt has no stamp: only a conflicting live record refuses it.
+        if note.receipt_identity.is_none() {
+            return (self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) == Some(false))
+                .then_some("the live seat record is not a reviewer of the receipt's family");
         }
-        self.live_reviewer(r)
+        (!self.live_reviewer(r))
+            .then_some("no live seat record of a reviewer of the receipt's family and model")
     }
 
     pub(crate) fn live_reviewer(&self, r: &hgl_ai_proto::ReviewReceipt) -> bool {
@@ -419,6 +459,19 @@ fn scoped_evidence(
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
+                ReceiptKind::Review
+                    if r.verdict == Verdict::Clean
+                        && let Some(why) = seats.review_refusal(item, &r) =>
+                {
+                    entry.refused.push(Refused {
+                        seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
+                        reviewer: r.reviewer.to_string(),
+                        family: r.family,
+                        model: r.model,
+                        head,
+                        why,
+                    });
+                }
                 ReceiptKind::Review if seats.accepts_review(item, &r) => {
                     entry.reviews.push(Review {
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
@@ -614,6 +667,9 @@ pub struct Facts {
     /// Legacy capacity snapshot bit. Review eligibility no longer reads task class.
     pub simple: bool,
     pub(crate) verified: Option<policy::VerifiedReviews>,
+    /// One fact record for each clean original at the head, for every author
+    /// (hgl-ai#2588). `verified` is the part the GPT-only rule takes.
+    pub(crate) receipts: Vec<hgl_ai_proto::review_facts::Receipt>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -836,8 +892,48 @@ fn snapshot<'a>(
     }
 }
 
+/// Each clean original at the head the rule takes no credit from, and why
+/// (hgl-ai#2588): its fact record under the unchanged rule, or the stamp and
+/// live seat check that kept it out of the evidence.
+fn refused_originals(f: &Facts, head: &str) -> String {
+    let verified = policy::gpt(f.authors.as_deref().unwrap_or_default());
+    let mut refused: Vec<(u64, &str, String)> = f
+        .receipts
+        .iter()
+        .filter_map(|r| Some((r.seq, r.seat.as_str(), policy::refusal(r, verified)?)))
+        .chain(
+            f.evidence
+                .refused
+                .iter()
+                .filter(|r| r.head == head)
+                .map(|r| (r.seq, r.reviewer.as_str(), r.why.to_owned())),
+        )
+        .collect();
+    refused.sort();
+    refused.dedup_by_key(|(seq, _, _)| *seq);
+    let list: Vec<_> = refused
+        .iter()
+        .map(|(seq, seat, why)| format!("seq {seq} ({seat}): {why}"))
+        .collect();
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!("; refused: {}", list.join("; "))
+    }
+}
+
 /// Item 2 and the clean receipt it found.
 fn receipt_line<'a>(
+    f: &'a Facts,
+    snapshot: &policy::Snapshot<'_>,
+    excluded: &BTreeSet<Family>,
+) -> (Line, Option<&'a Review>) {
+    let (mut line, found) = receipt_record(f, snapshot, excluded);
+    line.record.push_str(&refused_originals(f, snapshot.head));
+    (line, found)
+}
+
+fn receipt_record<'a>(
     f: &'a Facts,
     snapshot: &policy::Snapshot<'_>,
     excluded: &BTreeSet<Family>,
@@ -1694,6 +1790,7 @@ fn report_with_owner(
         summary: super::status_line(&summary),
         ready_too,
         lines,
+        receipts: f.receipts.clone(),
     }
 }
 
@@ -1919,6 +2016,7 @@ impl<F: Forge> Gather<'_, F> {
         });
         let simple = false;
         let mut verified = None;
+        let mut receipts = Vec::new();
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
@@ -1936,21 +2034,43 @@ impl<F: Forge> Gather<'_, F> {
                         evidence
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
-                        if policy::gpt(&bound.families)
-                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
-                        {
-                            verified = Box::pin(self.phases.time(
-                                "verified reviews",
-                                policy::VerifiedReviews::read(
-                                    self.bus,
-                                    self.s,
-                                    repo,
-                                    pr,
-                                    (head, main),
-                                    evidence.clean_at_head(head),
-                                ),
-                            ))
-                            .await?;
+                        // The same verification for every author; only the
+                        // GPT-only rule takes its stronger proofs (hgl-ai#2588).
+                        if let (Ok(main), Some(head)) = (&self.main, head.as_deref()) {
+                            let candidates: Vec<_> = evidence
+                                .reviews
+                                .iter()
+                                .filter(|r| r.clean && r.head == head)
+                                .cloned()
+                                .collect();
+                            let gpt = policy::gpt(&bound.families);
+                            if !candidates.is_empty() {
+                                let checked = Box::pin(self.phases.time(
+                                    "verified reviews",
+                                    policy::VerifiedReviews::check(
+                                        self.bus,
+                                        self.s,
+                                        self.forge,
+                                        repo,
+                                        pr,
+                                        (head, main),
+                                        &candidates,
+                                    ),
+                                ))
+                                .await;
+                                // Every other author's rule rests on the stamp
+                                // check, so an unread proof only goes unreported.
+                                let checked = match checked {
+                                    Err(e) if !gpt && !policy::stop_round(&e) => {
+                                        policy::Checked::unread(&candidates, &e)
+                                    }
+                                    checked => checked?,
+                                };
+                                receipts = checked.receipts;
+                                if gpt {
+                                    verified = checked.verified;
+                                }
+                            }
                         }
                         Ok(bound.families)
                     }
@@ -2136,6 +2256,7 @@ impl<F: Forge> Gather<'_, F> {
             authors,
             simple,
             verified,
+            receipts,
             evidence,
             carry,
             review_chain,

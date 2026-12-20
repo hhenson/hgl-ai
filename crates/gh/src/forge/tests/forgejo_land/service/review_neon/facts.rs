@@ -1,0 +1,297 @@
+//! One fact record for each original at the head, for every author
+//! (hgl-ai#2588; hgl-ai#2526 comment 90732, section 3). The rule is unchanged:
+//! GPT-only work takes `sender`, `key` or `bridge` at the current main; every
+//! other author takes any proof at any main.
+use super::*;
+use hgl_ai_proto::review_facts::{Carry, MainFact, Proof, ProofFact};
+
+/// The registered bridge seat r3 (Neon, Agy) with no pinned key.
+async fn shared(r: &mut Rig) {
+    r.s.gates.get_mut("alpha").unwrap().reviewer_keys.clear();
+    reviewers(r, "high").await;
+}
+
+/// One signed controller request and r3's shared-bridge receipt, reviewing `main`.
+async fn round_at(r: &Rig, main: &str, evidence: &str) -> u64 {
+    let mut ask = request(r).await;
+    ask.body.push_str(&format!(" ({evidence})"));
+    let seq = r.controller.send(&ask).await.unwrap().seq;
+    Box::pin(publish_at(r, &ask, seq, Verdict::Clean, evidence, main)).await
+}
+
+/// Replace the bound ledger's author families.
+async fn authored_by(r: &Rig, family: Family) {
+    let key = crate::authors::key("alpha", 7);
+    let entry = r.b.state_get(&key).await.unwrap().unwrap();
+    let ledger: String = entry
+        .value
+        .lines()
+        .filter(|line| !line.starts_with("family "))
+        .map(|line| format!("{line}\n"))
+        .chain([format!("family {family}\n")])
+        .collect();
+    r.b.state_update(&key, &ledger, entry.revision)
+        .await
+        .unwrap();
+}
+
+fn stamp(cause: &str) -> ProofFact {
+    ProofFact::Proven {
+        kind: Proof::Stamp,
+        note: Some(cause.into()),
+    }
+}
+
+const BRIDGE: ProofFact = ProofFact::Proven {
+    kind: Proof::Bridge,
+    note: None,
+};
+
+// The #2443 and #2513 pair: one receipt from one seat gives the same fact
+// record on a GPT-authored and on a Claude-authored pull request. Only the
+// unchanged rule differs. With no review registry the record is `stamp`, and
+// item 2 of GPT-only work says why (#2513 as it stands today).
+#[tokio::test]
+async fn one_receipt_gives_one_fact_record_for_every_author() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let seq = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+    for (registry, proof) in [
+        (true, BRIDGE),
+        (false, stamp("no review registry configured")),
+    ] {
+        if !registry {
+            r.s.review_publishers = Default::default();
+        }
+        authored_by(&r, Family::Gpt).await;
+        let gpt = report(&r).await;
+        authored_by(&r, Family::Claude).await;
+        let claude = report(&r).await;
+        assert_eq!(gpt.receipts, claude.receipts, "{registry}");
+        let [fact] = gpt.receipts.as_slice() else {
+            panic!("{}", gpt.text());
+        };
+        assert_eq!(
+            (fact.seq, fact.seat.as_str(), fact.family.as_str()),
+            (seq, "r3", "gemini")
+        );
+        assert_eq!(fact.model, MODEL);
+        assert_eq!(fact.runtime.known(), Ok(&"agy".to_owned()));
+        assert_eq!(fact.verdict, "clean");
+        assert_eq!(fact.proof, proof, "{registry}");
+        assert_eq!(fact.main, MainFact::Current);
+        assert_eq!(fact.carry, Carry::Exact);
+        assert_eq!(claude.lines[1].status, Status::Holds, "{}", claude.text());
+        if registry {
+            assert_eq!(gpt.lines[1].status, Status::Holds, "{}", gpt.text());
+        } else {
+            assert_eq!(gpt.lines[1].status, Status::Missing, "{}", gpt.text());
+            assert!(
+                gpt.lines[1].record.ends_with(&format!(
+                    "; refused: seq {seq} (r3): proof stamp (no review registry configured)"
+                )),
+                "{}",
+                gpt.text()
+            );
+        }
+    }
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..12]
+}
+
+/// A main commit that changes `file`, as someone else's landing.
+fn land_on_main(r: &Rig, file: &str, text: &str) -> String {
+    let repos = &r.fx.repos;
+    let moved = repos.pull_with(9, file, text);
+    git(
+        &repos.work,
+        &[
+            "push",
+            "-q",
+            repos.forge.to_str().unwrap(),
+            "HEAD:refs/heads/main",
+        ],
+    );
+    moved
+}
+
+/// Item 2 of GPT-only and Claude-authored work once main has moved: the
+/// fact names how main relates to the reviewed one, and only GPT-only work
+/// refuses an earlier main.
+async fn after_move(r: &Rig, seq: u64, main: MainFact) {
+    authored_by(r, Family::Claude).await;
+    let claude = report(r).await;
+    assert_eq!(claude.lines[1].status, Status::Holds, "{}", claude.text());
+    authored_by(r, Family::Gpt).await;
+    let gpt = report(r).await;
+    assert_eq!(gpt.receipts, claude.receipts);
+    assert_eq!(gpt.receipts.len(), 1, "{}", gpt.text());
+    assert_eq!(gpt.receipts[0].proof, BRIDGE);
+    assert_eq!(gpt.receipts[0].main, main);
+    assert_eq!(gpt.lines[1].status, Status::Missing, "{}", gpt.text());
+    let why = match &main {
+        MainFact::Disjoint => "main moved since the review (disjoint)".to_owned(),
+        MainFact::NotCarried(why) => why.clone(),
+        MainFact::Current => unreachable!(),
+    };
+    assert!(
+        gpt.lines[1]
+            .record
+            .contains(&format!("seq {seq} (r3): proof bridge; {why}")),
+        "{}",
+        gpt.text()
+    );
+}
+
+fn not_carried(reviewed: &str, why: &str) -> MainFact {
+    MainFact::NotCarried(format!(
+        "reviewed main {} and main has moved; not carried: {why}",
+        short(reviewed)
+    ))
+}
+
+// `disjoint`: main's changes since the reviewed main touch no file of the
+// head, no global path, no shared commit and no renamed path. Main moving
+// into the head's file or a global path is not carried.
+#[tokio::test]
+async fn main_moving_apart_is_disjoint_and_into_a_head_file_or_global_path_is_not() {
+    for moved in ["apart", "global", "head file"] {
+        let mut r = Box::pin(Rig::new()).await;
+        Box::pin(shared(&mut r)).await;
+        let base = r.fx.repos.base.clone();
+        let seq = Box::pin(round_at(&r, &base, "neon")).await;
+        assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+        let main = match moved {
+            "apart" => {
+                r.fx.repos.advance_main();
+                MainFact::Disjoint
+            }
+            "global" => {
+                r.s.global_paths = vec!["other".into()];
+                r.fx.repos.advance_main();
+                not_carried(&base, "main changed other.txt")
+            }
+            _ => {
+                // The same text: no conflict, but still a change to the head's file.
+                land_on_main(&r, "b.txt", "7\n");
+                not_carried(&base, "main changed b.txt")
+            }
+        };
+        Box::pin(after_move(&r, seq, main)).await;
+    }
+}
+
+// Main takes a commit the head also holds, then reverts it. Main's endpoints
+// show no change, yet the merge drops the reviewed change: not carried.
+#[tokio::test]
+async fn main_taking_and_reverting_a_head_commit_is_not_disjoint() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let base = r.fx.repos.base.clone();
+    let (work, forge) = (&r.fx.repos.work, r.fx.repos.forge.to_str().unwrap());
+    git(work, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(work.join("shared.txt"), "taken\n").unwrap();
+    git(work, &["add", "."]);
+    git(work, &["commit", "-q", "-m", "taken by main later"]);
+    let taken = git(work, &["rev-parse", "HEAD"]);
+    git(work, &["fetch", "-q", forge, &r.head]);
+    git(work, &["checkout", "-q", "--detach", &r.head]);
+    git(work, &["merge", "-q", "--no-edit", &taken]);
+    r.head = git(work, &["rev-parse", "HEAD"]);
+    git(
+        work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            forge,
+            &format!("{}:refs/pull/7/head", r.head),
+        ],
+    );
+    let seq = Box::pin(round_at(&r, &base, "neon")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    git(work, &["checkout", "-q", "--detach", &taken]);
+    git(work, &["revert", "--no-edit", &taken]);
+    let main = git(work, &["rev-parse", "HEAD"]);
+    git(
+        work,
+        &["push", "-q", forge, &format!("{main}:refs/heads/main")],
+    );
+    // The endpoint diff alone would call it disjoint.
+    assert_eq!(git(work, &["diff", "--name-only", &base, &main]), "");
+    let main = not_carried(&base, "the head holds commits main took since the review");
+    Box::pin(after_move(&r, seq, main)).await;
+}
+
+// The reviewed main renamed a file the head edits; a later main edits the
+// renamed file. The commit ranges match and the endpoint paths differ, yet
+// both merges carry the head's edit into the renamed file: not carried.
+#[tokio::test]
+async fn main_renaming_a_head_file_is_not_disjoint() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let (work, forge) = (&r.fx.repos.work, r.fx.repos.forge.to_str().unwrap());
+    let lines = |edit: Option<(usize, &str)>| {
+        (1..=30)
+            .map(|n| match edit {
+                Some((at, text)) if at == n => format!("{text}\n"),
+                _ => format!("line {n}\n"),
+            })
+            .collect::<String>()
+    };
+    let commit = |file: &str, text: &str, message: &str| {
+        std::fs::write(work.join(file), text).unwrap();
+        git(work, &["add", "-A"]);
+        git(work, &["commit", "-q", "-m", message]);
+        git(work, &["rev-parse", "HEAD"])
+    };
+    git(work, &["checkout", "-q", "--detach", &r.fx.repos.base]);
+    let start = commit("big.txt", &lines(None), "big file");
+    git(
+        work,
+        &["push", "-q", forge, &format!("{start}:refs/heads/main")],
+    );
+    r.head = commit(
+        "big.txt",
+        &lines(Some((25, "head edit"))),
+        "head edits line 25",
+    );
+    git(
+        work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            forge,
+            &format!("{}:refs/pull/7/head", r.head),
+        ],
+    );
+    git(work, &["checkout", "-q", "--detach", &start]);
+    git(work, &["mv", "big.txt", "moved.txt"]);
+    git(work, &["commit", "-q", "-m", "rename"]);
+    let reviewed = git(work, &["rev-parse", "HEAD"]);
+    git(
+        work,
+        &["push", "-q", forge, &format!("{reviewed}:refs/heads/main")],
+    );
+    let seq = Box::pin(round_at(&r, &reviewed, "neon")).await;
+    assert_eq!(report(&r).await.lines[1].status, Status::Holds);
+    let main = commit(
+        "moved.txt",
+        &lines(Some((1, "main edit"))),
+        "main edits line 1",
+    );
+    git(
+        work,
+        &["push", "-q", forge, &format!("{main}:refs/heads/main")],
+    );
+    // Without rename mapping the endpoint paths are disjoint.
+    assert_eq!(
+        git(work, &["diff", "--name-only", &reviewed, &main]),
+        "moved.txt"
+    );
+    let main = not_carried(&reviewed, "main moved or removed big.txt");
+    Box::pin(after_move(&r, seq, main)).await;
+}

@@ -145,6 +145,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         merges: Ok(Merge::Clean),
         simple: false,
         verified: None,
+        receipts: Vec::new(),
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
@@ -2057,7 +2058,13 @@ fn an_absent_reviewer_needs_a_matching_send_time_identity() {
     r.family = Family::Gpt;
     r.model = "gpt-6.3-astra".into();
     let seats = Seats::default();
-    assert!(!seats.review_identity(&note, &r, true));
+    // A legacy receipt with no stamp gets the check every model gets: only a
+    // conflicting live record refuses it (hgl-ai#2588; it was refused by
+    // model name on main).
+    assert!(seats.review_identity(&note, &r, true));
+    r.model = "gemini-4-neon".into();
+    assert!(seats.review_identity(&note, &r, true));
+    r.model = "gpt-6.3-astra".into();
     note.receipt_identity = Some((Role::Implementor, "gpt".into(), r.model.clone()));
     assert!(!seats.review_identity(&note, &r, true));
     note.receipt_identity = Some((Role::Reviewer, "gpt".into(), r.model.clone()));

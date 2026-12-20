@@ -8,7 +8,7 @@ use regex::Regex;
 use super::{CheckRun, GateFailure, GateRules, VerdictResult, VerdictState, carry};
 
 mod neon;
-pub(crate) use neon::{StageReviewers, VerifiedReviews};
+pub(crate) use neon::{Checked, StageReviewers, VerifiedReviews, refusal};
 
 /// Incomplete comparisons establish neither a build skip nor a hosted relaxation.
 pub(crate) fn comparison_paths(
@@ -131,7 +131,10 @@ pub(crate) enum Model {
 }
 
 impl Model {
-    pub fn receipt(family: Family, model: &str) -> Option<Self> {
+    /// Routing only: which stage a live seat can be asked for (slice D of
+    /// hgl-ai#2526 replaces it with the review policy). No receipt check asks
+    /// for a model name or runtime (hgl-ai#2588).
+    fn of_seat(family: Family, model: &str) -> Option<Self> {
         if family == Family::Gemini {
             let version = model.strip_prefix("gemini-")?.strip_suffix("-neon")?;
             return (!version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
@@ -140,6 +143,7 @@ impl Model {
         Self::parse(family, model)
     }
 
+    /// Routing only: whether every live advertisement of the seat serves this stage.
     pub fn serves(self, hosts: &[hgl_ai_proto::HostRecord], seat: &hgl_ai_proto::Seat) -> bool {
         let mut records = hosts
             .iter()
@@ -149,8 +153,7 @@ impl Model {
         let Some(&first) = records.peek() else {
             return false;
         };
-        // A receipt must match every live advertisement of the seat exactly.
-        Self::receipt(first.family, &first.model) == Some(self)
+        Self::of_seat(first.family, &first.model) == Some(self)
             && records.all(|r| {
                 r.role == hgl_ai_proto::Role::Reviewer
                     && r.family == first.family
