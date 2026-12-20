@@ -31,11 +31,13 @@ mkdir ci units
 cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" ci/
 ln -s "$root/kit" kit
 ln -s "$root/units/checks" units/checks
+# The runner checks repository identity. Reuse the checks unit's declaration.
+repo_line=$(grep '^repo[[:space:]]*=' units/checks/recipe.toml)
 for unit in first other rules; do
   mkdir "units/$unit"
   touch "units/$unit/Cargo.toml"
   cat >"units/$unit/recipe.toml" <<EOF_UNIT
-repo = "hgl-ai"
+$repo_line
 unit = "$unit"
 env = { INPUT = "a b", VALUE = "base" }
 [[step]]
@@ -143,7 +145,7 @@ reject 'recipe:' first
 rm "$recipe"
 reject 'units/first/recipe.toml: cannot snapshot' first
 bad() {
-  printf '%s\n' 'repo = "hgl-ai"' 'unit = "first"' '[[step]]' 'name = "bad"' 'run = "true"' "$1" >"$recipe"
+  printf '%s\n' "$repo_line" 'unit = "first"' '[[step]]' 'name = "bad"' 'run = "true"' "$1" >"$recipe"
   reject "$2" first
   test ! -s "$LOG"
 }
