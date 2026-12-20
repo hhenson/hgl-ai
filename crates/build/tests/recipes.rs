@@ -450,6 +450,7 @@ fn hgl_compiler_checks_layers_only_for_analyser_pull_requests() {
 
     let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
     let step = step_of(&recipe, "check-analyser-layers");
+    assert!(step.requires_base());
     assert_eq!(step.on.as_deref(), Some(&[StepTrigger::PullRequest][..]));
     for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
         for (path, expected) in [

@@ -64,8 +64,19 @@ fn gate_identity(j: &BuildJob) -> Identity {
 #[test]
 fn stacked_layer_gates_never_join_a_base_free_head_record() {
     use hgl_ai_proto::build::Platform;
-    let recipe =
-        crate::Recipe::parse(include_str!("../../../../recipes/hgl-compiler.toml")).unwrap();
+    let recipe = crate::Recipe::parse(
+        r#"
+        repo = "demo"
+        [[step]]
+        name = "fmt"
+        run = "true"
+        [[step]]
+        name = "guard"
+        run = "true"
+        env = { HGL_AI_REQUIRES_BASE = "1" }
+        "#,
+    )
+    .unwrap();
     let first = gate("first");
     let mut stacked = gate("stacked");
     stacked.base = Some("4".repeat(40));
