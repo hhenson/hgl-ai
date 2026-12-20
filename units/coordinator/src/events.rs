@@ -252,8 +252,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Step {
     pub trigger: u64,
-    // Turn acknowledged while this bind was uncertain.
+    // Latest matching turn end acknowledged while this bind was uncertain.
     pub completed: Option<u64>,
+    // A reservation still needs its last complete class for capacity
+    // planning. An unstarted task cannot use that class after a void.
+    #[serde(default)]
+    pub incomplete_labels: bool,
     // Original delivery when this step replaces a voided bind.
     pub replay: Option<u64>,
     pub worker: Worker,

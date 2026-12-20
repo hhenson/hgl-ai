@@ -936,14 +936,21 @@ async fn unanswered_bind_with_running_turn(
     (request, finish)
 }
 
-async fn cut_after_void_request(p: &Player, index: usize, finish: &Message, written: bool) {
-    answer_bind(p, index, Reply::refused("turn running")).await;
+async fn cut_after_void_request(p: &Player, index: usize, finish: Option<&Message>, written: bool) {
+    let reason = if finish.is_some() {
+        "turn running"
+    } else {
+        "late"
+    };
+    answer_bind(p, index, Reply::refused(reason)).await;
     p.hub.until(|h| h.stored().len() > index + 1).await;
     let fence = p.hub.stored()[index + 1].decode().unwrap();
     assert_eq!(fence.body["void"], true);
     revise(p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
         doc.as_object_mut().unwrap().remove("turn");
-        doc["turns"] = json!([{"id":finish.env.id,"body":finish.body}]);
+        if let Some(finish) = finish {
+            doc["turns"] = json!([{"id":finish.env.id,"body":finish.body}]);
+        }
         if written {
             let mut binding = p.hub.stored()[0].decode().unwrap().body;
             binding.as_object_mut().unwrap().remove("worker");
@@ -971,7 +978,7 @@ async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
     let d = dispatch();
     let (retry, ()) = tokio::join!(
         d.handle(&ctx, &m),
-        cut_after_void_request(&p, 1, &finish, false)
+        cut_after_void_request(&p, 1, Some(&finish), false)
     );
     assert!(matches!(retry, Handled::Stuck(_)));
 
@@ -995,6 +1002,16 @@ async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
     assert!(answering.findings().is_empty());
 }
 
+async fn deliver_during_skip(p: &Player, running: &mut hgl_ai_kit::Running, m: &mut Message) {
+    inject(p, m);
+    let status = running
+        .wait(|s| s.handled.iter().any(|(_, id, _)| *id == m.env.id) || s.stuck.is_some())
+        .await;
+    let (place, _, handled) = status.handled.last().unwrap();
+    assert_eq!(place, &m.place);
+    assert_eq!(*handled, Handled::Done);
+}
+
 #[tokio::test]
 async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
     enum Case {
@@ -1002,17 +1019,26 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         Written,
         CutAfterAssignment,
         RelabelBeforeEnd,
+        RelabelWithoutWait,
     }
     for case in [
         Case::Voided,
         Case::Written,
         Case::CutAfterAssignment,
         Case::RelabelBeforeEnd,
+        Case::RelabelWithoutWait,
     ] {
         let written = matches!(case, Case::Written);
         let cut_after_assignment = matches!(case, Case::CutAfterAssignment);
+        let waiting = !matches!(case, Case::RelabelWithoutWait);
         let (mut p, _, ctx, mut m) = setup().await;
         let (request, mut finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
+        if !waiting {
+            revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+                doc.as_object_mut().unwrap().remove("turn");
+            })
+            .await;
+        }
         inject(&p, &mut m);
         let now = ctx.hub.clock().now();
         let mut running = dispatch()
@@ -1024,7 +1050,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
             .await
             .unwrap();
         // The original request, the label and service up precede the retry.
-        cut_after_void_request(&p, 3, &finish, written).await;
+        cut_after_void_request(&p, 3, waiting.then_some(&finish), written).await;
         running.wait(|s| s.stuck.is_some()).await;
         let override_body =
             |way| json!({"way":way, "item":{"id":m.env.id}, "reason":"bind recovery"});
@@ -1039,28 +1065,21 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
 
         let mut events = vec![&m];
         let mut relabel = m.clone();
-        if matches!(case, Case::RelabelBeforeEnd) {
+        if matches!(case, Case::RelabelBeforeEnd | Case::RelabelWithoutWait) {
             relabel.env.id.push('x');
             relabel.body["names"]
                 .as_array_mut()
                 .unwrap()
                 .push(json!("priority"));
-            inject(&p, &mut relabel);
-            let status = running
-                .wait(|s| {
-                    s.handled.iter().any(|(_, id, _)| *id == relabel.env.id) || s.stuck.is_some()
-                })
-                .await;
-            assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+            deliver_during_skip(&p, &mut running, &mut relabel).await;
             events.push(&relabel);
         }
-        inject(&p, &mut finish);
-        let status = running
-            .wait(|s| s.handled.iter().any(|(_, id, _)| *id == finish.env.id) || s.stuck.is_some())
-            .await;
-        assert_eq!(status.handled.last().unwrap().2, Handled::Done);
-        fold(&p, &finish).await;
-        events.push(&finish);
+        if waiting {
+            deliver_during_skip(&p, &mut running, &mut finish).await;
+            events.push(&finish);
+        }
+        let latest = *events.last().unwrap();
+        fold(&p, latest).await;
         timeline(&p, &events).await;
         let next = p.hub.stored().len();
         let mut unskip = p
@@ -1100,7 +1119,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
             .unwrap();
         assert!(pool.value["row"]["pending"].is_null());
         assert!(pool.value["row"]["deferred"].is_null());
-        assert_eq!(dispatch().handle(&ctx, &finish).await, Handled::Done);
+        assert_eq!(dispatch().handle(&ctx, latest).await, Handled::Done);
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
         let log = p.hub.stored();
         let binds: Vec<_> = log
@@ -1117,7 +1136,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
         let trigger = if written {
             m.place.seq
         } else {
-            finish.place.seq
+            latest.place.seq
         };
         for (subject, id) in [
             (
@@ -1134,6 +1153,131 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
             assert_eq!(ids, [id]);
         }
     }
+}
+
+// Save a wait but leave the bridge number unresolved.
+async fn stall_void(p: &Player, ctx: &Ctx, m: &Message) {
+    let first = p.hub.stored().len();
+    let d = dispatch();
+    let (result, ()) = tokio::join!(d.handle(ctx, m), async {
+        answer_bind(p, first, Reply::refused("turn running")).await;
+        answer_bind(p, first + 1, Reply::refused("late")).await;
+    });
+    assert!(matches!(result, Handled::Stuck(_)));
+}
+
+// Refuse the old number and accept a replacement if admission selects one.
+async fn replay_consumed_number(p: &Player, ctx: &Ctx, m: &Message) {
+    let first = p.hub.stored().len();
+    let d = dispatch();
+    let replay = d.handle(ctx, m);
+    tokio::pin!(replay);
+    let outcome = tokio::select! {
+        result = &mut replay => result,
+        () = async {
+            answer_bind(p, first, Reply::refused("number consumed")).await;
+            p.hub.until(|h| h.stored().len() > first + 1).await;
+            if p.hub.stored()[first + 1].subject == "req.bridge.bind" {
+                answer_bind(p, first + 1, Reply::done()).await;
+            }
+        } => replay.await,
+    };
+    assert_eq!(outcome, Handled::Done);
+}
+
+#[tokio::test]
+async fn a_removed_class_during_skip_survives_only_a_proven_write() {
+    for written in [false, true] {
+        let (p, _, ctx, m) = setup().await;
+        let (request, finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
+        stall_void(&p, &ctx, &m).await;
+        revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+            doc.as_object_mut().unwrap().remove("turn");
+        })
+        .await;
+        assert_eq!(dispatch().handle(&ctx, &finish).await, Handled::Done);
+        let mut edit = m.clone();
+        edit.place.seq = finish.place.seq + 1;
+        edit.env.id.push('x');
+        edit.body["names"] = json!(["ready"]);
+        fold(&p, &edit).await;
+        assert_eq!(dispatch().handle(&ctx, &edit).await, Handled::Done);
+
+        revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+            if written {
+                let mut binding = request.body;
+                binding.as_object_mut().unwrap().remove("worker");
+                doc["bindings"] = json!([binding]);
+            } else {
+                doc["voided"] = json!([request.body["number"]]);
+            }
+        })
+        .await;
+        replay_consumed_number(&p, &ctx, &m).await;
+        let pool = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap();
+        let row = &pool.value["row"];
+        assert!(row["pending"].is_null() && row["deferred"].is_null());
+        assert_eq!(
+            row["work"]["class"],
+            if written {
+                json!("complex")
+            } else {
+                Value::Null
+            }
+        );
+        let log = p.hub.stored();
+        assert_eq!(log.len(), if written { 6 } else { 4 });
+        if written {
+            assert_eq!(log[5].decode().unwrap().env.kind, "note.assign");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_wait_during_skip_recovers_a_label_between_turn_ends() {
+    let (p, _, ctx, mut m) = setup().await;
+    let (_, mut first) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
+    inject(&p, &mut m);
+    stall_void(&p, &ctx, &m).await;
+    inject(&p, &mut first);
+    assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
+
+    let mut second = first.clone();
+    second.env.id.push('y');
+    second.body["id"] = json!("20261219T090000Z-next");
+    revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+        doc["turn"]["id"] = second.body["id"].clone();
+    })
+    .await;
+    stall_void(&p, &ctx, &m).await;
+    let mut skipped = m.clone();
+    skipped.env.id.push('x');
+    inject(&p, &mut skipped);
+    inject(&p, &mut second);
+    fold(&p, &second).await;
+    timeline(&p, &[&m, &first, &skipped, &second]).await;
+    revise(&p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+        doc.as_object_mut().unwrap().remove("turn");
+        doc["voided"] = json!([1]);
+    })
+    .await;
+    assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    replay_consumed_number(&p, &ctx, &m).await;
+    let pool = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.value["row"]["work"]["labels_at"], skipped.place.seq);
+    let log = p.hub.stored();
+    let note = log.last().unwrap().decode().unwrap();
+    assert_eq!(note.env.id, format!("assign-{}", second.place.seq));
 }
 
 #[tokio::test]

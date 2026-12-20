@@ -248,15 +248,20 @@ impl Dispatch {
     ) -> Result<Handled> {
         let step = journal.row.pending.as_ref().context("missing step")?;
         let replay = step.delivery();
-        let completed = step.completed;
+        // Both labels and turn ends can arrive while the delivery is
+        // skipped. Recheck the queue through the newest such trigger.
+        let labels = journal.row.work.labels_at;
+        let retry_at = step
+            .completed
+            .max((labels > step.trigger).then_some(labels));
+        let held_class = journal.row.work.class;
         let mut outcome = self.resolve(hub, journal, &mut revision, retry).await?;
         if matches!(outcome, Handled::Refused(_))
-            && let Some(trigger) = completed
+            && let Some(trigger) = retry_at
         {
             // The void is proven. Replace the old reservation and consume
-            // the acknowledged turn together, before asking for a fresh bind.
-            let class = journal.row.work.class;
-            self.admit(hub, journal, trigger, class).await?;
+            // the trigger together, before asking for a fresh bind.
+            self.admit(hub, journal, trigger, held_class).await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
                 revision = journal.save(hub, Some(revision)).await?;
@@ -327,6 +332,9 @@ impl Dispatch {
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
+                        if step.incomplete_labels {
+                            journal.row.work.class = None;
+                        }
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
                     }
@@ -489,6 +497,7 @@ impl Dispatch {
         Ok(Some(Step {
             trigger,
             completed: None,
+            incomplete_labels: false,
             replay: None,
             worker,
             class,
@@ -514,16 +523,13 @@ impl Dispatch {
         if let Some(history) = snapshot.tasks.remove(&row.task) {
             row.work.writers.extend(history.writers);
         }
-        // A relabel cannot replace a pending bind. Keep its turn wait
-        // until the matching completion or the bind's resolution.
-        if row.pending.is_none() {
-            row.deferred = None;
-        }
+        row.deferred = None;
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
         if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
             row.work.class = row.work.class.or(previous_class);
-        } else if row.pending.is_none() && row.work.class.is_some() {
+        } else if row.work.class.is_some() || trigger > row.work.labels_at {
+            // A skipped relabel before a turn end can restore the class.
             row.pending = self.ready(hub, row, trigger, &mut snapshot).await?;
         }
         journal.reservations = snapshot.pending.into_iter().collect();
@@ -563,7 +569,7 @@ impl Dispatch {
                 }
                 let completed = row.deferred.as_ref().is_some_and(|wait| wait.completed(m));
                 if completed && let Some(step) = &mut row.pending {
-                    step.completed.get_or_insert(trigger);
+                    step.completed = step.completed.max(Some(trigger));
                     row.deferred = None;
                     false
                 } else {
@@ -593,7 +599,17 @@ impl Dispatch {
                 row.work.labels_at = trigger;
                 row.work.class = class;
                 row.label_id = Some(m.env.id.clone());
-                true
+                if let Some(step) = &mut row.pending {
+                    // A label cannot displace the pending step or its wait.
+                    // Keep the last complete class only for a possible write.
+                    if step.choice.is_ok() {
+                        step.incomplete_labels = class.is_none();
+                        row.work.class = class.or(previous_class);
+                    }
+                    false
+                } else {
+                    true
+                }
             }
             Fact::Other => return Ok(Handled::Done),
         };
