@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines, Take,
+};
 
 use super::{Config, auth};
 use hgl_ai_kit::adaptor::binding::account_ok;
@@ -54,6 +56,16 @@ pub fn request(v: &Value) -> Result<(&str, &str), String> {
         .filter(|b| matches!(*b, "device" | "pasted"))
         .ok_or("the request's `by` is not device or pasted")?;
     Ok((account, by))
+}
+
+// Discard buffered prompt text and the search limit. Read remaining bytes
+// without decoding or accumulating lines, even while awaiting a pasted code.
+async fn drain<R: AsyncRead + Unpin>(lines: Lines<BufReader<Take<R>>>) -> Result<(), Failed> {
+    let mut stream = lines.into_inner().into_inner().into_inner();
+    tokio::io::copy(&mut stream, &mut tokio::io::sink())
+        .await
+        .map_err(|e| local(format!("reading login output: {e}")))?;
+    Ok(())
 }
 
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
@@ -135,7 +147,12 @@ pub async fn login(
                 },
                 else => break,
             };
-            if let Ok(Some(line)) = line
+            if output.get_ref().get_ref().limit() == 0
+                || diagnostic.get_ref().get_ref().limit() == 0
+            {
+                return Err(failed("refused", "login prompt exceeded the output limit"));
+            }
+            if let Some(line) = line.map_err(|_| failed("refused", "invalid login output"))?
                 && let Some(m) = ADDRESS.find(&line)
             {
                 address = Some(m.as_str().to_owned());
@@ -143,8 +160,8 @@ pub async fn login(
             }
         }
         let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
-        let shown = {
-            out(&json!({"line": "code", "address": address}));
+        out(&json!({"line": "code", "address": address}));
+        let submit = async {
             let code = pasted
                 .await
                 .map(|c| c.trim().to_string())
@@ -157,18 +174,14 @@ pub async fn login(
                 drop(w);
             }
 
-            address
+            Ok(())
         };
-        // Read on, so that the CLI is never stopped by a full pipe.
-        tokio::join!(
-            async { while let Ok(Some(_)) = output.next_line().await {} },
-            async { while let Ok(Some(_)) = diagnostic.next_line().await {} }
-        );
+        tokio::try_join!(submit, drain(output), drain(diagnostic))?;
         let status = child
             .wait()
             .await
             .map_err(|e| local(format!("waiting for the CLI: {e}")))?;
-        Ok::<_, Failed>((status.success(), shown))
+        Ok::<_, Failed>((status.success(), address))
     };
     let done = tokio::select! {
         r = flow => Some(r),

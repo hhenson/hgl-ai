@@ -3,7 +3,7 @@
 use super::auth;
 use hgl_ai_kit::adaptor::{
     binding::Binding,
-    login::{binding_dir, forgotten_mark, private_dir},
+    login::{self, private_dir},
     stamp::sha256_hex,
 };
 use serde::{Deserialize, Serialize};
@@ -74,8 +74,21 @@ fn local(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(p)
 }
 
+// Kit keys start with worker. or topic. Keep the readable lowercase names.
+// Put mixed-case keys in a separate namespace with case-stable, bounded names
+// even on a case-insensitive volume. Use the same rule for tombstones.
+fn binding_path(login: &Path, path: PathBuf) -> io::Result<PathBuf> {
+    let key = path.file_name().unwrap().as_encoded_bytes();
+    let path = if key.iter().any(u8::is_ascii_uppercase) {
+        path.with_file_name(format!("case-{}", sha256_hex(key)))
+    } else {
+        path
+    };
+    local(login, path.strip_prefix(login).unwrap())
+}
+
 fn directory(login: &Path, b: &Binding) -> io::Result<PathBuf> {
-    local(login, binding_dir(login, b).strip_prefix(login).unwrap())
+    binding_path(login, login::binding_dir(login, b))
 }
 
 pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
@@ -87,27 +100,42 @@ pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
 
 /// Agy uses HOME for both login and sessions (#2453). Only fixed files
 /// under the original home can supply the login. Never follow a changed link.
-pub fn link_login(home: &Path, dir: &Path) -> io::Result<()> {
+pub fn link_login(home: &Path, dir: &Path, version: Option<&str>) -> io::Result<()> {
     let native = home.join(auth::NATIVE);
-    let token = auth::token(&native).ok_or_else(|| io::Error::other("no readable native login"))?;
+    if !auth::safe_login(&native) {
+        return Err(io::Error::other("unsafe native login"));
+    }
+    let token = auth::token(&native, version)?;
+    let alias = token == auth::LEGACY && auth::migration_alias(&native);
     let target = local(dir, Path::new(auth::NATIVE))?;
     for name in auth::AGY_TOKEN_FILES.into_iter().chain([auth::SIDECAR]) {
         let src = native.join(name);
         let dst = target.join(name);
-        let wanted =
-            name == token || (name == auth::SIDECAR && token.ends_with("-unified") && src.exists());
-        if wanted && !src.symlink_metadata()?.is_file() {
+        let wanted = name == token
+            || (name == auth::UNIFIED && alias)
+            || (name == auth::SIDECAR && token == auth::UNIFIED && src.exists());
+        // Reproduce the migration alias locally. Only regular native files
+        // ever receive absolute links (and a read grant from cap).
+        let link = if alias && name == auth::LEGACY {
+            Path::new(auth::UNIFIED)
+        } else {
+            &src
+        };
+        if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
             return Err(io::Error::other("unsafe login file"));
         }
         if dst.symlink_metadata().is_ok() {
-            if dst.read_link().ok().as_deref() != Some(&src) {
+            let old = dst.read_link()?;
+            if old != src && !(name == auth::LEGACY && old == Path::new(auth::UNIFIED)) {
                 return Err(io::Error::other("unexpected login in binding"));
             }
-            if !wanted {
-                fs::remove_file(&dst)?;
+            if wanted && old == link {
+                continue;
             }
-        } else if wanted {
-            symlink(&src, &dst)?;
+            fs::remove_file(&dst)?;
+        }
+        if wanted {
+            symlink(link, &dst)?;
         }
     }
     Ok(())
@@ -131,14 +159,17 @@ fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
 }
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
-    let mut f = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    fs::rename(tmp, path)
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn publish_bundle(out: &Path, mut source: impl Read) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(out.parent().unwrap_or(Path::new(".")))?;
+    io::copy(&mut source, &mut tmp)?;
+    tmp.persist_noclobber(out)?;
+    Ok(())
 }
 
 pub fn read_tag(dir: &Path) -> Option<Tag> {
@@ -189,7 +220,7 @@ pub struct Exported {
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
     let dir = directory(login, b).map_err(|e| Refusal::io("binding", e))?;
     let tag = selected(&dir, b, session).map_err(|err| {
-        if local(login, forgotten_mark(login, b).strip_prefix(login).unwrap())
+        if binding_path(login, login::forgotten_mark(login, b))
             .and_then(fs::read_to_string)
             .is_ok_and(|m| m.lines().any(|s| s == session))
         {
@@ -206,14 +237,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
         return Err(Refusal::new("no-session", "empty conversation"));
     }
     bytes.extend(content);
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(out)
-        .map_err(|e| Refusal::io("opening bundle", e))?;
-    file.write_all(&bytes)
-        .map_err(|e| Refusal::io("writing bundle", e))?;
+    publish_bundle(out, bytes.as_slice()).map_err(|e| Refusal::io("writing bundle", e))?;
     Ok(Exported {
         runtime_version: tag
             .runtime_version
@@ -307,7 +331,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
         return Ok(false);
     }
     let tag = read_tag(&dir);
-    let mark = local(login, forgotten_mark(login, b).strip_prefix(login).unwrap())?;
+    let mark = binding_path(login, login::forgotten_mark(login, b))?;
     if let Some(parent) = mark.parent() {
         private_dir(parent)?;
     }
@@ -320,4 +344,65 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
     }
     std::fs::remove_dir_all(&dir)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn case_variants_have_separate_homes_and_forget_records() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        for mut seat in [
+            json!({"kind":"worker","role":"impl","issue":12}),
+            json!({"kind":"topic","name":"design","issue":12}),
+        ] {
+            let mut binding = |repo: &str| {
+                seat["repo"] = repo.into();
+                Binding::from_value(&json!({"seat":seat,"number":1})).unwrap()
+            };
+            let one = binding("demo");
+            let two = binding("Demo");
+            let a = prepare(login, &one).unwrap();
+            let b = prepare(login, &two).unwrap();
+            assert!(
+                !a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            );
+            assert_ne!(a.metadata().unwrap().ino(), b.metadata().unwrap().ino());
+            for (binding, bytes) in [(&one, &b"C1\ndata"[..]), (&two, &b"C2\ndata"[..])] {
+                import(login, binding, bytes, Level::Full, "model", "1.6", "model").unwrap();
+            }
+            assert!(forget(login, &one).unwrap());
+            assert!(!a.exists());
+            assert_eq!(resume(login, &two, "C2", "model").unwrap(), "C2");
+            let code = |binding| {
+                export(login, binding, "C1", &login.join("bundle"))
+                    .err()
+                    .unwrap()
+                    .code
+            };
+            assert_eq!(code(&one), Some("forgotten"));
+            assert_eq!(code(&two), Some("no-session"));
+        }
+    }
+
+    #[test]
+    fn a_partial_bundle_can_be_retried_without_replacing_an_existing_one() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected failure"))
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("bundle");
+        assert!(publish_bundle(&out, (&b"partial"[..]).chain(Broken)).is_err());
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+        publish_bundle(&out, &b"complete"[..]).unwrap();
+        assert!(publish_bundle(&out, &b"replacement"[..]).is_err());
+        assert_eq!(fs::read(&out).unwrap(), b"complete");
+    }
 }

@@ -13,7 +13,7 @@ use crate::agy::session::{self, Level};
 use crate::agy::{Config, RUNTIME, UNIT, login, run};
 use crate::cli::{MAX_CODE, Paste};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
-use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
+use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc;
 
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
@@ -397,10 +397,28 @@ fn runtime<T>(f: impl std::future::Future<Output = T>) -> anyhow::Result<T> {
 
 /// The login of `account`, checked; a missing one has `missing`'s code.
 fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Result<PathBuf> {
-    cfg.checked(account).map_err(|e| match e {
+    cfg.checked(account)
+        .map_err(|e| login_error(e, account, missing))
+}
+
+/// Export and forget act on an existing binding store even after logout.
+fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<PathBuf> {
+    if cfg.account.as_deref() != Some(account) {
+        return Err(refuse(
+            Some(missing),
+            format!("no login for the account {account}"),
+        ));
+    }
+    cfg.logins
+        .checked(account)
+        .map_err(|e| login_error(e, account, Some(missing)))
+}
+
+fn login_error(e: LoginError, account: &str, missing: Option<&str>) -> anyhow::Error {
+    match e {
         LoginError::Missing(_) => refuse(missing, format!("no login for the account {account}")),
         e => refuse(None, format!("the login of {account}: {e}")),
-    })
+    }
 }
 
 fn binding_of(req: &Value) -> anyhow::Result<Binding> {
@@ -434,7 +452,7 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let account = str_of(req, "account");
     let b = binding_of(req)?;
-    let login = login_of(cfg, account, Some("no-session"))?;
+    let login = store_of(cfg, account, "no-session")?;
     let out = Path::new(str_of(req, "out"));
     let e = session::export(&login, &b, str_of(req, "session"), out)
         .map_err(|r| refuse(r.code, r.error))?;
@@ -546,17 +564,22 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
-    if crate::agy::auth::present(&cfg.home.join(crate::agy::auth::NATIVE)) {
-        session::link_login(&cfg.home, &dir)
+    let native = cfg.home.join(crate::agy::auth::NATIVE);
+    if crate::agy::auth::present(&native) {
+        let version = if crate::agy::auth::both_layouts(&native) {
+            Some(runtime(crate::agy::version(cfg))?.map_err(|e| refuse(None, e.why))?)
+        } else {
+            None
+        };
+        session::link_login(&cfg.home, &dir, version.as_deref())
             .map_err(|e| refuse(None, format!("binding login: {e}")))?;
     }
-    debug_assert_eq!(dir, binding_dir(&login, &b));
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
+    let login = store_of(cfg, str_of(req, "account"), "no-login")?;
     let forgotten =
         session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     Ok(json!({ "forgotten": forgotten }))

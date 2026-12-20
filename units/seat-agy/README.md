@@ -16,13 +16,20 @@ Optional settings are `program` (default `agy` on PATH), `host` (hostname),
 `max_line` (16 MiB), `usage_timeout` (2m) and `logins` (the binding root,
 the user’s `.config/hgl-ai/seat-agy/logins`). The native login stays under
 the user’s `.gemini/antigravity-cli`. The adaptor checks ownership, file type and
-write permissions and accepts the unified or legacy token (#2458).
+write permissions. When both layouts exist the CLI version selects the legacy
+token before 1.6 and unified from 1.6 onward. Only the #2458 migration link
+from the legacy name to the same directory’s checked unified file is allowed.
 
-`where` prepares `<logins>/<account>/sessions/<binding>`. Only that directory
+`where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
+letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
+storage separates both homes and forgotten-session records. Only that directory
 becomes HOME for a turn, including its `models` preflight. It links the
 selected native token and its optional unified session file. Cap needs the
 checked file reads in #2730 before confined deployment. A denied read stops
-the turn. A capture stays in this directory and the result gives its path.
+the turn. On macOS a positive Seatbelt check enables the v2 vendor override
+`--sandbox=false` for the confined turn. A capture stays in this directory
+and the result gives its path. Export and forget can reach the configured
+account’s existing sessions after the native login is removed.
 
 ## Source and proof
 

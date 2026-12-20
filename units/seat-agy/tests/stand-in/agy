@@ -6,19 +6,28 @@ test "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = 1
 test -z "${GEMINI_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
 dir=$HOME/.gemini/antigravity-cli
 token=$dir/antigravity-oauth-token-unified
+version=1.6.1
+if test -f "${0%/*}/legacy-cli"; then
+    token=$dir/antigravity-oauth-token
+    version=1.5.29
+fi
 case "$1" in
-  --version) echo 'agy version 1.6.1'; exit 0 ;;
+  --version) echo "agy version $version"; exit 0 ;;
   login)
     test "$2" = --no-browser
     echo 'Open https://login.example/authorize' >&2
     IFS= read -r code
     test "$code" = pasted-code-0f3a
     echo disposable > "$token"
+    if test -f "$HOME/verbose-login"; then
+        # More than the address search limit on each pipe, with no newlines.
+        awk 'BEGIN { for (i=0; i<32768; i++) printf "%064d", i }'
+        awk 'BEGIN { for (i=0; i<32768; i++) printf "%064d", i }' >&2
+    fi
     exit 0 ;;
 esac
 test "$AGY_CLI_NONINTERACTIVE_HEADLESS" = 1
 test "$AGY_CLI_INTERACTIVE_HEADLESS" = 0
-test -f "$token" || token=$dir/antigravity-oauth-token
 test "$(cat "$token")" = disposable
 case "$1" in
   models) echo fixture-model; exit 0 ;;
@@ -39,6 +48,12 @@ else
     echo '[{"role":"user","content":"first"},{"role":"assistant","content":"answer","thinking":"private"},{"role":"tool","content":"hidden"}]' > "$dir/conversations/$id.pb"
 fi
 test "$1" = --dangerously-skip-permissions
+shift
+if test -f "${0%/*}/seatbelt"; then
+    test "$1" = --sandbox=false
+    shift
+fi
+test "${1:-}" != --sandbox=false
 IFS= read -r input
 case "$input" in *'"event":"user"'*) ;; *) exit 8 ;; esac
 printf '{"event":"init","conversation_id":"%s"}\n' "$id"

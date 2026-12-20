@@ -61,16 +61,26 @@ pub fn verb_of(args: &[String]) -> Option<(usize, &str)> {
     None
 }
 
-pub fn main(args: &[String], mut input: Input, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+pub fn main(args: &[String], input: Input, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    dispatch(args, input, out, err, command::parse_process)
+}
+
+fn dispatch(
+    args: &[String],
+    mut input: Input,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    parse: impl FnOnce(&[String], &mut dyn Read) -> anyhow::Result<command::Ctx>,
+) -> i32 {
     let verb = verb_of(args).map(|(_, v)| v);
     let mut flags = args.to_vec();
     // The seat contracts always print JSON, even when --json was omitted.
     // Add the flag only after parsing so it cannot fill a missing option value.
     let parsed = if matches!(verb, Some("run" | "login")) {
         // The prompt or pasted code owns stdin. A request must come from a file.
-        command::parse_process(args, &mut io::empty())
+        parse(args, &mut io::empty())
     } else {
-        command::parse_process(args, &mut input)
+        parse(args, &mut input)
     }
     .map_err(|e| invalid(verb, format!("{e:#}")))
     .and_then(|ctx| {
@@ -101,11 +111,17 @@ mod tests {
     fn call(args: &[&str], input: &[u8]) -> (i32, Vec<Value>, String) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = main(
+        let home = tempfile::tempdir().unwrap();
+        let code = dispatch(
             &args,
             Box::new(std::io::Cursor::new(input.to_vec())),
             &mut out,
             &mut err,
+            |args, input| {
+                let mut ctx = command::parse(args, input)?;
+                ctx.env.insert("HOME".into(), home.path().into());
+                Ok(ctx)
+            },
         );
         let lines = String::from_utf8(out)
             .unwrap()

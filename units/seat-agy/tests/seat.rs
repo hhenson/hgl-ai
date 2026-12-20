@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 mod examples;
 use hgl_ai_kit::adaptor::login::private_dir;
-use hgl_ai_seat_agy::agy::auth::{AGY_TOKEN_FILES, NATIVE};
+use hgl_ai_seat_agy::agy::auth::{AGY_TOKEN_FILES, LEGACY, NATIVE, SIDECAR, UNIFIED};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -40,6 +40,9 @@ fn install(root: &Path) -> PathBuf {
     )
     .unwrap();
     let cli = root.join("agy");
+    if hgl_ai_seat_agy::agy::command::seatbelt() {
+        fs::write(root.join("seatbelt"), "").unwrap();
+    }
     fs::write(&cli, include_bytes!("stand-in/agy")).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     cli
@@ -454,6 +457,39 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
 }
 
 #[test]
+fn a_failed_tag_save_reports_failure_without_publishing_the_id() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    fs::create_dir(dir.join(hgl_ai_seat_agy::agy::session::TAG)).unwrap();
+    let out = h.run("agy-a", 1, NEON, None, "go");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert_eq!(out.result()["result_ok"], false);
+    assert!(
+        out.result()["error"]
+            .as_str()
+            .unwrap()
+            .contains("session tag")
+    );
+    assert!(!kinds(&out).contains(&"started"));
+    assert!(out.lines.iter().all(|l| l.get("session_id").is_none()));
+}
+
+#[test]
+fn forget_clears_the_store_after_native_login_removal() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    fs::remove_dir_all(&native).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req.clone()).result()["forgotten"], true);
+    assert!(!dir.exists());
+    assert_eq!(h.request("forget", req).result()["forgotten"], false);
+    assert!(!native.exists());
+}
+
+#[test]
 fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
     let h = Host::new();
     h.signed_in("agy-a");
@@ -494,6 +530,7 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
         assert!(!out.stdout.contains("someone@example.com") && !out.stdout.contains("disposable"));
         if name == AGY_TOKEN_FILES[0] {
             fs::rename(native.join(name), native.join(AGY_TOKEN_FILES[1])).unwrap();
+            fs::write(h.root.join("legacy-cli"), "").unwrap();
         }
     }
     assert_eq!(
@@ -516,6 +553,56 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
 }
 
 #[test]
+fn where_and_run_select_the_same_layout_as_the_installed_cli() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    fs::write(native.join(SIDECAR), "session").unwrap();
+    fs::set_permissions(native.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
+    let marker = h.root.join("legacy-cli");
+    for (selected, stale) in [(UNIFIED, LEGACY), (LEGACY, UNIFIED), (UNIFIED, LEGACY)] {
+        if selected == LEGACY {
+            fs::write(&marker, "").unwrap();
+        } else if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::write(native.join(selected), "disposable").unwrap();
+        fs::write(native.join(stale), "stale").unwrap();
+        fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
+        let usage = h.call(&["usage", "--account", "agy-a"], b"");
+        assert_eq!(usage.code, 0, "{}", usage.stdout);
+        let dir = h.where_("agy-a", 1).join(NATIVE);
+        assert_eq!(
+            dir.join(selected).read_link().unwrap(),
+            native.join(selected)
+        );
+        assert_eq!(dir.join(SIDECAR).is_symlink(), selected == UNIFIED);
+        assert!(!dir.join(stale).is_symlink());
+        let out = h.run("agy-a", 1, NEON, None, "go");
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert!(!dir.join(stale).is_symlink());
+    }
+}
+
+#[test]
+fn the_migration_alias_uses_only_the_checked_unified_file() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    for target in [PathBuf::from(UNIFIED), native.join(UNIFIED)] {
+        std::os::unix::fs::symlink(target, native.join(LEGACY)).unwrap();
+        let dir = h.where_("agy-a", 1).join(NATIVE);
+        assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
+        assert!(!dir.join(LEGACY).is_symlink());
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        let marker = h.root.join("legacy-cli");
+        fs::write(&marker, "").unwrap();
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
+        fs::remove_file(marker).unwrap();
+        fs::remove_file(native.join(LEGACY)).unwrap();
+    }
+}
+
+#[test]
 fn login_signs_only_the_selected_account_in_by_pasted_code() {
     let h = Host::new();
     for req in [
@@ -525,6 +612,7 @@ fn login_signs_only_the_selected_account_in_by_pasted_code() {
         assert_eq!(h.request("login", req).result()["code"], "not-available");
     }
     let file = h.root.join("login.json");
+    fs::write(h.root.join("verbose-login"), "").unwrap();
     fs::write(&file, r#"{"account":"agy-a","by":"pasted"}"#).unwrap();
     let out = h.call(
         &["login", "--request", file.to_str().unwrap(), "--json"],

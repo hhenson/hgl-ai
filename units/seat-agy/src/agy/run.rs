@@ -17,7 +17,7 @@ use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
-use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
+use hgl_ai_kit::adaptor::login::{LoginError, private_dir};
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::ended;
 
@@ -180,7 +180,6 @@ pub async fn run(
     mut out: impl FnMut(&Value),
 ) -> (bool, Value) {
     // A refused `--resume` is refused before the binding's directory is made.
-    let dir = binding_dir(&r.login, &r.binding);
     let resume = match &r.resume {
         Some(s) => match session::resume(&r.login, &r.binding, s, &r.model) {
             Ok(id) => Some(id),
@@ -193,14 +192,15 @@ pub async fn run(
         },
         None => None,
     };
-    if let Err(e) =
-        session::prepare(&r.login, &r.binding).and_then(|dir| session::link_login(&cfg.home, &dir))
-    {
-        return (
-            false,
-            cannot_start(&format!("the binding's directory: {e}")),
-        );
-    }
+    let dir = match session::prepare(&r.login, &r.binding) {
+        Ok(dir) => dir,
+        Err(e) => {
+            return (
+                false,
+                cannot_start(&format!("the binding's directory: {e}")),
+            );
+        }
+    };
     let input = TurnInput {
         prompt,
         model: &r.model,
@@ -222,7 +222,26 @@ pub async fn run(
         }
     }
     spec.env.retain(|(key, _)| key != "HOME");
+    // The layout depends on the CLI version. Don't run even --version with
+    // an old binding's login links before link_login has checked them.
+    let version = match tempfile::tempdir_in(&dir) {
+        Ok(empty) => {
+            let mut confined = cfg.clone();
+            confined.env = spec.env.clone();
+            confined.env.push(("HOME".into(), empty.path().into()));
+            super::version(&confined).await.ok()
+        }
+        Err(e) => {
+            return (
+                false,
+                cannot_start(&format!("version probe directory: {e}")),
+            );
+        }
+    };
     spec.env.push(("HOME".into(), dir.clone().into()));
+    if let Err(e) = session::link_login(&cfg.home, &dir, version.as_deref()) {
+        return (false, cannot_start(&format!("binding login: {e}")));
+    }
     let src = super::usage::Sources {
         agy: &cfg.program,
         env: &spec.env,
@@ -232,9 +251,6 @@ pub async fn run(
     if let Err(e) = super::usage::probe(&src).await {
         return (false, cannot_start(&e.why));
     }
-    let mut confined = cfg.clone();
-    confined.env = spec.env.clone();
-    let version = super::version(&confined).await.ok();
     let masker = proc::launch_masker(&spec, SECRET_KEYS);
     let marker = format!("seat-agy-{}", uuid::Uuid::new_v4());
 
@@ -248,27 +264,23 @@ pub async fn run(
         model: r.model.clone(),
         runtime_version: version.clone(),
     };
-    let write = |tag: &Tag| {
-        if let Err(e) = session::write_tag(&dir, tag) {
-            tracing::warn!("writing the session's tag: {e}");
-        }
-    };
-    let mut written: Option<Tag> = None;
+    let mut written = Ok(None);
 
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
-    let mut started = false;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
     let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
         parser.line(line);
         super::capture::line(&mut capture, line);
-        if !started && let Some(id) = parser.session_id() {
-            started = true;
+        if matches!(written, Ok(None))
+            && let Some(id) = parser.session_id()
+        {
             let tag = tag_of(id);
-            write(&tag);
-            written = Some(tag);
-            out(&json!({"line": "started", "session_id": id}));
+            written = session::write_tag(&dir, &tag).map(|()| Some(tag));
+            if written.is_ok() {
+                out(&json!({"line": "started", "session_id": id}));
+            }
         }
         let now = parser.limit();
         if now.is_some() && now != limit {
@@ -290,15 +302,26 @@ pub async fn run(
     })
     .await;
 
-    let parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
     if limit.is_none() && (parsed.quota || parsed.rate_limit) {
         out(&json!({"line":"limit","quota":parsed.quota,"rate_limit":parsed.rate_limit}));
     }
-    if let Some(id) = &parsed.session_id {
+    if let Ok(saved) = &written
+        && let Some(id) = &parsed.session_id
+    {
         let tag = tag_of(id);
-        if written.as_ref() != Some(&tag) {
-            write(&tag);
+        if saved.as_ref() != Some(&tag) {
+            written = session::write_tag(&dir, &tag).map(|()| Some(tag));
         }
+    }
+    if let Err(e) = written {
+        parsed.session_id = None;
+        parsed.result_ok = Some(false);
+        let why = format!("saving the session tag: {e}");
+        parsed.error = Some(match parsed.error {
+            Some(error) => format!("{error}. {why}"),
+            None => why,
+        });
     }
     let success = parsed.success(ran.ended.success());
     let mut result = parsed.fields();
@@ -495,7 +518,7 @@ mod tests {
                 .unwrap()
                 .contains("not a session")
         );
-        let dir = binding_dir(&ready.login, &ready.binding);
+        let dir = hgl_ai_kit::adaptor::login::binding_dir(&ready.login, &ready.binding);
         assert!(!dir.exists());
     }
 }

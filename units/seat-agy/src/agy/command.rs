@@ -19,8 +19,39 @@ pub struct TurnInput<'a> {
     pub writable: &'a [PathBuf],
 }
 
+/// Query the enclosing profile as in cap's seatbelt/probe.rs. Only a
+/// positive answer warrants v2's override for a nested vendor sandbox.
+#[cfg(target_os = "macos")]
+pub fn seatbelt() -> bool {
+    #[link(name = "sandbox")]
+    unsafe extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            op: *const libc::c_char,
+            kind: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    // SAFETY: null operation, no filter, our own PID.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn seatbelt() -> bool {
+    false
+}
+
 /// The command line; the caller adds the login's directory.
 pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]) -> CmdSpec {
+    command_with_policy(program, t, inherited, seatbelt())
+}
+
+fn command_with_policy(
+    program: &Path,
+    t: &TurnInput,
+    inherited: &[(OsString, OsString)],
+    confined: bool,
+) -> CmdSpec {
     let mut a: Vec<OsString> = Vec::new();
     let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
     s(
@@ -40,6 +71,9 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
         s(&mut a, &["--conversation", id]);
     }
     a.push("--dangerously-skip-permissions".into());
+    if confined {
+        a.push("--sandbox=false".into());
+    }
     for d in t.writable {
         a.push("--add-dir".into());
         a.push(d.into());
@@ -135,7 +169,11 @@ mod tests {
             cwd: Path::new("/x"),
             writable: &w,
         };
-        let c = command(Path::new("agy"), &t, &[]);
+        let c = command_with_policy(Path::new("agy"), &t, &[], false);
+        let confined = command_with_policy(Path::new("agy"), &t, &[], true);
+        let mut expected = strs(&c);
+        expected.insert(11, "--sandbox=false".into());
+        assert_eq!(strs(&confined), expected);
         let line = std::str::from_utf8(&c.input).unwrap();
         assert!(line.ends_with('\n') && line.lines().count() == 1);
         let v: serde_json::Value = serde_json::from_str(line).unwrap();

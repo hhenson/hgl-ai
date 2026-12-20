@@ -7,8 +7,9 @@ use std::{
 };
 pub const NATIVE: &str = ".gemini/antigravity-cli";
 /// agy's saved file login: 1.6 writes `-unified` (hgl-ai#2458), 1.5 the plain name.
-pub const AGY_TOKEN_FILES: [&str; 2] =
-    ["antigravity-oauth-token-unified", "antigravity-oauth-token"];
+pub const UNIFIED: &str = "antigravity-oauth-token-unified";
+pub const LEGACY: &str = "antigravity-oauth-token";
+pub const AGY_TOKEN_FILES: [&str; 2] = [UNIFIED, LEGACY];
 
 pub const SIDECAR: &str = "antigravity-oauth-token-unified-session";
 
@@ -22,20 +23,66 @@ pub fn safe_login(dir: &Path) -> bool {
             .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0)
     }) && AGY_TOKEN_FILES.into_iter().chain([SIDECAR]).all(|name| {
         match dir.join(name).symlink_metadata() {
+            Ok(m) if name == LEGACY && m.is_symlink() => {
+                m.uid() == uid && migration_alias(dir) && nonblank(&dir.join(UNIFIED))
+            }
             Ok(m) => m.is_file() && m.uid() == uid && m.nlink() == 1 && m.mode() & 0o022 == 0,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
         }
     })
 }
 
-pub fn token(dir: &Path) -> Option<&'static str> {
-    AGY_TOKEN_FILES.into_iter().find(|name| {
-        read(&dir.join(name)).is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
-    })
+// #2458 installed this one same-directory alias. Check its spelling and
+// always open the regular target directly with O_NOFOLLOW.
+pub fn migration_alias(dir: &Path) -> bool {
+    dir.join(LEGACY)
+        .read_link()
+        .is_ok_and(|p| p.as_os_str() == UNIFIED || p.as_os_str() == dir.join(UNIFIED).as_os_str())
+}
+
+fn nonblank(path: &Path) -> bool {
+    read(path).is_some_and(|b| b.iter().any(|c| !c.is_ascii_whitespace()))
 }
 
 pub fn present(dir: &Path) -> bool {
-    token(dir).is_some()
+    AGY_TOKEN_FILES
+        .into_iter()
+        .any(|name| nonblank(&dir.join(name)))
+}
+
+pub fn both_layouts(dir: &Path) -> bool {
+    AGY_TOKEN_FILES
+        .into_iter()
+        .all(|name| dir.join(name).symlink_metadata().is_ok())
+}
+
+/// A native probe can see both layouts. Give the turn the same one that
+/// the installed CLI uses. Never fall back to a stale token on ambiguity.
+pub fn token(dir: &Path, version: Option<&str>) -> std::io::Result<&'static str> {
+    let name = if both_layouts(dir) {
+        let pair = version
+            .and_then(|v| {
+                let mut parts = v.split(['.', '-', '+']);
+                Some((
+                    parts.next()?.parse::<u32>().ok()?,
+                    parts.next()?.parse::<u32>().ok()?,
+                ))
+            })
+            .ok_or_else(|| std::io::Error::other("need CLI version to select the login"))?;
+        if pair < (1, 6) { LEGACY } else { UNIFIED }
+    } else if dir.join(UNIFIED).exists() {
+        UNIFIED
+    } else {
+        LEGACY
+    };
+    let source = if name == LEGACY && migration_alias(dir) {
+        UNIFIED
+    } else {
+        name
+    };
+    nonblank(&dir.join(source))
+        .then_some(name)
+        .ok_or_else(|| std::io::Error::other("no readable native login for this CLI"))
 }
 
 pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
@@ -63,6 +110,21 @@ pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn coexistence_needs_a_version_and_a_readable_matching_token() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        for (name, bytes) in [(LEGACY, "old"), (UNIFIED, " ")] {
+            fs::write(dir.join(name), bytes).unwrap();
+            fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(token(dir, None).is_err());
+        assert!(token(dir, Some("1.10.0")).is_err());
+        assert_eq!(token(dir, Some("1.5.29")).unwrap(), LEGACY);
+    }
+
     #[test]
     fn agy_file_login_is_read_in_both_layouts() {
         for name in AGY_TOKEN_FILES {
