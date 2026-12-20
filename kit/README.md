@@ -13,7 +13,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
+| `service` | `up`, `health`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -27,10 +27,19 @@ unit reads the request as late from it on. A request row's `roles` hold of a bri
 asks only (`file.hub.v1`), and rows and grants name units by their declared identity,
 the operator by the common `hub.toml`'s.
 
+`Draft::host` addresses a request to one fleet host. `Hub::host` gives the host of
+a per-host identity. A single identity takes every request. For a shared request,
+a per-host service can implement `Unit::request_host` to read who owns the work
+before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to name
+the owner. Only that instance checks the deadline and answers. A named request,
+`health` or `override` skips this step. The player runs a named or passed example
+under the destination identity and checks its reply.
+
 The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
+| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
@@ -74,6 +83,19 @@ One example describes one run. Its input is `args` after the command's name, plu
 any `request`, `binding`, `env` and `input`. Its output is `lines` before the
 `result`, and `exit`. A usage error (`command::Usage`) exits 2 with usage on
 standard error and nothing on standard output, even with `--json`.
+
+For a command that supplies its own streams or maps parse errors by verb, call
+`command::parse_process(args, stdin)`, map the result and pass it along with
+the arguments and streams to `command::run_parsed`. Wrapping a parse error in
+`WithValue` gives exit 1 and a result, even for a missing flag value.
+`parse_process` fills `ctx.env` as `command::main` does. For tests,
+`command::parse` leaves `ctx.env` empty.
+
+Give `parse_process` the full request stream. It checks `--request -` against
+`MAX_REQUEST_BYTES` by reading one extra byte. Bound the command input passed
+to `run_parsed` separately. Use `command::raw_stdout()` when cleanup must survive
+a closed pipe. A closed output that interrupts a line ends the command quietly
+with exit 0. A closed output on the final write preserves the command's status.
 
 `testing::contract::command` runs each example's input and checks the record
 against the schema, except when a `bad` example exits nonzero. The record pairs

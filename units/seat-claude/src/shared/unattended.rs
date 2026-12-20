@@ -2,7 +2,7 @@
 //! `crates/usage/src/unattended.rs`, its shared half (`ENV`, `command`). agy's probe
 //! (`auth_probe`'s `models`, `agy_has_models`) goes with seat-agy.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
@@ -27,9 +27,11 @@ fn closed_stdin() -> io::Result<Stdio> {
 }
 
 /// The CLI in a session of its own (so it leads its process group), with no terminal.
-pub fn command(program: impl AsRef<OsStr>) -> io::Result<Command> {
+pub fn command(program: impl AsRef<OsStr>, env: &[(OsString, OsString)]) -> io::Result<Command> {
     let mut cmd = Command::new(program);
-    cmd.envs(ENV.iter().copied())
+    cmd.env_clear()
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .envs(ENV.iter().copied())
         .stdin(closed_stdin()?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -55,7 +57,7 @@ mod tests {
     /// adaptor.
     #[test]
     fn macos_forces_agy_file_token_storage() {
-        let cmd = command("agy").unwrap();
+        let cmd = command("agy", &[]).unwrap();
         let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         let expected = cfg!(target_os = "macos").then_some(Some(OsStr::new("1")));
         assert_eq!(

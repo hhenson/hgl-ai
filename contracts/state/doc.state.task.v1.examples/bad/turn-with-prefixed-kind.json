@@ -1,0 +1,15 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "folded": {
+    "place": 121250,
+    "id": "bridge-note-test-2448"
+  },
+  "state": {
+    "name": "WAITING",
+    "since": "20261219T160000Z",
+    "place": 121250,
+    "for": "turn",
+    "detail": "note.test"
+  }
+}

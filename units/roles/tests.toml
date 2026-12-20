@@ -1,0 +1,22 @@
+repo = "hgl-ai"
+unit = "roles"
+
+[[step]]
+name = "unit"
+run = "tests/unit --format=json"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts --format=json"
+parser = "cargo"
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"

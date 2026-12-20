@@ -493,19 +493,27 @@ mod tests {
                 .iter()
                 .any(|d| d == "$KV.HGL_STATE.authors.>")
         );
-        // Only the lander publishes the controller's runbook and its history (hgl-ai#721).
+        // Only the lander publishes the controller's runbook and its history (hgl-ai#721),
+        // and the review policy and its history (hgl-ai#2526).
         let runbook = [
             "$KV.HGL_STATE.controller.runbook",
             "$KV.HGL_STATE.controller.runbook.>",
+            "$KV.HGL_STATE.review.policy",
+            "$KV.HGL_STATE.review.policy.>",
         ];
-        for role in [Role::Seat, Role::Coord, Role::Builder] {
+        for role in [Role::Seat, Role::Coord, Role::Builder, Role::Controller] {
             let p = permissions(role).unwrap();
             for k in runbook {
                 assert!(p.publish_deny.iter().any(|d| d == k), "{role:?} {k}");
             }
         }
         let lander = permissions(Role::Lander).unwrap();
-        assert!(!lander.publish_deny.iter().any(|d| d.contains("runbook")));
+        assert!(
+            !lander
+                .publish_deny
+                .iter()
+                .any(|d| d.contains("runbook") || d.contains("review.policy"))
+        );
         // The capability table (hgl-ai#1069): only the controller's and the owner's (the
         // console's) credentials write it; the host roles, the lander and the screen read.
         let caps_row = access_table()
@@ -569,19 +577,24 @@ mod tests {
                 .unwrap()
                 .publish_allow
                 .iter()
-                .any(|a| a.contains("runbook") || a == "$KV.HGL_STATE.>")
+                .any(|a| a.contains("runbook")
+                    || a.contains("review.policy")
+                    || a == "$KV.HGL_STATE.>")
         );
+        let mut narrowed = 0;
         for row in access_table() {
             if let Target::Keys { bucket, keys } = &row.target
                 && bucket == "HGL_STATE"
-                && keys.starts_with("controller.runbook")
+                && (keys.starts_with("controller.runbook") || keys.starts_with("review.policy"))
             {
+                narrowed += usize::from(keys.starts_with("review.policy"));
                 for role in ACCOUNT_ROLES.into_iter().filter(|r| *r != Role::Lander) {
                     assert!(!row.of(role).writes(), "{role:?} writes {keys}");
                 }
                 assert!(row.of(Role::Lander).writes() && row.of(Role::Seat).reads());
             }
         }
+        assert_eq!(narrowed, 2, "the review policy and its history");
         // The delegated review writer has no grant for the active gate recipe.
         for (want, writers) in [
             ("recipe.>", vec![Role::Lander]),
@@ -1084,6 +1097,13 @@ mod tests {
                 !writes_runbook,
                 "{account}"
             );
+            for k in ["review.policy", "review.policy.>"] {
+                assert_eq!(
+                    deny.iter().any(|d| d.ends_with(&format!("HGL_STATE.{k}"))),
+                    !writes_runbook,
+                    "{account} {k}"
+                );
+            }
             let writes_release = role == Role::ControllerBridge;
             assert_eq!(
                 deny.iter().any(|d| d.ends_with("inbox.release.>")),
@@ -1196,6 +1216,9 @@ mod tests {
                 "$KV.HGL_STATE.controller.runbook.lander.>".into(),
                 // FORGE-5's finding records (hgl-ai#833).
                 "$KV.HGL_STATE.forge.findings.>".into(),
+                // The review policy and its history (hgl-ai#2526).
+                "$KV.HGL_STATE.review.policy".into(),
+                "$KV.HGL_STATE.review.policy.>".into(),
             ],
         );
         // And its gate answer and interim merged event (design/components/landing.md §4).
@@ -1636,11 +1659,8 @@ mod tests {
                 .iter()
                 .any(|p| p.starts_with("COORD ") && p.contains("authors.>"))
         );
-        assert!(
-            !want
-                .iter()
-                .any(|p| p.starts_with("LANDER ") && p.contains("controller.runbook"))
-        );
+        assert!(!want.iter().any(|p| p.starts_with("LANDER ")
+            && (p.contains("controller.runbook") || p.contains("review.policy"))));
         let seat_only = audit(&strip(&text, Some("SEAT")), &reg).unwrap();
         assert!(!seat_only.problems.is_empty());
         assert!(

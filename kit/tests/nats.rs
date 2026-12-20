@@ -78,13 +78,14 @@ impl Nats {
             )
         };
         units.push(unit("noter", &grant("note.>")));
-        units.push(unit(
-            "per-host",
-            &format!("per_host = true\n{}", grant("evt.roles.>")),
-        ));
         let ask = |name: &str, sender: &str| {
             format!("[[request]]\nname = \"{name}\"\nsenders = [\"{sender}\"]\n")
         };
+        let mut worker = format!("per_host = true\n{}", grant("evt.roles.>"));
+        for name in ["work.item", "health", "override"] {
+            worker += &ask(&format!("req.per-host.{name}"), "asker");
+        }
+        units.push(unit("per-host", &worker));
         units.push(unit("answerer", &ask("req.answerer.add", "asker")));
         units.push(unit("late", &ask("req.late.x", "asker2")));
         units.push(unit("due", &ask("req.due.x", "asker3")));
@@ -109,7 +110,7 @@ impl Nats {
             "late",
             "due",
         ];
-        ids.push("per-host.host-a");
+        ids.extend(["per-host.host-a", "per-host.host-b", "per-host.host-c"]);
         let hub = LaidOut::start(&layout(&units), &ids).await;
         Self {
             hub,

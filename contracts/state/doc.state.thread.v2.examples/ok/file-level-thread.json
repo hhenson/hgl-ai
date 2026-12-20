@@ -1,0 +1,38 @@
+{
+  "repo": "demo",
+  "issue": 37,
+  "issue_text": {
+    "title": "Normalize line endings",
+    "author": "audit[bot]"
+  },
+  "comments": [
+    {
+      "id": 701,
+      "author": "build[bot]",
+      "body": "Checks failed."
+    }
+  ],
+  "reviews": [
+    {
+      "id": 65,
+      "pr": 38,
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "author": "lint[bot]",
+      "verdict": "changes-requested",
+      "findings": [
+        {
+          "id": 702,
+          "thread": "702",
+          "path": "src/lines.rs",
+          "author": "lint[bot]",
+          "at": "2026-12-19T10:01:00Z",
+          "body": "This file mixes line endings."
+        }
+      ]
+    }
+  ],
+  "folded": {
+    "place": 127,
+    "id": "comment-702"
+  }
+}

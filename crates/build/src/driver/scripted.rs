@@ -520,6 +520,94 @@ fn another_checkout_cannot_publish_a_pass() {
     assert!(s.tree.is_none());
 }
 
+#[test]
+fn a_marked_step_gets_the_prepared_base_or_the_local_pr_base() {
+    let mut build = Build::new(&[("compare", &[])]);
+    let env = &mut build.recipe.steps[0].env;
+    env.insert("HGL_AI_REQUIRES_BASE".into(), "1".into());
+    env.insert("HGL_AI_BASE_SHA".into(), "forged".into());
+    build
+        .opts
+        .env
+        .push(("hgl_ai_base_sha".into(), "stale".into()));
+    let path = build.tmp.path().display().to_string();
+    let prepared = "a".repeat(40);
+    let local = "b".repeat(40);
+    let pr = |base| Trigger::PullRequest { base, full: true };
+    for (base_sha, trigger, expected) in [
+        (Some(prepared.clone()), Trigger::Manual, prepared.as_str()),
+        (None, pr(Some(local.clone())), local.as_str()),
+        (None, pr(None), "none"),
+        (None, pr(Some("main".into())), "none"),
+    ] {
+        build.opts.trigger = trigger;
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            tmp: path.clone(),
+            job: None,
+            clone: None,
+            base_sha,
+            slot: false,
+        };
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let mut bases = step
+                .env
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case("HGL_AI_BASE_SHA"))
+                .map(|(_, value)| value.as_str());
+            assert_eq!(bases.next(), Some(expected));
+            assert_eq!(bases.next(), None);
+            pass()
+        });
+        let done = super::drive(
+            &exec,
+            &ws,
+            &build.recipe,
+            &Meta::default(),
+            &build.opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(statuses(&done.summary), [StepStatus::Pass]);
+    }
+}
+
+#[test]
+fn only_implicit_iteration_skips_a_comparison_without_a_base() {
+    let mut build = Build::new(&[("compare", &[]), ("ordinary", &[])]);
+    let step = &mut build.recipe.steps[0];
+    step.env.insert("HGL_AI_REQUIRES_BASE".into(), "1".into());
+    step.paths = Some(vec!["src/**".into()]);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let run = |build: &Build| statuses(&build.run::<1>(&exec, &Cancel::default(), |_| {}).summary);
+    use StepStatus::{Pass, Skipped};
+    build.opts.trigger = Trigger::PullRequest {
+        base: None,
+        full: false,
+    };
+    let iteration = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&iteration), [Skipped, Pass]);
+    assert_eq!(
+        iteration.steps[0].reason.as_deref(),
+        Some("iteration build has no comparison base")
+    );
+    build.opts.gate = true;
+    assert_eq!(run(&build), [Pass, Pass]);
+    build.opts.gate = false;
+    build.opts.gate_rerun = true;
+    assert_eq!(run(&build), [Pass, Pass]);
+    build.opts.gate_rerun = false;
+    build.opts.only = Some(vec!["compare".into()]);
+    assert_eq!(run(&build), [Pass]);
+    build.opts.only = None;
+    build.opts.trigger = Trigger::PullRequest {
+        base: Some("invalid".into()),
+        full: false,
+    };
+    assert_eq!(run(&build), [Pass, Pass]);
+}
+
 /// The paths the scripted comparison reports as changed.
 const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
 /// Every changed path, filter or none.
@@ -2014,12 +2102,12 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     };
     let initial = [
         "fmt",
+        "check-analyser-layers",
         "test",
         "runtime-plain",
         "runtime-sanitize",
         "sdk-plain",
         "sdk-sanitize",
-        "build-tool-test",
         "core-doc-examples",
     ];
     let release = Gate::new();
@@ -2064,7 +2152,7 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         .summary;
     assert!(released);
     summary.steps.retain(|s| s.trigger_skip.is_none());
-    assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 13]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
     assert_eq!(

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.forge.issue: v2's ForgeFact issue variants (crates/proto/src/events/forge.rs), internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always; no pr.",
+  "description": "evt.forge.issue: v2's ForgeFact issue variants (crates/proto/src/events/forge.rs), internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always; no pr. Added optional issue text for doc.state.thread (#2494). Forge text is untrusted data. Bound and escape it before printing (PC-4). Publishers and readers check UTF-8 byte limits after JSON decoding, since maxLength counts characters.",
   "oneOf": [
     {
       "type": "object",
@@ -13,6 +13,37 @@
           "type": "integer",
           "minimum": 1,
           "description": "The issue or pull request number."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Issue title up to 1 KiB. Cut as for the body, independently."
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 262144,
+          "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+        },
+        "author": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
+          "description": "The forge account that wrote it."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge time of this change, RFC 3339 in UTC with Z."
+        },
+        "cut": {
+          "type": "integer",
+          "minimum": 262145,
+          "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+        },
+        "title_cut": {
+          "type": "integer",
+          "minimum": 1025,
+          "description": "Present only for a cut title. The full title's original length in UTF-8 bytes."
         }
       },
       "required": [
@@ -22,7 +53,7 @@
     },
     {
       "type": "object",
-      "description": "An issue was edited.",
+      "description": "An issue was edited. The title and body give the whole text after the edit, subject to the bounds.",
       "properties": {
         "kind": {
           "const": "issue-edited"
@@ -44,13 +75,39 @@
             "fingerprint": {
               "type": "string",
               "pattern": "^[0-9a-f]{64}$",
-              "description": "SHA-256, hex, of the changed record's fields; edit text is hashed, never sent."
+              "description": "SHA-256 in hex of the changed record's fields before cutting the text."
             }
           },
           "required": [
             "updated_at",
             "fingerprint"
           ]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "description": "Issue title up to 1 KiB. Cut as for the body, independently."
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 262144,
+          "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge time of this change, RFC 3339 in UTC with Z."
+        },
+        "cut": {
+          "type": "integer",
+          "minimum": 262145,
+          "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
+        },
+        "title_cut": {
+          "type": "integer",
+          "minimum": 1025,
+          "description": "Present only for a cut title. The full title's original length in UTF-8 bytes."
         }
       },
       "required": [

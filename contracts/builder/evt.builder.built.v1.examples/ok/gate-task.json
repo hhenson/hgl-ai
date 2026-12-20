@@ -1,0 +1,46 @@
+{
+  "env": {
+    "id": "built-20261219-090500-ab12cd",
+    "kind": "evt.builder.built",
+    "v": 1,
+    "time": "20261219T101502Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 34,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261219-090500-ab12cd",
+    "repo": "demo",
+    "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+    "host": "host-a",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass",
+        "wall_ms": 900
+      }
+    ],
+    "log_dir": "",
+    "started_at": "20261219T101500Z",
+    "arch": "x86_64",
+    "base": "main",
+    "base_sha": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+    "purpose": "gate",
+    "unit": "builder",
+    "recipe_rev": 41,
+    "ended_at": "20261219T101501Z",
+    "wall_ms": 1000,
+    "test": {
+      "release": true
+    },
+    "requester": "lander"
+  }
+}

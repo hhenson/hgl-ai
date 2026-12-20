@@ -69,6 +69,11 @@ impl Replacement<'_> {
             .positions
             .iter()
             .find(|p| p.pr == pos.pr && p.head == pos.head && p.tree == pos.tree)
+            .filter(|p| {
+                p.base == pos.base
+                    || !verdict_platform(name)
+                        .is_some_and(|platform| self.base_required.contains(&platform))
+            })
             .unwrap_or(pos);
         let scoped = self.builds.ahead(&held.parts);
         let status = Requests::RefillStatus(&scoped);
@@ -104,12 +109,18 @@ impl Replacement<'_> {
         let (bus, repo) = (self.bus, self.repo);
         let (saved, _) = load(bus, repo).await?;
         let mut report = Report::default();
-        let preference = Preference::for_gate(bus, repo, s.train_allowed(repo)).await?;
+        // The coordinator's own choice, never this caller's `train` flag (hgl-ai#2463).
+        let preference = Preference::for_gate(bus, repo, saved.train).await?;
         report.order.clone_from(&preference.prs);
         if !saved.matches_order(&preference) {
             report.messages.push(format!(
-                "Landing order changed to {:?}. Waiting for a fresh projection.",
-                preference.prs
+                "Landing order changed to {:?}. Waiting for a fresh projection \
+                 (order revision {} saved {}, train revision {} saved {}).",
+                preference.prs,
+                preference.revision,
+                saved.order_revision,
+                preference.train_revision,
+                saved.train_revision
             ));
             return Ok(report.wait_for_refresh());
         }
@@ -277,7 +288,7 @@ impl Replacement<'_> {
             return Ok(report);
         }
         confirm_main(forge, repo, main).await?;
-        if Preference::for_gate(bus, repo, s.train_allowed(repo)).await? != preference {
+        if Preference::for_gate(bus, repo, saved.train).await? != preference {
             report
                 .messages
                 .push("Landing order changed during manual gate".into());

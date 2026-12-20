@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "override.builder.v2: the builder's ways out (card, \"The way out\"), as the body of `req.builder.override`: `override.v1`, with what each way names. The reply and the record are `reply.v1` and `override-record.v1`.",
+  "$ref": "../common/override.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "way": {"enum": ["end", "fresh", "without", "recipe", "tree-remove", "skip", "unskip"]}
+  },
+  "oneOf": [
+    {
+      "description": "`end BUILD` (rewrite a record). v2 `cancel`, `cancel_queued`: the build is ended as not run. `done` where it ended so; `refused` where it ended with a result.",
+      "properties": {
+        "way": {"const": "end"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`fresh BUILD` (bypass a control). v2 `cold` on a new job; here the record of the earlier work is marked `replaced`. Refused where that work was already replaced.",
+      "properties": {
+        "way": {"const": "fresh"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`without BUILD STEP` (override a constraint), an artifact build only. v2 selects steps (`StepSelection`, a job's `steps`); here the result is marked and kept apart. `value` is the step.",
+      "properties": {
+        "way": {"const": "without"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}},
+          "required": ["id"]
+        },
+        "value": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+      },
+      "required": ["value"]
+    },
+    {
+      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit.",
+      "properties": {
+        "way": {"const": "recipe"},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}},
+          "required": ["id"]
+        }
+      }
+    },
+    {
+      "description": "`tree remove PLACE` (rewrite a record): a task's place on the builder's host, or a repository's main tree there, named by its key as `tree list` prints it and as the bridge's way names it (override.bridge, `tree-remove`): a task's `<host>=<repo>=<issue>` or a main tree's `<host>=<repo>`. A place is removed whole or not at all (cmd.tree.remove), so no key of a test, debug or gate tree is taken, and a tree is named by its task, so no head names it. The builder on `host` runs `hgl-ai tree remove` with the key and `--salvage` and answers what **tree** says: done, with tree's result as the record's `after`, which says where work that was not on the forge was saved; refused where a turn, a build or a test run has a tree of the place (`in-use`) and where the place is not there (`gone`). It is refused too where the key's host is not `host`, or `host` is not the builder's. v1 named one tree by its parts and a head, from v2's `ChangeSlot` (`repo`, and `change` as `pr/<n>` or `head/<sha>`).",
+      "properties": {
+        "way": {
+          "const": "tree-remove"
+        },
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The place's key: a task's, or a main tree's.",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18})?$"
+            },
+            "host": {
+              "description": "The host whose builder runs tree: the key's host.",
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+            }
+          },
+          "required": [
+            "id",
+            "host"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ]
+    },
+    {
+      "description": "`skip MESSAGE`, `unskip MESSAGE`: every service's, which the kit serves. The item is the message's envelope id.",
+      "properties": {
+        "way": {"enum": ["skip", "unskip"]},
+        "item": {
+          "type": "object",
+          "properties": {"id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}},
+          "required": ["id"]
+        }
+      }
+    }
+  ]
+}

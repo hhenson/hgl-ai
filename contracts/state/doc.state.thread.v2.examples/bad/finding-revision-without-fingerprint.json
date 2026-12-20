@@ -1,0 +1,60 @@
+{
+  "repo": "demo",
+  "issue": 17,
+  "issue_text": {
+    "author": "alex",
+    "title": "Preserve trailing newlines",
+    "body": "Keep all trailing newlines.",
+    "at": "2026-12-19T09:10:00Z",
+    "revision": {
+      "updated_at": "2026-12-19T09:10:00Z",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "comments": [
+    {
+      "id": 501,
+      "author": "sam",
+      "at": "2026-12-19T09:20:00Z",
+      "body": "Does this cover CRLF?"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 45,
+      "pr": 18,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "author": "sam",
+      "at": "2026-12-19T10:00:00Z",
+      "verdict": "changes-requested",
+      "body": "Please add a regression test.",
+      "findings": [
+        {
+          "id": 502,
+          "thread": "502",
+          "path": "src/lines.rs",
+          "line": 42,
+          "author": "sam",
+          "at": "2026-12-19T10:01:00Z",
+          "body": "Check CRLF here."
+        },
+        {
+          "id": 503,
+          "thread": "502",
+          "path": "src/lines.rs",
+          "line": 42,
+          "author": "alex",
+          "at": "2026-12-19T10:03:00Z",
+          "body": "Added tests for both line endings.",
+          "revision": {
+            "updated_at": "2026-12-19T10:03:00Z"
+          }
+        }
+      ]
+    }
+  ],
+  "folded": {
+    "place": 107,
+    "id": "comment-503-edit"
+  }
+}

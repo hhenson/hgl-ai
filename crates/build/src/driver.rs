@@ -97,6 +97,20 @@ pub struct Options {
 }
 
 impl Options {
+    fn unbased_iteration(&self, ws: &Workspace) -> bool {
+        !self.gate
+            && !self.gate_rerun
+            && self.only.is_none()
+            && ws.base_sha.is_none()
+            && matches!(
+                self.trigger,
+                Trigger::PullRequest {
+                    base: None,
+                    full: false
+                }
+            )
+    }
+
     fn tracks_profiles(&self) -> bool {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
@@ -789,7 +803,7 @@ pub(crate) fn drive_started<const WIDTH: usize>(
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
-    let planned = selection::plan_release(
+    let mut planned = selection::plan_release(
         exec,
         ws,
         plan,
@@ -797,6 +811,17 @@ pub(crate) fn drive_started<const WIDTH: usize>(
         recipe.named_patterns().as_deref(),
         recipe.release.as_ref().map(|r| r.globs()).as_deref(),
     );
+    // Only the driver knows that base resolution is complete. A worktree or
+    // other unbased iteration cannot compare. Explicit checks and verdicts
+    // still run the guard so a missing or invalid base fails the build.
+    if opts.unbased_iteration(ws) {
+        for (step, plan) in &mut planned {
+            if step.requires_base() && !plan.is_skipped() {
+                plan.selection = None;
+                plan.trigger_skip = Some(hgl_ai_proto::build::TriggerSkip::TriggerMismatch);
+            }
+        }
+    }
     // A gate step always runs its whole suite (hgl-ai#1698).
     let changed = if opts.gate || opts.gate_rerun {
         BTreeMap::new()

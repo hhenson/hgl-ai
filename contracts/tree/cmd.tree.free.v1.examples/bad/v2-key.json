@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "key": "host-a.seat-r.demo-40-review",
+    "user": {
+      "kind": "build",
+      "build": "20261219-090500-ab12cd"
+    }
+  },
+  "result": {
+    "error": "tree free requires a v3 tree key",
+    "code": "bad-request"
+  }
+}
