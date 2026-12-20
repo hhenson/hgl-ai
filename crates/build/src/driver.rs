@@ -97,6 +97,20 @@ pub struct Options {
 }
 
 impl Options {
+    fn unbased_iteration(&self, ws: &Workspace) -> bool {
+        !self.gate
+            && !self.gate_rerun
+            && self.only.is_none()
+            && ws.base_sha.is_none()
+            && matches!(
+                self.trigger,
+                Trigger::PullRequest {
+                    base: None,
+                    full: false
+                }
+            )
+    }
+
     fn tracks_profiles(&self) -> bool {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
@@ -770,18 +784,7 @@ fn drive_at_width<const WIDTH: usize>(
     // Only the driver knows that base resolution is complete. A worktree or
     // other unbased iteration cannot compare. Explicit checks and verdicts
     // still run the guard so a missing or invalid base fails the build.
-    if !opts.gate
-        && !opts.gate_rerun
-        && opts.only.is_none()
-        && ws.base_sha.is_none()
-        && matches!(
-            opts.trigger,
-            Trigger::PullRequest {
-                base: None,
-                full: false
-            }
-        )
-    {
+    if opts.unbased_iteration(ws) {
         for (step, plan) in &mut planned {
             if step.requires_base() && !plan.is_skipped() {
                 plan.selection = None;

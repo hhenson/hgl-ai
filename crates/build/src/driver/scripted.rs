@@ -586,7 +586,12 @@ fn only_implicit_iteration_skips_a_comparison_without_a_base() {
         base: None,
         full: false,
     };
-    assert_eq!(run(&build), [Skipped, Pass]);
+    let iteration = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&iteration), [Skipped, Pass]);
+    assert_eq!(
+        iteration.steps[0].reason.as_deref(),
+        Some("iteration build has no comparison base")
+    );
     build.opts.gate = true;
     assert_eq!(run(&build), [Pass, Pass]);
     build.opts.gate = false;
