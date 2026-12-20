@@ -95,6 +95,10 @@ cap)
     shift
     code=0
     "$@" || code=$?
+    if [ -f cap-reply ]; then
+        cat cap-reply >&2
+        exit "$code"
+    fi
     if [ -f supervisor-error ]; then
         echo "cap supervisor failed" >&2
         exit 1
@@ -354,14 +358,19 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
 fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
     let f = Fixture::new();
     f.run.answer("cannot-start.json").unwrap();
-    let r = f.turn(&assign());
+    let start = f.head();
+    let j = assign();
+    let r = f.turn(&j);
     assert_eq!(
         r["failure"]["ending"],
         json!({"kind":"start-failed","why":"no such program"}),
         "{r}"
     );
     assert_eq!(r["outcome"], "failed", "{r}");
-    assert_no_provider(&r);
+    // The fixture edited the tree before reporting that the model could not start.
+    assert_writer(&r, &j, &start);
+    assert!(find(&r, "evt.roles.run").is_none());
+    assert!(r.get("run").is_none());
     f.pushed(&r);
     assert_eq!(f.run.runs().len(), 1);
     assert!(r["handoff"].get("model").is_none());
@@ -374,6 +383,12 @@ fn assert_no_provider(r: &Value) {
     assert!(r.get("run").is_none());
     assert_eq!(r["record"]["can_write"], false);
     assert_eq!(r["record"]["family"], Value::Null);
+}
+
+fn assert_writer(r: &Value, j: &Value, start: &str) {
+    assert_eq!(r["record"]["can_write"], true);
+    assert_eq!(r["record"]["family"], j["binding"]["family"]);
+    assert_eq!(r["record"]["start_head"], start);
 }
 
 #[test]
@@ -1054,9 +1069,7 @@ fn a_crash_before_any_valid_line_keeps_the_writer_without_usage_or_proof() {
         f.pushed(&r);
         assert_ne!(f.head(), start);
         assert_eq!(r["failure"]["ending"]["kind"], "crashed");
-        assert_eq!(r["record"]["can_write"], true);
-        assert_eq!(r["record"]["family"], j["binding"]["family"]);
-        assert_eq!(r["record"]["start_head"], start);
+        assert_writer(&r, &j, &start);
         assert!(find(&r, "evt.roles.run").is_none());
         assert!(r.get("run").is_none());
     }
@@ -1083,11 +1096,173 @@ fn assert_cap_crash_keeps_writer(marker: &str, why: &str) {
     assert_ne!(f.head(), start);
     assert_eq!(r["failure"]["ending"]["kind"], "crashed");
     assert_eq!(r["failure"]["why"], why);
-    assert_eq!(r["record"]["can_write"], true);
-    assert_eq!(r["record"]["family"], j["binding"]["family"]);
-    assert_eq!(r["record"]["start_head"], start);
+    assert_writer(&r, &j, &start);
     assert!(find(&r, "evt.roles.run").is_none());
     assert!(r.get("run").is_none());
+}
+
+fn cap_without_start(code: i32, time_limit: bool) -> String {
+    json!({"cap":"result","started":false,"status":code,"command_status":code,
+        "memory_limit":false,"time_limit":time_limit,"stopped":false})
+    .to_string()
+}
+
+#[test]
+fn edits_identify_the_writer_even_when_cap_denies_a_start() {
+    for (reply, finish, ending) in [
+        (cap_without_start(1, false), "exit 1", "start-failed"),
+        (cap_without_start(143, true), "exit 143", "limit"),
+        (
+            cap_without_start(1, false),
+            r#"exec run/program "$@""#,
+            "crashed",
+        ),
+        ("command not found".into(), "exit 127", "start-failed"),
+    ] {
+        let f = Fixture::new();
+        f.run.answer("cannot-start.json").unwrap();
+        f.adaptor(finish);
+        fs::write(f.root.join("cap-reply"), reply).unwrap();
+        let start = f.head();
+        let j = assign();
+        let r = f.turn(&j);
+        f.pushed(&r);
+        assert_eq!(r["round_end"]["commits"], json!([f.head()]));
+        assert_eq!(
+            f.git.run(&f.forge, ["show", "q12-fix:file"]).unwrap(),
+            "change\n"
+        );
+        assert_writer(&r, &j, &start);
+        assert_eq!(r["failure"]["ending"]["kind"], ending);
+        assert!(find(&r, "evt.roles.run").is_none());
+        assert!(r.get("run").is_none());
+    }
+}
+
+#[test]
+fn a_first_turn_rewind_keeps_the_writer_on_start_failure() {
+    let f = Fixture::new();
+    let parent = f.head();
+    f.git
+        .run(&f.src, ["commit", "-q", "--allow-empty", "-m", "tip"])
+        .unwrap();
+    let start = f.head();
+    f.adaptor(
+        r#"git -C "$9" add file
+git -C "$9" reset -q --hard HEAD^
+exec run/program "$@""#,
+    );
+    f.run.answer("cannot-start.json").unwrap();
+    let j = assign();
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_eq!(r["record"]["end_head"], parent);
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
+fn a_failed_rev_list_after_commit_keeps_the_writer_on_start_failure() {
+    let f = Fixture::new();
+    let start = f.head();
+    // Fixture::command prepends the fixture bin directory to PATH.
+    script(
+        &f.root.join("bin/git"),
+        r#"if [ "$1" = rev-list ]; then echo "cannot list commits" >&2; exit 1; fi
+PATH=${PATH#*:}
+exec git "$@""#,
+    );
+    f.run.answer("cannot-start.json").unwrap();
+    let j = assign();
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_ne!(f.head(), start);
+    assert_eq!(r["record"]["end_head"], f.head());
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert!(
+        r["round_end"]["refusal"]
+            .as_str()
+            .unwrap()
+            .contains("cannot list commits")
+    );
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
+fn an_owed_commit_keeps_the_writer_even_on_start_failure() {
+    let f = Fixture::new();
+    f.adaptor(r#"touch "$9/reject.rej"; exit 127"#);
+    fs::write(f.root.join("cap-reply"), "command not found").unwrap();
+    let start = f.head();
+    let j = assign();
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert!(r["record"].get("end_head").is_none());
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
+fn an_owed_push_at_the_start_head_keeps_the_writer_on_start_failure() {
+    let f = Fixture::new();
+    fs::write(f.root.join("not-started"), "").unwrap();
+    script(&f.forge.join("hooks/pre-receive"), "exit 1");
+    let start = f.head();
+    let j = assign();
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_eq!(r["record"]["end_head"], start);
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert_eq!(r["round_end"]["pushed"], false);
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
+fn cap_denying_a_start_beside_provider_output_keeps_usage_without_proof() {
+    let f = Fixture::new();
+    f.adaptor(
+        r#"echo '{"line":"usage","input_tokens":8}'
+echo '{"line":"result","session_id":"s","result_ok":false,"ended":{"kind":"exited","status":1}}'
+exit 1"#,
+    );
+    fs::write(f.root.join("cap-reply"), cap_without_start(1, false)).unwrap();
+    let start = f.head();
+    let j = assign();
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+    assert_eq!(
+        find(&r, "evt.roles.run").unwrap()["body"]["input_tokens"],
+        8
+    );
+    assert!(r.get("run").is_none());
+    assert_writer(&r, &j, &start);
+    f.pushed(&r);
+}
+
+#[test]
+fn cap_denying_a_start_keeps_positive_usage_from_the_result_alone() {
+    for (key, count) in [
+        ("input_tokens", 8),
+        ("output_tokens", 3),
+        ("input_tokens", 0),
+    ] {
+        let f = Fixture::new();
+        let result = json!({"line":"result","result_ok":false,(key):count,
+            "ended":{"kind":"spawn-failed","why":"waiting failed"}});
+        f.adaptor(&format!("echo '{result}'\nexit 1"));
+        fs::write(f.root.join("cap-reply"), cap_without_start(1, false)).unwrap();
+        let r = f.turn(&assign());
+        assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+        assert!(r.get("run").is_none());
+        assert_eq!(
+            find(&r, "evt.roles.run").map(|event| &event["body"][key]),
+            (count > 0).then_some(&result[key])
+        );
+    }
 }
 
 #[test]
@@ -1128,6 +1303,23 @@ exit 1"#;
         assert!(find(&r, "req.builder.run").is_none());
         f.pushed(&r);
     }
+}
+
+#[test]
+fn a_positive_result_at_nonzero_exit_needs_the_whole_prompt() {
+    let f = Fixture::new();
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+echo '{"line":"result","session_id":"s","result_ok":true,"ended":{"kind":"exited","status":42}}'
+exit 1"#,
+    );
+    let mut j = assign();
+    j["thread"]["text"]["issue"]["body"] = json!("x".repeat(512 * 1024));
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["exit"], 42);
+    assert!(r.get("run").is_none());
+    f.pushed(&r);
 }
 
 #[test]

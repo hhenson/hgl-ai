@@ -133,6 +133,7 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
 #[derive(Default)]
 pub struct Run {
     cap_spawned: bool,
+    adaptor_output: bool,
     pub launched: bool,
     pub result: Value,
     pub capture: Option<crate::record::Capture>,
@@ -202,12 +203,14 @@ impl Run {
     fn observe(&mut self, line: Value) -> Result<()> {
         ensure!(self.result.is_null(), "line after adaptor result");
         check_line(&line)?;
-        self.launched = line["line"] != "result" || line["ended"]["kind"] == "exited";
+        self.launched |= line["line"] != "result" || line["ended"]["kind"] == "exited";
         if let Some(id) = line["session_id"].as_str().filter(|s| !s.is_empty()) {
             self.session = Some(id.into());
         }
         for key in ["input_tokens", "output_tokens"] {
             if let Some(n) = line[key].as_u64() {
+                // A failed start result can be the only evidence of provider usage.
+                self.launched |= n > 0;
                 self.usage[key] = json!(n);
             }
         }
@@ -217,6 +220,7 @@ impl Run {
         Ok(())
     }
     fn seat_line(&mut self, bytes: Option<&[u8]>) -> Result<()> {
+        self.adaptor_output = true;
         let bytes = bytes.context("oversized adaptor line")?;
         self.observe(serde_json::from_slice(bytes).context("invalid adaptor JSON")?)
     }
@@ -254,40 +258,42 @@ impl Run {
         diagnostic: Option<String>,
     ) -> Result<i32> {
         let code = status.context("cap killed")?;
-        // Cap itself can fail while supervising an already running command.
-        // Exit 1 alone cannot rule out writes, even with empty stdout.
-        if cap.is_null() && code == 1 {
-            bail!(
+        if cap.is_null() {
+            // Exit 1 can be a supervisor failure after the command started.
+            ensure!(
+                matches!(code, 2 | 126 | 127),
                 "{}",
                 diagnostic
                     .as_deref()
                     .unwrap_or("cap failed without a result")
             );
-        }
-        if (cap.is_null() && matches!(code, 2 | 126 | 127))
-            || (cap["status"] == code && cap["started"] == false)
-        {
-            self.launched = false;
-            let why = diagnostic
-                .unwrap_or_else(|| format!("cap did not start the command (exit {code})"));
-            self.ending = Some(json!({"kind":"start-failed","why":why}));
-            bail!("{why}");
-        }
-        ensure!(cap["status"] == code, "missing or mismatched cap status");
-        for limit in ["memory", "time"] {
-            if cap[format!("{limit}_limit")] == true {
-                self.ending = Some(json!({"kind":"limit","limit":limit}));
-                bail!("{limit} limit reached");
+        } else {
+            ensure!(cap["status"] == code, "missing or mismatched cap status");
+            for limit in ["memory", "time"] {
+                if cap[format!("{limit}_limit")] == true {
+                    self.ending = Some(json!({"kind":"limit","limit":limit}));
+                    bail!("{limit} limit reached");
+                }
+            }
+            ensure!(
+                cap["stopped"] == false
+                    && cap["command_status"] == code
+                    && cap["memory_limit"] == false
+                    && cap["time_limit"] == false,
+                "cap stopped or inconsistent"
+            );
+            if cap["started"] != false {
+                return Ok(code);
             }
         }
         ensure!(
-            cap["stopped"] == false
-                && cap["command_status"] == code
-                && cap["memory_limit"] == false
-                && cap["time_limit"] == false,
-            "cap stopped or inconsistent"
+            code != 0 && !self.adaptor_output,
+            "cap start failure contradicts exit or adaptor output"
         );
-        Ok(code)
+        let why =
+            diagnostic.unwrap_or_else(|| format!("cap did not start the command (exit {code})"));
+        self.ending = Some(json!({"kind":"start-failed","why":why}));
+        bail!("{why}");
     }
     fn validate_adaptor(&mut self, code: i32) -> Result<()> {
         let r = &self.result;
@@ -475,15 +481,14 @@ pub async fn launch(
         run.ending = Some(json!({"kind":"controller-ended","reason":reason}));
         bail!("controller ended: {reason}");
     }
-    // Only a valid cap stream can establish that the writer never started.
+    // Reject duplicate cap results before interpreting a single one.
     cap?;
     // A hard limit can truncate the adaptor stream.
     let code = run.complete_cap(status?.code(), cap_result, diagnostic)?;
     seat?;
     run.validate_adaptor(code)?;
-    // A validated failure can arrive before the adaptor reads the prompt.
-    // Only a successful turn needs proof that the whole prompt was sent.
-    if code == 0 {
+    // A model can give a result and then exit unsuccessfully.
+    if run.result["result_ok"] == true {
         written?;
     }
     // Keep the validated session even if the model reported failure.
@@ -530,6 +535,30 @@ mod tests {
                     .await
                     .is_err()
             );
+        }
+    }
+    #[test]
+    fn hard_limits_take_precedence_over_a_reported_non_start() {
+        for (limit, code) in [("memory", 137), ("time", 143)] {
+            let mut run = Run::default();
+            let cap = json!({"started":false,"status":code,"command_status":code,
+                "memory_limit":limit=="memory","time_limit":limit=="time","stopped":false});
+            run.complete_cap(Some(code), cap, None).unwrap_err();
+            assert_eq!(run.ending.unwrap(), json!({"kind":"limit","limit":limit}));
+        }
+    }
+    #[test]
+    fn contradictory_non_starts_are_crashes() {
+        for (code, command, stopped) in [(0, 0, false), (143, 143, true), (1, 2, false)] {
+            let mut run = Run {
+                cap_spawned: true,
+                ..Run::default()
+            };
+            let cap = json!({"started":false,"status":code,"command_status":command,
+                "memory_limit":false,"time_limit":false,"stopped":stopped});
+            let err = run.complete_cap(Some(code), cap, None).unwrap_err();
+            run.failed(err);
+            assert_eq!(run.ending.unwrap()["kind"], "crashed");
         }
     }
     #[test]

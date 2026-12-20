@@ -344,6 +344,9 @@ async fn execute(
     let (end, committed) = ck.round_end(&start, Until::Push);
     draft.round_end(&end, committed);
     let head = end["head"].as_str().unwrap();
+    // A rewind or a failed rev-list can leave an empty commit list despite
+    // a changed head. Only a completed round at the same head needs launch evidence.
+    let can_write = end["pushed"] != true || head != start || run.can_write();
     if end["pushed"] == true && result.get("owed_end").is_some() {
         // work_turn_end requires the pushed commit to hold the earlier debt.
         let previous = result["owed_end"].as_object_mut().unwrap();
@@ -357,7 +360,6 @@ async fn execute(
     if run.launched {
         events.messages.push(record::usage(j, &run));
     }
-    let can_write = run.can_write();
     if let Some(why) = &run.error {
         fail(j, &mut result, why, run.ending.take());
     } else if run.quota {
