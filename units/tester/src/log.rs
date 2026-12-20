@@ -54,7 +54,7 @@ pub fn saved_redacted(
     let parent = dir.parent().ok_or("no log parent")?;
     let root = open_dir(parent).map_err(|e| e.to_string())?;
     let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
-    let summary = read_status(&dir)
+    let summary = read_status(&dir, step)
         .map_err(|e| e.to_string())?
         .filter(|s| s.id == id && s.host == host)
         .ok_or("log unavailable")?;
@@ -67,7 +67,7 @@ fn read_saved(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
-    let s = read_status(dir)
+    let s = read_status(dir, step)
         .ok()
         .flatten()
         .filter(|s| s.id == id && s.host == host)?;
@@ -261,13 +261,65 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
     }
 }
 
-fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
+fn read_index(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Option<Summary>> {
+    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::LOG_INDEX)))? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut input = BufReader::new(file.take(meta.len()));
+    let mut line = Vec::new();
+    input
+        .by_ref()
+        .take(MAX_STATUS + 1)
+        .read_until(b'\n', &mut line)?;
+    if line.len() as u64 > MAX_STATUS || !line.ends_with(b"\n") {
+        return Ok(None);
+    }
+    let mut summary: Summary = serde_json::from_slice(&line)?;
+    if let Some(path) = requested.filter(|s| s.starts_with("artifacts/")) {
+        // Restore only the requested entry. read_in still checks the step
+        // and attempt prefix and walks every component without following links.
+        loop {
+            line.clear();
+            if input.by_ref().take(8192).read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if !line.ends_with(b"\n") {
+                return Ok(None);
+            }
+            let (i, earlier, name): (usize, bool, String) = serde_json::from_slice(&line)?;
+            if name == path {
+                let Some(row) = summary.steps.get_mut(i) else {
+                    return Ok(None);
+                };
+                if earlier {
+                    let Some(first) = &mut row.first_attempt else {
+                        return Ok(None);
+                    };
+                    first.artifacts.push(name);
+                } else {
+                    row.artifacts.push(name);
+                }
+                break;
+            }
+        }
+    }
+    Ok(Some(summary))
+}
+
+fn read_status(dir: &std::fs::File, requested: Option<&str>) -> io::Result<Option<Summary>> {
     let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
         return Ok(None);
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > MAX_STATUS {
+    if !meta.is_file() {
         return Ok(None);
+    }
+    if meta.len() > MAX_STATUS {
+        return read_index(dir, requested);
     }
     let mut data = Vec::new();
     file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
@@ -330,6 +382,36 @@ mod tests {
             "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn oversized_inventory_keeps_log_and_report_ranges_readable() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("id");
+        let mut s = summary();
+        let mut row = StepSummary::new("suite", StepStatus::Fail);
+        row.log = Some("suite.log".into());
+        row.artifacts = (1..=1000)
+            .flat_map(|n| (0..39).map(move |i| format!("artifacts/suite/{n}/0/{i:080}.xml")))
+            .collect();
+        let report = row.artifacts.last().unwrap().clone();
+        s.steps.push(row);
+        std::fs::create_dir_all(dir.join(&report).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(&report), b"test report").unwrap();
+        std::fs::write(dir.join("suite.log"), b"test output").unwrap();
+        std::fs::write(dir.join("artifacts/suite/other"), b"not in inventory").unwrap();
+        crate::store::write_final(&dir, &s).unwrap();
+        assert!(
+            dir.join(crate::store::STATUS_FILE)
+                .metadata()
+                .unwrap()
+                .len()
+                > MAX_STATUS
+        );
+        let excerpt = |step: &str| saved_redacted(&dir, "id", "host", Some(step), Some("5-11"));
+        assert_eq!(excerpt("suite").unwrap(), b"output");
+        assert_eq!(excerpt(&report).unwrap(), b"report");
+        assert!(excerpt("artifacts/suite/other").is_err());
     }
 
     #[test]
@@ -452,11 +534,11 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::write(&other, serde_json::to_vec(&summary()).unwrap()).unwrap();
         std::os::unix::fs::symlink(&other, &status).unwrap();
-        assert!(read_status(&fd).is_err());
+        assert!(read_status(&fd, None).is_err());
         std::fs::remove_file(&status).unwrap();
         std::fs::write(&status, vec![b' '; MAX_STATUS as usize + 1]).unwrap();
-        assert!(read_status(&fd).unwrap().is_none());
+        assert!(read_status(&fd, None).unwrap().is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
-        assert!(read_status(&fd).unwrap().is_some());
+        assert!(read_status(&fd, None).unwrap().is_some());
     }
 }

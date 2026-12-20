@@ -13,6 +13,7 @@ pub fn receipt_body(s: &Summary) -> String {
 }
 pub const STATUS_FILE: &str = "status.json";
 pub const SUMMARY_FILE: &str = "summary.json";
+pub(crate) const LOG_INDEX: &str = "log-index.jsonl";
 fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
@@ -25,12 +26,49 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `<log_dir>/status.json`, rewritten as the run goes.
 pub fn write_status(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
     let v = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
-    write_atomic(&log_dir.join(STATUS_FILE), &v)
+    publish_status(log_dir, s, &v)
+}
+
+fn publish_status(dir: &Path, s: &Summary, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if bytes.len() as u64 > crate::log::MAX_STATUS {
+        // Publish a small header followed by individually readable inventory
+        // entries. The complete status remains available for local consumers.
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut out = std::io::BufWriter::new(&mut tmp);
+        let mut header = s.clone();
+        header.errors.clear();
+        header.warnings.clear();
+        header.tests.failures.clear();
+        for row in &mut header.steps {
+            row.artifacts.clear();
+            if let Some(first) = &mut row.first_attempt {
+                first.artifacts.clear();
+            }
+        }
+        serde_json::to_writer(&mut out, &header)?;
+        writeln!(out)?;
+        for (i, row) in s.steps.iter().enumerate() {
+            let first = row.first_attempt.iter().flat_map(|a| &a.artifacts);
+            for (earlier, path) in first
+                .map(|p| (true, p))
+                .chain(row.artifacts.iter().map(|p| (false, p)))
+            {
+                serde_json::to_writer(&mut out, &(i, earlier, path))?;
+                writeln!(out)?;
+            }
+        }
+        out.flush()?;
+        drop(out);
+        tmp.persist(dir.join(LOG_INDEX))?;
+    }
+    write_atomic(&dir.join(STATUS_FILE), bytes)
 }
 
 /// `<log_dir>/summary.json` and the final `status.json`.
 pub fn write_final(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
-    write_final_files(log_dir, s)
+    write_final_files(log_dir, s, s)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -43,6 +81,7 @@ struct BuilderResult<S> {
 pub fn write_builder_final(dir: &Path, s: &Summary, seq: u64) -> std::io::Result<()> {
     write_final_files(
         dir,
+        s,
         &BuilderResult {
             summary: s,
             delivery: Some(seq),
@@ -67,10 +106,14 @@ pub(crate) fn saved_builder_generation(dir: &Path, id: &str) -> Option<(Summary,
         .then_some((saved.summary, saved.delivery))
 }
 
-fn write_final_files(log_dir: &Path, result: &impl serde::Serialize) -> std::io::Result<()> {
+fn write_final_files(
+    log_dir: &Path,
+    s: &Summary,
+    result: &impl serde::Serialize,
+) -> std::io::Result<()> {
     let v = serde_json::to_vec_pretty(result).map_err(std::io::Error::other)?;
     write_atomic(&log_dir.join(SUMMARY_FILE), &v)?;
-    write_atomic(&log_dir.join(STATUS_FILE), &v)
+    publish_status(log_dir, s, &v)
 }
 
 pub fn read_status(log_dir: &Path) -> Option<Summary> {

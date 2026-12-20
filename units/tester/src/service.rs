@@ -201,6 +201,8 @@ use crate::{
 mod admission;
 mod progress;
 mod publish;
+#[cfg(all(test, feature = "integration"))]
+mod recovery_tests;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 #[derive(Clone)]
@@ -483,12 +485,21 @@ impl Worker {
         if !pending(&r) {
             return self.complete(h, &r).await;
         }
-        let cancelled = self
-            .active
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|(c, _)| c.is_cancelled());
+        // Order a pending outcome against the coordinator's tombstone.
+        // A restarted or retrying run may no longer have a cancellation hook.
+        let (guard, was_closed) = if let Some(t) = task(&r) {
+            let guard = self.intake.lock().await;
+            (Some(guard), h.doc_get(&closed(&t)).await?.is_some())
+        } else {
+            (None, false)
+        };
+        let cancelled = was_closed
+            || self
+                .active
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|(c, _)| c.is_cancelled());
         let ended = anyhow::anyhow!("ended");
         let result = if cancelled {
             if let Ok(summary) = result {
@@ -550,6 +561,7 @@ impl Worker {
         r["ended_at"] = utc_stamp(h.clock().now()).into();
         fit_result(&mut r)?;
         h.doc_update(&d.name, r.clone(), d.revision).await?;
+        drop(guard);
         self.complete(h, &r).await
     }
 

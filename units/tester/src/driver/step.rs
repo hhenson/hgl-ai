@@ -445,6 +445,13 @@ impl StepContext<'_> {
         {
             st.status = StepStatus::Fail;
             st.reason = Some("test report contains failures".into());
+        } else if st.status == StepStatus::Pass
+            && (r.output_incomplete || bytes.len() as u64 != st.log_bytes)
+        {
+            // Exit zero alone cannot clear an earlier failure or judge a
+            // repetition when the parser only saw a prefix of its output.
+            st.status = StepStatus::NotRun;
+            st.reason = Some("incomplete test output for verdict".into());
         }
         if self.opts.only.is_some() && parsed.tests.is_empty() && parsed.unnamed == (0, 0, 0) {
             match st.status {
@@ -458,5 +465,81 @@ impl StepContext<'_> {
             parsed,
             unreachable: false,
         }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn zero_exit_packed_failure_after_the_last_retained_byte_cannot_pass() {
+    use crate::exec::{launch::Launcher, local::Local};
+    use std::os::unix::fs::PermissionsExt;
+    let recipe =
+        Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='cargo'")
+            .unwrap();
+    let step = &recipe.steps[0];
+    for (times, first) in [(1, "FAILED"), (2, "ok")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = |name: &str| {
+            let p = root.join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            p.display().to_string()
+        };
+        let ws = Workspace {
+            src: path("pack"),
+            build: path("out"),
+            tmp: path("scratch"),
+        };
+        path("pack/tests");
+        let program = root.join("pack/tests/check");
+        std::fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+if test -e ran; then
+  echo 'test x ... FAILED'
+  touch twice
+else
+  echo 'test x ... {first}'
+  touch ran
+fi
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exec = Local {
+            launcher: Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit),
+            input_root: root.clone(),
+            inputs: Default::default(),
+            sdk: Default::default(),
+        };
+        let opts = Options {
+            release: true,
+            times,
+            log_dir: root,
+            ..Default::default()
+        };
+        let cancel = Cancel::default();
+        let ctx = StepContext {
+            started: Instant::now(),
+            exec: &exec,
+            ws: &ws,
+            opts: &opts,
+            recipe: &recipe,
+            build_stop: &cancel,
+            build_env: vec![],
+            scratch_root: exec.prepare_step_dirs(&ws, &[0]).unwrap(),
+        };
+        let mut spec = ctx.prepare(0, step).unwrap();
+        // Spend the entire budget on the first complete line.
+        spec.log_budget = format!("test x ... {first}\n").len() as u64;
+        let initial = StepSummary::new("suite", StepStatus::Running);
+        let result = ctx.execute(step, spec, initial, &cancel, || {}).summary;
+        assert!(opts.log_dir.join("pack/twice").exists(), "{result:?}");
+        assert_eq!(result.exit, Some(0));
+        assert_eq!(result.status, StepStatus::NotRun);
+        assert!(!result.flaky);
+        assert_eq!(result.first_attempt.is_some(), times == 1);
     }
 }

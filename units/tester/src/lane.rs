@@ -239,7 +239,11 @@ impl Lane {
         fs::create_dir(&dir)?;
         let index = self.cfg.root.join("index");
         fs::create_dir_all(&index)?;
-        fs::write(index.join(id), serde_json::to_vec(&dir)?)?;
+        // A recovering owner must see either a complete directory name or
+        // no index. The claim already exists before this publication.
+        let mut tmp = tempfile::NamedTempFile::new_in(&index)?;
+        serde_json::to_writer(&mut tmp, &dir)?;
+        tmp.persist(index.join(id))?;
         Ok(dir)
     }
     fn indexed(&self, id: &str) -> Result<Option<PathBuf>> {
@@ -248,7 +252,11 @@ impl Lane {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        let dir: PathBuf = serde_json::from_slice(&bytes)?;
+        let dir: PathBuf = match serde_json::from_slice(&bytes) {
+            // Older owners created the destination before writing the path.
+            Err(e) if e.is_eof() => return Ok(None),
+            other => other?,
+        };
         ensure!(
             dir.file_name() == Some(id.as_ref()),
             "invalid run directory"

@@ -23,14 +23,17 @@ result. The admission document points at the run that did the work.
 Fresh marks that run replaced before dispatching its successor.
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
-sends and ends interrupted work as not run. Recovery waits for cap's
+sends and ends interrupted work as not run. A recorded task closure
+also ends pending runs during recovery or publication retry. Recovery waits for cap's
 private result or the gate's proof that it never received permission
 to start. Missing or ambiguous evidence keeps the claim and blocks startup.
 
 Inside cap, the tester starts each packed program and records its exit
 separately from launch errors. A suite shares 64 MiB of log space across
-attempts. The host keeps the full report inventory. Shared diagnostics
-identify individual reports by attempt, artifact pattern and filename.
+attempts. When output is lost, an otherwise passing attempt is inconclusive.
+The host keeps the full report inventory and streams individual entries
+from a separate index when status exceeds 4 MiB. Shared diagnostics identify
+reports by attempt, artifact pattern and filename.
 
 ## Running
 

@@ -171,6 +171,8 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
+    /// The supervisor could not retain the complete parser input.
+    pub output_incomplete: bool,
     /// The connection dropped or step supervision failed. The lane must recover.
     pub unreachable: bool,
     /// It could not start.

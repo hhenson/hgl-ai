@@ -160,6 +160,42 @@ fn repeated_logs_share_one_suite_budget_and_contiguous_offsets() {
 }
 
 #[test]
+fn missing_parser_input_cannot_clear_a_failure_or_pass_a_repetition() {
+    for times in [1, 2] {
+        let mut build = Build::from_recipe(
+            Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='suite'\nparser='cargo'")
+                .unwrap(),
+        );
+        build.opts.times = times;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let line = if times == 1 {
+                    "test a ... FAILED\n"
+                } else {
+                    "test a ... ok\n"
+                };
+                std::fs::write(log, line).unwrap();
+                pass()
+            } else {
+                // The process printed a failure, but the suite budget was spent.
+                std::fs::write(log, []).unwrap();
+                StepRun {
+                    output_incomplete: true,
+                    ..pass()
+                }
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(calls.into_inner(), 2);
+        assert_eq!(s.status, BuildStatus::NotRun);
+        assert!(!s.steps[0].flaky);
+        assert_eq!(s.steps[0].first_attempt.is_some(), times == 1);
+    }
+}
+
+#[test]
 fn unpinned_progress_carries_the_invocation_timeout() {
     let mut build = Build::new(&[("test", &[])]);
     build.recipe.steps[0].time = Some("2h".into());
