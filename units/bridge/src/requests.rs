@@ -144,6 +144,10 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
         .filter(|s| kit::hub::is_seat(s))
         .context("invalid seat")?;
     if let Some(id) = reference["event"].as_str() {
+        ensure!(
+            reference["protocol"] == events::REPLAY_PROTOCOL,
+            "event replay protocol unavailable"
+        );
         let owner = reference["owner"].as_str().context("missing owner")?;
         let revision = if reference["prepare"] == true {
             None
@@ -155,7 +159,7 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
             ))
         };
         let refused = events::Event::at_sender(bus, seat, owner, id, revision, Some(until)).await?;
-        return Ok(json!({"event":id,"refused":refused}));
+        return Ok(json!({"event":id,"protocol":events::REPLAY_PROTOCOL,"refused":refused}));
     }
     let key = format!("{}{seat}", dispatch::CONTROL);
     let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;

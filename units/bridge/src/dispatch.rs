@@ -44,9 +44,8 @@ impl Bridge {
                 value: Value::Null,
                 writing: None,
             };
-            // Rewriting an unchanged outbox renews the lease even when
-            // its sender is offline. A retry with only events left can
-            // use this revision directly. Replay and release are guarded.
+            // A retry with only events left can use this revision directly.
+            // Retirement, replay and release all compare the seat revision.
             let only_events = old.value.get("turn").is_none()
                 && !old.value["turns"]
                     .as_array()
@@ -83,7 +82,8 @@ impl Bridge {
 
     // A retired seat has no inbox and may never have another holder.
     // Keep the lock through replay without making other seats wait for
-    // a remote sender. A successor can take over when the lease expires.
+    // a remote sender. Mark that the inbox is gone before retrying events
+    // so a successor can take over even while replay advances the revision.
     pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
         let mut doc = self.bus.record(&record).await?;
         let events = events::pending(&doc.value)?;
@@ -94,6 +94,18 @@ impl Bridge {
                 self.state.retiring_docs.push(doc.name.clone());
             }
             return Ok(());
+        }
+        if doc.value["retiring"] != true {
+            ensure!(
+                doc.value.get("turn").is_none(),
+                "retiring seat still has a turn"
+            );
+            let mut next = doc.value.clone();
+            next["retiring"] = json!(true);
+            if !doc.save_if_current(&self.bus, next).await? {
+                self.state.retiring_docs.push(doc.name.clone());
+                return Ok(());
+            }
         }
         let key = doc.name.clone();
         let seat = doc.value["seat"]["name"]
@@ -128,7 +140,9 @@ impl Record {
     async fn release(&mut self, bus: &Bus) -> Result<bool> {
         ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
         let mut released = self.value.clone();
-        released.as_object_mut().unwrap().remove("serving");
+        let fields = released.as_object_mut().unwrap();
+        fields.remove("serving");
+        fields.remove("retiring");
         self.save_if_current(bus, released).await
     }
 
@@ -273,15 +287,19 @@ impl SeatRt {
             "wrong seat"
         );
         // Local exclusion allows immediate same-host crash takeover. A new
-        // host waits for release or expiry and fences on the exact revision.
+        // host waits for retirement, release or expiry, then fences by revision.
         if let Some(d) = &old
             && value.get("serving").is_some()
+            && value["retiring"] != true
             && value["serving"] != opts.host
             && now - d.created < activity::GAP
         {
             return Ok(None);
         }
         value["serving"] = json!(opts.host);
+        if let Some(retiring) = value.get_mut("retiring") {
+            *retiring = json!(false);
+        }
         let mut record = Record {
             name,
             revision: old.map(|d| d.revision),

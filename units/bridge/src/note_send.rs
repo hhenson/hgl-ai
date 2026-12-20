@@ -772,6 +772,133 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn refreshing_the_lease_does_not_supersede_a_replay_denial() {
+        let (hub, handler, key, _) = interrupted_refusal().await;
+        let message = question();
+        let read = format!("get:{key}");
+        hub.gate(&read).open(); // Prepare.
+        let publish = hub.gate(&read);
+        let replay = handler.send(&message);
+        tokio::pin!(replay);
+        tokio::select! {
+            result = &mut replay => panic!("missed publish phase: {result:?}"),
+            () = publish.reached() => {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut seat = SeatRt {
+            cfg: handler.cfg.clone(),
+            _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
+                .unwrap()
+                .unwrap(),
+            activity: Activity::default(),
+            doc: handler.doc.clone(),
+            inbox: Box::pin(futures::stream::empty()),
+            replays: requests::Replays::new(),
+            pending: VecDeque::new(),
+            running: None,
+            retiring: false,
+        };
+        let before = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        seat.refresh(&handler.bus).await.unwrap();
+        let refreshed = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert!(refreshed.revision > before.revision);
+        assert_eq!(refreshed.value, before.value);
+
+        publish.open();
+        assert_eq!(
+            relay_reply(replay.await)["error"],
+            "command refused for this turn"
+        );
+        let retired = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(retired.value["asks"], json!([]));
+        assert!(retired.value.get("events").is_none());
+        assert!(hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incompatible_senders_and_holders_do_not_prepare_role_event_replay() {
+        let (p, handler) = relay("designer");
+        let key = handler.doc.lock().await.name.clone();
+        p.hub.cut(&key, 1); // Stage before attempting authorization.
+        assert!(
+            handler
+                .send(&question())
+                .await
+                .unwrap_err()
+                .is::<requests::Unknown>()
+        );
+        let mut doc = handler.bus.record(&handler.doc).await.unwrap();
+        let mut next = doc.value.clone();
+        next["serving"] = json!("second");
+        doc.save(&handler.bus, next).await.unwrap();
+        let before = doc.revision;
+        let event = events::pending(&doc.value).unwrap().pop().unwrap();
+        drop(doc);
+        let owner = Bus {
+            hub: p.connect("bridge.second"),
+            contracts: handler.bus.contracts.clone(),
+            publications: Default::default(),
+        };
+        let sender = &handler.bus;
+        let mailbox = format!("doc.bridge.replay.{}", sender.hub.host().unwrap());
+        let legacy_sender = async {
+            let mut inbox = sender.hub.doc_watch(&mailbox).await.unwrap();
+            let mut request = inbox.next().await.unwrap().unwrap();
+            let entry = request
+                .value
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap();
+            assert_eq!(entry["request"]["prepare"], true);
+            assert_eq!(entry["request"]["event"], event.id);
+            *entry = json!({"reply":{"event":event.id},"until":entry["until"]});
+            sender
+                .hub
+                .doc_update(&mailbox, request.value, request.revision)
+                .await
+                .unwrap();
+            p.hub
+                .until(|hub| {
+                    hub.writes().iter().any(|write| {
+                        write.name == mailbox
+                            && write.value.as_object().is_some_and(|entries| {
+                                entries
+                                    .values()
+                                    .any(|entry| entry["request"]["revision"].is_u64())
+                            })
+                    })
+                })
+                .await;
+        };
+        let result = tokio::select! {
+            result = event.replay(&owner, &handler.doc, "desk") => result,
+            () = legacy_sender => panic!("holder authorized publication after a legacy prepare reply"),
+        };
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "event replay protocol unavailable"
+        );
+
+        let legacy_holder = requests::exchange(
+            &owner,
+            &event.sender,
+            "desk",
+            json!({"event":event.id,"prepare":true}),
+        );
+        tokio::select! {
+            result = legacy_holder => assert_eq!(result.unwrap(), Value::Null),
+            result = requests::serve_replays(sender.clone()) => panic!("sender stopped: {result:?}"),
+        }
+        let live = sender.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(Some(live.revision), before);
+        assert_eq!(live.value["events"][0]["publishing"], false);
+        assert!(p.hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn replay_cannot_publish_after_a_committed_rollback_loses_its_reply() {
         let (_, mut handler) = relay("designer");
         let (hub, _) = kit::hub::memory::MemoryHub::scripted();
