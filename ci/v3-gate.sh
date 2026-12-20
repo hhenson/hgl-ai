@@ -10,9 +10,11 @@
 # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main;
 # a gate build gives a step no changed paths. Without a readable origin/main the run
 # stops: a checkout with no remote sets HGL_AI_STRUCTURE_BASE=main.
-# Its two file checks, the lock rule and the contracts' files, are `hgl-ai-ci
-# v3-locks` and `v3-contracts` (crates/ci/src/v3.rs), until hgl-ai#2389 moves them
-# into units/checks. HGL_AI_CI names a built hgl-ai-ci to run in place of
+# Where units/checks exists it holds every rule that reads files: `change`, `contracts`
+# (the contracts' files, and against the base what a contract may not lose), `units`
+# (with the lock rule) and `literals` (hgl-ai#2389, #2438). Until then the lock rule
+# and the contracts' files are `hgl-ai-ci v3-locks` and `v3-contracts`
+# (crates/ci/src/v3.rs). HGL_AI_CI names a built hgl-ai-ci to run in place of
 # `cargo run -p hgl-ai-ci` (its tests set it).
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
@@ -275,19 +277,27 @@ for tool in $tools; do
 done
 stop_on_failure
 
+# One command of the units/checks program, run from the repository root: its findings
+# name the rule and the file, and its exit 0 passes.
+checks() {
+  say "units/checks: $1"
+  cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- "$@" ||
+    fail "units/checks: $1"
+}
+
 # Rule 3: a lock file takes third-party packages only at the root lock's versions.
 if [ -n "$checked" ]; then
   # A named target has no base and no change to judge; its units are still checked.
   if [ -n "$base" ]; then
-    say "units/checks: change"
-    cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- change --base "$base" ||
-      fail "units/checks: change"
+    checks change --base "$base"
     # A refused change builds nothing, as with the script's own change rule.
     stop_on_failure
+    checks contracts --base "$base"
+  else
+    checks contracts
   fi
-  say "units/checks: units"
-  cargo run --quiet --locked --manifest-path units/checks/Cargo.toml -- units ||
-    fail "units/checks: units"
+  checks units
+  checks literals
 else
   locks=
   [ "$kit" = 0 ] || locks=" kit/Cargo.lock"
@@ -315,6 +325,8 @@ gate() {
 if [ "$contracts" = 1 ]; then
   if [ -f kit/tests/contracts.rs ]; then
     run kit cargo test --locked --test contracts
+  elif [ -n "$checked" ]; then
+    say "contracts: judged by units/checks"
   else
     say "contracts: each schema and example parses; each contract has ok and bad examples"
     ci v3-contracts --root "$root" || fail "contracts"

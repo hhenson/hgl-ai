@@ -2,7 +2,7 @@
 //! immutable and index the candidate separately, under the same PR cleanup.
 use super::*;
 use hgl_ai_proto::build::{
-    Platform, StepSelection, StepStatus, check_build_id, verdict_key, verdict_platform,
+    Platform, StepSelection, StepStatus, Trigger, check_build_id, verdict_key, verdict_platform,
 };
 
 mod verify;
@@ -305,13 +305,43 @@ impl Failure {
     }
 }
 
-/// A path or trigger exclusion is legitimate, an unstarted required step is not.
+/// A path or trigger exclusion is legitimate, an unstarted required step is not. A release
+/// cut's run is planned as the nightly (hgl-ai#2441): its exclusions are judged against that
+/// plan, and only when the run shows the recipe's release steps passed.
 pub fn covers(recipe: &Recipe, job: &BuildJob, run: &Summary, failure: &Failure) -> bool {
     let fail = &failure.completion.summary;
     let Ok(plan) = recipe.plan(run.platform, None) else {
         return false;
     };
-    let trigger = crate::selection::job_trigger(job, run.base_sha.clone());
+    let pull_request = crate::selection::job_trigger(job, run.base_sha.clone());
+    let release = recipe
+        .release
+        .as_ref()
+        .is_some_and(|r| r.held(recipe, run.platform, &run.steps));
+    let plans_as = |trigger: &Trigger| {
+        plan.iter()
+            .zip(&run.steps)
+            .enumerate()
+            .all(|(i, (step, result))| {
+                step.name == result.name
+                    && match result.status {
+                        StepStatus::Pass => result.trigger_skip.is_none(),
+                        StepStatus::Skipped => {
+                            result.trigger_skip.is_some()
+                                && result.trigger_skip == step.trigger_skip(trigger)
+                                || (step.paths.is_some()
+                                    && result.trigger_skip.is_none()
+                                    && result.selection == Some(StepSelection::Unrelated)
+                                    && fail.steps.get(i).is_some_and(|old| {
+                                        old.name == step.name
+                                            && old.status == StepStatus::Skipped
+                                            && old.selection == Some(StepSelection::Unrelated)
+                                    }))
+                        }
+                        _ => false,
+                    }
+            })
+    };
     candidate(job)
         && run.builder_job
         && !run.dirty
@@ -330,27 +360,5 @@ pub fn covers(recipe: &Recipe, job: &BuildJob, run: &Summary, failure: &Failure)
         && !plan.is_empty()
         && run.total_steps == u32::try_from(plan.len()).ok()
         && plan.len() == run.steps.len()
-        && plan
-            .iter()
-            .zip(&run.steps)
-            .enumerate()
-            .all(|(i, (step, result))| {
-                step.name == result.name
-                    && match result.status {
-                        StepStatus::Pass => result.trigger_skip.is_none(),
-                        StepStatus::Skipped => {
-                            result.trigger_skip.is_some()
-                                && result.trigger_skip == step.trigger_skip(&trigger)
-                                || (step.paths.is_some()
-                                    && result.trigger_skip.is_none()
-                                    && result.selection == Some(StepSelection::Unrelated)
-                                    && fail.steps.get(i).is_some_and(|old| {
-                                        old.name == step.name
-                                            && old.status == StepStatus::Skipped
-                                            && old.selection == Some(StepSelection::Unrelated)
-                                    }))
-                        }
-                        _ => false,
-                    }
-            })
+        && (plans_as(&pull_request) || release && plans_as(&Trigger::Nightly))
 }

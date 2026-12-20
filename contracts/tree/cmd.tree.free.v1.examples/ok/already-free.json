@@ -1,0 +1,25 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "key": "host-b=demo=12=debug",
+    "user": {
+      "kind": "turn",
+      "seat": {
+        "kind": "worker",
+        "role": "debug",
+        "repo": "demo",
+        "issue": 12
+      },
+      "turn": "20261218T171000Z-host-b-debug-demo-12-1-1"
+    }
+  },
+  "result": {
+    "key": "host-b=demo=12=debug",
+    "freed": false
+  }
+}

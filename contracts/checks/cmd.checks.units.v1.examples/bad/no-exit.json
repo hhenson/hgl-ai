@@ -1,0 +1,9 @@
+{
+  "args": [
+    "units",
+    "--no-such-option"
+  ],
+  "request": {
+    "tree": {}
+  }
+}

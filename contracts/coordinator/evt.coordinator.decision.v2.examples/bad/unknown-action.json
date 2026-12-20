@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "route-5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e5d1c0a9e",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261218T170000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2385,
+      "pr": 2410,
+      "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+    }
+  },
+  "body": {
+    "trigger": 88001,
+    "candidates": [],
+    "state": "applied",
+    "to": "rev-1",
+    "rule": "ready-review",
+    "action": "merge",
+    "reason": "eligible reviewer selected by preference and load"
+  }
+}

@@ -14,7 +14,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
 | `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
-| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 3, 10. |
+| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
@@ -67,6 +67,55 @@ refused. `tests/sample_unit` shows both
 tiers. The test target `contracts` checks every example under `contracts/`, and fails
 where that tree is absent. A test lists `contract::common()`, the common contracts of
 the checkout, with its own.
+
+## Command examples
+
+One example describes one run. Its input is `args` after the command's name, plus
+any `request`, `binding`, `env` and `input`. Its output is `lines` before the
+`result`, and `exit`. A usage error (`command::Usage`) exits 2 with usage on
+standard error and nothing on standard output, even with `--json`.
+
+For a command that supplies its own streams or maps parse errors by verb, call
+`command::parse_process(args, stdin)`, map the result and pass it along with
+the arguments and streams to `command::run_parsed`. Wrapping a parse error in
+`WithValue` gives exit 1 and a result, even for a missing flag value.
+`parse_process` fills `ctx.env` as `command::main` does. For tests,
+`command::parse` leaves `ctx.env` empty.
+
+Give `parse_process` the full request stream. It checks `--request -` against
+`MAX_REQUEST_BYTES` by reading one extra byte. Bound the command input passed
+to `run_parsed` separately. Use `command::raw_stdout()` when cleanup must survive
+a closed pipe. A closed output that interrupts a line ends the command quietly
+with exit 0. A closed output on the final write preserves the command's status.
+
+`testing::contract::command` runs each example's input and checks the record
+against the schema, except when a `bad` example exits nonzero. The record pairs
+the original input with the actual output and exit. Providers and states differ,
+so a different valid answer passes. A success on an invalid request fails because
+the record includes that request. `Report::not_run` names examples missing the
+contents of a named file or carrying other fields such as `control`.
+
+- `Command::words(id)` supplies the words before `args`, by default none. The
+  harness adds `--json` if absent and writes temporary JSON files for `--request`
+  and `--binding` (separate or inline). A request without a flag uses `--request -`.
+- `Command::run_with_io` defaults to `run`. Use `command::write_line` to flush one
+  JSON object at a time in either output mode. The harness sends `input` as one
+  line on standard input. Give a child `env_clear().envs(&ctx.env)` to pass the
+  example's environment in tests and the process environment from `command::main`.
+- For a run a test makes itself, `contract::check(roots, id, &record)` gives the
+  schema findings. When the test sets up the example's state, use
+  `contract::within(&example, &record)` to compare the fields it names.
+- `CommandPlayer::words` sets a stand-in's prefix. It matches the remaining
+  arguments and file contents, prints the example's lines and reads one line
+  where the example has input. `runs()` keeps the arguments, request, binding
+  and actual input. Use synthetic input in these tests.
+
+## Sources
+
+The usage exit and its closed-stderr test follow v2's `crates/hgl-ai/src/main.rs`
+and `tests/closed_stdout.rs`. The caller supplies the environment as in
+`crates/seats/src/adapter.rs` and its tests. The command examples, record checks
+and line protocol are new for hgl-ai#2499 because v2 calls adaptors in process.
 
 Copied, not linked, from v2 at `478ce0807`, as the "Source in v2" table of hgl-ai#2383
 gives it; each module's doc names its source. The shapes of `way` follow

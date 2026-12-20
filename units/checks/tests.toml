@@ -1,0 +1,25 @@
+# The release tests of the checks unit (file.tester.tests.v1), run whole on a build's
+# artifacts: the unit tier and the contract tier, then the integration tier, which needs
+# git and runs the program and the gate script in fixture repositories.
+repo = "hgl-ai"
+unit = "checks"
+
+[[step]]
+name = "unit"
+run = "tests/unit --format=json"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts --format=json"
+parser = "cargo"
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"

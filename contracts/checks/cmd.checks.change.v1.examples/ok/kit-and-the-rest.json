@@ -1,0 +1,28 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "kit/src/lib.rs": "b",
+      "README.md": "b"
+    },
+    "base": {
+      "kit/src/lib.rs": "a",
+      "README.md": "a"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "one-area"
+    ],
+    "files": [
+      "README.md"
+    ],
+    "areas": [
+      "kit",
+      "other"
+    ]
+  }
+}

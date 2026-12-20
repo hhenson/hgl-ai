@@ -1,0 +1,10 @@
+{
+  "caps": {
+    "tri-1.triage": {
+      "v": 1,
+      "seat": "tri-1",
+      "role": "triage",
+      "complexity": "simple"
+    }
+  }
+}

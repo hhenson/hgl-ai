@@ -1,0 +1,25 @@
+{
+  "args": [
+    "change"
+  ],
+  "request": {
+    "tree": {
+      "units/Bad_Name/src/lib.rs": "b"
+    },
+    "base": {
+      "units/Bad_Name/src/lib.rs": "a"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "unit-name"
+    ],
+    "files": [
+      "units/Bad_Name/src/lib.rs"
+    ],
+    "areas": [
+      "units/Bad_Name"
+    ]
+  }
+}

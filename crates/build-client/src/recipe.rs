@@ -36,6 +36,10 @@
 //! repo = "compiler"
 //! rev = "d92d91d159c84a02343112bb92c667efd7983e41"
 //!
+//! [release]                                 # a release cut gates as the nightly (hgl-ai#2441)
+//! paths = ["docs/releases"]                 # a change to or under one makes the PR a release cut
+//! steps = ["test-full"]                     # nightly steps its passing builds must hold
+//!
 //! [[generated]]                             # files a step regenerates and checks (hgl-ai#1750)
 //! step = "conformance-map"                  # the step that fails when they are stale
 //! paths = ["tests/conformance/rule-map.json"] # exact repository-relative files
@@ -86,6 +90,74 @@ pub struct Recipe {
     /// Files the repository generates, each set with the step that checks them.
     #[serde(default, rename = "generated", skip_serializing_if = "Vec::is_empty")]
     pub generated: Vec<Generated>,
+    /// A pull request that cuts a release gates on the nightly's steps (hgl-ai#2441).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Release>,
+}
+
+/// What makes a pull request a release cut, and the steps its passing builds must hold.
+/// The builder plans such a pull request as the nightly; the land check refuses a
+/// passing build of one that lacks any of `steps` on its platform.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Release {
+    /// Repository-relative files or directories, no patterns: a change to one, or under
+    /// one, makes the pull request a release cut.
+    pub paths: Vec<String>,
+    /// Steps that must have passed, each for the platforms it applies to.
+    pub steps: Vec<String>,
+}
+
+impl Release {
+    /// Whether a changed path is one of `paths` or under one.
+    pub fn covers(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| {
+            path == p
+                || path
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// The globs of `paths` and of everything under each, for a path comparison.
+    pub fn globs(&self) -> Vec<String> {
+        self.paths
+            .iter()
+            .flat_map(|p| [p.clone(), format!("{p}/**")])
+            .collect()
+    }
+
+    /// Whether `steps`, a build of `platform`, show every required step that runs there
+    /// passed. A platform with none of them holds nothing.
+    pub fn held(
+        &self,
+        recipe: &Recipe,
+        platform: Platform,
+        steps: &[hgl_ai_proto::build::StepSummary],
+    ) -> bool {
+        use hgl_ai_proto::build::StepStatus;
+        let required = self.steps_on(recipe, platform);
+        !required.is_empty()
+            && required.iter().all(|n| {
+                steps
+                    .iter()
+                    .any(|s| s.name == *n && s.status == StepStatus::Pass)
+            })
+    }
+
+    /// The required steps that run on `platform`.
+    pub fn steps_on(&self, recipe: &Recipe, platform: Platform) -> Vec<&str> {
+        self.steps
+            .iter()
+            .map(String::as_str)
+            .filter(|n| {
+                recipe
+                    .steps
+                    .iter()
+                    .any(|s| s.name == *n && s.applies(platform))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -525,6 +597,39 @@ impl Recipe {
         {
             return bad("inert must be repository-relative globs".into());
         }
+        if let Some(release) = &self.release {
+            let at = |m: &str| RecipeError::Invalid(format!("release: {m}"));
+            if release.paths.is_empty() || !release.paths.iter().all(|p| generated_path_ok(p)) {
+                return Err(at("paths must be repository-relative files or directories"));
+            }
+            if release.steps.is_empty() {
+                return Err(at("steps must be nonempty"));
+            }
+            for n in &release.steps {
+                let Some(step) = self.steps.iter().find(|s| s.name == *n) else {
+                    return Err(at(&format!("step {n:?} is not in the recipe")));
+                };
+                if step
+                    .on
+                    .as_deref()
+                    .is_some_and(|on| !on.contains(&StepTrigger::Nightly))
+                {
+                    return Err(at(&format!("step {n:?} does not run in the nightly")));
+                }
+            }
+            // A build of any platform the recipe has steps for may be asked for a verdict,
+            // and a release cut plans it as the nightly: it needs release steps to hold,
+            // whatever triggers its own steps run on, else none of its passes could show the
+            // scope the gate asks for.
+            for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
+                if self.steps.iter().any(|s| s.applies(p)) && release.steps_on(self, p).is_empty() {
+                    return Err(at(&format!(
+                        "no release step runs on {}, where the recipe has steps",
+                        p.as_str()
+                    )));
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut declared = BTreeSet::new();
         for g in &self.generated {
@@ -842,6 +947,91 @@ time = "40m"
             let e = Recipe::parse(text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
+    }
+
+    /// hgl-ai#2441: a recipe without `[release]` reads as before and declares no release
+    /// gate, so a reader of this schema keeps every recipe already active.
+    #[test]
+    fn a_recipe_without_a_release_table_declares_no_release_gate() {
+        let plain = "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\n\
+                     [[step]]\nname = \"b\"\non = [\"nightly\"]\nrun = \"x\"\n";
+        let r = Recipe::parse(plain).unwrap();
+        assert_eq!(r.release, None);
+        // Nothing of it is written back: the recipe round-trips without the table.
+        let text = toml::to_string(&r).unwrap();
+        assert!(!text.contains("release"), "{text}");
+        assert_eq!(Recipe::parse(&text).unwrap(), r);
+        // The shipped recipes are such recipes and still parse.
+        for text in [
+            include_str!("../../../recipes/hgl-ai.toml"),
+            include_str!("../../../recipes/hgl-compiler.toml"),
+        ] {
+            assert_eq!(Recipe::parse(text).unwrap().release, None);
+        }
+    }
+
+    /// hgl-ai#2441: a release declaration names real nightly steps and plain paths.
+    #[test]
+    fn a_release_declaration_names_nightly_steps_and_plain_paths() {
+        let steps = "[[step]]\nname = \"full\"\non = [\"nightly\"]\nrun = \"x\"\n\
+                     [[step]]\nname = \"quick\"\non = [\"pull-request\"]\nrun = \"x\"\n";
+        let ok = Recipe::parse(&format!(
+            "repo = \"x\"\n[release]\npaths = [\"docs/releases\"]\nsteps = [\"full\"]\n{steps}"
+        ))
+        .unwrap();
+        let release = ok.release.as_ref().unwrap();
+        assert!(release.covers("docs/releases/1.md") && release.covers("docs/releases"));
+        assert!(!release.covers("docs/releases-old.md") && !release.covers("docs"));
+        assert_eq!(release.globs(), ["docs/releases", "docs/releases/**"]);
+        assert_eq!(release.steps_on(&ok, Platform::Linux), ["full"]);
+        let step = |n: &str, st| hgl_ai_proto::build::StepSummary::new(n, st);
+        use hgl_ai_proto::build::StepStatus;
+        assert!(release.held(&ok, Platform::Linux, &[step("full", StepStatus::Pass)]));
+        assert!(!release.held(&ok, Platform::Linux, &[step("full", StepStatus::Skipped)]));
+        assert!(!release.held(&ok, Platform::Linux, &[step("quick", StepStatus::Pass)]));
+        for (decl, why) in [
+            ("paths = []\nsteps = [\"full\"]", "paths"),
+            ("paths = [\"docs/**\"]\nsteps = [\"full\"]", "paths"),
+            ("paths = [\"../up\"]\nsteps = [\"full\"]", "paths"),
+            ("paths = [\"docs\"]\nsteps = []", "steps"),
+            (
+                "paths = [\"docs\"]\nsteps = [\"gone\"]",
+                "not in the recipe",
+            ),
+            ("paths = [\"docs\"]\nsteps = [\"quick\"]", "nightly"),
+        ] {
+            let err = Recipe::parse(&format!("repo = \"x\"\n[release]\n{decl}\n{steps}"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("release") && err.contains(why),
+                "{decl}: {err}"
+            );
+        }
+    }
+
+    /// hgl-ai#2441: every platform the recipe has steps for has a release step to hold, so
+    /// that a passing build there can show the scope, whatever triggers its own steps run on.
+    #[test]
+    fn a_release_declaration_covers_every_platform_the_recipe_has_steps_for() {
+        let head = "repo = \"x\"\n[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n";
+        let linux_full = "[[step]]\nname = \"full\"\nplatforms = [\"linux\"]\nrun = \"x\"\n";
+        let mac_check = "[[step]]\nname = \"mac-check\"\nplatforms = [\"macos\"]\nrun = \"x\"\n";
+        let err = Recipe::parse(&format!("{head}{linux_full}{mac_check}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release") && err.contains("macos"), "{err}");
+        // Steps of a pull request trigger only are no exception: a cut runs the nightly there.
+        let pr_only = format!("{mac_check}on = [\"pull-request\"]\n");
+        let err = Recipe::parse(&format!("{head}{linux_full}{pr_only}"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release") && err.contains("macos"), "{err}");
+        // Naming a macOS step of the nightly gives that build its release step.
+        let both = head.replace("[\"full\"]", "[\"full\", \"mac-check\"]");
+        let r = Recipe::parse(&format!("{both}{linux_full}{mac_check}")).unwrap();
+        let release = r.release.as_ref().unwrap();
+        assert_eq!(release.steps_on(&r, Platform::Macos), ["mac-check"]);
     }
 
     /// hgl-ai#1750: generated files name a step of the recipe and exact files.

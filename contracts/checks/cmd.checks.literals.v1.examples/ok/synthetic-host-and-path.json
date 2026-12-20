@@ -1,0 +1,15 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "// https://build.example.com/x and /home/user/work\n"
+    }
+  },
+  "exit": 0,
+  "result": {
+    "rules": [],
+    "files": []
+  }
+}

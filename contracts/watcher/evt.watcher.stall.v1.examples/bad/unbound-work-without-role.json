@@ -1,0 +1,25 @@
+{
+  "env": {
+    "id": "watch-10",
+    "kind": "evt.watcher.stall",
+    "v": 1,
+    "time": "20261219T150000Z",
+    "sender": "watcher",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    }
+  },
+  "body": {
+    "kind": "unbound_work",
+    "task": {
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "since": "20261219T140000Z",
+    "limit": {
+      "name": "unbound_work",
+      "seconds": 1800
+    }
+  }
+}

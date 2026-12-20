@@ -12,6 +12,7 @@ use hgl_ai_proto::capacity::Snapshot;
 
 mod evidence;
 use evidence::{Fleet, Seats};
+pub mod report;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Cursor {

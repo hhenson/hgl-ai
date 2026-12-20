@@ -1,0 +1,10 @@
+{
+  "seat": [
+    {
+      "name": "impl-1",
+      "role": "implementor",
+      "runtime": "claude",
+      "profile": "acct-a"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "issue-17-edit",
+    "kind": "evt.forge.issue",
+    "v": 1,
+    "time": "20261219T091000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo"
+    }
+  },
+  "body": {
+    "kind": "issue-edited",
+    "number": 17,
+    "title": "Preserve trailing newlines",
+    "body": "Keep all trailing newlines.",
+    "at": "2026-12-19T09:10:00Z",
+    "revision": {
+      "updated_at": "2026-12-19T09:10:00Z",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}

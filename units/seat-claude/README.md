@@ -1,0 +1,114 @@
+# seat-claude
+
+The seat adaptor of Claude Code (design/v3/3-contracts.md, seat adaptors; #2483 and
+#2500 of #2395). It provides the nine `cmd.seat.*.v1` commands and consumes nothing:
+
+```
+seat-claude describe --json
+seat-claude login    --request FILE --json            (a pasted code on stdin)
+seat-claude run      --account A --serves W --binding FILE --cwd D --model M
+                     [--effort E] [--resume S] [--writable D]... [--capture] < PROMPT
+seat-claude usage    --account A --json
+seat-claude export|accepts|import|where|forget --request FILE --json
+seat-claude health   --json
+```
+
+Copied from v2 at `4426287d6c542f155ff9cfbe9fc00d68f0416b1c`.
+
+## Settings
+
+`[seat-claude]` of the host file, every key optional:
+
+| Key | Default | |
+| --- | --- | --- |
+| `logins` | `.config/hgl-ai/seat-claude/logins` in `$HOME` | account `A`'s login is `<logins>/A` |
+| `program` | `claude` on `PATH` | |
+| `host` | the host name | a usage record's `host` |
+| `max_line` | 16 MiB | the longest line of the CLI's output kept |
+| `usage_timeout` | `2m` | one usage or version probe |
+
+A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<number>`.
+It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and links the login's saved
+credentials, so a binding signs in as its login and holds no other binding's session.
+
+## Frame for the next adaptors
+
+For #2484, #2485 and #2486, copy these files and change the vendor hooks.
+
+- `src/main.rs`, `src/lib.rs` and `src/cli.rs` connect the process to the kit.
+  `parse_process` supplies the environment and `run_parsed` handles I/O and exits.
+  The login reader waits off the runtime thread for one bounded line.
+- `src/commands.rs` maps contract IDs to words, checks requests and dispatches all
+  nine verbs. `run` and `login` use `command::write_line` before the final result.
+  `command::Usage` gives exit 2 with usage on stderr and empty stdout. The
+  contracts for `run` and `usage` require exit 1 for invalid arguments.
+- `src/shared/` holds process handling, masking, the turn, capture, bindings,
+  logins and stamps. Each CLI starts with the filtered `ctx.env` and the
+  adaptor's overrides. Inherited credentials cannot override the chosen login.
+- `tests/proc.rs`, `tests/seat.rs` and `tests/examples/mod.rs` exercise the
+  process, built program and contracts. Replace `src/claude/`, `fixtures/`
+  and `tests/stand-in/claude` together for the new vendor.
+
+## Contract tier
+
+With `--features integration`, one `testing::contract::command` call plays
+`contracts/seat/` against the stand-in. Each built-program record still passes
+`testing::player::Contracts::check`. The unit test covers `accepts`' `bad-tags`
+because the request schema excludes those tags.
+
+The eleven examples in #2500 each start with their own login and session state.
+`contract::within` compares the record and each ordered line. For `where` the
+test checks the actual absolute directory and compares its login-relative
+display name. The stand-in supports both login methods on both platforms.
+`describe` omits `proven` and `fork` from the comparison until #2450. These
+tests need no real CLI or account.
+
+## Moved from v2, with their tests
+
+| v2 | here |
+| --- | --- |
+| `crates/seats/src/adapter.rs`: `Parser` (claude), `command_with_env`, `cargo_path`, `TurnInput`, `Parsed`, `TurnOutput`, `is_quota`, `is_rate_limit`, `is_network` | `claude/parser.rs`, `claude/command.rs`, `shared/turn.rs` |
+| `crates/seats/src/adapter/capture.rs` (claude) | `shared/capture.rs`, `claude/capture.rs` |
+| `crates/seats/src/proc.rs`: `run`, `reap`, `Masker`, `Ended`, the listing | `shared/proc.rs` |
+| `crates/seats/src/proc/testing.rs` | `shared/proc.rs` `testing` |
+| `crates/usage/src/lib.rs` `collect_claude`, `run_claude`; `parse.rs` claude; `auth.rs` claude; `unattended.rs` | `claude/usage.rs`, `claude/auth.rs`, `shared/unattended.rs` |
+| `crates/config/src/login.rs` claude: `variable`, `overriding_credentials`, `sign_in`; `provider.rs` `login_dir` checks | `claude/mod.rs`, `shared/login.rs` |
+
+Changed where the contracts need it: `Parsed` gains `refused` and `resets`; `Ended`
+keeps the three endings the adaptor sees; a run keeps the inherited environment apart
+from the credentials that would override a login; a login is placed by its account.
+
+## Written new, and why
+
+- `where`, `forget`, `export`, `accepts`, `import`, `login`, `describe`: v2 has none.
+- The binding and the session's name (`<model>-[<serves>]`): v2's session was a seat's.
+- `accepts` names `task-only` alone until #2450 proves a level on the real CLI.
+  `import` does `full` and `replay` on the stand-in (#2416 item 12).
+- `run`'s arguments and lines: cmd.seat.run.v1. A refused run, including one whose
+  arguments are not a run's, is a `cannot-start` result, exit 1 (the contract has no
+  exit 2); `usage` likewise fails with exit 1.
+
+## v2 tests not carried
+
+| Test | Why |
+| --- | --- |
+| codex, agy, kimi arms of the parser, capture and usage tests | seat-codex, seat-agy, seat-kimi (#2484-#2486) |
+| `LiveCapture` | run.v1 has no live line |
+| `every_runtime_thinking_is_redacted_on_publish` | the turn record's sanitizer, not a seat's |
+| the Seatbelt `--settings` assertion | cap's (the sandbox) |
+| `stop_now_and_graceful` | cap and roles end a run from outside |
+| `a_dropped_run_kills_its_tree`, the ps, lsof, flock and child-proof tests, `the_portable_listing…` | the turn lock (tree) and cap's processes; they poll and sleep |
+| `seat_environment_keeps_only_its_runtime_auth`, `…preserves_kimi…`, `native_codex_seat_keeps_a_key_only_login` | native seats are gone; kimi and codex go with their units |
+| usage `show`, stale, window, reset cell | the usage unit (#2398) |
+| config `login_refusal`, `checked_dir`, `used` | a login is placed by its account, not read from config |
+| `collects_one_record_per_login`, `a_failing_source_skips_its_runtime_only` | carried for claude as `usage_is_the_logins_record_or_why_there_is_none` |
+
+## Open
+
+- `--capture` writes v2's `Captured` to `<binding dir>/captures/<uuid>.json`, and the
+  result line names it as `capture` (#2395). run.v1 names no field for it, and the
+  adaptor keeps the file in the binding directory even when given `HGL_AI_TASK_DIR`.
+- For #2450, on the real CLI: that it refreshes credentials through the link, signs in
+  without a terminal, and finds a session moved into its cwd's project for `--resume`.
+- On macOS a login's own directory is not available (v2: login profiles need Linux).
+- `recipe.toml` and `tests.toml` have no settled format yet.

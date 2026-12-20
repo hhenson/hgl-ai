@@ -548,6 +548,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
+  - Base at admission (hgl-ai#2497). A pushed request with no `--base` that names a
+    pull request or is built off the default branch merges onto the default branch's
+    head, read from `origin` when the request is admitted; it prints `base: main <sha>
+    (defaulted)` and the job carries that commit, so any builder selects its steps by
+    path. Gate, named-step (`--recipe-rev` too), full, measurement and worktree jobs
+    keep theirs.
+    `--base none` builds with no base on purpose (every step runs); a seat's pull-request
+    build is then refused (hgl-ai#2471). A pull-request request whose default head cannot
+    be read is refused instead of running unselected.
   - `--platform auto` selects across platforms for iteration and pre-Ready checks
     (hgl-ai#1657). The plan must include a runnable step, support all requested
     names and have no known missing tool or required SDK. Ready builders
@@ -1206,8 +1215,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     seat that carries no base, none of `--steps`, no verdict and no worktree: nothing
     would be compared, so every step would run (about 23 min for a change in `kit/`). It
     answers `not-run` naming `build gate`; `hgl-ai build run` refuses it before sending.
-    The seat's PR build with a base the hub resolves is not built yet: until then a seat
-    asks `build gate`.
+    `build run` gives a seat's PR build the default branch's head as its base (BUILD-6,
+    hgl-ai#2497), so only `--base none` from a seat reaches this refusal.
   - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
     projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
@@ -1929,6 +1938,27 @@ Sanitized macOS Core runs on PR changes to native generation or Core inputs,
 including parser sources, and on all other triggers. Check a runtime change,
 a gate list edit and a parser-only change against the PR base when verifying
 rollout.
+
+A pull request whose landing tree changes a path under the recipe's `[release]` `paths`
+(the release note's directory) is a release cut (hgl-ai#2441). The delta is the merge of
+the head onto the base against that base, as the builder compares it, and a same-head
+rerun counts. The builder plans the gate build as the nightly: `test-full`, `sdk-full`
+and `sdk-sanitize-full` (the `macos-` steps on macOS) replace `test` and the plain SDK
+sample. Placement keeps as hard only the SDKs both plans need. A recipe with steps
+for a platform and no `[release]` step there, on any trigger, is refused. When every `[release]` `steps`
+of its platform passed, the builder writes `scope=release` in its verdict (after
+`scope=full`); that protected value, never the run record, is the evidence. A recipe it
+cannot read stops the write. The merge gate, the land check and the final review dispatch
+take a `pass` of a release cut only with it; a reduced pass is `not-run`, and a reused
+pass of the same tree must carry it too. A change that cannot be classified (no Git read,
+a conflict) accepts no `pass`. A release cut is gated whatever `verdicts_skip_paths` says,
+at dispatch as at the gate. Other pull requests keep the reduced gate. A recipe with
+`[release]` needs builders of recipe schema 7: activation refuses it while an older
+reader is live. A recipe declares `[release]` only after a builder that reads it is
+deployed (a follow-up for the compiler). The merge gate, `build gate`, the ahead and
+Ready schedulers, the land check and the Land citations all classify the cut, and a cut
+precedes a `verdicts_skip_paths` exemption in each. Only a caller that gives the verdict
+read no landing trees (`InspectAhead`) does not.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 

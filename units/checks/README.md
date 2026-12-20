@@ -1,0 +1,36 @@
+# checks
+
+The repository's own rules, by tool (`design/v3/3-contracts.md`, **checks**). A command
+on the kit's command part: `hgl-ai checks change|contracts|units|literals`. It builds no
+unit and runs in seconds. Its contracts are `contracts/checks/cmd.checks.*.v1`: a run
+reads a checkout (`--root DIR`, `--base REV`) or the trees that a request gives, and
+prints findings, each of which names the rule and the file; exit 0 passes, 3 is a
+finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
+`lock-lag`): it is reported and does not fail the run, since units land one at a time.
+
+| Command | Rules |
+| --- | --- |
+| `change` | `one-area`, `unit-name` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `example-changed`, `version-in-use` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
+| `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+
+Each rule has an `ok` example in its contract that it passes or refuses, as a whole
+fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from the
+gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
+and that a clean control passes.
+
+Copied, not linked, from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10` (the same
+files at `98ba2a9c4`, the newest commit that touches them), as the "Source in v2" table
+of hgl-ai#2389 gives it; each module's doc names its source. Nothing here links a crate
+of `crates/`.
+
+Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
+crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
+on real time, sleeps and timer loops in tests (a later task of this unit). The platform
+and release list checks of page 5 come with the release unit; `layers` and the level rule
+of `contracts` (hgl-ai#2445) come as a later change.
+
+Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
+example of the unit's contracts through the kit; `cargo test --features integration`
+adds the fixtures that start git and the gate script (`tests/git_*.rs`, `tests/gate.rs`).

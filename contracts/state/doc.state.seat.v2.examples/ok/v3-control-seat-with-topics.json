@@ -1,0 +1,25 @@
+{
+  "parts": {
+    "kind": "control",
+    "name": "designer"
+  },
+  "role": "designer",
+  "runtime": "codex",
+  "family": "gpt",
+  "model": "gpt-6.2-sol",
+  "host": "host-b",
+  "state": "idle",
+  "topics": [
+    {
+      "task": {
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "since": "20261219T132815Z"
+    }
+  ],
+  "folded": {
+    "place": 120803,
+    "id": "bridge-seat-designer"
+  }
+}

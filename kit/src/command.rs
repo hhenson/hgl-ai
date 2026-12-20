@@ -1,10 +1,12 @@
-//! A unit that is a command: `--json`, the exit codes 0, 1, 3 and 10, `health`, a request
+//! A unit that is a command: `--json`, the exit codes 0, 1, 2, 3 and 10, `health`, a request
 //! file in and JSON out. v2's command part (`crates/hgl-ai/src/cmd/mod.rs`: `Ctx`,
 //! `NotReady`, `exit_code_for`; `crates/hgl-ai/src/cmd/note.rs`: a body file read as
-//! `--body-file` is) and its standard output policy (`crates/output`): a reader that
-//! closed it ends the command with success.
+//! `--body-file` is) and its standard output policy (`crates/output`). A closed
+//! reader ends the pipeline quietly. A raw writer preserves a command's failure.
 
-use std::io::{self, Read, Write};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
@@ -16,6 +18,7 @@ use crate::way::{self, Check};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAIL: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_NOT_READY: i32 = 3;
 pub const EXIT_UNREACHABLE: i32 = 10;
 
@@ -27,9 +30,21 @@ pub const MAX_REQUEST_BYTES: usize = 1 << 20;
 #[error("not ready: {0}")]
 pub struct NotReady(pub String);
 
+/// Return before writing any lines. As in v2's Cli::try_parse, only stderr gets the usage.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Usage(pub String);
+
 pub fn exit_code_for(e: &anyhow::Error) -> i32 {
     if let Some(w) = e.downcast_ref::<WithValue>() {
-        return exit_code_for(&w.error);
+        // A caller that supplied a result has mapped a usage error to a failure.
+        return match exit_code_for(&w.error) {
+            EXIT_USAGE => EXIT_FAIL,
+            code => code,
+        };
+    }
+    if e.is::<Usage>() {
+        return EXIT_USAGE;
     }
     if e.downcast_ref::<NotReady>().is_some() {
         return EXIT_NOT_READY;
@@ -41,7 +56,7 @@ pub fn exit_code_for(e: &anyhow::Error) -> i32 {
 }
 
 /// Global options every command sees.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Ctx {
     pub host_file: Option<PathBuf>,
     pub json: bool,
@@ -49,6 +64,21 @@ pub struct Ctx {
     pub args: Vec<String>,
     /// The request file's JSON (`--request FILE`, `-` for standard input).
     pub request: Option<Value>,
+    /// The caller's environment, as in v2's seats::adapter::command_with_env.
+    /// Give a child this environment with `env_clear().envs(&ctx.env)`.
+    pub env: BTreeMap<OsString, OsString>,
+}
+
+// The inherited environment may hold credentials.
+impl std::fmt::Debug for Ctx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ctx")
+            .field("host_file", &self.host_file)
+            .field("json", &self.json)
+            .field("args", &self.args)
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Ctx {
@@ -76,9 +106,9 @@ impl Done {
     }
 }
 
-/// A command that did not finish with JSON to print: a gate's findings, a failed health.
+/// A failure with a result to print. Wrapping [Usage] gives exit 1 with that result.
 #[derive(Debug, thiserror::Error)]
-#[error("{error}")]
+#[error("{error:#}")]
 pub struct WithValue {
     pub error: anyhow::Error,
     pub value: Value,
@@ -110,6 +140,29 @@ pub trait Command {
         Vec::new()
     }
     fn run(&self, ctx: &Ctx) -> anyhow::Result<Done>;
+
+    /// Words before the example's arguments, such as `["tree", "list"]`.
+    fn words(&self, _id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A command with a conversation can [write_line] and read before returning its result.
+    fn run_with_io(
+        &self,
+        ctx: &Ctx,
+        _stdin: &mut dyn BufRead,
+        _out: &mut dyn Write,
+    ) -> anyhow::Result<Done> {
+        self.run(ctx)
+    }
+}
+
+/// One JSON object before the result, visible even while the command waits for input.
+pub fn write_line(out: &mut dyn Write, line: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(line.is_object(), "a command line must be a JSON object");
+    writeln!(out, "{line}")?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Read up to `limit` bytes of UTF-8: v2's `read_bounded`.
@@ -124,42 +177,78 @@ pub fn read_bounded(r: impl Read, what: &str, limit: usize) -> anyhow::Result<St
     String::from_utf8(buf).with_context(|| format!("{what} is not UTF-8"))
 }
 
+/// Only the player takes out --binding. On a real command it belongs to the unit.
+pub(crate) enum Arg<'a> {
+    Json,
+    File {
+        flag: &'a str,
+        path: &'a str,
+        inline: bool,
+    },
+    Word(&'a str),
+}
+
+pub(crate) fn arguments(
+    args: &[String],
+    binding: bool,
+) -> impl Iterator<Item = Result<Arg<'_>, Usage>> {
+    let mut it = args.iter();
+    std::iter::from_fn(move || {
+        let a = it.next()?;
+        let (flag, inline) = a
+            .split_once('=')
+            .map_or((a.as_str(), None), |(f, v)| (f, Some(v)));
+        Some(match flag {
+            "--json" if inline.is_none() => Ok(Arg::Json),
+            "--host-file" | "--request" | "--binding" if binding || flag != "--binding" => inline
+                .or_else(|| it.next().map(String::as_str))
+                .map(|path| Arg::File {
+                    flag,
+                    path,
+                    inline: inline.is_some(),
+                })
+                .ok_or_else(|| Usage(format!("{flag} needs a file"))),
+            _ => Ok(Arg::Word(a)),
+        })
+    })
+}
+
+pub(crate) fn read_json(file: &str, stdin: &mut dyn Read) -> anyhow::Result<Value> {
+    let text = match file {
+        "-" => read_bounded(stdin, "standard input", MAX_REQUEST_BYTES)?,
+        f => {
+            let r = std::fs::File::open(f).with_context(|| format!("opening {f}"))?;
+            read_bounded(r, f, MAX_REQUEST_BYTES)?
+        }
+    };
+    serde_json::from_str(&text).with_context(|| format!("reading JSON from {file}"))
+}
+
 /// Parse the arguments after the program's name: `--json`, `--host-file FILE` and
-/// `--request FILE` taken out, the rest in order.
+/// `--request FILE` taken out, the rest in order. Leaves [Ctx::env] empty.
 pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = Ctx::default();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_owned())),
-            _ => (a.as_str(), None),
-        };
-        let mut value = |name: &str| match inline.clone() {
-            Some(v) => Ok(v),
-            None => it
-                .next()
-                .cloned()
-                .with_context(|| format!("{name} needs a file")),
-        };
-        match flag {
-            "--json" if inline.is_none() => ctx.json = true,
-            "--host-file" => ctx.host_file = Some(value("--host-file")?.into()),
-            "--request" => {
-                let file = value("--request")?;
-                let text = match file.as_str() {
-                    "-" => read_bounded(&mut *stdin, "standard input", MAX_REQUEST_BYTES)?,
-                    f => {
-                        let r = std::fs::File::open(f).with_context(|| format!("opening {f}"))?;
-                        read_bounded(r, f, MAX_REQUEST_BYTES)?
-                    }
-                };
-                let json =
-                    serde_json::from_str(&text).with_context(|| format!("the request {file}"))?;
-                ctx.request = Some(json);
-            }
-            _ => ctx.args.push(a.clone()),
+    for arg in arguments(args, false) {
+        match arg? {
+            Arg::Json => ctx.json = true,
+            Arg::File {
+                flag: "--host-file",
+                path,
+                ..
+            } => ctx.host_file = Some(path.into()),
+            Arg::File { path, .. } => ctx.request = Some(read_json(path, stdin)?),
+            Arg::Word(a) => ctx.args.push(a.to_owned()),
         }
     }
+    Ok(ctx)
+}
+
+/// Like [parse], with the process environment that [main] gives the command.
+/// Give it the full request stream. For `--request -` it reads up to
+/// [MAX_REQUEST_BYTES] plus one byte to detect overflow.
+pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
+    let mut ctx = parse(args, stdin)?;
+    ctx.env = std::env::vars_os().collect();
     Ok(ctx)
 }
 
@@ -171,15 +260,70 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let parsed = parse(args, stdin);
+    run_parsed(cmd, args, parsed, stdin, out, err)
+}
+
+// Tag only broken pipes from this output. A command may also write to a child
+// or read from a pipe, and those errors must still reach the caller.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct ClosedOutput(io::Error);
+
+fn output_error(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::BrokenPipe => io::Error::new(e.kind(), ClosedOutput(e)),
+        _ => e,
+    }
+}
+
+struct CommandOutput<'a>(&'a mut dyn Write);
+
+impl Write for CommandOutput<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(output_error)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(output_error)
+    }
+}
+
+/// Run the result of [parse] or [parse_process] with the caller's streams.
+/// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
+/// Only `--json` is read from `args`, even on a parse error. The command gets
+/// `stdin` as supplied here, without reading the request again.
+pub fn run_parsed(
+    cmd: &dyn Command,
+    args: &[String],
+    parsed: anyhow::Result<Ctx>,
+    stdin: &mut dyn Read,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     let json = args.iter().any(|a| a == "--json");
-    let result = parse(args, stdin).and_then(|ctx| match ctx.args.first().map(String::as_str) {
+    let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
-        _ => cmd.run(&ctx),
+        _ => cmd.run_with_io(
+            &ctx,
+            &mut io::BufReader::new(stdin),
+            &mut CommandOutput(out),
+        ),
     });
     let (code, value, text) = match result {
         Ok(done) => (EXIT_OK, done.value, done.text),
         Err(e) => {
+            if e.downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|cause| cause.is::<ClosedOutput>())
+            {
+                return EXIT_OK;
+            }
             let code = exit_code_for(&e);
+            drop(writeln!(err, "{}: {e:#}", cmd.unit()));
+            if code == EXIT_USAGE {
+                return code;
+            }
             let (mut value, text) = match e.downcast_ref::<WithValue>() {
                 Some(w) => (w.value.clone(), w.text.clone()),
                 None => (serde_json::json!({}), String::new()),
@@ -188,7 +332,6 @@ pub fn run(
                 map.entry("error")
                     .or_insert_with(|| format!("{e:#}").into());
             }
-            drop(writeln!(err, "{}: {e:#}", cmd.unit()));
             (code, value, text)
         }
     };
@@ -200,8 +343,8 @@ pub fn run(
         writeln!(out, "{}", text.trim_end())
     };
     match printed {
-        // A reader that closed standard output: the command still did its work.
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => EXIT_OK,
+        // By the final write the command has already succeeded or failed.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => code,
         Err(_) => EXIT_FAIL,
         Ok(()) => code,
     }
@@ -225,10 +368,13 @@ fn health(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
 pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
     crate::log::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = run(
+    let mut stdin = io::stdin().lock();
+    let parsed = parse_process(&args, &mut stdin);
+    let code = run_parsed(
         cmd,
         &args,
-        &mut io::stdin().lock(),
+        parsed,
+        &mut stdin,
         &mut stdout().lock(),
         &mut io::stderr().lock(),
     );

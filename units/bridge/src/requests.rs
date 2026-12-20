@@ -1,0 +1,374 @@
+//! A build or test wait includes its draft until the service confirms the
+//! submission. The same request ID joins a pending request or asks again
+//! for its recorded answer, including after a lost reply.
+use super::*;
+
+pub(super) type Replays = tokio::task::JoinSet<Result<()>>;
+
+#[derive(Debug)]
+pub(super) struct Unknown(pub(super) String);
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "outcome unknown for ID {}. Check that ID before retrying",
+            self.0
+        )
+    }
+}
+impl std::error::Error for Unknown {}
+
+fn checked(bus: &Bus, request: &Draft, answer: &Message) -> Result<()> {
+    bus.check("reply.v1", &answer.body)?;
+    let (id, reply) = Reply::of(&answer.body).context("invalid reply")?;
+    ensure!(
+        Some(&id) == request.id.as_ref()
+            && answer.env.kind == kit::hub::reply_kind(&request.kind)
+            && answer.env.v == 1,
+        "foreign reply"
+    );
+    if matches!(request.kind.as_str(), "req.builder.run" | "req.tester.run") {
+        ensure!(
+            reply.state == kit::State::Refused
+                || (reply.state == kit::State::Accepted
+                    && request.body["id"].is_string()
+                    && answer.body["value"]["id"] == request.body["id"]),
+            "wrong run reply"
+        );
+    }
+    Ok(())
+}
+
+async fn resolve(bus: &Bus, doc: &Document, id: &str, refused: bool) -> Result<()> {
+    let mut doc = bus.record(doc).await?;
+    let mut next = doc.value.clone();
+    let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let Some(index) = asks
+        .iter()
+        .position(|a| a["id"] == id && a.get("request").is_some())
+    else {
+        // A matching note or end-wait already resolved this ask.
+        return Ok(());
+    };
+    if refused {
+        asks.remove(index);
+    } else {
+        asks[index].as_object_mut().unwrap().remove("request");
+    }
+    doc.save(bus, next).await
+}
+
+pub(super) async fn submit(bus: &Bus, doc: &Document, draft: Draft, replay: bool) -> Result<Value> {
+    let until = bus.hub.clock().now() + chrono::Duration::seconds(60);
+    let answer = bus.hub.request(draft.clone(), until).await;
+    submitted(bus, doc, &draft, replay, answer).await
+}
+
+pub(super) async fn submitted(
+    bus: &Bus,
+    doc: &Document,
+    draft: &Draft,
+    replay: bool,
+    answer: kit::hub::Result<kit::Answer>,
+) -> Result<Value> {
+    let id = draft.id.as_deref().context("request needs an id")?;
+    let journaled = matches!(draft.kind.as_str(), "req.builder.run" | "req.tester.run");
+    match answer {
+        Ok(kit::Answer::Reply(m)) if checked(bus, draft, &m).is_ok() => {
+            if journaled {
+                resolve(bus, doc, id, m.body["state"] == "refused")
+                    .await
+                    .map_err(|_| Unknown(id.into()))?;
+            }
+            Ok(m.body)
+        }
+        // NoRoute on the first send is definitive only once restart can
+        // no longer replay the draft. Denied can come from the reply reader.
+        Err(e @ kit::HubError::NoRoute(_)) if !replay => {
+            if journaled {
+                resolve(bus, doc, id, true)
+                    .await
+                    .map_err(|_| Unknown(id.into()))?;
+            }
+            Err(e.into())
+        }
+        // Invalid may describe a bad reply after a successful submission.
+        // A failed retry cannot disprove an earlier submission either.
+        _ => Err(Unknown(id.into()).into()),
+    }
+}
+
+fn draft_for(bus: &Bus, seat: &str, ask: &Value) -> Result<Draft> {
+    let request = &ask["request"];
+    let kind = match ask["kind"].as_str() {
+        Some("build") => "req.builder.run",
+        Some("test") => "req.tester.run",
+        _ => anyhow::bail!("unexpected request kind"),
+    };
+    let id = ask["id"].as_str().context("missing request id")?;
+    let body = &request["body"];
+    let about: kit::About = serde_json::from_value(request["about"].clone())?;
+    ensure!(
+        about.ask.as_deref() == Some(id) && body["notify"] == seat && body["id"] == ask["ref"],
+        "wrong pending request"
+    );
+    let role = request["role"].as_str().context("missing request role")?;
+    let version = note_send::version(role, kind).context("invalid request role")?;
+    bus.check(&format!("{kind}.v{version}"), body)?;
+    Ok(Draft::new(kind, body.clone())
+        .v(version)
+        .id(id)
+        .about(about)
+        .from_seat(seat, role))
+}
+
+fn mailbox(sender: &str) -> Result<String> {
+    let host = sender
+        .strip_prefix("bridge.")
+        .context("invalid request sender")?;
+    ensure!(
+        kit::hub::is_seat(host) && !host.contains('_'),
+        "invalid host"
+    );
+    Ok(format!("doc.bridge.replay.{host}"))
+}
+
+// The new lease holder supplies only a reference. Read the original
+// draft here, under the identity that the hub bound to its request ID.
+async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
+    let seat = reference["seat"]
+        .as_str()
+        .filter(|s| kit::hub::is_seat(s))
+        .context("invalid seat")?;
+    if let Some(id) = reference["event"].as_str() {
+        let owner = reference["owner"].as_str().context("missing owner")?;
+        let prepare = reference["prepare"]
+            .as_bool()
+            .context("missing replay phase")?;
+        events::Event::at_sender(bus, seat, owner, id, prepare, Some(until)).await?;
+        return Ok(json!({"event":id}));
+    }
+    let key = format!("{}{seat}", dispatch::CONTROL);
+    let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
+    ensure!(
+        record["serving"].is_string()
+            && record["serving"] == reference["owner"]
+            && record["seat"] == json!({"kind":"control","name":seat}),
+        "seat moved"
+    );
+    let ask = record["asks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["id"] == reference["id"] && a["request"]["sender"] == bus.hub.identity())
+        .context("ask no longer pending")?;
+    let draft = draft_for(bus, seat, ask)?;
+    ensure!(bus.hub.clock().now() < until, "replay expired");
+    let kit::Answer::Reply(reply) = bus.hub.request(draft.clone(), until).await? else {
+        anyhow::bail!("unanswered replay")
+    };
+    checked(bus, &draft, &reply)?;
+    Ok(reply.to_json())
+}
+
+fn expiry(entry: &Value) -> Option<Time> {
+    kit::clock::parse_stamp(entry["until"].as_str()?)
+}
+
+// Each exchange has its own entry, including while the sender is down.
+// Reapply only that entry after a concurrent write. Reclaim expired
+// requests and replies on the next write to the mailbox.
+async fn update_mailbox(bus: &Bus, key: &str, attempt: &str, entry: Value) -> Result<()> {
+    loop {
+        let old = bus.hub.doc_get(key).await?;
+        let revision = old.as_ref().map(|doc| doc.revision);
+        let mut entries = old.map_or_else(|| json!({}), |doc| doc.value);
+        let now = bus.hub.clock().now();
+        if expiry(&entry).is_none_or(|until| until <= now) {
+            return Ok(());
+        }
+        entries
+            .as_object_mut()
+            .context("invalid replay mailbox")?
+            .retain(|_, row| expiry(row).is_some_and(|until| until > now));
+        if entry.get("reply").is_some() && entries[attempt].get("request").is_none() {
+            return Ok(());
+        }
+        entries[attempt] = entry.clone();
+        match bus.put(key, entries, revision).await {
+            Ok(_) => return Ok(()),
+            Err(kit::HubError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+pub(super) async fn exchange(
+    bus: &Bus,
+    sender: &str,
+    seat: &str,
+    mut reference: Value,
+) -> Result<Value> {
+    let key = mailbox(sender)?;
+    let owner = bus
+        .hub
+        .identity()
+        .strip_prefix("bridge.")
+        .context("invalid owner")?;
+    reference["owner"] = json!(owner);
+    reference["seat"] = json!(seat);
+    let clock = bus.hub.clock();
+    let until = kit::clock::whole_second_up(clock.now() + chrono::Duration::seconds(60));
+    let attempt = new_id();
+    let wait = async {
+        let entry = json!({"request":reference,"until":utc_stamp(until)});
+        update_mailbox(bus, &key, &attempt, entry).await?;
+        // A watch starts at the current revision, including an early reply.
+        let mut watch = bus.hub.doc_watch(&key).await?;
+        while let Some(doc) = watch.next().await {
+            if let Some(reply) = doc?.value[&attempt].get("reply") {
+                return Ok(reply.clone());
+            }
+        }
+        anyhow::bail!("replay mailbox closed")
+    };
+    tokio::select! {
+        result = wait => result,
+        () = clock.until(until) => anyhow::bail!("unanswered replay"),
+    }
+}
+
+async fn answer_attempt(
+    bus: &Bus,
+    key: &str,
+    id: String,
+    request: Value,
+    until: Time,
+) -> Result<()> {
+    // Uncertain replies leave the seat's journal intact.
+    let answer = resend(bus, &request, until).await.unwrap_or(Value::Null);
+    let entry = json!({"reply":answer,"until":utc_stamp(until)});
+    update_mailbox(bus, key, &id, entry).await
+}
+
+// A silent service must not delay other requests to the original sender.
+// Watch revisions repeat the pending entries, so start each attempt once.
+pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
+    let key = mailbox(bus.hub.identity())?;
+    let mut inbox = bus.hub.doc_watch(&key).await?;
+    let mut started = std::collections::BTreeSet::<String>::new();
+    let mut pending = FuturesUnordered::new();
+    loop {
+        let doc = tokio::select! {
+            next = inbox.next() => next.context("replay mailbox closed")??,
+            Some(done) = pending.next() => {
+                done?;
+                continue;
+            }
+        };
+        let entries = doc.value.as_object().context("invalid replay mailbox")?;
+        started.retain(|id| entries.contains_key(id));
+        for (id, entry) in entries {
+            let (Some(request), Some(until)) = (entry.get("request"), expiry(entry)) else {
+                continue;
+            };
+            if until <= bus.hub.clock().now() || !started.insert(id.clone()) {
+                continue;
+            }
+            pending.push(answer_attempt(
+                &bus,
+                &key,
+                id.clone(),
+                request.clone(),
+                until,
+            ));
+        }
+    }
+}
+
+async fn replay(bus: &Bus, record: &Document, seat: &str, id: &str) -> Result<()> {
+    let (draft, sender) = {
+        let doc = bus.record(record).await?;
+        let Some(ask) = doc.value["asks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|a| a["id"] == id && a.get("request").is_some())
+        else {
+            // A cancellation won before the replay started.
+            return Ok(());
+        };
+        let sender = ask["request"]["sender"]
+            .as_str()
+            .context("missing sender")?;
+        (draft_for(bus, seat, ask)?, sender.to_owned())
+    };
+    if sender == bus.hub.identity() {
+        submit(bus, record, draft, true).await?;
+    } else {
+        let reply = exchange(bus, &sender, seat, json!({"id":id}))
+            .await
+            .map_err(|_| Unknown(id.into()))?;
+        let message = Message::decode(&serde_json::to_vec(&reply)?, kit::Place::new("replies", 0))
+            .map_err(|_| Unknown(id.into()))?;
+        submitted(
+            bus,
+            record,
+            &draft,
+            true,
+            Ok(kit::Answer::Reply(Box::new(message))),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl SeatRt {
+    // Drive recovery alongside the inbox. A silent builder must never
+    // prevent a lease refresh, an answer note or a cancellation.
+    pub(super) async fn resume_sends(&mut self, bus: &Bus) -> Result<()> {
+        if self.retiring || !self.replays.is_empty() {
+            return Ok(());
+        }
+        let doc = bus.record(&self.doc).await?;
+        for event in events::pending(&doc.value)? {
+            if self.running.as_ref().is_some_and(|r| event.turn == r.id) {
+                continue;
+            }
+            let seat = self.cfg.name.clone();
+            let record = self.doc.clone();
+            let bus = bus.clone();
+            self.replays.spawn(async move {
+                if let Err(e) = event.replay(&bus, &record, &seat).await {
+                    tracing::warn!("event {} still pending: {e}", event.id);
+                }
+                Ok(())
+            });
+        }
+        for ask in doc.value["asks"].as_array().into_iter().flatten() {
+            if ask.get("request").is_none()
+                || !dispatch::waiting(ask)
+                || self.running.as_ref().is_some_and(|r| ask["turn"] == r.id)
+            {
+                continue;
+            }
+            let id = ask["id"].as_str().context("missing request id")?.to_owned();
+            let seat = self.cfg.name.clone();
+            let record = self.doc.clone();
+            let bus = bus.clone();
+            self.replays.spawn(async move {
+                match replay(&bus, &record, &seat, &id).await {
+                    Err(e) if e.is::<Unknown>() => {
+                        tracing::warn!("{e}");
+                        Ok(())
+                    }
+                    other => other,
+                }
+            });
+        }
+        Ok(())
+    }
+}

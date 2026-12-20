@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its priority, its open work and its closing (queue, priority, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391). Two streams give places (contracts/common/hub.toml): every `seq` here is a note's place in NOTE (note.>), as v2's are seqs of its notes stream; `folded.place` and `landed.place` are places in EVT (evt.>). State folds events and does not read NOTE (page 3, state: Reads every event): it takes a note from the event that names it, the evt.coordinator.decision that issued it (its `note`) or the evt.bridge.turn that admitted it (its `notes`), in either order, and keys it by its NOTE place, so a note named by both is folded once; `pending` says how the two combine. Only notes are folded as notes: v2's ready, blocked, receipt and done go out as events in v3 (evt.roles.<kind>, cmd.roles.note-send #2416), and approval goes to the lander as req.lander.land, so none has a NOTE place and none changes `last`, `seats` or a tree's `last`, which keep the last note through Ready and approval. The builder's summary is its `build` note (note.build; v2's `receipt` from builder-<label>).",
+  "description": "doc.state.task.<repo>.<n>: one task. v2 keeps every task in one text table, state key tasks (crates/gh/src/tasks.rs NotesIndex, render); this is one row of it, with its trees, folded from events. Added: its row of the claimable queue, its priority, its open work and its closing (queue, priority, pending, slot, landed, closed_at), which v2 keeps in the backlog and caps keys (#2391). Two streams give places (contracts/common/hub.toml): every `seq` here is a note's place in NOTE (note.>), as v2's are seqs of its notes stream; `folded.place` and `landed.place` are places in EVT (evt.>). State folds events and does not read NOTE (page 3, state: Reads every event): it takes a note from the event that names it, the evt.coordinator.decision that issued it (its `note`) or the evt.bridge.turn that admitted it (its `notes`), in either order, and keys it by its NOTE place, so a note named by both is folded once; `pending` says how the two combine. Only notes are folded as notes: v2's ready, blocked, receipt and done go out as events in v3 (evt.roles.<kind>, cmd.roles.note-send #2416), and approval goes to the lander as req.lander.land, so none has a NOTE place and none changes `last`, `seats` or a tree's `last`, which keep the last note through Ready and approval. The builder's summary is its `build` note (note.build; v2's `receipt` from builder-<label>). Added (#2445, #2449; hgl-ai#2448): the row of the fleet seen by task: its one state (`state`), the pull request and its head, the round of review, its workers with their bindings and costs, its cost, and the progress of what runs. Level: the task's.",
   "properties": {
     "repo": {
       "type": "string",
@@ -410,6 +410,253 @@
       "required": [
         "place"
       ]
+    },
+    "state": {
+      "type": "object",
+      "description": "Added (state card; #2449): the task's one state, since when, and for a task that waits for what. A reading of events, and no fact of its own: state publishes no event for a change.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": [
+            "QUEUED",
+            "CODING",
+            "FIXING",
+            "REVIEWING",
+            "DEBUGGING",
+            "BUILDING",
+            "TESTING",
+            "LANDING",
+            "WAITING",
+            "DONE"
+          ],
+          "description": "The task's one state (page 2, the fleet seen by task): where more than one thing of it runs, the first by the fixed order: a landing, a turn (an implementor's or a control seat's own work, then a reviewer's, a debugger's, a test writer's), a build, a test run."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Since when: the time at which the hub took the event that caused the change. A duration is between two such times."
+        },
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "That event's place in EVT; its row in doc.state.timeline names the change."
+        },
+        "for": {
+          "type": "string",
+          "enum": [
+            "review",
+            "signoff",
+            "build",
+            "test",
+            "queue",
+            "owner",
+            "hold",
+            "room",
+            "allowance",
+            "family",
+            "push",
+            "change",
+            "turn"
+          ],
+          "description": "WAITING only, while nothing runs for the task. It waits for a review, a sign-off, a build or a test run that was not run, its turn in the lander's queue, the owner, a hold, room in the count or in a limit, an allowance, a family that can review, the push of an owed round end, another change, or the start of a turn. Use `turn` only when no more specific reason applies. In particular, `hold`, `allowance` and `push` take precedence, and a pending review or sign-off keeps `review` or `signoff`."
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "For `turn`, the note kind without the `note.` prefix, such as `assign`, `sendback` or `test`. Otherwise, a detail for a person, such as the change it waits on."
+        }
+      },
+      "required": [
+        "name",
+        "since",
+        "place"
+      ],
+      "oneOf": [
+        {
+          "description": "WAITING for a specific reason.",
+          "properties": {
+            "name": {
+              "const": "WAITING"
+            },
+            "for": {
+              "enum": [
+                "review",
+                "signoff",
+                "build",
+                "test",
+                "queue",
+                "owner",
+                "hold",
+                "room",
+                "allowance",
+                "family",
+                "push",
+                "change"
+              ]
+            }
+          },
+          "required": [
+            "for"
+          ]
+        },
+        {
+          "description": "Outside WAITING there is nothing to wait for.",
+          "properties": {
+            "name": {
+              "enum": [
+                "QUEUED",
+                "CODING",
+                "FIXING",
+                "REVIEWING",
+                "DEBUGGING",
+                "BUILDING",
+                "TESTING",
+                "LANDING",
+                "DONE"
+              ]
+            },
+            "for": {
+              "enum": [],
+              "description": "Absent: no value passes an empty enum."
+            }
+          }
+        },
+        {
+          "description": "WAITING for a turn (#2509). The first binding (evt.bridge.seat bound) ends QUEUED and starts the wait at that event's place, even before the assign decision. For later turns the wait starts when a note for one of the task's seats is decided (evt.coordinator.decision) or taken (evt.bridge.note taken), whichever comes first. It ends when that turn starts (evt.bridge.turn started). A late decision cannot restart the wait.",
+          "properties": {
+            "name": {
+              "const": "WAITING"
+            },
+            "for": {
+              "const": "turn"
+            },
+            "detail": {
+              "pattern": "^[a-z][a-z0-9_-]*$"
+            }
+          },
+          "required": [
+            "for",
+            "detail"
+          ]
+        }
+      ]
+    },
+    "pr": {
+      "type": "object",
+      "description": "Added (state card): the task's pull request and its head.",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The pull request."
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Its head."
+        }
+      },
+      "required": [
+        "number"
+      ]
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Added (state card): the round of review: 0 before the first review, then the round of the latest review asked."
+    },
+    "workers": {
+      "type": "array",
+      "items": {
+        "$ref": "../common/binding.v1.schema.json",
+        "description": "One worker of the task (binding.v1: its binding in force, with its account, its model and its host), with what it has cost so far under every binding, as usage stated (evt.usage.cost). Shown as `model@account`.",
+        "properties": {
+          "worker": {
+            "$ref": "../bridge/seat-parts.v1.schema.json",
+            "description": "The worker, by its parts: a worker, never a control seat or a topic.",
+            "properties": {
+              "kind": {
+                "const": "worker"
+              }
+            }
+          },
+          "cost": {
+            "$ref": "../usage/figure.v1.schema.json",
+            "description": "What it has cost so far, under all its bindings."
+          }
+        },
+        "required": [
+          "worker"
+        ],
+        "oneOf": [
+          {
+            "description": "The pin updater's worker: its binding is of the host alone.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "const": "pin"
+                  }
+                }
+              },
+              "account": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          },
+          {
+            "description": "A worker whose role runs a model: its account and its model.",
+            "properties": {
+              "worker": {
+                "properties": {
+                  "role": {
+                    "pattern": "^(impl|review|debug|test|review-[a-z][a-z0-9-]{0,30})$"
+                  }
+                }
+              }
+            },
+            "required": [
+              "account",
+              "model"
+            ]
+          }
+        ]
+      },
+      "description": "Added (state card; #2449): the task's workers, each with its account, its model, its host, its binding and what it has cost so far. A control seat that works the task itself is no worker and is not here."
+    },
+    "cost": {
+      "$ref": "../usage/figure.v1.schema.json",
+      "description": "Added (#2449): what the task has cost so far, as usage stated it (evt.usage.cost); state counts nothing."
+    },
+    "progress": {
+      "type": "array",
+      "items": {
+        "$ref": "../common/progress.v1.schema.json",
+        "description": "The latest progress that a unit stated for work of the task (progress.v1), copied as it was stated: state reads no field of it. Dropped at the work's end (its result or not-run).",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "The unit that stated it: its kind is evt.<unit>.progress."
+          },
+          "place": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Its place in EVT."
+          }
+        },
+        "required": [
+          "unit",
+          "place"
+        ]
+      },
+      "description": "Added (state card; #2449): the progress of what runs, one entry for each piece of work."
     }
   },
   "required": [

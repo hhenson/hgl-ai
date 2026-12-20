@@ -1,0 +1,19 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "const HOST: &str = \"https://build01.corp.com/x\";\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "deployment-literal"
+    ],
+    "files": [
+      "units/tree/src/lib.rs"
+    ]
+  }
+}

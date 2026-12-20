@@ -1,0 +1,41 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "parts": 1,
+  "issue_text": {
+    "title": "v3 contracts: the flow services, the common shapes and build and test in the worker model (#2445)",
+    "body": "Part of #2379.",
+    "author": "hgl-bot",
+    "at": "2026-12-19T09:20:00Z"
+  },
+  "comments": [
+    {
+      "id": 87501,
+      "body": "[controller] Ready to dispatch.",
+      "at": "2026-12-19T13:13:00Z"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 11120,
+      "pr": 2480,
+      "head": "478ce0807bfbc374b9cf8c0e2bf44376be449701",
+      "author": "hgl-bot",
+      "verdict": "changes-requested",
+      "body": "[gemini] (r4) findings",
+      "at": "2026-12-19T17:00:00Z",
+      "findings": [
+        {
+          "path": "contracts/rules/doc.rules.v1.schema.json",
+          "line": 12,
+          "body": "P2: a hold's covers needs an end",
+          "resolved": false
+        }
+      ]
+    }
+  ],
+  "folded": {
+    "place": 121010,
+    "id": "forge-review-11120"
+  }
+}

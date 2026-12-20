@@ -1,0 +1,593 @@
+//! Dispatch, from routing/cap.rs. A revision of one private document fences
+//! admission across tasks. Write the reservation before asking, then keep
+//! the same step and note ids through redelivery. Each attempt asks anew.
+use crate::{
+    Binding, Complexity, Pool, Request, Rules, Snapshot, Task, Work, Worker,
+    events::{Fact, Step, fact},
+};
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
+use hgl_ai_kit::{
+    Answer, Check, Ctx, Draft, Handled, Hub, HubError, Message, Reply, Revision, Running, Service,
+    State, Unit, settings::HubSettings,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+const KEY: &str = "doc.coordinator.pool";
+const RULES: &str = "doc.rules.rules";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub hub: HubSettings,
+    pub families: BTreeMap<String, String>,
+    pub bind_seconds: u32,
+}
+
+/// The worker stays in parts up to the note transport (#2493).
+#[async_trait]
+pub trait Notes: Send + Sync {
+    fn addressed_to(&self, worker: &Worker, recipient: Option<&str>) -> bool;
+    async fn send(&self, hub: &dyn Hub, worker: &Worker, note: Draft) -> Result<()>;
+}
+
+pub struct Dispatch {
+    pub families: BTreeMap<String, String>,
+    pub bind_seconds: u32,
+    pub notes: Arc<dyn Notes>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    // Until the bridge document is visible, keep the binding that was asked.
+    reservations: Vec<(Worker, Binding)>,
+    row: Row,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Row {
+    task: Task,
+    work: Work,
+    label_id: Option<String>,
+    pending: Option<Step>,
+    deferred: Option<Waiting>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Waiting {
+    worker: Worker,
+    turn: Option<String>,
+    after: u64,
+}
+
+impl Waiting {
+    fn completed(&self, m: &Message) -> bool {
+        m.place.seq > self.after
+            && matches!(m.body["phase"].as_str(), Some("ended" | "failed"))
+            && self.turn.as_ref().is_none_or(|id| m.body["id"] == *id)
+            && m.body["seat"]["kind"] == "worker"
+            && serde_json::from_value::<Worker>(m.body["seat"].clone())
+                .is_ok_and(|w| w == self.worker)
+    }
+}
+
+impl Row {
+    fn key(task: &Task) -> String {
+        format!("doc.coordinator.task.{}", task.key())
+    }
+
+    async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
+        match hub.doc_get(&Self::key(task)).await? {
+            Some(doc) => Ok(serde_json::from_value(doc.value["row"].clone())?),
+            None => Ok(Self {
+                task: task.clone(),
+                work: Work::default(),
+                label_id: None,
+                pending: None,
+                deferred: None,
+            }),
+        }
+    }
+
+    // The shared CAS commits just one task's change with the reservations.
+    // Before another task replaces it, copy that row out by pool revision.
+    // A crash during the copy leaves the authoritative row in the pool.
+    async fn archive(&self, hub: &dyn Hub, revision: Revision) -> Result<()> {
+        let key = Self::key(&self.task);
+        let value = serde_json::json!({"revision":revision, "row":self});
+        if let Some(doc) = hub.doc_get(&key).await? {
+            let saved: Revision = serde_json::from_value(doc.value["revision"].clone())?;
+            ensure!(saved <= revision, "pool moved during admission");
+            if saved < revision {
+                hub.doc_update(&key, value, doc.revision).await?;
+            }
+        } else {
+            hub.doc_create(&key, value).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Journal {
+    async fn load(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Revision>)> {
+        match hub.doc_get(KEY).await? {
+            Some(doc) => {
+                let mut journal: Self = serde_json::from_value(doc.value)?;
+                if journal.row.task != *task {
+                    journal.row.archive(hub, doc.revision).await?;
+                    journal.row = Row::read(hub, task).await?;
+                }
+                Ok((journal, Some(doc.revision)))
+            }
+            None => Ok((
+                Self {
+                    reservations: Vec::new(),
+                    row: Row::read(hub, task).await?,
+                },
+                None,
+            )),
+        }
+    }
+
+    async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
+        let value = serde_json::to_value(self)?;
+        Ok(match rev {
+            None => hub.doc_create(KEY, value).await?,
+            Some(r) => hub.doc_update(KEY, value, r).await?,
+        })
+    }
+}
+
+async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
+    let mut values = Vec::new();
+    for name in hub.doc_keys(prefix).await? {
+        values.push(
+            hub.doc_get(&name)
+                .await?
+                .context("document moved during admission")?
+                .value,
+        );
+    }
+    Ok(values)
+}
+
+async fn rules(hub: &dyn Hub) -> Result<Rules> {
+    Ok(serde_json::from_value(
+        hub.doc_get(RULES)
+            .await?
+            .context("no rules document")?
+            .value,
+    )?)
+}
+
+#[derive(PartialEq)]
+enum Evidence {
+    Written,
+    Voided,
+    Unknown,
+}
+
+// A retry can be refused by the kit before reaching the bridge. Only the
+// seat's binding history can establish whether a previous attempt wrote.
+async fn reconcile(
+    hub: &dyn Hub,
+    step: &Step,
+    binding: &Binding,
+    reason: &str,
+    deferred: &mut Option<Waiting>,
+) -> Result<Evidence> {
+    let mut running = None;
+    for doc in documents(hub, "doc.bridge.seat.").await? {
+        if doc["seat"]["kind"] != "worker"
+            || serde_json::from_value::<Worker>(doc["seat"].clone())? != step.worker
+        {
+            continue;
+        }
+        // Look for our write first, even if another step has since bound
+        // the worker. Otherwise a consumed number can never arrive late.
+        let mut fenced = doc["cleared"] == true;
+        for entry in doc["bindings"].as_array().into_iter().flatten() {
+            if entry["step"] == step.id() {
+                ensure!(
+                    serde_json::from_value::<Binding>(entry.clone())? == *binding,
+                    "conflicting binding for step"
+                );
+                if entry["void"] == true {
+                    return Ok(Evidence::Voided);
+                }
+                return Ok(Evidence::Written);
+            }
+            fenced |= entry["number"]
+                .as_u64()
+                .is_some_and(|n| n >= binding.number);
+        }
+        if fenced
+            || doc["voided"]
+                .as_array()
+                .is_some_and(|numbers| numbers.iter().any(|n| *n == binding.number))
+        {
+            return Ok(Evidence::Voided);
+        }
+        running = doc["turn"]["id"].as_str().map(str::to_owned);
+    }
+    let reason = reason.to_ascii_lowercase();
+    if running.is_some() || (reason.contains("turn") && reason.contains("run")) {
+        *deferred = Some(Waiting {
+            worker: step.worker.clone(),
+            turn: running,
+            after: step.trigger,
+        });
+    }
+    Ok(Evidence::Unknown)
+}
+
+impl Dispatch {
+    pub async fn start(self, service: Service) -> Result<Running, HubError> {
+        service
+            .consume(&[
+                "evt.forge.issue",
+                "evt.bridge.turn",
+                "evt.roles.done",
+                "evt.lander.landed",
+            ])
+            .start(self)
+            .await
+    }
+
+    async fn finish(
+        &self,
+        hub: &dyn Hub,
+        journal: &mut Journal,
+        mut revision: Revision,
+        retry: bool,
+    ) -> Result<Handled> {
+        // Commit the removal only on a definite outcome. A timeout can
+        // still mean the bridge wrote the binding.
+        let step = journal.row.pending.as_ref().context("missing step")?;
+        let decision = step.decision_event();
+        let published = hub.fetch(&step.id()).await?;
+        if let Some(m) = &published {
+            ensure!(
+                m.env.sender == hub.identity()
+                    && m.env.kind == decision.kind
+                    && m.env.about == decision.about
+                    && m.body == decision.body,
+                "decision id already used"
+            );
+        } else if let Ok(pick) = &step.choice {
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+            let request = step.bind();
+            let id = request.id.clone().unwrap();
+            let Answer::Reply(answer) = hub.request(request, until).await? else {
+                bail!("binding unanswered")
+            };
+            let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
+            ensure!(id == reply_id, "bind reply id mismatch");
+            match reply.state {
+                State::Done => (),
+                State::Accepted => bail!("bind not complete"),
+                State::Refused => {
+                    let reason = reply.reason.unwrap_or_else(|| "bind refused".into());
+                    let mut evidence =
+                        reconcile(hub, step, &pick.binding, &reason, &mut journal.row.deferred)
+                            .await?;
+                    if retry && evidence == Evidence::Unknown {
+                        // A void can outlive the running turn. Save its wait
+                        // alongside the pending step before asking the bridge.
+                        if journal.row.deferred.is_some() {
+                            revision = journal.save(hub, Some(revision)).await?;
+                        }
+                        // The earlier write can still win the race. Only a
+                        // durable void fences its number. A done reply can
+                        // also mean the bridge found the original binding.
+                        let until =
+                            hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
+                        hub.request(step.void(), until).await?;
+                        evidence =
+                            reconcile(hub, step, &pick.binding, &reason, &mut journal.row.deferred)
+                                .await?;
+                        ensure!(evidence != Evidence::Unknown, "waiting for binding or void");
+                    }
+                    if evidence != Evidence::Written {
+                        journal
+                            .reservations
+                            .retain(|(w, b)| w != &step.worker || b != &pick.binding);
+                        journal.row.pending = None;
+                        journal.save(hub, Some(revision)).await?;
+                        return Ok(Handled::Refused(reason));
+                    }
+                }
+            }
+        }
+        if published.is_none() {
+            hub.publish(decision).await?;
+        }
+        if step.choice.is_ok() {
+            // The note can outlive JetStream's duplicate window.
+            let note = step.note();
+            if let Some(m) = hub.fetch(note.id.as_deref().unwrap()).await? {
+                ensure!(
+                    m.env.sender == hub.identity()
+                        && m.env.kind == note.kind
+                        && m.env.v == note.v
+                        && m.env.about == note.about
+                        && self.notes.addressed_to(&step.worker, m.env.to.as_deref())
+                        && m.body == note.body,
+                    "assignment id already used"
+                );
+            } else {
+                self.notes.send(hub, &step.worker, note).await?;
+            }
+        }
+        journal.row.pending = None;
+        journal.row.deferred = None;
+        journal.save(hub, Some(revision)).await?;
+        Ok(Handled::Done)
+    }
+
+    async fn bindings(hub: &dyn Hub, s: &mut Snapshot) -> Result<()> {
+        for doc in documents(hub, "doc.bridge.seat.").await? {
+            s.seat(doc)?;
+        }
+        // A newer binding replaces our reservation. A re-read cannot count both.
+        s.pending.retain(|w, b| {
+            !s.workers
+                .get(w)
+                .is_some_and(|h| h.cleared || h.last_number >= b.number)
+        });
+        Ok(())
+    }
+
+    async fn recommend(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+        class: Complexity,
+        s: &mut Snapshot,
+    ) -> Result<Result<crate::Recommendation, String>> {
+        let rules = rules(hub).await?;
+        // A bridge retains its history after landing. Restore the task's
+        // end marker and its own writers before counting those bindings.
+        let tasks: BTreeSet<_> = s
+            .workers
+            .keys()
+            .chain(s.pending.keys())
+            .map(|w| &w.task)
+            .chain(&s.slots)
+            .collect();
+        for task in tasks {
+            if task != &worker.task {
+                let mut work = Row::read(hub, task).await?.work;
+                if let Some(history) = s.tasks.remove(task) {
+                    work.writers.extend(history.writers);
+                }
+                s.tasks.insert(task.clone(), work);
+            }
+        }
+        for pr in documents(hub, "doc.state.pr.").await? {
+            let repo = pr["repo"].as_str().context("missing repo")?;
+            let number = pr["number"].as_u64().context("missing PR")?;
+            s.pulls.entry(repo.into()).or_default().insert(number);
+            if let Some(task) = pr.get("task") {
+                s.pr_tasks
+                    .entry(repo.into())
+                    .or_default()
+                    .insert(number, serde_json::from_value(task.clone())?);
+            }
+        }
+        let usage = documents(hub, "doc.usage.account.")
+            .await?
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        let pool = Pool {
+            rules: &rules,
+            families: &self.families,
+            snapshot: s,
+            usage: &usage,
+            now: hub.clock().now(),
+        };
+        Ok(pool.recommend(worker, class, Request::Bind, None))
+    }
+
+    async fn ready(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        m: &Message,
+        s: &mut Snapshot,
+    ) -> Result<Option<Step>> {
+        let trigger = m.place.seq;
+        let mut queued = None;
+        for doc in documents(hub, "doc.state.task.").await? {
+            let task: Task = serde_json::from_value(doc.clone())?;
+            if doc["slot"].is_object() {
+                s.slots.insert(task.clone());
+            }
+            if let Some(n) = doc["pr"]["number"].as_u64() {
+                s.task_prs.insert(task.clone(), n);
+            }
+            if task == row.task {
+                let folded = &doc["folded"];
+                let place = folded["place"].as_u64().context("missing state place")?;
+                ensure!(place >= row.work.labels_at, "state has not folded labels");
+                // A skipped label can occupy any place before this turn.
+                ensure!(
+                    place >= trigger.saturating_sub(1),
+                    "waiting for state before turn end"
+                );
+                queued = Some(
+                    doc["queue"].is_object()
+                        && doc.get("closed_at").is_none()
+                        && doc.get("landed").is_none(),
+                );
+                if queued == Some(true) {
+                    let anchor = (
+                        row.work.labels_at,
+                        row.label_id.as_deref().context("missing label id")?,
+                    );
+                    let through = (place, folded["id"].as_str().context("missing folded id")?);
+                    if let Some(label) =
+                        crate::timeline::latest(hub, &row.task, anchor, through).await?
+                    {
+                        // A later trigger will handle its own labels. Recover
+                        // any intervening label skipped before this turn.
+                        if label.place > trigger {
+                            return Ok(None);
+                        }
+                        row.work.labels_at = label.place;
+                        row.label_id = Some(label.id);
+                        row.work.class = label.class;
+                    }
+                }
+            }
+        }
+        if !queued.context("waiting for the task document")? {
+            return Ok(None);
+        }
+        let Some(class) = row.work.class else {
+            return Ok(None);
+        };
+        s.tasks.insert(row.task.clone(), row.work.clone());
+        let worker = row.task.worker("impl");
+        let choice = self.recommend(hub, &worker, class, s).await?;
+        if let Ok(pick) = &choice {
+            s.pending.insert(worker.clone(), pick.binding.clone());
+        }
+        Ok(Some(Step {
+            trigger,
+            worker,
+            class,
+            choice,
+        }))
+    }
+
+    async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        let Some(task) = fact.task() else {
+            return Ok(Handled::Done);
+        };
+        let (mut journal, revision) = Journal::load(hub, task).await?;
+        let trigger = m.place.seq;
+        // A skipped bind still reserves room. Only its own redelivery
+        // retries it, so unrelated tasks and completions can proceed.
+        if journal
+            .row
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.trigger == trigger)
+        {
+            // Fence a concurrent first refusal before another request can
+            // be in flight. On replay the previous outcome is unknown.
+            let revision = journal.save(hub, revision).await?;
+            return self.finish(hub, &mut journal, revision, true).await;
+        }
+        let row = &mut journal.row;
+        if row.work.ended {
+            return Ok(Handled::Done);
+        }
+        let mut snapshot = Snapshot {
+            pending: journal.reservations.into_iter().collect(),
+            ..Snapshot::default()
+        };
+        let previous_class = row.work.class;
+        let attempt = match fact {
+            Fact::Turn(task) => {
+                snapshot.record_turn(&m.body)?;
+                if let Some(history) = snapshot.tasks.remove(&task) {
+                    row.work.writers.extend(history.writers);
+                }
+                row.deferred.as_ref().is_some_and(|wait| wait.completed(m))
+            }
+            Fact::Closed(task) => {
+                snapshot.pending.retain(|w, _| w.task != task);
+                row.pending = None;
+                row.deferred = None;
+                row.work = Work {
+                    ended: true,
+                    ..Work::default()
+                };
+                false
+            }
+            Fact::Done(w, ask) => {
+                if let Some(asks) = row.work.asks.get_mut(&w.role) {
+                    asks.remove(&ask);
+                }
+                false
+            }
+            Fact::Labelled(_, class) => {
+                if trigger <= row.work.labels_at {
+                    return Ok(Handled::Done);
+                }
+                row.work.labels_at = trigger;
+                row.work.class = class;
+                row.label_id = Some(m.env.id.clone());
+                row.deferred = None;
+                true
+            }
+            Fact::Other => return Ok(Handled::Done),
+        };
+        if attempt {
+            Self::bindings(hub, &mut snapshot).await?;
+            if let Some(history) = snapshot.tasks.remove(&row.task) {
+                row.work.writers.extend(history.writers);
+            }
+            // Label edits can arrive in pieces while the queue still shows
+            // ready. A held task keeps its last complete class and its slot.
+            if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
+                row.work.class = row.work.class.or(previous_class);
+            } else if row.pending.is_none() && row.work.class.is_some() {
+                row.pending = self.ready(hub, row, m, &mut snapshot).await?;
+            }
+            row.deferred = None;
+        }
+        journal.reservations = snapshot.pending.into_iter().collect();
+        let revision = journal.save(hub, revision).await?;
+        if journal
+            .row
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.trigger == trigger)
+        {
+            return self.finish(hub, &mut journal, revision, false).await;
+        }
+        Ok(Handled::Done)
+    }
+}
+
+#[async_trait]
+impl Unit for Dispatch {
+    async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        let check = match rules(ctx.hub.as_ref()).await {
+            Ok(r)
+                if r.tasks_in_hand.is_some()
+                    && r.mix
+                        .iter()
+                        .flat_map(|row| &row.models)
+                        .all(|o| self.families.contains_key(&o.model)) =>
+            {
+                Check::ok("pool", "configured")
+            }
+            _ => Check::fail(
+                "pool",
+                "incomplete rules or model families",
+                "check rules and coordinator settings",
+            ),
+        };
+        vec![check]
+    }
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        let fact = match fact(m) {
+            Ok(f) => f,
+            Err(e) => return Handled::Refused(e.to_string()),
+        };
+        match self.handle_fact(ctx.hub.as_ref(), m, fact).await {
+            Ok(outcome) => outcome,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+}

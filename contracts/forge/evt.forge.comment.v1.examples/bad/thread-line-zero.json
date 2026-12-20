@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "comment-702",
+    "kind": "evt.forge.comment",
+    "v": 1,
+    "time": "20261219T100100Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "pr": 38
+    }
+  },
+  "body": {
+    "kind": "comment-created",
+    "number": 38,
+    "comment": 702,
+    "author": "lint[bot]",
+    "at": "2026-12-19T10:01:00Z",
+    "body": "This file mixes line endings.",
+    "review": 65,
+    "thread": {
+      "id": "702",
+      "path": "src/lines.rs",
+      "line": 0
+    }
+  }
+}

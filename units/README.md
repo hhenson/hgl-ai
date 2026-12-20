@@ -61,7 +61,7 @@ and files.
 The rules of `AGENTS.md` on real time, sleeps, polling and time-outs in tests hold for
 v3 by review until `checks` counts them. v2's counts read `crates/` only, and
 `structure`'s count of `FakeGh` and `deployment-literals` leave the three v3
-directories out: `checks` takes those rules over.
+directories out: `checks` takes the second over (`literals`) and the first stays open.
 
 ## What the gate runs
 
@@ -85,10 +85,15 @@ it.
 - **The contracts:** by `hgl-ai-ci v3-contracts`, each JSON file under `contracts/`
   parses, and each `<id>.schema.json` has `ok` and `bad` examples. Where the kit has
   its test target `contracts` (`kit/tests/contracts.rs`), that runs in place of this.
-- **`units/checks`:** where it exists, the gate runs
-  `cargo run --locked --manifest-path units/checks/Cargo.toml -- change --base BASE`
-  and `-- units` from the repository root in place of the change and lock rules.
-  Exit 0 passes. hgl-ai#2389 moves the two file checks of `crates/ci/src/v3.rs` there.
+- **`units/checks`:** where it exists, the gate runs its four commands from the
+  repository root, with `cargo run --locked --manifest-path units/checks/Cargo.toml --`,
+  in place of the change and lock rules: `change --base BASE` (a run with no base
+  judges no change), `contracts --base BASE` (without a base, the contracts' files
+  alone), `units` (the units' files and the lock rule) and `literals` (no host name,
+  home path or owner login in the three directories). Exit 0 passes; a finding names
+  the rule and the file. A refused change runs no other command. hgl-ai#2389 moved the
+  two file checks of `crates/ci/src/v3.rs` and v2's `deployment-literals` rule there,
+  and hgl-ai#2438 proves from the gate, in fixtures, that each rule rejects its case.
 
 A tool that the run needs and the builder lacks (`cargo`, `nats-server`; for `--hub`
 also `forgejo`, `node`, `npm`) fails the run by name.

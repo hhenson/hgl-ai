@@ -1,0 +1,34 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000017",
+    "kind": "req.builder.run",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "bridge.host-b",
+    "seat": "seat-b",
+    "role": "reviewer",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406,
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3"
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.bridge.host-b.17"
+  },
+  "body": {
+    "id": "20261218-181000-77ab10",
+    "repo": "hgl-ai",
+    "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "issue": 2406,
+    "purpose": "custom",
+    "unit": "builder",
+    "test": {
+      "steps": [
+        "probe-recipe"
+      ],
+      "times": 5
+    },
+    "notify": "seat-b"
+  }
+}

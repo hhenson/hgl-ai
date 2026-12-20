@@ -1,0 +1,19 @@
+{
+  "args": [
+    "literals"
+  ],
+  "request": {
+    "tree": {
+      "units/tree/src/lib.rs": "const HOME: &str = \"/home/alice/work\";\n"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "deployment-literal"
+    ],
+    "files": [
+      "units/tree/src/lib.rs"
+    ]
+  }
+}

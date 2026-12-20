@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "key": "host-a=demo=12=gate",
+    "user": {
+      "kind": "build",
+      "build": "20261219-090500-ab12cd"
+    }
+  },
+  "result": {
+    "key": "host-a=demo=12=gate",
+    "freed": true
+  }
+}

@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "cmd.checks.literals: `hgl-ai checks literals`: no host name, home path or owner login in a file of `contracts/`, `kit/` or `units/`, outside test code and outside the `*.examples` directories of the contracts (an example is never changed, and a seat id or a model in one is the contract's own), with no baseline. Rule: `deployment-literal`. v2's `deployment-literals` step (crates/ci/src/deployment.rs), moved: `selected` narrows to the three v3 directories, `parse_baseline` and the count comparison go, and its audited values are the protocol list of this unit, `units/checks/protocol.tsv`. An example is one run, as the kit plays it (kit/src/testing/contract.rs `command`): an `ok` one is run and what it printed is checked against this schema, a fixture that passes with exit 0 and one that a rule refuses with exit 3 and its findings; a `bad` one is a malformed invocation, which fails with its exit (1 where it names none). A finding names the rule and the file.",
+  "type": "object",
+  "required": [
+    "args",
+    "exit"
+  ],
+  "properties": {
+    "args": {
+      "description": "After `hgl-ai checks`, as the kit runs a unit's command: `literals` and its options. `--root DIR` names the checkout (the repository of the working directory where absent). The kit takes `--json` and `--request FILE` out before it matches a run to an example, so an example names neither.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096
+      }
+    },
+    "request": {
+      "description": "Where the run reads a tree that the request gives in place of a checkout: `tree` is each file of the head, by its path, and `base` each file of the base. With a request the options `--root` and `--base` are refused. This is how an example is a whole fixture.",
+      "type": "object",
+      "properties": {
+        "tree": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The files of the head: path to text."
+        },
+        "base": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "The files of the base: path to text. A run with no base judges what needs none."
+        }
+      }
+    },
+    "result": {
+      "description": "What the command printed with `--json`: its findings, none where it passed. A run that could not judge prints `error`.",
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "rule",
+              "file",
+              "message"
+            ],
+            "properties": {
+              "rule": {
+                "description": "The rule that found it.",
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "file": {
+                "description": "The file, relative to the repository root, that it names.",
+                "type": "string",
+                "minLength": 1
+              },
+              "line": {
+                "description": "Its line, where the rule has one.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              },
+              "advisory": {
+                "description": "The rule reports it and it does not fail the run: a run with only advisory findings exits 0.",
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "rules": {
+          "description": "The rules that found something, each once, in order.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          }
+        },
+        "files": {
+          "description": "The files that they name, each once, in order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": "string"
+        },
+        "checked": {
+          "description": "How many files it read.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "exit": {
+      "description": "0 passed (with no finding, or only advisory ones), 1 it could not judge (an unreadable tree, a bad request or option), 3 a gate is not met (a finding that is not advisory), 10 is the kit's and is never this command's.",
+      "type": "integer",
+      "enum": [
+        0,
+        1,
+        3,
+        10
+      ]
+    }
+  }
+}

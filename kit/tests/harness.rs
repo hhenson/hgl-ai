@@ -308,6 +308,101 @@ fn the_command_tests() {
     assert_eq!(report.played.len(), 6);
 }
 
+#[test]
+fn process_parsing_supplies_the_environment_and_keeps_command_input_separate() {
+    use std::io::Read as _;
+
+    struct Ask;
+    impl Command for Ask {
+        fn unit(&self) -> &str {
+            "ask"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+            unreachable!()
+        }
+        fn run_with_io(
+            &self,
+            ctx: &command::Ctx,
+            stdin: &mut dyn std::io::BufRead,
+            out: &mut dyn std::io::Write,
+        ) -> anyhow::Result<Done> {
+            assert_eq!(ctx.args, ["ask"]);
+            // Do not print the environment on failure.
+            assert!(ctx.env == std::env::vars_os().collect());
+            command::write_line(out, ctx.request.as_ref().unwrap())?;
+            let answer = command::read_bounded(stdin, "answer", 3)?;
+            Ok(Done::new(json!({"answer":answer}), ""))
+        }
+    }
+
+    let args = ["ask", "--request", "-", "--json"].map(String::from);
+    let request = br#"{"question":"ready?"}"#;
+    assert!(
+        command::parse(&args, &mut &request[..])
+            .unwrap()
+            .env
+            .is_empty()
+    );
+    let ask = |input: &mut dyn std::io::Read| {
+        let parsed = command::parse_process(&args, &mut &request[..]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command::run_parsed(&Ask, &args, parsed, input, &mut out, &mut err);
+        (code, out, err)
+    };
+    let (code, out, err) = ask(&mut b"yes more".as_slice().take(3));
+    assert_eq!(code, command::EXIT_OK);
+    assert!(err.is_empty());
+    assert_eq!(out, b"{\"question\":\"ready?\"}\n{\"answer\":\"yes\"}\n");
+
+    let (code, out, err) = ask(&mut b"yes more".as_slice());
+    assert_eq!(code, command::EXIT_FAIL);
+    assert_eq!(err, b"ask: answer is over the 3 byte limit\n");
+    assert_eq!(
+        out,
+        b"{\"question\":\"ready?\"}\n{\"error\":\"answer is over the 3 byte limit\"}\n"
+    );
+
+    let (code, out, err) = ask(&mut Closed);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(err.starts_with(b"ask: reading answer: "));
+    assert!(out.starts_with(b"{\"question\":\"ready?\"}\n{\"error\":\"reading answer: "));
+}
+
+#[test]
+fn a_unit_can_map_parse_errors_by_verb_before_dispatch() {
+    for verb in ["where", "run", "usage"] {
+        let (flag, reason) = if verb == "where" {
+            ("--request=-", "reading JSON from -")
+        } else {
+            ("--host-file", "--host-file needs a file")
+        };
+        let args = [verb, "--json", flag].map(String::from);
+        let mut input = std::io::empty();
+        let parsed = command::parse_process(&args, &mut input).map_err(|e| match verb {
+            "where" => command::Usage(format!("{e:#}\nusage: where")).into(),
+            _ => command::WithValue::new(e, json!({"verb":verb})).into(),
+        });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command::run_parsed(&Echo, &args, parsed, &mut input, &mut out, &mut err);
+        assert!(err.starts_with(format!("echo: {reason}").as_bytes()));
+        if verb == "where" {
+            assert_eq!(code, command::EXIT_USAGE);
+            assert!(err.starts_with(b"echo: reading JSON from -: EOF"));
+            assert!(err.ends_with(b"usage: where\n"));
+            assert!(out.is_empty());
+        } else {
+            assert_eq!(code, command::EXIT_FAIL);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+                json!({"verb":verb, "error":reason})
+            );
+        }
+    }
+}
+
 /// Accepts all that it is given.
 struct Lax;
 
@@ -330,10 +425,11 @@ fn a_command_that_accepts_a_bad_example_is_found() {
     let all = contract::command(&contracts(), &toml, &Lax)
         .findings
         .join("\n");
-    assert!(all.contains("bad/2.json: a bad example exits 0"), "{all}");
+    assert!(all.contains("bad/2.json: /request/text"), "{all}");
 }
 
-/// Says the wrong thing, and cannot reach the hub when it should refuse its input.
+/// A different result and a different refusal status are allowed. Only the
+/// result with the wrong type fails.
 struct Wrong;
 
 impl Command for Wrong {
@@ -344,17 +440,13 @@ impl Command for Wrong {
         "v1"
     }
     fn run(&self, ctx: &command::Ctx) -> anyhow::Result<Done> {
-        match ctx.request.as_ref().and_then(|r| r["text"].as_str()) {
-            Some("") | None => Err(hgl_ai_kit::HubError::Unreachable {
-                url: "nats://hub".into(),
-                reason: "no route".into(),
-            }
-            .into()),
-            Some(_) => Ok(Done::new(
-                json!({ "said": "something else", "more": 1 }),
-                "",
-            )),
+        if ctx.request.as_ref().unwrap()["text"] == "" {
+            return Err(command::NotReady("offline".into()).into());
         }
+        if ctx.args.iter().any(|a| a == "--loud") {
+            return Ok(Done::new(json!({"said": 1}), ""));
+        }
+        Ok(Done::new(json!({"said": "something else"}), ""))
     }
 }
 
@@ -362,17 +454,326 @@ impl Command for Wrong {
 fn a_command_that_prints_or_exits_otherwise_is_found() {
     let toml = unit_toml("name = \"echo\"\nprovides = [\"cmd.echo.say.v1\"]\n");
     let report = contract::command(&contracts(), &toml, &Wrong);
-    let all = report.findings.join("\n");
+    assert_eq!(report.findings.len(), 1, "{report:?}");
     assert!(
-        all.contains("bad/1.json: exit 10, where the example has 1"),
-        "{all}"
+        report.findings[0].contains("ok/2.json: /result/said"),
+        "{report:?}"
     );
-    // A bad one's result, where its example has one, is what it printed.
-    assert!(all.contains(r#"bad/3.json: it printed {"error":"#), "{all}");
+}
+
+#[test]
+fn a_unit_can_check_one_record_and_compare_it_to_an_example() {
+    let mut run = json!({"args":["say"], "exit":0, "result":{"said":"hi","more":1}});
+    let example = json!({"args":["say"], "exit":0, "result":{"said":"hi"}});
+    assert!(contract::within(&example, &run));
+    run["result"]["said"] = "hello".into();
+    assert!(!contract::within(&example, &run));
+    assert!(contract::check(&contracts(), "cmd.echo.say.v1", &run).is_empty());
+    run["exit"] = 10.into();
+    assert!(!contract::check(&contracts(), "cmd.echo.say.v1", &run).is_empty());
+}
+
+const PROMPT: &str = "name = \"prompt\"\nprovides = [\"cmd.prompt.ask.v1\"]\n";
+
+struct Prompt;
+
+impl Command for Prompt {
+    fn unit(&self) -> &str {
+        "prompt"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn words(&self, id: &str) -> Vec<String> {
+        assert_eq!(id, "cmd.prompt.ask.v1");
+        vec!["prompt".into(), "ask".into()]
+    }
+    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+        unreachable!()
+    }
+    fn run_with_io(
+        &self,
+        ctx: &command::Ctx,
+        stdin: &mut dyn std::io::BufRead,
+        out: &mut dyn std::io::Write,
+    ) -> anyhow::Result<Done> {
+        assert_eq!(ctx.args[..2], ["prompt", "ask"]);
+        if ctx.args[2] == "--invalid-option" {
+            assert!(ctx.env.is_empty());
+            return Err(
+                command::Usage("invalid --invalid-option\nUsage: prompt ask".into()).into(),
+            );
+        }
+        assert!(ctx.json);
+        // v2 seats::adapter injects PATH and HOME only.
+        assert_eq!(ctx.env.len(), 2);
+        assert_eq!(ctx.env[std::ffi::OsStr::new("PATH")], "tools");
+        assert_eq!(ctx.env[std::ffi::OsStr::new("HOME")], "user");
+        let (file, number, answer) = match &ctx.args[2..] {
+            [flag, file] if flag == "--binding" => (file.as_str(), 2, "no"),
+            [arg] => (arg.strip_prefix("--binding=").unwrap(), 1, "yes"),
+            args => panic!("{args:?}"),
+        };
+        assert!(Path::new(file).starts_with(std::env::temp_dir()));
+        let binding: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        assert_eq!(binding, json!({"number":number}));
+        let question = ctx.request.as_ref().unwrap();
+        assert_eq!(question, &json!({"question":"ready?"}));
+        command::write_line(out, question)?;
+        let mut input = String::new();
+        stdin.read_line(&mut input)?;
+        assert_eq!(input, format!("{answer}\n"));
+        Ok(Done::new(json!({"answer":answer}), answer))
+    }
+}
+
+#[test]
+fn a_run_gets_the_words_files_environment_and_input_and_keeps_the_original_args() {
+    let report = contract::command(&contracts(), &unit_toml(PROMPT), &Prompt);
+    report.assert_clean();
+    assert_eq!(report.played.len(), 5); // health, both flag forms, usage and bad result
+    assert!(report.played.iter().any(|f| f.ends_with("bad/result.json")));
+    assert_eq!(report.not_run.len(), 2);
+    assert!(report.not_run[0].ends_with("ok/absent.json"));
+    assert!(report.not_run[1].ends_with("ok/conversation.json"));
+}
+
+struct Closed;
+impl std::io::Read for Closed {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+/// v2 closed_stdout::invalid_option_preserves_the_parse_exit_status.
+#[test]
+fn invalid_option_preserves_the_parse_exit_status() {
+    let mut args = vec!["prompt".into(), "ask".into(), "--invalid-option".into()];
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            command::run(&Prompt, &args, &mut std::io::empty(), &mut out, &mut err),
+            2
+        );
+        assert!(String::from_utf8(err).unwrap().contains("--invalid-option"));
+        assert_eq!(
+            command::run(&Prompt, &args, &mut std::io::empty(), &mut out, &mut Closed),
+            2
+        );
+        assert!(out.is_empty());
+        args.push("--json".into());
+    }
+}
+
+struct Stream(bool);
+
+impl Command for Stream {
+    fn unit(&self) -> &str {
+        "stream"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+        Ok(Done::new(json!({"done":true}), "done"))
+    }
+    fn run_with_io(
+        &self,
+        ctx: &command::Ctx,
+        _: &mut dyn std::io::BufRead,
+        out: &mut dyn std::io::Write,
+    ) -> anyhow::Result<Done> {
+        if self.0 {
+            writeln!(out, "unexpected text")?;
+        } else {
+            command::write_line(out, &json!({"progress":1}))?;
+        }
+        self.run(ctx)
+    }
+}
+
+#[test]
+fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
+    for args in [vec![], vec!["--json".into()]] {
+        let mut err = Vec::new();
+        let mut input = std::io::empty();
+        // A direct write and a buffered flush can each see the closed reader.
+        let mut buffered = std::io::BufWriter::new(Closed);
+        for out in [&mut Closed as &mut dyn std::io::Write, &mut buffered] {
+            let code = command::run(&Stream(false), &args, &mut input, out, &mut err);
+            assert_eq!(code, command::EXIT_OK);
+            assert!(err.is_empty());
+        }
+
+        let failure =
+            command::WithValue::new(command::NotReady("blocked".into()), json!({})).text("blocked");
+        let code = command::run_parsed(
+            &Echo,
+            &args,
+            Err(failure.into()),
+            &mut input,
+            &mut Closed,
+            &mut err,
+        );
+        assert_eq!(code, command::EXIT_NOT_READY);
+        assert_eq!(err, b"echo: not ready: blocked\n");
+    }
+
+    let args = ["--json".into()];
+    let mut err = Vec::new();
+    let code = command::run(&Echo, &args, &mut std::io::empty(), &mut Closed, &mut err);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert_eq!(err, b"echo: nothing to say\n");
+}
+
+#[test]
+fn a_line_is_flushed_before_the_result_with_and_without_json() {
+    for json in [false, true] {
+        let mut out = std::io::BufWriter::new(Vec::new());
+        let args = if json { vec!["--json".into()] } else { vec![] };
+        let code = command::run(
+            &Stream(false),
+            &args,
+            &mut std::io::empty(),
+            &mut out,
+            &mut std::io::sink(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(out.get_ref(), b"{\"progress\":1}\n");
+        assert_eq!(
+            out.buffer(),
+            if json {
+                &b"{\"done\":true}\n"[..]
+            } else {
+                b"done\n"
+            }
+        );
+    }
+}
+
+#[test]
+fn non_json_lines_are_a_finding() {
+    let report = contract::command(&contracts(), &unit_toml(PROMPT), &Stream(true));
+    assert_eq!(report.findings.len(), 4, "{report:?}");
     assert!(
-        all.contains(r#"ok/1.json: it printed {"more":1,"said":"something else"}, where the example has {"said":"hi"}"#),
-        "{all}"
+        report
+            .findings
+            .iter()
+            .all(|f| f.contains("invalid JSON line"))
     );
+}
+
+/// One fixed success per verb, whatever provider or state the example describes.
+struct Seat {
+    answers: std::collections::BTreeMap<String, serde_json::Value>,
+    lax: bool,
+}
+
+impl Command for Seat {
+    fn unit(&self) -> &str {
+        "seat"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn words(&self, id: &str) -> Vec<String> {
+        vec![id.split('.').nth(2).unwrap().into()]
+    }
+    fn run(&self, ctx: &command::Ctx) -> anyhow::Result<Done> {
+        let verb = &ctx.args[0];
+        if !self.lax {
+            if ctx.args.iter().any(|a| a == "--bogus") {
+                return Err(command::Usage("Usage: forget --request FILE".into()).into());
+            }
+            if let Some(req) = &ctx.request {
+                let valid = match verb.as_str() {
+                    "accepts" => req["model"].is_string(),
+                    "forget" => req["binding"]["seat"].is_object(),
+                    "import" => req["binding"].is_object() && req["level"] != "task-only",
+                    "login" => matches!(req["by"].as_str(), Some("device" | "pasted")),
+                    "where" => req["account"].is_string() && req["binding"]["number"].is_number(),
+                    _ => true,
+                };
+                anyhow::ensure!(valid, "invalid request");
+            }
+        }
+        Ok(Done::new(self.answers[verb].clone(), ""))
+    }
+}
+
+#[test]
+fn seat_plays_every_complete_example_and_finds_only_bad_inputs_on_success() {
+    use hgl_ai_kit::testing::player::Contracts;
+    let roots = [manifest().join("../contracts")];
+    let contracts = Contracts::open(&roots).unwrap();
+    let ids: Vec<_> = contracts
+        .ids()
+        .filter(|id| id.starts_with("cmd.seat."))
+        .collect();
+    let toml = unit_toml(&format!("name = \"seat\"\nprovides = {ids:?}\n"));
+    let mut seat = Seat {
+        answers: Default::default(),
+        lax: false,
+    };
+    for id in ids {
+        let (ok, _) = contracts.examples(id).unwrap();
+        let success = ok.iter().find(|e| e.value["exit"] == 0).unwrap();
+        seat.answers
+            .insert(seat.words(id).remove(0), success.value["result"].clone());
+    }
+
+    let report = contract::command(&roots, &toml, &seat);
+    report.assert_clean();
+    assert_eq!(
+        report
+            .played
+            .iter()
+            .filter(|f| f.ends_with(".json"))
+            .count(),
+        42
+    );
+    assert_eq!(report.not_run.len(), 4);
+    for file in [
+        "ok/forgotten.json",
+        "bad/unknown-code.json",
+        "ok/not-accepted.json",
+        "ok/timed-out.json",
+    ] {
+        assert!(
+            report.not_run.iter().any(|f| f.ends_with(file)),
+            "{report:?}"
+        );
+    }
+    seat.lax = true;
+    let report = contract::command(&roots, &toml, &seat);
+    // Success also fails on the ok usage error, since forget needs a request on success.
+    let expected = [
+        "accepts.v1.examples/bad/without-model.json",
+        "forget.v1.examples/bad/seat-as-written-name.json",
+        "forget.v1.examples/ok/usage-error.json",
+        "import.v1.examples/bad/task-only.json",
+        "import.v1.examples/bad/without-binding.json",
+        "login.v1.examples/bad/unknown-way.json",
+        "where.v1.examples/bad/binding-without-number.json",
+        "where.v1.examples/bad/without-account.json",
+    ];
+    assert_eq!(report.findings.len(), expected.len(), "{report:?}");
+    for file in expected {
+        assert!(
+            report.findings.iter().any(|f| f.contains(file)),
+            "{file}: {report:?}"
+        );
+    }
 }
 
 /// The stand-in is a real process, so it is of the integration tier.
@@ -380,18 +781,21 @@ fn a_command_that_prints_or_exits_otherwise_is_found() {
 #[test]
 fn the_command_player_answers_from_its_examples() {
     use hgl_ai_kit::testing::command_player::CommandPlayer;
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
     let dir = std::env::temp_dir().join(format!("kit-player-{}", hgl_ai_kit::hub::new_id()));
     let player = CommandPlayer::new(&contracts(), "cmd.echo.say.v1", &dir).unwrap();
-    let run = |args: &[&str]| {
-        let mut child = Command::new(player.program())
+    let start = |player: &CommandPlayer, args: &[&str]| {
+        Command::new(player.program())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap();
+            .unwrap()
+    };
+    let run = |args: &[&str]| {
+        let mut child = start(&player, args);
         child
             .stdin
             .take()
@@ -414,6 +818,42 @@ fn the_command_player_answers_from_its_examples() {
         json!({ "args": ["say", "--loud"], "request": { "text": "hi" } })
     );
     assert_eq!(runs.len(), 3);
+
+    let player =
+        CommandPlayer::new(&contracts(), "cmd.prompt.ask.v1", &dir.join("prompt")).unwrap();
+    player.words(&["prompt", "ask"]).unwrap();
+    let request = dir.join("actual.json");
+    let binding = dir.join("other.json");
+    std::fs::write(&request, r#"{"question":"ready?"}"#).unwrap();
+    std::fs::write(&binding, r#"{"number":2}"#).unwrap();
+    let file = format!("--binding={}", binding.display());
+    let args = [
+        "--json",
+        "prompt",
+        "ask",
+        "--host-file=h.toml",
+        "--request",
+        request.to_str().unwrap(),
+        &file,
+    ];
+    let mut child = start(&player, &args);
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    // The caller waits for a prompt. The player waits for one line, even with stdin open.
+    assert_eq!(lines.next().unwrap().unwrap(), r#"{"question":"ready?"}"#);
+    writeln!(child.stdin.as_mut().unwrap(), "actual input").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), r#"{"answer":"no"}"#);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        player.runs(),
+        [json!({
+            "args": [], "request":{"question":"ready?"}, "binding":{"number":2}, "input":"actual input"
+        })]
+    );
+    for bad in [&args[3..], &args[..6]] {
+        let output = start(&player, bad).wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
