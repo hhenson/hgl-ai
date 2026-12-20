@@ -1,0 +1,284 @@
+//! Each command holds the stable place lock from inspection through publication.
+//! Each tree's claim survives the command and is cleared only by a matching free.
+use super::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::io::ErrorKind;
+
+pub(crate) fn invalid(reason: &str) -> TreeError {
+    TreeError::Invalid(reason.into())
+}
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T> {
+    serde_json::from_value(v.clone()).map_err(|_| invalid("invalid tree request or record"))
+}
+fn pattern(s: &str, re: &str) -> bool {
+    regex::Regex::new(re).unwrap().is_match(s)
+}
+pub(crate) fn number(s: &str) -> Result<u64> {
+    if !pattern(s, "^[1-9][0-9]{0,18}$") {
+        return Err(invalid("bad issue number"));
+    }
+    s.parse().map_err(|_| invalid("bad issue number"))
+}
+pub(crate) fn build_id(s: &str) -> bool {
+    pattern(s, "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum User {
+    Turn { seat: Actor, turn: String },
+    Build { build: String },
+    Run { run: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum Actor {
+    Worker {
+        role: String,
+        repo: String,
+        issue: u64,
+    },
+    Topic {
+        name: String,
+        repo: String,
+        issue: u64,
+    },
+    Control {
+        name: String,
+    },
+}
+impl User {
+    pub fn read(v: &Value) -> Result<Self> {
+        let user: Self = parse(v)?;
+        let valid = match &user {
+            User::Build { build } => build_id(build),
+            User::Run { run } => build_id(run),
+            User::Turn { seat, turn } => {
+                let right_seat = match seat {
+                    Actor::Worker { role, repo, issue } => {
+                        *issue > 0
+                            && check_task_repo(repo).is_ok()
+                            && pattern(
+                                role,
+                                "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$",
+                            )
+                            && v["seat"].get("name").is_none()
+                    }
+                    Actor::Topic { name, repo, issue } => {
+                        *issue > 0
+                            && check_task_repo(repo).is_ok()
+                            && valid_name(name, true)
+                            && v["seat"].get("role").is_none()
+                    }
+                    Actor::Control { name } => {
+                        valid_name(name, true)
+                            && ["role", "repo", "issue"]
+                                .iter()
+                                .all(|k| v["seat"].get(k).is_none())
+                    }
+                };
+                right_seat && pattern(turn, "^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9_-]{1,143}$")
+            }
+        };
+        let known = json!(user);
+        if !valid
+            || ["turn", "seat", "build", "run"]
+                .iter()
+                .any(|k| v.get(k).is_some() && known.get(k).is_none())
+        {
+            return Err(invalid("invalid tree user"));
+        }
+        Ok(user)
+    }
+    pub fn build(&self) -> bool {
+        matches!(self, Self::Build { .. })
+    }
+    pub fn review(&self) -> bool {
+        matches!(self, Self::Turn{seat:Actor::Worker{role,..},..} if role=="review"||role.starts_with("review-"))
+    }
+    pub fn busy(&self, key: &str) -> TreeError {
+        TreeError::Refused("in-use", format!("{} has {key}", json!(self)))
+    }
+}
+
+pub(crate) fn real_dir(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(TreeError::Escape(path.into())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(TreeError::io(path, e)),
+    }
+}
+pub(crate) fn user_at(dir: &Path) -> Result<Option<User>> {
+    if !real_dir(dir)? {
+        return Ok(None);
+    }
+    let file = dir.join("user.json");
+    match read_regular(&file) {
+        Ok(s) => Ok(Some(User::read(
+            &serde_json::from_str(&s).map_err(|_| invalid("invalid user record"))?,
+        )?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TreeError::io(&file, e)),
+    }
+}
+pub(crate) fn publish(path: &Path, v: &impl Serialize) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+        .map_err(|e| TreeError::io(path, e))?;
+    serde_json::to_writer(&mut tmp, v).map_err(|source| TreeError::Json {
+        path: path.into(),
+        source,
+    })?;
+    tmp.persist(path)
+        .map_err(|e| TreeError::io(path, e.error))?;
+    Ok(())
+}
+
+pub(crate) struct Place {
+    pub root: PathBuf,
+    pub dir: PathBuf,
+    pub key: String,
+    pub repo: String,
+    pub task: Option<TaskKey>,
+    pub suffix: Option<&'static str>,
+}
+impl Place {
+    pub fn parse(t: &Trees, key: &str) -> Result<Self> {
+        let bits: Vec<_> = key.split('=').collect();
+        let [host, repo, rest @ ..] = bits.as_slice() else {
+            return Err(invalid("invalid key"));
+        };
+        if *host != t.host {
+            return Err(invalid("tree belongs to another host"));
+        }
+        check_task_repo(repo)?;
+        let (task, suffix, root, dir) = match rest {
+            [] => {
+                let root = t.layout.root().join(".main").join(repo);
+                (None, None, root.clone(), root)
+            }
+            [issue] | [issue, _] => {
+                let task = TaskKey {
+                    repo: repo.to_string(),
+                    issue: number(issue)?,
+                };
+                let suffix = match rest.get(1).copied() {
+                    None => None,
+                    Some("test") => Some("test"),
+                    Some("debug") => Some("debug"),
+                    Some("gate") => Some("gate"),
+                    _ => return Err(invalid("invalid tree purpose")),
+                };
+                let primary = t.layout.task_dir(&Seat::default(), &task, false)?;
+                let root = primary.parent().unwrap().to_owned();
+                let dir = match suffix {
+                    Some(s) => root.join(format!("{task}-{s}")),
+                    None => primary,
+                };
+                (Some(task), suffix, root, dir)
+            }
+            _ => return Err(invalid("invalid key")),
+        };
+        Ok(Self {
+            root,
+            dir,
+            key: key.into(),
+            repo: repo.to_string(),
+            task,
+            suffix,
+        })
+    }
+    pub fn primary(&self, t: &Trees) -> Result<Self> {
+        Self::parse(t, self.key.rsplit_once('=').unwrap().0)
+    }
+    pub fn trees(&self, t: &Trees) -> Result<Vec<Self>> {
+        let mut found = Vec::new();
+        for tail in ["", "=test", "=debug", "=gate"] {
+            if self.task.is_none() && !tail.is_empty() {
+                break;
+            }
+            let tree = Self::parse(t, &format!("{}{tail}", self.key))?;
+            if real_dir(&tree.dir)? {
+                found.push(tree)
+            }
+        }
+        Ok(found)
+    }
+    pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
+        if let Some(owner) = user_at(&self.dir)? {
+            if Some(&owner) != expected {
+                return Err(owner.busy(&self.key));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub fn file(&self, task: &TaskKey) -> Result<TaskFile> {
+        let file = read_task(&self.dir)?;
+        if !file.seat.absent() || file.task() != *task {
+            return Err(invalid("task.json names another tree"));
+        }
+        Ok(file)
+    }
+    pub fn retired(&self) -> PathBuf {
+        self.root.with_file_name(format!(
+            ".retired-{}",
+            self.root.file_name().unwrap().to_string_lossy()
+        ))
+    }
+    pub fn mark(&self) -> PathBuf {
+        self.root.with_file_name(format!(
+            ".removed-{}",
+            self.root.file_name().unwrap().to_string_lossy()
+        ))
+    }
+    pub fn removed(&self) -> Result<bool> {
+        for path in [self.mark(), self.retired()] {
+            match path.symlink_metadata() {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(TreeError::io(&path, e)),
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Trees {
+    pub(crate) fn inspect_lock(&self, dir: &Path) -> Result<BTreeMap<String, lock::FileLock>> {
+        let mut held = BTreeMap::new();
+        if !lock::FileLock::guard_turn(self.layout.root(), dir, &mut held)
+            .map_err(|e| TreeError::io(dir, e))?
+        {
+            return Err(TreeError::Refused(
+                "in-use",
+                "another command holds the place lock".into(),
+            ));
+        }
+        Ok(held)
+    }
+
+    pub(crate) fn places(&self) -> Result<Vec<Place>> {
+        let mut places = Vec::new();
+        for sub in [".tasks", ".main"] {
+            let parent = self.layout.root().join(sub);
+            if !real_dir(&parent)? {
+                continue;
+            }
+            for entry in read_dir(&parent)? {
+                let name = entry.file_name();
+                let Some(name) = name.to_str().filter(|n| !n.starts_with('.')) else {
+                    continue;
+                };
+                let place =
+                    Place::parse(self, &format!("{}={}", self.host, name.replace('#', "=")))?;
+                if place.root != entry.path() || place.suffix.is_some() {
+                    return Err(invalid("unexpected place name"));
+                }
+                places.push(place);
+            }
+        }
+        Ok(places)
+    }
+}
