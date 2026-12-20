@@ -77,6 +77,7 @@ impl Event {
             return Err(error);
         }
         ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+        let mut message_pending = false;
         for old in pending(&doc.value)? {
             if old.operation() == operation {
                 drop(doc);
@@ -85,12 +86,12 @@ impl Event {
                     .map_err(|_| old.unknown())?;
                 return Ok(json!({"id":old.id}));
             }
-            // A withdrawal must not overtake its ask, nor may a new ask
-            // reuse a thread while an earlier withdrawal is unsettled.
-            ensure!(
-                old.about.ask != self.about.ask,
-                "thread has a pending event"
-            );
+            if old.about.ask == self.about.ask {
+                // Only a message leaves the current question and its receipts
+                // intact. An unsettled withdrawal must still block reopening.
+                ensure!(old.body["type"] == "message", "thread has a pending event");
+                message_pending = true;
+            }
         }
         if let Some(row) = doc.value["asks"]
             .as_array()
@@ -106,6 +107,7 @@ impl Event {
         {
             return Ok(json!({"id":id}));
         }
+        ensure!(!message_pending, "thread has a pending event");
         let draft = self.draft(seat);
         let (env, body) = draft.clone().stamp(&self.sender, bus.hub.clock().as_ref());
         let message = Message {
