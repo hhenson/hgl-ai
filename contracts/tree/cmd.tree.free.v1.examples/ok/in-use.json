@@ -1,0 +1,19 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 1,
+  "request": {
+    "key": "host-a=demo=12",
+    "user": {
+      "kind": "run",
+      "run": "20261219-085100-c0ffee"
+    }
+  },
+  "result": {
+    "error": "build 20261219-085000-4c2a19 has the tree",
+    "code": "in-use"
+  }
+}

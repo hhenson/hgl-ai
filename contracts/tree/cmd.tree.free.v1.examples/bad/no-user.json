@@ -1,0 +1,15 @@
+{
+  "args": [
+    "--request",
+    "free.json",
+    "--json"
+  ],
+  "exit": 0,
+  "request": {
+    "key": "host-a=demo=12=gate"
+  },
+  "result": {
+    "key": "host-a=demo=12=gate",
+    "freed": true
+  }
+}

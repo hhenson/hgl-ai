@@ -1,0 +1,189 @@
+//! v2 HoldView and Holds::holding, with the scopes of doc.rules and
+//! ordered revisions in place of the cached state key.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct SeatConfig {
+    pub name: String,
+    pub role: String,
+    pub binding: Value,
+    pub text: String,
+}
+
+impl SeatConfig {
+    pub fn seat(&self) -> Value {
+        json!({"kind":"control","name":self.name})
+    }
+
+    pub fn stamp_binding(&self, event: &mut Value) {
+        for key in ["host", "runtime", "family", "model", "account", "effort"] {
+            if let Some(value) = self.binding.get(key) {
+                event[key] = value.clone();
+            }
+        }
+    }
+
+    fn resolve(row: &Value, rules: &Value, opts: &Options) -> Result<Option<Self>> {
+        let host = opts.host.as_str();
+        let name = row["name"].as_str().context("no name")?;
+        let role = row["role"].as_str().context("no role")?;
+        if !matches!(
+            role,
+            "controller" | "architect" | "designer" | "triage" | "screen"
+        ) {
+            return Ok(None);
+        }
+        let (account, runtime) = if let Some(a) = row["account"].as_str() {
+            let account = &rules["accounts"][a];
+            ensure!(account.is_object(), "unknown account");
+            if account["host"] != host {
+                return Ok(None);
+            }
+            (a, &account["runtime"])
+        } else {
+            let here = &rules["fleet"]["bridge_hosts"][host];
+            if !here
+                .as_array()
+                .is_some_and(|seats| seats.contains(&row["name"]))
+            {
+                return Ok(None);
+            }
+            (row["profile"].as_str().unwrap_or(name), &row["runtime"])
+        };
+        let family = row["family"].as_str().unwrap_or(match runtime.as_str() {
+            Some("codex") => "gpt",
+            Some("agy") => "gemini",
+            Some("claude") => "claude",
+            Some("kimi") => "kimi",
+            _ => anyhow::bail!("unknown runtime"),
+        });
+        let model = row["model"]
+            .as_str()
+            .or_else(|| {
+                opts.models
+                    .get(family)?
+                    .get(row["tier"].as_str()?)
+                    .map(String::as_str)
+            })
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .context("unresolved model")?;
+        let mut binding = json!({"index":0,"host":host,"runtime":runtime,"family":family,"model":model,"account":account});
+        for key in ["effort", "profile"] {
+            if let Some(v) = row.get(key) {
+                ensure!(v != "", "empty {key}");
+                binding[key] = v.clone();
+            }
+        }
+        Ok(Some(Self {
+            name: name.into(),
+            role: role.into(),
+            binding,
+            text: rules["runbook"]["text"].as_str().unwrap_or_default().into(),
+        }))
+    }
+}
+
+#[derive(Deserialize, Clone)]
+pub(super) struct Hold {
+    pub id: u64,
+    pub reason: String,
+    host: Option<String>,
+    #[serde(default)]
+    seats: Vec<String>,
+    #[serde(default)]
+    pub restart: bool,
+    covers: Option<Value>,
+}
+
+impl Hold {
+    pub fn restart_for(&self, host: &str) -> bool {
+        self.restart && self.host.as_deref() == Some(host)
+    }
+
+    fn covers(&self, seat: &SeatConfig, task: &Value) -> bool {
+        let host = &seat.binding["host"];
+        if !self.restart
+            && let Some(scope) = &self.covers
+        {
+            return match scope["kind"].as_str() {
+                Some("fleet") => true,
+                Some("host") => scope["host"] == *host,
+                Some("account") => scope["account"] == seat.binding["account"],
+                Some("role") => scope["role"] == seat.role,
+                Some("task") => {
+                    scope["task"]["repo"] == task["repo"] && scope["task"]["issue"] == task["issue"]
+                }
+                Some("seat") => {
+                    scope["seat"]["kind"] == "control" && scope["seat"]["name"] == seat.name
+                }
+                _ => true,
+            };
+        }
+        if self.host.as_ref().is_some_and(|h| host != h) {
+            return false;
+        }
+        if self.seats.is_empty() {
+            self.restart || seat.role != "controller"
+        } else {
+            self.seats.contains(&seat.name)
+        }
+    }
+}
+
+impl RunState {
+    pub fn holding(&self, cfg: &SeatConfig, task: &Value) -> Option<&Hold> {
+        self.holds.iter().find(|h| h.covers(cfg, task))
+    }
+}
+
+impl Bridge {
+    fn read_rules(&self, value: &Value) -> Result<(Vec<SeatConfig>, Vec<Hold>)> {
+        self.bus.check("doc.rules.v2", value)?;
+        let mut seats = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        for row in value["seat"].as_array().into_iter().flatten() {
+            ensure!(
+                names.insert(row["name"].as_str().unwrap()),
+                "duplicate seat"
+            );
+            if let Some(cfg) = SeatConfig::resolve(row, value, &self.opts)? {
+                seats.push(cfg);
+            }
+        }
+        let holds = value["dispatch_hold"]
+            .get("holds")
+            .cloned()
+            .unwrap_or(json!([]));
+        Ok((seats, serde_json::from_value(holds)?))
+    }
+
+    pub(super) async fn reload(&mut self, doc: Doc) -> Result<()> {
+        self.state.revision = doc.revision.0;
+        let Ok((seats, holds)) = self.read_rules(&doc.value) else {
+            self.state.invalid = true;
+            return Ok(());
+        };
+        self.state.invalid = false;
+        self.state.holds = holds;
+        for seat in self.seats.values_mut() {
+            seat.retiring = true;
+        }
+        self.state.unavailable.clear();
+        self.take_seats(seats).await
+    }
+
+    pub(super) async fn take_seats(&mut self, seats: Vec<SeatConfig>) -> Result<()> {
+        for cfg in seats {
+            if let Some(seat) = self.seats.get_mut(&cfg.name) {
+                seat.retiring = false;
+                seat.cfg = cfg;
+            } else if let Some(seat) = SeatRt::take_seat(&self.opts, &self.bus, cfg.clone()).await?
+            {
+                self.seats.insert(seat.cfg.name.clone(), seat);
+            } else {
+                self.state.unavailable.push(cfg);
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000041",
+    "kind": "req.builder.override",
+    "v": 2,
+    "time": "20261218T160900Z",
+    "sender": "operator",
+    "until": "20261218T161400Z",
+    "reply": "_INBOX.operator.41"
+  },
+  "body": {
+    "way": "without",
+    "item": {
+      "id": "20261218-160000-7a6b5c"
+    },
+    "reason": "no step named"
+  }
+}

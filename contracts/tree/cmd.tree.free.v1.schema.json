@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(test|debug|gate))?)?$",
+          "description": "The key that `tree make` or `tree copy` gave."
+        },
+        "user": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "enum": [
+                "turn",
+                "build",
+                "run"
+              ]
+            },
+            "seat": {
+              "$ref": "../bridge/seat-parts.v1.schema.json"
+            },
+            "turn": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$"
+            },
+            "build": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "run": {
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {
+                  "const": "turn"
+                },
+                "build": {
+                  "type": "null"
+                },
+                "run": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "seat",
+                "turn"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "build"
+                },
+                "seat": {
+                  "type": "null"
+                },
+                "turn": {
+                  "type": "null"
+                },
+                "run": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "build"
+              ]
+            },
+            {
+              "properties": {
+                "kind": {
+                  "const": "run"
+                },
+                "seat": {
+                  "type": "null"
+                },
+                "turn": {
+                  "type": "null"
+                },
+                "build": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "run"
+              ]
+            }
+          ],
+          "description": "Name the one user that took the tree, as in tree make. A turn needs both its seat and its turn id."
+        }
+      },
+      "required": [
+        "key",
+        "user"
+      ]
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.tree.free.v1 covers the arguments, request file, result and exit of `hgl-ai tree free --request FILE --json`. Level: the task's. In v2 the turn's processes held TurnLock (crates/bridge/src/lock.rs). In v3 the command clears the named user's claim and keeps the tree. The user that took the tree frees it when its use ends. A role frees it at the end of its turn after its round end. The builder frees it after every build, whether it built, failed or was not run. The tester frees it at the end of each run. If the user ended without freeing the tree, the service that ran it names that user to free it. On startup a builder or tester does this for each build or run it then ends as not run. A bridge does this for a turn of its own that no longer runs and owes no round end. Every free must name a user. `tree list` shows who holds the tree.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "const": 0
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18}(=(test|debug|gate))?)?$",
+              "description": "The request's key (reader check)."
+            },
+            "freed": {
+              "type": "boolean",
+              "description": "True if the named user held the tree and gave it back. False if nobody held it, including on a retry after a successful free. If the host has no tree for this key because none was made or its place was removed, the command exits 0 with `freed` false."
+            }
+          },
+          "required": [
+            "key",
+            "freed"
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            2,
+            3,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason. With `in-use` (exit 1), `error` names the other user who holds the tree. Even on a retry, `in-use` means the user named in the request does not hold the tree and owes no further free. `bad-request` means the request was invalid."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      },
+      "description": "An error may include the parsed request. Exit 2 prints usage on stderr with no result."
+    }
+  ]
+}

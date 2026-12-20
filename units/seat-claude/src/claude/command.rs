@@ -24,15 +24,7 @@ pub struct TurnInput<'a> {
 }
 
 /// The command line; the caller adds the login's directory.
-pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
-    command_with_env(program, t, |key| std::env::var_os(key))
-}
-
-pub(crate) fn command_with_env(
-    program: &Path,
-    t: &TurnInput,
-    var: impl Fn(&str) -> Option<OsString>,
-) -> CmdSpec {
+pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]) -> CmdSpec {
     let mut a: Vec<OsString> = Vec::new();
     let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
     // `-p` without a prompt argument reads the prompt from stdin.
@@ -52,9 +44,16 @@ pub(crate) fn command_with_env(
         a.push("--add-dir".into());
         a.push(d.into());
     }
-    let mut env = cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME"))
-        .map(|path| vec![("PATH".into(), path)])
-        .unwrap_or_default();
+    let var = |key: &str| {
+        inherited
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    };
+    let mut env = inherited.to_vec();
+    if let Some(path) = cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME")) {
+        env.push(("PATH".into(), path));
+    }
     // Print mode stops background tasks still running 10 minutes after its last
     // message (hgl-ai#1864). Wait for them; the run's time limit (cap's) bounds the wait.
     env.push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()));
@@ -116,7 +115,7 @@ mod tests {
             cwd: Path::new("/w/w1/r-1/src"),
             writable: &w,
         };
-        let c = command(Path::new("claude"), &t);
+        let c = command(Path::new("claude"), &t, &[]);
         assert_eq!(c.input, b"PROMPT");
         assert_eq!(
             strs(&c),
@@ -150,7 +149,7 @@ mod tests {
             effort: None,
             ..t
         };
-        let fresh = strs(&command(Path::new("claude"), &fresh));
+        let fresh = strs(&command(Path::new("claude"), &fresh, &[]));
         assert!(!fresh.contains(&"--resume".to_string()));
         assert!(!fresh.contains(&"--effort".to_string()));
         // The prompt is never an argument.
@@ -191,11 +190,14 @@ mod tests {
             cwd: Path::new("/x"),
             writable: &[],
         };
-        let c = command_with_env(Path::new("claude"), &t, |key| match key {
-            "PATH" => Some("/usr/bin:/bin".into()),
-            "HOME" => Some("/user".into()),
-            _ => None,
-        });
+        let c = command(
+            Path::new("claude"),
+            &t,
+            &[
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HOME".into(), "/user".into()),
+            ],
+        );
         assert!(
             c.env
                 .contains(&("PATH".into(), "/usr/bin:/bin:/user/.cargo/bin".into()))

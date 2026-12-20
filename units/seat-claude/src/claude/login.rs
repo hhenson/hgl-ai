@@ -51,7 +51,7 @@ fn local(error: impl Into<String>) -> Failed {
 }
 
 /// The request: `{account, by}`; `Err` is a usage error.
-pub fn request(v: &Value) -> Result<(String, String), String> {
+pub fn request(v: &Value) -> Result<(&str, &str), String> {
     let account = v["account"]
         .as_str()
         .filter(|a| account_ok(a))
@@ -60,7 +60,7 @@ pub fn request(v: &Value) -> Result<(String, String), String> {
         .as_str()
         .filter(|b| matches!(*b, "device" | "pasted"))
         .ok_or("the request's `by` is not device or pasted")?;
-    Ok((account.into(), by.into()))
+    Ok((account, by))
 }
 
 /// Sign `account` in. `out` gets the `code` line; `pasted` is the person's code (one
@@ -75,13 +75,13 @@ pub async fn login(
     mut out: impl FnMut(&Value),
     pasted: impl std::future::Future<Output = Option<String>>,
 ) -> Result<Value, Failed> {
-    if !super::LOGIN_DIR {
+    if !cfg.login_dir {
         return Err(failed(
             "not-available",
             "a login directory of its own needs Linux on this adaptor",
         ));
     }
-    if by != "pasted" {
+    if by != "pasted" && !cfg.device {
         return Err(failed(
             "not-available",
             "Claude Code signs in by a pasted code, not a device code",
@@ -98,14 +98,9 @@ pub async fn login(
         .logins
         .checked(account)
         .map_err(|e| local(e.to_string()))?;
-    let base = crate::shared::unattended::command(&cfg.program)
+    let base = crate::shared::unattended::command(&cfg.program, &cfg.env)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
-    for key in std::env::vars_os().map(|(k, _)| k) {
-        if !crate::shared::proc::allows(&key) {
-            cmd.env_remove(key);
-        }
-    }
     cmd.env(VARIABLE, &dir)
         .args(["auth", "login"])
         .stdin(Stdio::piped())
@@ -130,9 +125,14 @@ pub async fn login(
         let stdout = stdout.ok_or_else(|| failed("refused", "no output"))?;
         let mut lines = BufReader::new(stdout.take(MAX_OUTPUT)).lines();
         let mut address = None;
+        let mut device_code = None;
         for _ in 0..MAX_LINES {
             match lines.next_line().await {
                 Ok(Some(line)) => {
+                    if let Some(code) = line.strip_prefix("Device code: ").filter(|s| !s.is_empty())
+                    {
+                        device_code = Some(code.to_owned());
+                    }
                     if let Some(m) = ADDRESS.find(&line) {
                         address = Some(m.as_str().to_string());
                         break;
@@ -142,25 +142,34 @@ pub async fn login(
             }
         }
         let address = address.ok_or_else(|| failed("refused", "the CLI showed no address"))?;
-        out(&json!({"line": "code", "address": address}));
-        let code = pasted
-            .await
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .ok_or_else(|| failed("refused", "no code was pasted"))?;
-        if let Some(mut w) = stdin.take() {
-            w.write_all(format!("{code}\n").as_bytes())
+        let shown = if by == "device" {
+            let code = device_code.ok_or_else(|| failed("not-available", "no device code"))?;
+            out(&json!({"line": "code", "address": address, "code": code}));
+            drop(stdin.take());
+            code
+        } else {
+            out(&json!({"line": "code", "address": address}));
+            let code = pasted
                 .await
-                .map_err(|e| failed("refused", format!("giving the CLI the code: {e}")))?;
-            drop(w);
-        }
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| failed("refused", "no code was pasted"))?;
+            if let Some(mut w) = stdin.take() {
+                w.write_all(format!("{code}\n").as_bytes())
+                    .await
+                    .map_err(|e| failed("refused", format!("giving the CLI the code: {e}")))?;
+                drop(w);
+            }
+
+            address
+        };
         // Read on, so that the CLI is never stopped by a full pipe.
         while let Ok(Some(_)) = lines.next_line().await {}
         let status = child
             .wait()
             .await
             .map_err(|e| local(format!("waiting for the CLI: {e}")))?;
-        Ok::<_, Failed>((status.success(), address))
+        Ok::<_, Failed>((status.success(), shown))
     };
     let done = tokio::select! {
         r = flow => Some(r),
@@ -186,14 +195,14 @@ pub async fn login(
             crate::shared::proc::reap(&tree, Duration::ZERO, grace).await;
         }
     }
-    let (ok, address) = match done {
+    let (ok, shown) = match done {
         Some(r) => r?,
         None => return Err(failed("timed-out", "the sign-in was not done in time")),
     };
     if !ok || !auth::present(&dir) {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
-    Ok(json!({"account": account, "signed_in": true, "code": address}))
+    Ok(json!({"account": account, "signed_in": true, "code": shown}))
 }
 
 #[cfg(test)]
@@ -204,7 +213,7 @@ mod tests {
     fn the_request_is_an_account_and_a_way() {
         assert_eq!(
             request(&json!({"account": "claude-a", "by": "pasted"})).unwrap(),
-            ("claude-a".to_string(), "pasted".to_string())
+            ("claude-a", "pasted")
         );
         assert!(request(&json!({"account": "../x", "by": "pasted"})).is_err());
         assert!(request(&json!({"account": "claude-a", "by": "email"})).is_err());
@@ -223,11 +232,14 @@ mod tests {
     #[tokio::test]
     async fn a_device_code_is_not_available() {
         let d = tempfile::tempdir().unwrap();
-        let cfg = Config::resolve(&super::super::Settings {
-            logins: Some(d.path().to_string_lossy().into_owned()),
-            program: Some("/nonexistent/claude".into()),
-            ..Default::default()
-        })
+        let cfg = Config::resolve(
+            &super::super::Settings {
+                logins: Some(d.path().to_string_lossy().into_owned()),
+                program: Some("/nonexistent/claude".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
         .unwrap();
         let mut lines = Vec::new();
         let err = login(
@@ -253,11 +265,14 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let native = d.path().join(".claude");
-        let mut cfg = Config::resolve(&super::super::Settings {
-            logins: Some(native.join("logins").to_string_lossy().into_owned()),
-            program: Some("/nonexistent/claude".into()),
-            ..Default::default()
-        })
+        let mut cfg = Config::resolve(
+            &super::super::Settings {
+                logins: Some(native.join("logins").to_string_lossy().into_owned()),
+                program: Some("/nonexistent/claude".into()),
+                ..Default::default()
+            },
+            &Default::default(),
+        )
         .unwrap();
         cfg.logins.native = Some(native.clone());
         let err = login(

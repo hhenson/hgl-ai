@@ -33,9 +33,8 @@ impl Parser {
 
     /// The tokens of the result, once seen.
     pub fn tokens(&self) -> Option<(Option<u64>, Option<u64>)> {
-        self.p
-            .result_ok
-            .map(|_| (self.p.input_tokens, self.p.output_tokens))
+        (self.p.input_tokens.is_some() || self.p.output_tokens.is_some())
+            .then_some((self.p.input_tokens, self.p.output_tokens))
     }
 
     /// Added (cmd.seat.run.v1 `limit`): the fields of a limit line, once the stream has

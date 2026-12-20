@@ -36,8 +36,6 @@ pub struct Args {
     pub resume: Option<String>,
     pub writable: Vec<PathBuf>,
     pub capture: bool,
-    /// The kit's `--host-file`.
-    pub host_file: Option<PathBuf>,
 }
 
 /// The arguments are not a run's: a result that cannot start (cmd.seat.run.v1 has no
@@ -78,7 +76,6 @@ impl Args {
                 "--writable" => a.writable.push(value()?.into()),
                 // The kit's global options mean nothing here, and are no usage error.
                 "--json" if inline.is_none() => {}
-                "--host-file" => a.host_file = Some(value()?.into()),
                 _ => return Err(Usage(format!("unknown argument {arg}"))),
             }
         }
@@ -175,28 +172,32 @@ pub fn cannot_start(why: &str) -> Value {
     Value::Object(m)
 }
 
-/// The run: the lines go to `out` as they come, the result last; the exit code back.
+/// Send progress as it arrives and return the success flag and final result to the kit.
 pub async fn run(
     cfg: &Config,
     r: &Ready,
     prompt: &[u8],
-    mut out: impl FnMut(&Value) + Send,
-) -> i32 {
+    mut out: impl FnMut(&Value),
+) -> (bool, Value) {
     // A refused `--resume` is refused before the binding's directory is made.
     let dir = crate::shared::login::binding_dir(&r.login, &r.binding);
     let resume = match &r.resume {
         Some(s) => match session::resume(&r.login, &r.binding, &dir, s, &r.cwd) {
             Ok(id) => Some(id),
             Err(refusal) => {
-                out(&cannot_start(&format!("--resume {s}: {}", refusal.error)));
-                return 1;
+                return (
+                    false,
+                    cannot_start(&format!("--resume {s}: {}", refusal.error)),
+                );
             }
         },
         None => None,
     };
     if let Err(e) = session::prepare(&r.login, &r.binding) {
-        out(&cannot_start(&format!("the binding's directory: {e}")));
-        return 1;
+        return (
+            false,
+            cannot_start(&format!("the binding's directory: {e}")),
+        );
     }
     let input = TurnInput {
         prompt,
@@ -206,7 +207,7 @@ pub async fn run(
         cwd: &r.cwd,
         writable: &r.writable,
     };
-    let mut spec = command(&cfg.program, &input);
+    let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
     let masker = proc::launch_masker(&spec);
     let marker = format!("seat-claude-{}", uuid::Uuid::new_v4());
@@ -286,8 +287,7 @@ pub async fn run(
             Err(e) => tracing::warn!("writing the capture: {e}"),
         }
     }
-    out(&Value::Object(result));
-    if success { 0 } else { 1 }
+    (success, Value::Object(result))
 }
 
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
@@ -309,12 +309,15 @@ mod tests {
     }
 
     fn config(root: &Path) -> Config {
-        Config::resolve(&Settings {
-            logins: Some(root.join("logins").to_string_lossy().into_owned()),
-            program: Some("/nonexistent/claude".into()),
-            host: Some("h".into()),
-            ..Settings::default()
-        })
+        Config::resolve(
+            &Settings {
+                logins: Some(root.join("logins").to_string_lossy().into_owned()),
+                program: Some("/nonexistent/claude".into()),
+                host: Some("h".into()),
+                ..Settings::default()
+            },
+            &Default::default(),
+        )
         .unwrap()
     }
 
@@ -437,12 +440,12 @@ mod tests {
         let (cfg, binding) = setup(d.path());
         let ready = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap()).unwrap();
         let mut lines = Vec::new();
-        let code = run(&cfg, &ready, b"hello", |v| lines.push(v.clone())).await;
-        assert_eq!(code, 1);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0]["line"], "result");
-        assert_eq!(lines[0]["result_ok"], Value::Null);
-        assert_eq!(lines[0]["ended"]["kind"], "cannot-start");
+        let (ok, result) = run(&cfg, &ready, b"hello", |v| lines.push(v.clone())).await;
+        assert!(!ok);
+        assert!(lines.is_empty());
+        assert_eq!(result["line"], "result");
+        assert_eq!(result["result_ok"], Value::Null);
+        assert_eq!(result["ended"]["kind"], "cannot-start");
         assert_eq!(
             cannot_start("no such program"),
             json!({"line": "result", "result_ok": null,
@@ -460,13 +463,11 @@ mod tests {
         a.extend(["--resume".to_string(), "../elsewhere".to_string()]);
         let ready = check(&cfg, &Args::parse(&a).unwrap()).unwrap();
         let mut lines = Vec::new();
-        assert_eq!(
-            run(&cfg, &ready, b"go on", |v| lines.push(v.clone())).await,
-            1
-        );
-        assert_eq!(lines.len(), 1);
+        let (ok, result) = run(&cfg, &ready, b"go on", |v| lines.push(v.clone())).await;
+        assert!(!ok);
+        assert!(lines.is_empty());
         assert!(
-            lines[0]["ended"]["why"]
+            result["ended"]["why"]
                 .as_str()
                 .unwrap()
                 .contains("not a session")

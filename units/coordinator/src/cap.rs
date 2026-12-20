@@ -1,0 +1,391 @@
+//! Admission from routing/cap.rs and its pending reservations. The bridge owns
+//! binding history. Only the repository cap looks at open work in state.
+use crate::{Binding, Complexity, Pool, Worker};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct Task {
+    pub repo: String,
+    pub issue: u64,
+}
+
+impl Task {
+    pub fn worker(&self, role: &str) -> Worker {
+        Worker {
+            task: self.clone(),
+            role: role.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Work {
+    // A control seat only takes a task slot by an explicit assignment.
+    pub control: Option<String>,
+    pub class: Option<Complexity>,
+    #[serde(default)]
+    pub labels_at: u64,
+    pub writers: BTreeSet<String>,
+    pub asks: BTreeMap<String, BTreeSet<String>>,
+    pub ended: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    pub last_number: u64,
+    pub hosts: BTreeSet<String>,
+    pub current: Option<Binding>,
+    pub owed: Option<String>,
+    pub cleared: bool,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(flatten)]
+    binding: Binding,
+    #[serde(default)]
+    void: bool,
+    #[serde(default)]
+    wrote: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Seat {
+    bindings: Option<Vec<Entry>>,
+    #[serde(default)]
+    voided: Vec<u64>,
+    #[serde(default)]
+    cleared: bool,
+    #[serde(default)]
+    turns: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Snapshot {
+    pub tasks: BTreeMap<Task, Work>,
+    pub workers: BTreeMap<Worker, History>,
+    pub pending: BTreeMap<Worker, Binding>,
+    pub pulls: BTreeMap<String, BTreeSet<u64>>,
+    pub pr_tasks: BTreeMap<String, BTreeMap<u64, Task>>,
+    pub slots: BTreeSet<Task>,
+    pub task_prs: BTreeMap<Task, u64>,
+}
+
+pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
+    let task = body
+        .get("task")
+        .unwrap_or_else(|| match body["seat"]["kind"].as_str() {
+            Some("worker" | "topic") => &body["seat"],
+            _ => &body["target"],
+        });
+    serde_json::from_value(task.clone())
+}
+
+impl Snapshot {
+    pub fn seat(&mut self, doc: serde_json::Value) -> anyhow::Result<()> {
+        let parts = doc["seat"].clone();
+        let seat: Seat = serde_json::from_value(doc)?;
+        let mut history = History {
+            cleared: seat.cleared,
+            last_number: seat.voided.into_iter().max().unwrap_or_default(),
+            ..History::default()
+        };
+        for turn in seat.turns {
+            self.record_turn(&turn["body"])?;
+            if let Some(host) = turn["owed"]["host"].as_str()
+                && turn["owed"].get("done").is_none()
+            {
+                history.owed = Some(host.into());
+            }
+        }
+        // A topic can carry writers from v2 just like a worker. Neither
+        // a topic nor a control seat is itself a bound worker.
+        let bindings = seat.bindings.unwrap_or_default();
+        for entry in &bindings {
+            if !entry.wrote.is_empty() {
+                let task: Task = serde_json::from_value(parts.clone())?;
+                self.tasks
+                    .entry(task)
+                    .or_default()
+                    .writers
+                    .extend(entry.wrote.iter().cloned());
+            }
+        }
+        if parts["kind"] != "worker" {
+            return Ok(());
+        }
+        let worker: Worker = serde_json::from_value(parts)?;
+        for entry in bindings {
+            let b = entry.binding;
+            history.last_number = history.last_number.max(b.number);
+            if !entry.void {
+                history.hosts.insert(b.host.clone());
+            }
+            if !entry.void
+                && history
+                    .current
+                    .as_ref()
+                    .is_none_or(|last| b.number > last.number)
+            {
+                anyhow::ensure!(
+                    worker.role == "pin" || (b.account.is_some() && b.model.is_some()),
+                    "incomplete worker binding"
+                );
+                history.current = Some(b);
+            }
+        }
+        self.workers.insert(worker, history);
+        Ok(())
+    }
+
+    pub fn record_turn(&mut self, body: &serde_json::Value) -> anyhow::Result<()> {
+        if body["can_write"] == true {
+            let task = turn_task(body)?;
+            let writers = &mut self.tasks.entry(task).or_default().writers;
+            if let Some(family) = body["family"].as_str() {
+                writers.insert(family.into());
+            }
+            if let Some(wrote) = body.get("wrote") {
+                writers.extend(serde_json::from_value::<Vec<String>>(wrote.clone())?);
+            }
+        }
+        Ok(())
+    }
+
+    // A pending handover can still be refused. Both families must remain
+    // independent until the bridge changes the binding in force.
+    pub(crate) fn bindings(&self, worker: &Worker) -> impl Iterator<Item = &Binding> {
+        self.workers
+            .get(worker)
+            .filter(|h| !h.cleared)
+            .and_then(|h| h.current.as_ref())
+            .into_iter()
+            .chain(self.pending.get(worker))
+    }
+
+    pub(crate) fn ask_open(&self, worker: &Worker) -> bool {
+        self.tasks
+            .get(&worker.task)
+            .and_then(|work| work.asks.get(&worker.role))
+            .is_some_and(|asks| !asks.is_empty())
+    }
+
+    pub fn in_hand(&self) -> BTreeSet<Task> {
+        let controls = self
+            .tasks
+            .iter()
+            .filter(|(_, w)| w.control.is_some())
+            .map(|(t, _)| t);
+        let bound = self
+            .workers
+            .iter()
+            .filter(|(_, h)| !h.cleared && h.current.is_some())
+            .map(|(w, _)| w);
+        controls
+            .chain(
+                bound
+                    .chain(self.pending.keys())
+                    .filter(|w| w.role == "impl")
+                    .map(|w| &w.task),
+            )
+            .filter(|t| !self.ended(t))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn ended(&self, task: &Task) -> bool {
+        self.tasks.get(task).is_some_and(|w| w.ended)
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Counts {
+    pub(crate) hosts: BTreeMap<String, usize>,
+    accounts: BTreeMap<String, usize>,
+    models: BTreeMap<(String, String), usize>,
+}
+
+impl Counts {
+    fn add(&mut self, account: &str, model: &str) {
+        *self.accounts.entry(account.into()).or_default() += 1;
+        *self
+            .models
+            .entry((account.into(), model.into()))
+            .or_default() += 1;
+    }
+    pub(crate) fn bind(&mut self, b: &Binding) {
+        *self.hosts.entry(b.host.clone()).or_default() += 1;
+        if let (Some(login), Some(model)) = (&b.account, &b.model) {
+            self.add(login, model);
+        }
+    }
+    pub(crate) fn account(&self, login: &str) -> usize {
+        self.accounts.get(login).copied().unwrap_or_default()
+    }
+    pub(crate) fn model(&self, login: &str, model: &str) -> usize {
+        self.models
+            .get(&(login.into(), model.into()))
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+impl Pool<'_> {
+    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+        let mut counts = Counts::default();
+        for seat in &self.rules.seat {
+            if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
+                counts.add(account, model);
+            }
+        }
+        let s = self.snapshot;
+        for (w, h) in &s.workers {
+            if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
+                continue;
+            }
+            let Some(b) = &h.current else { continue };
+            if w.helper() && !s.pending.contains_key(w) && !s.ask_open(w) {
+                *counts.hosts.entry(b.host.clone()).or_default() += 1;
+            } else {
+                counts.bind(b);
+            }
+        }
+        for (w, b) in &s.pending {
+            if !s.ended(&w.task)
+                && !landed.contains(&w.task)
+                && !s
+                    .workers
+                    .get(w)
+                    .and_then(|h| h.current.as_ref())
+                    .is_some_and(|current| current.number >= b.number)
+            {
+                counts.bind(b);
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn check_admission(
+        &self,
+        task: &Task,
+        active: &BTreeSet<Task>,
+    ) -> Result<(), String> {
+        if active.contains(task) {
+            return Err("task already held".into());
+        }
+        let limit = self
+            .rules
+            .tasks_in_hand
+            .ok_or("no tasks_in_hand configured")?;
+        if active.len() >= limit {
+            return Err(format!("tasks in hand: {} of {limit}", active.len()));
+        }
+        let repo = &task.repo;
+        let Some(&limit) = self.rules.fleet.open_prs.get(repo) else {
+            return Ok(());
+        };
+        let s = self.snapshot;
+        // Reserve exact identities first. The state scans can see a link
+        // on only one side. Each pair consumes one task and one open PR.
+        let mut pulls = s.pulls.get(repo).cloned().unwrap_or_default();
+        let open = pulls.len();
+        let mut tasks: BTreeSet<_> = active
+            .union(&s.slots)
+            .filter(|t| t.repo == *repo && !s.ended(t) && !pulls.remove(&t.issue))
+            .collect();
+        if let Some(links) = s.pr_tasks.get(repo) {
+            for (number, task) in links {
+                if pulls.contains(number) && tasks.remove(task) {
+                    pulls.remove(number);
+                }
+            }
+        }
+        tasks.retain(|t| !s.task_prs.get(t).is_some_and(|p| pulls.remove(p)));
+        let count = open + tasks.len();
+        if count >= limit {
+            return Err(format!("cap reached: {repo} {count} of {limit}"));
+        }
+        Ok(())
+    }
+}
+
+// A stage needs one model slot and one slot of its account. Keep residual
+// capacity in both directions so a later, less flexible stage can displace
+// a tentative choice without taking a place twice.
+#[derive(Default)]
+pub(crate) struct Room(BTreeMap<Node, BTreeMap<Node, usize>>);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    Stage(Worker),
+    Model(String, String),
+    Account(String),
+    Free,
+}
+
+impl Room {
+    fn edge(&mut self, from: Node, to: Node, capacity: usize) {
+        self.0
+            .entry(from)
+            .or_default()
+            .entry(to)
+            .or_insert(capacity);
+    }
+
+    pub(crate) fn reserve(
+        &mut self,
+        rules: &crate::Rules,
+        counts: &Counts,
+        w: &Worker,
+        options: &[Binding],
+    ) -> bool {
+        use Node::*;
+        let start = Stage(w.clone());
+        for b in options {
+            let (Some(login), Some(model)) = (&b.account, &b.model) else {
+                continue;
+            };
+            let row = &rules.accounts[login];
+            let model_room = row
+                .models
+                .get(model)
+                .map_or(usize::MAX, |l| l.workers)
+                .saturating_sub(counts.model(login, model));
+            let account_room = row
+                .workers
+                .unwrap_or(usize::MAX)
+                .saturating_sub(counts.account(login));
+            let offer = Model(login.clone(), model.clone());
+            self.edge(start.clone(), offer.clone(), 1);
+            self.edge(offer, Account(login.clone()), model_room);
+            self.edge(Account(login.clone()), Free, account_room);
+        }
+        let mut parent = BTreeMap::new();
+        let mut queue = std::collections::VecDeque::from([start.clone()]);
+        while let Some(from) = queue.pop_front() {
+            if from == Free {
+                let mut child = Free;
+                while child != start {
+                    let prev = parent.remove(&child).expect("visited from start");
+                    *self.0.get_mut(&prev).unwrap().get_mut(&child).unwrap() -= 1;
+                    *self
+                        .0
+                        .entry(child)
+                        .or_default()
+                        .entry(prev.clone())
+                        .or_default() += 1;
+                    child = prev;
+                }
+                return true;
+            }
+            for (to, &room) in self.0.get(&from).into_iter().flatten() {
+                if room > 0 && !parent.contains_key(to) {
+                    parent.insert(to.clone(), from.clone());
+                    queue.push_back(to.clone());
+                }
+            }
+        }
+        false
+    }
+}

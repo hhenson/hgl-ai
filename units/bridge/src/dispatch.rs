@@ -1,0 +1,592 @@
+//! The v2 seat loop. A delivery stays in pending or in the running turn
+//! until the result is durable. No inbox release index or host-local cursor.
+use super::*;
+
+pub(super) const CONTROL: &str = "doc.bridge.seat.control.";
+
+impl Bridge {
+    // Only the initial key list is needed. Later removals pass through the
+    // live seat loop. Never open a consumer for these retired seats.
+    pub(super) async fn recover_retired(&mut self) -> Result<()> {
+        for key in std::mem::take(&mut self.state.retiring_docs) {
+            let name = &key[CONTROL.len()..];
+            if self.seats.contains_key(name) {
+                continue;
+            }
+            if self.state.unavailable.iter().any(|s| s.name == name) {
+                // A reload can remove this seat before the next takeover.
+                self.state.retiring_docs.push(key);
+                continue;
+            }
+            let Some(old) = self.bus.hub.doc_get(&key).await? else {
+                continue;
+            };
+            if old.value["serving"] != self.opts.host {
+                continue;
+            }
+            ensure!(
+                kit::hub::is_seat(name)
+                    && old.value["seat"] == json!({"kind":"control","name":name}),
+                "wrong retired seat"
+            );
+            let path = self
+                .opts
+                .data_dir
+                .join("seats")
+                .join(format!("{name}.lock"));
+            let Some(lock) = FileLock::try_exclusive(&path)? else {
+                self.state.retiring_docs.push(key);
+                continue;
+            };
+            let mut doc = Record {
+                name: key.clone(),
+                revision: Some(old.revision),
+                value: Value::Null,
+                writing: None,
+            };
+            // Rewriting an unchanged outbox renews the lease even when
+            // its sender is offline. A retry with only events left can
+            // use this revision directly. Replay and release are guarded.
+            let only_events = old.value.get("turn").is_none()
+                && !old.value["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|end| end["published"] == false)
+                && old.value["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty());
+            if only_events {
+                self.bus.check("doc.bridge.seat.v2", &old.value)?;
+                doc.value = old.value;
+                self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+                    .await?;
+                continue;
+            }
+            if !doc.save_if_current(&self.bus, old.value).await? {
+                self.state.retiring_docs.push(key);
+                continue;
+            }
+            let mut activity = Activity::load(
+                self.opts
+                    .data_dir
+                    .join("activity")
+                    .join(format!("{name}.json")),
+                self.bus.hub.clock().now(),
+            );
+            completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
+            self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // A retired seat has no inbox and may never have another holder.
+    // Keep the lock through replay without making other seats wait for
+    // a remote sender. A successor can take over when the lease expires.
+    pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
+        let mut doc = self.bus.record(&record).await?;
+        let events = events::pending(&doc.value)?;
+        if events.is_empty() {
+            // An in-flight write may still commit after the retirement
+            // read. Recheck ownership on the next beat if it won the CAS.
+            if !doc.release(&self.bus).await? {
+                self.state.retiring_docs.push(doc.name.clone());
+            }
+            return Ok(());
+        }
+        let key = doc.name.clone();
+        let seat = doc.value["seat"]["name"]
+            .as_str()
+            .context("missing seat")?
+            .to_owned();
+        drop(doc);
+        let bus = self.bus.clone();
+        self.state.retirements.spawn(async move {
+            let _lock = lock;
+            let result = async {
+                let attempts = events
+                    .iter()
+                    .map(|event| event.replay(&bus, &record, &seat));
+                for result in futures::future::join_all(attempts).await {
+                    result?;
+                }
+                ensure!(
+                    bus.record(&record).await?.release(&bus).await?,
+                    "seat changed"
+                );
+                Ok(())
+            }
+            .await;
+            (key, result)
+        });
+        Ok(())
+    }
+}
+
+impl Record {
+    async fn release(&mut self, bus: &Bus) -> Result<bool> {
+        ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
+        let mut released = self.value.clone();
+        released.as_object_mut().unwrap().remove("serving");
+        self.save_if_current(bus, released).await
+    }
+
+    async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
+        match self.save(bus, value).await {
+            Ok(()) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<kit::HubError>(),
+                    Some(kit::HubError::Conflict { .. })
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub(super) fn task(msg: &Message) -> Value {
+    if let Some(a) = &msg.env.about
+        && let (Some(repo), Some(issue)) = (&a.repo, a.issue)
+        && issue > 0
+    {
+        return json!({"repo":repo,"issue":issue});
+    }
+    Value::Null
+}
+
+pub(super) fn note_key(id: &str) -> String {
+    format!("doc.bridge.note.{id}")
+}
+
+pub(super) fn answers(ask: &Value, msg: &Message) -> bool {
+    let Some(id) = msg.env.about.as_ref().and_then(|a| a.ask.as_deref()) else {
+        return false;
+    };
+    if ask["id"] != id || (ask["task"].is_object() && ask["task"] != task(msg)) {
+        return false;
+    }
+    if msg.env.kind == "note.report" {
+        return msg
+            .env
+            .sender
+            .strip_prefix("bridge.")
+            .is_some_and(|host| kit::hub::is_seat(host) && !host.contains('_'))
+            && matches!(
+                (ask["kind"].as_str(), msg.env.role.as_deref()),
+                (Some("debug"), Some("debugger")) | (Some("tests"), Some("test-writer"))
+            );
+    }
+    matches!(
+        (
+            ask["kind"].as_str(),
+            msg.env.kind.as_str(),
+            msg.env.sender.as_str()
+        ),
+        (Some("build"), "note.build", "builder")
+            | (Some("build" | "test"), "note.test", "tester")
+            | (Some("question"), "note.answer", "owner")
+    )
+}
+
+fn closes(ask: &Value, msg: &Message) -> bool {
+    matches!(msg.env.kind.as_str(), "note.landed" | "note.closed")
+        && msg.env.sender == "coordinator"
+        && ask["task"].is_object()
+        && ask["task"] == task(msg)
+}
+
+pub(super) fn waiting(ask: &Value) -> bool {
+    matches!(ask["kind"].as_str(), Some("build" | "test"))
+}
+
+fn waits(asks: &[Value], msg: &Message) -> bool {
+    !asks
+        .iter()
+        .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
+        && asks
+            .iter()
+            .any(|a| waiting(a) && (a["task"].is_null() || a["task"] == task(msg)))
+}
+
+// Once the sender has permission to publish, defer only the notes that
+// could retire that publication. Replay completion wakes admission.
+fn publishing(value: &Value, msg: &Message) -> bool {
+    value["events"].as_array().into_iter().flatten().any(|e| {
+        e["publishing"] == true
+            && value["asks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|a| a["event_id"] == e["id"] && (answers(a, msg) || closes(a, msg)))
+    })
+}
+
+pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
+    // Recovery can repeat admission after this turn has sent its own asks.
+    let turn = value["turn"]["id"].clone();
+    let Some(asks) = value.get_mut("asks").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let cleared: Vec<_> = asks
+        .extract_if(.., |a| {
+            (!turn.is_string() || a["turn"] != turn) && (answers(a, msg) || closes(a, msg))
+        })
+        .collect();
+    // The original sender may still be offline when the task closes.
+    // Retire its ask draft in the same revision, leaving withdrawals intact.
+    if !cleared.is_empty()
+        && let Some(events) = value.get_mut("events").and_then(Value::as_array_mut)
+    {
+        events.retain(|e| {
+            let opens = e["kind"] == "evt.roles.asked" || e["body"]["type"] == "ask";
+            !opens || !cleared.iter().any(|a| a["id"] == e["about"]["ask"])
+        });
+        if events.is_empty() {
+            value.as_object_mut().unwrap().remove("events");
+        }
+    }
+}
+
+impl SeatRt {
+    pub async fn take_seat(opts: &Options, bus: &Bus, cfg: SeatConfig) -> Result<Option<Self>> {
+        let path = opts
+            .data_dir
+            .join("seats")
+            .join(format!("{}.lock", cfg.name));
+        let Some(lock) = FileLock::try_exclusive(&path)? else {
+            return Ok(None);
+        };
+        let now = bus.hub.clock().now();
+        let name = format!("doc.bridge.seat.control.{}", cfg.name);
+        let old = bus.hub.doc_get(&name).await?;
+        let mut value = old
+            .as_ref()
+            .map(|d| d.value.clone())
+            .unwrap_or_else(|| json!({"seat":cfg.seat(),"asks":[],"topics":[],"turns":[]}));
+        bus.check("doc.bridge.seat.v2", &value)?;
+        ensure!(
+            value["seat"]["kind"] == "control" && value["seat"]["name"] == cfg.name,
+            "wrong seat"
+        );
+        // Local exclusion allows immediate same-host crash takeover. A new
+        // host waits for release or expiry and fences on the exact revision.
+        if let Some(d) = &old
+            && value.get("serving").is_some()
+            && value["serving"] != opts.host
+            && now - d.created < activity::GAP
+        {
+            return Ok(None);
+        }
+        value["serving"] = json!(opts.host);
+        let mut record = Record {
+            name,
+            revision: old.map(|d| d.revision),
+            value: Value::Null,
+            writing: None,
+        };
+        if !record.save_if_current(bus, value).await? {
+            return Ok(None);
+        }
+        let mut activity = Activity::load(
+            opts.data_dir
+                .join("activity")
+                .join(format!("{}.json", cfg.name)),
+            now,
+        );
+        completion::recover(bus, &mut record, Some(&cfg), &mut activity).await?;
+        let inbox = bus
+            .hub
+            .consume(
+                &format!("control-{}", cfg.name),
+                &[
+                    format!("note.{}", cfg.name),
+                    format!("note.control.{}", cfg.name),
+                ],
+            )
+            .await?;
+        let mut seat = Self {
+            cfg,
+            _lock: lock,
+            activity,
+            doc: Arc::new(tokio::sync::Mutex::new(record)),
+            inbox,
+            replays: requests::Replays::new(),
+            pending: VecDeque::new(),
+            running: None,
+            retiring: false,
+        };
+        seat.resume_sends(bus).await?;
+        Ok(Some(seat))
+    }
+
+    pub async fn refresh(&mut self, bus: &Bus) -> Result<()> {
+        let mut doc = bus.record(&self.doc).await?;
+        let next = doc.value.clone();
+        doc.save(bus, next).await?;
+        for d in &self.pending {
+            d.in_progress().await?;
+        }
+        if let Some(run) = &self.running {
+            run.delivery.in_progress().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn on_delivery(&mut self, bus: &Bus, d: Delivery) -> Result<()> {
+        let Ok(msg) = &d.message else {
+            return Ok(d.term().await?);
+        };
+        let addressed = match &msg.env.to {
+            Some(name) => *name == self.cfg.name,
+            None => d.subject == format!("note.control.{}", self.cfg.name),
+        };
+        if !addressed || !msg.env.kind.starts_with("note.") {
+            return Ok(d.term().await?);
+        }
+        // Redelivery replaces the handle, even while the command is out.
+        if let Some(run) = &mut self.running
+            && run.delivery.place() == d.place()
+        {
+            run.delivery = d;
+        } else if let Some(p) = self.pending.iter_mut().find(|p| p.place() == d.place()) {
+            *p = d;
+        } else {
+            if let Some(existing) = bus.hub.doc_get(&note_key(&msg.env.id)).await? {
+                bus.check("doc.bridge.note.v1", &existing.value)?;
+                ensure!(existing.value["note"] == msg.env.id, "wrong note");
+                if existing.value.get("end").is_some() {
+                    return Ok(d.ack().await?);
+                }
+                if existing.value["seat"] != self.cfg.seat() {
+                    self.pending.push_back(d);
+                    return Ok(());
+                }
+            }
+            completion::taken(bus, &self.cfg, msg).await?;
+            self.pending.push_back(d);
+        }
+        Ok(())
+    }
+
+    pub async fn beat(&mut self, bus: &Bus, state: &RunState) -> Result<()> {
+        let record = bus.record(&self.doc).await?;
+        let mut body = json!({"seat":self.cfg.seat(),"role":self.cfg.role,
+            "activity":self.activity.advertise()});
+        self.cfg.stamp_binding(&mut body);
+        if let Some(profile) = self.cfg.binding.get("profile") {
+            body["profile"] = profile.clone();
+        }
+        let status = if self.running.is_some() {
+            body["turn"] = record.value["turn"].clone();
+            // Retry receipts are private to the relay.
+            if let Some(turn) = body["turn"].as_object_mut() {
+                turn.remove("question_receipts");
+            }
+            "busy"
+        } else if self.retiring {
+            "off"
+        } else if state.stopped {
+            "stopped"
+        } else if state.invalid {
+            body["held"] =
+                json!({"reason":"the rules could not be read","queued":self.pending.len()});
+            "held"
+        } else if let Some(h) = state.holding(&self.cfg, &Value::Null).or_else(|| {
+            self.pending
+                .iter()
+                .find_map(|d| state.holding(&self.cfg, &task(d.message.as_ref().ok()?)))
+        }) {
+            body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
+            "held"
+        } else if record.value["asks"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(waiting))
+        {
+            "waiting"
+        } else {
+            "idle"
+        };
+        body["state"] = json!(status);
+        drop(record);
+        bus.hub.publish(Draft::new("evt.bridge.seat", body)).await?;
+        Ok(())
+    }
+
+    pub async fn start_next(
+        &mut self,
+        bus: &Bus,
+        state: &RunState,
+        opts: &Options,
+        turns: &mut Turns,
+    ) -> Result<()> {
+        if self.retiring || self.running.is_some() || self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut doc = bus.record(&self.doc).await?;
+        let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
+        // Leave moved notes in place. Scan each delivery at most once so
+        // it cannot block another task in the same admission pass.
+        let mut i = 0;
+        let (key, old, mut note) = loop {
+            let Some(d) = self.pending.get(i) else {
+                return Ok(());
+            };
+            let msg = d.message.as_ref().unwrap();
+            if state.holding(&self.cfg, &task(msg)).is_some()
+                || waits(asks, msg)
+                || publishing(&doc.value, msg)
+            {
+                i += 1;
+                continue;
+            }
+            let key = note_key(&msg.env.id);
+            let Some(old) = bus.hub.doc_get(&key).await? else {
+                break (
+                    key,
+                    None,
+                    json!({"seat":self.cfg.seat(),"note":msg.env.id,"seq":msg.place.seq}),
+                );
+            };
+            bus.check("doc.bridge.note.v1", &old.value)?;
+            ensure!(old.value["note"] == msg.env.id, "wrong note");
+            if old.value.get("end").is_some() {
+                d.ack().await?;
+                self.pending.remove(i);
+                continue;
+            }
+            if old.value["seat"] != self.cfg.seat() {
+                i += 1;
+                continue;
+            }
+            // A moved note can return to this seat while still queued.
+            completion::taken(bus, &self.cfg, msg).await?;
+            break (key, Some(old.revision), old.value);
+        };
+        let d = self.pending.remove(i).unwrap();
+        let msg = d.message.as_ref().unwrap();
+        let job = Job::new(
+            &self.cfg,
+            state.revision,
+            msg,
+            d.delivered,
+            bus.hub.clock().now(),
+        );
+        let before = doc.value.clone();
+        let mut next = before.clone();
+        next["turn"] = job.turn.clone();
+        doc.save(bus, next.clone()).await?;
+        note["end"] = json!({"kind":"turn","turn":job.id,"at":job.turn["started_at"]});
+        // A rule changed during admission. Process it in watch order.
+        if !current(bus, state.revision).await? {
+            doc.save(bus, before).await?;
+            self.pending.insert(i, d);
+            return Ok(());
+        }
+        match bus.put(&key, note, old).await {
+            Err(kit::HubError::Conflict { .. }) => {
+                doc.save(bus, before).await?;
+                drop(doc);
+                return self.on_delivery(bus, d).await;
+            }
+            // An unknown outcome must be resolved by recovery, never by
+            // guessing that the note write failed.
+            other => {
+                other?;
+            }
+        }
+        clear_answers(&mut next, msg);
+        if doc.value != next {
+            doc.save(bus, next).await?;
+        }
+        drop(doc);
+        job.publish(bus).await?;
+        let (decision, rx) = mpsc::channel(4);
+        let warning = Arc::new(Mutex::new(None));
+        let relay = crate::note_send::Handler::new(
+            bus.clone(),
+            self.cfg.clone(),
+            self.doc.clone(),
+            job.id.clone(),
+            warning.clone(),
+        );
+        self.running = Some(RunningTurn {
+            id: job.id.clone(),
+            delivery: d,
+            decision,
+            warning,
+            ending: false,
+        });
+        let name = self.cfg.name.clone();
+        let program = opts.roles.clone();
+        turns.spawn(async move { (name, role_service::turn(program, job, relay, rx).await) });
+        Ok(())
+    }
+}
+
+pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
+    Ok(bus
+        .hub
+        .doc_get(RULES)
+        .await?
+        .is_some_and(|d| d.revision.0 == revision))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answering_a_question_does_not_bypass_a_build() {
+        let task = json!({"repo":"demo","issue":1});
+        let asks = [
+            json!({"id":"question","kind":"question","task":task}),
+            json!({"id":"build","kind":"build","task":task}),
+        ];
+        let (env, body) = Draft::new("note.answer", json!({}))
+            .about(kit::About {
+                ask: Some("question".into()),
+                repo: Some("demo".into()),
+                issue: Some(1),
+                ..Default::default()
+            })
+            .stamp("owner", &kit::ScriptedClock::at_epoch());
+        let msg = Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 1),
+        };
+        assert!(answers(&asks[0], &msg));
+        assert!(waits(&asks, &msg));
+    }
+
+    #[test]
+    fn only_the_matching_bridge_role_can_answer_a_report_ask() {
+        let report = |sender: &str, role: &str| {
+            let (env, body) = Draft::new("note.report", json!({}))
+                .from_seat("helper", role)
+                .about(kit::About {
+                    ask: Some("asked".into()),
+                    ..Default::default()
+                })
+                .stamp(sender, &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("notes", 1),
+            }
+        };
+        for (kind, role, other) in [
+            ("debug", "debugger", "test-writer"),
+            ("tests", "test-writer", "debugger"),
+        ] {
+            let ask = json!({"id":"asked","kind":kind});
+            assert!(answers(&ask, &report("bridge.local", role)));
+            assert!(!answers(&ask, &report("coordinator", role)));
+            assert!(!answers(&ask, &report("bridge.local", other)));
+        }
+    }
+}

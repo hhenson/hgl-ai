@@ -2075,6 +2075,23 @@
         ]
       }
     },
+    "models": {
+      "type": "object",
+      "description": "Added (#2531). This is the only place that names a model's family. The coordinator reads it to choose a reviewer and the bridge reads it to stamp each turn. Match the whole model name as written in the mix or a control seat's row, with no effort suffix. A model without a row has no family and takes no work. Never infer the family from the runtime, since a runtime can run another family's model. The rules unit rejects a mix entry or a v3 control seat row whose model has no row here. It also rejects a seat row whose own `family` differs from the model's.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "The model's family, using v2's family rule."
+          }
+        },
+        "required": [
+          "family"
+        ]
+      }
+    },
     "mix": {
       "type": "array",
       "items": {
@@ -2103,7 +2120,7 @@
                 "model": {
                   "type": "string",
                   "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
-                  "description": "The model."
+                  "description": "The model, by its name in the top-level `models` section."
                 },
                 "accounts": {
                   "type": "array",
@@ -2112,7 +2129,7 @@
                     "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
                     "description": "An account, by its row in `accounts`."
                   },
-                  "description": "The accounts that offer the model, each a row of `accounts`; the coordinator takes among them by the account order and by what each has left."
+                  "description": "The accounts that offer the model at this position, each a row of `accounts`. They rank equally regardless of their written order."
                 }
               },
               "required": [
@@ -2120,7 +2137,7 @@
                 "accounts"
               ]
             },
-            "description": "The models that take the work, first first."
+            "description": "Each entry is an offer of one model by a group of accounts. A model may appear in several offers."
           }
         },
         "required": [
@@ -2129,7 +2146,7 @@
           "models"
         ]
       },
-      "description": "Added (rules and coordinator cards): the model mix. For a review the coordinator also keeps to a family that wrote none of the change."
+      "description": "The order of offers in each row's `models` list is the account order. The coordinator takes the first offer with an eligible account. Within an offer it chooses by what each account has left, then by host (coordinator card), then by account name. For example, if the same model appears first with [a] and then with [b, c], it tries a first and treats b and c as equals. For a review the coordinator also keeps to a family that wrote none of the change."
     },
     "context": {
       "type": "object",

@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000077",
+    "kind": "req.tester.override",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "operator",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.operator.77"
+  },
+  "body": {
+    "way": "unskip",
+    "item": {"id": "01JFHB7Y6T5R4E3W2Q1A0S9D8F"},
+    "reason": "the reader is mended"
+  }
+}

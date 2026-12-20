@@ -1,0 +1,120 @@
+//! Queue membership belongs to the task fold. For a later fold, trace the
+//! interval from the known label through that fold, including skipped events.
+use crate::{
+    Complexity, Task,
+    events::{Fact, fact},
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::Hub;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct Part {
+    #[serde(flatten)]
+    task: Task,
+    part: Option<usize>,
+    parts: Option<usize>,
+    rows: Vec<Event>,
+    folded: Fold,
+}
+
+async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Part> {
+    let mut key = format!("doc.state.timeline.{}", task.key());
+    if number > 1 {
+        key.push_str(&format!(".{number}"));
+    }
+    let doc = hub
+        .doc_get(&key)
+        .await?
+        .context("waiting for task timeline")?;
+    let part: Part = serde_json::from_value(doc.value)?;
+    ensure!(
+        part.task == *task && part.part.unwrap_or(1) == number,
+        "wrong timeline part"
+    );
+    Ok(part)
+}
+
+#[derive(Deserialize)]
+struct Fold {
+    place: u64,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    place: u64,
+    id: String,
+    kind: String,
+}
+
+pub(crate) struct Label {
+    pub place: u64,
+    pub id: String,
+    pub class: Option<Complexity>,
+}
+
+pub(crate) async fn latest(
+    hub: &dyn Hub,
+    task: &Task,
+    anchor: (u64, &str),
+    through: (u64, &str),
+) -> Result<Option<Label>> {
+    if anchor == through {
+        return Ok(None);
+    }
+    let first = read_part(hub, task, 1).await?;
+    let count = first.parts.unwrap_or(1);
+    let mut parts = vec![first];
+    for number in 2..=count {
+        parts.push(read_part(hub, task, number).await?);
+    }
+    ensure!(
+        parts.iter().any(|p| p.folded.place > through.0
+            || (p.folded.place == through.0 && p.folded.id == through.1)),
+        "timeline behind task"
+    );
+
+    let rows: Vec<_> = parts
+        .into_iter()
+        .flat_map(|p| p.rows)
+        .filter(|e| e.place >= anchor.0 && e.place <= through.0)
+        .collect();
+    ensure!(
+        rows.first()
+            .is_some_and(|e| (e.place, e.id.as_str()) == anchor && e.kind == "evt.forge.issue")
+            && rows
+                .last()
+                .is_some_and(|e| (e.place, e.id.as_str()) == through)
+            && rows.windows(2).all(|pair| pair[0].place < pair[1].place),
+        "timeline does not cover label through task fold"
+    );
+    for event in rows
+        .iter()
+        .skip(1)
+        .rev()
+        .filter(|e| e.kind == "evt.forge.issue")
+    {
+        let m = hub
+            .fetch(&event.id)
+            .await?
+            .context("missing timeline issue event")?;
+        ensure!(
+            m.env.kind == event.kind
+                && m.env.sender == "forge"
+                && m.place.stream == "EVT"
+                && m.place.seq == event.place
+                && m.env.about.as_ref().and_then(|a| a.repo.as_ref()) == Some(&task.repo)
+                && m.body["number"] == task.issue,
+            "timeline issue mismatch"
+        );
+        if let Fact::Labelled(_, class) = fact(&m)? {
+            return Ok(Some(Label {
+                place: event.place,
+                id: event.id.clone(),
+                class,
+            }));
+        }
+    }
+    Ok(None)
+}

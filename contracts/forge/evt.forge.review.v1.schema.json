@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.forge.review: v2's ForgeFact review variant, and an added review-threads fact, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr and head (v2's commit) always. The blocking-thread count: each review and each review-threads fact states it for its pull request and head, as a number or null (not known). The count in force for a pull request and head is the one in the latest of those facts for them, in the hub's order (forge events arrive in order for each pull request, the card). The lander holds a merge of a head while that count is null, more than 0, or absent because no fact for that head has arrived yet: an earlier head's count, or a count before the latest fact, never stands for the current one.",
+  "description": "evt.forge.review: v2's ForgeFact review variant, and an added review-threads fact, internally tagged by `kind`. The envelope's about carries v2's Event repo, pr and commit: repo always, pr and head (v2's commit) always. The blocking-thread count: each review and each review-threads fact states it for its pull request and head, as a number or null (not known). The count in force for a pull request and head is the one in the latest of those facts for them, in the hub's order (forge events arrive in order for each pull request, the card). The lander holds a merge of a head while that count is null, more than 0, or absent because no fact for that head has arrived yet: an earlier head's count, or a count before the latest fact, never stands for the current one. Added the review's own optional text for doc.state.thread (#2494). Each finding arrives separately as a comment-created event with review and thread. Forge text is untrusted data. Bound and escape it before printing (PC-4). Publishers and readers check UTF-8 byte limits after JSON decoding, since maxLength counts characters.",
   "oneOf": [
     {
       "type": "object",
@@ -34,6 +34,26 @@
           ],
           "minimum": 0,
           "description": "Added (the lander reads a blocking thread): the threads that block the change and are open after this review, at about.head, as v2's blocking_threads counts them (crates/gh/src/gate.rs:1952): unresolved threads of other authors, and the review bot's unresolved P0 and P1 threads at that head (unresolved_threads, :1930). null: the adaptor's read of the threads failed or was incomplete (v2's review_threads returned an error, and its gate refuses to merge then), so the count is not known. Required: every review and review-threads fact states the count, or null."
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 262144,
+          "description": "Forge text up to 256 KiB. Cut only at a character boundary and keep the longest prefix that fits."
+        },
+        "author": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}(\\[bot\\])?$",
+          "description": "The forge account that wrote it."
+        },
+        "at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "The forge time of this change, RFC 3339 in UTC with Z."
+        },
+        "cut": {
+          "type": "integer",
+          "minimum": 262145,
+          "description": "Present only for a cut body. The full body's original length in UTF-8 bytes."
         }
       },
       "required": [

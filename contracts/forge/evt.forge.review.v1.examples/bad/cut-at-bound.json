@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "review-45",
+    "kind": "evt.forge.review",
+    "v": 1,
+    "time": "20261219T100000Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "pr": 18,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "body": {
+    "kind": "review",
+    "review": 45,
+    "verdict": "changes-requested",
+    "blocking": 1,
+    "author": "sam",
+    "at": "2026-12-19T10:00:00Z",
+    "body": "Please add a regression test.",
+    "cut": 262144
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "models": {
+    "model-x": {
+      "family": "GPT"
+    }
+  }
+}

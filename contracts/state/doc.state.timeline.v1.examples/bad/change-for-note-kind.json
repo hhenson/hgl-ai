@@ -1,0 +1,25 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "parts": 1,
+  "rows": [
+    {
+      "place": 120752,
+      "id": "bridge-seat-2448-bound-1",
+      "kind": "evt.bridge.seat",
+      "at": "20261219T132814Z",
+      "sender": "bridge.host-a",
+      "change": {
+        "from": "QUEUED",
+        "to": "WAITING",
+        "for": "assign"
+      },
+      "state": "WAITING",
+      "summary": "impl-hgl-ai#2448 bound: binding 1, claude-opus-5-5@claude-a on host-a"
+    }
+  ],
+  "folded": {
+    "place": 120752,
+    "id": "bridge-seat-2448-bound-1"
+  }
+}
