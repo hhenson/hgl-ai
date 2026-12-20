@@ -56,7 +56,7 @@ impl FileLock {
         Ok(hash)
     }
 
-    fn open_turn(root: &Path, dir: &Path) -> std::io::Result<Option<Self>> {
+    fn open_turn(root: &Path, dir: &Path, wait: bool) -> std::io::Result<Option<Self>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         let hash = Self::turn_key(root, dir)?;
         let locks = work_locks::ensure(root)?;
@@ -71,13 +71,16 @@ impl FileLock {
             .mode(0o600)
             .custom_flags(flags);
         let not_regular = || std::io::Error::other("the turn lock is not a regular file");
-        // Serialize ownership changes with the entire listing and reap, including
-        // the gap between the last stray exiting and taking its prompt lock.
         let owner = options.open(path.with_extension("owner"))?;
         if !owner.metadata()?.is_file() {
             return Err(not_regular());
         }
-        if !try_flock(&owner)? {
+        // A v3 owner is another short-lived command. Wait for it to publish
+        // the user before judging retries or naming the winner. A v2 turn
+        // can hold its lock throughout a session, so still inspect it once.
+        if wait {
+            owner.lock()?;
+        } else if !try_flock(&owner)? {
             return Ok(None);
         }
         // Darwin can keep even the brief open-before-flock window out of lsof.
@@ -106,8 +109,8 @@ impl FileLock {
             path,
         }))
     }
-    fn inspect(root: &Path, dir: &Path) -> std::io::Result<Option<Self>> {
-        let opened = Self::open_turn(root, dir);
+    fn inspect(root: &Path, dir: &Path, wait: bool) -> std::io::Result<Option<Self>> {
+        let opened = Self::open_turn(root, dir, wait);
         #[cfg(target_os = "macos")]
         if matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
             return Ok(None);
@@ -122,7 +125,7 @@ impl FileLock {
 
     /// A non-blocking maintenance pass. Never change the previous input.
     pub fn try_turn(root: &Path, dir: &Path) -> std::io::Result<Option<Self>> {
-        let Some(lock) = Self::inspect(root, dir)? else {
+        let Some(lock) = Self::inspect(root, dir, false)? else {
             return Ok(None);
         };
 
@@ -142,7 +145,15 @@ impl FileLock {
         match held.entry(Self::turn_key(root, dir)?) {
             Entry::Occupied(_) => Ok(!legacy_busy(dir)?),
             Entry::Vacant(entry) => {
-                let Some(lock) = Self::try_turn(root, dir)? else {
+                let guard = match dir
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                {
+                    Some(".tasks" | ".main") => Self::inspect(root, dir, true)?,
+                    _ => Self::try_turn(root, dir)?,
+                };
+                let Some(lock) = guard else {
                     return Ok(false);
                 };
                 entry.insert(lock);
@@ -292,6 +303,28 @@ mod tests {
         std::fs::create_dir(&lower).unwrap();
         assert!(blocked());
         drop(held);
+    }
+
+    // The holder is the command itself now. Process reaping stays with the bridge.
+    #[test]
+    fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("w1/demo-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = d.path().join("outside");
+        std::fs::write(&outside, "untouched").unwrap();
+        let held = start(d.path(), &dir);
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(TURN_LOCK)).unwrap();
+        assert!(FileLock::try_turn(d.path(), &dir).unwrap().is_none());
+        let alias = d.path().join("w1/Demo-1");
+        assert!(FileLock::try_turn(d.path(), &alias).unwrap().is_none());
+        let path = held.path().to_owned();
+        drop(held);
+        let next = start(d.path(), &dir);
+        assert_eq!(next.path(), path);
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "untouched");
     }
 
     #[test]

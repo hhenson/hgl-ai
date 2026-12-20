@@ -40,10 +40,7 @@ impl Command for Tree {
         let valid = match *cmd {
             "list" => args.iter().all(|a| matches!(*a, "--local" | "--stale")),
             "free" | "make" | "copy" => args.is_empty(),
-            "remove" => matches!(
-                args,
-                [_] | [_, "--override"] | [_, _, _] | [_, _, _, "--review"]
-            ),
+            "remove" => matches!(args, [_] | [_, _, _] | [_, _, _, "--review"]),
             "set-branch" => args.len() == 2,
             _ => false,
         };
@@ -71,7 +68,7 @@ impl Command for Tree {
             ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
             ("free", _) => trees.free(request),
             ("set-branch", [key, branch]) => trees.change_branch(key, branch),
-            ("remove", [key] | [key, "--override"]) => trees.retire(key, args.len() == 2),
+            ("remove", [key]) => trees.retire(key),
             ("remove", [seat, repo, issue, ..]) => {
                 trees.legacy_remove(seat, repo, issue, args.len() == 4)
             }

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 const JOURNAL: &str = ".removal.json";
 
 impl Trees {
-    pub(crate) fn retire(&self, key: &str, force: bool) -> Result<Value> {
+    pub(crate) fn retire(&self, key: &str) -> Result<Value> {
         let p = Place::parse(self, key)?;
         if p.suffix.is_some() {
             return Err(invalid("remove takes a whole place"));
@@ -34,7 +34,6 @@ impl Trees {
         let mut branch = None;
         let mut local = None;
         let mut old = None;
-        let mut saved = Vec::new();
         let mut copies = Vec::new();
         for tree in trees {
             if tree.suffix.is_some() {
@@ -64,31 +63,13 @@ impl Trees {
                     }
                 }
             }
-            if force {
-                let src = tree.dir.join("src");
-                let head = self
-                    .head_and_state(&src)
-                    .map_err(TreeError::BranchBlocked)?;
-                self.check_changes(&src, &head, true)
-                    .map_err(TreeError::BranchBlocked)?;
-                let refs = file
-                    .local()
-                    .map(|b| format!("refs/heads/{b}"))
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                let who = Seat::new(tree.suffix.unwrap_or("task"))?;
-                if let Some(patch) = self.salvage_tree(&src, &who, task, &tree.dir, &refs, None)? {
-                    saved.push(patch);
-                }
-            } else {
-                if tips.is_none() {
-                    tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1)
-                }
-                self.safe_to_move(&tree.dir, &file, tips.as_ref().unwrap())?;
+            if tips.is_none() {
+                tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1)
             }
+            self.safe_to_move(&tree.dir, &file, tips.as_ref().unwrap())?;
         }
         let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
-            "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved.first(),"salvages":saved,
+            "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":null,
             "deregistered":false,"marked":p.task.is_some()});
         publish(&p.root.join(JOURNAL), &json!({"result":receipt,"old":old}))?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;

@@ -182,8 +182,36 @@ fn concurrent_claims_have_one_winner() {
         replies.sort_by_key(|r| r.0);
         assert_eq!(replies[0].0, 0, "{replies:?}");
         assert_eq!(replies[1].1["code"], "in-use");
+        let winner = &f.ok(&["list"], Value::Null)[0]["user"];
+        let id = winner["build"]
+            .as_str()
+            .or(winner["turn"].as_str())
+            .unwrap();
+        assert!(
+            replies[1].1["error"].as_str().unwrap().contains(id),
+            "{replies:?}"
+        );
     });
     assert_eq!(f.ok(&["list"], Value::Null).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn simultaneous_retries_share_a_claim() {
+    let f = Fixture::new();
+    let barrier = std::sync::Barrier::new(2);
+    let take = || {
+        barrier.wait();
+        f.ok(&["copy"], copy("debug", &f.head))
+    };
+    std::thread::scope(|s| {
+        let a = s.spawn(take);
+        let b = s.spawn(take);
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+        assert_eq!(a["dir"], b["dir"]);
+        assert_ne!(a["reused"], b["reused"]);
+        assert_eq!(f.head(&dir(&a)), f.head);
+    });
+    assert_eq!(f.free(&format!("{KEY}=debug"), turn("debug")), true);
 }
 
 #[test]
@@ -265,6 +293,34 @@ fn copies_are_isolated_and_retired_together() {
 }
 
 #[test]
+fn only_the_implementors_host_pins_reviews_to_the_working_head() {
+    let f = Fixture::new();
+    let mut req = json!({"task": task(), "user": build(), "create": {
+        "kind":"pull-request", "branch":"topic", "verdict_heads":[f.head]
+    }});
+    let built = f.ok(&["make"], req.clone());
+    let path = dir(&built);
+    assert_eq!(built["pushed_pr_head"], f.head);
+    assert_eq!(f.head(&path), f.head);
+    fs::write(path.join("build/out"), "warm").unwrap();
+    f.free(KEY, build());
+    let review = json!({"task":task(), "user":turn("review"), "at":f.base});
+    assert_eq!(dir(&f.ok(&["make"], review.clone())), path);
+    assert_eq!(f.head(&path), f.base);
+    f.free(KEY, turn("review"));
+    req["user"] = turn("impl");
+    let worker = f.ok(&["make"], req);
+    assert_eq!(dir(&worker), path);
+    assert_eq!(worker["file"]["branch"], "topic");
+    assert_eq!(f.head(&path), f.head);
+    assert_eq!(fs::read_to_string(path.join("build/out")).unwrap(), "warm");
+    f.free(KEY, turn("impl"));
+    f.err(&["make"], review, "not-at-head");
+    assert_eq!(f.head(&path), f.head);
+    f.ok(&["remove", KEY], Value::Null);
+}
+
+#[test]
 fn exact_review_and_main_build_only() {
     let f = Fixture::new();
     for role in ["review", "review-final"] {
@@ -322,36 +378,10 @@ fn merge_requires_full_commits_and_finished_gate_evidence() {
         f.err(&["copy"], req.clone(), "bad-request");
         req["from_build"] = ID.into();
         f.err(&["copy"], req.clone(), "bad-request");
-        req["build_result"] = json!({"id":ID,"purpose":"gate","repo":"demo","head":f.head,"base_sha":f.base,"status":"fail","ended_at":"20261218T164107Z"});
-        for (key, bad) in [
-            ("purpose", "check"),
-            ("base_sha", &f.head),
-            ("head", &f.base),
-            ("status", "running"),
-        ] {
-            let mut wrong = req.clone();
-            wrong["build_result"][key] = bad.into();
-            f.err(&["copy"], wrong, "bad-request");
-        }
-        f.ok(&["copy"], req);
+        f.ok(&["copy"], copy(purpose, &f.head));
         f.free(&format!("{KEY}={purpose}"), turn(purpose));
     }
     f.ok(&["remove", KEY], Value::Null);
-}
-
-#[test]
-fn override_salvages_outside_the_place() {
-    let f = Fixture::new();
-    let path = dir(&f.ok(&["make"], make()));
-    let src = path.join("src");
-    commit(&f.git, &src, "work", "mine", "unpushed");
-    fs::write(src.join("edit"), "draft").unwrap();
-    f.free(KEY, turn("impl"));
-    let result = f.ok(&["remove", KEY, "--override"], Value::Null);
-    let patch = Path::new(result["salvage"].as_str().unwrap());
-    assert!(fs::read_to_string(patch).unwrap().contains("draft"));
-    assert!(patch.with_extension("bundle").exists());
-    assert!(!path.exists());
 }
 
 #[test]
@@ -394,22 +424,9 @@ fn unpushed_or_hidden_work_cannot_be_discarded() {
     f.err(&["remove", KEY], Value::Null, "not-clean");
     fs::write(src.join(".gitignore"), "ignored\n").unwrap();
     fs::write(src.join("ignored"), "keep me").unwrap();
-    f.err(&["remove", KEY, "--override"], Value::Null, "not-clean");
-    fs::remove_file(src.join("ignored")).unwrap();
-    let removed = f.ok(&["remove", KEY, "--override"], Value::Null);
-    let patch = Path::new(removed["salvage"].as_str().unwrap());
-    let heads = f
-        .git
-        .run(
-            &f.seed,
-            [
-                "bundle",
-                "list-heads",
-                patch.with_extension("bundle").to_str().unwrap(),
-            ],
-        )
-        .unwrap();
-    assert!(heads.contains(&private));
+    f.err(&["remove", KEY], Value::Null, "not-clean");
+    assert_eq!(fs::read_to_string(src.join("ignored")).unwrap(), "keep me");
+    assert_eq!(f.head(&path), private);
 }
 
 // Roles' clean-report tests reduced to the local tree boundary.

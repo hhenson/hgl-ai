@@ -70,8 +70,7 @@ impl Ask {
             return Err(invalid("invalid from_build"));
         }
         if copy {
-            let task = self
-                .task
+            self.task
                 .as_ref()
                 .ok_or_else(|| invalid("copy needs a task"))?;
             if let Some(create) = &self.create {
@@ -86,25 +85,11 @@ impl Ask {
             match self.purpose.as_deref() {
                 Some("gate") if self.merge.is_some() && user.build() => {}
                 Some("test" | "debug") => {
-                    if let Some(m) = &self.merge {
-                        // No hub identity. The caller passes the finished builder result
-                        // along with its id. An id alone does not prove a gate.
-                        let result = &request["build_result"];
-                        let id = self
-                            .from_build
-                            .as_ref()
-                            .ok_or_else(|| invalid("missing gate build"))?;
-                        if result["id"] != *id
-                            || result["purpose"] != "gate"
-                            || result["repo"] != task.repo
-                            || result["head"] != m.head
-                            || result["base_sha"] != m.base
-                            || !matches!(result["status"].as_str(), Some("pass" | "fail"))
-                            || result["ended_at"].as_str().and_then(parse_stamp).is_none()
-                        {
-                            return Err(invalid("merge differs from finished gate result"));
-                        }
-                    } else if self.at.is_none() && self.create.is_none() {
+                    if self.merge.is_some() {
+                        // An id alone cannot establish the two commits of a finished gate.
+                        return Err(invalid("cannot verify the finished gate result"));
+                    }
+                    if self.at.is_none() && self.create.is_none() {
                         return Err(invalid("missing at"));
                     }
                 }
@@ -147,7 +132,7 @@ impl Ask {
 
 impl Trees {
     pub(crate) fn take(&self, request: &Value, copy: bool) -> Result<Value> {
-        let ask: Ask = parse(request)?;
+        let mut ask: Ask = parse(request)?;
         let user = User::read(&ask.user)?;
         ask.validate(request, &user, copy)?;
         let mut key = if let Some(task) = &ask.task {
@@ -179,7 +164,25 @@ impl Trees {
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
-            let file = if !copy && ask.merge.is_none() && ask.create.is_some() {
+            // A build or test run can be the first user on this host. Resolve
+            // its branch as for a worker, but leave the checkout movable until
+            // an implementor actually takes the tree.
+            if !copy
+                && ask.merge.is_none()
+                && !matches!(user, User::Turn { .. })
+                && let Some(what) = ask.create.as_ref()
+                && (!reused || p.file(task)?.review)
+            {
+                let branch = self.branch_for(task, what, &request["create"])?;
+                let _guard = self.lock_clone(&task.repo)?;
+                let clone = self.ensure_clone(&task.repo)?;
+                let head = self.branch_start(&clone, what, &branch, &request["create"])?;
+                if matches!(what, Create::PullRequest { .. }) {
+                    result["pushed_pr_head"] = json!(head);
+                }
+                ask.at = Some(head);
+            }
+            let file = if !copy && ask.merge.is_none() && ask.at.is_none() {
                 let made = self.worker(&p, task, &ask, request)?;
                 if !matches!(user, User::Turn { .. }) {
                     // A role may need its unpaid round end. A build or run can
@@ -203,10 +206,7 @@ impl Trees {
         Ok(result)
     }
 
-    fn worker(&self, p: &Place, task: &TaskKey, ask: &Ask, request: &Value) -> Result<Created> {
-        let what = ask.create.as_ref().unwrap();
-        let create = &request["create"];
-        let delivery: Option<Delivery> = create.get("delivery").map(parse).transpose()?;
+    fn branch_for(&self, task: &TaskKey, what: &Create, create: &Value) -> Result<String> {
         let branch = match what {
             Create::Implement { title, .. } => match create.get("branch") {
                 Some(b) => parse(b)?,
@@ -223,6 +223,30 @@ impl Trees {
         if let Some(base) = create.get("base") {
             check_branch(base.as_str().ok_or_else(|| invalid("invalid base"))?)?;
         }
+        Ok(branch)
+    }
+
+    fn branch_start(
+        &self,
+        clone: &Path,
+        what: &Create,
+        branch: &str,
+        create: &Value,
+    ) -> Result<String> {
+        if let Create::PullRequest { verdict_heads, .. } = what {
+            Ok(self.verified_tip(clone, branch, verdict_heads)?.1)
+        } else if self.remote_heads(clone)?.iter().any(|b| b == branch) {
+            Ok(self.fetch_pr_tip(clone, branch)?.1)
+        } else {
+            self.rev(clone, &self.resolve_base(clone, create["base"].as_str())?)
+        }
+    }
+
+    fn worker(&self, p: &Place, task: &TaskKey, ask: &Ask, request: &Value) -> Result<Created> {
+        let what = ask.create.as_ref().unwrap();
+        let create = &request["create"];
+        let delivery: Option<Delivery> = create.get("delivery").map(parse).transpose()?;
+        let branch = self.branch_for(task, what, create)?;
         if real_dir(&p.dir)? {
             if !real_dir(&p.dir.join("src"))? {
                 return Err(invalid("missing task checkout"));
@@ -236,13 +260,7 @@ impl Trees {
                 let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
                 self.safe_to_move(&p.dir, &f, &tips)?;
                 let src = p.dir.join("src");
-                let target = if let Create::PullRequest { verdict_heads, .. } = what {
-                    self.verified_tip(&clone, &branch, verdict_heads)?.1
-                } else if self.remote_heads(&clone)?.contains(&branch) {
-                    self.fetch_pr_tip(&clone, &branch)?.1
-                } else {
-                    self.resolve_base(&clone, create["base"].as_str())?
-                };
+                let target = self.branch_start(&clone, what, &branch, create)?;
                 self.git.run(
                     &src,
                     [
