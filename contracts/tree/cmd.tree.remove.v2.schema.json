@@ -19,24 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.tree.remove: `hgl-ai tree remove PLACE [--salvage] --json`, where PLACE is a task's tree's key, `<host>=<repo>=<issue>`, or a main tree's, `<host>=<repo>`. v2's `hgl-ai tree remove SEAT REPO ISSUE [--review] --json` (v2 RemoveArgs) still names v2's tree_key and saves work first without taking `--salvage`. A task's place is removed whole or not at all, including the task's tree and its test, debug and gate trees, their build output and what the task's builds, test runs and workers left there. Both v3 forms first refuse a place with a tree in use (`in-use`, naming the tree) or one already removed (`gone`). At a task's end, without `--salvage`, a commit or an edit that is not on the forge in the task's tree, its test tree or its debug tree causes exit 1 with code `not-on-forge`. Nothing is removed or marked, and `error` names each such tree and says whether it holds a commit, an edit or both. Otherwise the place is removed whole with `salvage` null or absent. With `--salvage`, work that is not on the forge is saved first on the host, outside the place, and then the place is removed whole. `salvage` names where the work was saved and is null if there was nothing to save. A gate tree's contents never prevent removal and are never saved. Only the bridge and the builder on its host pass `--salvage` when carrying out the `tree-remove` way of an override. The turn started by a `landed` or `closed` note and the builder and tester at a task's end never pass it. Each caller checks this because tree cannot tell who asks. The removal leaves a mark on the host, and make and copy refuse to make a place for that task again (`removed`). A task's place on a host is named by the task (`hgl-ai#2734`), with the same name on every host that holds one. It contains the task's tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`). A main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated. No host, repository or number holds `=`, and no key holds a `#`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's.",
-  "if": {
-    "required": ["result"],
-    "properties": {
-      "args": {"not": {"contains": {"const": "--salvage"}}},
-      "result": {
-        "required": ["key"],
-        "properties": {
-          "key": {"pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}(=[1-9][0-9]{0,18})?$"}
-        }
-      }
-    }
-  },
-  "then": {
-    "properties": {
-      "result": {"properties": {"salvage": {"type": "null"}}}
-    }
-  },
+  "description": "cmd.tree.remove: `hgl-ai tree remove PLACE [--salvage] --json`, where PLACE is a task's tree's key, `<host>=<repo>=<issue>`, or a main tree's, `<host>=<repo>`. v2's `hgl-ai tree remove SEAT REPO ISSUE [--review] --json` (v2 RemoveArgs) still names v2's tree_key and saves work first without taking `--salvage`. A task's place is removed whole or not at all, including the task's tree and its test, debug and gate trees, their build output and what the task's builds, test runs and workers left there. Both v3 forms first refuse a place with a tree in use (`in-use`, naming the tree) or one already removed (`gone`). At a task's end, without `--salvage`, a commit or an edit that is not on the forge in the task's tree, its test tree or its debug tree causes exit 1 with code `not-on-forge`. Nothing is removed or marked, and `error` names each such tree and says whether it holds a commit, an edit or both. Otherwise the place is removed whole with `salvage` null or absent. The schema does not state this (the vocabulary has no `contains`): **tree** gives a removal with no `--salvage` no path. With `--salvage`, work that is not on the forge is saved first on the host, outside the place, and then the place is removed whole. `salvage` names where the work was saved and is null if there was nothing to save. A gate tree's contents never prevent removal and are never saved. Only the bridge and the builder on its host pass `--salvage` when carrying out the `tree-remove` way of an override. The turn started by a `landed` or `closed` note and the builder and tester at a task's end never pass it. Each caller checks this because tree cannot tell who asks. The removal leaves a mark on the host, and make and copy refuse to make a place for that task again (`removed`). A task's place on a host is named by the task (`hgl-ai#2734`), with the same name on every host that holds one. It contains the task's tree, `<host>=<repo>=<issue>` (written `hgl-ai#2734`), and at most one of each of three other trees, `<host>=<repo>=<issue>=<suffix>` (written `hgl-ai#2734-test`, `-debug`, `-gate`). A main tree for builds of `main` is `<host>=<repo>`. Keys are `=`-separated. No host, repository or number holds `=`, and no key holds a `#`. v2's tree_key `<host>.<seat>.<repo>-<issue>[-review]` names a tree v2 made. Level: the task's.",
   "oneOf": [
     {
       "properties": {
