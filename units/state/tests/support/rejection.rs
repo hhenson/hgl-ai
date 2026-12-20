@@ -2,7 +2,7 @@
 //! cut models a disconnect, so delegate everything except one chosen call.
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
-    SendReceipt, Time, hub::Result,
+    Seat, SendReceipt, Time, hub::Result,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,9 @@ impl Hub for RejectOnce {
     }
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
         self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
     }
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
         self.hub.request(request, until).await
