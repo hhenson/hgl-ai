@@ -2916,3 +2916,185 @@ async fn displaced_turn_cannot_supply_evidence_for_the_current_binding() {
         assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
     }
 }
+
+#[tokio::test]
+async fn note_ownership_is_unique_across_tasks_in_both_orders() {
+    for turn_first in [true, false] {
+        for (id, seq) in [
+            ("note-0007-7c1e", 115923),
+            ("different", 115923),
+            ("note-0007-7c1e", 115924),
+        ] {
+            let start = example("evt.bridge.turn.v2", "started");
+            let mut assign = decision("assign", seq);
+            assign["env"]["about"]["issue"] = json!(17);
+            assign["body"]["note"]["id"] = json!(id);
+            let (first, second, winner, loser) = if turn_first {
+                (start, assign, 12, 17)
+            } else {
+                (assign, start, 17, 12)
+            };
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, first.clone(), 1).await;
+            let before = picture(&c).await;
+            for handler in [&p, &Projector::default()] {
+                assert!(matches!(
+                    handler.handle(&c, &msg(second.clone(), 2)).await,
+                    Handled::Refused(_)
+                ));
+                assert!(
+                    c.hub
+                        .doc_get("doc.state.event.00000000000000000002")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(picture(&c).await, before);
+            }
+
+            // The later event can already be indexed when place 1 arrives.
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, second, 2).await;
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, first.clone(), 1).await;
+                let winning = get(&c, &format!("task.demo.{winner}")).await;
+                assert!(winning["slot"]["seq"].is_u64());
+                let losing = get(&c, &format!("task.demo.{loser}")).await;
+                assert_eq!(losing["withdrawn"], true);
+                assert!(losing.get("slot").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sendback_clears_displaced_open_link_without_assigning_the_old_owner() {
+    for assigned in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        if assigned {
+            let mut other = decision("assign", 115923);
+            other["env"]["about"]["issue"] = json!(17);
+            other["body"]["to"] = json!("seat-b");
+            apply(&p, &c, other, 1).await;
+        }
+        apply(&p, &c, ready(40, &"b".repeat(40)), 2).await;
+        let old = get(&c, "task.demo.17").await;
+        assert_eq!(old["waits"]["on"], "review");
+        let mut sendback = decision("sendback", 115924);
+        sendback["env"]["about"] = demo_landing()["env"]["about"].clone();
+        for (seq, v) in [(3, sendback), (4, demo_landing())] {
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, v.clone(), seq).await;
+                let previous = get(&c, "task.demo.17").await;
+                assert!(previous.get("pr").is_none());
+                if assigned {
+                    assert_eq!(previous["waits"]["on"], "turn");
+                } else {
+                    assert!(previous.get("waits").is_none());
+                    assert_eq!(previous["state"]["name"], "QUEUED");
+                }
+                for field in ["last", "slot", "pending"] {
+                    assert_eq!(previous[field], old[field]);
+                }
+                let owner = get(&c, "task.demo.12").await;
+                assert_eq!(get(&c, "pr.demo.40").await["task"]["issue"], 12);
+                if seq == 3 {
+                    assert_eq!(owner["slot"]["seq"], 115924);
+                    assert_eq!(owner["pr"]["number"], 40);
+                } else {
+                    assert_eq!(owner["state"]["name"], "DONE");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn future_landing_cannot_claim_a_review_after_a_push_on_restart() {
+    let (bus, c) = context();
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    let about = json!({"repo":"demo","pr":18,"head":"b".repeat(40)});
+    let mut push = example("evt.forge.pr.v1", "synchronized");
+    push["env"]["about"] = about.clone();
+    let mut review = example("evt.forge.review.v1", "changes-with-text");
+    review["env"]["about"] = about.clone();
+    let mut landing = demo_landing();
+    landing["env"]["about"]["pr"] = json!(18);
+    let mut deleted = example("evt.forge.comment.v1", "deleted");
+    deleted["env"]["about"] = json!({"repo":"demo","pr":18});
+    deleted["body"]["number"] = json!(18);
+    deleted["body"]["comment"] = json!(502);
+    for (n, mut event) in [
+        ready(18, &"a".repeat(40)),
+        push,
+        review,
+        example("evt.forge.comment.v1", "finding"),
+        landing,
+        deleted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        event["env"]["id"] = json!(format!("event-{n}"));
+        let place = bus.inject(
+            event["env"]["kind"].as_str().unwrap(),
+            serde_json::to_vec(&event).unwrap(),
+        );
+        service
+            .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+            .await;
+        if n >= 4 {
+            let before = picture(&c).await;
+            let findings = &before["doc.state.thread.demo.17"]["reviews"][0]["findings"];
+            if n == 4 {
+                assert_eq!(findings[0]["id"], 502);
+            } else {
+                assert!(findings.is_null());
+            }
+            assert!(!before.contains_key("doc.state.thread.demo.12"));
+            service.stop().await.unwrap();
+            service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+            let after = picture(&c).await;
+            for key in [
+                "thread.demo.17",
+                "thread.demo.12",
+                "timeline.demo.17",
+                "timeline.demo.12",
+                "task.demo.17",
+                "task.demo.12",
+                "pr.demo.18",
+            ] {
+                let full = format!("doc.state.{key}");
+                assert_eq!(before.get(&full), after.get(&full), "{key}");
+            }
+        }
+    }
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unseen_reopen_with_files_accepts_a_new_read_after_unmerged_close() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let opened = example("evt.forge.pr.v1", "opened");
+    let mut close = opened.clone();
+    close["body"] = json!({"kind":"pull-request-closed","closed_at":"2026-12-19T10:00:00Z"});
+    let mut reopen = example("evt.forge.pr.v1", "opened-with-files");
+    let mut read = example("evt.forge.pr.v1", "read");
+    reopen["env"]["about"]["head"] = json!("b".repeat(40));
+    read["env"]["about"] = reopen["env"]["about"].clone();
+    apply(&p, &c, opened, 1).await;
+    apply(&p, &c, close, 2).await;
+    apply(&p, &c, reopen, 3).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, read.clone(), 4).await;
+        let row = get(&c, "pr.hgl-ai.2410").await;
+        assert!(row.get("closed").is_none());
+        assert_eq!(row["head"], "b".repeat(40));
+        assert_eq!(row["folded"]["place"], 4);
+        assert_eq!(row["checks"], read["body"]["checks"]);
+    }
+}

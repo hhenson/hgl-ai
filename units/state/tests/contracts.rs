@@ -1,5 +1,8 @@
 use hgl_ai_kit::testing::contract;
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn roots() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
@@ -9,11 +12,50 @@ fn roots() -> Vec<PathBuf> {
         .filter(|p| p.is_dir())
         .collect()
 }
+// The kit plays every example on one hub. Independent turn examples reuse
+// NOTE places for unrelated tasks. Stage the contracts with one
+// original turn at a time so each gets its own stream and binding history.
+fn copy_except(src: &Path, dst: &Path, except: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    if src == except {
+        return;
+    }
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_except(&entry.path(), &target, except);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn service() {
-    contract::service(&roots(), Path::new("unit.toml"), hgl_ai_state::start)
-        .await
-        .assert_clean();
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+    let dir = OwnedDir::new("state-contracts").unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let turns = "bridge/evt.bridge.turn.v2.examples/ok";
+    let originals = source.join(turns);
+    copy_except(&source, dir.path(), &originals);
+    let roots = [dir.path().to_owned()];
+    let examples = dir.path().join(turns);
+    let mut count = 0;
+    for entry in fs::read_dir(originals).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let target = examples.join(entry.file_name());
+        fs::copy(entry.path(), &target).unwrap();
+        contract::service(&roots, Path::new("unit.toml"), hgl_ai_state::start)
+            .await
+            .assert_clean();
+        fs::remove_file(target).unwrap();
+        count += 1;
+    }
+    assert!(count > 0);
 }
 
 #[tokio::test]

@@ -387,28 +387,6 @@ fn admitted_notes(
     Some(notes)
 }
 
-// A NOTE place identifies one ID, whether first seen in a turn or a decision.
-fn check_places(notes: &[Value], prior: Option<&tasks::Admissions>) -> Option<()> {
-    let mut places = BTreeMap::new();
-    for note in notes {
-        if let Some(seq) = note["seq"].as_u64()
-            && places.insert(seq, text(&note["id"])).is_some()
-        {
-            return None;
-        }
-    }
-    if let Some(prior) = prior {
-        for (id, evidence) in prior {
-            if let Some(owner) = evidence.place().and_then(|seq| places.get(&seq))
-                && *owner != id
-            {
-                return None;
-            }
-        }
-    }
-    Some(())
-}
-
 #[derive(Default)]
 struct Picture {
     through: u64,
@@ -418,6 +396,8 @@ struct Picture {
     docs: BTreeMap<String, Value>,
     dirty: BTreeSet<String>,
     work: BTreeMap<Task, tasks::Work>,
+    note_tasks: BTreeMap<String, Task>,
+    note_places: BTreeMap<u64, String>,
     turn_starts: BTreeMap<(String, String), tasks::Admissions>,
     table: pipeline::Table,
     fleet: fleet::Fleet,
@@ -430,9 +410,10 @@ fn turn_key(e: &Event) -> (String, String) {
 
 impl Picture {
     fn admissions(&self, e: &Event) -> Option<Vec<Value>> {
-        let prior = e
-            .task()
-            .and_then(|task| self.work.get(&task))
+        let task = e.task();
+        let prior = task
+            .as_ref()
+            .and_then(|task| self.work.get(task))
             .map(|work| &work.evidence);
         let notes = if e.kind == "evt.coordinator.decision" {
             let mut note = pick(&e.b["note"], &["id", "seq"]);
@@ -444,7 +425,23 @@ impl Picture {
         } else {
             admitted_notes(e, prior, self.turn_starts.get(&turn_key(e)))?
         };
-        check_places(&notes, prior)?;
+        // NOTE has one stream across all tasks. An ID can be admitted
+        // before its place is known, so check both identities independently.
+        let mut places = BTreeSet::new();
+        for note in &notes {
+            let id = text(&note["id"]);
+            if let Some(task) = &task
+                && self.note_tasks.get(id).is_some_and(|owner| owner != task)
+            {
+                return None;
+            }
+            if let Some(seq) = note["seq"].as_u64()
+                && (!places.insert(seq)
+                    || self.note_places.get(&seq).is_some_and(|known| known != id))
+            {
+                return None;
+            }
+        }
         Some(notes)
     }
 
@@ -513,8 +510,8 @@ impl Picture {
             let Some(notes) = self.admissions(e) else {
                 return Ok(false);
             };
+            e.admitted = notes;
             if e.kind == "evt.bridge.turn" {
-                e.admitted = notes;
                 self.track_turn(e);
             }
         }
@@ -524,6 +521,8 @@ impl Picture {
         }
         // PR history can identify an earlier owner. A NOTE belongs only
         // to the task named by its decision, delivery or turn.
+        let pr = e.pr();
+        let previous = pr.as_ref().and_then(|key| self.table.open_owner(key));
         if let Some(t) = self.table.fold(e, &mut changes)
             && !matches!(
                 e.kind,
@@ -531,6 +530,13 @@ impl Picture {
             )
         {
             tasks.insert(t);
+        }
+        if let (Some(key), Some(old)) = (pr, previous)
+            && !tasks.contains(&old)
+            && self.table.open_owner(&key).as_ref() != Some(&old)
+            && let Some(work) = self.work.get_mut(&old)
+        {
+            work.relink(&old, e, &self.fleet, &self.table, &mut changes);
         }
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
@@ -565,6 +571,19 @@ impl Picture {
         for t in tasks {
             let work = self.work.entry(t.clone()).or_default();
             work.fold(&t, e, &self.fleet, &self.table, &mut changes);
+            // Record only evidence accepted by the task fold. A displaced
+            // binding must not reserve a NOTE for its old worker.
+            if !e.admitted.is_empty() && e.task().as_ref() == Some(&t) {
+                for note in &e.admitted {
+                    let id = text(&note["id"]);
+                    if let Some(evidence) = work.evidence.get(id) {
+                        self.note_tasks.insert(id.into(), t.clone());
+                        if let Some(seq) = evidence.place() {
+                            self.note_places.insert(seq, id.into());
+                        }
+                    }
+                }
+            }
             if matches!(
                 e.kind,
                 "evt.forge.issue" | "evt.forge.comment" | "evt.forge.review"

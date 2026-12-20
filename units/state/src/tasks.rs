@@ -620,19 +620,12 @@ impl Work {
         }
         ("QUEUED", "", "")
     }
-    pub fn fold(
-        &mut self,
-        t: &Task,
-        e: &Event,
-        fleet: &Fleet,
-        table: &Table,
-        out: &mut BTreeMap<String, Value>,
-    ) {
-        if self.row.is_null() {
-            self.row = t.value();
-        }
+    fn update_pr(&mut self, t: &Task, table: &Table) -> bool {
         let pr = table.task_prs(t);
-        if self.row["pr"].is_object() && Some(&self.row["pr"]) != pr.as_ref() {
+        if self.row.get("pr") == pr.as_ref() {
+            return false;
+        }
+        if self.row["pr"].is_object() {
             self.landing = false;
             self.waiting.retain(|key, (reason, _)| {
                 !matches!(
@@ -645,6 +638,34 @@ impl Work {
         if let Some(pr) = pr {
             self.row["pr"] = pr;
         }
+        true
+    }
+    // The old owner loses a PR and its waits, but receives none of the
+    // new owner's NOTE, worker or assignment effects.
+    pub fn relink(
+        &mut self,
+        t: &Task,
+        e: &Event,
+        fleet: &Fleet,
+        table: &Table,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        if self.update_pr(t, table) {
+            self.publish(t, e, fleet, false, out);
+        }
+    }
+    pub fn fold(
+        &mut self,
+        t: &Task,
+        e: &Event,
+        fleet: &Fleet,
+        table: &Table,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        if self.row.is_null() {
+            self.row = t.value();
+        }
+        self.update_pr(t, table);
         let current = table.current(t, e);
         // Occupancy follows NOTE places even if the PR is closed. A
         // completion settles the original work, even after a push or rebind.
@@ -669,6 +690,16 @@ impl Work {
         {
             self.read(e, fleet, current);
         }
+        self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out);
+    }
+    fn publish(
+        &mut self,
+        t: &Task,
+        e: &Event,
+        fleet: &Fleet,
+        describe: bool,
+        out: &mut BTreeMap<String, Value>,
+    ) {
         self.row["folded"] = e.folded.clone();
         if let Some(last) = &self.notes.by_task {
             self.row["last"] = json!(last);
@@ -714,13 +745,11 @@ impl Work {
         let (name, on, detail) = self.state();
         let prev = &self.row["state"];
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
-        if e.kind == "evt.bridge.note" {
+        if describe && e.kind == "evt.bridge.note" {
             row["note"] = pick(e.b, &["kind", "sender", "seat", "state", "end"]);
             row["note"]["id"] = e.b["note"].clone();
         }
-        if (current || e.kind != "evt.lander.landed")
-            && let Some(summary) = summary(e)
-        {
+        if describe && let Some(summary) = summary(e) {
             row["summary"] = json!(single_line(&summary, 200));
         }
         if prev["name"] != name || text(&prev["for"]) != on || text(&prev["detail"]) != detail {

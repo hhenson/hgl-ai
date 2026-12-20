@@ -9,6 +9,8 @@ pub struct Table {
     replaced: BTreeMap<String, Vec<Value>>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
+    first_link: BTreeMap<(String, u64), Task>,
+    first_head_link: BTreeMap<((String, u64), String), Task>,
     review_tasks: BTreeMap<((String, u64), u64), Task>,
     comment_tasks: BTreeMap<((String, u64), u64), Task>,
     heads: Heads,
@@ -49,16 +51,28 @@ fn names_head(e: &Event) -> bool {
 #[derive(Default)]
 pub struct Heads {
     current: BTreeMap<(String, u64), String>,
+    seen: BTreeSet<((String, u64), String)>,
+    unmerged: BTreeSet<(String, u64)>,
     pushes: BTreeSet<((String, u64), u64)>,
 }
 impl Heads {
     fn observe(&mut self, key: &(String, u64), e: &Event) -> bool {
+        let action = forge_action(e);
+        if action == "pull-request-closed" {
+            self.unmerged.insert(key.clone());
+        }
         let Some(h) = e.head() else { return true };
         if !names_head(e) {
             return true;
         }
-        let repeated = match forge_action(e) {
-            "pull-request-opened" => self.current.contains_key(key),
+        let head = (key.clone(), h.to_owned());
+        let repeated = match action {
+            // Forge also calls a reopen "opened". Files on an old head
+            // complete its comparison, while a new head can reopen a PR.
+            "pull-request-opened" => {
+                self.current.contains_key(key)
+                    && !(self.unmerged.contains(key) && !self.seen.contains(&head))
+            }
             "pull-request-synchronized" => e.b["push"]
                 .as_u64()
                 .is_some_and(|id| !self.pushes.insert((key.clone(), id))),
@@ -67,6 +81,12 @@ impl Heads {
         if repeated && e.b["files"].is_array() {
             return false;
         }
+        if matches!(action, "pull-request-opened" | "pull-request-merged")
+            || e.kind == "evt.lander.landed"
+        {
+            self.unmerged.remove(key);
+        }
+        self.seen.insert(head);
         self.current.insert(key.clone(), h.into());
         true
     }
@@ -81,27 +101,43 @@ impl Table {
         }
         if let Some(h) = e.head() {
             if let Some(t) = e.task().filter(|t| t.repo == key.0) {
-                self.history.entry((key.clone(), h.into())).or_insert(t);
+                self.first_head_link
+                    .entry((key.clone(), h.into()))
+                    .or_insert(t);
             }
             if heads.current.get(&key).is_some_and(|current| current != h) {
                 return;
             }
         }
         if let Some(t) = e.task().filter(|t| t.repo == key.0) {
-            self.links.entry(key).or_insert(t);
+            self.first_link.entry(key).or_insert(t);
         }
+    }
+    fn link(&self, key: &(String, u64)) -> Option<&Task> {
+        self.links.get(key).or_else(|| self.first_link.get(key))
+    }
+    pub fn open_owner(&self, key: &(String, u64)) -> Option<Task> {
+        if self.closed.contains(key) {
+            return None;
+        }
+        Task::read(&self.rows.get(key)?.doc["task"])
     }
     // A landing can relink even the same head. Resolve the owner once for
     // each review and comment so later findings, edits and deletions follow it.
     fn historical_task(&mut self, key: &(String, u64), e: &Event) -> Option<Task> {
-        let history = e
-            .head()
-            .and_then(|h| self.history.get(&(key.clone(), h.into())))
+        // Discovered links are lookahead for orphans only. They cannot
+        // override a task already associated at this event's place.
+        let head = e.head().map(|h| (key.clone(), h.to_owned()));
+        let history = head
+            .as_ref()
+            .and_then(|k| self.history.get(k))
+            .or_else(|| self.links.get(key))
+            .or_else(|| head.as_ref().and_then(|k| self.first_head_link.get(k)))
             .cloned();
         let owner = || {
             e.task()
                 .or_else(|| history.clone())
-                .or_else(|| self.links.get(key).cloned())
+                .or_else(|| self.first_link.get(key).cloned())
         };
         match e.kind {
             "evt.forge.review" => {
@@ -208,28 +244,31 @@ impl Table {
             self.closed.remove(&key);
         }
         if was_closed && !opens && !closes {
-            if !self.links.contains_key(&key) {
+            if self.link(&key).is_none() {
                 self.orphans.insert(key.clone());
             }
-            return historical.or_else(|| self.links.get(&key).cloned());
+            return historical.or_else(|| self.link(&key).cloned());
         }
         if let Some(row) = self.rows.get(&key) {
             let stale = head.is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"));
             if stale {
-                return historical.or_else(|| self.links.get(&key).cloned());
+                return historical.or_else(|| self.link(&key).cloned());
             }
         }
         if closes {
             self.closed.insert(key.clone());
         }
         if let Some(t) = e.task().filter(|t| t.repo == repo) {
-            if let Some(h) = head {
-                self.history.insert((key.clone(), h.into()), t.clone());
-            }
             self.links.insert(key.clone(), t);
         }
-        let task = self.links.get(&key).cloned();
+        // A push carries the existing task onto the new head even when
+        // the push itself does not name an issue.
+        if let (Some(h), Some(t)) = (head, self.links.get(&key)) {
+            self.history.insert((key.clone(), h.into()), t.clone());
+        }
+        let task = self.link(&key).cloned();
+        let replaced = &self.replaced[repo];
         if task.is_none() {
             self.orphans.insert(key.clone());
         }
