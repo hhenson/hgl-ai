@@ -1922,12 +1922,16 @@ mod tests {
             .unwrap();
         ctx.send(&f.bus, ready_draft()).await.unwrap();
         let sent = f.bus.sent().len();
-        let mut lookalikes = vec![std::ffi::OsString::from("q1-second\u{a0}")];
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            lookalikes.push(std::ffi::OsString::from_vec(b"q1-second\xff".to_vec()));
-        }
+        let lookalikes = [
+            Some(std::ffi::OsString::from("q1-second\u{a0}")),
+            // Other filesystems refuse a ref file name that is not UTF-8.
+            #[cfg(target_os = "linux")]
+            Some(std::os::unix::ffi::OsStringExt::from_vec(
+                b"q1-second\xff".to_vec(),
+            )),
+        ]
+        .into_iter()
+        .flatten();
         for name in lookalikes {
             f.git
                 .run(
