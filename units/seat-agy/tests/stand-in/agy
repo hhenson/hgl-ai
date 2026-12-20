@@ -58,6 +58,9 @@ IFS= read -r input
 case "$input" in *'"event":"user"'*) ;; *) exit 8 ;; esac
 printf '{"event":"init","conversation_id":"%s"}\n' "$id"
 case "$input" in
+  *long-error*)
+    printf '{"event":"result","result":{"status":"ERROR","error":"vendor-%0493d"}}\n' 0
+    exit 1 ;;
   *quota*)
     echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded for the current plan","resets_at":"2026-12-03T13:55:17Z"}}'
     exit 3 ;;

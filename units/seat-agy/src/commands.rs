@@ -150,7 +150,7 @@ pub(crate) fn invalid(verb: Option<&str>, why: String) -> anyhow::Error {
 fn cannot_start(why: String) -> anyhow::Error {
     let mut value = run::cannot_start(&why);
     // run.v1 bounds error, while ended.why and stderr keep the full diagnostic.
-    value["error"] = why.chars().take(500).collect::<String>().into();
+    value["error"] = crate::agy::run_error(&why).into();
     WithValue::new(anyhow!(why), value).into()
 }
 
@@ -402,16 +402,19 @@ fn login_of(cfg: &Config, account: &str, missing: Option<&str>) -> anyhow::Resul
 }
 
 /// Export and forget act on an existing binding store even after logout.
-fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<PathBuf> {
+fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option<PathBuf>> {
     if cfg.account.as_deref() != Some(account) {
         return Err(refuse(
             Some(missing),
             format!("no login for the account {account}"),
         ));
     }
-    cfg.logins
-        .checked(account)
-        .map_err(|e| login_error(e, account, Some(missing)))
+    // A successful native login does not itself create a binding store.
+    match cfg.logins.checked(account) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(LoginError::Missing(_)) => Ok(None),
+        Err(e) => Err(login_error(e, account, Some(missing))),
+    }
 }
 
 fn login_error(e: LoginError, account: &str, missing: Option<&str>) -> anyhow::Error {
@@ -452,7 +455,8 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let account = str_of(req, "account");
     let b = binding_of(req)?;
-    let login = store_of(cfg, account, "no-session")?;
+    let login = store_of(cfg, account, "no-session")?
+        .ok_or_else(|| refuse(Some("no-session"), "no sessions for this account"))?;
     let out = Path::new(str_of(req, "out"));
     let e = session::export(&login, &b, str_of(req, "session"), out)
         .map_err(|r| refuse(r.code, r.error))?;
@@ -579,9 +583,12 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
-    let login = store_of(cfg, str_of(req, "account"), "no-login")?;
-    let forgotten =
-        session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    let forgotten = match store_of(cfg, str_of(req, "account"), "no-login")? {
+        Some(login) => {
+            session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?
+        }
+        None => false,
+    };
     Ok(json!({ "forgotten": forgotten }))
 }
 

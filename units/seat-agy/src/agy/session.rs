@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub const TAG: &str = "hgl-session.json";
+const MAX_TAG: u64 = 4096;
 /// Maximum size of the id and opaque conversation bytes.
 pub const MAX_BUNDLE: u64 = 256 << 20;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,11 +174,22 @@ fn publish_bundle(out: &Path, mut source: impl Read) -> io::Result<()> {
 }
 
 pub fn read_tag(dir: &Path) -> Option<Tag> {
-    serde_json::from_slice(&read(&dir.join(TAG), 4096).ok()?).ok()
+    serde_json::from_slice(&read(&dir.join(TAG), MAX_TAG).ok()?).ok()
+}
+
+fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(tag)?;
+    if bytes.len() as u64 > MAX_TAG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "session tag too large",
+        ));
+    }
+    Ok(bytes)
 }
 
 pub fn write_tag(dir: &Path, tag: &Tag) -> io::Result<()> {
-    write(&dir.join(TAG), &serde_json::to_vec(tag)?)
+    write(&dir.join(TAG), &encode_tag(tag)?)
 }
 
 fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
@@ -308,10 +320,12 @@ pub fn import(
         model: model.into(),
         runtime_version: Some(version.into()),
     };
+    // Check the encoded size before replacing even an existing conversation.
+    let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("binding", e))?;
     conversation(&dir, &tag.id)
         .and_then(|file| write(&file, &data))
-        .and_then(|()| write_tag(&dir, &tag))
+        .and_then(|()| write(&dir.join(TAG), &encoded))
         .map_err(|e| Refusal::io("saving conversation", e))?;
     Ok(tag)
 }
@@ -327,8 +341,10 @@ struct Message {
 /// nothing to forget.
 pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
     let dir = directory(login, b)?;
-    if std::fs::symlink_metadata(&dir).is_err() {
-        return Ok(false);
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     }
     let tag = read_tag(&dir);
     let mark = binding_path(login, login::forgotten_mark(login, b))?;

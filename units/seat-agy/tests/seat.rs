@@ -132,9 +132,15 @@ impl Host {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input).unwrap();
+        let sent = stdin.write_all(input);
         drop(stdin);
         let out = child.wait_with_output().unwrap();
+        // A refusal can close stdin before we write the prompt or pasted code.
+        // Still require its exit status and check the full response below.
+        if let Err(e) = sent {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(matches!(out.status.code(), Some(1 | 2)));
+        }
         let stdout = String::from_utf8(out.stdout).unwrap();
         let lines = stdout
             .lines()
@@ -155,6 +161,15 @@ impl Host {
         let file = self.root.join(format!("{verb}-req.json"));
         std::fs::write(&file, req.to_string()).unwrap();
         self.call(&[verb, "--request", file.to_str().unwrap(), "--json"], b"")
+    }
+
+    fn pasted_login(&self) -> Out {
+        let file = self.root.join("login.json");
+        fs::write(&file, r#"{"account":"agy-a","by":"pasted"}"#).unwrap();
+        self.call(
+            &["login", "--request", file.to_str().unwrap(), "--json"],
+            b"pasted-code-0f3a\n",
+        )
     }
 
     /// The login of `account`, signed in as `login` leaves it (written directly: the
@@ -473,6 +488,50 @@ fn a_failed_tag_save_reports_failure_without_publishing_the_id() {
     );
     assert!(!kinds(&out).contains(&"started"));
     assert!(out.lines.iter().all(|l| l.get("session_id").is_none()));
+
+    // A full-length CLI diagnostic and a tag failure must still fit run.v1.
+    let out = h.run("agy-a", 1, NEON, None, "long-error");
+    assert_eq!(out.code, 1);
+    let error = out.result()["error"].as_str().unwrap();
+    assert_eq!(error.chars().count(), 500);
+    assert!(
+        error.contains("session tag") && error.contains("vendor-"),
+        "{error}"
+    );
+    assert!(out.lines.iter().all(|l| l.get("session_id").is_none()));
+}
+
+#[test]
+fn forget_before_the_first_binding_has_no_copy_to_remove() {
+    let h = Host::new();
+    assert_eq!(h.pasted_login().code, 0);
+    let forget = |account| h.request("forget", json!({"account":account,"binding":binding(1)}));
+    let out = forget("agy-a");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(out.result()["forgotten"], false);
+    let other = forget("agy-b");
+    assert_eq!(other.code, 1);
+    assert_eq!(other.result()["code"], "no-login");
+}
+
+#[test]
+fn forget_reports_an_inaccessible_binding_and_can_be_retried() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let sessions = dir.parent().unwrap();
+    // A regular file in the way produces ENOTDIR even for privileged tests.
+    let saved = h.root.join("saved");
+    fs::rename(sessions, &saved).unwrap();
+    fs::write(sessions, "blocked").unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    let out = h.request("forget", req.clone());
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.result()["error"].is_string());
+    fs::remove_file(sessions).unwrap();
+    fs::rename(saved, sessions).unwrap();
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    assert!(!dir.exists());
 }
 
 #[test]
@@ -603,6 +662,37 @@ fn the_migration_alias_uses_only_the_checked_unified_file() {
 }
 
 #[test]
+fn login_can_replace_a_missing_or_empty_migration_target_but_never_a_redirect() {
+    use std::os::unix::fs::symlink;
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    symlink(UNIFIED, native.join(LEGACY)).unwrap();
+    let target = native.join(UNIFIED);
+    fs::remove_file(&target).unwrap();
+    for empty in [false, true] {
+        if empty {
+            fs::write(&target, "").unwrap();
+        }
+        assert_eq!(
+            h.run("agy-a", 1, NEON, None, "go").result()["ended"]["kind"],
+            "cannot-start"
+        );
+        let login = h.pasted_login();
+        assert_eq!(login.code, 0, "{}", login.stdout);
+        assert_eq!(fs::read_to_string(&target).unwrap().trim(), "disposable");
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    }
+    fs::remove_file(&target).unwrap();
+    let other = h.root.join("other");
+    fs::write(&other, "unchanged").unwrap();
+    symlink(&other, &target).unwrap();
+    let refused = h.pasted_login();
+    assert_eq!(refused.code, 1);
+    assert!(refused.lines.iter().all(|line| line["line"] != "code"));
+    assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
+}
+
+#[test]
 fn login_signs_only_the_selected_account_in_by_pasted_code() {
     let h = Host::new();
     for req in [
@@ -611,18 +701,35 @@ fn login_signs_only_the_selected_account_in_by_pasted_code() {
     ] {
         assert_eq!(h.request("login", req).result()["code"], "not-available");
     }
-    let file = h.root.join("login.json");
     fs::write(h.root.join("verbose-login"), "").unwrap();
-    fs::write(&file, r#"{"account":"agy-a","by":"pasted"}"#).unwrap();
-    let out = h.call(
-        &["login", "--request", file.to_str().unwrap(), "--json"],
-        b"pasted-code-0f3a\n",
-    );
+    let out = h.pasted_login();
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert_eq!(out.lines[0]["address"], "https://login.example/authorize");
     assert_eq!(out.result()["signed_in"], true);
     assert!(!out.stdout.contains("pasted-code"));
     assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+}
+
+#[test]
+fn oversized_import_tags_are_refused_before_replacing_a_conversation() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let conversation = dir.join(NATIVE).join("conversations/C1.pb");
+    let original = fs::read(&conversation).unwrap();
+    let file = h.root.join("bundle");
+    fs::write(&file, "C1\nreplacement").unwrap();
+    for version in ["v".repeat(4096), "\"".repeat(2048)] {
+        let tags =
+            json!({"runtime":"agy","runtime_version":version,"account":"agy-a","model":NEON});
+        let req = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":NEON,"level":"full","in":file});
+        let out = h.request("import", req);
+        assert_eq!(out.code, 1, "{}", out.stdout);
+        assert_eq!(out.result()["code"], "not-accepted");
+        assert_eq!(fs::read(&conversation).unwrap(), original);
+    }
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "resume").code, 0);
 }
 
 /// #2416 item 12. A full copy keeps the bytes. Replay copies text alone.

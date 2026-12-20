@@ -109,8 +109,7 @@ impl Parser {
 
     /// Record the message without reading it for quota wording.
     fn set_error(&mut self, msg: &str) {
-        let msg: String = msg.chars().take(500).collect();
-        self.p.error = Some(msg);
+        self.p.error = Some(super::run_error(msg));
     }
 
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {

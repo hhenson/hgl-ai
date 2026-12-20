@@ -13,8 +13,8 @@ pub const AGY_TOKEN_FILES: [&str; 2] = [UNIFIED, LEGACY];
 
 pub const SIDECAR: &str = "antigravity-oauth-token-unified-session";
 
-/// Check every candidate before starting the CLI, even when the other
-/// layout has a valid token. The CLI may choose either layout.
+/// Check placement for both CLI layouts. Login can recreate a missing or
+/// empty token. Callers needing credentials also check present or token.
 pub fn safe_login(dir: &Path) -> bool {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -24,7 +24,8 @@ pub fn safe_login(dir: &Path) -> bool {
     }) && AGY_TOKEN_FILES.into_iter().chain([SIDECAR]).all(|name| {
         match dir.join(name).symlink_metadata() {
             Ok(m) if name == LEGACY && m.is_symlink() => {
-                m.uid() == uid && migration_alias(dir) && nonblank(&dir.join(UNIFIED))
+                // The same loop checks UNIFIED separately, even for a dangling alias.
+                m.uid() == uid && migration_alias(dir)
             }
             Ok(m) => m.is_file() && m.uid() == uid && m.nlink() == 1 && m.mode() & 0o022 == 0,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,

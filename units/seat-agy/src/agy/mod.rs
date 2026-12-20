@@ -24,6 +24,12 @@ use hgl_ai_kit::adaptor::unattended;
 pub const RUNTIME: &str = "agy";
 /// The unit, and its table of the host file.
 pub const UNIT: &str = "seat-agy";
+
+/// cmd.seat.run.v1 limits the complete result diagnostic to 500 characters.
+pub(crate) fn run_error(message: &str) -> String {
+    message.chars().take(500).collect()
+}
+
 // The only login is the selected OS user's saved file login.
 const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
     exclude: &[

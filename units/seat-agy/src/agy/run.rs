@@ -317,11 +317,13 @@ pub async fn run(
     if let Err(e) = written {
         parsed.session_id = None;
         parsed.result_ok = Some(false);
-        let why = format!("saving the session tag: {e}");
-        parsed.error = Some(match parsed.error {
-            Some(error) => format!("{error}. {why}"),
-            None => why,
-        });
+        // Keep the persistence failure visible even with a full vendor error.
+        let mut why = format!("saving the session tag: {e}");
+        if let Some(error) = parsed.error {
+            why.push_str(". ");
+            why.push_str(&error);
+        }
+        parsed.error = Some(super::run_error(&why));
     }
     let success = parsed.success(ran.ended.success());
     let mut result = parsed.fields();
