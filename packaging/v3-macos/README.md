@@ -42,7 +42,8 @@ and the two trusted digests in `script_sha` and `profile_sha`, run once.
 ```sh
 sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -efu -c '
     umask 077
-    d=$(mktemp -d /Library/.v3-install.XXXXXXXX)
+    library=/Library
+    d=$(mktemp -d "$library/.v3-install.XXXXXXXX")
     cleanup() { rm -rf "$d"; }
     trap cleanup EXIT
     cat ./bootstrap.sh > "$d/bootstrap.sh"

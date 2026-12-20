@@ -152,8 +152,8 @@ mv "$state/ours" "$state/loaded.$label.builder"
 # the outer sudo and temporary directory. The same script must then verify.
 case_name=owner
 sed -n '/^sudo -n \/usr\/bin\/env /,/^.*profile_sha.*dev\/null$/p' README.md |
-    sed -e 's/^sudo -n //' -e "s|mktemp -d /Library/|mktemp -d $library/|" > "$fixture/owner"
-grep -F "mktemp -d $library/" "$fixture/owner" >/dev/null || fail
+    sed -e 's/^sudo -n //' -e "s|^    library=/Library$|    library=$library|" > "$fixture/owner"
+grep -Fx "    library=$library" "$fixture/owner" >/dev/null || fail
 rm "$parent"/launch-* "$daemons"/"$label".*.plist "$state"/loaded."$label".* "$state/writes"
 script_sha=$(shasum -a 256 "$runner" | cut -d ' ' -f 1)
 profile_sha=$(shasum -a 256 "$stage/profile" | cut -d ' ' -f 1)
