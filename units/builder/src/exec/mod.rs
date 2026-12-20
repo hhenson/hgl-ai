@@ -405,6 +405,14 @@ pub struct ArtifactTarget<'a> {
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
 }
 
+const FETCH_MAIN: &[&str] = &[
+    "fetch",
+    "--no-auto-maintenance",
+    "--no-write-fetch-head",
+    "origin",
+    "+refs/heads/main:refs/remotes/origin/main",
+];
+
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
@@ -444,6 +452,14 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// Update origin/main in a checkout registered by tree.
+    fn fetch_main(&self, src: &str, _repo: &str) -> Result<(), HostError> {
+        if self.git(src, FETCH_MAIN)?.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed("cannot fetch origin/main".into()))
+        }
+    }
     /// Check out `c` in a job directory of its own.
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep>;
     /// Fetch a declared pin into this job's scratch using the checkout's Git transport.

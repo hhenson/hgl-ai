@@ -5,8 +5,34 @@ if [ "$1" = health ]; then
 fi
 # Exercise actual children in the integration tier. The cap boundary supplies
 # the command result as cmd.cap.run would.
-while [ "$1" != -- ]; do shift; done
+common=
+if [ -f .git ]; then
+  for arg do
+    if [ "$arg" = +refs/heads/main:refs/remotes/origin/main ]; then
+      common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+      gitdir=$(git rev-parse --absolute-git-dir) || exit 1
+      break
+    fi
+  done
+fi
+profile=
+grant=
+while [ "$1" != -- ]; do
+  case "$1" in
+    --profile) profile=$2 ;;
+    --writable) if [ "$2" = "$common" ]; then grant=$2; fi ;;
+  esac
+  shift
+done
 shift
+if [ -n "$common" ]; then
+  # The worktree registration and the shared refs must both be writable.
+  [ "$profile" = fetch ] && [ "$grant" = "$common" ] || exit 1
+  case "$gitdir" in "$grant"/worktrees/*) ;; *) exit 1 ;; esac
+  mkdir "$common/fetch-active" || exit 1
+  trap 'rmdir "$common/fetch-active"' EXIT
+  pwd -P >> "$common/fetches"
+fi
 trap 'kill "$child" 2>/dev/null; wait "$child"; exit 143' TERM
 "$@" &
 child=$!

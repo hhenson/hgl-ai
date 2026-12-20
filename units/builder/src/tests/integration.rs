@@ -635,3 +635,110 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
         }
     }
 }
+
+#[tokio::test]
+async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
+    use std::sync::Barrier;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let origin = root.join("origin");
+    let store = root.join("tree root");
+    let common = store.join("clones/hgl-ai");
+    fs::create_dir_all(origin.join("units/demo")).unwrap();
+    fs::write(
+        origin.join("units/demo/recipe.toml"),
+        "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n",
+    )
+    .unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "first"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    fs::create_dir_all(&common).unwrap();
+    git(&common, &["init", "--bare", "-b", "main"]);
+    git(
+        &common,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&common, &["fetch", "origin"]);
+
+    // Register two detached worktrees of the fixture's bare repository.
+    // Git reads the backlinks and shares objects and remote-tracking refs.
+    let linked = |name: &str, dir: &str| {
+        let src = store.join(dir).join("src");
+        let registration = common.join("worktrees").join(name);
+        fs::create_dir_all(&registration).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join(".git"),
+            format!("gitdir: {}\n", registration.display()),
+        )
+        .unwrap();
+        fs::write(
+            registration.join("gitdir"),
+            format!("{}/.git\n", src.display()),
+        )
+        .unwrap();
+        fs::write(registration.join("commondir"), "../..\n").unwrap();
+        fs::write(registration.join("HEAD"), format!("{head}\n")).unwrap();
+        git(&src, &["read-tree", "--reset", "-u", "HEAD"]);
+        assert_eq!(
+            git(&src, &["rev-parse", "--git-common-dir"]),
+            common.to_str().unwrap()
+        );
+        src
+    };
+    let task = linked("task", ".tasks/hgl-ai#12/hgl-ai#12-debug");
+    let main = linked("main", ".main/hgl-ai");
+    git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
+    let expected = git(&origin, &["rev-parse", "HEAD"]);
+    let locks = store.join("clones/.locks");
+    fs::create_dir(&locks).unwrap();
+    fs::write(locks.join("hgl-ai.lock"), "").unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let key = "host-a=hgl-ai=12=debug";
+    for (command, key, src) in [("make", "host-a=hgl-ai", &main), ("copy", key, &task)] {
+        fs::write(
+            root.join(format!("{command}-response.json")),
+            json!({"key":key,"dir":src.parent().unwrap()}).to_string(),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("list.json"), "[]").unwrap();
+    let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
+        "contracts":"unused","tree":tree,"checks":"unused","toolchain":"fixture"}))
+    .unwrap();
+    let lane = Lane::new(cfg).await.unwrap();
+    let record = json!({"id":"20261218-163500-4c2a19","repo":"hgl-ai","issue":12,"head":head,
+        "purpose":"iterate","asked":{"request":{"body":{"tree":key}}}});
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let activate = scope.spawn(|| {
+            start.wait();
+            lane.refresh_recipe("demo").unwrap();
+        });
+        start.wait();
+        lane.take(&record).unwrap();
+        activate.join().unwrap();
+    });
+    assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
+    let fetches = fs::read_to_string(common.join("fetches")).unwrap();
+    assert_eq!(fetches.lines().count(), 2);
+    for src in [&main, &task] {
+        assert!(fetches.lines().any(|line| Path::new(line) == src));
+    }
+    // Neither a foreign checkout nor a redirected common directory may
+    // cause a writable grant.
+    assert!(lane.fetch_main(task.to_str().unwrap(), "other").is_err());
+    fs::write(
+        common.join("worktrees/task/commondir"),
+        origin.to_str().unwrap(),
+    )
+    .unwrap();
+    assert!(lane.fetch_main(task.to_str().unwrap(), "hgl-ai").is_err());
+}

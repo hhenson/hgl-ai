@@ -14,6 +14,7 @@ use crate::git::Git;
 
 pub(crate) mod ccache;
 mod hgraph_sdk;
+mod tree;
 
 use super::launch::Launcher;
 use super::{
@@ -1398,6 +1399,11 @@ impl Executor for Local {
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
         })
+    }
+
+    fn fetch_main(&self, src: &str, repo: &str) -> Result<(), HostError> {
+        self.fetch_tree_main(Path::new(src), repo)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {

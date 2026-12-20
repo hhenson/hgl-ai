@@ -8,7 +8,11 @@ root=${0%/*}
 case "$1" in
   make|copy)
     cat "$4" > "$root/$1.json"
-    cat "$root/response.json" ;;
+    if [ -f "$root/$1-response.json" ]; then
+      cat "$root/$1-response.json"
+    else
+      cat "$root/response.json"
+    fi ;;
   free)
     [ "$#" = 4 ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2
     cat "$4" >> "$root/freed"

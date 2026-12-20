@@ -308,6 +308,20 @@ impl Lane {
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
         Ok(out.stdout.trim_end().into())
     }
+    pub(crate) fn fetch_main(&self, src: &str, repo: &str) -> Result<()> {
+        ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
+        // A task, main and recipe activation all update the same ref. Include
+        // shell processes and proxied builds without locking unrelated repos.
+        let lock = self
+            .cfg
+            .root
+            .join("tree-fetch")
+            .join(format!("{repo}.lock"));
+        let _held = crate::lock::FileLock::lock(&lock)?;
+        self.exec
+            .fetch_main(src, repo)
+            .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+    }
     pub fn free(&self, key: &str, id: &str) -> Result<()> {
         let workspace = self.workspaces.lock().unwrap().remove(id);
         let cleanup = workspace.map(|ws| self.exec.cleanup(&ws)).transpose();
@@ -424,14 +438,7 @@ impl Lane {
         ensure!(result["key"] == expected, "tree gave another checkout");
         let dir = self.checkout_dir(&result)?;
         let src = format!("{dir}/src");
-        self.git(
-            &src,
-            &[
-                "fetch",
-                "origin",
-                "+refs/heads/main:refs/remotes/origin/main",
-            ],
-        )?;
+        self.fetch_main(&src, repo)?;
         if main {
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
             ensure!(
@@ -880,7 +887,7 @@ impl Lane {
                 Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
             )?;
             let src = &format!("{}/src", self.checkout_dir(&result)?);
-            self.git(src, &["fetch", "origin", "main"])?;
+            self.fetch_main(src, "hgl-ai")?;
             self.landed_recipe(src, unit, "origin/main", true)?;
             Ok(())
         })();
