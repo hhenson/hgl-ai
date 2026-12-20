@@ -239,7 +239,7 @@ pub(crate) async fn commit(
             .map_err(build_err)?
             .committed();
         if fresh.ready() {
-            let mut summary = request::queued(job, &fresh);
+            let mut summary = request::handoff(job, &fresh, &q.run);
             summary.started_at.clone_from(&q.run.started_at);
             summary.recipe_rev = Some(recipe.revision);
             summary.reoffered_from = Some(old.label.clone());

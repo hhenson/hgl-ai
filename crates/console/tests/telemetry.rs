@@ -506,6 +506,8 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         reoffered_from: None,
         queued_ms: None,
         queue_position: None,
+        attempt: None,
+        previous_attempts: Vec::new(),
         source_head: None,
         checkout_sha: None,
         tree: None,

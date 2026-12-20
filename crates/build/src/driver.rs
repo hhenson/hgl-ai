@@ -139,6 +139,8 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         reoffered_from: meta.reoffered_from.clone(),
         queued_ms: meta.queued_ms,
         queue_position: None,
+        attempt: None,
+        previous_attempts: Vec::new(),
         source_head: None,
         checkout_sha: None,
         tree: None,
@@ -174,6 +176,16 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
 }
 
 pub use hgl_ai_build_client::summary::{cancelled, not_run};
+
+/// The attempt ended, but the job is still running. Even a lost checkout
+/// probe that returned NotRun must not publish a terminal result here.
+pub(crate) fn interrupted(mut s: Summary, now: String) -> Summary {
+    s.status = BuildStatus::Running;
+    s.ended_at.get_or_insert(now);
+    s
+}
+
+pub(crate) use hgl_ai_build_client::summary::next_attempt;
 
 pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
     // Admission reports count the exact host OOM reason, including during preparation.
@@ -643,9 +655,27 @@ fn drive_at_width<const WIDTH: usize>(
     cancel: &Cancel,
     progress: &mut dyn FnMut(&Summary),
 ) -> Driven {
+    let s = start(meta, exec, &opts.log_dir, BuildStatus::Running);
+    drive_started::<WIDTH>(exec, ws, recipe, meta, opts, cancel, s, progress)
+}
+
+/// Builder retries keep the run root and attempt history in the summary.
+/// Only the executor writes under the attempt-specific log directory.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_started<const WIDTH: usize>(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    recipe: &Recipe,
+    meta: &Meta,
+    opts: &Options,
+    cancel: &Cancel,
+    mut s: Summary,
+    progress: &mut dyn FnMut(&Summary),
+) -> Driven {
     let started = Instant::now();
     let log_dir = opts.log_dir.as_path();
-    let mut s = start(meta, exec, log_dir, BuildStatus::Running);
+    s.base_sha.clone_from(&meta.base_sha);
+    s.slot = meta.slot;
     if meta.head.is_some() || meta.base.is_some() {
         // Read both ids from one commit before any recipe step can change the checkout.
         let result = exec.git(
