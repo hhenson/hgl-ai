@@ -11,6 +11,30 @@ use std::{
 pub const ARG: &str = "--tester-exec-packed";
 pub(super) const EXIT: &str = "tester-packed-exit=";
 
+#[cfg(test)]
+fn cargo_binary(exe: &Path, split: Option<(&Path, &Path)>) -> io::Result<PathBuf> {
+    // The test harness lives in Cargo's intermediates, either under deps/
+    // or deeper in a per-package output directory. Only the target triple
+    // (when present) and profile are shared with the final binary.
+    let profile = exe
+        .ancestors()
+        .find(|p| {
+            matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("deps" | "build")
+            )
+        })
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("missing Cargo profile directory"))?;
+    let dir = match split {
+        Some((build, target)) => {
+            target.join(profile.strip_prefix(build).map_err(io::Error::other)?)
+        }
+        None => profile.to_owned(),
+    };
+    dir.join("hgl-ai-tester").canonicalize()
+}
+
 fn executable() -> io::Result<PathBuf> {
     #[cfg(test)]
     {
@@ -20,15 +44,40 @@ fn executable() -> io::Result<PathBuf> {
         if installed.is_file() {
             return installed.canonicalize();
         }
-        let exe = std::env::current_exe()?;
-        Ok(exe
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| io::Error::other("missing tester binary"))?
-            .join("hgl-ai-tester"))
+        let exe = std::env::current_exe()?.canonicalize()?;
+        if let Some(build) = std::env::var_os("CARGO_BUILD_BUILD_DIR") {
+            let target = std::env::var_os("CARGO_TARGET_DIR")
+                .map_or_else(|| PathBuf::from("target"), PathBuf::from);
+            cargo_binary(&exe, Some((&PathBuf::from(build).canonicalize()?, &target)))
+        } else {
+            cargo_binary(&exe, None)
+        }
     }
     #[cfg(not(test))]
     std::env::current_exe()
+}
+
+#[test]
+fn split_cargo_outputs_use_the_matching_target_and_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let build = root.join("intermediates");
+    let target = root.join("target");
+    for (profile, harness) in [
+        ("debug", "deps/test-hash"),
+        ("release", "build/tester/hash/out/test-hash"),
+        ("triple/debug", "build/tester/hash/out/test-hash"),
+    ] {
+        let binary = target.join(profile).join("hgl-ai-tester");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, []).unwrap();
+        let exe = Path::new(profile).join(harness);
+        assert_eq!(
+            cargo_binary(&build.join(&exe), Some((&build, &target))).unwrap(),
+            binary
+        );
+        assert_eq!(cargo_binary(&target.join(&exe), None).unwrap(), binary);
+    }
 }
 
 pub(crate) fn command(
