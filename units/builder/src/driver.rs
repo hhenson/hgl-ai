@@ -79,6 +79,8 @@ pub struct Options {
     pub admission: Option<BuildAdmission>,
     /// Only these steps.
     pub only: Option<Vec<String>>,
+    /// Keep an explicit omission visible in the plan and in the receipt.
+    pub without: Option<String>,
     pub keep_going: bool,
     pub trigger: Trigger,
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
@@ -759,7 +761,7 @@ fn drive_at_width<const WIDTH: usize>(
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
-    let planned = selection::plan_release(
+    let mut planned = selection::plan_release(
         exec,
         ws,
         plan,
@@ -767,6 +769,14 @@ fn drive_at_width<const WIDTH: usize>(
         recipe.named_patterns().as_deref(),
         recipe.release.as_ref().map(|r| r.globs()).as_deref(),
     );
+    if let Some(name) = opts.without.as_deref()
+        && let Some((_, plan)) = planned.iter_mut().find(|(step, _)| step.name == name)
+    {
+        *plan = selection::StepPlan {
+            omitted: true,
+            ..Default::default()
+        };
+    }
     // A gate step always runs its whole suite (hgl-ai#1698).
     let changed = if opts.gate || opts.gate_rerun {
         BTreeMap::new()

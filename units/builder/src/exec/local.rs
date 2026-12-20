@@ -1075,8 +1075,7 @@ impl HostOps for Local {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
     fn is_dir(&self, path: &str) -> Result<bool, HostError> {
-        // A directory itself, not a link (or junction) to one, as
-        // `crate::exec::ssh` and `crates/bridge/src/reclaim.rs` read it.
+        // Match the SSH executor by checking the directory itself.
         Ok(
             std::fs::symlink_metadata(path)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),

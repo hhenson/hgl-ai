@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader},
     path::Path,
@@ -19,6 +19,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
     fs::create_dir_all(&root)?;
     let tmp = tempfile::tempdir_in(&root)?;
     let mut names = BTreeSet::new();
+    let mut programs = BTreeMap::new();
     for row in &s.steps {
         if row.status != StepStatus::Pass {
             continue;
@@ -70,34 +71,45 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     Path::new(exe).starts_with(&job.ws.build),
                     "program outside build directory"
                 );
-                let kind = if v["profile"]["test"] == true {
-                    "tests"
+                let (dir, kind) = if v["profile"]["test"] == true {
+                    let kind = v["target"]["kind"][0]
+                        .as_str()
+                        .context("missing test target kind")?;
+                    ensure!(crate::recipe::name_ok(kind), "invalid target kind");
+                    ("tests", kind)
                 } else {
-                    "bin"
+                    ("bin", "")
                 };
-                let rel = format!("pack/{kind}/{name}");
-                let dest = tmp.path().join(&rel);
-                let parent = dest.parent().unwrap();
-                let files = lane.exec.collect(
-                    &job.ws,
-                    ".",
-                    &[exe.into()],
-                    &[],
-                    ArtifactTarget {
-                        dir: parent,
-                        seen: &mut BTreeSet::new(),
-                    },
-                    cancel,
-                );
-                ensure!(files.len() == 1, "could not collect {name}");
-                ensure!(
-                    !dest.exists() || dest == files[0],
-                    "duplicate executable {name}"
-                );
-                fs::rename(&files[0], dest)?;
-                names.insert(format!("artifacts/{rel}"));
+                let key = (dir, name.to_owned(), kind.to_owned());
+                if let Some(previous) = programs.insert(key, exe.to_owned()) {
+                    ensure!(previous == exe, "duplicate executable {name}");
+                }
             }
         }
+    }
+    // Cargo emits in completion order. Give an integration test precedence over
+    // a library, then a binary, for the unsuffixed tests/<name> entry point.
+    for ((dir, name, kind), exe) in programs.into_iter().rev() {
+        let mut rel = format!("pack/{dir}/{name}");
+        if dir == "tests" && tmp.path().join(&rel).exists() {
+            rel.push_str(&format!(".{kind}"));
+        }
+        let dest = tmp.path().join(&rel);
+        ensure!(!dest.exists(), "duplicate executable {name}");
+        let files = lane.exec.collect(
+            &job.ws,
+            ".",
+            &[exe],
+            &[],
+            ArtifactTarget {
+                dir: dest.parent().unwrap(),
+                seen: &mut BTreeSet::new(),
+            },
+            cancel,
+        );
+        ensure!(files.len() == 1, "could not collect {name}");
+        fs::rename(&files[0], dest)?;
+        names.insert(format!("artifacts/{rel}"));
     }
     let unit = job.recipe.unit.as_deref().context("no unit")?;
     let dir = format!("units/{unit}");
@@ -118,7 +130,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             &format!("{dir}/rehearsal"),
         ],
     )?;
-    let mut inventory = std::collections::BTreeMap::<String, Vec<String>>::new();
+    let mut inventory = BTreeMap::<String, Vec<String>>::new();
     for path in list.lines() {
         let rel = path
             .strip_prefix(&format!("{dir}/"))
@@ -132,7 +144,20 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         inventory.entry(base.into()).or_default().push(name.into());
     }
     for (base, patterns) in inventory {
-        let dest = tmp.path().join("pack").join(&base);
+        let pack = tmp.path().join("pack");
+        // tests/<suite>/main.rs gives Cargo a program named <suite>.
+        // Preserve its whole source subtree separately from that entry point.
+        let dest = match base.strip_prefix("tests/") {
+            Some(path)
+                if pack
+                    .join("tests")
+                    .join(path.split('/').next().unwrap())
+                    .is_file() =>
+            {
+                pack.join("test-sources").join(path)
+            }
+            _ => pack.join(&base),
+        };
         ensure!(
             !patterns.iter().any(|name| dest.join(name).exists()),
             "test program name collision"

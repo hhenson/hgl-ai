@@ -44,7 +44,7 @@ async fn builds_packs_and_hands_off_without_testing() {
     let src = root.join("src");
     let unit = src.join("units/demo");
     fs::create_dir_all(unit.join("src")).unwrap();
-    fs::create_dir_all(unit.join("tests")).unwrap();
+    fs::create_dir_all(unit.join("tests/proof")).unwrap();
     fs::write(
         unit.join("Cargo.toml"),
         "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
@@ -55,9 +55,10 @@ async fn builds_packs_and_hands_off_without_testing() {
         "version=3\n[[package]]\nname='demo'\nversion='0.1.0'\n",
     )
     .unwrap();
+    fs::write(unit.join("src/lib.rs"), "").unwrap();
     fs::write(unit.join("src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(
-        unit.join("tests/proof.rs"),
+        unit.join("tests/proof/main.rs"),
         r#"#[test]
 fn never_executed() {
     std::fs::write("TESTED", b"ran").unwrap();
@@ -87,7 +88,11 @@ fn never_executed() {
 repo="hgl-ai"
 unit="demo"
 [[step]]
+name="lint"
+run="true"
+[[step]]
 name="compile"
+needs=["step:lint"]
 parser="cargo"
 run="cargo build --offline --locked --bins --tests --message-format=json && printf demo > $HGL_AI_BUILD_DIR/demo && chmod +x $HGL_AI_BUILD_DIR/demo"
 artifacts=["$HGL_AI_BUILD_DIR/demo"]
@@ -189,7 +194,14 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .join("service/artifacts")
         .join(id.as_str().unwrap())
         .join("pack");
-    for name in ["bin/demo", "tests/proof", "tests.toml", "tests/proof.rs"] {
+    for name in [
+        "bin/demo",
+        "tests/proof",
+        "tests.toml",
+        "test-sources/proof/main.rs",
+        "tests/demo",
+        "tests/demo.bin",
+    ] {
         assert!(packed.join(name).is_file(), "missing {name}");
     }
     assert_eq!(
@@ -275,6 +287,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     // The gate and main build state the same work under their own
     // commits. Neither may point to the intermediate statement.
     let examples = p.contracts.examples("req.builder.run.v2").unwrap().0;
+    let mut artifact_id = Value::Null;
     for (purpose, key) in [
         ("gate", "host-a=hgl-ai=12=gate"),
         ("artifact", "host-a=hgl-ai"),
@@ -318,13 +331,74 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
             assert_eq!(copy["merge"], json!({"head":head,"base":head}));
         } else {
             assert_eq!(d.value["version"], head);
+            artifact_id = asked;
         }
     }
     assert_eq!(
         fs::read_to_string(root.join("build/checked")).unwrap(),
         "change\ncontracts\nunits\nliterals\n"
     );
+    let example = p
+        .contracts
+        .examples("override.builder.v2")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.value["body"]["way"] == "without")
+        .unwrap()
+        .value;
+    for omitted in ["lint", "checks-units"] {
+        let mut request = example.clone();
+        request["env"]["id"] = format!("omit-{omitted}").into();
+        request["body"]["item"]["id"] = artifact_id.clone();
+        request["body"]["value"] = omitted.into();
+        let (ask_id, _) = p.give(&request, false).unwrap();
+        p.hub.until(|_| p.reply(&ask_id).is_some()).await;
+        let (_, outcome) = Reply::of(&p.reply(&ask_id).unwrap().body).unwrap();
+        assert_ne!(outcome.state, State::Refused, "{outcome:?}");
+        worker.drained().await;
+        let events = p.hub.stored();
+        let result = events
+            .iter()
+            .filter(|s| s.subject == "evt.builder.built")
+            .map(|s| s.decode().unwrap())
+            .find(|m| m.body["without"] == omitted)
+            .unwrap();
+        assert_eq!(result.body["status"], "pass", "{}", result.body);
+        let rows = result.body["steps"].as_array().unwrap();
+        let skipped = rows.iter().find(|r| r["name"] == omitted).unwrap();
+        assert_eq!(skipped["status"], "skipped");
+        assert_eq!(skipped["reason"], "left out by the override (without)");
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "compile" && r["status"] == "pass")
+        );
+    }
     play_tree("host-a=hgl-ai=12");
+    let mut probe = req.clone();
+    probe["body"]["id"] = "20261218-163500-4c2a23".into();
+    probe["body"]["purpose"] = "custom".into();
+    probe["body"]["for"] = artifact_id;
+    probe["body"]["steps"] = json!(["compile"]);
+    probe["body"]["worktree_trigger"] = "manual".into();
+    probe["body"]["test"] = json!({"steps":["probe-recipe"]});
+    let custom = ask(&mut p, &probe).await["id"].clone();
+    wait_result(&p, &custom).await;
+    worker.drained().await;
+    let result = hub
+        .doc_get(&format!("doc.builder.build.{}", custom.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(result["test"], probe["body"]["test"]);
+    let rows = result["steps"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "compile" && r["status"] == "pass")
+    );
+    assert!(!rows.iter().any(|r| r["name"] == "lint"));
     // No change to the unit or to its directly named contract. A
     // transitive input did change, so it must do new work.
     fs::write(imported, r#"{"title":"other"}"#).unwrap();

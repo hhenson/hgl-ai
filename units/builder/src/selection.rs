@@ -507,10 +507,12 @@ paths = ["crates/**"]
         };
 
         let skip = |reason| StepPlan {
+            omitted: false,
             selection: None,
             trigger_skip: Some(reason),
         };
         let sel = |selection| StepPlan {
+            omitted: false,
             selection: Some(selection),
             trigger_skip: None,
         };
@@ -604,6 +606,7 @@ needs = ["step:musl"]
         assert_eq!(
             planned[0].1,
             StepPlan {
+                omitted: false,
                 selection: Some(Selection::Unrelated),
                 trigger_skip: None
             }
@@ -611,6 +614,7 @@ needs = ["step:musl"]
         assert_eq!(
             planned[1].1,
             StepPlan {
+                omitted: false,
                 selection: None,
                 trigger_skip: Some(TriggerSkip::MainReleaseOnly)
             }

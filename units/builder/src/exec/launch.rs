@@ -337,7 +337,7 @@ impl Launch {
         cmd: &Command,
         spec: CapSpec,
         stdout: Stdio,
-        stderr: Box<dyn io::Write>,
+        stderr: Box<dyn io::Write + Send>,
         cancel: &Cancel,
         mut r: StepRun,
     ) -> StepRun {
@@ -437,10 +437,19 @@ impl Launch {
                 return Err(e);
             }
             r.launched = Some(started);
-            let line = cap_output(child.stderr.take().unwrap(), stderr);
+            // A descendant can inherit stderr and outlive cap. Drain concurrently
+            // and sweep the session before waiting for EOF or reaping its leader.
+            let reader = child.stderr.take().unwrap();
+            let output = std::thread::spawn(move || cap_output(reader, stderr));
+            let exited = wait_for_exit(&child);
             *pid.lock().unwrap() = None;
-            let status = child
-                .wait()?
+            self.finish(exited.is_ok().then_some(&child));
+            let status = child.wait();
+            let line = output
+                .join()
+                .map_err(|_| io::Error::other("cap reader failed"))?;
+            exited?;
+            let status = status?
                 .code()
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
             let outcome = line?;
@@ -519,11 +528,56 @@ impl Launch {
     pub fn capture(self, cmd: &Command) -> io::Result<Output> {
         busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output())
     }
+
+    fn finish(&mut self, child: Option<&std::process::Child>) {
+        let Some((held, _)) = self.recorded.take() else {
+            return;
+        };
+        let record = held.record();
+        if let Container::Session {
+            sid: Some(sid),
+            leader,
+        } = record.container
+        {
+            let session = container::Session {
+                sid,
+                leader,
+                nonce: &record.nonce,
+            };
+            if let Some(child) = child {
+                container::empty_child_session(&session, child, GRACE);
+            } else {
+                container::empty_session(&session, GRACE);
+            }
+        }
+        let _ = held.remove();
+    }
 }
 impl Drop for Launch {
     fn drop(&mut self) {
-        if let Some((held, _)) = self.recorded.take() {
-            let _ = held.remove();
+        self.finish(None);
+    }
+}
+
+fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
+    loop {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        // SAFETY: waitid writes the output buffer. WNOWAIT keeps our child
+        // unreaped until cancellation has been disarmed and the session swept.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
@@ -822,6 +876,38 @@ mod tests {
             5,
             "shell is allowed in local.rs only"
         );
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn dropping_a_launch_sweeps_its_recorded_session() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let mut command = launch.tag(&Command::new("/bin/cat"));
+        command.stdin(Stdio::piped());
+        // SAFETY: setsid is async signal safe and has no arguments.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let held = &mut launch.recorded.as_mut().unwrap().0;
+        held.set_container(Container::Session {
+            sid: Some(child.id()),
+            leader: Some(leader_token(child.id()).unwrap()),
+        })
+        .unwrap();
+        drop(launch);
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(launcher.records().unwrap().live().unwrap(), 0);
     }
 
     #[test]

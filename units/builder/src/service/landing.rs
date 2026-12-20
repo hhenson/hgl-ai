@@ -70,8 +70,22 @@ impl Worker {
                 return Ok(());
             }
         }
+        let pr = task["pr"].as_u64().or_else(|| row.value["pr"].as_u64());
+        self.remove_task(h, repo, issue, pr).await?;
+        row.value["done"] = true.into();
+        h.doc_update(name, row.value, row.revision).await?;
+        Ok(())
+    }
+
+    pub(super) async fn remove_task(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        issue: u64,
+        pr: Option<u64>,
+    ) -> Result<()> {
         self.remove(h, repo, issue).await?;
-        if let Some(pr) = row.value["pr"].as_u64().filter(|&n| n != issue) {
+        if let Some(pr) = pr.filter(|&n| n != issue) {
             // A gate's request names the PR, not the author's issue.
             if records(h).await?.iter().any(|v| {
                 v["repo"] == repo
@@ -83,8 +97,6 @@ impl Worker {
                 self.remove(h, repo, pr).await?;
             }
         }
-        row.value["done"] = true.into();
-        h.doc_update(name, row.value, row.revision).await?;
         Ok(())
     }
 }

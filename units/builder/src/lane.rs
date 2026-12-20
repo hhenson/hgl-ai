@@ -509,39 +509,16 @@ impl Lane {
         });
         let without = record["without"].as_str();
         let custom = purpose == "custom";
-        let names = if custom {
-            &b["test"]["steps"]
-        } else {
-            &b["steps"]
-        };
-        let only: Option<Vec<String>> = serde_json::from_value(names.clone())?;
+        let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let plan = recipe.plan(platform, only.as_deref())?;
         let selected: Vec<_> = plan.into_iter().map(|s| s.name.clone()).collect();
-        ensure!(
-            without.is_none_or(|n| selected.iter().any(|s| s == n)),
-            "unknown omitted step"
-        );
-        recipe
-            .steps
-            .retain(|s| selected.contains(&s.name) && Some(s.name.as_str()) != without);
+        recipe.steps.retain(|s| selected.contains(&s.name));
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
             step.cwd = format!("{dir}/{}", step.cwd);
-            if let Some(n) = without {
-                step.needs.retain(|need| *need != format!("step:{n}"));
-            }
             step.paths = None;
         }
         ensure!(!recipe.steps.is_empty(), "no build steps for platform");
-        if custom {
-            ensure!(
-                recipe.steps.iter().all(|s| s
-                    .needs
-                    .iter()
-                    .all(|n| !n.starts_with("step:") || selected.contains(&n[5..].to_string()))),
-                "custom build needs the named artifact"
-            );
-        }
         // Key the unit and every contract it reads by Git object, including
         // examples and rights, and the kit by the commit that last changed it.
         let mut inputs = BTreeMap::new();
@@ -621,7 +598,12 @@ impl Lane {
             steps.append(&mut recipe.steps);
             recipe.steps = steps;
         }
+        ensure!(
+            without.is_none_or(|n| recipe.steps.iter().any(|s| s.name == n)),
+            "unknown omitted step"
+        );
         let opts = Options {
+            without: without.map(str::to_owned),
             gate: purpose == "gate",
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),

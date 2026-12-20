@@ -97,7 +97,21 @@ pub fn session_members(session: &Session) -> Vec<Process> {
 /// processes were signalled. It proves nothing about a process that left the session.
 pub fn empty_session(session: &Session, grace: Duration) -> usize {
     // Decided once: the leader's TERM does not make its session another's.
-    let ours = session.leader_lives();
+    drain_session(session, grace, session.leader_lives())
+}
+
+/// A setsid child still owned by the launcher pins its session until reaped.
+/// On macOS its start token can already be unavailable after exit.
+pub(crate) fn empty_child_session(
+    session: &Session,
+    child: &std::process::Child,
+    grace: Duration,
+) -> usize {
+    assert_eq!(session.sid, child.id());
+    drain_session(session, grace, true)
+}
+
+fn drain_session(session: &Session, grace: Duration, ours: bool) -> usize {
     let first = session.members(ours);
     if first.is_empty() {
         return 0;

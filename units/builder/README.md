@@ -37,6 +37,14 @@ The build group accepts `run --request FILE`, `again ID`, `status ID`,
 are `drain`, `retire`, `resume` and `handover` in the builder group.
 A run returns the build id. There is no foreground build or wait command.
 
+## Test programs
+
+Cargo test programs are in `pack/tests/<name>`. Where targets share a
+name, the integration test takes that path first, then the library, then
+the binary. Other programs take a target kind suffix such as `.bin`.
+A tracked `tests/<name>/` directory that would overwrite the program
+travels intact under `pack/test-sources/<name>/`.
+
 ## Proof
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git

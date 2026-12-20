@@ -350,7 +350,7 @@ fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
     }
 }
 
-/// hgl-ai#636: win128 found no C++ compiler: a step started outside the Visual Studio
+/// hgl-ai#636: a Windows builder found no C++ compiler: a step started outside the Visual Studio
 /// developer environment. The wheel build runs cmake itself, so the Windows wheel step
 /// adopts the environment the builder's wrapper prints, and never runs plain cmake.
 #[test]

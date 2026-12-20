@@ -17,7 +17,7 @@ const CA_BUNDLES: [&str; 2] = [
 /// `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` for every fetch child: a bundle the
 /// profile grants, not OpenSSL's own default, a versioned path (`openssl@4/cert.pem`)
 /// that is a link outside the grants; npm failed with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`
-/// on mac192 (hgl-ai#611).
+/// on macOS (hgl-ai#611).
 pub fn ca_bundle() -> &'static Path {
     CA_BUNDLES
         .iter()

@@ -7,13 +7,14 @@ pub use crate::build::Trigger;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StepPlan {
+    pub omitted: bool,
     pub selection: Option<Selection>,
     pub trigger_skip: Option<TriggerSkip>,
 }
 
 impl StepPlan {
     pub fn is_skipped(self) -> bool {
-        self.trigger_skip.is_some() || self.selection == Some(Selection::Unrelated)
+        self.omitted || self.trigger_skip.is_some() || self.selection == Some(Selection::Unrelated)
     }
 }
 
@@ -77,6 +78,7 @@ pub fn plan_by<'a>(
             && let Some(reason) = step.trigger_skip(trigger)
         {
             StepPlan {
+                omitted: false,
                 selection: None,
                 trigger_skip: Some(reason),
             }
@@ -91,6 +93,7 @@ pub fn plan_by<'a>(
                 Trigger::Nightly => Selection::Nightly,
             });
             StepPlan {
+                omitted: false,
                 selection,
                 trigger_skip: None,
             }

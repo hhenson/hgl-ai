@@ -454,3 +454,104 @@ async fn macos_remote_is_refused_before_connect_or_advertisement() {
     let err = Lane::new(cfg).await.err().unwrap();
     assert!(err.to_string().contains("macOS builder must run locally"));
 }
+
+#[test]
+fn release_takes_each_local_unit_once() {
+    let list = json!({"release":[
+        {"platform":[
+            {"name":"linux-arm64","units":["foreign"]},
+            {"name":"macos-x86_64","units":["other"]},
+            {"name":"macos-arm64","units":["one","release","two","one"]}
+        ]},
+        {"platform":[{"name":"macos-arm64","units":["two","three"]}]}
+    ]});
+    assert_eq!(
+        release_units(&list, "macos", "aarch64").unwrap(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(release_units(&list, "macos", "x86_64").unwrap(), ["other"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_fills_missing_change_metadata_from_the_build() {
+    for (purpose, asked, status) in [
+        ("artifact", json!({"event":{"id":"landed"}}), "pass"),
+        (
+            "artifact",
+            json!({"request":{"env":{"id":"ask"}}}),
+            "not-run",
+        ),
+        ("release", json!({"request":{"env":{"id":"ask"}}}), "pass"),
+    ] {
+        let (memory, h) = hub();
+        let mut build = record(FIRST, status);
+        build["head"] = "1".repeat(40).into();
+        build["purpose"] = purpose.into();
+        build["asked"] = asked;
+        h.doc_create(&key(FIRST), build.clone()).await.unwrap();
+        publish(h.as_ref(), &build).await.unwrap();
+        let event = memory.stored()[0].decode().unwrap();
+        let about = event.env.about.unwrap();
+        assert_eq!(about.repo.as_deref(), Some("demo"));
+        assert_eq!(about.head.as_deref(), build["head"].as_str());
+        assert_eq!(
+            about.ask.as_deref(),
+            build["asked"]["request"]["env"]["id"].as_str()
+        );
+    }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellation() {
+    use std::{fs, path::Path};
+    for (action, status) in [("closed", "pass"), ("landed", "fail")] {
+        let (_, h) = hub();
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            &tree,
+        )
+        .unwrap();
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let worker = Worker::new(Lane::new(cfg).await.unwrap());
+        let mut gate = record(FIRST, "running");
+        gate["purpose"] = "gate".into();
+        gate["issue"] = 40.into();
+        let rev = h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
+        fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
+        let cancel = Cancel::default();
+        worker
+            .active
+            .lock()
+            .unwrap()
+            .insert(FIRST.into(), cancel.clone());
+        let event = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
+            "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12,"pr":40}},
+            "body":{"action":action,"state":"applied","trigger":0}});
+        let message = Message::decode(
+            &serde_json::to_vec(&event).unwrap(),
+            hgl_ai_kit::hub::Place::new("EVT", 1),
+        )
+        .unwrap();
+        let cleanup = worker.handle(h.clone(), &message);
+        tokio::pin!(cleanup);
+        assert!(cleanup.as_mut().now_or_never().is_none());
+        assert!(cancel.is_cancelled());
+        gate["status"] = status.into();
+        h.doc_update(&key(FIRST), gate, rev).await.unwrap();
+        cleanup.await.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("removed")).unwrap(),
+            "host-a=demo=12\nhost-a=demo=40\n"
+        );
+        assert!(!root.join("artifacts").join(FIRST).exists());
+        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
+        assert_eq!(
+            worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string(),
+            "already built"
+        );
+    }
+}

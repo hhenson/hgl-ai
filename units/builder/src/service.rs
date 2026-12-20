@@ -18,7 +18,7 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 mod admin;
@@ -408,25 +408,23 @@ impl Worker {
         }
     }
     async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        let d = self.stop(h, id).await?;
+        ensure!(!judged(&d.value), "already built");
+        Ok(d)
+    }
+    // Cleanup needs a terminal record even if the build won the race with cancellation.
+    async fn stop(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
         let mut updates = h.doc_watch(&key(id)).await?;
+        let cancel = self.active.lock().unwrap().get(id).cloned();
         let d = get(h, id).await?;
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if !pending(&d.value) {
-            ensure!(!judged(&d.value), "already built");
             return Ok(d);
         }
-        let cancel = self
-            .active
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .context("builder unavailable")?;
-        cancel.cancel();
+        cancel.context("builder unavailable")?.cancel();
         while let Some(doc) = updates.next().await {
             let d = doc?;
             if !pending(&d.value) {
-                ensure!(!judged(&d.value), "already built");
                 return Ok(d);
             }
         }
@@ -566,6 +564,12 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     let mut body = r.clone();
     let env = &r["asked"]["request"]["env"];
     let mut about: About = serde_json::from_value(env["about"].clone()).unwrap_or_default();
+    if about.repo.is_none() {
+        about.repo = r["repo"].as_str().map(str::to_owned);
+    }
+    if about.head.is_none() {
+        about.head = r["head"].as_str().map(str::to_owned);
+    }
     if let Some(ask) = env["id"].as_str() {
         about.ask = Some(ask.into());
     }
@@ -630,6 +634,34 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a str>> {
+    let mut seen = BTreeSet::new();
+    let mut units = Vec::new();
+    for release in list["release"].as_array().context("missing release list")? {
+        for platform in release["platform"].as_array().into_iter().flatten() {
+            let (name, cpu) = field(platform, "name")?
+                .split_once('-')
+                .context("bad platform")?;
+            let cpu = if cpu == "arm64" { "aarch64" } else { cpu };
+            if (name, cpu) != (os, arch) {
+                continue;
+            }
+            for unit in platform["units"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if unit != "release" && seen.insert(unit) {
+                    ensure!(crate::recipe::name_ok(unit), "invalid release unit");
+                    units.push(unit);
+                }
+            }
+        }
+    }
+    Ok(units)
+}
+
 impl Worker {
     async fn resolve_packages(&self, h: &dyn Hub, job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
@@ -638,65 +670,59 @@ impl Worker {
         let list: Value = toml::from_str(&list)?;
         let rows = records(h).await?;
         let mut packed = Vec::new();
-        for release in list["release"].as_array().context("missing release list")? {
-            for platform in release["platform"].as_array().into_iter().flatten() {
-                let (os, arch) = field(platform, "name")?
-                    .split_once('-')
-                    .context("bad platform")?;
-                let arch = if arch == "arm64" { "aarch64" } else { arch };
-                for unit in platform["units"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    if unit == "release" {
-                        continue;
-                    }
-                    ensure!(crate::recipe::name_ok(unit), "invalid release unit");
-                    let version = self.lane.git(
-                        &job.ws.src,
-                        &[
-                            "log",
-                            "-1",
-                            "--format=%H",
-                            "HEAD",
-                            "--",
-                            &format!("units/{unit}"),
-                        ],
-                    )?;
-                    let found = rows
-                        .iter()
-                        .rev()
-                        .find(|v| {
-                            v["repo"] == r["repo"]
-                                && v["unit"] == unit
-                                && v["version"] == version
-                                && v["platform"] == os
-                                && v["arch"] == arch
-                                && v["purpose"] == "artifact"
-                                && v["status"] == "pass"
-                                && v["without"].is_null()
-                                && v["removed"] != true
-                                && rows.iter().any(|w| {
-                                    w["id"] == work(v)
-                                        && w["replaced"].is_null()
-                                        && w["removed"] != true
-                                })
+        let mut builds = BTreeSet::new();
+        let os = self.lane.exec.platform().as_str();
+        let arch = self.lane.arch.as_str();
+        for unit in release_units(&list, os, arch)? {
+            let version = self.lane.git(
+                &job.ws.src,
+                &[
+                    "log",
+                    "-1",
+                    "--format=%H",
+                    "HEAD",
+                    "--",
+                    &format!("units/{unit}"),
+                ],
+            )?;
+            let found = rows
+                .iter()
+                .rev()
+                .find(|v| {
+                    v["repo"] == r["repo"]
+                        && v["unit"] == unit
+                        && v["version"] == version
+                        && v["platform"] == os
+                        && v["arch"] == arch
+                        && v["purpose"] == "artifact"
+                        && v["status"] == "pass"
+                        && v["without"].is_null()
+                        && v["replaced"].is_null()
+                        && v["removed"] != true
+                        && rows.iter().any(|w| {
+                            w["id"] == work(v)
+                                && w["id"] != r["id"]
+                                && w["unit"] == unit
+                                && w["platform"] == os
+                                && w["arch"] == arch
+                                && w["status"] == "pass"
+                                && w["without"].is_null()
+                                && w["replaced"].is_null()
+                                && w["removed"] != true
                         })
-                        .context("release input unavailable")?;
-                    ensure!(
-                        self.lane
-                            .cfg
-                            .root
-                            .join("artifacts")
-                            .join(work(found))
-                            .is_dir(),
-                        "artifact missing"
-                    );
-                    packed.push(json!({"unit":unit,"version":version,"platform":os,"arch":arch,"build":work(found)}));
-                }
-            }
+                })
+                .context("release input unavailable")?;
+            ensure!(
+                self.lane
+                    .cfg
+                    .root
+                    .join("artifacts")
+                    .join(work(found))
+                    .is_dir(),
+                "artifact missing"
+            );
+            ensure!(builds.insert(work(found)), "duplicate release build");
+            packed.push(json!({"unit":unit,"version":version,"platform":os,"arch":arch,"build":work(found)}));
         }
         job.packed = Value::Array(packed);
         job.identity.include_packages(&job.packed);
@@ -801,7 +827,7 @@ impl Worker {
             r["repo"] == repo && r["issue"] == issue && r["host"] == self.lane.cfg.host
         };
         for r in rows.iter().filter(own).filter(|v| pending(v)) {
-            self.end(h, field(r, "id")?).await?;
+            self.stop(h, field(r, "id")?).await?;
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         self.lane.remove_ended_place(&place)?;
@@ -811,16 +837,25 @@ impl Worker {
             let retained = rows
                 .iter()
                 .any(|v| v["purpose"] == "artifact" && v["status"] == "pass" && work(v) == id);
-            let mut d = get(h, id).await?;
-            d.value["gone"] = true.into();
             if !retained {
-                d.value["removed"] = true.into();
                 let path = self.lane.cfg.root.join("artifacts").join(id);
                 if path.exists() {
                     std::fs::remove_dir_all(path)?;
                 }
             }
-            h.doc_update(&d.name, d.value, d.revision).await?;
+            // Publishing the final result can still advance the same record.
+            loop {
+                let mut d = get(h, id).await?;
+                d.value["gone"] = true.into();
+                if !retained {
+                    d.value["removed"] = true.into();
+                }
+                match h.doc_update(&d.name, d.value, d.revision).await {
+                    Ok(_) => break,
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         Ok(())
     }
@@ -899,11 +934,12 @@ impl Worker {
                 self.record_landing(
                     h.as_ref(),
                     trigger,
-                    json!({"task":{"repo":repo,"issue":issue}}),
+                    json!({"task":{"repo":repo,"issue":issue,"pr":task.pr}}),
                 )
                 .await?;
             } else {
-                self.remove(h.as_ref(), repo, issue).await?;
+                let _lock = self.cleanup.lock().await;
+                self.remove_task(h.as_ref(), repo, issue, task.pr).await?;
             }
         }
         Ok(())

@@ -62,7 +62,10 @@ impl<'a> Schedule<'a> {
                         _ => None,
                     })
                     .collect();
-                indices.insert(step.name.as_str(), index);
+                // A without override also lifts this prerequisite for its dependants.
+                if !plan.omitted {
+                    indices.insert(step.name.as_str(), index);
+                }
                 Slot {
                     step,
                     plan,
@@ -117,6 +120,9 @@ impl<'a> Schedule<'a> {
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
             st.status = StepStatus::Skipped;
+            if slot.plan.omitted {
+                st.reason = Some("left out by the override (without)".into());
+            }
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
             st.reason = Some(why.clone());
