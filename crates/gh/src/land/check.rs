@@ -1552,6 +1552,22 @@ fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
     seq.filter(|_| ready_items(&lines, false))
 }
 
+/// A member of the controller's explicit order (`train.order.<repo>`) joins
+/// the stack without a receipt the queue can read: the order vouches for
+/// review (hgl-ai#2617). Every other prerequisite still applies, and land
+/// check still needs the receipt. Its receipt sequence, if any, else 0.
+/// A findings receipt at the head that no later clean answers excludes it.
+fn ordered_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
+    let head = f.head()?;
+    let at_head = || f.evidence.reviews.iter().filter(|r| r.head == head);
+    let clean = at_head().filter(|r| r.clean).map(|r| r.seq).max();
+    if at_head().any(|r| !r.clean && clean.is_none_or(|c| r.seq > c)) {
+        return None;
+    }
+    let (lines, seq, _) = decision(f, shared, false);
+    ready_items(&lines, false).then(|| seq.unwrap_or(0))
+}
+
 /// Whether a pull request passes prerequisites 1 to 7 (the batch rule's test).
 pub fn ready(f: &Facts, shared: &Shared) -> bool {
     ready_items(&judge(f, shared), true)

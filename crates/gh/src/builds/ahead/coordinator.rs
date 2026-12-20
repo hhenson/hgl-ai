@@ -500,6 +500,8 @@ impl Replacement<'_> {
                 active: &active,
                 missing: BTreeMap::new(),
                 readmitting: false,
+                // A first or lost snapshot has no main to compare.
+                superseded_main: !old.main.is_empty() && old.main != next.main,
             };
             let mut evict = None;
             let limit = cached

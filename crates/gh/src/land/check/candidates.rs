@@ -177,9 +177,14 @@ impl Candidates {
         let seats = Seats::from_hosts(&hosts);
         let key = repo_key(repo);
         let mut evidence = evidence(self.notes.iter().cloned(), &s.owner, &s.controller, &seats);
-        evidence.retain(|(r, _), e| r == &key && e.reviews.iter().any(|r| r.clean));
+        // The controller's explicit order also supplies members, so a car
+        // whose receipt the queue cannot read still stacks (hgl-ai#2617).
+        // Keep a member's findings: they still exclude it.
+        evidence.retain(|(r, pr), e| {
+            r == &key && (e.reviews.iter().any(|r| r.clean) || order.prs.contains(pr))
+        });
         self.open.clear();
-        if evidence.is_empty() {
+        if evidence.is_empty() && order.prs.is_empty() {
             self.git.remove(repo);
             return Ok(Vec::new());
         }
@@ -187,7 +192,9 @@ impl Candidates {
         self.open.extend(open.iter().map(|p| p.number));
         let reviewed: Vec<_> = open
             .iter()
-            .filter(|p| evidence.contains_key(&(key.clone(), p.number)))
+            .filter(|p| {
+                evidence.contains_key(&(key.clone(), p.number)) || order.prs.contains(&p.number)
+            })
             .collect();
         if reviewed.is_empty() {
             self.git.remove(repo);
@@ -246,8 +253,10 @@ impl Candidates {
             let facts =
                 Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), FactsScope::Ahead))
                     .await?;
+            let seq = ahead_sequence(&facts, &shared)
+                .or_else(|| ordered_sequence(&facts, &shared).filter(|_| order.prs.contains(&pr)));
             if !order.dropped(pr, &p.head)
-                && let Some(seq) = ahead_sequence(&facts, &shared)
+                && let Some(seq) = seq
             {
                 let author = self
                     .notes

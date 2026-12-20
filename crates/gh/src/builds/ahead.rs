@@ -347,6 +347,9 @@ struct Refill<'a> {
     missing: BTreeMap<(u64, Platform), Position>,
     /// Even identical pins need a new H1 revision to commit a return.
     readmitting: bool,
+    /// Main moved: stop running jobs that left the projection (hgl-ai#2617).
+    /// Their trees are on a superseded main and can never be landed.
+    superseded_main: bool,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -450,9 +453,11 @@ impl Queue {
             .filter(|(pair, _)| !pairs.contains(*pair))
             .map(|(pair, id)| (pair, Some(id.as_str())));
         let mut running = BTreeMap::new();
+        let stop = refill.is_some_and(|r| r.superseded_main) && builds.at_ready;
+        let stop = stop.then_some(builds);
         for (pair, expected) in removed.chain(pending) {
             if let Some(id) =
-                cancel_obsolete(bus, repo, pair, expected, lock, builds.at_ready).await?
+                cancel_obsolete(bus, repo, pair, expected, lock, builds.at_ready, stop).await?
             {
                 report.still_running.push(id.clone());
                 running.insert(pair.clone(), id);
@@ -641,6 +646,8 @@ pub(super) use coordinator::{defer_ready, managed};
 
 /// Only a queued job owned by this repository's --ahead request may be
 /// cancelled. If the builder wins the start CAS, report its ID instead.
+/// With `stop`, also ask the builder to stop a running coordinator job: its
+/// tree was projected on a main that has since moved (hgl-ai#2617).
 async fn cancel_obsolete(
     bus: &Bus,
     repo: &str,
@@ -648,6 +655,7 @@ async fn cancel_obsolete(
     expected_id: Option<&str>,
     lock: &LandLock,
     coordinator: bool,
+    stop: Option<&GateBuilds>,
 ) -> Result<Option<String>> {
     for _ in 0..16 {
         let Some(entry) = bus.state_get(pair).await? else {
@@ -658,7 +666,7 @@ async fn cancel_obsolete(
         if !d.asked_ahead || d.repo.as_deref() != Some(repo) {
             return Ok(None);
         }
-        let id = d.asked.id;
+        let id = d.asked.id.clone();
         if expected_id.is_some_and(|expected| expected != id) {
             return Ok(None);
         }
@@ -685,6 +693,14 @@ async fn cancel_obsolete(
         {
             continue;
         }
+        if run.status == BuildStatus::Running
+            && let Some(builds) = stop
+        {
+            if stop_superseded(bus, &d, &id, revision, lock, builds).await? {
+                continue;
+            }
+            return Ok(Some(id));
+        }
         if run.status != BuildStatus::Queued {
             return Ok(Some(id));
         }
@@ -701,4 +717,38 @@ async fn cancel_obsolete(
         }
     }
     Err(invalid("gate build kept changing during queue replacement"))
+}
+
+/// Ask the builder to stop a running coordinator job on a superseded main.
+/// Only the coordinator's own unadopted attempt qualifies: a landing that
+/// adopted the dispatch clears `asked_ahead`. True asks the caller to reread.
+/// A builder without running stops keeps the job; the queue still tracks it.
+async fn stop_superseded(
+    bus: &Bus,
+    d: &Dispatch,
+    id: &str,
+    revision: u64,
+    lock: &LandLock,
+    builds: &GateBuilds,
+) -> Result<bool> {
+    lock.confirm("stop build on a superseded main").await?;
+    let reason = format!("cancelled by {}", builds.sender);
+    let result = store::cancel_checked(bus, id, Some(revision), Some(&reason), |run, _| {
+        let owned = d.asked_ahead
+            && run.requester.as_deref() == Some(builds.requester.as_str())
+            && run.builder_job
+            && !run.worktree
+            && run.head.as_ref() == Some(&d.asked.head)
+            && run.base.as_ref() == Some(&d.asked.main);
+        std::future::ready(Ok(owned))
+    })
+    .await;
+    match result {
+        Ok(_) => Ok(false),
+        Err(store::StoreError::Bus(BusError::Conflict { .. })) => Ok(true),
+        Err(e) => {
+            tracing::info!(id, "superseded ahead build not stopped: {e}");
+            Ok(false)
+        }
+    }
 }

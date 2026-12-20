@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 #[path = "order.rs"]
 mod order;
+#[path = "stack.rs"]
+mod stack;
 
 impl Rig {
     fn queue_forge(&self, landed: bool) -> Fixture {
@@ -1346,7 +1348,7 @@ async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
 }
 
 #[tokio::test]
-async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
+async fn an_ejected_pr_rejoins_behind_the_survivors_on_a_new_head() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -1361,73 +1363,36 @@ async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
     .await;
     t.reconcile(&mut coord, false).await.unwrap();
     let survivor = t.snapshot().await;
+    assert_eq!(survivor["targets"], json!([old["targets"][1]]));
+    // A new receipt at the failed head alone does not readmit it.
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
+    // A new head does (hgl-ai#2617), with no standalone pass. It is gated
+    // on its stacked base behind the survivor, not on main alone.
     let failed = t.r.head.clone();
     t.r.head = commit_on(&t.r.seed, "feature", &failed, "fix", "fixed");
     t.review(7, &t.r.head, Verdict::Clean).await;
-    t.pass(7, t.r.name, &t.r.head, &t.r.m1, &"a".repeat(40))
-        .await;
-    let recipe = t.r.rev().await;
-    let key = hgl_ai_proto::build::verdict_key("demo", 7, t.r.name, &t.r.head, &t.main, recipe);
-    let legacy = format!(
-        "{} {} pass 20261212-100000-aaa124 parked r{recipe}",
-        t.r.head, t.main
-    );
-    t.r.b.state_put(&key, &legacy).await.unwrap();
     t.reconcile(&mut coord, false).await.unwrap();
-    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
-    let tree = git(
-        &t.r.seed,
-        &["merge-tree", "--write-tree", &t.main, &t.r.head],
-    );
-    // A different pair can prove the same tree. It cannot prove the
-    // distinct tree after the surviving car.
-    t.pass(7, t.r.name, &failed, &t.r.m1, &tree).await;
-    t.reconcile(&mut Coordinator::default(), false)
-        .await
-        .unwrap();
     let joined = t.snapshot().await;
     assert_eq!(joined["positions"][0], survivor["positions"][0]);
     assert_eq!(joined["targets"][1]["expected"], t.r.head);
-    assert_ne!(joined["positions"][1]["tree"], tree);
-    assert_eq!(t.jobs().await.last().unwrap().issue, 7);
-    // A path-exempt fix can return without a standalone verdict.
-    t.finish(
-        t.jobs().await.last().unwrap(),
-        &joined["positions"][1]["tree"],
-        BuildStatus::Fail,
-    )
-    .await;
-    t.reconcile(&mut coord, false).await.unwrap();
-    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
-    // 298 additions plus a rename reach 300 changed paths. Admission
-    // must demand the same standalone build as the projected gate.
-    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths =
-        vec!["^notes".into(), r"^main\.txt$".into()];
-    let seed = &t.r.seed;
-    git(seed, &["checkout", "-qb", "at-limit", &t.main]);
-    git(seed, &["mv", "main.txt", "notes-renamed"]);
-    for i in 0..298 {
-        std::fs::write(seed.join(format!("notes-{i}")), "docs").unwrap();
-    }
-    git(seed, &["add", "-A"]);
-    git(seed, &["commit", "-qm", "docs and rename"]);
-    git(seed, &["push", "-q", "origin", "at-limit"]);
-    t.r.head = git(seed, &["rev-parse", "HEAD"]);
-    t.review(7, &t.r.head, Verdict::Clean).await;
-    let rules = t.s.gate_rules("demo");
-    assert!(
-        !crate::land::history::skips_paths(
-            seed.to_str().unwrap(),
-            &t.main,
-            &t.r.head,
-            &rules.verdicts_skip_paths
-        )
-        .await
-        .unwrap()
+    let alone = git(
+        &t.r.seed,
+        &["merge-tree", "--write-tree", &t.main, &t.r.head],
     );
+    assert_ne!(joined["positions"][1]["tree"], alone);
+    let job = t.jobs().await.last().unwrap().clone();
+    assert_eq!(job.issue, 7);
+    assert_eq!(job.train_base, [t.main.clone(), t.b.clone()]);
+    // Failing there ejects it again; the survivor keeps its place and job.
+    t.finish(&job, &joined["positions"][1]["tree"], BuildStatus::Fail)
+        .await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
 
+    // A path-exempt fix returns on its new head and skips its build.
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec!["^notes".into()];
     t.r.head = commit_on(&t.r.seed, "feature", &t.main, "notes", "docs");
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();

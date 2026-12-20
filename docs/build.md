@@ -914,8 +914,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
-    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. A controller
-    seat running with the ordinary seat credential can cancel only its own.
+    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. With any credential the
+    controller seat and `operator` can also cancel the coordinator's own gate jobs
+    (requester `<coordinator>` or `<coordinator>, …`, hgl-ai#2617); the coordinator
+    asks again for any verdict it still needs. Other jobs need their requester.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
     the command records the request and caller on `run.<id>`. A builder advertises
     running stops on each claim and progress write with `stop_delivery`. During
@@ -1217,8 +1219,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     answers `not-run` naming `build gate`; `hgl-ai build run` refuses it before sending.
     `build run` gives a seat's PR build the default branch's head as its base (BUILD-6,
     hgl-ai#2497), so only `--base none` from a seat reaches this refusal.
-  - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
-    projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
+  - **Clean queue** (hgl-ai#2057, #2072, #2274, #2617). With `ahead` enabled, only the
+    coordinator projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. A PR in
+    `train.order.<repo>` needs no receipt the queue can read: the controller's order
+    vouches for review, but a findings receipt at the head that no later clean answers
+    still removes it, and Land still needs the receipt. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
     Unlisted PRs keep their recorded places. A changed head keeps an unlisted
     place only for the same projected tree. New and returning unlisted PRs join
@@ -1261,11 +1266,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Once the forge
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
+    When main moves other than by the front car landing on its tested tree, the
+    coordinator also asks builders to stop its running jobs that left the
+    projection (`cancelled by <coordinator>`): their trees are on a superseded main.
     A failure of the current projected tree goes to the Ready author and removes
-    that PR. A later clean receipt is required even after a head change.
-    Reentry also requires a pass on each required platform for the current
-    head merged onto main alone, under the current recipe, unless that diff
-    is path-exempt. The projected tree still needs its own gate. Recompute
+    that PR. A new head readmits it. At the same head, reentry requires a pass
+    on each required platform for that head merged onto main alone, under the
+    current recipe, unless that diff is path-exempt; no new receipt is needed.
+    The projected tree still needs its own gate. Recompute
     the suffix before judging its failures.
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
