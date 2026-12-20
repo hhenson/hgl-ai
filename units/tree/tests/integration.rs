@@ -513,6 +513,40 @@ fn salvage_keeps_distinct_index_and_worktree_edits() {
 }
 
 #[test]
+fn plain_retry_finishes_stopped_salvage_without_returning_its_path() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    fs::write(worker.join("src/draft"), "save this edit").unwrap();
+    f.free(KEY, turn("impl"));
+
+    // Stop branch deletion after the patch, rename and mark are in place.
+    let reference = f.root.join("work/clones/demo/refs/heads/q12-fix");
+    let blocked = reference.with_extension("lock");
+    fs::write(&blocked, "held").unwrap();
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "tree");
+    assert!(reference.exists() && !worker.parent().unwrap().exists());
+    let retired = f.root.join("work/.tasks/.retired-demo#12");
+    assert!(retired.is_dir());
+    let mark = f.root.join("work/.tasks/.removed-demo#12");
+    let journal: Value = serde_json::from_slice(&fs::read(&mark).unwrap()).unwrap();
+    let patch = journal["result"]["salvage"].as_str().unwrap();
+
+    fs::remove_file(blocked).unwrap();
+    let (code, result) = f.call(&["remove", KEY], Value::Null);
+    assert_eq!(code, 1);
+    assert_eq!(result["code"], "gone");
+    assert!(result["salvage"].is_null());
+    assert!(!result.to_string().contains(patch));
+    assert!(!reference.exists() && !retired.exists());
+    assert!(
+        fs::read_to_string(patch)
+            .unwrap()
+            .contains("save this edit")
+    );
+    f.err(&["make"], make(), "removed");
+}
+
+#[test]
 fn removal_after_rename_keeps_the_mark_and_retries_cleanup() {
     let f = Fixture::new();
     let made = f.ok(&["make"], make());

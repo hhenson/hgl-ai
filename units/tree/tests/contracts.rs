@@ -44,12 +44,19 @@ fn command_examples() {
         &ExampleHost(host),
     );
     report.assert_clean();
-    for cmd in ["make", "copy", "list", "remove", "set-branch", "free"] {
+    for cmd in [
+        "make.v1",
+        "copy.v1",
+        "list.v1",
+        "remove.v2",
+        "set-branch.v1",
+        "free.v1",
+    ] {
         assert!(
             report
                 .played
                 .iter()
-                .any(|p| p.contains(&format!("cmd.tree.{cmd}.v1.examples/ok/")))
+                .any(|p| p.contains(&format!("cmd.tree.{cmd}.examples/ok/")))
         );
     }
 }
