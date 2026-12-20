@@ -18,7 +18,7 @@ impl Command for Cli {
         env!("CARGO_PKG_VERSION")
     }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
-        let options: Options = hgl_ai_kit::settings::load_from(&ctx.host_file()?, "deploy")?;
+        let options = Options::load(&ctx.host_file()?)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

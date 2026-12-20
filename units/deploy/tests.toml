@@ -9,6 +9,6 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/deploy && tests/roll && tests/helper && tests/deploy_deadline"
+run = "cd units/deploy && tests/roll && tests/command_health && tests/helper && tests/deploy_deadline"
 needs = ["step:unit", "tool:nats-server"]
 time = "20m"

@@ -104,13 +104,15 @@ pub struct Host {
     pub running_commit: Option<String>,
     #[serde(default)]
     pub pid: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub started_at: String,
     pub updated_at: String,
     #[serde(default)]
     pub active: Map<String, String>,
     pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub platform: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boot: String,
     pub units: Map<String, Record>,
     #[serde(default)]
@@ -124,6 +126,7 @@ pub struct Record {
     #[serde(flatten)]
     pub deploy: DeployRecord,
     pub status: Option<agent::Status>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prior_build: Option<String>,

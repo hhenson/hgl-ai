@@ -12,6 +12,11 @@ publish = false
 [features]
 integration = []
 
+[[test]]
+name = "command_health"
+required-features = ["integration"]
+harness = false
+
 [dependencies]
 hgl-ai-kit = { path = "../../kit" }
 anyhow = "1"

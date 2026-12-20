@@ -18,7 +18,7 @@ while read -r kind name test program; do
         test/*/true) cp "$program" "$dir/tests/$name" ;;
     esac
 done
-for name in unit agent contracts roll deploy_deadline helper; do test -x "$dir/tests/$name"; done
+for name in unit agent contracts roll deploy_deadline helper command_health; do test -x "$dir/tests/$name"; done
 cp "$out/hgl-ai-deploy" "$dir/"
 cp -R helper unit.toml tests.toml recipe.toml rehearsal.toml "$dir/"
 cp -R ../../contracts "$work/"

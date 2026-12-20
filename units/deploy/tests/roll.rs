@@ -799,6 +799,7 @@ async fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
         let delivery = stream.next().await.unwrap().unwrap();
         let m = delivery.message.as_ref().unwrap();
         assert_eq!(m.env.kind, "req.builder.health");
+        assert_eq!(m.env.host.as_deref(), Some("demo"));
         builder
             .answer(
                 m,
@@ -1034,6 +1035,29 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rehearsal_without_a_recipe_build_needs_fresh_proof() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let (_, original) = tokio::join!(f.tick(), f.answer("tester", "req.tester.run", Value::Null));
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(SET).await.unwrap().unwrap();
+    d.value["rehearsal"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deploy_build");
+    h.doc_update(SET, d.value, d.revision).await.unwrap();
+    let (p, fresh) = tokio::join!(f.tick(), f.answer("tester", "req.tester.run", Value::Null));
+    assert!(p.flight.is_none());
+    assert_ne!(original.body["id"], fresh.body["id"]);
+    assert_eq!(fresh.body["set"], original.body["set"]);
+    assert_eq!(
+        fresh.body["set"]["deploy"],
+        p.release.rehearsal.unwrap().deploy_build
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn retry_of_a_rehearsal_keeps_the_original_request() {
     let (f, running) = memory().await;
     f.seed().await;
@@ -1131,6 +1155,75 @@ async fn provider_order_follows_manifests_and_allows_self_consumption() {
     f.apply(&p, &Fake::new(false)).await.unwrap();
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().unit, "builder");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_rebuild_at_the_same_version_does_not_block_other_units() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    d.value["units"]["builder"]["installed"] = json!(MAIN);
+    d.value["units"]["builder"]["failed_builds"] = json!([BUILD]);
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    f.rehearse().await;
+    let p = f.tick().await;
+    assert_eq!(
+        p.flight.as_ref().map(|f| f.op().unit.as_str()),
+        Some("deploy"),
+        "{:?}",
+        p.blocked
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exact_build_on_one_host_keeps_a_partial_roll_exclusive() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    let mut other = d.value.clone();
+    other["units"]["builder"]["installed"] = json!(MAIN);
+    other["units"]["builder"]["build"] = json!(BUILD);
+    h.doc_create("doc.deploy.host.other", other).await.unwrap();
+    d.value["units"]["builder"]["failed_builds"] = json!([BUILD]);
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    f.rehearse().await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.blocked.unwrap().contains("failed before"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_build_at_the_same_version_has_no_partial_roll_priority() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    d.value["units"]["deploy"]["installed"] = json!(MAIN);
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    f.rehearse().await;
+    assert_eq!(f.tick().await.flight.unwrap().op().unit, "builder");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_legacy_report_cannot_supply_an_unknown_rollback_build() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    for record in d.value["units"].as_object_mut().unwrap().values_mut() {
+        record.as_object_mut().unwrap().remove("build");
+    }
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    f.rehearse().await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.blocked.unwrap().contains("prior build"));
     running.stop().await.unwrap();
 }
 

@@ -20,6 +20,7 @@ pub struct Release {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Rehearsal {
     pub run: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub deploy_build: String,
 }
 

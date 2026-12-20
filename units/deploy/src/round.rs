@@ -115,6 +115,30 @@ fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &str)
     host.boot = boot.into();
 }
 
+// A v2 report may already contain history but no artifact identity. Recover
+// that identity only from a completed local transaction matching the report.
+fn bootstrap(record: &mut Record, inspection: Inspection) -> Result<()> {
+    let Inspection::Complete {
+        installed,
+        previous,
+    } = inspection
+    else {
+        bail!("incomplete install")
+    };
+    ensure!(
+        record
+            .installed
+            .as_ref()
+            .is_none_or(|v| *v == installed.version),
+        "installed version differs from host report"
+    );
+    record.installed = Some(installed.version);
+    record.build = installed.build;
+    record.prior = previous.as_ref().map(|image| image.version.clone());
+    record.prior_build = previous.map(|image| image.build);
+    Ok(())
+}
+
 pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()> {
     ensure!(h.identity() == "deploy", "requires deploy identity");
     let cfg = options
@@ -135,24 +159,10 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
         if local.service {
             host.services.insert(unit.clone());
         }
-        if !host.units.contains_key(unit) {
-            let Inspection::Complete {
-                installed,
-                previous,
-            } = local.inspect().await?
-            else {
-                bail!("cannot bootstrap incomplete {unit}")
-            };
-            let mut r = Record {
-                build: installed.build,
-                ..Default::default()
-            };
-            r.installed = Some(installed.version);
-            if let Some(prev) = previous {
-                r.prior = Some(prev.version);
-                r.prior_build = Some(prev.build);
-            }
-            host.units.insert(unit.clone(), r);
+        let r = host.units.entry(unit.clone()).or_default();
+        if r.build.is_empty() && r.state == State::Idle && r.pending.is_none() {
+            bootstrap(r, local.inspect().await?)
+                .with_context(|| format!("cannot bootstrap {unit}"))?;
         }
     }
     let mut store = Store {
@@ -576,7 +586,11 @@ impl Deployer<'_, '_> {
             return None;
         }
         let result = if service {
-            ask(h, Draft::new(format!("req.{}.health", op.unit), json!({}))).await
+            ask(
+                h,
+                Draft::new(format!("req.{}.health", op.unit), json!({})).host(&op.host),
+            )
+            .await
         } else {
             self.local.command_health().await
         };
@@ -677,6 +691,33 @@ impl Deployer<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bootstrap_preserves_legacy_history_and_checks_the_installed_version() {
+        let mut record = Record::default();
+        let installed = Image {
+            version: "a".repeat(40),
+            build: "20261218-021501-7f3a01".into(),
+        };
+        let previous = Image {
+            version: "b".repeat(40),
+            build: "20261218-021500-7f3a02".into(),
+        };
+        record
+            .failed
+            .insert(previous.version.clone(), "health".into());
+        record.installed = Some(previous.version.clone());
+        let status = Inspection::Complete {
+            installed: installed.clone(),
+            previous: Some(previous.clone()),
+        };
+        assert!(bootstrap(&mut record, status.clone()).is_err());
+        assert!(record.build.is_empty());
+        record.installed = Some(installed.version);
+        bootstrap(&mut record, status).unwrap();
+        assert_eq!(record.build, installed.build);
+        assert_eq!(record.prior_build, Some(previous.build));
+        assert_eq!(record.failed[&previous.version], "health");
+    }
     #[test]
     fn host_report_only_includes_a_known_running_commit() {
         let sha = "0123456789abcdef0123456789abcdef01234567";

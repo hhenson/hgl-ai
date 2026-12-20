@@ -41,8 +41,9 @@ directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 per line. `systemd-pair` expects a protected `labels` file with the two
 notify service names. The service manager must drain on stop. A macOS
 installation needs a native helper implementing the same verbs and receipts.
-The agent checks a fresh host/boot-specific up event and the kit health
-reply. The current kit routes health by unit (#2544).
+The agent checks a fresh up event for the host and boot, then requests
+health from that host. Command checks receive the agent's selected host
+file and only the lookup variables `HOME`, `XDG_CONFIG_HOME` and `PATH`.
 
 ## Verification
 

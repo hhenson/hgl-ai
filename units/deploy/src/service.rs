@@ -18,6 +18,19 @@ pub struct Options {
     pub agent: Option<local::Config>,
 }
 
+impl Options {
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let mut options: Self = hgl_ai_kit::settings::load_from(path, "deploy")?;
+        // The agent may have selected a different file with --host-file.
+        if let Some(agent) = &mut options.agent {
+            for local in agent.units.values_mut() {
+                local.host_file = path.to_owned();
+            }
+        }
+        Ok(options)
+    }
+}
+
 pub struct Deploy {
     pub schemas: Arc<Schemas>,
     pub options: Options,
@@ -297,7 +310,12 @@ impl Deploy {
             }
             p.release = candidate;
             proof.check(p, false).await?;
-            if p.release.rehearsal.is_none() || nightly {
+            if p.release
+                .rehearsal
+                .as_ref()
+                .is_none_or(|r| r.deploy_build.is_empty())
+                || nightly
+            {
                 let set = p.release.tester_set()?;
                 let run = format!("{}-{}", p.tick_time, &digest((&p.tick, &set))[..6]);
                 p.release.rehearsal = Some(Rehearsal {
@@ -329,16 +347,32 @@ impl Deploy {
             targets = Map::from([(r.unit.clone(), r.version.clone())]);
         }
         // Finish a partially rolled unit before considering its successors.
-        let mut jobs: Vec<_> = targets.into_iter().collect();
-        jobs.sort_by_key(|(unit, version)| {
-            !hosts.values().any(|host| {
-                host.units
-                    .get(unit)
-                    .is_some_and(|r| r.installed.as_ref() == Some(version))
-            })
-        });
-        for (unit, version) in jobs {
+        let mut jobs = Vec::new();
+        for (unit, version) in targets {
             let req = request.as_ref().filter(|(_, r)| r.unit == unit);
+            // The candidate already pins signed orders to the requested build.
+            // Overrides carry their own selection outside the rehearsed set.
+            let builds = match req {
+                Some((_, r)) if forced => &r.builds,
+                _ => {
+                    &p.release
+                        .units
+                        .get(&unit)
+                        .context("missing rollout target")?
+                        .builds
+                }
+            };
+            let started = hosts.iter().any(|(name, host)| {
+                signed_target.is_none_or(|op| op.host == *name)
+                    && host.units.get(&unit).is_some_and(|r| {
+                        r.installed.as_ref() == Some(&version)
+                            && builds.get(&host.platform) == Some(&r.build)
+                    })
+            });
+            jobs.push((started, unit, version, req, builds));
+        }
+        jobs.sort_by_key(|(started, ..)| !*started);
+        for (started, unit, version, req, builds) in jobs {
             let roll = req.map(|(_, r)| r);
             let mut pending = false;
             for (name, host) in &hosts {
@@ -349,10 +383,10 @@ impl Deploy {
                 if signed.is_some_and(|s| s.order.operation.host != *name) {
                     continue;
                 }
-                let explicit = signed
-                    .map(|s| &s.order.operation.build)
-                    .or_else(|| roll.and_then(|r| r.builds.get(&host.platform)));
-                let (build, a) = p.artifact(&unit, &version, &host.platform, explicit)?;
+                let target = builds
+                    .get(&host.platform)
+                    .context("missing platform build")?;
+                let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
                 if r.build == build && r.installed.as_ref() == Some(&version) {
                     continue;
                 }
@@ -368,12 +402,7 @@ impl Deploy {
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
                         .and_then(|_| self.compatible(&op, &hosts, &p.release))
                 {
-                    if hosts.values().any(|other| {
-                        other
-                            .units
-                            .get(&unit)
-                            .is_some_and(|r| r.installed.as_ref() == Some(&version))
-                    }) {
+                    if started {
                         return Err(e);
                     }
                     stalled = Some(e);
@@ -382,6 +411,10 @@ impl Deploy {
                 ensure!(
                     r.state == State::Idle && host.blocked.is_none(),
                     "host {name} not idle"
+                );
+                ensure!(
+                    build_id(&r.build),
+                    "unknown prior build for {unit} on {name}"
                 );
                 proof.build(p, &op, &host.platform, &a.without).await?;
                 let signed = if let Some(s) = signed {

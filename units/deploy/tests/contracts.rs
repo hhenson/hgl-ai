@@ -1,4 +1,4 @@
-use hgl_ai_deploy::{Deploy, Options, Schemas, proto::HostKeys};
+use hgl_ai_deploy::{Deploy, Host, Options, Plan, Schemas, proto::HostKeys};
 use hgl_ai_kit::{
     Ctx, Handled, Message, Place, State, Unit,
     hub::memory::MemoryHub,
@@ -44,6 +44,32 @@ async fn files_and_documents() {
     })
     .await
     .assert_clean();
+}
+
+#[test]
+fn deploy_documents_round_trip_through_the_agent_and_service() {
+    let mut c = Contracts::open(&[root()]).unwrap();
+    for id in ["doc.deploy.host.v1", "doc.deploy.set.v1"] {
+        let (ok, _) = c.examples(id).unwrap();
+        assert!(!ok.is_empty());
+        for e in ok {
+            let mut minimal = e.value.clone();
+            if id == "doc.deploy.host.v1" {
+                minimal.as_object_mut().unwrap().remove("started_at");
+            } else if let Some(rehearsal) = minimal["rehearsal"].as_object_mut() {
+                rehearsal.remove("deploy_build");
+            }
+            for v in [e.value, minimal] {
+                let out = if id == "doc.deploy.host.v1" {
+                    json!(serde_json::from_value::<Host>(v).unwrap())
+                } else {
+                    json!(serde_json::from_value::<Plan>(v).unwrap())
+                };
+                let errors = c.check_value(id, &out);
+                assert!(errors.is_empty(), "{} {errors:?}", e.file.display());
+            }
+        }
+    }
 }
 
 // Player::give_example changes env.id, invalidating the order signature.

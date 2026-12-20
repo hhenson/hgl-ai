@@ -22,6 +22,8 @@ pub struct Local {
     pub binary: PathBuf,
     pub artifact: String,
     pub service: bool,
+    #[serde(skip)]
+    pub(crate) host_file: PathBuf,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -316,6 +318,12 @@ impl Helper for Local {
             Command::new(&self.binary)
                 .args(["--json", "health"])
                 .env_clear()
+                .env(hgl_ai_kit::settings::HOST_FILE_ENV, &self.host_file)
+                .envs(
+                    ["HOME", "XDG_CONFIG_HOME", "PATH"]
+                        .into_iter()
+                        .filter_map(|key| std::env::var_os(key).map(|value| (key, value))),
+                )
                 .kill_on_drop(true)
                 .output(),
         )
