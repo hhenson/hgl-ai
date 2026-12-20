@@ -42,6 +42,8 @@ pub struct TurnContext {
     /// and pushed branch the Ready check reads: `<task dir>/src`, or the inbox.
     pub checkout: PathBuf,
     pub git: Git,
+    /// The configured `[github] branch_prefix`: a task's other branches start with it.
+    pub branch_prefix: String,
     /// Fallback forge owner used when `repo_owners` has no entry for a note's stamped repo.
     pub owner: String,
     /// Resolved forge owner per repository (`repo_key(repo) -> owner`), matching the forge
@@ -118,6 +120,7 @@ pub async fn publish_review_fixture(
         set: Vec::new(),
         checkout: PathBuf::new(),
         git: Git::default(),
+        branch_prefix: String::new(),
         owner: String::new(),
         repo_owners: Default::default(),
         family: reviewer.family.as_str().into(),
@@ -152,6 +155,7 @@ pub async fn publish_land_fixture(
         set: Vec::new(),
         checkout: PathBuf::new(),
         git: Git::default(),
+        branch_prefix: String::new(),
         owner: String::new(),
         repo_owners: Default::default(),
         family: family.into(),
@@ -820,6 +824,7 @@ mod tests {
             set: Vec::new(),
             checkout: f.seed.clone(),
             git: f.git.clone(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
@@ -845,6 +850,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: Default::default(),
             family: "gpt".into(),
@@ -1273,6 +1279,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
@@ -1324,6 +1331,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
@@ -1369,6 +1377,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
@@ -1422,6 +1431,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
@@ -1480,6 +1490,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
@@ -1529,6 +1540,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
@@ -1572,6 +1584,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
@@ -1657,6 +1670,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
@@ -1717,6 +1731,7 @@ mod tests {
             set: vec![member],
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
@@ -1870,6 +1885,27 @@ mod tests {
         );
     }
 
+    /// hgl-ai#2598: a pushed branch of another task is no Ready for this one.
+    #[tokio::test]
+    #[cfg(feature = "integration-tests")]
+    async fn ready_refuses_a_pushed_branch_of_another_task() {
+        let f = fixture();
+        let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
+        f.git
+            .run(&f.seed, ["checkout", "--quiet", "-b", "q999-other"])
+            .unwrap();
+        commit(&f.git, &f.seed, "other.txt", "other\n", "other");
+        f.git
+            .run(&f.seed, ["push", "--quiet", "origin", "q999-other"])
+            .unwrap();
+        let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
+        assert!(
+            err.contains("q999-other") && err.contains("named for task"),
+            "{err}"
+        );
+        assert!(f.bus.sent().is_empty());
+    }
+
     /// hgl-ai#2598: one task tree, two PR branches. A Ready is checked against the
     /// branch the tree is on, not the registered one, and stale or unpushed heads on
     /// either branch are still refused.
@@ -1881,6 +1917,8 @@ mod tests {
         f.git
             .run(&f.seed, ["checkout", "--quiet", "-b", "q1-second"])
             .unwrap();
+        // A tag of the same name must not change which branch is read.
+        f.git.run(&f.seed, ["tag", "q1-second"]).unwrap();
         let second = commit(&f.git, &f.seed, "second.txt", "second\n", "second");
         // Unpushed: refused against the second branch, naming it.
         let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
@@ -1889,7 +1927,10 @@ mod tests {
             "{err}"
         );
         f.git
-            .run(&f.seed, ["push", "--quiet", "origin", "q1-second"])
+            .run(
+                &f.seed,
+                ["push", "--quiet", "origin", "refs/heads/q1-second"],
+            )
             .unwrap();
         let sent = ctx.send(&f.bus, ready_draft()).await.unwrap();
         assert_eq!(sent.note.head, Some(second.clone()));
@@ -1950,6 +1991,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            branch_prefix: String::new(),
             owner: "o".into(),
             repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
