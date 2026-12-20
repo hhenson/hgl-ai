@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
 use crate::gate::order::Preference;
-use crate::land::check::{Candidate, Candidates};
+use crate::land::check::{Candidate, Candidates, WAITING_TO_JOIN};
 
 mod manual;
 mod order;
@@ -181,7 +181,9 @@ pub(in crate::builds) async fn defer_ready(
 }
 
 /// H1 can precede the coordinator checkpoint. Ejected heads outside both
-/// projections still need standalone proof.
+/// projections still need standalone proof. The controller's order supplies
+/// membership (hgl-ai#2617), so an ordered PR waits for its stacked gate even
+/// before the projection catches up with an order edit.
 async fn projected_or_dropped(
     bus: &Bus,
     repo: &str,
@@ -189,11 +191,8 @@ async fn projected_or_dropped(
     head: &str,
     train: bool,
 ) -> Result<bool> {
-    if train
-        && Preference::for_gate(bus, repo, true)
-            .await?
-            .dropped(pr, head)
-    {
+    let preference = Preference::for_gate(bus, repo, train).await?;
+    if (train && preference.dropped(pr, head)) || preference.prs.contains(&pr) {
         return Ok(true);
     }
     let (saved, _) = load(bus, repo).await?;
@@ -505,13 +504,48 @@ impl Replacement<'_> {
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
             let trees = LandingTrees::for_repo(round.s, repo, forge.git_read_token());
+            // A first or lost snapshot has no main to compare.
+            let superseded_main = !old.main.is_empty() && old.main != next.main;
+            // A Ready the old projection reused by tree needs its tree even
+            // when the new main leaves its PR without a position (a conflict).
+            let recover: Vec<Position> = if superseded_main {
+                report
+                    .positions
+                    .iter()
+                    .chain(&old.positions)
+                    .chain(&old.live_positions)
+                    .cloned()
+                    .collect()
+            } else {
+                report.positions.clone()
+            };
             active
-                .recover_ready(&report.positions, round.candidates.checkout(repo), &trees)
+                .recover_ready(&recover, round.candidates.checkout(repo), &trees)
                 .await;
+            let mut stale = BTreeSet::new();
+            if superseded_main {
+                for pos in old.positions.iter().chain(&old.live_positions) {
+                    for name in old.names.iter().filter(|_| !pos.skip) {
+                        // The job may hold an earlier main's pair that the
+                        // projection reused by tree, never recording it.
+                        if let Some(platform) = verdict_platform(name)
+                            && let Some((pair, _)) = active.matching(
+                                &pos.want(repo, name, old.recipe),
+                                platform,
+                                &pos.tree,
+                            )
+                        {
+                            stale.insert(pair.to_owned());
+                        }
+                    }
+                }
+            }
             let mut refill = Refill {
                 active: &active,
                 missing: BTreeMap::new(),
                 readmitting: false,
+                superseded_main,
+                stale,
             };
             let mut evict = None;
             let limit = cached
@@ -655,6 +689,7 @@ impl Replacement<'_> {
                 || cleanup
                 || available
                 || refill.readmitting
+                || !refill.stale.is_empty()
                 || ((round.recorded || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;

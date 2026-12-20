@@ -1,5 +1,5 @@
-//! Manual gates borrow the coordinator's projection under its lease. Heads
-//! outside the active queue may ask for work independently on actual main.
+//! Manual gates borrow the coordinator's projection under its lease. Outside
+//! the active queue only an ejected head or a lone draft asks on actual main.
 use super::*;
 
 impl Report {
@@ -237,6 +237,31 @@ impl Replacement<'_> {
                     report.stopped = Some(format!("{repo} #{pr}: merge conflict on {main}"));
                     return Ok(report);
                 };
+                let ejected = saved
+                    .failed
+                    .get(pr)
+                    .is_some_and(|f| f.head == *head && !f.readmitted);
+                let why = if draft {
+                    "draft"
+                } else if ejected {
+                    "ejected after gate failure"
+                } else {
+                    reasons[pr]
+                };
+                // Landing cars gate only on their stacked base (hgl-ai#2617).
+                // Main alone serves readmission of an ejected head and a lone
+                // draft, which can never join the stack.
+                if !draft && !ejected {
+                    report.messages.push(format!(
+                        "#{pr} outside queue ({why}), not gated on main alone"
+                    ));
+                    report.stopped = Some(format!("#{pr} is not in the landing stack ({why})"));
+                    return Ok(if reasons[pr] == WAITING_TO_JOIN {
+                        report.wait_for_refresh()
+                    } else {
+                        report
+                    });
+                }
                 // A release cut is gated on the nightly's steps whatever the exemption.
                 let cut =
                     crate::gate::release::position_cut(bus, dir, repo, head, main, self.recipe)
@@ -254,13 +279,6 @@ impl Replacement<'_> {
                         && history::skips_paths(dir, main, head, &patterns).await?,
                     release: Some(cut),
                 });
-                let why = if draft {
-                    "draft"
-                } else if saved.failed.get(pr).is_some_and(|f| f.head == *head) {
-                    "ejected after gate failure"
-                } else {
-                    reasons[pr]
-                };
                 report.messages.push(format!(
                     "#{pr} outside queue ({why}), checking on main alone"
                 ));

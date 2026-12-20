@@ -6,8 +6,34 @@ use serde_json::{Value, json};
 
 #[path = "order.rs"]
 mod order;
+#[path = "stack.rs"]
+mod stack;
 
 impl Rig {
+    /// With `ahead` enabled a lone draft is the outsider a manual gate still
+    /// checks on main alone (hgl-ai#2617).
+    async fn ask_draft(&self, pr: u64) -> Report {
+        let fx = self.forge(&self.main);
+        fx.api.set(|r| r.pulls.get_mut(&pr).unwrap().draft = true);
+        self.poll(&mut Queue::default(), &fx, &pr.to_string())
+            .await
+            .unwrap()
+    }
+
+    /// Heads ejected at a gate failure: the outsiders a manual gate still
+    /// checks on main alone, for readmission (hgl-ai#2617).
+    async fn eject(&self, heads: &[(u64, &String)]) {
+        let failed: serde_json::Map<String, Value> = heads
+            .iter()
+            .map(|(pr, head)| (pr.to_string(), json!({"head": head, "ejected_at": 0})))
+            .collect();
+        self.r
+            .b
+            .state_put("coord.ahead.demo", &json!({ "failed": failed }).to_string())
+            .await
+            .unwrap();
+    }
+
     fn queue_forge(&self, landed: bool) -> Fixture {
         let fx = self.forge(&self.main);
         if landed {
@@ -1346,7 +1372,7 @@ async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
 }
 
 #[tokio::test]
-async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
+async fn an_ejected_pr_rejoins_behind_the_survivors_on_a_new_head() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -1361,73 +1387,36 @@ async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
     .await;
     t.reconcile(&mut coord, false).await.unwrap();
     let survivor = t.snapshot().await;
+    assert_eq!(survivor["targets"], json!([old["targets"][1]]));
+    // A new receipt at the failed head alone does not readmit it.
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
+    // A new head does (hgl-ai#2617), with no standalone pass. It is gated
+    // on its stacked base behind the survivor, not on main alone.
     let failed = t.r.head.clone();
     t.r.head = commit_on(&t.r.seed, "feature", &failed, "fix", "fixed");
     t.review(7, &t.r.head, Verdict::Clean).await;
-    t.pass(7, t.r.name, &t.r.head, &t.r.m1, &"a".repeat(40))
-        .await;
-    let recipe = t.r.rev().await;
-    let key = hgl_ai_proto::build::verdict_key("demo", 7, t.r.name, &t.r.head, &t.main, recipe);
-    let legacy = format!(
-        "{} {} pass 20261212-100000-aaa124 parked r{recipe}",
-        t.r.head, t.main
-    );
-    t.r.b.state_put(&key, &legacy).await.unwrap();
     t.reconcile(&mut coord, false).await.unwrap();
-    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
-    let tree = git(
-        &t.r.seed,
-        &["merge-tree", "--write-tree", &t.main, &t.r.head],
-    );
-    // A different pair can prove the same tree. It cannot prove the
-    // distinct tree after the surviving car.
-    t.pass(7, t.r.name, &failed, &t.r.m1, &tree).await;
-    t.reconcile(&mut Coordinator::default(), false)
-        .await
-        .unwrap();
     let joined = t.snapshot().await;
     assert_eq!(joined["positions"][0], survivor["positions"][0]);
     assert_eq!(joined["targets"][1]["expected"], t.r.head);
-    assert_ne!(joined["positions"][1]["tree"], tree);
-    assert_eq!(t.jobs().await.last().unwrap().issue, 7);
-    // A path-exempt fix can return without a standalone verdict.
-    t.finish(
-        t.jobs().await.last().unwrap(),
-        &joined["positions"][1]["tree"],
-        BuildStatus::Fail,
-    )
-    .await;
-    t.reconcile(&mut coord, false).await.unwrap();
-    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
-    // 298 additions plus a rename reach 300 changed paths. Admission
-    // must demand the same standalone build as the projected gate.
-    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths =
-        vec!["^notes".into(), r"^main\.txt$".into()];
-    let seed = &t.r.seed;
-    git(seed, &["checkout", "-qb", "at-limit", &t.main]);
-    git(seed, &["mv", "main.txt", "notes-renamed"]);
-    for i in 0..298 {
-        std::fs::write(seed.join(format!("notes-{i}")), "docs").unwrap();
-    }
-    git(seed, &["add", "-A"]);
-    git(seed, &["commit", "-qm", "docs and rename"]);
-    git(seed, &["push", "-q", "origin", "at-limit"]);
-    t.r.head = git(seed, &["rev-parse", "HEAD"]);
-    t.review(7, &t.r.head, Verdict::Clean).await;
-    let rules = t.s.gate_rules("demo");
-    assert!(
-        !crate::land::history::skips_paths(
-            seed.to_str().unwrap(),
-            &t.main,
-            &t.r.head,
-            &rules.verdicts_skip_paths
-        )
-        .await
-        .unwrap()
+    let alone = git(
+        &t.r.seed,
+        &["merge-tree", "--write-tree", &t.main, &t.r.head],
     );
+    assert_ne!(joined["positions"][1]["tree"], alone);
+    let job = t.jobs().await.last().unwrap().clone();
+    assert_eq!(job.issue, 7);
+    assert_eq!(job.train_base, [t.main.clone(), t.b.clone()]);
+    // Failing there ejects it again; the survivor keeps its place and job.
+    t.finish(&job, &joined["positions"][1]["tree"], BuildStatus::Fail)
+        .await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
 
+    // A path-exempt fix returns on its new head and skips its build.
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec!["^notes".into()];
     t.r.head = commit_on(&t.r.seed, "feature", &t.main, "notes", "docs");
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
@@ -1810,7 +1799,7 @@ async fn approved_front_survives_a_hold_restart_and_competing_manual_gates() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
     // A protected standalone pass already exists for the future front.
-    let front = t.ask("8").await.positions.remove(0);
+    let front = t.ask_draft(8).await.positions.remove(0);
     let protected = &t.jobs().await[0];
     t.finish(protected, &json!(front.tree), BuildStatus::Pass)
         .await;
@@ -1904,7 +1893,7 @@ async fn order_edit_cannot_cross_manual_publication_and_matching_tail_keeps_its_
         )
     };
     let pause = bus.pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
-    let mut manual = Box::pin(t.ask("7"));
+    let mut manual = Box::pin(t.ask_draft(7));
     tokio::select! {
         _ = pause.wait() => {}
         report = &mut manual => panic!("manual gate missed publication barrier: {report:?}"),
@@ -2042,6 +2031,8 @@ async fn a_marked_ready_does_not_join_a_manual_job_on_an_old_base() {
     let mut t = Rig::start(false).await;
     let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
     runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+    // Only an ejected outsider is gated on main alone (hgl-ai#2617).
+    t.eject(&[(9, &t.c)]).await;
     let original = t.ask("9").await;
     git(&t.r.seed, &["checkout", "main"]);
     git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
@@ -2066,6 +2057,7 @@ async fn manual_and_ready_share_jobs_across_lease_takeover_and_main_changes() {
     use super::super::at_ready::look_at_ready;
 
     let mut t = Rig::start(false).await;
+    t.eject(&[(7, &t.r.head), (8, &t.b), (9, &t.c)]).await;
     let report = t.ask("9").await;
     let job = &t.jobs().await[0];
     // An outsider's Ready job has neither a queue projection nor a checkout.
@@ -2362,7 +2354,7 @@ async fn a_pass_of_a_shared_dispatch_is_judged_for_a_release_cut_by_the_queue_an
     hgl_ai_build::store::recipe_put(bus, &recipe, None)
         .await
         .unwrap();
-    let report = t.ask("7").await;
+    let report = t.ask_draft(7).await;
     let pos = &report.positions[0];
     // The dispatch of the pair belongs to another pull request, whose reduced pass it reads.
     for key in bus.state_keys("gate.build.").await.unwrap() {
@@ -2373,7 +2365,7 @@ async fn a_pass_of_a_shared_dispatch_is_judged_for_a_release_cut_by_the_queue_an
     }
     t.pass(80, t.r.name, &pos.head, &pos.base, &pos.tree).await;
     // The queue's gate, which follows the active job, and the Ready ask on main.
-    let again = t.ask("7").await;
+    let again = t.ask_draft(7).await;
     assert!(
         matches!(&again.positions[0].states[0].1, VerdictState::NotRun(why) if why.contains("release cut")),
         "{:?}",
@@ -2480,7 +2472,7 @@ async fn manual_gate_reuses_then_replaces_an_expired_ready_build_for_a_lone_cand
 }
 
 #[tokio::test]
-async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
+async fn manual_gates_join_the_queue_and_refuse_outsiders_on_main_alone() {
     let t = Rig::start(false).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
@@ -2544,28 +2536,32 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
             assert!(matches!(&pos.states[0].1, VerdictState::Building(id) if id.contains(&job.id)));
         }
     }
+    // An outsider is never gated on main alone (hgl-ai#2617).
     let report = t.ask("7 9").await;
-    assert_eq!(report.stopped, None);
-    assert!(report.messages[1].contains("no clean receipt"));
-    assert_eq!(report.positions[1].base, t.main);
+    assert!(report.stopped.unwrap().contains("no clean receipt"));
+    assert!(report.messages[1].contains("not gated on main alone"));
+    assert!(report.positions.is_empty() && !report.awaiting_refill);
     let fx = t.queue_forge(false);
     fx.api.set(|r| r.set_labels(9, &["hold"]));
     let held = t.poll(&mut Queue::default(), &fx, "9").await.unwrap();
-    assert!(held.messages[1].contains("held"));
+    assert!(held.stopped.unwrap().contains("held"));
     t.review(9, &t.c, Verdict::Clean).await;
-    assert!(t.ask("9").await.messages[1].contains("waiting to join"));
-    let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 3);
-    assert!(jobs[2].train_base.is_empty() && !jobs[2].at_ready);
-    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    let waiting = t.ask("9").await;
+    assert!(waiting.messages[1].contains("waiting to join"));
+    assert!(waiting.awaiting_refill && waiting.positions.is_empty());
+    assert_eq!(t.jobs().await.len(), 2);
     assert_eq!(before, bus.state_last("gate.ahead.demo").await.unwrap().1);
-    for job in &jobs {
-        assert_eq!(t.run(job).await.status, BuildStatus::Queued);
-    }
+    // It joins the stack instead.
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
-    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::Queued);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].issue, 9);
+    assert_eq!(
+        jobs[2].train_base,
+        [&t.main, &t.r.head, &t.b].map(String::clone)
+    );
     t.r.stop().await;
 }
 

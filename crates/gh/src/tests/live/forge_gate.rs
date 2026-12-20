@@ -808,7 +808,11 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
     let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header.clone()).await;
     fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
-    fx.s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
+    let gate = fx.s.gates.entry("demo".into()).or_default();
+    gate.verdicts = vec![r.name.into()];
+    // The manual gate checks #9 alone on main: with `ahead` enabled an
+    // outsider is refused (hgl-ai#2617).
+    gate.ahead = false;
 
     // Commit `reviewed` changes `code.txt`; `gen_head` atop it changes only declared `gen.txt`.
     let reviewed = commit_on(&r.seed, "gen-pr", &r.m1, "code.txt", "v1\n");
