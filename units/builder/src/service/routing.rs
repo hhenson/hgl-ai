@@ -6,6 +6,12 @@ use crate::{
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
+enum Target<'a> {
+    Request(Option<&'a str>),
+    // An election is provisional until the owner commits the submission.
+    Claim(&'a str),
+}
+
 impl Worker {
     pub(super) fn check_identity(&self, h: &dyn Hub) -> Result<()> {
         ensure!(
@@ -55,7 +61,17 @@ impl Worker {
         sender: Option<&str>,
         destination: Option<&str>,
     ) -> Result<Option<String>> {
-        self.select_plan(h, b, sender, destination, None, None)
+        self.select_plan(h, b, sender, Target::Request(destination), None, None)
+            .await
+    }
+
+    pub(super) async fn recheck_claim(
+        &self,
+        h: &dyn Hub,
+        b: &Value,
+        owner: &str,
+    ) -> Result<Option<String>> {
+        self.select_plan(h, b, None, Target::Claim(owner), None, None)
             .await
     }
 
@@ -64,7 +80,7 @@ impl Worker {
         h: &dyn Hub,
         b: &Value,
         sender: Option<&str>,
-        destination: Option<&str>,
+        target: Target<'_>,
         without: Option<&str>,
         task: Option<u64>,
     ) -> Result<Option<String>> {
@@ -104,7 +120,7 @@ impl Worker {
         }
         let mut rows = self.inventory(h).await?;
         rows.retain(|r| {
-            destination.is_none_or(|host| r.label == host)
+            !matches!(target, Target::Request(Some(host)) if r.label != host)
                 && pin.as_ref().is_none_or(|p| *p == r.label)
                 && b["platform"]
                     .as_str()
@@ -116,7 +132,11 @@ impl Worker {
         if rows.is_empty() {
             return Ok(None);
         }
-        let (mut recipe, packages) = self.placement_data(h, b).await?;
+        let inventory::PlacementData {
+            mut recipe,
+            packages,
+            pending_omissions,
+        } = self.placement_data(h, b).await?;
         let trigger = request::trigger(b);
         let mut steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let generated_checks = b["repo"] == "hgl-ai";
@@ -142,6 +162,7 @@ impl Worker {
         }
         let mut plan = sdk::Plan {
             generated_checks,
+            pending_omissions,
             trigger,
             steps,
             measurement: b["measurement"] == true,
@@ -160,6 +181,13 @@ impl Worker {
             let saved = records(h).await?;
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
                 self.prefer_packages(b, &mut rows, &saved, &packages)?;
+            }
+            // Keep a still-eligible owner with the best package affinity.
+            // Load changes alone must not bounce an election between peers.
+            if let Target::Claim(owner) = target
+                && rows.iter().any(|r| r.label == owner)
+            {
+                return Ok(Some(owner.to_owned()));
             }
             for r in saved {
                 let Some(row) = rows.iter_mut().find(|row| r["host"] == row.label) else {
@@ -294,7 +322,14 @@ impl Worker {
                 .as_ref()
                 .and_then(|about| about.issue.or(about.pr));
             return self
-                .select_plan(h, &m.body, Some(&m.env.sender), None, None, task)
+                .select_plan(
+                    h,
+                    &m.body,
+                    Some(&m.env.sender),
+                    Target::Request(None),
+                    None,
+                    task,
+                )
                 .await;
         }
         Ok(Some(saved_host(h, id, true).await?))
@@ -309,7 +344,14 @@ impl Worker {
         if let Some(here) = h.host() {
             self.refresh_inputs(h, asked_body(asked)).await?;
             let selected = self
-                .select_plan(h, asked_body(asked), None, Some(here), without, None)
+                .select_plan(
+                    h,
+                    asked_body(asked),
+                    None,
+                    Target::Request(Some(here)),
+                    without,
+                    None,
+                )
                 .await?;
             ensure!(selected.is_some(), "builder no longer eligible");
         }

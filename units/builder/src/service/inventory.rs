@@ -3,6 +3,12 @@
 use super::*;
 use std::fs;
 
+pub(super) struct PlacementData {
+    pub recipe: Option<crate::Recipe>,
+    pub packages: Value,
+    pub pending_omissions: bool,
+}
+
 fn name(head: &str, unit: &str) -> String {
     format!("doc.builder.placement.{head}.{unit}")
 }
@@ -43,7 +49,7 @@ impl Worker {
     // Admission and preparation can repair a stale directory report.
     // The shared placement hook itself must stay read-only.
     pub(super) async fn refresh_inputs(&self, h: &dyn Hub, b: &Value) -> Result<()> {
-        if h.host().is_some() && b["unit"] == "release" {
+        if h.host().is_some() && (b["unit"] == "release" || b["purpose"] == "artifact") {
             for row in records(h).await? {
                 if row["host"] == self.lane.cfg.host
                     && row["repo"] == b["repo"]
@@ -131,11 +137,7 @@ impl Worker {
         Ok(text.as_deref().map(crate::Recipe::parse).transpose()?)
     }
 
-    pub(super) async fn placement_data(
-        &self,
-        h: &dyn Hub,
-        b: &Value,
-    ) -> Result<(Option<crate::Recipe>, Value)> {
+    pub(super) async fn placement_data(&self, h: &dyn Hub, b: &Value) -> Result<PlacementData> {
         let unit = field(b, "unit")?;
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let repo = field(b, "repo")?;
@@ -182,24 +184,28 @@ impl Worker {
             packages = versions;
         }
 
+        let mut pending_omissions = false;
         if let Some(r) = &mut recipe {
             ensure!(
                 r.unit.as_deref() == Some(unit) && r.repo == repo,
                 "wrong placement recipe"
             );
-            // The lane requires the same approval on main and the
-            // candidate. An unavailable second copy cannot confirm one.
+            // The lane requires the same approval on main and the candidate.
+            // A missing copy leaves the decision to checkout. A known
+            // disagreement makes the step mandatory here too.
             if check_omissions && !matches!(purpose, "artifact" | "release") {
                 let other = match purpose {
                     "iterate" | "custom" => main()?,
                     "gate" if merged.is_some() => merged,
                     _ => self.exact_recipe(h, repo, unit, head).await?,
                 };
-                r.left_out.retain(|o| {
-                    other.as_ref().is_some_and(|other| {
+                if let Some(other) = other {
+                    r.left_out.retain(|o| {
                         other.unit == r.unit && other.repo == r.repo && other.left_out.contains(o)
-                    })
-                });
+                    });
+                } else {
+                    pending_omissions = true;
+                }
             }
         }
         if (unit == "release" || purpose == "artifact") && !base.is_some_and(|base| base != head) {
@@ -228,6 +234,10 @@ impl Worker {
                 .await??;
             }
         }
-        Ok((recipe, packages))
+        Ok(PlacementData {
+            recipe,
+            packages,
+            pending_omissions,
+        })
     }
 }

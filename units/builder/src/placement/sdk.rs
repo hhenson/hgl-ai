@@ -16,6 +16,8 @@ pub struct Plan {
     pub without: Option<String>,
     /// The lane prepends these SDK-free checks to an applicable unit plan.
     pub generated_checks: bool,
+    /// Only one recipe was available to check omission approvals.
+    pub pending_omissions: bool,
 }
 pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
     b.provisions.contains("hgraph-sdks")
@@ -46,16 +48,23 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     };
     let steps: Vec<_> = steps
         .into_iter()
-        .filter(|s| {
-            s.on_arch(job.arch.as_deref())
-                && job.without.as_ref() != Some(&s.name)
-                && !crate::lane::omitted(&recipe.left_out, s, platform, job.arch.as_deref())
-        })
+        .filter(|s| s.on_arch(job.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
         .collect();
     let trigger = job.trigger.clone();
     let keys =
         |trigger: &crate::client::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
-            crate::client::selection::plan_by(steps.clone(), trigger, |_| paths)
+            // The upper bound includes steps whose omission still needs
+            // confirmation. Prefer their SDKs without requiring them.
+            let include_pending = job.pending_omissions && paths == StepSelection::Matched;
+            let selected = steps
+                .iter()
+                .copied()
+                .filter(|s| {
+                    include_pending
+                        || !crate::lane::omitted(&recipe.left_out, s, platform, job.arch.as_deref())
+                })
+                .collect();
+            crate::client::selection::plan_by(selected, trigger, |_| paths)
                 .into_iter()
                 .filter(|(_, plan)| !plan.is_skipped())
                 .flat_map(|(step, _)| step.needs())
@@ -67,12 +76,12 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
         };
     let mut hard = keys(&trigger, StepSelection::Unrelated);
     let mut maybe = keys(&trigger, StepSelection::Matched);
-    // A pull request that changes a release path runs the nightly's steps (hgl-ai#2441),
-    // which the sender cannot tell: either plan may run, so only what both need is hard.
+    // Only a PR with a comparison base can switch to the nightly on a
+    // release path change (hgl-ai#2441). See selection::plan_release.
     if recipe.release.is_some()
         && matches!(
             trigger,
-            crate::client::selection::Trigger::PullRequest { .. }
+            crate::client::selection::Trigger::PullRequest { base: Some(_), .. }
         )
     {
         let nightly = crate::client::selection::Trigger::Nightly;

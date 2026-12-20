@@ -128,13 +128,24 @@ impl Worker {
                 }
                 return Ok(());
             }
-            if claim.value["unsupported"] == true
+            // A peer may have elected us from stale directory reports.
+            // Recheck even if a concurrent worker already repaired them.
+            if owner == here {
+                self.refresh_inputs(h.as_ref(), body).await?;
+            }
+            let unplaced = claim.value["unsupported"] == true;
+            if owner == here
+                || unplaced
                 || self
                     .select(h.as_ref(), body, None, Some(owner))
                     .await?
                     .is_none()
             {
-                let selected = self.select(h.as_ref(), body, None, None).await?;
+                let selected = if unplaced {
+                    self.select(h.as_ref(), body, None, None).await?
+                } else {
+                    self.recheck_claim(h.as_ref(), body, owner).await?
+                };
                 let next = selected.as_ref().unwrap_or(here);
                 if next != owner || claim.value["unsupported"] != selected.is_none() {
                     claim.value["host"] = next.clone().into();

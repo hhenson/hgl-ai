@@ -131,6 +131,15 @@ async fn only_confirmed_omissions_drop_the_sdk_and_path_filters_do_not() {
     h.doc_create(&key(SECOND), busy).await.unwrap();
     let b = ready(FIRST).body;
     let needs = format!("{RECIPE}paths=['src/**']\nneeds=['sdk:compiler']\n");
+    let release = format!(
+        "{needs}on=['pull-request']\n[[step]]\nname='full'\non=['nightly']\nrun='true'\n\
+         [release]\npaths=['docs']\nsteps=['full']\n"
+    );
+    fs::write(dir.join("demo"), release).unwrap();
+    assert_eq!(
+        worker.select(h, &b, None, None).await.unwrap().as_deref(),
+        Some(MAC)
+    );
     fs::write(dir.join("demo"), &needs).unwrap();
     assert_eq!(
         worker.select(h, &b, None, None).await.unwrap().as_deref(),
@@ -152,6 +161,44 @@ async fn only_confirmed_omissions_drop_the_sdk_and_path_filters_do_not() {
             Some(LINUX)
         );
     }
+}
+
+fn target_recipes() -> (String, String) {
+    let needs = format!("{RECIPE}target='binary'\nneeds=['sdk:compiler']\n");
+    let approved = format!(
+        "{needs}[[left_out]]\nwhat='target'\ntarget='binary'\nplatform='linux'\n\
+         arch='x86_64'\nby='owner'\nwhy='unavailable'\non='2026-12-01'\n"
+    );
+    (needs, approved)
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_defers_an_unconfirmed_omission_but_rejects_a_known_mismatch() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let worker = &site.worker;
+    let h = site.h.as_ref();
+    let dir = worker.lane.cfg.root.join("placement");
+    let (needs, approved) = target_recipes();
+    fs::write(dir.join("demo"), approved).unwrap();
+    let mut ask = gate();
+    ask.body = ready(FIRST).body;
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+    worker.request(site.h.clone(), &ask).await.unwrap();
+    assert_eq!(get(h, FIRST).await.unwrap().value["status"], "queued");
+    let exact = dir.join("a".repeat(40));
+    fs::create_dir(&exact).unwrap();
+    fs::write(exact.join("demo"), needs).unwrap();
+    ask.body = ready(SECOND).body;
+    assert!(worker.route(h, &ask).await.unwrap().is_none());
+    worker.request(site.h.clone(), &ask).await.unwrap();
+    assert_eq!(
+        get(h, SECOND).await.unwrap().value["not_run_cause"],
+        "no-builder"
+    );
+    worker.quiesce();
+    worker.drained().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -203,6 +250,40 @@ mod git_cases {
     use super::*;
     use crate::integration::git;
 
+    #[tokio::test]
+    async fn ready_checks_the_pending_omission_against_the_actual_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        let (needs, approved) = target_recipes();
+        let recipe = repo.join("units/demo/recipe.toml");
+        fs::write(&recipe, &approved).unwrap();
+        git(repo, &["commit", "-am", "approve the omission"]);
+        git(repo, &["checkout", "-b", "topic"]);
+        for confirmed in [true, false] {
+            if !confirmed {
+                fs::write(&recipe, &needs).unwrap();
+            }
+            git(repo, &["commit", "--allow-empty", "-am", "candidate"]);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            site.checkout(repo, true);
+            let worker = &site.worker;
+            fs::write(worker.lane.cfg.root.join("placement/demo"), &approved).unwrap();
+            let h = site.h.as_ref();
+            let mut ask = gate();
+            ask.body = ready(FIRST).body;
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head);
+            assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+            let row = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
+            let job = worker.prepare(h, &row).await.unwrap();
+            assert_eq!(job.opts.left_out.contains("lint"), confirmed);
+            worker.free(&job.tree_key, FIRST).await.unwrap();
+        }
+    }
+
     fn release(repo: &Path, units: &str) {
         let dir = repo.join("units/release");
         fs::create_dir_all(&dir).unwrap();
@@ -226,12 +307,19 @@ mod git_cases {
         let mut cfg = site.worker.lane.cfg.clone();
         cfg.placement_sources
             .insert("demo".into(), repo.to_str().unwrap().into());
-        let peer = cfg.peers.get_mut(MAC).unwrap();
+        let peer = cfg.peers.values_mut().next().unwrap();
         peer.platform = Platform::Linux;
         peer.arch = "x86_64".into();
         let mut lane = Lane::for_shell(cfg).await.unwrap();
         lane.arch = "x86_64".into();
-        lane.exec = site.worker.lane.exec.clone();
+        lane.exec = Arc::new(
+            Local::new(
+                lane.cfg.root.clone(),
+                Default::default(),
+                Default::default(),
+            )
+            .on_platform(Platform::Linux),
+        );
         Worker::new(lane)
     }
 
@@ -291,10 +379,7 @@ mod git_cases {
         worker.free(&job.tree_key, id).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn pre_activation_placement_keeps_the_new_package_with_its_unchanged_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
+    fn new_package(repo: &Path) -> (String, String) {
         let version = execution::origin(repo);
         fs::create_dir_all(repo.join("units/next")).unwrap();
         fs::write(
@@ -304,6 +389,14 @@ mod git_cases {
         .unwrap();
         release(repo, "'demo','next','release'");
         let head = git(repo, &["rev-parse", "HEAD"]);
+        (version, head)
+    }
+
+    #[tokio::test]
+    async fn pre_activation_placement_keeps_the_new_package_with_its_unchanged_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let (version, head) = new_package(repo);
         let (memory, _) = fleet();
         let a = Site::new(&memory, LINUX).await;
         let b = Site::new(&memory, MAC).await;
@@ -335,5 +428,61 @@ mod git_cases {
                 Some(MAC)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn peer_first_landing_moves_before_submission_when_the_owner_lost_an_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let (version, head) = new_package(repo);
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let owner = with_source(&a, repo).await;
+        let peer = with_source(&b, repo).await;
+        let h = a.h.as_ref();
+        for (worker, site, id) in [(&owner, &a, FIRST), (&peer, &b, SECOND)] {
+            let mut input = record(id, "pass");
+            input["purpose"] = "artifact".into();
+            input["version"] = version.clone().into();
+            input["host"] = worker.lane.cfg.host.clone().into();
+            fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(id)).unwrap();
+            site.h.doc_create(&key(id), input).await.unwrap();
+            worker.refresh_presence(site.h.as_ref(), id).await.unwrap();
+        }
+        fs::remove_dir(owner.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+        let mut busy = record(THIRD, "running");
+        busy["host"] = MAC.into();
+        b.h.doc_create(&key(THIRD), busy).await.unwrap();
+        let mut event = landed(&head);
+        event.body["units"] = json!([{"unit":"next","platforms":["linux-x86_64"]}]);
+        let id = next_id(&event, "next-linux-x86_64");
+        let name = format!("doc.builder.artifact-owner.{id}");
+        peer.handle(b.h.clone(), &event).await.unwrap();
+        assert_eq!(
+            h.doc_get(&name).await.unwrap().unwrap().value["host"],
+            LINUX
+        );
+        assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], true);
+        owner.handle(a.h.clone(), &event).await.unwrap();
+        assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);
+        let claim = h.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(claim["host"], MAC);
+        assert!(claim["submission"].is_null());
+        assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+        b.control("draining").await;
+        peer.resume_artifacts(b.h.clone(), false).await.unwrap();
+        owner.handle(a.h.clone(), &event).await.unwrap();
+        assert_eq!(get(h, &id).await.unwrap().value["host"], MAC);
+        assert_eq!(
+            memory
+                .writes()
+                .iter()
+                .filter(|w| w.name == key(&id))
+                .count(),
+            1
+        );
+        peer.quiesce();
+        peer.drained().await;
     }
 }

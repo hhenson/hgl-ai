@@ -303,10 +303,14 @@ fn a_release_declaration_makes_only_what_both_plans_need_hard_for_a_pull_request
     let needs = sdk_needs(&plain, Platform::Linux, &j);
     assert_eq!(needs.hard, keys(&["common", "pr-sdk"]));
     assert!(needs.soft.is_empty());
-    // The cut runs the nightly instead: the PR-only SDK is no hard need, the nightly's
-    // is a soft one, and a lane with what both need can serve.
     let release =
         Recipe::parse(&text("[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n")).unwrap();
+    assert_eq!(sdk_needs(&release, Platform::Linux, &j), needs);
+    // With a base the cut can run the nightly instead.
+    j.trigger = Trigger::PullRequest {
+        base: Some("a".repeat(40)),
+        full: false,
+    };
     let needs = sdk_needs(&release, Platform::Linux, &j);
     assert_eq!(needs.hard, keys(&["common"]));
     assert_eq!(needs.soft, keys(&["nightly-sdk", "pr-sdk"]));
