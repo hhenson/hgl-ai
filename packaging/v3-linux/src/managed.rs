@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -161,22 +161,45 @@ impl Managed {
         Ok(())
     }
 
-    pub fn store_bytes(&self, root: &Path) -> Result<u64> {
+    pub fn check_store(&self, root: &Path) -> Result<()> {
         let parent = self.dir(root)?;
         let dir = match openat(&parent, "store", DIRECTORY, Mode::empty()) {
             Ok(fd) => File::from(fd),
-            Err(Errno::NOENT) => return Ok(0),
+            Err(Errno::NOENT) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
         self.check(&root.join("store"), &dir)?;
-        tree_bytes(&dir, self.uid, parent.metadata()?.dev(), 0)
+        check_tree(&dir, self.uid, parent.metadata()?.dev(), Path::new(""))
     }
 }
 
-fn tree_bytes(dir: &File, uid: u32, device: u64, depth: u32) -> Result<u64> {
+// JetStream creates missing directories. A regular file in their place
+// passes nats-server -t but prevents startup or stream recovery.
+fn requires_directory(path: &Path) -> bool {
+    for dir in ["jetstream", "jetstream/HUB", "jetstream/HUB/streams"] {
+        if path == Path::new(dir) {
+            return true;
+        }
+    }
+    let Ok(stream) = path.strip_prefix("jetstream/HUB/streams") else {
+        return false;
+    };
+    let mut parts = stream.iter().skip(1);
+    match parts.next() {
+        None => true,
+        Some(name) if name == "msgs" => parts.next().is_none(),
+        Some(name) if name == "obs" => parts.count() <= 1,
+        _ => false,
+    }
+}
+
+fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path) -> Result<()> {
     let m = dir.metadata()?;
     ensure!(
-        depth < 64 && m.uid() == uid && m.dev() == device && m.mode() & 0o722 == 0o700,
+        relative.components().count() < 64
+            && m.uid() == uid
+            && m.dev() == device
+            && m.mode() & 0o722 == 0o700,
         "unsafe store directory"
     );
     accessat(
@@ -186,7 +209,6 @@ fn tree_bytes(dir: &File, uid: u32, device: u64, depth: u32) -> Result<u64> {
         AtFlags::EACCESS,
     )?;
     let device_id = rustix::fs::fstat(dir)?.st_dev;
-    let mut total = 0;
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -198,16 +220,20 @@ fn tree_bytes(dir: &File, uid: u32, device: u64, depth: u32) -> Result<u64> {
             stat.st_uid == uid && stat.st_dev == device_id && stat.st_mode & 0o022 == 0,
             "foreign store entry"
         );
+        let path = relative.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-                total += tree_bytes(&child, uid, device, depth + 1)?;
+                check_tree(&child, uid, device, &path)?;
             }
             FileType::RegularFile if stat.st_nlink == 1 => {
-                total += u64::try_from(stat.st_blocks)? * 512
+                ensure!(
+                    !requires_directory(&path),
+                    "file in place of JetStream directory"
+                );
             }
             _ => anyhow::bail!("redirected or special store entry"),
         }
     }
-    Ok(total)
+    Ok(())
 }

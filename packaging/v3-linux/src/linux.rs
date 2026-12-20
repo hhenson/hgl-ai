@@ -160,18 +160,18 @@ impl crate::plan::Manager for Host<'_> {
     fn health(&self, paths: &Paths) -> Result<()> {
         health(self.profile, paths)
     }
-    fn capacity(&self, paths: &Paths, used_memory: u64) -> Result<()> {
+    fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()> {
         resources(
             self.profile,
             &fs::read_to_string("/proc/meminfo")?,
             &output("df", &["-Pk", paths.root.to_str().unwrap()])?,
             used_memory,
-            paths.managed.store_bytes(&paths.root)?,
+            used_disk,
         )
     }
 
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
-        paths.managed.store_bytes(&paths.root)?;
+        paths.managed.check_store(&paths.root)?;
         let mut pid = None;
         for role in crate::plan::services() {
             let path = paths.unit(role);

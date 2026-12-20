@@ -191,10 +191,17 @@ impl Plan {
         let journal = managed.read(&root.join("generation"))?;
         if let Some(conf) = &old {
             let disk = hub::checked_name(conf)?;
+            let names = journal
+                .as_deref()
+                .context("missing generation")?
+                .lines()
+                .collect::<Vec<_>>();
             ensure!(
-                journal
-                    .as_deref()
-                    .is_some_and(|j| j.lines().any(|name| name == disk)),
+                match names.as_slice() {
+                    [only] => *only == disk,
+                    [previous, next] | [_, previous, next] => *previous == disk || *next == disk,
+                    _ => false,
+                },
                 "untracked disk generation"
             );
             ensure!(
@@ -222,7 +229,7 @@ impl Plan {
             if old.is_none() {
                 ensure!(fs::read_dir(&store)?.next().is_none(), "unmanaged store");
             }
-            managed.store_bytes(root)?;
+            managed.check_store(root)?;
         }
         if regular(&root.join("nats.pid"), p.uid)? {
             ensure!(old.is_some(), "unknown PID file");
@@ -357,13 +364,27 @@ impl Plan {
         let disk = hub::checked_name(self.old.as_deref().context("running without config")?)?;
         let journal = self.journal.as_deref().context("untracked instance")?;
         ensure!(
-            running == disk || (!self.config_changed && journal == format!("{running}\n{disk}")),
+            running == disk || journal.lines().next() == Some(running),
             "unknown running generation"
         );
         Ok(())
     }
 
-    fn install(&self, paths: &Paths, server: &Path) -> Result<()> {
+    // When replacing an unactivated candidate, the running generation can
+    // differ from both sides of the rename. Keep all three until activation.
+    fn intent(&self, running: Option<&str>) -> Result<String> {
+        let next = hub::checked_name(&self.conf)?;
+        let Some(old) = &self.old else {
+            return Ok(next);
+        };
+        let disk = hub::checked_name(old)?;
+        Ok(match running {
+            Some(live) if live != disk => format!("{live}\n{disk}\n{next}"),
+            _ => format!("{disk}\n{next}"),
+        })
+    }
+
+    fn install(&self, paths: &Paths, server: &Path, running: Option<&str>) -> Result<()> {
         let root = &paths.root;
         let managed = &paths.managed;
         // An interruption before the first commit must leave an empty root.
@@ -406,11 +427,7 @@ impl Plan {
             }
         }
         if self.config_changed {
-            let name = hub::checked_name(&self.conf)?;
-            let intent = match &self.old {
-                Some(conf) => format!("{}\n{name}", hub::checked_name(conf)?),
-                None => name,
-            };
+            let intent = self.intent(running)?;
             managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
             managed.write(&root.join("nats.conf"), &self.conf, self.old.as_deref())?;
         }
@@ -424,7 +441,7 @@ pub trait Manager {
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>>;
     fn control(&self, args: &[&str]) -> Result<String>;
     fn url(&self) -> String;
-    fn capacity(&self, paths: &Paths, used_memory: u64) -> Result<()>;
+    fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
     fn health(&self, paths: &Paths) -> Result<()>;
 }
 
@@ -436,16 +453,19 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     let plan = Plan::build(p, &paths, host.server(), &layout)?;
     let pid = host.inspect(&paths, false)?;
     let name = hub::checked_name(&plan.conf)?;
-    let (before, memory) = if pid.is_some() {
+    // Only authenticated JetStream usage counts toward the ceiling. When
+    // stopped, require space for the entire budget even on an existing store.
+    let (before, memory, storage) = if pid.is_some() {
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
-        (Some(running), js.query_account().await?.memory)
+        let usage = js.query_account().await?;
+        (Some(running), usage.memory, usage.storage)
     } else {
-        (None, 0)
+        (None, 0, 0)
     };
     let current = before.as_ref() == Some(&name);
     if mode != Mode::Verify {
-        host.capacity(&paths, memory)?;
+        host.capacity(&paths, memory, storage)?;
     }
     println!(
         "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
@@ -459,7 +479,7 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     match mode {
         Mode::Prepare => return Ok(()),
         Mode::Apply => {
-            plan.install(&paths, host.server())?;
+            plan.install(&paths, host.server(), before.as_deref())?;
             host.control(&["daemon-reload"])?;
             ensure!(
                 host.inspect(&paths, true)? == pid,
@@ -467,9 +487,9 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
             );
             host.control(&["enable", SERVICE])?;
             if !current {
-                if let Some(before) = before {
+                if let Some(before) = &before {
                     let (running, _) = plan.keys.admin(&host.url()).await?;
-                    ensure!(running == before, "running generation changed");
+                    ensure!(&running == before, "running generation changed");
                 }
                 ensure!(
                     host.inspect(&paths, true)? == pid,
@@ -491,19 +511,26 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     host.health(&paths)?;
     let (running, js) = plan.keys.admin(&host.url()).await?;
     ensure!(running == name, "wrong server generation");
+    ensure!(
+        paths.managed.read(&paths.root.join("nats.conf"))?.as_ref() == Some(&plan.conf),
+        "configuration changed during activation"
+    );
     let journal = paths.root.join("generation");
     let recorded = paths
         .managed
         .read(&journal)?
         .context("lost generation record")?;
     if recorded != name {
-        ensure!(
-            mode == Mode::Apply && recorded.lines().last() == Some(&name),
-            "pending activation"
-        );
+        ensure!(mode == Mode::Apply, "pending activation");
+        let expected = if plan.config_changed {
+            plan.intent(before.as_deref())?
+        } else {
+            plan.journal.context("missing generation")?
+        };
+        ensure!(recorded == expected, "generation changed during activation");
         paths.managed.write(&journal, &name, Some(&recorded))?;
     }
-    paths.managed.store_bytes(&paths.root)?;
+    paths.managed.check_store(&paths.root)?;
     hub::provision(&js, &layout, mode == Mode::Apply).await?;
     plan.keys.access(&host.url(), &layout).await
 }

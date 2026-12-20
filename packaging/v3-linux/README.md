@@ -25,8 +25,9 @@ service user. Use a trusted operator-owned directory and binary with no
 other writers. Check the staged digest against the reviewed build. The
 target needs systemd, loginctl, getent, ss, df, `/usr/bin/curl` and a root-owned
 `nats-server` in the system or local bin directory (tested with 2.15.3).
-The existing user home must contain these user-owned directories without
-symlinks or group/other write access.
+All ancestors of the service home must be root-owned directories.
+The login must own its home and these existing directories. None of these
+paths may include symlinks or allow group or other writes.
 
 - `.config/systemd/user`
 - `.local/share/hgl-v3/nats` (empty at first install, same filesystem as its parent)
@@ -101,11 +102,12 @@ All paths below are relative to the service home.
   sessions and role grants as the service user. Never grant seats, builds
   or tests the shared parent, bridge state or NATS tree. Start at N=1 and
   stagger author and reviewer after checking aggregate headroom.
-- After interruption rerun the same invocation. The private `generation`
-  file records the old and pending server names through restart. Only
-  remaining storage and memory capacity are charged on reapply.
-  Restore missing issued keys
-  from private backup. Investigate collisions without deleting the store.
+- After interruption, retry, revise or revert the candidate limits.
+  The private `generation` file tracks the running server and both sides
+  of a pending config rename. Preflight credits only authenticated JetStream
+  usage. With the server stopped it requires the full budget free.
+  Restore missing issued keys from private backup. Investigate collisions
+  without deleting the store.
   To back out, run `systemctl --user disable --now hgl-v3-nats.service` in
   the same service user manager. Keep its files.
 - **Read isolation is pending #2479.** The kit grants reads of all events,

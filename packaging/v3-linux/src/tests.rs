@@ -53,7 +53,7 @@ async fn isolated_jetstream() -> Result<()> {
         Layout::read(Path::new("../../contracts")).map_err(anyhow::Error::msg)?
     );
     let plan = Plan::build(&p, &paths, &server, &layout)?;
-    plan.install(&paths, &server)?;
+    plan.install(&paths, &server, None)?;
     let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
     assert!(
         conf.contains("max_memory_store: 134217728") && conf.contains("max_file_store: 268435456")
@@ -127,7 +127,7 @@ fn interruption_collision_and_validation() -> Result<()> {
     let plan = || Plan::build(&p, &paths, &server, &layout);
     let mut first = plan()?;
     first.conf.push_str("unknown_field: true\n");
-    assert!(first.install(&paths, &server).is_err());
+    assert!(first.install(&paths, &server, None).is_err());
     assert_eq!(fs::read_dir(&paths.root)?.count(), 0);
     symlink(&v2, paths.root.join("store"))?;
     assert!(plan().is_err());
@@ -145,7 +145,7 @@ fn interruption_collision_and_validation() -> Result<()> {
     let retry = plan()?;
     assert_eq!(retry.keys.admin, first.keys.admin);
     assert!(!retry.files.iter().any(|(file, _)| file == key));
-    retry.install(&paths, &server)?;
+    retry.install(&paths, &server, None)?;
     assert!(fs::read_to_string(key)? == *data);
     assert_eq!(fs::read_to_string(v2.join("keep"))?, "unchanged");
     assert_eq!(fs::read_dir(&v2)?.count(), 1);
@@ -161,7 +161,7 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
     let (_dir, p, paths, server) = setup()?;
     let mut layout = hub::contracts()?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
-    first.install(&paths, &server)?;
+    first.install(&paths, &server, None)?;
     let builder = paths.root.join("credentials/builder.cred");
     let original = fs::read(&builder)?;
     layout.requests.retain(|r| r.name != "req.builder.run");
@@ -181,7 +181,7 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
         hub::checked_name(&first.conf)?,
         hub::checked_name(&next.conf)?
     );
-    next.install(&paths, &server)?;
+    next.install(&paths, &server, None)?;
     assert!(fs::read(&builder)? == original);
     assert!(!Plan::build(&p, &paths, &server, &layout)?.config_changed);
     fs::write(&builder, Credential::generate("builder")?.render())?;
@@ -197,7 +197,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     let base = paths.root.parent().unwrap();
     assert!(!base.join("bin/bridge").exists());
     assert_eq!(plan.dirs.len(), 10);
-    plan.install(&paths, &server)?;
+    plan.install(&paths, &server, None)?;
     for dir in &plan.dirs {
         assert_eq!(dir.metadata()?.mode() & 0o777, 0o700);
         assert!(!paths.root.starts_with(dir) && !dir.starts_with(&paths.root));
@@ -308,16 +308,16 @@ fn checked_paths_and_new_files_are_not_replaceable() -> Result<()> {
     let first = plan()?;
     let unit = paths.unit(HUB);
     write(&unit, "collision")?;
-    assert!(first.install(&paths, &server).is_err());
+    assert!(first.install(&paths, &server, None).is_err());
     assert_eq!(fs::read_to_string(&unit)?, "collision");
     fs::remove_file(&unit)?;
     let retry = plan()?;
     fs::rename(&paths.units, dir.path().join("before"))?;
     DirBuilder::new().mode(0o700).create(&paths.units)?;
-    assert!(retry.install(&paths, &server).is_err());
+    assert!(retry.install(&paths, &server, None).is_err());
     assert!(!unit.exists());
     let fresh = Paths::open(&p)?;
-    Plan::build(&p, &fresh, &server, &layout)?.install(&fresh, &server)?;
+    Plan::build(&p, &fresh, &server, &layout)?.install(&fresh, &server, None)?;
     let foreign = dir.path().join("other");
     fs::create_dir(&foreign)?;
     fs::write(foreign.join("keep"), "untouched")?;
@@ -333,6 +333,33 @@ fn checked_paths_and_new_files_are_not_replaceable() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn store_files_cannot_replace_jetstream_directories() -> Result<()> {
+    let (_dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    Plan::build(&p, &paths, &server, &layout)?.install(&paths, &server, None)?;
+    for relative in [
+        "jetstream",
+        "jetstream/HUB",
+        "jetstream/HUB/streams",
+        "jetstream/HUB/streams/EVT",
+        "jetstream/HUB/streams/EVT/msgs",
+        "jetstream/HUB/streams/EVT/obs",
+    ] {
+        let path = paths.root.join("store").join(relative);
+        write(&path, "preserve")?;
+        let error = Plan::build(&p, &paths, &server, &layout)
+            .err()
+            .context("accepted file collision")?;
+        assert_eq!(error.to_string(), "file in place of JetStream directory");
+        assert_eq!(fs::read_to_string(&path)?, "preserve");
+        fs::remove_file(&path)?;
+        DirBuilder::new().mode(0o700).create(&path)?;
+    }
+    Plan::build(&p, &paths, &server, &layout)?;
+    Ok(())
+}
+
 struct FixtureManager {
     dir: PathBuf,
     server: PathBuf,
@@ -341,9 +368,23 @@ struct FixtureManager {
     starts: std::cell::Cell<usize>,
     interrupt: std::cell::Cell<bool>,
     enabled: std::cell::Cell<bool>,
+    credit: std::cell::Cell<u64>,
 }
 
 impl FixtureManager {
+    fn new(dir: &OwnedDir, server: PathBuf, p: &Profile) -> Self {
+        Self {
+            dir: dir.path().into(),
+            server,
+            profile: p.clone(),
+            hub: Default::default(),
+            starts: Default::default(),
+            interrupt: Default::default(),
+            enabled: Default::default(),
+            credit: Default::default(),
+        }
+    }
+
     fn launch(&self, conf: &str) {
         if let Some(mut old) = self.hub.take() {
             old.stop_graceful();
@@ -381,8 +422,9 @@ impl Manager for FixtureManager {
         }
         Ok(self.hub.borrow().as_ref().map(|h| h.pid()))
     }
-    fn capacity(&self, paths: &Paths, _: u64) -> Result<()> {
-        paths.managed.store_bytes(&paths.root)?;
+    fn capacity(&self, paths: &Paths, _: u64, storage: u64) -> Result<()> {
+        paths.managed.check_store(&paths.root)?;
+        self.credit.set(storage);
         Ok(())
     }
     fn control(&self, args: &[&str]) -> Result<String> {
@@ -403,15 +445,7 @@ impl Manager for FixtureManager {
 #[tokio::test]
 async fn manager_recovers_after_config_rename_and_rejects_unrelated_generation() -> Result<()> {
     let (dir, mut p, paths, server) = setup()?;
-    let mut manager = FixtureManager {
-        dir: dir.path().into(),
-        server,
-        profile: p.clone(),
-        hub: Default::default(),
-        starts: Default::default(),
-        interrupt: Default::default(),
-        enabled: Default::default(),
-    };
+    let mut manager = FixtureManager::new(&dir, server, &p);
     run(&p, &manager, Mode::Prepare).await?;
     assert_eq!(fs::read_dir(&paths.root)?.count(), 0);
     run(&p, &manager, Mode::Apply).await?;
@@ -460,6 +494,106 @@ async fn manager_recovers_after_config_rename_and_rejects_unrelated_generation()
     assert_eq!(
         fs::read_to_string(paths.root.join("nats.conf"))?,
         final_plan.conf
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_authenticated_jetstream_storage_reduces_required_space() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let other = paths.root.join("store/copy.bak");
+    write(&other, &"x".repeat(2 << 20))?;
+    run(&p, &manager, Mode::Prepare).await?;
+    assert_eq!(manager.credit.get(), 0);
+    let plan = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
+    let expected = {
+        let (_, js) = plan.keys.admin(&manager.url()).await?;
+        js.get_key_value("doc_builder")
+            .await?
+            .put("data", vec![1u8; 32 << 10].into())
+            .await?;
+        js.query_account().await?.storage
+    };
+    assert!(expected > 0 && expected < 2 << 20);
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.credit.get(), expected);
+    manager.hub.take().unwrap().stop_graceful();
+    run(&p, &manager, Mode::Prepare).await?;
+    assert_eq!(manager.credit.get(), 0);
+    assert_eq!(other.metadata()?.len(), 2 << 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_config_can_be_revised_or_reverted_on_either_side_of_rename() -> Result<()> {
+    let (dir, original, paths, server) = setup()?;
+    let mut manager = FixtureManager::new(&dir, server, &original);
+    run(&original, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let mut candidate = original.clone();
+    candidate.file_mib += 1;
+    let mut revised = candidate.clone();
+    revised.file_mib += 1;
+    let journal = paths.root.join("generation");
+    let live = fs::read_to_string(&journal)?;
+
+    // Crash after recording intent but before replacing the config.
+    let second = Plan::build(&candidate, &paths, &manager.server, &layout)?;
+    paths
+        .managed
+        .write(&journal, &second.intent(Some(&live))?, Some(&live))?;
+    assert!(run(&original, &manager, Mode::Verify).await.is_err());
+    run(&original, &manager, Mode::Apply).await?;
+    assert_eq!(fs::read_to_string(&journal)?, live);
+
+    // Crash after rename, then revert to the already running generation.
+    manager.interrupt.set(true);
+    assert_eq!(
+        run(&candidate, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "interrupted"
+    );
+    run(&original, &manager, Mode::Prepare).await?;
+    run(&original, &manager, Mode::Apply).await?;
+    run(&original, &manager, Mode::Verify).await?;
+    assert_eq!(manager.starts.get(), 1);
+
+    // The live G1 must remain authorized while replacing an unactivated G2
+    // with G3, even through another interruption on each side of the rename.
+    manager.interrupt.set(true);
+    assert_eq!(
+        run(&candidate, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "interrupted"
+    );
+    run(&revised, &manager, Mode::Prepare).await?;
+    let third = Plan::build(&revised, &paths, &manager.server, &layout)?;
+    paths.managed.write(
+        &journal,
+        &third.intent(Some(&live))?,
+        third.journal.as_deref(),
+    )?;
+    manager.interrupt.set(true);
+    assert_eq!(
+        run(&revised, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "interrupted"
+    );
+    manager.profile = revised.clone();
+    run(&revised, &manager, Mode::Apply).await?;
+    run(&revised, &manager, Mode::Verify).await?;
+    assert_eq!(manager.starts.get(), 2);
+    assert_eq!(
+        fs::read_to_string(&journal)?,
+        hub::checked_name(&third.conf)?
     );
     Ok(())
 }
