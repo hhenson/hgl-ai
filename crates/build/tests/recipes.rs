@@ -1500,13 +1500,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f",
+                "34a5debc69586ae642300130fd155abd20faef88",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "8817cc670aba4a7930d8765315ffa8b512088792",
+                "21892146446e8f4afb234cf0a8dbb897c945d3fa",
                 false
             ),
         ]
