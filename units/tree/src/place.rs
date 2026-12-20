@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 
+const PUSHED_HEAD: &str = "pushed-head.json";
+
 pub(crate) fn invalid(reason: &str) -> TreeError {
     TreeError::Invalid(reason.into())
 }
@@ -220,17 +222,55 @@ impl Place {
         }
     }
 
-    /// Before publication only the checkout, scratch and seeded output can
-    /// belong to a create. Any nonempty src still needs Git inspection.
+    /// A missing task record can also leave a previous free's proof behind.
+    /// Any nonempty src still needs Git inspection.
     pub fn partial_has_source(&self) -> Result<bool> {
-        clean::only_bridge_entries(&self.dir, &[("tmp", true), ("build", true), ("src", true)])
-            .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
+        clean::only_bridge_entries(
+            &self.dir,
+            &[
+                ("tmp", true),
+                ("build", true),
+                ("src", true),
+                (PUSHED_HEAD, false),
+            ],
+        )
+        .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
         let src = self.dir.join("src");
         Ok(real_dir(&src)?
             && std::fs::read_dir(&src)
                 .map_err(|e| TreeError::io(&src, e))?
                 .next()
                 .is_some())
+    }
+
+    pub fn kept_head(&self, head: &str) -> bool {
+        read_regular(&self.dir.join(PUSHED_HEAD))
+            .ok()
+            .and_then(|text| serde_json::from_str::<String>(&text).ok())
+            .is_some_and(|kept| kept == head)
+    }
+
+    /// Update the proof before releasing the claim, under the place lock.
+    /// Inspection and storage failures must never strand the user.
+    pub fn remember_head(&self, trees: &Trees) {
+        if self.task.is_none() || self.suffix == Some("gate") {
+            return;
+        }
+        if self.record_pushed_head(trees).is_err() {
+            let _ = std::fs::remove_file(self.dir.join(PUSHED_HEAD));
+        }
+    }
+
+    fn record_pushed_head(&self, trees: &Trees) -> Result<()> {
+        let _guard = trees.lock_clone(&self.repo)?;
+        let head = trees.clean_head(&self.dir, &self.repo)?;
+        if self.kept_head(&head) {
+            return Ok(());
+        }
+        let src = self.dir.join("src");
+        let (_, tips) = trees.pushed_heads(&src, &self.repo, "")?;
+        trees.prove_pushed(&src, &head, &tips, "unpushed HEAD")?;
+        clean::write_fresh(&self.dir, PUSHED_HEAD, &head)
     }
 
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
