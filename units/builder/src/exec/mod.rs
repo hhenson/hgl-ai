@@ -584,12 +584,6 @@ pub struct Out {
 /// Held while git works on a shared clone; released when dropped.
 pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
 
-#[derive(Default)]
-pub(crate) struct CheckoutSource {
-    base: Option<String>,
-    submodules: Option<ssh::ProxySubmodules>,
-}
-
 /// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
 pub(crate) trait HostOps: Executor {
     /// The directory of the shared clones under `root`.
@@ -610,19 +604,6 @@ pub(crate) trait HostOps: Executor {
     fn is_dir(&self, path: &str) -> Result<bool, HostError>;
     fn mkdirs(&self, path: &str) -> Result<(), HostError>;
     fn remove(&self, path: &str) -> Result<(), HostError>;
-    /// Make the requested origin objects available in the bare checkout. A
-    /// staged source returns the resolved base of a non-train merge.
-    fn fetch_source(&self, clone: &str, _job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
-        fetch_origin(self, clone, c)?;
-        Ok(CheckoutSource::default())
-    }
-    fn prepare_submodules(
-        &self,
-        ws: &Workspace,
-        _source: Option<ssh::ProxySubmodules>,
-    ) -> Result<(), Prep> {
-        prepare_submodules(self, ws)
-    }
     /// Check a worktree job's host-local `source` and return what git is handed to read the
     /// commit object from. Only a local executor has one.
     fn worktree_source(&self, _source: &str) -> Result<String, HostError> {
@@ -636,13 +617,14 @@ pub(crate) trait HostOps: Executor {
 /// configuration, templates, fetch diagnostics and the remote URL stay private to
 /// the checkout transport. The mirror is new for each run and cleaned with its scratch.
 pub(crate) fn stage_git(
-    h: &dyn HostOps,
+    h: &dyn Executor,
+    mkdirs: impl FnOnce(&str) -> Result<(), HostError>,
     ws: &Workspace,
     dep: &crate::recipe::GitDependency,
     url: &str,
 ) -> Result<String, HostError> {
     let mirror = format!("{}/{}", ws.git_dependency_dir(), dep.name);
-    h.mkdirs(&mirror)?;
+    mkdirs(&mirror)?;
     let branch = "refs/heads/pinned";
     let refspec = format!("+{}:{branch}", dep.rev);
     for (action, args) in [
@@ -877,10 +859,7 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             c.repo
         )));
     }
-    let CheckoutSource {
-        base: staged_base,
-        submodules,
-    } = h.fetch_source(&clone, &job, c)?;
+    fetch_origin(h, &clone, c)?;
     if resolve_commit(h, &clone, &c.head)?.as_deref() != Some(c.head.as_str()) {
         return Err(Prep::NotRun(format!(
             "head {} is missing from the {} clone after fetch",
@@ -900,17 +879,7 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             }
             project_base(h, &clone, &c.train_base, b)?
         }
-        Some(b) => match staged_base {
-            Some(sha) => {
-                if resolve_commit(h, &clone, &sha)?.as_deref() != Some(sha.as_str()) {
-                    return Err(Prep::NotRun(
-                        "the staged base commit is missing after fetch".into(),
-                    ));
-                }
-                sha
-            }
-            None => resolve_origin_base(h, &clone, b)?,
-        },
+        Some(b) => resolve_origin_base(h, &clone, b)?,
     };
     let ws = Workspace {
         src: src.clone(),
@@ -979,7 +948,7 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             )));
         }
     }
-    if let Err(e) = h.prepare_submodules(&ws, submodules) {
+    if let Err(e) = prepare_submodules(h, &ws) {
         let _ = remove_job_locked(h, &ws);
         return Err(e);
     }

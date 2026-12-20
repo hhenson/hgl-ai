@@ -315,7 +315,10 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         play_tree(key);
         let mut next = examples
             .iter()
-            .find(|e| e.value["body"]["purpose"] == purpose)
+            .find(|e| {
+                e.value["body"]["purpose"] == purpose
+                    && (purpose != "gate" || e.value["env"]["about"]["issue"].is_null())
+            })
             .unwrap()
             .value
             .clone();
@@ -406,6 +409,8 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     gate["body"]["arch"] = std::env::consts::ARCH.into();
     gate["env"]["about"]["head"] = head.clone().into();
     gate["env"]["about"]["issue"] = 12.into();
+    gate["env"]["about"]["pr"] = 40.into();
+    gate["body"]["issue"] = 40.into();
     gate["body"]["cold"] = true.into();
     play_tree("host-a=hgl-ai=12=gate");
     let gate_id = ask(&mut p, &gate).await["id"].clone();

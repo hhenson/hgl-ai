@@ -689,6 +689,11 @@ enum CapReply {
     Result(Outcome),
     Error(String),
 }
+pub(super) fn remote_reply(r: &mut StepRun, status: i32, bytes: &[u8]) -> io::Result<()> {
+    r.exit = None;
+    apply_reply(r, status, cap_output(bytes, Box::new(io::sink()))?)
+}
+
 fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
     let outcome = match reply {
         CapReply::Result(outcome) => outcome,

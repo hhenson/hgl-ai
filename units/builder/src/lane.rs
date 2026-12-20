@@ -1,5 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
+mod site;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
@@ -21,7 +22,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::Arc,
 };
 
@@ -59,6 +59,8 @@ pub struct Remote {
     #[serde(default)]
     pub checks: Option<String>,
     #[serde(default)]
+    pub cap: Option<String>,
+    #[serde(default)]
     pub lan: crate::config::lan::Lan,
 }
 struct Connection {
@@ -75,7 +77,7 @@ impl Drop for Lane {
 pub struct Lane {
     pub cfg: Settings,
     pub exec: Arc<dyn Executor>,
-    pub(crate) ssh: Option<Arc<Ssh>>,
+    ssh: Option<Arc<Ssh>>,
     connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
     workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
@@ -99,11 +101,13 @@ pub fn digest(input: &[u8]) -> u64 {
 }
 
 pub(crate) fn task_issue(r: &Value) -> Option<u64> {
-    let from_request = r["asked"]["request"]["env"]["about"]["issue"].as_u64();
+    let about = &r["asked"]["request"]["env"]["about"];
     if r["purpose"] == "gate" {
-        from_request.or_else(|| r["issue"].as_u64())
+        about["issue"].as_u64().or_else(|| about["pr"].as_u64())
+    } else if matches!(r["purpose"].as_str(), Some("artifact" | "release")) {
+        None
     } else {
-        r["issue"].as_u64()
+        about["issue"].as_u64().or_else(|| r["issue"].as_u64())
     }
     .filter(|&n| n > 0)
 }
@@ -156,8 +160,10 @@ impl Lane {
                 "invalid remote architecture"
             );
             ensure!(
-                remote.tree.is_some() && remote.checks.is_some(),
-                "remote tree and checks paths are required"
+                [&remote.tree, &remote.checks, &remote.cap]
+                    .into_iter()
+                    .all(|p| p.as_ref().is_some_and(|p| !p.is_empty())),
+                "remote tree, checks and cap paths are required"
             );
             let connect = if shell { Conn::borrowed } else { Conn::new };
             let conn = connect(
@@ -180,7 +186,8 @@ impl Lane {
                 &remote.root,
                 cfg.sdk.clone(),
                 conn.clone(),
-            );
+            )
+            .with_cap(remote.cap.as_deref().context("missing remote cap")?);
             let lane = if shell {
                 router.connect(&conn).await.map_err(anyhow::Error::msg)?;
                 Arc::new(lane)
@@ -217,7 +224,7 @@ impl Lane {
             }
             Arc::new(local)
         };
-        Ok(Self {
+        let lane = Self {
             workspaces: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
@@ -225,7 +232,9 @@ impl Lane {
             exec,
             arch,
             admission,
-        })
+        };
+        lane.check_site().await?;
+        Ok(lane)
     }
     pub async fn disconnect(&self) {
         let conn = self.connection.lock().unwrap().take();
@@ -257,30 +266,6 @@ impl Lane {
         }
         Ok(())
     }
-    fn checkout_dir(&self, result: &Value) -> Result<String> {
-        let reported = field(result, "dir")?;
-        if let Some(remote) = &self.cfg.remote {
-            let dir = reported.replace('\\', "/");
-            ensure!(
-                !dir.split('/').any(|p| p == ".."),
-                "invalid remote directory"
-            );
-            if dir.starts_with('/') || dir.as_bytes().get(1) == Some(&b':') {
-                return Ok(dir);
-            }
-            return Ok(format!("{}/{}", remote.root.trim_end_matches('/'), dir));
-        }
-        let path = Path::new(reported);
-        ensure!(path.is_absolute() || clean(path), "invalid tree directory");
-        Ok(self
-            .cfg
-            .root
-            .join(path)
-            .canonicalize()?
-            .to_str()
-            .context("invalid tree path")?
-            .into())
-    }
     pub fn platform(&self) -> String {
         format!(
             "{}-{}",
@@ -307,46 +292,6 @@ impl Lane {
             bail!("{}", field(&result, "error")?);
         }
         Ok(())
-    }
-    fn tree_command(
-        &self,
-        cmd: &str,
-        args: &[&str],
-        input: Option<Value>,
-    ) -> Result<(Option<i32>, Value)> {
-        if let Some(ssh) = &self.ssh {
-            let remote = self
-                .cfg
-                .remote
-                .as_ref()
-                .context("remote configuration missing")?;
-            let out = ssh
-                .tree_command(
-                    remote.tree.as_deref().context("missing tree path")?,
-                    cmd,
-                    args,
-                    input.as_ref(),
-                )
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            return Ok((
-                out.code,
-                serde_json::from_str(&out.stdout).context("unreadable remote tree reply")?,
-            ));
-        }
-        let mut c = Command::new(&self.cfg.tree);
-        c.arg(cmd).args(args).arg("--json");
-        let request = input
-            .map(|v| -> Result<_> {
-                let mut file = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
-                file.write_all(&serde_json::to_vec(&v)?)?;
-                c.arg("--request").arg(file.path());
-                Ok(file)
-            })
-            .transpose()?;
-        let out = c.stdin(Stdio::null()).output()?;
-        drop(request);
-        let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
-        Ok((out.status.code(), result))
     }
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self
@@ -407,7 +352,7 @@ impl Lane {
             self.tree(
                 "make",
                 &[],
-                Some(json!({"user":user,"kind":"main","repo":repo})),
+                Some(json!({"user":user,"kind":"main","repo":repo,"at":head})),
             )?
         } else {
             let issue = task_issue(record).context("no task")?;
@@ -482,7 +427,10 @@ impl Lane {
         )?;
         if main {
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
-            self.git(&src, &["checkout", "--detach", head])?;
+            ensure!(
+                self.git(&src, &["rev-parse", "HEAD"])? == head,
+                "tree is not at requested main head"
+            );
         }
         if record["purpose"] == "custom"
             && let Some(parent) = record["asked"]["request"]["env"]["about"]["head"].as_str()
@@ -498,13 +446,7 @@ impl Lane {
             format!("{dir}/build")
         };
         let tmp = format!("{dir}/tmp/{id}");
-        if let Some(ssh) = &self.ssh {
-            ssh.prepare_tree(&build, &tmp)
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        } else {
-            fs::create_dir_all(&tmp)?;
-            fs::create_dir_all(&build)?;
-        }
+        self.prepare_tree(&build, &tmp)?;
         let ws = Workspace {
             src,
             build,
@@ -559,9 +501,8 @@ impl Lane {
             self.platform(),
             self.cfg.toolchain,
             self.cfg.sdk,
-            self.cfg.checks,
+            self.checks().ok()?,
             self.cfg.rust_default,
-            self.cfg.remote.as_ref().map(|r| &r.checks),
             self.exec.hgraph_inventory(),
             b["keep_going"] == true
         ]);
@@ -588,7 +529,6 @@ impl Lane {
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
         let (ws, tree_key) = self.take(record)?;
-        let work = PathBuf::from(&ws.src);
         let dir = format!("units/{unit}");
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
@@ -680,7 +620,7 @@ impl Lane {
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
         let inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
-            "checks":self.cfg.remote.as_ref().and_then(|r|r.checks.as_deref()).or(self.cfg.checks.to_str()),
+            "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         let lane = LaneFacts {
             label: self.cfg.host.clone(),
@@ -703,21 +643,14 @@ impl Lane {
         } else {
             None
         };
-        let log_dir = if meta.issue.is_some() && self.cfg.remote.is_none() {
-            work.parent().context("no place")?.join("logs").join(id)
-        } else {
-            self.cfg.root.join("logs").join(id)
-        };
+        let log_dir = self.logs(&ws, id, meta.issue.is_some())?;
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
         let mut env = driver::build_env(id, &ws);
         if cold {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
-        if !cold
-            && self.ssh.is_none()
-            && let Some(wrapper) = &self.cfg.sccache
-        {
+        if !cold && let Some(wrapper) = self.local_wrapper() {
             let pins = self.git(
                 &ws.src,
                 &[
@@ -744,23 +677,11 @@ impl Lane {
                 .join("artifacts")
                 .join(field(record, "artifact_source")?);
             ensure!(against.is_dir(), "named build artifacts missing");
-            let path = if let Some(ssh) = &self.ssh {
-                let dir = format!("{}/artifacts", ws.tmp);
-                ssh.upload_tree(&against, &dir)
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                dir
-            } else {
-                against.display().to_string()
-            };
+            let path = self.inputs(&ws, &against, [""])?;
             env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         if repo == "hgl-ai" {
-            let checks = if let Some(remote) = &self.cfg.remote {
-                remote.checks.as_deref().context("missing remote checks")?
-            } else {
-                self.cfg.checks.to_str().context("checks path")?
-            };
-            ensure!(!checks.contains('\''), "invalid checks path");
+            let checks = self.exec.step_dialect().quote(self.checks()?);
             let mut steps = Vec::new();
             for check in ["change", "contracts", "units", "literals"] {
                 if check == "change" && matches!(purpose, "artifact" | "release") {
@@ -771,16 +692,7 @@ impl Lane {
                 } else {
                     String::new()
                 };
-                let prefix = if self
-                    .ssh
-                    .as_ref()
-                    .is_some_and(|s| s.dialect() == Dialect::PowerShell)
-                {
-                    "& "
-                } else {
-                    ""
-                };
-                let run = format!("{prefix}'{checks}' {check}{base}");
+                let run = format!("{checks} {check}{base}");
                 steps.push(serde_json::from_value(
                     json!({"name":format!("checks-{check}"),"run":run}),
                 )?);

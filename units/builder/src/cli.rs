@@ -74,16 +74,16 @@ impl Command for Build {
         let path = ctx.host_file()?;
         let config: HubSettings = settings::load_from(&path, "hub")?;
         tokio::runtime::Runtime::new()?.block_on(async {
-            if matches!(cmd.as_str(), "drain" | "resume" | "handover" | "retire") {
-                ensure!(args.is_empty(), "unexpected arguments");
-                let cfg: Settings = settings::load_from(&path, "builder")?;
-                return control_client(&cfg.root, cmd).await;
-            }
             let hub = Arc::new(
                 NatsHub::connect(&config.url, &config.credential_path()?, Arc::new(UtcClock))
                     .await?,
             );
             match cmd.as_str() {
+                "drain" | "resume" | "handover" | "retire" => {
+                    ensure!(args.is_empty(), "unexpected arguments");
+                    let cfg: Settings = settings::load_from(&path, "builder")?;
+                    control(hub.as_ref(), &cfg.host, cmd).await
+                }
                 "serve" | "shell" => {
                     let cfg: Settings = settings::load_from(&path, "builder")?;
                     administer(hub, cfg, cmd, args).await
@@ -135,7 +135,6 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     std::fs::create_dir_all(&cfg.root)?;
     let _lock = crate::lock::FileLock::try_lock(&cfg.root.join("builder.lock"))?
         .context("already serving")?;
-    let listener = control_listener(&cfg.root)?;
     let host = cfg.host.clone();
     let lane = Lane::new(cfg).await?;
     // Only the successor holding the service lock consumes a handover.
@@ -158,12 +157,6 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             tokio::select! {
                 result = &mut ownership => { result??; break }
                 signal = tokio::signal::ctrl_c() => { signal?; break }
-                peer = listener.accept() => {
-                    let (peer, _) = peer?;
-                    if let Err(e) = serve_control(h.as_ref(), &key, peer).await {
-                        tracing::warn!(%e, "builder control refused");
-                    }
-                }
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
                     if d.value["state"] == "handover" || d.value["state"] == "retired" {
@@ -184,51 +177,25 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     stopped?;
     display(json!({"stopped":true}))
 }
-// No operator writes a builder document. Local controls use the
-// service's private socket and the service performs the revision check.
-fn control_listener(root: &std::path::Path) -> Result<tokio::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = root.join("control");
-    std::fs::create_dir_all(&dir)?;
-    ensure!(
-        dir.symlink_metadata()?.is_dir(),
-        "invalid control directory"
-    );
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let path = dir.join("socket");
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
-    Ok(tokio::net::UnixListener::bind(path)?)
-}
-const MODES: [(&str, &str); 4] = [
-    ("drain", "draining"),
-    ("resume", "active"),
-    ("retire", "retired"),
-    ("handover", "handover"),
-];
-async fn control_client(root: &std::path::Path, cmd: &str) -> Result<Done> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let index = MODES
-        .iter()
-        .position(|(c, _)| *c == cmd)
-        .context("unknown control")?;
-    let mut peer = tokio::net::UnixStream::connect(root.join("control/socket")).await?;
-    peer.write_u8(index as u8).await?;
-    ensure!(peer.read_u8().await? == 1, "control refused");
-    display(json!({"state":MODES[index].1}))
-}
-async fn serve_control(h: &dyn Hub, key: &str, mut peer: tokio::net::UnixStream) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let index = tokio::time::timeout(std::time::Duration::from_secs(10), peer.read_u8()).await??;
-    let (_, mode) = MODES.get(index as usize).context("unknown control")?;
-    let value = json!({"state":mode});
-    match h.doc_get(key).await? {
-        Some(d) => h.doc_update(key, value, d.revision).await?,
-        None => h.doc_create(key, value).await?,
+// These host commands use the same settings and credentials as serve.
+async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
+    let state = match cmd {
+        "drain" => "draining",
+        "resume" => "active",
+        "retire" => "retired",
+        "handover" => "handover",
+        _ => bail!("unknown control"),
     };
-    peer.write_u8(1).await?;
-    Ok(())
+    let key = format!("doc.builder.control.{host}");
+    let value = json!({"state":state});
+    let result = match h.doc_get(&key).await {
+        Ok(Some(d)) => h.doc_update(&key, value.clone(), d.revision).await,
+        Ok(None) => h.doc_create(&key, value.clone()).await,
+        Err(e) => Err(e),
+    };
+    result
+        .with_context(|| format!("run {cmd} on the builder's host as the builder service user"))?;
+    display(value)
 }
 fn override_body(args: &[String]) -> Result<Value> {
     let [way, id, rest @ ..] = args else {
@@ -423,6 +390,32 @@ fn summarize(runs: &[&Summary]) -> Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn only_the_service_user_can_write_local_controls() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
+        let builder = hub.connect("builder");
+        let key = "doc.builder.control.host-a";
+        let denied = control(&hub.connect("operator"), "host-a", "drain")
+            .await
+            .err()
+            .unwrap();
+        assert!(denied.to_string().contains("service user"));
+        assert!(builder.doc_get(key).await.unwrap().is_none());
+        for (cmd, state) in [
+            ("drain", "draining"),
+            ("resume", "active"),
+            ("handover", "handover"),
+            ("retire", "retired"),
+        ] {
+            control(&builder, "host-a", cmd).await.unwrap();
+            assert_eq!(
+                builder.doc_get(key).await.unwrap().unwrap().value["state"],
+                state
+            );
+        }
+    }
+
     #[test]
     fn operator_ways_use_the_request_shape() {
         let parse =

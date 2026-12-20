@@ -1,4 +1,8 @@
 #!/bin/sh
+if [ "$1" = health ]; then
+  printf '%s\n' '{"unit":"cap","version":"1","checks":[]}'
+  exit 0
+fi
 # Exercise actual children in the integration tier. The cap boundary supplies
 # the command result as cmd.cap.run would.
 while [ "$1" != -- ]; do shift; done

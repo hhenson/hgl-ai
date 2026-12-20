@@ -939,111 +939,6 @@ exit 0",
     guarded_script(dialect, work_dir, owner, &body)
 }
 
-/// Guarded read of `work_dir/generation` (if present) and listing of top-level entries
-/// under `work_dir` so takeover reads the current generation and avoids colliding with
-/// any existing `jobs.<k>` or `clone.<k>`.
-pub fn read_generation_state(
-    dialect: Dialect,
-    work_dir: &str,
-    owner: OwnerMarker,
-) -> Result<RemoteCmd, String> {
-    let gpath = format!("{work_dir}/generation");
-    let body = match dialect {
-        Dialect::Posix => format!(
-            "g={g_q}\n\
-if [ -f \"$g\" ] && [ ! -L \"$g\" ]; then\n\
-  printf 'GEN %s\\n' \"$(head -n 1 \"$g\")\"\n\
-fi\n\
-if [ -d {w_q} ]; then\n\
-  for e in {w_q}/*; do\n\
-    [ -e \"$e\" ] || continue\n\
-    printf 'ENTRY %s\\n' \"${{e##*/}}\"\n\
-  done\n\
-fi\n\
-exit 0",
-            g_q = dialect.quote(&gpath),
-            w_q = dialect.quote(work_dir),
-        ),
-        Dialect::PowerShell => format!(
-            "$g = {g_q}\n\
-if (Test-Path -LiteralPath $g -PathType Leaf) {{\n\
-  $first = @(Get-Content -LiteralPath $g -TotalCount 1 -ErrorAction SilentlyContinue)\n\
-  Write-Output ('GEN ' + ($first -join ''))\n\
-}}\n\
-if (Test-Path -LiteralPath {w_q} -PathType Container) {{\n\
-  foreach ($e in @(Get-ChildItem -LiteralPath {w_q} -Force -ErrorAction SilentlyContinue)) {{\n\
-    Write-Output ('ENTRY ' + $e.Name)\n\
-  }}\n\
-}}\n\
-exit 0",
-            g_q = dialect.quote(&gpath),
-            w_q = dialect.quote(work_dir),
-        ),
-    };
-    guarded_script(dialect, work_dir, owner, &body)
-}
-
-/// Guarded atomic write of `work_dir/generation`.
-pub fn write_generation_guarded(
-    dialect: Dialect,
-    work_dir: &str,
-    owner: OwnerMarker,
-    generation: u64,
-) -> Result<RemoteCmd, String> {
-    let gpath = format!("{work_dir}/generation");
-    let part = format!("{work_dir}/generation.{}.part", owner.file_name());
-    let body = match dialect {
-        Dialect::Posix => format!(
-            "mkdir -p {w_q} && printf '%s\\n' {generation} > {p_q} && mv {p_q} {g_q}",
-            w_q = dialect.quote(work_dir),
-            p_q = dialect.quote(&part),
-            g_q = dialect.quote(&gpath),
-        ),
-        Dialect::PowerShell => format!(
-            "New-Item -ItemType Directory -Force -Path {w_q} | Out-Null\n\
-[IO.File]::WriteAllText({p_q}, \"{generation}`n\", (New-Object Text.UTF8Encoding $false))\n\
-if (Test-Path -LiteralPath {g_q}) {{ [IO.File]::Delete({g_q}) }}\n\
-[IO.File]::Move({p_q}, {g_q})\n\
-exit 0",
-            w_q = dialect.quote(work_dir),
-            p_q = dialect.quote(&part),
-            g_q = dialect.quote(&gpath),
-        ),
-    };
-    guarded_script(dialect, work_dir, owner, &body)
-}
-
-/// Parse the `GEN` / `ENTRY` output of [`read_generation_state`] into the current
-/// generation (`1` when absent) and the highest existing `jobs.<k>` / `clone.<k>` root.
-pub fn parse_generation_state(stdout: &str, work_dir: &str) -> Result<u64, String> {
-    let mut file_gen: Option<u64> = None;
-    let mut max_root: u64 = 0;
-    for line in stdout.lines() {
-        if let Some(raw) = line.strip_prefix("GEN ") {
-            let n = raw
-                .trim_start_matches('\u{feff}')
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| format!("{work_dir}/generation is not a generation"))?;
-            file_gen = Some(n);
-        } else if let Some(name) = line.strip_prefix("ENTRY ") {
-            let name = name.trim();
-            for prefix in ["jobs.", "clone."] {
-                if let Some(k) = name
-                    .strip_prefix(prefix)
-                    .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    .and_then(|n| n.parse::<u64>().ok())
-                {
-                    max_root = max_root.max(k);
-                }
-            }
-        }
-    }
-    Ok(file_gen.unwrap_or(1).max(max_root))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1327,19 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_generation_state_reads_file_and_roots() {
-        assert_eq!(parse_generation_state("", "/w").unwrap(), 1);
-        assert_eq!(parse_generation_state("GEN 3\n", "/w").unwrap(), 3);
-        assert_eq!(parse_generation_state("GEN \u{feff}3\n", "/w").unwrap(), 3);
-        assert_eq!(
-            parse_generation_state("GEN 2\nENTRY jobs.4\nENTRY clone.2\n", "/w").unwrap(),
-            4
-        );
-        assert!(parse_generation_state("GEN bogus\n", "/w").is_err());
-        assert!(parse_generation_state("GEN 0\n", "/w").is_err());
-    }
-
-    #[test]
     fn every_helper_command_fits_max_command_for_both_dialects() {
         let own = OwnerMarker {
             locks: 1796652487123456789,
@@ -1373,8 +1255,6 @@ mod tests {
                 .unwrap(),
                 remove_file_guarded(d, work, own, "/w/owner/100.1").unwrap(),
                 rmdir_empty_guarded(d, work, own, "/w/records/100.1").unwrap(),
-                read_generation_state(d, work, own).unwrap(),
-                write_generation_guarded(d, work, own, 7).unwrap(),
             ] {
                 assert!(
                     cmd.cmdline.len() <= MAX_COMMAND,

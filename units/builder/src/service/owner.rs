@@ -20,10 +20,6 @@ impl Worker {
         self.lane.disconnect().await;
     }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
-        if let Some(ssh) = &self.lane.ssh {
-            let mut reachable = ssh.conn().watch();
-            reachable.wait_for(|up| *up).await?;
-        }
         let host = &self.lane.cfg.host;
         let owner = format!("doc.builder.owner.{host}");
         let epoch = h

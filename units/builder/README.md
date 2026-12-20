@@ -28,8 +28,13 @@ compiler fingerprint), `tree` and `checks`. The last two are executable
 paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
 
-Set `remote.tree` and `remote.checks` to executable paths on the SSH host.
-The proxy stores packed artifacts and stages requested inputs on that host.
+For an SSH lane set `host` to the executor's name. The proxy holds the
+records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
+`remote.checks` and `remote.cap` to paths on the executor. The lane checks
+all three commands there before taking ownership. Tree owns the checkout
+and its removal. The proxy stages requested inputs in remote scratch.
+SSH steps use cap on Linux. macOS needs a native builder and Windows
+awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
 `resources.step_pool_gib` caps the pool after the host reserve.
 
@@ -43,9 +48,13 @@ the wrapper.
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
 `list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT`
-and `override WAY ITEM [STEP] --reason REASON`. Run service controls
-beside the daemon through its private local socket. Those controls
-are `drain`, `retire`, `resume` and `handover` in the builder group.
+and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
+override and recipe activation requests under the operator identity.
+
+Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
+the builder host as the service user with the same host file as `serve`.
+These four controls use the builder's hub identity to update its private
+control record at the revision read.
 A run returns the build id. There is no foreground build or wait command.
 
 ## Test programs

@@ -1,9 +1,13 @@
 #!/bin/sh
+if [ "$1" = health ]; then
+  printf '%s\n' '{"unit":"tree","version":"1","checks":[]}'
+  exit 0
+fi
 set -eu
 root=${0%/*}
 case "$1" in
   make|copy)
-    cp "$4" "$root/$1.json"
+    cat "$4" > "$root/$1.json"
     cat "$root/response.json" ;;
   free)
     [ "$#" = 4 ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2

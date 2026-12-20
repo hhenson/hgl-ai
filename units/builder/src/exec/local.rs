@@ -1410,7 +1410,7 @@ impl Executor for Local {
         dep: &crate::recipe::GitDependency,
         url: &str,
     ) -> Result<String, HostError> {
-        super::stage_git(self, ws, dep, url)
+        super::stage_git(self, |path| self.mkdirs(path), ws, dep, url)
     }
 
     fn fetch_git_cargo(

@@ -3,6 +3,71 @@
 use super::*;
 
 impl ShellExecutor {
+    pub(crate) fn check_commands(&self, tree: &str, checks: &str) -> anyhow::Result<()> {
+        let mut failed = Vec::new();
+        for (unit, path) in [
+            ("tree", tree),
+            ("checks", checks),
+            ("cap", self.cap.as_str()),
+        ] {
+            let path = self.dialect.quote(path);
+            let command = match self.dialect {
+                Dialect::PowerShell => format!("& {path} health --json\nexit $LASTEXITCODE"),
+                Dialect::Posix => format!("{path} health --json"),
+            };
+            let healthy = self.exec(&command, SHORT).is_ok_and(|out| {
+                out.ok
+                    && serde_json::from_str::<serde_json::Value>(&out.stdout).is_ok_and(|v| {
+                        v["unit"] == unit
+                            && v["version"].is_string()
+                            && serde_json::from_value::<Vec<hgl_ai_kit::Check>>(v["checks"].clone())
+                                .is_ok_and(|checks| !hgl_ai_kit::way::any_fail(&checks))
+                    })
+            });
+            if !healthy {
+                failed.push(unit);
+            }
+        }
+        anyhow::ensure!(
+            failed.is_empty(),
+            "remote needs tree, checks and cap; health failed for {}",
+            failed.join(", ")
+        );
+        anyhow::ensure!(
+            self.dialect == Dialect::Posix && self.platform == Platform::Linux,
+            "remote commands need a POSIX Linux builder"
+        );
+        Ok(())
+    }
+
+    // Leave stderr to cap. Set recipe variables only inside its child,
+    // preserving the remote owner's process marker.
+    pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec) -> String {
+        let q = |s: &str| Dialect::Posix.quote(s);
+        let mut command = format!(
+            "exec {} {}B --profile build --time {}s --kill-after 5s --writable {} --writable {}",
+            q(&self.cap),
+            step.mem_bytes,
+            step.time.as_secs().max(1),
+            q(&ws.build),
+            q(step.scratch.as_deref().unwrap_or(&ws.tmp))
+        );
+        if !step.address_limit {
+            command.push_str(" --no-address-limit");
+        }
+        let mut child = format!(
+            "exec 2>&1\ncd {} || exit 1\nexec /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\"",
+            q(&format!("{}/{}", ws.src, step.cwd))
+        );
+        for (key, value) in &step.env {
+            child.push(' ');
+            child.push_str(&q(&format!("{key}={value}")));
+        }
+        child.push_str(" HGL_AI_RECORD=\"$HGL_AI_RECORD\" /bin/sh -c ");
+        child.push_str(&q(&step.script));
+        format!("{command} -- /bin/sh -c {}", q(&child))
+    }
+
     pub(crate) fn tree_command(
         &self,
         path: &str,
@@ -65,11 +130,122 @@ impl ShellExecutor {
             if kind.is_dir() {
                 self.upload_tree(&entry.path(), &path)?;
             } else if kind.is_file() {
-                self.copy_bundle(self.conn(), &entry.path(), &path)?;
+                self.copy_file(self.conn(), &entry.path(), &path)?;
             } else {
                 return Err(HostError::Failed("invalid artifact type".into()));
             }
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tree() {
+    use serde_json::{Value, json};
+    use std::fs;
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("remote root");
+    let proxy = tmp.path().join("proxy");
+    fs::create_dir_all(&remote).unwrap();
+    fs::create_dir_all(&proxy).unwrap();
+    let support = Path::new("tests/support").canonicalize().unwrap();
+    let program = |name: &str| {
+        let path = remote.join(name);
+        std::os::unix::fs::symlink(support.join(name), &path).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let tree = program("tree");
+    let checks = program("checks");
+    let cap = program("cap");
+    let root = remote.to_str().unwrap();
+    let conn = Conn::direct(
+        "host-a",
+        root,
+        support.join("fake-ssh"),
+        &proxy,
+        Dialect::Posix,
+    )
+    .unwrap();
+    assert!(conn.check());
+    let ssh = Ssh::new(
+        Platform::Linux,
+        Dialect::Posix,
+        root,
+        Default::default(),
+        conn,
+    )
+    .with_cap(&cap);
+    let missing = ssh.check_commands(&tree, "/missing/checks").unwrap_err();
+    assert!(missing.to_string().ends_with("failed for checks"));
+    ssh.check_commands(&tree, &checks).unwrap();
+
+    let id = "20261218-163500-4c2a25";
+    let key = "host-a=demo=31=gate";
+    let request = json!({"user":{"kind":"build","build":id},"task":{"repo":"demo","issue":31},
+        "purpose":"gate","merge":{"head":"1".repeat(40),"base":"2".repeat(40)}});
+    let dir = remote.join("demo-gate");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        remote.join("response.json"),
+        json!({"key":key,"dir":dir}).to_string(),
+    )
+    .unwrap();
+    let result = ssh
+        .tree_command(&tree, "copy", &[], Some(&request))
+        .unwrap();
+    assert!(result.ok, "{}", result.stderr);
+    let result: Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(remote.join("copy.json")).unwrap()).unwrap(),
+        request
+    );
+    let place = result["dir"].as_str().unwrap();
+    let ws = Workspace {
+        src: format!("{place}/src"),
+        tmp: format!("{place}/tmp/{id}"),
+        build: format!("{place}/build"),
+        job: Some(place.into()),
+        clone: None,
+        base_sha: None,
+        slot: true,
+    };
+    ssh.prepare_tree(&ws.build, &ws.tmp).unwrap();
+    let log = proxy.join("step.log");
+    let step = StepSpec {
+        name: "checks-units".into(),
+        script: format!(
+            "echo '{{\"cap\":\"result\"}}' >&2\n{} units",
+            Dialect::Posix.quote(&checks)
+        ),
+        cwd: ".".into(),
+        env: crate::driver::build_env(id, &ws),
+        scratch: Some(ws.tmp.clone()),
+        time: Duration::from_secs(60),
+        mem_bytes: 1 << 30,
+        address_limit: false,
+        macos_debug: false,
+        cargo: None,
+        track_profile: false,
+        cxx_seed: None,
+        limit_slice: false,
+        slice: None,
+    };
+    let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+    assert_eq!(
+        run.exit,
+        Some(0),
+        "{run:?} {}",
+        fs::read_to_string(&log).unwrap()
+    );
+    assert_eq!(run.cap, Some(step.mem_bytes));
+    assert_eq!(
+        fs::read_to_string(dir.join("build/checked")).unwrap(),
+        "units\n"
+    );
+    let commands = fs::read_to_string(remote.join("log")).unwrap();
+    assert!(commands.contains("--profile build") && commands.contains("--no-address-limit"));
+    assert!(!commands.contains(proxy.to_str().unwrap()));
+    ssh.cleanup(&ws).unwrap();
+    assert!(dir.join("src").exists() && !Path::new(&ws.tmp).exists());
 }

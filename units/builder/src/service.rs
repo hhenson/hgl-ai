@@ -118,12 +118,7 @@ impl Unit for Builder {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
         use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
-        if self.jobs.shutdown.is_cancelled()
-            || lane
-                .ssh
-                .as_ref()
-                .is_some_and(|s| !*s.conn().watch().borrow())
-        {
+        if self.jobs.shutdown.is_cancelled() || !lane.available() {
             vec![Check::fail(
                 "executor",
                 "executor unavailable",
@@ -902,16 +897,7 @@ impl Worker {
             .env
             .push(("HGL_AI_PACKED".into(), job.packed.to_string()));
         let root = self.lane.cfg.root.join("artifacts");
-        let artifacts = if let Some(ssh) = &self.lane.ssh {
-            let dest = format!("{}/artifacts", job.ws.tmp);
-            for id in builds {
-                ssh.upload_tree(&root.join(id), &format!("{dest}/{id}"))
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            }
-            dest
-        } else {
-            root.display().to_string()
-        };
+        let artifacts = self.lane.inputs(&job.ws, &root, builds)?;
         job.opts.env.push(("HGL_AI_ARTIFACTS".into(), artifacts));
         Ok(())
     }
@@ -955,7 +941,11 @@ impl Worker {
             !step.is_some_and(|s| s.starts_with("artifacts/")),
             "request an artifact separately"
         );
-        let dir = self.lane.log_dir(id)?;
+        let dir = match self.lane.log_dir(id) {
+            Ok(dir) => dir,
+            Err(_) if get(h, id).await?.value["gone"] == true => return gone(),
+            Err(e) => return Err(e),
+        };
         let data = match crate::log::saved_redacted(&dir, id, &self.lane.cfg.host, step, bytes) {
             Ok(data) => data,
             Err(_) if !dir.exists() && task_issue(&leader.value).is_some() => return gone(),
@@ -1043,12 +1033,6 @@ impl Worker {
         Ok(())
     }
     async fn mark_gone(&self, h: &dyn Hub, id: &str, retained: bool) -> Result<()> {
-        if self.lane.cfg.remote.is_some() {
-            let path = self.lane.cfg.root.join("logs").join(id);
-            if path.exists() {
-                std::fs::remove_dir_all(path)?;
-            }
-        }
         if !retained {
             let path = self.lane.cfg.root.join("artifacts").join(id);
             if path.exists() {
@@ -1068,7 +1052,7 @@ impl Worker {
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok(())
+        self.lane.forget_log(id)
     }
 }
 
@@ -1098,12 +1082,9 @@ impl Worker {
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
             let main = field(&b["merge"], "resulting_main")?;
-            let repo = m
-                .env
-                .about
-                .as_ref()
-                .and_then(|a| a.repo.as_deref())
-                .context("no repository")?;
+            let change = m.env.about.as_ref().context("missing landing")?;
+            let repo = change.repo.as_deref().context("no repository")?;
+            let issue = change.issue.or(change.pr).context("no landing task")?;
             let mut builds = Vec::new();
             for unit in b["units"].as_array().context("no units")? {
                 let name = field(unit, "unit")?;
@@ -1121,35 +1102,25 @@ impl Worker {
                         &id,
                         json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}}),
                     );
-                    r["landing"] = m.place.seq.into();
+                    r["landing"] = issue.into();
                     self.submit(h.clone(), r).await?;
                     builds.push(id);
                 }
             }
-            let pr = m.env.about.as_ref().and_then(|a| a.pr);
-            self.record_landing(
-                h.as_ref(),
-                m.place.seq,
-                json!({"repo":repo,"pr":pr,"builds":builds}),
-            )
-            .await?;
+            self.record_landing(h.as_ref(), repo, issue, json!({"builds":builds}))
+                .await?;
         } else if b["state"] == "applied"
             && matches!(b["action"].as_str(), Some("landed" | "closed"))
         {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            let trigger = b["trigger"].as_u64().unwrap_or_default();
-            if b["action"] == "landed" && (trigger > 0 || task.pr.is_some()) {
-                self.record_landing(
-                    h.as_ref(),
-                    trigger,
-                    json!({"task":{"repo":repo,"issue":issue,"pr":task.pr}}),
-                )
-                .await?;
+            if b["action"] == "landed" {
+                self.record_landing(h.as_ref(), repo, issue, json!({"ended":true}))
+                    .await?;
             } else {
                 let _lock = self.cleanup.lock().await;
-                self.remove_task(h.as_ref(), repo, issue, task.pr).await?;
+                self.remove(h.as_ref(), repo, issue).await?;
             }
         }
         Ok(())

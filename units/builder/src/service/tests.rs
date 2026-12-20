@@ -224,6 +224,7 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
         for (id, purpose, issue) in [(FIRST, "gate", 40), (SECOND, "iterate", 12)] {
             let mut item = record(id, "pass");
             item["issue"] = issue.into();
+            item["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
             item["purpose"] = purpose.into();
             item["published"] = true.into();
             h.doc_create(&key(id), item).await.unwrap();
@@ -231,17 +232,17 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
         }
         let mut artifact = record(THIRD, "running");
         artifact["purpose"] = "artifact".into();
-        artifact["landing"] = 11.into();
+        artifact["landing"] = 12.into();
         let rev = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
-        let mut parts = [
-            json!({"repo":"demo","pr":40,"builds":[THIRD]}),
-            json!({"task":{"repo":"demo","issue":12}}),
-        ];
+        let mut parts = [json!({"builds":[THIRD]}), json!({"ended":true})];
         if task_first {
             parts.reverse();
         }
         for part in parts {
-            worker.record_landing(h.as_ref(), 11, part).await.unwrap();
+            worker
+                .record_landing(h.as_ref(), "demo", 12, part)
+                .await
+                .unwrap();
             assert!(!root.join("removed").exists());
         }
         artifact["status"] = "not-run".into();
@@ -265,7 +266,7 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
         restarted.reconcile_runs(h.clone()).await.unwrap();
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\nhost-a=demo=40\n"
+            "host-a=demo=12\n"
         );
         assert!(root.join("artifacts").join(FIRST).is_dir());
         assert!(!root.join("artifacts").join(SECOND).exists());
@@ -557,6 +558,13 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         let mut gate = record(FIRST, "running");
         gate["purpose"] = "gate".into();
         gate["issue"] = 40.into();
+        gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
+        let mut other = gate.clone();
+        other["id"] = SECOND.into();
+        other["status"] = "pass".into();
+        other["asked"]["request"]["env"]["about"] = json!({"repo":"demo","pr":40});
+        assert_eq!(task_issue(&other), Some(40));
+        h.doc_create(&key(SECOND), other).await.unwrap();
         let rev = h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
         fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
         let cancel = Cancel::default();
@@ -575,7 +583,7 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         .unwrap();
         if action == "landed" {
             worker
-                .record_landing(h.as_ref(), 87, json!({"repo":"demo","pr":40,"builds":[]}))
+                .record_landing(h.as_ref(), "demo", 12, json!({"builds":[]}))
                 .await
                 .unwrap();
         }
@@ -588,8 +596,9 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
         cleanup.await.unwrap();
         assert_eq!(
             fs::read_to_string(root.join("removed")).unwrap(),
-            "host-a=demo=12\nhost-a=demo=40\n"
+            "host-a=demo=12\n"
         );
+        assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
         assert!(!root.join("artifacts").join(FIRST).exists());
         assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
         assert_eq!(

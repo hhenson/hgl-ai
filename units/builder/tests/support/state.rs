@@ -108,18 +108,17 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     Worker::new(lane).with_admin(Arc::new(Played::new()))
 }
 
-// One idle place. Tree owns the check for a user and the removal.
-struct Played(Mutex<Option<&'static str>>);
+// The gate task and the operator's idle place are independent.
+struct Played(Mutex<std::collections::BTreeSet<&'static str>>);
 impl Played {
     fn new() -> Self {
-        Self(Mutex::new(Some("host-a=hgl-ai=2387")))
+        Self(Mutex::new(["host-a=hgl-ai=2387", "host-a=demo=12"].into()))
     }
 }
 impl Admin for Played {
     fn remove_place(&self, place: &str) -> Result<Value> {
         let mut idle = self.0.lock().unwrap();
-        ensure!(*idle == Some(place), "unknown place");
-        *idle = None;
+        ensure!(idle.remove(place), "unknown place");
         Ok(
             json!({"key":place,"dir":"work/hgl-ai-2387","freed_bytes":4096,
             "deregistered":true,"trees":[],"marked":true}),
