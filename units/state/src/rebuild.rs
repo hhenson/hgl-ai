@@ -56,6 +56,8 @@ struct Repair {
     key: String,
     expected: Option<Revision>,
     change: Changed,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<String>,
 }
 
 fn journal(id: &str) -> String {
@@ -63,73 +65,14 @@ fn journal(id: &str) -> String {
 }
 
 impl Repair {
-    // A writer can stop after the target CAS but before saving its result.
-    // The next generation settles that write before publishing a newer row.
-    async fn recover(&mut self, hub: &dyn Hub, name: &str, revision: Revision) -> Result<()> {
-        if self.change.revision.is_some() {
-            return Ok(());
-        }
-        if let Some(doc) = hub.doc_get(&self.key).await?
-            && Some(doc.revision) != self.expected
-            && self.change.after.as_ref() == Some(&doc.value)
-        {
-            self.change.revision = Some(doc.revision.0);
-            match hub
-                .doc_update(name, serde_json::to_value(&*self)?, revision)
-                .await
-            {
-                Ok(_) => {}
-                Err(HubError::Conflict { .. }) => {
-                    // A concurrent recovery can only complete this same request.
-                    let saved = hub
-                        .doc_get(name)
-                        .await?
-                        .context("missing rebuild journal")?;
-                    let committed: Repair = serde_json::from_value(saved.value)?;
-                    ensure!(committed.change == self.change, "different rebuild result");
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(super) async fn before_takeover(hub: &dyn Hub, writer: &Value) -> Result<()> {
-    if let Some(id) = writer["rebuild"].as_str() {
-        let name = journal(id);
-        let saved = hub
-            .doc_get(&name)
-            .await?
-            .context("missing rebuild journal")?;
-        let mut repair: Repair = serde_json::from_value(saved.value)?;
-        repair.recover(hub, &name, saved.revision).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
-    let key = ov.item.id.as_deref().context("missing rebuild key")?;
-    let name = journal(&req.env.id);
-    // The kit binds this id to the full request in its claim. Its own
-    // override record may still be absent when it invokes us again.
-    let saved = hub.doc_get(&name).await?;
-    let (mut repair, revision, writer) = if let Some(saved) = saved {
-        let mut repair: Repair = serde_json::from_value(saved.value)?;
-        ensure!(repair.key == key, "rebuild key changed");
-        repair.recover(hub, &name, saved.revision).await?;
-        if repair.change.revision.is_some() {
-            return Ok(repair.change);
-        }
-        let picture = restore(hub, None).await?;
-        ensure!(
-            picture.docs.get(key) == repair.change.after.as_ref(),
-            "rebuild target moved on"
-        );
-        (repair, saved.revision, picture.writer)
-    } else {
-        let mut picture = restore(hub, None).await?;
-        let value = picture.docs.remove(key).context("no events for that key")?;
+    async fn prepare(
+        hub: &dyn Hub,
+        req: &Message,
+        ov: &Override,
+        key: &str,
+        picture: &Picture,
+    ) -> Result<Self> {
+        let value = picture.docs.get(key).context("no events for that key")?;
         let old = hub.doc_get(key).await?;
         ensure!(
             old.as_ref()
@@ -144,59 +87,210 @@ pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<C
             ov,
             Changed {
                 before: old.map(|d| d.value),
-                after: Some(value),
+                after: Some(value.clone()),
                 revision: Some(u64::MAX),
                 ..Default::default()
             },
         )?;
-        // A matching row needs no write. Its existing revision is already
-        // the final answer, including if the kit has to redeliver.
+        // An intact target already has its final revision.
         change.revision = if change.before == change.after {
-            check_writer(hub, picture.writer).await?;
             expected.map(|r| r.0)
         } else {
             None
         };
-        let repair = Repair {
+        Ok(Self {
             key: key.into(),
             expected,
             change,
-        };
-        let revision = hub
-            .doc_create(&name, serde_json::to_value(&repair)?)
-            .await?;
-        if repair.change.revision.is_some() {
-            return Ok(repair.change);
-        }
-        (repair, revision, picture.writer)
-    };
+            refusal: None,
+        })
+    }
 
-    // Install the recovery pointer only while we own this replay. The
-    // target revision also fences two deliveries of the same request.
-    hub.doc_update(WRITER, json!({"rebuild":req.env.id}), Revision(writer))
-        .await?;
-    let after = repair
-        .change
-        .after
-        .clone()
-        .context("missing rebuild value")?;
-    let result = match repair.expected {
-        Some(at) => hub.doc_update(key, after, at).await,
-        None => hub.doc_create(key, after).await,
-    };
-    match result {
-        Ok(written) => {
-            repair.change.revision = Some(written.0);
-            // Once the target has changed, a lost journal update must not
-            // turn success into refusal. The writer pointer covers that gap.
-            let _ = hub.doc_update(&name, json!(repair), revision).await;
+    fn pending(&self) -> bool {
+        self.refusal.is_none() && self.change.revision.is_none()
+    }
+
+    fn answer(self) -> Result<Changed> {
+        if let Some(why) = self.refusal {
+            anyhow::bail!("{why}");
         }
-        Err(err) => {
-            repair.recover(hub, &name, revision).await?;
-            if repair.change.revision.is_none() {
-                return Err(err.into());
+        ensure!(self.change.revision.is_some(), "unfinished repair");
+        Ok(self.change)
+    }
+
+    // The owner and a successor may both finish the same pending write.
+    // Only one target CAS can win. A later projection can replace it only
+    // once its exact revision is durable in the journal.
+    async fn finish(
+        mut self,
+        hub: &dyn Hub,
+        name: &str,
+        at: Revision,
+        takeover: bool,
+    ) -> Result<Self> {
+        if !self.pending() {
+            return Ok(self);
+        }
+        let after = self
+            .change
+            .after
+            .as_ref()
+            .context("missing rebuild value")?;
+        let write = match self.expected {
+            Some(old) => hub.doc_update(&self.key, after.clone(), old).await,
+            None => hub.doc_create(&self.key, after.clone()).await,
+        };
+        match write {
+            Ok(written) => self.change.revision = Some(written.0),
+            Err(err) => {
+                let current = hub.doc_get(&self.key).await?;
+                if let Some(doc) = current.as_ref().filter(|d| d.value == *after) {
+                    self.change.revision = Some(doc.revision.0);
+                } else if current.as_ref().map(|d| d.revision) != self.expected {
+                    // The target CAS is fenced. If another finisher already
+                    // recorded success, its journal revision wins below.
+                    self.refusal = Some("rebuild target moved on".into());
+                } else {
+                    return Err(err.into());
+                }
             }
         }
+        match hub.doc_update(name, serde_json::to_value(&self)?, at).await {
+            Ok(_) => Ok(self),
+            Err(HubError::Conflict { .. }) => {
+                let winner = hub
+                    .doc_get(name)
+                    .await?
+                    .context("missing rebuild journal")?;
+                Ok(serde_json::from_value(winner.value)?)
+            }
+            // The caller can report a completed mutation even if stamping
+            // failed. A takeover must leave the pointer until it is durable.
+            Err(_) if !takeover && self.change.revision.is_some() => Ok(self),
+            Err(err) => Err(err.into()),
+        }
     }
-    Ok(repair.change)
+}
+
+// Preserve the pending request across the generation change. Merely reading
+// the old target cannot fence a write already in flight on the old owner.
+pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revision> {
+    let next = if preparing {
+        json!({"preparing":true})
+    } else {
+        json!({})
+    };
+    let Some(writer) = hub.doc_get(WRITER).await? else {
+        return Ok(hub.doc_create(WRITER, next).await?);
+    };
+    // Preparations only read the fold. Share this generation so two
+    // redeliveries cannot continually invalidate each other's replay.
+    // Installing a target write below still requires an exclusive CAS.
+    if preparing && writer.value == next {
+        return Ok(writer.revision);
+    }
+    let Some(id) = writer.value["rebuild"].as_str() else {
+        return Ok(hub.doc_update(WRITER, next, writer.revision).await?);
+    };
+    let name = journal(id);
+    let claimed = hub
+        .doc_update(WRITER, writer.value, writer.revision)
+        .await?;
+    let saved = hub
+        .doc_get(&name)
+        .await?
+        .context("missing rebuild journal")?;
+    let repair: Repair = serde_json::from_value(saved.value)?;
+    repair.finish(hub, &name, saved.revision, true).await?;
+    Ok(hub.doc_update(WRITER, next, claimed).await?)
+}
+
+pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
+    let key = ov.item.id.as_deref().context("missing rebuild key")?;
+    let name = journal(&req.env.id);
+    let result = attempt(hub, req, ov, key, &name).await;
+    // A transport error can leave a prepared or completed change behind.
+    // Re-enter through the journal before the kit records a refusal.
+    if result.as_ref().is_err_and(|e| e.is::<HubError>()) && hub.doc_get(&name).await?.is_some() {
+        return attempt(hub, req, ov, key, &name).await;
+    }
+    result
+}
+
+async fn attempt(
+    hub: &dyn Hub,
+    req: &Message,
+    ov: &Override,
+    key: &str,
+    name: &str,
+) -> Result<Changed> {
+    // The kit binds this id to the full request. Only a terminal answer
+    // is safe to use without first taking over any in-flight target CAS.
+    loop {
+        if let Some(saved) = hub.doc_get(name).await? {
+            let repair: Repair = serde_json::from_value(saved.value)?;
+            ensure!(repair.key == key, "rebuild key changed");
+            if !repair.pending() {
+                return repair.answer();
+            }
+        }
+        let writer = match claim_writer(hub, true).await {
+            Err(e) if writer_conflict(&e) => continue,
+            result => result?,
+        };
+        let mut picture = Picture::default();
+        replay(hub, &mut picture, None, None).await?;
+        // A competing delivery could have finished after our first read.
+        // Even preflight refusals must win the same create as repairs.
+        let (repair, at) = match hub.doc_get(name).await? {
+            Some(saved) => (
+                serde_json::from_value::<Repair>(saved.value)?,
+                saved.revision,
+            ),
+            None => {
+                let candidate = Repair::prepare(hub, req, ov, key, &picture)
+                    .await
+                    .unwrap_or_else(|e| Repair {
+                        key: key.into(),
+                        expected: None,
+                        change: Changed::default(),
+                        refusal: Some(e.to_string()),
+                    });
+                if !owns(hub, writer.0).await? {
+                    continue;
+                }
+                match hub
+                    .doc_create(name, serde_json::to_value(&candidate)?)
+                    .await
+                {
+                    Ok(at) => (candidate, at),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
+        ensure!(repair.key == key, "rebuild key changed");
+        if !repair.pending() {
+            return repair.answer();
+        }
+        if !owns(hub, writer.0).await? {
+            continue;
+        }
+        ensure!(
+            picture.docs.get(key) == repair.change.after.as_ref(),
+            "rebuild target moved on"
+        );
+        match hub
+            .doc_update(WRITER, json!({"rebuild":req.env.id}), writer)
+            .await
+        {
+            Ok(_) => return repair.finish(hub, name, at, false).await?.answer(),
+            Err(HubError::Conflict { .. }) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn writer_conflict(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<HubError>(), Some(HubError::Conflict { key, .. }) if key == WRITER)
 }

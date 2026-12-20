@@ -558,14 +558,7 @@ async fn check_writer(hub: &dyn Hub, writer: u64) -> Result<()> {
 // previous row, then CAS that revision. An older writer cannot overwrite
 // a correction even when both covered the same last stream place.
 async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
-    let writer = match hub.doc_get(WRITER).await? {
-        Some(d) => {
-            rebuild::before_takeover(hub, &d.value).await?;
-            hub.doc_update(WRITER, json!({}), d.revision).await?
-        }
-        None => hub.doc_create(WRITER, json!({})).await?,
-    }
-    .0;
+    let writer = rebuild::claim_writer(hub, false).await?.0;
     let mut picture = Picture {
         writer,
         ..Default::default()

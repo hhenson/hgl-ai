@@ -177,7 +177,10 @@ async fn live_rebuild_redelivery_returns_the_original_revision() {
     .unwrap();
     req.body["item"]["id"] = json!(key);
     let ov = serde_json::from_value(req.body.clone()).unwrap();
-    let WayOutcome::Done(first) = p.way(&c, &req, &ov).await else {
+    let other = hgl_ai_state::Projector::default();
+    let (first, concurrent) = tokio::join!(p.way(&c, &req, &ov), other.way(&c, &req, &ov));
+    assert!(first == concurrent, "concurrent rebuilds disagreed");
+    let WayOutcome::Done(first) = first else {
         panic!("repair refused")
     };
     assert!(first.before == Some(damage) && first.after == Some(original.value));

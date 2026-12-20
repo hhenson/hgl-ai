@@ -2013,3 +2013,137 @@ async fn failure_to_prepare_a_rebuild_leaves_the_target_untouched() {
         revision
     );
 }
+
+const LANDER: &str = "doc.state.unit.lander";
+
+async fn damage_lander(bus: &MemoryHub, c: &Ctx, size: usize) -> (Value, Value) {
+    let mut merge = example("override-record.v1", "merge-done");
+    merge["body"]["reason"] = json!("x".repeat(size));
+    let place = bus.inject("evt.lander.override", serde_json::to_vec(&merge).unwrap());
+    bus.until(|h| !h.events(&place).is_empty()).await;
+    let original = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    c.hub
+        .doc_update(LANDER, json!({"damaged":true}), original.revision)
+        .await
+        .unwrap();
+    let mut req = example("override.state.v1", "rebuild");
+    req["body"]["item"]["id"] = json!(LANDER);
+    (req, original.value)
+}
+
+async fn check_repair(bus: &MemoryHub, c: &Ctx, id: &str, original: &Value, revision: u64) {
+    let saved = get(c, &format!("override.{id}")).await;
+    assert_eq!(saved["outcome"], "done", "{}", saved["refusal"]);
+    assert!(saved["before"] == json!({"damaged":true}));
+    assert!(saved["after"] == *original);
+    assert_eq!(saved["revision"], revision);
+    let events: Vec<_> = bus
+        .stored()
+        .into_iter()
+        .filter(|s| s.subject == "evt.state.override")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].decode().unwrap().body == saved);
+}
+
+#[tokio::test]
+async fn racing_rebuild_empty_read_uses_the_winning_journal() {
+    for size in [600_000, 100] {
+        let (bus, c) = context();
+        let a = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let b = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let (req, original) = damage_lander(&bus, &c, size).await;
+        let id = req["env"]["id"].as_str().unwrap();
+        let empty = bus.gate(&format!("get:doc.state.rebuild.{id}"));
+        let completed = bus.gate(&format!("wrote:doc.state.rebuild.{id}"));
+        let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+        empty.reached().await;
+        bus.redeliver(&request);
+        completed.reached().await;
+        let written = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+        assert!(written.value == original);
+        empty.open();
+        bus.until(|h| !h.events(&request).is_empty()).await;
+        completed.open();
+        a.stop().await.unwrap();
+        b.stop().await.unwrap();
+        check_repair(&bus, &c, id, &original, written.revision.0).await;
+        assert_eq!(
+            c.hub.doc_get(LANDER).await.unwrap().unwrap().revision,
+            written.revision
+        );
+    }
+}
+
+#[tokio::test]
+async fn racing_rebuild_interrupted_target_write_resumes_through_journal() {
+    let (bus, c) = context();
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    let (req, original) = damage_lander(&bus, &c, 100).await;
+    let id = req["env"]["id"].as_str().unwrap();
+    bus.cut(LANDER, 0);
+    let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+    service.wait(|s| s.settled.contains(&request)).await;
+    service.stop().await.unwrap();
+    let written = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    assert!(written.value == original);
+    check_repair(&bus, &c, id, &original, written.revision.0).await;
+}
+
+#[tokio::test]
+async fn racing_rebuild_takeover_preserves_revision_across_later_events() {
+    for original_writes_first in [true, false] {
+        takeover_during_repair(original_writes_first).await;
+    }
+}
+
+async fn takeover_during_repair(original_writes_first: bool) {
+    let (bus, c) = context();
+    let a = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    let (req, original) = damage_lander(&bus, &c, 100).await;
+    let id = req["env"]["id"].as_str().unwrap();
+    let target = bus.gate(&format!("put:{LANDER}"));
+    let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+    target.reached().await;
+    let mut b = if original_writes_first {
+        let takeover = bus.gate("put:doc.state.event.writer");
+        let written = bus.gate(&format!("wrote:{LANDER}"));
+        let (started, ()) = tokio::join!(hgl_ai_state::start(c.hub.clone()), async {
+            takeover.reached().await;
+            target.open();
+            written.reached().await;
+            takeover.open();
+        });
+        started.unwrap()
+    } else {
+        hgl_ai_state::start(c.hub.clone()).await.unwrap()
+    };
+    let repaired = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    assert!(repaired.value == original);
+    let revision = repaired.revision;
+    let journal = get(&c, &format!("rebuild.{id}")).await;
+    assert_eq!(journal["change"]["revision"], revision.0);
+    let mut next = example("override-record.v1", "merge-done");
+    next["env"]["id"] = json!("later-merge");
+    next["body"]["request"] = json!("later-request");
+    let place = bus.inject("evt.lander.override", serde_json::to_vec(&next).unwrap());
+    b.wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+        .await;
+    let latest = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    assert!(latest.revision > revision && latest.value != original);
+    if original_writes_first {
+        assert!(a.stop_unless(std::future::ready(())).await.is_none());
+        bus.redeliver(&request);
+        b.wait(|s| s.settled.contains(&request)).await;
+    } else {
+        target.open();
+        bus.until(|h| !h.events(&request).is_empty()).await;
+        a.stop().await.unwrap();
+    }
+    b.stop().await.unwrap();
+    check_repair(&bus, &c, id, &original, revision.0).await;
+    assert_eq!(
+        c.hub.doc_get(LANDER).await.unwrap().unwrap().revision,
+        latest.revision
+    );
+}

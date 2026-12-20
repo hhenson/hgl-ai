@@ -60,9 +60,11 @@ Closed PRs stay available for historical joins and leave the task's
 current PR selection. The rebuild override restores
 one task, PR, seat, host or unit. It saves the original values in
 `doc.state.rebuild.<request>` before replacing the target, then records
-the resulting revision. A successor checks the writer's pending repair
-before publishing newer rows. A redelivered override returns the saved
-change even when the target has moved on.
+the resulting revision. Concurrent attempts use the same journal entry,
+including for size refusals. A successor retains the pending request,
+finishes the conditional write and saves its revision before publishing
+newer rows. A redelivered override returns the saved change even when
+the target has moved on.
 
 Rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
