@@ -16,12 +16,14 @@ pub fn address(seat: &Value) -> String {
     }
 }
 
+type TreeKey = (String, Task, String, bool);
 #[derive(Default)]
 pub struct Fleet {
     hosts: BTreeMap<String, Value>,
     seats: BTreeMap<String, Value>,
     units: BTreeMap<String, Value>,
-    trees: BTreeMap<(String, Task, String, bool), Value>,
+    trees: BTreeMap<TreeKey, Value>,
+    handoffs: BTreeMap<TreeKey, Value>,
     bindings: BTreeMap<String, Value>,
     waits: BTreeMap<String, Value>,
 }
@@ -36,11 +38,53 @@ impl Fleet {
         aside.push(json!({"message":wire,"place":Place::new(EVENTS,seq),"since":e.msg.place,"skip":e.b["request"]}));
         v["aside"] = json!(aside);
     }
+    pub fn binding(&self, parts: &Value) -> Option<&Value> {
+        self.bindings.get(&address(parts))
+    }
+    // A release acknowledges a copy on its old host. It can change the
+    // pending copy list, never the current binding or its task.
+    pub fn current(&self, e: &Event) -> bool {
+        if !matches!(
+            e.kind,
+            "evt.bridge.turn" | "evt.bridge.seat" | "evt.coordinator.decision"
+        ) {
+            return true;
+        }
+        let b = e.b;
+        let coordinator = e.kind == "evt.coordinator.decision";
+        if !coordinator && b["state"] == "released" {
+            return false;
+        }
+        let parts = if coordinator {
+            &b["binding"]["worker"]
+        } else {
+            &b["seat"]
+        };
+        let Some(old) = self.binding(parts) else {
+            return true;
+        };
+        let host = if coordinator {
+            &b["binding"]["host"]
+        } else {
+            &b["host"]
+        };
+        let number = b["binding"]["number"].as_u64().or(b["binding"].as_u64());
+        match (number, old["number"].as_u64()) {
+            (Some(n), Some(m)) if n != m => n > m,
+            _ => old["host"] == *host,
+        }
+    }
     pub fn trees(&self, t: &Task) -> Vec<Value> {
         self.trees
             .iter()
             .filter(|((_, task, ..), _)| task == t)
-            .map(|(_, v)| v.clone())
+            .map(|(key, v)| {
+                let mut tree = v.clone();
+                if let Some(h) = self.handoffs.get(key) {
+                    tree["handoff"] = h.clone();
+                }
+                tree
+            })
             .collect()
     }
     pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> BTreeSet<Task> {
@@ -99,6 +143,9 @@ impl Fleet {
                                 trees.push(v)
                             }
                         }
+                        for key in old.keys() {
+                            self.handoffs.remove(key);
+                        }
                         let state = pick(h, &["units", "boot", "drain", "seats"]);
                         *h = pick(
                             b,
@@ -118,6 +165,9 @@ impl Fleet {
                             ],
                         );
                         extend(h, state);
+                        if !schema::field("doc.state.host.v1", "power", &h["power"]) {
+                            remove(h, &["power"]);
+                        }
                         // host.v1's trees arm requires a v2 seat or builder.
                         // Keep the bridge's complete inventory too, without paths.
                         h["tree_inventory"] = Value::Array(inventory);
@@ -143,8 +193,13 @@ impl Fleet {
                         }
                     }
                     _ => {
-                        self.seat(e, out);
-                        if e.kind == "evt.bridge.turn"
+                        let current = self.current(e);
+                        if current || b["state"] == "released" {
+                            self.seat(e, out);
+                        }
+                        if current
+                            && e.kind == "evt.bridge.turn"
+                            && b["target"]["review"] != true
                             && let Some(t) = e.task()
                         {
                             for n in rows(&b["trigger"]) {
@@ -152,14 +207,13 @@ impl Fleet {
                                 let Some(seq) = n["seq"].as_u64() else {
                                     continue;
                                 };
-                                if let Some(tree) =
-                                    self.trees
-                                        .get_mut(&(host.into(), t.clone(), s.into(), false))
-                                    && (tree.get("handoff").is_none()
-                                        || matches!(text(&n["kind"]), "assign" | "sendback"))
-                                    && tree["handoff"]["seq"].as_u64() < Some(seq)
-                                {
-                                    tree["handoff"] = json!({"seq":seq,"at":n["at"].as_str().unwrap_or(&e.stamp)});
+                                let key = (host.into(), t.clone(), s.into(), false);
+                                if self.handoffs.get(&key).is_none_or(|old| {
+                                    matches!(text(&n["kind"]), "assign" | "sendback")
+                                        && old["seq"].as_u64() < Some(seq)
+                                }) {
+                                    let handoff = json!({"seq":seq,"at":n["at"].as_str().unwrap_or(&e.stamp)});
+                                    self.handoffs.insert(key, handoff);
                                 }
                             }
                         }

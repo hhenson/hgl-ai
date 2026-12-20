@@ -25,18 +25,28 @@ impl Thread {
                 "verdict",
             ],
         );
-        match text(&b["kind"]) {
-            "issue-opened" | "issue-edited" if b["title"].is_string() => {
+        match (e.kind, text(&b["kind"])) {
+            ("evt.forge.issue", "issue-opened" | "issue-edited")
+                if b["title"].is_string() || b["body"].is_string() =>
+            {
                 update(&mut self.issue, piece);
             }
-            "review" if b.get("author").is_some() && e.about.get("head").is_some() => {
-                let id = b["review"].as_u64().unwrap();
+            ("evt.forge.review", "review")
+                if b.get("author").is_some() && e.about.get("head").is_some() =>
+            {
+                let Some(id) = b["review"].as_u64() else {
+                    return;
+                };
                 piece["id"] = json!(id);
                 extend(&mut piece, pick(&e.about, &["pr", "head"]));
                 self.reviews.insert(id, piece);
             }
-            "comment-created" | "comment-edited" if b.get("body").is_some() => {
-                let id = b["comment"].as_u64().unwrap();
+            ("evt.forge.comment", "comment-created" | "comment-edited")
+                if b.get("body").is_some() =>
+            {
+                let Some(id) = b["comment"].as_u64() else {
+                    return;
+                };
                 piece["id"] = json!(id);
                 if b.get("review").is_some() {
                     piece["review"] = b["review"].clone();
@@ -47,8 +57,11 @@ impl Thread {
                 }
                 update(self.comments.entry(id).or_default(), piece);
             }
-            "comment-deleted" => {
-                self.comments.remove(&b["comment"].as_u64().unwrap());
+            ("evt.forge.comment", "comment-deleted") => {
+                let Some(id) = b["comment"].as_u64() else {
+                    return;
+                };
+                self.comments.remove(&id);
             }
             _ => return,
         }
@@ -155,6 +168,10 @@ fn update(v: &mut Value, piece: Value) {
         }
         return;
     }
-    remove(v, &["cut", "title_cut"]);
+    for (field, marker) in [("body", "cut"), ("title", "title_cut")] {
+        if piece.get(field).is_some() {
+            remove(v, &[marker]);
+        }
+    }
     extend(v, piece);
 }

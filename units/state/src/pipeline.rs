@@ -13,21 +13,68 @@ pub struct Table {
 #[derive(Default)]
 struct Row {
     doc: Value,
+    opened: u64,
+    authoritative: bool,
+    closed: bool,
     items: Vec<Value>,
     active: Option<Value>,
     wait: Option<Value>,
 }
+fn forge_action<'a>(e: &'a Event) -> &'a str {
+    if e.kind == "evt.forge.pr" {
+        text(&e.b["kind"])
+    } else {
+        ""
+    }
+}
+fn names_head(action: &str) -> bool {
+    matches!(
+        action,
+        "pull-request-read"
+            | "pull-request-synchronized"
+            | "pull-request-opened"
+            | "pull-request-merged"
+    )
+}
 impl Table {
+    // A link can arrive after comments or reviews. Discover it before
+    // replay, subject to the same forge head that was known at its place.
+    pub fn discover(&mut self, e: &Event, heads: &mut BTreeMap<(String, u64), String>) {
+        let Some(key) = e.pr() else { return };
+        if let Some(h) = e.head() {
+            if names_head(forge_action(e)) {
+                heads.insert(key.clone(), h.to_owned());
+            } else if heads.get(&key).is_some_and(|current| current != h) {
+                return;
+            }
+        }
+        if let Some(t) = e.task().filter(|t| t.repo == key.0) {
+            self.links.entry(key).or_insert(t);
+        }
+    }
     pub fn task_prs(&self, t: &Task) -> Option<Value> {
         self.rows
             .values()
-            .filter(|r| Task::read(&r.doc["task"]).as_ref() == Some(t))
-            .max_by_key(|r| r.doc["folded"]["place"].as_u64())
+            .filter(|r| !r.closed && Task::read(&r.doc["task"]).as_ref() == Some(t))
+            .max_by_key(|r| r.opened)
             .map(|r| pick(&r.doc, &["number", "head"]))
+    }
+    // Historical reviews still belong to the task. Only the current PR
+    // and head can change its review and landing state.
+    pub fn current(&self, t: &Task, e: &Event) -> bool {
+        let Some(key) = e.pr() else { return true };
+        let Some(row) = self.rows.get(&key) else {
+            return true;
+        };
+        e.head().is_none_or(|h| row.doc["head"] == h)
+            && (e.kind == "evt.lander.landed"
+                || self.task_prs(t).is_some_and(|pr| pr["number"] == key.1))
     }
     pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
-        let repo = e.about["repo"].as_str().or(b["repo"].as_str())?;
+        let repo = e.about["repo"]
+            .as_str()
+            .or_else(|| e.field("repo").as_str())?;
         if !hgl_ai_kit::hub::is_repo(repo) {
             return None;
         }
@@ -51,8 +98,21 @@ impl Table {
                 }
             }
         }
-        let pr = e.about["pr"].as_u64().or(b["pr"].as_u64())?;
-        let key = (repo.to_owned(), pr);
+        let key = e.pr()?;
+        let pr = key.1;
+        let head = e.head();
+        let action = forge_action(e);
+        let opens = action == "pull-request-opened";
+        let closes = matches!(action, "pull-request-closed" | "pull-request-merged")
+            || e.kind == "evt.lander.landed";
+        let authoritative = names_head(action);
+        if let Some(row) = self.rows.get(&key) {
+            let stale = head.is_some_and(|h| row.doc["head"] != h)
+                && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"));
+            if stale || (row.closed && !opens && !closes) {
+                return self.links.get(&key).cloned();
+            }
+        }
         if let Some(t) = e.task().filter(|t| t.repo == repo) {
             self.links.insert(key.clone(), t);
         }
@@ -60,33 +120,33 @@ impl Table {
         if task.is_none() {
             self.orphans.insert(key.clone());
         }
-        let head = e.about["head"]
-            .as_str()
-            .or(b["head"].as_str())
-            .filter(|s| hgl_ai_kit::hub::is_head(s));
         if let Some(head) = head {
             let row = self.rows.entry(key.clone()).or_default();
-            if row.doc["head"] != head {
-                if row.doc.is_object()
-                    && !matches!(
-                        text(&b["kind"]),
-                        "pull-request-synchronized" | "pull-request-opened" | "pull-request-read"
-                    )
-                    && e.kind != "evt.roles.ready"
-                {
-                    return None;
-                }
+            if row.doc["head"] != head || (opens && row.closed) {
+                let opened = if row.opened == 0 || opens {
+                    e.msg.place.seq
+                } else {
+                    row.opened
+                };
                 *row = Row {
                     doc: json!({"repo":repo,"number":pr,"head":head}),
+                    opened,
                     ..Default::default()
                 };
             }
+            row.authoritative |= authoritative;
         }
         let Some(row) = self.rows.get_mut(&key) else {
             return task;
         };
         if let Some(t) = &task {
             row.doc["task"] = t.value();
+        }
+        if closes {
+            row.closed = true;
+            row.doc["closed"] = json!(true);
+            row.items.clear();
+            row.wait = None;
         }
         match e.kind {
             "evt.forge.pr" if b["kind"] == "pull-request-read" => {
@@ -171,6 +231,11 @@ impl Row {
             return;
         }
         let main = &b["base_sha"];
+        if !matches!(text(&b["arch"]), "aarch64" | "arm64" | "x86_64")
+            || !matches!(text(&b["platform"]), "linux" | "macos" | "windows")
+        {
+            return;
+        }
         let platform = format!(
             "{}-{}",
             text(&b["platform"]),

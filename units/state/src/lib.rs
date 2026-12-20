@@ -109,20 +109,51 @@ impl<'a> Event<'a> {
             folded: json!({"id":m.env.id,"place":m.place.seq}),
         }
     }
-    fn task(&self) -> Option<Task> {
-        if self.kind == "evt.forge.issue"
-            || (self.kind == "evt.forge.comment" && self.about["pr"].is_null())
+    fn field(&self, name: &str) -> &Value {
+        if self.b.get(name).is_some()
+            && schema::declares(&format!("{}.v{}", self.kind, self.msg.env.v), name, self.b)
         {
-            return Task::read(&json!({"repo":self.about["repo"],"issue":self.b["number"]}));
+            &self.b[name]
+        } else {
+            &Value::Null
         }
-        Task::read(&self.b["task"])
-            .or_else(|| Task::read(&self.about))
-            .or_else(|| Task::read(&self.b["seat"]))
+    }
+    fn tasks(&self) -> impl Iterator<Item = Task> + '_ {
+        let forge_issue = self.kind == "evt.forge.issue"
+            || (self.kind == "evt.forge.comment" && self.about["pr"].is_null());
+        let number = forge_issue
+            .then(|| Task::read(&json!({"repo":self.about["repo"],"issue":self.b["number"]})))
+            .flatten();
+        number.into_iter().chain(Task::read(&self.about)).chain(
+            [
+                self.field("task"),
+                self.field("seat"),
+                self.field("worker"),
+                &self.field("binding")["worker"],
+                self.field("target"),
+                &self.field("ready_authors")["task"],
+            ]
+            .into_iter()
+            .filter_map(Task::read),
+        )
+    }
+    fn task(&self) -> Option<Task> {
+        self.tasks().next()
     }
     fn pr(&self) -> Option<(String, u64)> {
-        let repo = self.about["repo"].as_str().or(self.b["repo"].as_str())?;
-        let pr = self.about["pr"].as_u64().or(self.b["pr"].as_u64())?;
-        Some((repo.to_owned(), pr))
+        let repo = self.about["repo"]
+            .as_str()
+            .or_else(|| self.field("repo").as_str())?;
+        let pr = self.about["pr"]
+            .as_u64()
+            .or_else(|| self.field("pr").as_u64())?;
+        Some((repo.into(), pr))
+    }
+    fn head(&self) -> Option<&str> {
+        self.about["head"]
+            .as_str()
+            .or_else(|| self.field("head").as_str())
+            .filter(|s| hgl_ai_kit::hub::is_head(s))
     }
     fn valid(&self) -> bool {
         let name = match self.kind.rsplit('.').next() {
@@ -137,9 +168,47 @@ impl<'a> Event<'a> {
         {
             return false;
         }
-        if self.kind == "evt.lander.landed" {
+        let mut tasks = self.tasks();
+        if let Some(t) = tasks.next()
+            && (tasks.any(|other| other != t)
+                || self.about["repo"].as_str().is_some_and(|r| r != t.repo)
+                || self.field("repo").as_str().is_some_and(|r| r != t.repo)
+                || rows(self.field("workers"))
+                    .iter()
+                    .any(|w| Task::read(&w["worker"]).is_some_and(|worker| worker != t)))
+        {
+            return false;
+        }
+        for key in ["repo", "pr", "head"] {
+            // A custom probe can build a different commit for the request.
+            if key == "head" && self.kind == "evt.builder.built" && self.b["purpose"] == "custom" {
+                continue;
+            }
+            if !self.about[key].is_null()
+                && !self.field(key).is_null()
+                && self.about[key] != *self.field(key)
+            {
+                return false;
+            }
+        }
+        if self.kind == "evt.coordinator.decision"
+            && self.b["worker"].is_object()
+            && self.b["binding"]["worker"].is_object()
+            && self.b["worker"] != self.b["binding"]["worker"]
+        {
+            return false;
+        }
+        let repo = self.about["repo"]
+            .as_str()
+            .is_some_and(hgl_ai_kit::hub::is_repo);
+        let pr = self.about["pr"].as_u64().is_some_and(|n| n > 0);
+        if self.kind == "evt.lander.landed"
+            || (self.kind == "evt.forge.pr" && self.b["kind"] == "pull-request-merged")
+        {
             let good = |s: &str| hgl_ai_kit::hub::is_head(s) && s.bytes().any(|b| b != b'0');
-            if !good(text(&self.about["head"]))
+            if !repo
+                || !pr
+                || !good(text(&self.about["head"]))
                 || ["merge_commit", "previous_main", "resulting_main"]
                     .iter()
                     .filter_map(|k| self.b["merge"].get(k))
@@ -148,14 +217,79 @@ impl<'a> Event<'a> {
                 return false;
             }
         }
-        self.unit != "forge"
-            || (text(&self.b["title"]).len() <= 1024 && text(&self.b["body"]).len() <= 262144)
+        let b = self.b;
+        match self.kind {
+            "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment" => {
+                repo && text(&b["title"]).len() <= 1024
+                    && text(&b["body"]).len() <= 262144
+                    && match self.kind {
+                        "evt.forge.issue" => !pr,
+                        "evt.forge.comment" => !pr || self.about["pr"] == b["number"],
+                        "evt.forge.review" => pr && self.head().is_some(),
+                        _ => pr,
+                    }
+            }
+            "evt.bridge.host" => rows(&b["trees"])
+                .iter()
+                .all(|tree| valid_tree(text(&b["host"]), tree)),
+            "evt.bridge.turn" => valid_turn(b),
+            "evt.bridge.seat" => {
+                b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
+            }
+            _ => true,
+        }
     }
+}
+
+fn valid_tree(host: &str, tree: &Value) -> bool {
+    let Some(key) = tree["key"].as_str() else {
+        return true;
+    };
+    if tree["kind"] == "main" {
+        return key == format!("{host}={}", text(&tree["repo"]));
+    }
+    let Some(Task { repo, issue }) = Task::read(&tree["task"]) else {
+        return false;
+    };
+    if let Some(seat) = tree["seat"].as_str() {
+        let suffix = if tree["review"] == true {
+            "-review"
+        } else {
+            ""
+        };
+        return key == format!("{host}.{seat}.{repo}-{issue}{suffix}");
+    }
+    let mut expected = format!("{host}={repo}={issue}");
+    if let Some(kind) = tree["kind"].as_str().filter(|&kind| kind != "task") {
+        write!(expected, "={kind}").unwrap();
+    }
+    key == expected
+}
+fn valid_turn(b: &Value) -> bool {
+    let notes = rows(&b["notes"]);
+    // A probe has no note or trigger and emits only its end.
+    if notes.is_empty() {
+        return b["note"].is_null()
+            && rows(&b["trigger"]).is_empty()
+            && matches!(text(&b["phase"]), "ended" | "failed" | "round-end-done")
+            && !(b["override"].is_string() && b["from_turn"].is_string());
+    }
+    if b["override"].is_string() || b["from_turn"].is_string() || b["phase"] == "round-end-done" {
+        return false;
+    }
+    let cause = &b["note"];
+    cause.is_null()
+        || notes.iter().any(|n| {
+            ["seq", "kind", "from"]
+                .iter()
+                .all(|k| cause[k].is_null() || n[k].is_null() || cause[k] == n[k])
+        })
 }
 
 #[derive(Default)]
 struct Picture {
     through: u64,
+    writer: u64,
     ids: BTreeMap<String, u64>,
     docs: BTreeMap<String, Value>,
     dirty: BTreeSet<String>,
@@ -185,7 +319,7 @@ impl Picture {
             && let Some(seq) = self.ids.get(text(&e.b["item"]["id"]))
             && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
         {
-            self.fleet.skip(e, *seq, doc.value);
+            self.fleet.skip(e, *seq, wire(&doc.value).clone());
         }
         let mut tasks = self.fleet.fold(e, &mut changes);
         if let Some(t) = e.task() {
@@ -222,7 +356,10 @@ impl Picture {
         for t in tasks {
             let work = self.work.entry(t.clone()).or_default();
             work.fold(&t, e, &self.fleet, &self.table, &mut changes);
-            if e.unit == "forge" {
+            if matches!(
+                e.kind,
+                "evt.forge.issue" | "evt.forge.comment" | "evt.forge.review"
+            ) {
                 self.threads
                     .entry(t.clone())
                     .or_default()
@@ -230,36 +367,140 @@ impl Picture {
             }
         }
         for (key, doc) in changes {
+            let kind = key.split('.').nth(2).context("invalid projection key")?;
+            let version = if matches!(kind, "seat" | "thread") {
+                2
+            } else {
+                1
+            };
+            ensure!(
+                schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
+                "invalid {kind} projection"
+            );
             self.publish(key, doc)
         }
         Ok(())
     }
 }
 
-// v2 cap::lifecycle::restore. The kit gives a durable stream and fetch by
-// id, but no bounded history scan. An immutable place index survives the
-// consumer's acknowledgement and gives rebuild its finite replay boundary.
-async fn restore(hub: &dyn Hub) -> Result<Picture> {
-    let mut picture = Picture::default();
+// Old index entries contain just the message. A new entry stays pending
+// until all its projections succeed. Keep its original time across the CAS.
+fn wire(v: &Value) -> &Value {
+    v.get("message").unwrap_or(v)
+}
+fn disposition(msg: &Message) -> Option<(&str, bool)> {
+    if msg.env.kind != "evt.state.override" || msg.body["outcome"] != "done" {
+        return None;
+    }
+    let id = msg.body["item"]["id"].as_str()?;
+    match text(&msg.body["way"]) {
+        "skip" => Some((id, false)),
+        "unskip" => Some((id, true)),
+        _ => None,
+    }
+}
+
+const WRITER: &str = "doc.state.event.writer";
+async fn check_writer(hub: &dyn Hub, writer: u64) -> Result<()> {
+    ensure!(
+        hub.doc_get(WRITER)
+            .await?
+            .is_some_and(|d| d.revision.0 == writer),
+        "another writer took over replay"
+    );
+    Ok(())
+}
+
+// Claim a new generation before scanning. Compare it after reading the
+// previous row, then CAS that revision. An older writer cannot overwrite
+// a correction even when both covered the same last stream place.
+async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
+    let writer = match hub.doc_get(WRITER).await? {
+        Some(d) => hub.doc_update(WRITER, json!({}), d.revision).await?,
+        None => hub.doc_create(WRITER, json!({})).await?,
+    }
+    .0;
+    let mut picture = Picture {
+        writer,
+        ..Default::default()
+    };
     let mut keys = hub.doc_keys("doc.state.event.").await?;
     keys.sort();
     let mut history = Vec::new();
-    for key in keys {
+    let mut decisions = BTreeMap::new();
+    let mut excluded = Vec::new();
+    for key in keys.into_iter().filter(|k| k != WRITER) {
         let seq = key.rsplit('.').next().unwrap().parse()?;
         let doc = hub.doc_get(&key).await?.context("missing event")?;
-        let msg = Message::decode(&serde_json::to_vec(&doc.value)?, Place::new(EVENTS, seq))
-            .map_err(anyhow::Error::msg)?;
-        let event = Event::new(&msg, utc_stamp(doc.created));
-        // A review may predate the first event naming both numbers.
-        if let (Some(k), Some(t)) = (event.pr(), event.task())
-            && k.0 == t.repo
-        {
-            picture.table.links.entry(k).or_insert(t);
+        let msg = Message::decode(
+            &serde_json::to_vec(wire(&doc.value))?,
+            Place::new(EVENTS, seq),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let at = doc.value["at"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| utc_stamp(doc.created));
+        let applied = doc.value["pending"] != true || Some(seq) == delivering;
+        if applied && let Some((id, take)) = disposition(&msg) {
+            decisions.insert(id.to_owned(), take);
         }
-        history.push((event.at, msg));
+        history.push((at, msg, applied));
     }
-    for (at, msg) in history {
-        picture.fold(hub, &Event::new(&msg, at)).await?;
+    // Resolve skips before discovering links. An unskip puts the original
+    // event at its place, even if its first attempt never committed.
+    let mut heads = BTreeMap::new();
+    for (at, msg, applied) in &mut history {
+        if let Some(take) = decisions.get(&msg.env.id) {
+            *applied = *take;
+        }
+        if !*applied {
+            continue;
+        }
+        let event = Event::new(msg, at.clone());
+        picture.table.discover(&event, &mut heads);
+    }
+    for (at, msg, applied) in history {
+        if applied {
+            picture.fold(hub, &Event::new(&msg, at)).await?;
+        } else {
+            // Keep the original wire available for the unit's aside.
+            picture.through = msg.place.seq;
+            picture.ids.insert(msg.env.id.clone(), msg.place.seq);
+            if decisions.get(&msg.env.id) == Some(&false) {
+                excluded.push(msg);
+            }
+        }
+    }
+    // A cut can leave the first timeline visible without its task. A key
+    // with an earlier contributor is already repaired by the normal fold.
+    // The kit has no delete, so empty a skipped first write in place.
+    for msg in excluded {
+        let Some(folded) = picture
+            .docs
+            .get("doc.state.unit.state")
+            .map(|v| v["folded"].clone())
+        else {
+            continue;
+        };
+        let event = Event::new(&msg, String::new());
+        let Some(t) = event.task() else { continue };
+        for kind in ["timeline", "task"] {
+            let key = format!("doc.state.{kind}.{}", t.key());
+            if picture.docs.contains_key(&key) {
+                continue;
+            }
+            if let Some(old) = hub.doc_get(&key).await?
+                && old.value["folded"]["id"] == msg.env.id
+            {
+                let mut value = t.value();
+                value["folded"] = folded.clone();
+                if kind == "timeline" {
+                    value["rows"] = json!([]);
+                }
+                picture.publish(key, value);
+            }
+        }
     }
     Ok(picture)
 }
@@ -276,11 +517,13 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
     });
     for k in keys {
         let new = &picture.docs[k];
-        match hub.doc_get(k).await? {
+        let old = hub.doc_get(k).await?;
+        check_writer(hub, picture.writer).await?;
+        match old {
             Some(old) if old.value == *new => continue,
             Some(old) => {
                 ensure!(
-                    old.value["folded"]["place"].as_u64() <= new["folded"]["place"].as_u64(),
+                    old.value["folded"]["place"].as_u64() <= Some(picture.through),
                     "newer fold already published"
                 );
                 hub.doc_update(k, new.clone(), old.revision).await?;
@@ -301,42 +544,59 @@ impl Projector {
     async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<()> {
         let mut slot = self.0.lock().await;
         let key = format!("doc.state.event.{:020}", msg.place.seq);
-        let rev = match hub.doc_create(&key, msg.to_json()).await {
-            Ok(rev) => Some(rev),
-            Err(HubError::Conflict { .. }) => {
-                let indexed = hub.doc_get(&key).await?.context("missing event")?;
-                ensure!(
-                    indexed.value == msg.to_json(),
-                    "EVT place reused by a different event"
-                );
-                None
-            }
-            Err(e) => return Err(e.into()),
+        let created = match hub
+            .doc_create(&key, json!({"message":msg.to_json(),"pending":true}))
+            .await
+        {
+            Ok(_) => true,
+            Err(HubError::Conflict { .. }) => false,
+            Err(err) => return Err(err.into()),
         };
-        let e = Event::new(msg, String::new());
+        let saved = hub.doc_get(&key).await?.context("missing event")?;
+        ensure!(
+            *wire(&saved.value) == msg.to_json(),
+            "EVT place reused by a different event"
+        );
+        let e = Event::new(msg, utc_stamp(saved.created));
         let mut picture = match slot.take() {
             Some(mut p)
-                if msg.place.seq > p.through
-                    && rev.is_some()
+                if created
+                    && msg.place.seq > p.through
+                    && disposition(msg).is_none()
                     && !(e.task().is_some()
                         && e.pr().is_some_and(|k| p.table.orphans.contains(&k))) =>
             {
-                let saved = hub.doc_get(&key).await?.context("event disappeared")?;
-                p.fold(hub, &Event::new(msg, utc_stamp(saved.created)))
-                    .await?;
+                p.fold(hub, &e).await?;
                 p
             }
-            _ => restore(hub).await?,
+            _ => restore(hub, Some(msg.place.seq)).await?,
         };
         publish(hub, &mut picture).await?;
+        if saved.value["pending"] == true {
+            check_writer(hub, picture.writer).await?;
+            hub.doc_update(
+                &key,
+                json!({"message":msg.to_json(),"at":e.at}),
+                saved.revision,
+            )
+            .await?;
+        }
         *slot = Some(picture);
         Ok(())
     }
     async fn rebuild(&self, hub: &dyn Hub, key: &str) -> Result<Changed> {
-        let _guard = self.0.lock().await;
-        let mut p = restore(hub).await?;
+        let mut guard = self.0.lock().await;
+        *guard = None;
+        let mut p = restore(hub, None).await?;
         let value = p.docs.remove(key).context("no events for that key")?;
         let old = hub.doc_get(key).await?;
+        check_writer(hub, p.writer).await?;
+        ensure!(
+            old.as_ref()
+                .and_then(|d| d.value["folded"]["place"].as_u64())
+                <= Some(p.through),
+            "newer fold already published"
+        );
         let revision = match &old {
             Some(d) if d.value == value => d.revision,
             Some(d) => hub.doc_update(key, value.clone(), d.revision).await?,
@@ -377,7 +637,7 @@ impl Unit for Projector {
 pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
     // Repair interrupted writes even on a quiet stream. Do this before
     // announcing up so a deployed reader never races startup recovery.
-    let mut picture = restore(hub.as_ref()).await.map_err(start_error)?;
+    let mut picture = restore(hub.as_ref(), None).await.map_err(start_error)?;
     publish(hub.as_ref(), &mut picture)
         .await
         .map_err(start_error)?;

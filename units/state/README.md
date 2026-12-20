@@ -23,9 +23,16 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 ## Recovery and limits
 
 The single writer indexes accepted events under private
-`doc.state.event.<place>` keys before updating projections. A restart,
-redelivery or late event replays this index in order. Parts precede their
-header and the timeline precedes the task. The rebuild override restores
+`doc.state.event.<place>` keys. An entry stays pending until the document
+writes succeed. Recovery replays committed entries in order, excluding
+events set aside by state. Unskip restores the original place. A writer
+checks its replay generation, coverage and the document revision before
+replacing a row. A late event may lower the row's last contributing place.
+
+Parts precede their header and the timeline precedes the task. A skip
+can leave an empty first timeline because the kit cannot delete it.
+Closed PRs stay available for historical joins and leave the task's
+current PR selection. The rebuild override restores
 one task, PR, seat, host or unit. Preserve the index with the durable
 consumer. The kit has no bounded EVT scan or acceptance timestamp, so the
 index grows with history and its first hub write supplies the observation time.

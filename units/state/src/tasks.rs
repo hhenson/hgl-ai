@@ -11,6 +11,8 @@ struct LastNote {
     sender: String,
     recipient: String,
     at: String,
+    #[serde(skip)]
+    source: u8,
 }
 #[derive(Default)]
 struct NotesIndex {
@@ -20,11 +22,19 @@ struct NotesIndex {
 impl NotesIndex {
     fn add(&mut self, l: LastNote) {
         for seat in [&l.sender, &l.recipient] {
-            if self.by_seat.get(seat).is_none_or(|n| l.seq >= n.seq) {
+            if self
+                .by_seat
+                .get(seat)
+                .is_none_or(|n| (l.seq, l.source) > (n.seq, n.source))
+            {
                 self.by_seat.insert(seat.clone(), l.clone());
             }
         }
-        if self.by_task.as_ref().is_none_or(|n| l.seq >= n.seq) {
+        if self
+            .by_task
+            .as_ref()
+            .is_none_or(|n| (l.seq, l.source) > (n.seq, n.source))
+        {
             self.by_task = Some(l);
         }
     }
@@ -42,6 +52,23 @@ struct Assignment {
     ended: bool,
     row: Value,
 }
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Wait {
+    Note(String),
+    Bound(String),
+    Allowance(String),
+    Push(String),
+    Work {
+        unit: String,
+        id: String,
+        ask: Option<String>,
+        pr: Option<u64>,
+    },
+    Ready,
+    Owner,
+    Landing,
+}
+
 #[derive(Default)]
 pub(super) struct Work {
     row: Value,
@@ -49,11 +76,12 @@ pub(super) struct Work {
     pending: BTreeMap<u64, Assignment>,
     started: BTreeSet<String>,
     sendbacks: BTreeSet<String>,
-    turns: BTreeMap<String, String>,
+    closed_notes: BTreeSet<u64>,
+    turns: BTreeMap<String, (String, String)>,
     progress: BTreeMap<(String, String), Value>,
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
-    waiting: Option<(String, String)>,
+    waiting: BTreeMap<Wait, (String, String)>,
     holds: BTreeSet<String>,
     landing: bool,
     fixing: bool,
@@ -74,7 +102,7 @@ impl Work {
     fn finish(&mut self) {
         self.done = true;
         self.landing = false;
-        self.waiting = None;
+        self.waiting.clear();
         remove(&mut self.row, &["slot", "queue"]);
         self.end("all");
     }
@@ -90,7 +118,18 @@ impl Work {
         }
         let Some(seq) = n["seq"].as_u64() else { return };
         let at = n["time"].as_str().or(n["at"].as_str()).unwrap_or(stamp);
-        let from = n["from"].as_str().unwrap_or("coordinator");
+        let from = if decision {
+            "coordinator"
+        } else {
+            text(&n["from"])
+        };
+        let source = if decision {
+            2
+        } else if n["at"].is_string() {
+            1
+        } else {
+            0
+        };
         if hgl_ai_kit::hub::is_seat(seat) && hgl_ai_kit::hub::is_seat(from) && !kind.is_empty() {
             let last = LastNote {
                 seq,
@@ -98,12 +137,16 @@ impl Work {
                 sender: from.into(),
                 recipient: seat.into(),
                 at: at.into(),
+                source,
             };
             if schema::field("doc.state.task.v1", "last", &json!(last)) {
                 self.notes.add(last);
             }
         }
         if kind == "closed" {
+            if !self.closed_notes.insert(seq) {
+                return;
+            }
             self.end(seat);
             remove(&mut self.row, &["slot"]);
             self.done = true;
@@ -156,21 +199,25 @@ impl Work {
         extend(&mut row, pick(entry, &["cost"]));
         *entry = row;
     }
-    fn wait(&mut self, on: &str, detail: &str) {
-        self.waiting = Some((on.into(), single_line(detail, 200)))
+    fn wait(&mut self, key: Wait, on: &str, detail: &str) {
+        self.waiting
+            .insert(key, (on.into(), single_line(detail, 200)));
     }
     fn await_turn(&mut self, kind: &str, id: &str) {
         if self.started.contains(id) {
             return;
         }
+        let key = Wait::Note(id.into());
         if matches!(kind, "review" | "signoff") {
-            self.wait(kind, "");
-        } else if !matches!(
-            self.waiting.as_ref().map(|w| w.0.as_str()),
-            Some("allowance" | "push" | "review" | "signoff")
-        ) {
-            self.wait("turn", kind)
+            self.waiting.remove(&Wait::Ready);
+            self.wait(key, kind, "");
+        } else {
+            self.wait(key, "turn", kind);
         }
+    }
+    fn retire_note(&mut self, id: &str) {
+        self.started.insert(id.into());
+        self.waiting.remove(&Wait::Note(id.into()));
     }
     fn decision(&mut self, e: &Event) {
         let b = e.b;
@@ -190,13 +237,27 @@ impl Work {
         }
         match action {
             "land" => self.landing = true,
-            "block" | "park" | "escalate" => self.wait("owner", text(&b["reason"])),
-            "unblock" => self.waiting = None,
+            "block" | "park" | "escalate" => self.wait(Wait::Owner, "owner", text(&b["reason"])),
+            "unblock" => {
+                self.waiting.remove(&Wait::Owner);
+            }
             "review" | "signoff" | "assign" | "sendback" | "debug" | "write-tests" | "pin" => {
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
-                self.await_turn(action, text(&note["id"]));
+                if let Some(id) = note["id"].as_str() {
+                    self.await_turn(action, id)
+                } else if worker.is_object() {
+                    self.wait(
+                        Wait::Bound(to),
+                        if matches!(action, "review" | "signoff") {
+                            action
+                        } else {
+                            "turn"
+                        },
+                        action,
+                    );
+                }
             }
             _ => {}
         }
@@ -212,40 +273,53 @@ impl Work {
                 .and_then(|t| t["to"].as_str())
                 .or(e.msg.env.seat.as_deref())
                 .unwrap_or(&seat);
-            self.note(n, text(&n["kind"]), recipient, false, at);
+            self.retire_note(text(&n["id"]));
+            let mut evidence = n.clone();
+            if let Some(trigger) = trigger {
+                extend(&mut evidence, pick(trigger, &["at"]));
+                if n["from"].is_null() {
+                    extend(&mut evidence, pick(trigger, &["from"]));
+                }
+            }
+            self.note(&evidence, text(&n["kind"]), recipient, false, at);
         }
         match text(&b["phase"]) {
             "started" => {
                 self.holds.remove(&seat);
-                self.waiting = None;
+                self.waiting.remove(&Wait::Bound(seat.clone()));
+                self.waiting.remove(&Wait::Allowance(seat.clone()));
+                self.waiting.remove(&Wait::Allowance(String::new()));
                 let role = b["role"].as_str().unwrap_or(text(&b["seat"]["role"]));
                 let name = match role {
                     "reviewer" | "review" => "REVIEWING",
                     "debugger" | "debug" => "DEBUGGING",
                     "test-writer" | "test" => "TESTING",
                     s if s.starts_with("review-") => "REVIEWING",
-                    "implementor" | "impl" if self.fixing => "FIXING",
+
                     _ => "CODING",
                 };
-                self.turns.insert(id, name.into());
+                if name == "REVIEWING" {
+                    self.waiting.remove(&Wait::Ready);
+                }
+                self.turns.insert(id, (seat, name.into()));
             }
             "ended" | "failed" => {
                 self.turns.remove(&id);
                 if b["forge_has"] == false {
-                    self.wait("push", "round end");
+                    self.wait(Wait::Push(id), "push", "round end");
                 } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
-                    self.wait("allowance", "");
+                    self.wait(Wait::Allowance(seat), "allowance", "");
                 } else if b["outcome"] == "blocked" {
-                    self.wait("owner", "");
+                    self.wait(Wait::Owner, "owner", "");
                 }
             }
-            "round-end-done" if self.waiting.as_ref().is_some_and(|w| w.0 == "push") => {
-                self.waiting = None
+            "round-end-done" => {
+                self.waiting.remove(&Wait::Push(id));
             }
             _ => {}
         }
     }
-    fn read(&mut self, e: &Event) {
+    fn read(&mut self, e: &Event, fleet: &Fleet) {
         let b = e.b;
         match e.kind {
             "evt.forge.issue" => match text(&b["kind"]) {
@@ -286,16 +360,25 @@ impl Work {
                 self.holds.remove(&seat);
                 match text(&b["state"]) {
                     "bound" => {
-                        self.bind(&b["seat"], &b["binding"]);
-                        if self.waiting.is_none() {
-                            self.wait("turn", "assign");
+                        if let Some(binding) = fleet.binding(&b["seat"]) {
+                            self.bind(&b["seat"], binding);
                         }
+                        self.turns.retain(|_, (s, _)| *s != seat);
+                        self.waiting.remove(&Wait::Allowance(seat.clone()));
+                        self.waiting
+                            .entry(Wait::Bound(seat))
+                            .or_insert_with(|| ("turn".into(), "assign".into()));
                     }
                     "held" => {
                         self.holds.insert(seat);
                     }
-                    "cleared" => self.end(&seat),
-                    "limited" => self.wait("allowance", ""),
+                    "cleared" => {
+                        self.end(&seat);
+                        self.waiting.remove(&Wait::Bound(seat.clone()));
+                        self.waiting.remove(&Wait::Allowance(seat.clone()));
+                        self.turns.retain(|_, (s, _)| *s != seat);
+                    }
+                    "limited" => self.wait(Wait::Allowance(seat), "allowance", ""),
                     _ => {}
                 }
             }
@@ -306,31 +389,40 @@ impl Work {
                 }
                 self.await_turn(kind, text(&b["note"]));
             }
+            "evt.bridge.note" if b["state"] == "ended" => self.retire_note(text(&b["note"])),
             "evt.roles.ready" => {
                 self.fixing = false;
-                self.wait("review", "");
+                self.wait(Wait::Ready, "review", "");
             }
-            "evt.roles.blocked" => self.wait("owner", "blocked"),
-            "evt.roles.limit" => self.wait("allowance", ""),
-            "evt.roles.receipt" | "evt.roles.signoff" => self.waiting = None,
+            "evt.roles.blocked" => self.wait(Wait::Owner, "owner", "blocked"),
+            "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
+            "evt.roles.receipt" | "evt.roles.signoff" => {
+                let kind = if e.kind == "evt.roles.receipt" {
+                    "review"
+                } else {
+                    "signoff"
+                };
+                self.waiting.retain(|_, (reason, _)| reason != kind);
+            }
             "evt.lander.landed" => {
                 self.row["landed"] = json!({"place":e.msg.place.seq});
                 self.finish();
             }
             "evt.lander.status" => {
                 self.landing = b["outcome"] == "ready";
+                self.waiting.remove(&Wait::Landing);
                 if !self.landing {
                     let on = if b["queue"]["place"].is_number() {
                         "queue"
                     } else {
                         "change"
                     };
-                    self.wait(on, text(&b["summary"]));
+                    self.wait(Wait::Landing, on, text(&b["summary"]));
                 }
             }
             "evt.lander.refused" => {
                 self.landing = false;
-                self.wait("change", text(&b["failure"]));
+                self.wait(Wait::Landing, "change", text(&b["failure"]));
             }
             "evt.usage.cost" => {
                 self.row["cost"] = b["cost"].clone();
@@ -372,17 +464,32 @@ impl Work {
                     }
                     self.progress.remove(&(e.unit.into(), id.into()));
                 }
+                let ask = e.about["ask"].as_str().map(str::to_owned);
+                self.waiting.retain(|key, _| match key {
+                    Wait::Work {
+                        unit,
+                        id,
+                        ask: previous,
+                        ..
+                    } if unit == e.unit => {
+                        b["id"] != *id
+                            && b["replaces"] != *id
+                            && (ask.is_none() || *previous != ask)
+                    }
+                    _ => true,
+                });
                 if e.kind.ends_with("not_run") {
+                    let key = Wait::Work {
+                        unit: e.unit.into(),
+                        id: text(&b["id"]).into(),
+                        ask,
+                        pr: e.pr().map(|(_, n)| n),
+                    };
                     self.wait(
+                        key,
                         if e.unit == "builder" { "build" } else { "test" },
                         text(&b["reason"]),
                     );
-                } else if self
-                    .waiting
-                    .as_ref()
-                    .is_some_and(|w| matches!(w.0.as_str(), "build" | "test"))
-                {
-                    self.waiting = None;
                 }
             }
             _ => {}
@@ -396,8 +503,16 @@ impl Work {
             return ("LANDING", "", "");
         }
         for state in ["CODING", "FIXING", "REVIEWING", "DEBUGGING", "TESTING"] {
-            if self.turns.values().any(|s| s == state) {
-                return (state, "", "");
+            if self.turns.values().any(|(_, s)| s == state) {
+                return (
+                    if state == "CODING" && self.fixing {
+                        "FIXING"
+                    } else {
+                        state
+                    },
+                    "",
+                    "",
+                );
             }
         }
         if self.progress.values().any(|p| p["unit"] == "builder") {
@@ -409,7 +524,16 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "");
         }
-        if let Some((on, detail)) = &self.waiting {
+        if let Some((on, detail)) = self
+            .waiting
+            .values()
+            .min_by_key(|(on, _)| match on.as_str() {
+                "allowance" | "push" => 0,
+                "review" | "signoff" => 1,
+                "turn" => 3,
+                _ => 2,
+            })
+        {
             return ("WAITING", on, detail);
         }
         ("QUEUED", "", "")
@@ -425,11 +549,24 @@ impl Work {
         if self.row.is_null() {
             self.row = t.value();
         }
-        self.read(e);
-        self.row["folded"] = e.folded.clone();
-        if let Some(pr) = table.task_prs(t) {
+        let pr = table.task_prs(t);
+        if self.row["pr"].is_object() && Some(&self.row["pr"]) != pr.as_ref() {
+            self.landing = false;
+            self.waiting.retain(|key, (reason, _)| {
+                !matches!(
+                    key,
+                    Wait::Landing | Wait::Ready | Wait::Work { pr: Some(_), .. }
+                ) && !matches!(reason.as_str(), "review" | "signoff")
+            });
+            remove(&mut self.row, &["pr", "round"]);
+        }
+        if let Some(pr) = pr {
             self.row["pr"] = pr;
         }
+        if fleet.current(e) && table.current(t, e) {
+            self.read(e, fleet);
+        }
+        self.row["folded"] = e.folded.clone();
         if let Some(last) = &self.notes.by_task {
             self.row["last"] = json!(last);
             self.row["seats"] = json!(self.notes.by_seat);
@@ -585,6 +722,7 @@ mod tests {
             sender: from.into(),
             recipient: to.into(),
             at: "20261128T000000Z".into(),
+            source: 0,
         }
     }
     #[test]

@@ -27,3 +27,89 @@ async fn retention() {
     .await
     .assert_clean();
 }
+
+// Run the actual fold for each valid event, including combinations of
+// optional input fields that the output contracts cannot represent.
+#[tokio::test]
+async fn projections_satisfy_their_own_schemas() {
+    use hgl_ai_kit::{
+        Ctx, Handled, Message, Place, Unit, hub::memory::MemoryHub, testing::schema::Schemas,
+    };
+    use hgl_ai_state::Projector;
+    use serde_json::{Value, json};
+    use std::{fs, sync::Arc};
+    let roots = roots();
+    let mut schemas = Schemas::new(&roots);
+    let mut events = Vec::new();
+    let manifest = include_str!("../unit.toml");
+    for root in &roots {
+        for dir in root.read_dir().unwrap() {
+            let path = dir.unwrap().path();
+            let Some(id) = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_suffix(".examples")
+            else {
+                continue;
+            };
+            if !id.starts_with("evt.") || !manifest.contains(id) {
+                continue;
+            }
+            for f in path.join("ok").read_dir().unwrap() {
+                let file = f.unwrap().path();
+                if file.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let mut event: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                if file.ends_with("evt.builder.not_run.v1.examples/ok/ended.json") {
+                    let mut optional = event.clone();
+                    optional["body"].as_object_mut().unwrap().remove("arch");
+                    optional["body"]["base_sha"] = json!("c".repeat(40));
+                    events.push((file.clone(), optional));
+                }
+                if id == "evt.bridge.host.v1" {
+                    events.push((file.clone(), event.clone()));
+                    event["body"]["power"] = json!({"state":"sleeping"});
+                }
+                events.push((file, event));
+            }
+        }
+    }
+    assert!(!events.is_empty());
+    for (file, v) in events {
+        let (bus, _) = MemoryHub::scripted();
+        let c = Ctx {
+            unit: "state".into(),
+            hub: Arc::new(bus.connect("state")),
+        };
+        let msg = Message::decode(&serde_json::to_vec(&v).unwrap(), Place::new("EVT", 1)).unwrap();
+        assert_eq!(
+            Projector::default().handle(&c, &msg).await,
+            Handled::Done,
+            "{}",
+            file.display()
+        );
+        for name in c.hub.doc_keys("doc.state.").await.unwrap() {
+            let kind = name.split('.').nth(2).unwrap();
+            if kind == "event" {
+                continue;
+            }
+            let major = if matches!(kind, "thread" | "seat") {
+                2
+            } else {
+                1
+            };
+            let path = Path::new("../../contracts/state")
+                .join(format!("doc.state.{kind}.v{major}.schema.json"));
+            let doc = c.hub.doc_get(&name).await.unwrap().unwrap();
+            let errors = schemas.validate(&path, &doc.value);
+            assert!(
+                errors.is_empty(),
+                "{} -> {name}: {errors:?}",
+                file.display()
+            );
+        }
+    }
+}

@@ -70,21 +70,22 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
 // v2 forge/backlog.rs order and prioritise. Stable order leaves ties
 // in the repository order, then the numeric issue order.
 fn prioritise(tasks: &mut [Value], first: &[Value]) {
-    tasks.sort_by_key(|v| {
-        (
-            !v["queue"].is_object(),
-            !v["priority"].as_bool().unwrap_or(false),
-            text(&v["queue"]["created_at"]).to_owned(),
-            text(&v["repo"]).to_owned(),
-            v["issue"].as_u64(),
-        )
-    });
+    // Stable input order supplies the configured repository order for
+    // repositories outside queue_priority, then the numeric issue order.
+    let mut order = BTreeMap::new();
+    for task in tasks.iter() {
+        let next = order.len();
+        order.entry(text(&task["repo"]).to_owned()).or_insert(next);
+    }
     let rank = |repo: &Value| first.iter().position(|f| f == repo).unwrap_or(first.len());
     tasks.sort_by_key(|v| {
         (
             !v["queue"].is_object(),
             !v["priority"].as_bool().unwrap_or(false),
             rank(&v["repo"]),
+            chrono::DateTime::parse_from_rfc3339(text(&v["queue"]["created_at"])).ok(),
+            order[text(&v["repo"])],
+            v["issue"].as_u64(),
         )
     });
 }
@@ -197,7 +198,9 @@ fn current_implementor(trees: &[Value]) -> Option<&str> {
     let newest = mine().map(handoff).max()?;
     let mut current = mine().filter(|tree| handoff(tree) == newest);
     let first = current.next()?["seat"].as_str()?;
-    (first != "all" && current.all(|tree| tree["seat"] == first)).then_some(first)
+    (!matches!(first, "all" | "owner" | "console" | "screen" | "precheck")
+        && current.all(|tree| tree["seat"] == first))
+    .then_some(first)
 }
 fn sanitize(v: &mut Value) {
     match v {
@@ -216,11 +219,18 @@ fn sanitize(v: &mut Value) {
     }
 }
 fn host_line(h: &Value, seats: &[Value]) -> String {
-    let names: Vec<_> = seats
+    let joined = seats
         .iter()
         .filter(|s| s["host"] == h["host"])
-        .chain(rows(&h["seats"]))
+        .chain(rows(&h["seats"]));
+    let turns = joined.clone().filter(|s| s.get("turn").is_some()).count();
+    let names: Vec<_> = joined
         .map(|s| {
+            let mut runtime = text(&s["runtime"]).to_owned();
+            if let Some(profile) = s["profile"].as_str() {
+                runtime.push('@');
+                runtime.push_str(profile);
+            }
             let mut line = format!(
                 "{} {}/{}/{}",
                 s["seat"]
@@ -228,7 +238,7 @@ fn host_line(h: &Value, seats: &[Value]) -> String {
                     .map(str::to_owned)
                     .unwrap_or_else(|| fleet::address(&s["parts"])),
                 text(&s["role"]),
-                text(&s["runtime"]),
+                runtime,
                 text(&s["model"])
             );
             if let Some(e) = s["effort"].as_str() {
@@ -269,10 +279,6 @@ fn host_line(h: &Value, seats: &[Value]) -> String {
     if let Some(b) = h.get("bridge") {
         bridge = format!(" bridge {}", b["pid"]);
         if b["upgrading"] == true {
-            let turns = rows(&h["seats"])
-                .iter()
-                .filter(|s| s.get("turn").is_some())
-                .count();
             bridge += &format!(" (upgrading: {turns} turns left)");
         }
     }
@@ -313,16 +319,43 @@ mod tests {
     fn the_queue_by_repository_priority() {
         let mut queue=[("alpha",105,true,1),("beta",8,true,2),("alpha",101,false,3),
             ("beta",3,false,3),("gamma",21,false,4),("alpha",107,false,5)]
-            .map(|(repo,issue,priority,age)|json!({"repo":repo,"issue":issue,"priority":priority,"queue":{"created_at":age.to_string()}}));
+            .map(|(repo,issue,priority,age)|json!({"repo":repo,"issue":issue,"priority":priority,"queue":{"created_at":format!("2026-01-01T00:00:{age:02}Z")}}));
         let numbers = |q: &[Value]| {
             q.iter()
                 .map(|v| v["issue"].as_u64().unwrap())
                 .collect::<Vec<_>>()
         };
+        let original = queue.clone();
         prioritise(&mut queue, &[json!("gamma"), json!("beta")]);
         assert_eq!(numbers(&queue), [8, 105, 21, 3, 101, 107]);
+        queue = original;
         prioritise(&mut queue, &[]);
         assert_eq!(numbers(&queue), [105, 8, 101, 3, 21, 107]);
+    }
+    #[test]
+    fn queue_compares_instants_then_input_repository_order() {
+        let mut tasks=[("alpha",2,".500"),("zed",4,""),("beta",1,".000"),("zed",3,".000000")]
+            .map(|(repo,issue,ms)|json!({"repo":repo,"issue":issue,"queue":{"created_at":format!("2026-01-01T10:00:00{ms}Z")}}));
+        prioritise(&mut tasks, &[]);
+        assert_eq!(tasks.map(|v| v["issue"].as_u64().unwrap()), [3, 4, 1, 2]);
+    }
+    #[test]
+    fn joined_seats_count_for_upgrade_and_reserved_seats_never_implement() {
+        for name in ["owner", "all", "console", "screen", "precheck"] {
+            assert_eq!(current_implementor(&[json!({"seat":name})]), None);
+        }
+        let h = json!({"host":"lab","bridge":{"pid":23,"upgrading":true}});
+        let line = host_line(
+            &h,
+            &[
+                json!({"seat":"impl","host":"lab","role":"implementor","runtime":"codex","profile":"work","model":"sample","turn":{}}),
+                json!({"host":"other","turn":{}}),
+            ],
+        );
+        assert!(
+            line.contains("1 turns left") && line.contains("codex@work/sample"),
+            "{line}"
+        );
     }
     #[test]
     fn host_lines() {

@@ -45,6 +45,19 @@ pub fn events() -> Vec<&'static str> {
         .chain(["evt.*.up", "evt.*.override"])
         .collect()
 }
+pub fn declares(id: &str, field: &str, body: &Value) -> bool {
+    let Some(schema) = FILES.get(id) else {
+        return false;
+    };
+    schema["properties"].get(field).is_some()
+        || schema["$ref"]
+            .as_str()
+            .and_then(|r| r.rsplit('/').next()?.strip_suffix(".schema.json"))
+            .is_some_and(|target| declares(target, field, body))
+        || super::rows(&schema["oneOf"])
+            .iter()
+            .any(|arm| arm["properties"].get(field).is_some() && check(arm, body))
+}
 pub fn field(id: &str, k: &str, v: &Value) -> bool {
     check(&FILES[id]["properties"][k], v)
 }
