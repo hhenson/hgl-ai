@@ -1156,6 +1156,39 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_pending_message_preserves_earlier_confirmations_on_its_thread() {
+        let ask = question();
+        let mut message = ask.clone();
+        message["body"] = json!({"type":"message","text":"First"});
+        let mut later = ask.clone();
+        later["body"] = json!({"type":"message","text":"Later"});
+        let mut withdraw = ask.clone();
+        withdraw["body"] = json!({"type":"withdraw"});
+
+        for confirmed in [&ask, &message] {
+            let (p, handler) = relay("designer");
+            if confirmed == &message {
+                handler.send(&ask).await.unwrap();
+            }
+            // Lose the reply and recover the expected ID from the published event.
+            handler.send(confirmed).await.unwrap();
+            let id = p.hub.stored().last().unwrap().decode().unwrap().env.id;
+            p.hub.cut("evt.roles.question", 0);
+            let error = handler.send(&later).await.unwrap_err();
+            let pending_id = &error.downcast_ref::<requests::Unknown>().unwrap().0;
+            let staged = handler.doc.lock().await.value.clone();
+            assert_eq!(staged["events"][0]["id"], *pending_id);
+            let calls = p.hub.sent_calls();
+
+            assert_eq!(handler.send(confirmed).await.unwrap()["id"], id);
+            assert!(handler.send(&withdraw).await.is_err());
+            assert_eq!(p.hub.sent_calls(), calls);
+            assert_eq!(handler.doc.lock().await.value, staged);
+            assert_eq!(handler.send(&later).await.unwrap()["id"], *pending_id);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn reopening_a_question_resets_only_that_threads_retry_ids() {
         let (p, handler) = relay("designer");
         let ask = question();

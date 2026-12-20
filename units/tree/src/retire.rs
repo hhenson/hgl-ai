@@ -61,34 +61,41 @@ impl Trees {
             };
             let file = recorded.then(|| tree.file(task)).transpose()?;
             self.verify_checkout(&tree.dir, &tree.repo)?;
+            let tip = match &file {
+                Some(file) => self.local_tip(&clone, file)?,
+                None => None,
+            };
             if tree.suffix.is_none()
                 && let Some(file) = &file
             {
                 branch = file.branch.clone();
-                if let Some(b) = file.local() {
-                    check_branch(b)?;
-                    let name = format!("refs/heads/{b}");
-                    if self.has_ref(&clone, &name)?
-                        && self
-                            .live_tree_of(&clone, &p.repo, b, Some(&tree.dir))?
-                            .is_none()
-                    {
-                        old = Some(self.rev(&clone, &name)?);
-                        local = Some(b.to_owned());
-                    }
+                if let (Some(b), Some(oid)) = (file.local(), &tip)
+                    && self
+                        .live_tree_of(&clone, &p.repo, b, Some(&tree.dir))?
+                        .is_none()
+                {
+                    old = Some(oid.clone());
+                    local = Some(b.to_owned());
                 }
             }
-            if tips.is_none() {
-                tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1)
-            }
-            let tips = tips.as_ref().unwrap();
             let src = tree.dir.join("src");
             let head = self
                 .head_and_state(&src)
                 .map_err(TreeError::BranchBlocked)?;
-            let commits = !match &file {
-                Some(file) => self.published(&tree.dir, file, &head, tips)?,
-                None => self.partial_pushed(&src, &head, tips)?,
+            // The proof covers exactly HEAD. A detached checkout can also
+            // own a different local branch tip, which still needs live proof.
+            let kept = !salvage && recorded && tree.kept_head(&head);
+            let other_tip = tip.as_deref().filter(|oid| *oid != head);
+            if (!kept || other_tip.is_some()) && tips.is_none() {
+                // Callers retry a failed lookup but park work reported as not-on-forge.
+                tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1);
+            }
+            let tips = tips.as_deref().unwrap_or_default();
+            let commits = match (&file, kept, other_tip) {
+                (_, true, None) => false,
+                (_, true, Some(oid)) => !self.is_pushed(&src, oid, tips)?,
+                (Some(file), false, _) => !self.published(&tree.dir, file, &head, tips)?,
+                (None, false, _) => !self.partial_pushed(&src, &head, tips)?,
             };
             if !salvage {
                 let edits = self.checkout_is_clean(&src, &head).is_err();

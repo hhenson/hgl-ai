@@ -33,6 +33,10 @@ pub struct Report {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<ParkedSeat>,
     pub busy: Vec<BusySeat>,
+    /// Idle seats whose only holds are closed issues of a repository the snapshot has not
+    /// reconciled: dispatch still counts them, so they get no pair until it does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsettled: Vec<UnsettledSeat>,
     pub repos: Vec<RepoSlots>,
     pub pairs: Vec<Pair>,
     /// Pairs that paused feature intake alone holds back.
@@ -51,6 +55,12 @@ pub struct ParkedSeat {
     pub seat: Seat,
     pub family: Family,
     pub holds: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct UnsettledSeat {
+    pub seat: Seat,
+    pub closed: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -86,14 +96,17 @@ pub struct Pair {
 pub struct Held {
     pub task: TaskKey,
     pub assigned_only: bool,
+    /// The open pull request an assignment with no tree is counted through, when the
+    /// observation of its repository paired them (`bind_pulls`).
+    pub pr: Option<u64>,
 }
 
 impl Held {
     fn name(&self) -> String {
-        let mark = if self.assigned_only {
-            " (assigned)"
-        } else {
-            ""
+        let mark = match (self.assigned_only, self.pr) {
+            (true, Some(pr)) => format!(" (PR #{pr})"),
+            (true, None) => " (assigned)".to_owned(),
+            (false, _) => String::new(),
         };
         format!("{}#{}{mark}", self.task.repo, self.task.issue)
     }
@@ -113,6 +126,7 @@ pub fn held_tasks(trees: &[TreeRecord], pending: &[Assignment]) -> BTreeMap<Seat
             held.entry(seat.clone()).or_default().push(Held {
                 task: task.clone(),
                 assigned_only: false,
+                pr: None,
             });
         }
     }
@@ -122,6 +136,7 @@ pub fn held_tasks(trees: &[TreeRecord], pending: &[Assignment]) -> BTreeMap<Seat
             list.push(Held {
                 task: a.task.clone(),
                 assigned_only: true,
+                pr: None,
             });
         }
     }
@@ -192,6 +207,7 @@ pub(super) fn assemble(
     fleet: &Fleet,
     held: &BTreeMap<Seat, Vec<Held>>,
     blocked: &BTreeSet<TaskKey>,
+    unsettled: &BTreeMap<Seat, Vec<String>>,
     repos: Vec<RepoSlots>,
     draining: bool,
 ) -> Report {
@@ -235,7 +251,11 @@ pub(super) fn assemble(
     if !draining {
         for repo in repos.iter().filter(|r| r.free > 0) {
             let allowed = s.intake_seats.get(&repo.repo);
-            for seat in idle.iter().map(|i| &i.seat) {
+            for seat in idle
+                .iter()
+                .map(|i| &i.seat)
+                .filter(|seat| !unsettled.contains_key(*seat))
+            {
                 if allowed.is_none_or(|a| a.contains(seat)) {
                     let pair = Pair {
                         seat: seat.clone(),
@@ -250,11 +270,21 @@ pub(super) fn assemble(
             }
         }
     }
+    let unsettled = idle
+        .iter()
+        .filter_map(|i| {
+            unsettled.get(&i.seat).map(|closed| UnsettledSeat {
+                seat: i.seat.clone(),
+                closed: closed.clone(),
+            })
+        })
+        .collect();
     Report {
         draining,
         idle,
         parked,
         busy,
+        unsettled,
         repos,
         pairs,
         withheld,
@@ -274,6 +304,69 @@ fn is_blocked(found: Result<Option<IssueSummary>>, labels: &hgl_ai_config::WorkL
     })
 }
 
+/// Whether the forge's answer for a task's issue says it is closed. An unread or missing
+/// issue is not closed: its task keeps holding the seat.
+fn is_closed(found: Result<Option<IssueSummary>>, issue: u64) -> bool {
+    found
+        .ok()
+        .flatten()
+        .is_some_and(|item| item.number == issue && item.state == "closed")
+}
+
+/// The assignments with no tree whose repository the snapshot did not reconcile, once each.
+/// Where it did, a closed one left over is paired with an open pull request and holds the
+/// seat as `round_limit` counts it, so it needs no lookup.
+fn unreconciled(
+    held: &BTreeMap<Seat, Vec<Held>>,
+    reconciled: &BTreeMap<String, Vec<PullRef>>,
+) -> BTreeSet<TaskKey> {
+    held.values()
+        .flatten()
+        .filter(|h| {
+            h.assigned_only && !reconciled.contains_key(&hgl_ai_proto::repo_key(&h.task.repo))
+        })
+        .map(|h| h.task.clone())
+        .collect()
+}
+
+/// Drop assignments that have no tree and whose issue is in `closed` (hgl-ai#2597). Only
+/// repositories the snapshot did not reconcile are looked up: where it did, a closed
+/// assignment left over is paired with an open pull request, which holds the seat as
+/// `round_limit` counts it. Trees stay for the same reason.
+///
+/// Dispatch counts the dropped assignments until a round reconciles them, so the seats they
+/// still limit are returned with them: listed idle, offered no pair.
+fn settle(
+    s: &Settings,
+    mut held: BTreeMap<Seat, Vec<Held>>,
+    closed: &BTreeSet<TaskKey>,
+) -> (BTreeMap<Seat, Vec<Held>>, BTreeMap<Seat, Vec<String>>) {
+    let before = held.clone();
+    for list in held.values_mut() {
+        list.retain(|h| !(h.assigned_only && closed.contains(&h.task)));
+    }
+    held.retain(|_, list| !list.is_empty());
+    let mut unsettled = BTreeMap::new();
+    for (seat, tasks) in &before {
+        if limit(s, &before, seat).is_some() && limit(s, &held, seat).is_none() {
+            let names = tasks
+                .iter()
+                .filter(|h| h.assigned_only && closed.contains(&h.task))
+                .map(|h| format!("{}#{}", h.task.repo, h.task.issue))
+                .collect();
+            unsettled.insert(seat.clone(), names);
+        }
+    }
+    (held, unsettled)
+}
+
+/// An open pull request that is not the owner's, as `Work::recount` pairs tasks with it.
+#[derive(Debug, PartialEq, Eq)]
+struct PullRef {
+    number: u64,
+    branch: Option<String>,
+}
+
 /// The trees and assignments the held-task rule reads, each as the observation of its own
 /// repository reconciled them (ended trees, displaced handoffs, closed tasks).
 #[derive(Default)]
@@ -281,26 +374,128 @@ struct Observed {
     trees: Vec<TreeRecord>,
     pending: Vec<Assignment>,
     seen: bool,
+    /// Repositories whose snapshot row an observation read and reconciled, with its pulls.
+    rows: BTreeMap<String, Vec<PullRef>>,
 }
 
 impl Observed {
     /// Take the tasks of `repo` from its own observation, and from the first one also
-    /// those of repositories with no cap, which no observation refreshes.
-    fn absorb(&mut self, s: &Settings, repo: &str, trees: &[TreeRecord], pending: &[Assignment]) {
+    /// those of repositories with no cap, which no observation refreshes. `rows` is that
+    /// observation's snapshot: the rows it reconciled are the ones whose tasks are settled.
+    fn absorb(
+        &mut self,
+        s: &Settings,
+        repo: &str,
+        trees: &[TreeRecord],
+        pending: &[Assignment],
+        rows: &BTreeMap<String, capacity::Row>,
+    ) {
         let first = !self.seen;
         self.seen = true;
-        let take = |task: &TaskKey| {
-            task.repo.eq_ignore_ascii_case(repo)
-                || (first
-                    && !s
-                        .open_pr_caps
-                        .keys()
-                        .any(|r| r.eq_ignore_ascii_case(&task.repo)))
-        };
+        let capped = |name: &str| s.open_pr_caps.keys().any(|r| r.eq_ignore_ascii_case(name));
+        let take =
+            |task: &TaskKey| task.repo.eq_ignore_ascii_case(repo) || (first && !capped(&task.repo));
         self.trees
             .extend(trees.iter().filter(|t| take(&t.task)).cloned());
         self.pending
             .extend(pending.iter().filter(|a| take(&a.task)).cloned());
+        let own = row_of(rows, repo).filter(|row| {
+            capacity::cap_mismatch(repo, s.open_pr_caps.get(repo).copied(), row.cap).is_none()
+        });
+        let uncapped = rows
+            .iter()
+            .filter(|(name, row)| first && !capped(name) && row.cap.is_none());
+        for (name, row) in own
+            .map(|row| (hgl_ai_proto::repo_key(repo), row))
+            .into_iter()
+            .chain(uncapped.map(|(name, row)| (hgl_ai_proto::repo_key(name), row)))
+        {
+            let pulls = row
+                .pulls
+                .iter()
+                .filter(|p| !p.owner)
+                .map(|p| PullRef {
+                    number: p.number,
+                    branch: p.branch.clone(),
+                })
+                .collect();
+            self.rows.insert(name, pulls);
+        }
+    }
+}
+
+/// The pairing `Work::recount` makes between a repository's tasks and its open pull
+/// requests, issue to pull number. A pull takes the task of its own number first; otherwise
+/// it pairs by a branch that exactly one task names (every admitted tree and queued
+/// assignment of the task counted, an in-flight one only while the task is not admitted)
+/// and exactly one pull carries.
+fn paired_pulls(
+    repo: &str,
+    trees: &[TreeRecord],
+    pending: &[Assignment],
+    pulls: &[PullRef],
+) -> BTreeMap<u64, u64> {
+    let mut tasks = BTreeMap::<u64, BTreeSet<&str>>::new();
+    let mut admitted = BTreeSet::new();
+    let queued = pending.iter().filter(|a| !a.in_flight);
+    for (task, branch) in trees
+        .iter()
+        .map(|t| (&t.task, t.branch.as_deref()))
+        .chain(queued.map(|a| (&a.task, a.branch.as_deref())))
+    {
+        if task.repo.eq_ignore_ascii_case(repo) {
+            admitted.insert(task);
+            let names = tasks.entry(task.issue).or_default();
+            names.extend(branch.filter(|b| !b.is_empty()));
+        }
+    }
+    for a in pending.iter().filter(|a| a.in_flight) {
+        if a.task.repo.eq_ignore_ascii_case(repo) && !admitted.contains(&a.task) {
+            tasks
+                .entry(a.task.issue)
+                .or_default()
+                .extend(a.branch.as_deref().filter(|b| !b.is_empty()));
+        }
+    }
+    let mut paired = BTreeMap::new();
+    let mut branches = BTreeMap::<&str, Vec<u64>>::new();
+    for p in pulls {
+        if tasks.remove(&p.number).is_some() {
+            paired.insert(p.number, p.number);
+        } else if let Some(branch) = p.branch.as_deref() {
+            branches.entry(branch).or_default().push(p.number);
+        }
+    }
+    for (branch, numbers) in branches {
+        let mut candidates = tasks.iter().filter(|(_, names)| names.contains(branch));
+        if let Some((&issue, names)) = candidates.next()
+            && candidates.next().is_none()
+            && names.len() == 1
+            && let [number] = numbers[..]
+        {
+            paired.insert(issue, number);
+        }
+    }
+    paired
+}
+
+/// Name the open pull request each assignment with no tree is counted through.
+fn bind_pulls(
+    held: &mut BTreeMap<Seat, Vec<Held>>,
+    trees: &[TreeRecord],
+    pending: &[Assignment],
+    rows: &BTreeMap<String, Vec<PullRef>>,
+) {
+    let mut cache = BTreeMap::<String, BTreeMap<u64, u64>>::new();
+    for h in held.values_mut().flatten().filter(|h| h.assigned_only) {
+        let key = hgl_ai_proto::repo_key(&h.task.repo);
+        let Some(pulls) = rows.get(&key) else {
+            continue;
+        };
+        let paired = cache
+            .entry(key)
+            .or_insert_with(|| paired_pulls(&h.task.repo, trees, pending, pulls));
+        h.pr = paired.get(&h.task.issue).copied();
     }
 }
 
@@ -332,7 +527,7 @@ pub async fn read<F: Forge>(
         // already in-band, as an unavailable repository.
         let (snapshot, work, _) =
             crate::cap::observe(forge_for, bus, s, &fleet.hosts, &key).await?;
-        observed.absorb(s, repo, &work.trees, &work.pending);
+        observed.absorb(s, repo, &work.trees, &work.pending, &snapshot.repos);
         repos.push(slots(
             repo,
             cap,
@@ -340,7 +535,27 @@ pub async fn read<F: Forge>(
             !snapshot.feature_intake,
         ));
     }
-    let held = held_tasks(&observed.trees, &observed.pending);
+    let mut held = held_tasks(&observed.trees, &observed.pending);
+    bind_pulls(
+        &mut held,
+        &observed.trees,
+        &observed.pending,
+        &observed.rows,
+    );
+    // The snapshot is only as fresh as its last round. Where an observation read a
+    // repository's row (capped or not), it already dropped the closed tasks; elsewhere read
+    // the forge for each assignment that has no tree before it can hold a seat.
+    let mut closed = BTreeSet::new();
+    for task in unreconciled(&held, &observed.rows) {
+        let found = match forge_for(&task.repo) {
+            Ok(forge) => forge.issue(&task.repo, task.issue).await,
+            Err(e) => Err(e),
+        };
+        if is_closed(found, task.issue) {
+            closed.insert(task);
+        }
+    }
+    let (held, unsettled) = settle(s, held, &closed);
     // Labels only, and only where they could park a seat: one issue read for each task
     // of a seat whose limit is reached by tree tasks alone.
     let mut blocked = BTreeSet::new();
@@ -358,7 +573,9 @@ pub async fn read<F: Forge>(
             }
         }
     }
-    Ok(assemble(s, &fleet, &held, &blocked, repos, draining))
+    Ok(assemble(
+        s, &fleet, &held, &blocked, &unsettled, repos, draining,
+    ))
 }
 
 impl fmt::Display for Report {
@@ -389,6 +606,18 @@ impl fmt::Display for Report {
                     self.parked
                         .iter()
                         .map(|p| format!("{} ({}) holds {}", p.seat, p.family, p.holds.join(", ")))
+                        .collect()
+                )
+            )?;
+        }
+        if !self.unsettled.is_empty() {
+            writeln!(
+                f,
+                "idle but unpaired (closed, not yet reconciled): {}",
+                list(
+                    self.unsettled
+                        .iter()
+                        .map(|u| format!("{} {}", u.seat, u.closed.join(", ")))
                         .collect()
                 )
             )?;

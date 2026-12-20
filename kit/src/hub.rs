@@ -27,6 +27,8 @@ use crate::clock::{Clock, Time, compact};
 pub mod cred;
 pub mod memory;
 pub mod nats;
+mod seat;
+pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
 pub const EVENTS: &str = "EVT";
@@ -61,20 +63,46 @@ pub struct Envelope {
         skip_serializing_if = "Option::is_none"
     )]
     pub about: Option<About>,
-    /// A note's seat.
+    /// A note for a control seat.
     #[serde(
         default,
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
     pub to: Option<String>,
-    /// Stamped by the bridge on a role's message.
+    /// A note for a worker or topic.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_parts: Option<EnvelopeSeat>,
+    /// A control seat, stamped by the bridge on a role's message.
     #[serde(
         default,
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
     pub seat: Option<String>,
+    /// A worker or topic, stamped by the bridge.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seat_parts: Option<EnvelopeSeat>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
     #[serde(
         default,
         deserialize_with = "some",
@@ -162,6 +190,22 @@ pub struct About {
 }
 
 impl Envelope {
+    /// Whom a note is for, in either envelope form.
+    pub fn recipient(&self) -> Option<Seat> {
+        self.to_parts
+            .as_ref()
+            .map(|parts| parts.seat.clone())
+            .or_else(|| self.to.clone().map(|name| Seat::Control { name }))
+    }
+
+    /// Whose role sent the message. The publishing hub identity is `sender`.
+    pub fn from_seat(&self) -> Option<Seat> {
+        self.seat_parts
+            .as_ref()
+            .map(|parts| parts.seat.clone())
+            .or_else(|| self.seat.clone().map(|name| Seat::Control { name }))
+    }
+
     /// All that its sender fixed: not its clock, its wait or its inbox. A request asked
     /// again under its id is the same request only where this is the same.
     pub fn fixed(&self) -> Value {
@@ -194,12 +238,49 @@ impl Envelope {
         {
             return bad("host", host);
         }
-        for (field, value) in [("to", &self.to), ("seat", &self.seat)] {
-            if let Some(v) = value
+        for (field, name, parts) in [
+            ("to", &self.to, &self.to_parts),
+            ("seat", &self.seat, &self.seat_parts),
+        ] {
+            if let Some(v) = name
                 && !is_seat(v)
             {
                 return bad(field, v);
             }
+            if let Some(EnvelopeSeat { seat, .. }) = parts {
+                if name.is_some() || matches!(seat, Seat::Control { .. }) {
+                    return Err(format!(
+                        "env.{field}_parts requires a worker or topic and no {field}"
+                    ));
+                }
+                seat.check()
+                    .map_err(|e| format!("env.{field}_parts: {e}"))?;
+            }
+        }
+        if self.to_parts.is_some() && !self.kind.starts_with("note.") {
+            return Err("env.to_parts requires a note".into());
+        }
+        if let Some(parts) = &self.seat_parts {
+            if self.role.is_none() {
+                return Err("env.seat_parts requires a role".into());
+            }
+            if matches!(&parts.seat, Seat::Worker { role, .. } if role == "pin")
+                && (self.account.is_some() || self.model.is_some())
+            {
+                return Err("a pin worker has no account or model".into());
+            }
+        }
+        match (&self.account, &self.model) {
+            (None, None) => {}
+            (Some(account), Some(model)) => {
+                if !is_seat(account) {
+                    return bad("account", account);
+                }
+                if !is_model(model) {
+                    return bad("model", model);
+                }
+            }
+            _ => return Err("env.account and env.model must appear together".into()),
         }
         if let Some(role) = &self.role
             && !(token(role, 32, |c, first| {
@@ -284,6 +365,13 @@ pub fn is_host(s: &str) -> bool {
 pub fn is_seat(s: &str) -> bool {
     token(s, 32, |c, first| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "_-".contains(c))
+    })
+}
+
+/// A model in req.bridge.bind.
+pub fn is_model(s: &str) -> bool {
+    token(s, 128, |c, _| {
+        c.is_ascii_alphanumeric() || "._:/+-".contains(c)
     })
 }
 
@@ -372,9 +460,55 @@ struct Wire {
     body: Value,
 }
 
+enum NoteTarget<'a> {
+    Legacy(&'a str),
+    Seat(&'a Seat),
+}
+
 impl Message {
+    /// Derive the subject and envelope from the same destination on both hubs.
+    fn address_note(&mut self, target: NoteTarget<'_>) -> Result<String> {
+        if !self.env.kind.starts_with("note.") || !is_kind(&self.env.kind) {
+            return Err(HubError::Invalid(format!(
+                "invalid note kind {:?}",
+                self.env.kind
+            )));
+        }
+        match target {
+            NoteTarget::Legacy(name) => {
+                if !is_seat(name) {
+                    return Err(HubError::Invalid(format!("invalid seat {name:?}")));
+                }
+                self.env.to = Some(name.to_owned());
+                Ok(format!("note.{name}"))
+            }
+            NoteTarget::Seat(seat) => {
+                let subject = seat.note_subject().map_err(HubError::Invalid)?;
+                match seat {
+                    Seat::Control { name } => self.env.to = Some(name.clone()),
+                    _ => self.env.to_parts = Some(seat.clone().into()),
+                }
+                Ok(subject)
+            }
+        }
+    }
+
     pub(crate) fn decode_on(subject: &str, bytes: &[u8], place: Place) -> Result<Self, String> {
         let mut m = Self::decode(bytes, place)?;
+        if let Some(parts) = &m.env.to_parts {
+            if subject != parts.seat.note_subject()? {
+                return Err("env.to_parts does not match the note subject".into());
+            }
+        } else if subject.starts_with("note.worker.") || subject.starts_with("note.topic.") {
+            return Err("a worker or topic subject requires env.to_parts".into());
+        } else if let Some(name) = &m.env.to
+            && subject.starts_with("note.")
+        {
+            let control = Seat::Control { name: name.clone() };
+            if !control.note_filters()?.iter().any(|s| s == subject) {
+                return Err("env.to does not match the note subject".into());
+            }
+        }
         if let Some(host) = &m.env.host {
             m.env.passed = subject == host_subject(&m.env.kind, host, true);
         }
@@ -437,6 +571,9 @@ pub struct Draft {
     pub id: Option<String>,
     pub about: Option<About>,
     pub seat: Option<String>,
+    pub seat_parts: Option<Seat>,
+    pub account: Option<String>,
+    pub model: Option<String>,
     pub role: Option<String>,
     pub host: Option<String>,
     pub body: Value,
@@ -450,6 +587,9 @@ impl Draft {
             id: None,
             about: None,
             seat: None,
+            seat_parts: None,
+            account: None,
+            model: None,
             role: None,
             host: None,
             body,
@@ -484,6 +624,19 @@ impl Draft {
         self
     }
 
+    /// A worker or topic and the role that sent the message.
+    pub fn from_parts(mut self, seat: Seat, role: impl Into<String>) -> Self {
+        self.seat_parts = Some(seat);
+        self.role = Some(role.into());
+        self
+    }
+
+    pub fn binding(mut self, account: impl Into<String>, model: impl Into<String>) -> Self {
+        self.account = Some(account.into());
+        self.model = Some(model.into());
+        self
+    }
+
     /// Stamp the envelope: the id, the time from `clock` and the sender.
     pub fn stamp(self, sender: &str, clock: &dyn Clock) -> (Envelope, Value) {
         let env = Envelope {
@@ -494,7 +647,11 @@ impl Draft {
             sender: sender.to_owned(),
             about: self.about,
             to: None,
+            to_parts: None,
             seat: self.seat,
+            seat_parts: self.seat_parts.map(Into::into),
+            account: self.account,
+            model: self.model,
             role: self.role,
             host: self.host,
             passed: false,
@@ -734,6 +891,9 @@ pub trait Hub: Send + Sync {
     /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id.
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt>;
 
+    /// Send to `note.<key>`. Use [Seat::note_filters] to take the notes of this seat.
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt>;
+
     /// Send a request, `req.<unit>.<name>`, and wait for its reply until `until`. The hub
     /// keeps it until its unit takes it. A draft with the id of an earlier request asks
     /// again: the unit answers what it did.
@@ -939,6 +1099,57 @@ mod tests {
     }
 
     #[test]
+    fn seat_extensions_survive_an_aside_without_changing_the_address() {
+        let wire = serde_json::json!({
+            "env": {
+                "id": "a", "kind": "note.assign", "v": 1,
+                "time": "20261218T000000Z", "sender": "bridge", "role": "designer",
+                "to_parts": {"kind":"worker", "role":"impl", "repo":"a.b", "issue":1,
+                             "later":{"x":[1,2]}},
+                "seat_parts": {"kind":"topic", "name":"a_b", "repo":"x", "issue":2,
+                               "later":false}
+            },
+            "body": {}
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let place = Place::new(NOTES, 1);
+        let m = Message::decode_on("note.worker.impl.a_2eb.1", &bytes, place.clone()).unwrap();
+        assert_eq!(
+            m.env.recipient().unwrap(),
+            Seat::from_key("worker.impl.a_2eb.1").unwrap()
+        );
+        assert_eq!(
+            m.env.from_seat().unwrap(),
+            Seat::from_key("topic.a_5fb.x.2").unwrap()
+        );
+        assert_eq!(m.to_json(), wire);
+        let aside = crate::Aside {
+            message: m.to_json(),
+            place,
+            skip: None,
+            unskip: None,
+            extra: Map::new(),
+        };
+        assert_eq!(aside.message().unwrap().to_json(), wire);
+    }
+
+    #[test]
+    fn only_a_note_on_its_own_subject_can_address_a_worker_or_topic() {
+        let place = Place::new(NOTES, 1);
+        let (mut env, body) = Draft::new("note.assign", Value::Null)
+            .stamp("noter", &crate::ScriptedClock::at_epoch());
+        let subject = "note.topic.a.x.1";
+        let bytes = serde_json::to_vec(&serde_json::json!({"env":env,"body":body})).unwrap();
+        assert!(Message::decode_on(subject, &bytes, place.clone()).is_err());
+        env.to_parts = Some(Seat::from_key("topic.a.x.1").unwrap().into());
+        for kind in ["evt.x.y", "req.x.y", "reply.x.y"] {
+            env.kind = kind.into();
+            let bytes = serde_json::to_vec(&serde_json::json!({"env":env,"body":body})).unwrap();
+            assert!(Message::decode(&bytes, place.clone()).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn a_message_keeps_what_it_does_not_know() {
         let text = r#"{"env":{"id":"a","kind":"evt.x.y","v":1,"time":"20261218T000000Z",
             "sender":"x","about":{"repo":"r","later":1},"later":true},"body":{"n":1}}"#;
@@ -992,7 +1203,17 @@ mod tests {
             let read = Message::decode(bytes.as_bytes(), Place::new(EVENTS, 1));
             assert!(read.is_err(), "{bytes}: {read:?}");
         }
-        for field in ["reply", "about", "until", "to", "host"] {
+        for field in [
+            "reply",
+            "about",
+            "until",
+            "to",
+            "host",
+            "seat_parts",
+            "to_parts",
+            "account",
+            "model",
+        ] {
             let mut env = good.clone();
             env[field] = Value::Null;
             let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));

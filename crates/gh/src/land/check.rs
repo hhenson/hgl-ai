@@ -1552,6 +1552,19 @@ fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
     seq.filter(|_| ready_items(&lines, false))
 }
 
+/// A member of the controller's explicit order (`train.order.<repo>`) joins
+/// the stack without a receipt the queue can read: the order waives item 2
+/// only (hgl-ai#2617). Item 4 still judges findings against an eligible clean
+/// receipt, and land check still needs the receipt. Its sequence, if any, else 0.
+fn ordered_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
+    let (lines, seq) = reviewed_decision(f, shared);
+    lines
+        .iter()
+        .take(7)
+        .all(|l| matches!(l.item, 2 | 5) || l.status == Status::Holds)
+        .then(|| seq.unwrap_or(0))
+}
+
 /// Whether a pull request passes prerequisites 1 to 7 (the batch rule's test).
 pub fn ready(f: &Facts, shared: &Shared) -> bool {
     ready_items(&judge(f, shared), true)
@@ -2756,7 +2769,7 @@ async fn shared_facts(
 }
 
 mod candidates;
-pub(crate) use candidates::{Candidate, Candidates};
+pub(crate) use candidates::{Candidate, Candidates, WAITING_TO_JOIN};
 mod phases;
 pub(crate) use phases::Phases;
 

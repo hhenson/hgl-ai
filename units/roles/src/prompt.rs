@@ -1,6 +1,10 @@
-//! The implementor portion of v2 prompt::build.
-use crate::job::Job;
-use serde_json::Value;
+//! The task portions of v2 prompt::build.
+use crate::{
+    job::Job,
+    redact::{escape, redact, single_line},
+    review::{Review, Scope},
+};
+use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 pub struct Context<'a> {
@@ -78,13 +82,95 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
     }
+    context(j, &mut s);
+    s
+}
+
+pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
+    let b = &j.binding;
+    let mut s = format!(
+        "You are seat `{}` (reviewer) on host `{}`, running {} with {} model `{}`.\nReview {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
+        j.serves(),
+        b.host,
+        b.runtime,
+        b.family,
+        b.model,
+        j.repo(),
+        r.pr,
+        j.repo(),
+        j.issue(),
+        r.head,
+        scope.main
+    );
+    review_rounds(&mut s, r, scope);
+    let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
+        "reviewer":j.seat,"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
+    if let Some(base) = &r.stamp.review_base {
+        receipt["review_base"] = json!(base);
+    }
+    let _ = writeln!(
+        s,
+        "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
+    );
+    context(j, &mut s);
+    s
+}
+
+fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
+    let stamp = &review.stamp;
+    let head = &review.head;
+    if let Some(base) = &stamp.review_base {
+        let _ = writeln!(
+            s,
+            "Review the stack delta from `{base}` to `{head}`. Include `review_base` with that predecessor in the receipt."
+        );
+    }
+    let Some(earlier) = &stamp.earlier else {
+        s.push_str("This is your first review of this pull request. Read the whole diff and report every finding now, each with its file and line and P1, P2 or P3. A finding you could have made now and make in a later round is a review fault.\n");
+        return;
+    };
+    let prior = stamp.earlier_scope.as_ref().unwrap_or(&Value::Null);
+    let _ = writeln!(
+        s,
+        "This is round {}. You reviewed `{earlier}`. Earlier scope (main, predecessor) {}.",
+        stamp.round,
+        single_line(&prior.to_string(), 128)
+    );
+    if scope.focused(review) {
+        let _ = writeln!(
+            s,
+            "Check each finding listed below against the supplied `git diff {earlier} {head}`, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
+        );
+    } else {
+        if !scope.earlier_fetched {
+            let _ = writeln!(s, "The commit `{earlier}` is not in this checkout.");
+        }
+        s.push_str("Review the whole assigned diff and check each finding below. The prior review does not establish the same scope.\n");
+    }
+    if stamp.round >= 3 {
+        s.push_str("After round 2 a P2 outside the fix's diff is a follow-up issue, by the owner's rule.\n");
+    }
+    s.push_str("If the fix went beyond the findings, say so in the receipt and review what was added in full (hgl-ai#118).\n");
+    for f in &stamp.findings {
+        let _ = writeln!(
+            s,
+            "- Findings receipt {} by {} ({}): {}",
+            f.seq,
+            single_line(&f.reviewer.to_string(), 256),
+            escape(&redact(&f.link)),
+            escape(&redact(&f.text))
+        );
+    }
+}
+
+fn context(j: &Job, s: &mut String) {
     if let Some(mode) = &j.mode {
         let _ = writeln!(s, "State mode is {mode}.");
     }
     if let Some(hold) = &j.hold {
         let _ = writeln!(s, "Hold in effect. {hold}");
     }
-    if j.new_session() {
+    if j.resume().is_none() {
         let _ = writeln!(s, "Task thread\n{}", j.thread.as_ref().unwrap()["text"]);
     }
     if let Some(history) = &j.history {
@@ -115,6 +201,9 @@ pub fn build(c: Context<'_>) -> String {
             );
             let mut fields = body.clone();
             fields.as_object_mut().unwrap().remove("text");
+            if j.review.is_some() {
+                fields.as_object_mut().unwrap().remove("review");
+            }
             if fields != serde_json::json!({}) {
                 let _ = writeln!(s, "{fields}");
             }
@@ -122,7 +211,6 @@ pub fn build(c: Context<'_>) -> String {
             let _ = writeln!(s, "{body}");
         }
     }
-    s
 }
 
 fn truncate(body: &str, max: usize) -> String {

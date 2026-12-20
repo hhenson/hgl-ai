@@ -127,9 +127,10 @@ enum Cmd {
     /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
     /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
     Compare(CompareArgs),
-    /// Show local verdicts in the coordinator's landing order. Ask on main for
-    /// pull requests outside the queue (BUILD-15). Exit 0 all
-    /// pass, 1 one failed or did not run, 3 still building or missing.
+    /// Show local verdicts in the coordinator's landing order (BUILD-15). With ahead
+    /// enabled, a pull request outside the queue gets a reason and no build, except a
+    /// head still ejected at a gate failure or a single open draft, which ask on main.
+    /// Exit 0 all pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
@@ -381,8 +382,14 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let (cfg, bus) = connect(ctx).await?;
             let caller = sender(&cfg)?;
             let reason = format!("cancelled by {caller}");
+            let landing = Landing {
+                // An invalid controller setting must not block a requester's own cancel.
+                controller: cfg.controller().ok(),
+                coord: bus.coord_seat().cloned(),
+            };
             let run = store::cancel(&bus, &id, Some(&reason), |s| {
                 may_cancel(bus.credential_role(), &caller, s.requester.as_deref())
+                    || landing.may_cancel(&caller, s.requester.as_deref())
             })
             .await?;
             print_summary(ctx, &run);
@@ -673,6 +680,28 @@ fn may_cancel(role: Option<&str>, caller: &Seat, requester: Option<&str>) -> boo
             role.and_then(|name| name.parse::<Role>().ok()),
             Some(Role::Controller | Role::Console)
         )
+}
+
+/// The seats that run the landing queue may also cancel the coordinator's
+/// own gate builds (`hub, ahead`, `hub, at Ready`, hgl-ai#2617). The coordinator
+/// asks again for any verdict it still needs.
+struct Landing {
+    controller: Option<Seat>,
+    coord: Option<Seat>,
+}
+
+impl Landing {
+    fn may_cancel(&self, caller: &Seat, requester: Option<&str>) -> bool {
+        let landing = self.controller.as_ref() == Some(caller) || caller.as_str() == "operator";
+        let hub = |coord: &Seat| {
+            requester.is_some_and(|r| {
+                r == coord.as_str()
+                    || r.strip_prefix(coord.as_str())
+                        .is_some_and(|tag| tag.starts_with(", "))
+            })
+        };
+        landing && self.coord.as_ref().is_some_and(hub)
+    }
 }
 
 fn sender(cfg: &Config) -> anyhow::Result<Seat> {
@@ -3705,6 +3734,30 @@ mod tests {
             &Seat::new("coord").unwrap(),
             Some("coord, at Ready")
         ));
+    }
+
+    #[test]
+    fn the_controller_and_operator_can_cancel_the_coordinators_builds() {
+        let landing = Landing {
+            controller: Some(Seat::new("chief").unwrap()),
+            coord: Some(Seat::new("hub").unwrap()),
+        };
+        let allowed = |seat, requester| landing.may_cancel(&Seat::new(seat).unwrap(), requester);
+        for requester in ["hub", "hub, ahead", "hub, at Ready"] {
+            assert!(allowed("chief", Some(requester)), "{requester}");
+            assert!(allowed("operator", Some(requester)), "{requester}");
+            assert!(!allowed("w1", Some(requester)), "{requester}");
+            assert!(!allowed("controller", Some(requester)), "{requester}");
+        }
+        for requester in [Some("w1"), Some("hubble"), Some("hub,ahead"), None] {
+            assert!(!allowed("chief", requester), "{requester:?}");
+            assert!(!allowed("operator", requester), "{requester:?}");
+        }
+        let unknown = Landing {
+            coord: None,
+            ..landing
+        };
+        assert!(!unknown.may_cancel(&Seat::new("chief").unwrap(), Some("hub, ahead")));
     }
 
     #[test]

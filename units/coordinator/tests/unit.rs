@@ -609,6 +609,44 @@ fn load_and_holders_follow_the_effective_handoff() {
 }
 
 #[test]
+fn only_a_later_live_handover_leaving_work_on_the_owed_host_releases_it() {
+    let mut f = fixtures();
+    let w = task(1).worker("review");
+    let mut seat = json!({
+        "seat":w.parts(),
+        "bindings":[
+            {"number":1,"host":"b","account":"b","model":"frontier"},
+            {"number":2,"host":"c","account":"c","model":"frontier","left_work":"b","void":true}
+        ],
+        "turns":[{"body":{"binding":1},"owed":{"host":"b"}}]
+    });
+    let rebind = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Rebind, Some("c"));
+    f.snapshot.seat(seat.clone()).unwrap();
+    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+
+    seat["bindings"][1]["void"] = json!(false);
+    seat["bindings"][1]["left_work"] = json!("a");
+    f.snapshot.seat(seat.clone()).unwrap();
+    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+
+    seat["bindings"][1]["left_work"] = json!("b");
+    f.snapshot.seat(seat.clone()).unwrap();
+    assert_eq!(rebind(&f).unwrap().binding.host, "c");
+
+    // Returning to the same host can incur a fresh obligation there.
+    seat["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"number":3,"host":"b","account":"b","model":"frontier"}));
+    seat["turns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"body":{"binding":3},"owed":{"host":"b"}}));
+    f.snapshot.seat(seat).unwrap();
+    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+}
+
+#[test]
 fn failover_prefers_model_then_runtime_and_cannot_consume_the_last_family() {
     let mut f = fixtures();
     f.bound(1, "impl", "a", "balanced");

@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
-    Revisions, SendReceipt, is_host, is_id, new_id,
+    Revisions, Seat, SendReceipt, is_host, is_id, new_id,
 };
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
@@ -323,9 +323,9 @@ impl Service {
                     std::future::pending::<()>().await;
                 }
             };
-            until_stopped(&gate, runner.run(requests, messages), stop)
-                .await
-                .unwrap_or(Ok(()))
+            // The runner holds several envelopes across awaits. Box it once per service.
+            let work = Box::pin(runner.run(requests, messages));
+            until_stopped(&gate, work, stop).await.unwrap_or(Ok(()))
         });
         Ok(Running {
             filters,
@@ -1565,6 +1565,11 @@ impl Hub for Fence {
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
         self.open(&note.kind)?;
         self.hub.send_note(seat, note).await
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.open(&note.kind)?;
+        self.hub.send_note_to(seat, note).await
     }
 
     async fn request(&self, request: Draft, until: crate::Time) -> Result<Answer> {

@@ -8,7 +8,7 @@
 //! `scan_reads` and `choose` are the test runner's and are not carried. The rule is
 //! `ci/v3-gate.sh`'s own change rule, which the gate leaves to this unit once it exists.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use hgl_ai_kit::command::{Ctx, Done};
@@ -89,6 +89,26 @@ fn unit_lock(path: &str) -> bool {
         .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
 }
 
+/// A policy row permits its first path to change with any of its companions.
+fn allowed_together(touched: &BTreeSet<&str>) -> bool {
+    fn matches(path: &str, entry: &str) -> bool {
+        path == entry || (entry.ends_with('/') && path.starts_with(entry))
+    }
+
+    include_str!("../one-area.tsv")
+        .lines()
+        .filter(|row| !row.starts_with('#'))
+        .any(|row| {
+            let Some((required, _)) = row.split_once('\t') else {
+                return false;
+            };
+            touched.iter().any(|path| matches(path, required))
+                && touched
+                    .iter()
+                    .all(|path| row.split('\t').any(|entry| matches(path, entry)))
+        })
+}
+
 pub fn check(input: &Input) -> Result<Report> {
     if input.base.is_none() && input.git.is_none() {
         bail!("a change needs a base: --base REV, or a request with `base`");
@@ -122,7 +142,7 @@ pub fn check(input: &Input) -> Result<Report> {
         let adds_checks = diff.added.contains(CHECKS_MANIFEST);
         let only_dependencies = touched.iter().any(|p| kit_dependency(p))
             && touched.iter().all(|p| kit_dependency(p) || unit_lock(p));
-        if !adds_checks && !only_dependencies {
+        if !adds_checks && !only_dependencies && !allowed_together(&touched) {
             let names: Vec<&str> = areas.keys().map(String::as_str).collect();
             let (_, second) = areas.iter().nth(1).expect("more than one area");
             report.push(Finding::new(
@@ -248,6 +268,49 @@ mod tests {
         let report = check(&change(&["z.md", "kit/b.rs", "kit/a.rs", "README.md"])).unwrap();
         // The areas are kit, other: the second holds README.md and z.md.
         assert_eq!(rules(&report), [("one-area", "README.md")]);
+    }
+
+    #[test]
+    fn recipes_can_change_with_their_pin_tests_and_contract_examples() {
+        let example = "contracts/builder/file.builder.recipe.v1.examples/ok/v2-hgl-std.json";
+        let tests = "crates/build/tests/recipes.rs";
+        let recipe = "recipes/hgl_std.toml";
+        let pins = ["recipes/hgl_core.toml", recipe, tests, example];
+        assert!(check(&change(&pins)).unwrap().findings().is_empty());
+        let bad = "contracts/builder/file.builder.recipe.v1.examples/bad/no-repo.json";
+        assert!(
+            check(&change(&[recipe, bad]))
+                .unwrap()
+                .findings()
+                .is_empty()
+        );
+
+        for contract in [
+            "contracts/builder/file.builder.recipe.v1.schema.json",
+            "contracts/builder/step.v1.examples/ok/one.json",
+            "contracts/builder/file.builder.recipe.v1.examples-old/ok/one.json",
+        ] {
+            let report = check(&change(&[recipe, tests, contract])).unwrap();
+            assert_eq!(rules(&report), [("one-area", tests)], "{contract}");
+        }
+        for extra in [
+            "contracts/README.md",
+            "crates/build/tests/recipes.rs.bak",
+            "units/tree/src/lib.rs",
+            "kit/src/lib.rs",
+        ] {
+            let mut files = pins.to_vec();
+            files.push(extra);
+            let report = check(&change(&files)).unwrap();
+            assert!(
+                matches!(rules(&report).as_slice(), [("one-area", _)]),
+                "{extra}"
+            );
+        }
+        // Without a recipe change, the example still belongs to contracts.
+        let report = check(&change(&[tests, example])).unwrap();
+        assert_eq!(rules(&report), [("one-area", tests)]);
+        assert_eq!(owner(example), "contracts");
     }
 
     #[test]

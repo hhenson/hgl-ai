@@ -3,11 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
+use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_kit::command::{self, Command as _};
 use hgl_ai_kit::testing::contract;
 use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_seat_claude::commands::{SeatClaude, VERBS};
-use hgl_ai_seat_claude::shared::login::private_dir;
 use serde_json::{Value, json};
 
 use super::Host;

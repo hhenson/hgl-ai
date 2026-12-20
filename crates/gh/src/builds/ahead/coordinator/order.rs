@@ -223,14 +223,10 @@ impl Replacement<'_> {
             if let Some(f) = next.failed.get(&c.pr)
                 && !f.readmitted
             {
-                // A merge or same-patch push can carry the pre-failure receipt.
-                if (f.stream == round.stream && c.seq <= f.through)
-                    || !self.passed_alone(round.candidates, c, &next.main).await?
-                {
-                    if f.pending.is_empty()
-                        || f.head != c.head
-                        || c.author(self.bus, self.repo).await?.is_none()
-                    {
+                // A new head, or a fresh pass on main alone, readmits the
+                // car (hgl-ai#2617). A new receipt is not needed for either.
+                if f.head == c.head && !self.passed_alone(round.candidates, c, &next.main).await? {
+                    if f.pending.is_empty() || c.author(self.bus, self.repo).await?.is_none() {
                         continue;
                     }
                     // Only to validate and deliver the retained outbox.

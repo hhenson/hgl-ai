@@ -27,6 +27,13 @@ unit reads the request as late from it on. A request row's `roles` hold of a bri
 asks only (`file.hub.v1`), and rows and grants name units by their declared identity,
 the operator by the common `hub.toml`'s.
 
+`Hub::send_note_to` addresses a `Seat` on `note.<key>`. Pass `Seat::note_filters`
+or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
+`Hub::send_note` subject. `Seat::key` and `Seat::from_key` handle whole seats,
+`key_token` and `read_key_token` individual parts. Use `Seat::written` for display.
+`Draft::from_parts` stamps a worker or topic and its role, `Draft::binding` the
+account and model. `Envelope::recipient` and `Envelope::from_seat` read either form.
+
 `Draft::host` addresses a request to one fleet host. `Hub::host` gives the host of
 a per-host identity. A single identity takes every request. For a shared request,
 a per-host service can implement `Unit::request_host` to read who owns the work

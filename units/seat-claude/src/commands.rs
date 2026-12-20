@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use crate::claude::session::{self, Level};
 use crate::claude::{Config, RUNTIME, UNIT, VARIABLE, login, run};
 use crate::cli::{MAX_CODE, Paste};
-use crate::shared::binding::{Binding, account_ok, model_ok};
-use crate::shared::login::{LoginError, binding_dir};
+use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
+use hgl_ai_kit::adaptor::proc;
 
 /// The levels of a handover that this adaptor's own tests prove on the real CLI, each
 /// for a pair of models: none until #2450 probes them.
@@ -571,14 +572,14 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
         }
     };
     let mut out = vec![Check::ok("settings", format!("[{UNIT}] reads"))];
-    let spec = crate::shared::proc::CmdSpec {
+    let spec = proc::CmdSpec {
         program: cfg.program.clone(),
         args: Vec::new(),
         env: cfg.env.clone(),
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         input: Vec::new(),
     };
-    out.push(match crate::shared::proc::missing_program(&spec) {
+    out.push(match proc::missing_program(&spec) {
         None => Check::ok("cli", format!("{} is there", cfg.program.display())),
         Some(why) => Check::warn("cli", why, "install Claude Code, or set program"),
     });

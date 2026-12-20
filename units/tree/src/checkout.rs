@@ -486,14 +486,21 @@ impl Trees {
         } else if !self.is_pushed(&src, head, tips)? {
             return Ok(false);
         }
+        if let Some(tip) = self.local_tip(&src, file)? {
+            return self.is_pushed(&src, &tip, tips);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn local_tip(&self, src: &Path, file: &TaskFile) -> Result<Option<String>> {
         if let Some(local) = file.local() {
             check_branch(local)?;
             let name = format!("refs/heads/{local}");
-            if self.has_ref(&src, &name)? {
-                return self.is_pushed(&src, &self.rev(&src, &name)?, tips);
+            if self.has_ref(src, &name)? {
+                return self.rev(src, &name).map(Some);
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     fn checkout(&self, p: &Place, task: &TaskKey, ask: &Ask, reused: bool) -> Result<TaskFile> {
