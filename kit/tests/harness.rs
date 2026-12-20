@@ -333,8 +333,7 @@ fn process_parsing_supplies_the_environment_and_keeps_command_input_separate() {
             // Do not print the environment on failure.
             assert!(ctx.env == std::env::vars_os().collect());
             command::write_line(out, ctx.request.as_ref().unwrap())?;
-            let mut answer = String::new();
-            stdin.read_line(&mut answer)?;
+            let answer = command::read_bounded(stdin, "answer", 3)?;
             Ok(Done::new(json!({"answer":answer}), ""))
         }
     }
@@ -347,13 +346,29 @@ fn process_parsing_supplies_the_environment_and_keeps_command_input_separate() {
             .env
             .is_empty()
     );
-    let parsed = command::parse_process(&args, &mut &request[..]);
-    let mut input = b"yes more".as_slice().take(3);
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = command::run_parsed(&Ask, &args, parsed, &mut input, &mut out, &mut err);
+    let ask = |input: &mut dyn std::io::Read| {
+        let parsed = command::parse_process(&args, &mut &request[..]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command::run_parsed(&Ask, &args, parsed, input, &mut out, &mut err);
+        (code, out, err)
+    };
+    let (code, out, err) = ask(&mut b"yes more".as_slice().take(3));
     assert_eq!(code, command::EXIT_OK);
     assert!(err.is_empty());
     assert_eq!(out, b"{\"question\":\"ready?\"}\n{\"answer\":\"yes\"}\n");
+
+    let (code, out, err) = ask(&mut b"yes more".as_slice());
+    assert_eq!(code, command::EXIT_FAIL);
+    assert_eq!(err, b"ask: answer is over the 3 byte limit\n");
+    assert_eq!(
+        out,
+        b"{\"question\":\"ready?\"}\n{\"error\":\"answer is over the 3 byte limit\"}\n"
+    );
+
+    let (code, out, err) = ask(&mut Closed);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert!(err.starts_with(b"ask: reading answer: "));
+    assert!(out.starts_with(b"{\"question\":\"ready?\"}\n{\"error\":\"reading answer: "));
 }
 
 #[test]
@@ -367,14 +382,15 @@ fn a_unit_can_map_parse_errors_by_verb_before_dispatch() {
         let args = [verb, "--json", flag].map(String::from);
         let mut input = std::io::empty();
         let parsed = command::parse_process(&args, &mut input).map_err(|e| match verb {
-            "where" => command::Usage(format!("{e}\nusage: where")).into(),
-            _ => command::WithValue::new(anyhow::anyhow!("{e}"), json!({"verb":verb})).into(),
+            "where" => command::Usage(format!("{e:#}\nusage: where")).into(),
+            _ => command::WithValue::new(e, json!({"verb":verb})).into(),
         });
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = command::run_parsed(&Echo, &args, parsed, &mut input, &mut out, &mut err);
         assert!(err.starts_with(format!("echo: {reason}").as_bytes()));
         if verb == "where" {
             assert_eq!(code, command::EXIT_USAGE);
+            assert!(err.starts_with(b"echo: reading JSON from -: EOF"));
             assert!(err.ends_with(b"usage: where\n"));
             assert!(out.is_empty());
         } else {
@@ -522,18 +538,25 @@ fn a_run_gets_the_words_files_environment_and_input_and_keeps_the_original_args(
     assert!(report.not_run[1].ends_with("ok/conversation.json"));
 }
 
+struct Closed;
+impl std::io::Read for Closed {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
 /// v2 closed_stdout::invalid_option_preserves_the_parse_exit_status.
 #[test]
 fn invalid_option_preserves_the_parse_exit_status() {
-    struct Closed;
-    impl std::io::Write for Closed {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::BrokenPipe.into())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut args = vec!["prompt".into(), "ask".into(), "--invalid-option".into()];
     for _ in 0..2 {
         let mut out = Vec::new();
@@ -577,6 +600,40 @@ impl Command for Stream {
         }
         self.run(ctx)
     }
+}
+
+#[test]
+fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
+    for args in [vec![], vec!["--json".into()]] {
+        let mut err = Vec::new();
+        let mut input = std::io::empty();
+        // A direct write and a buffered flush can each see the closed reader.
+        let mut buffered = std::io::BufWriter::new(Closed);
+        for out in [&mut Closed as &mut dyn std::io::Write, &mut buffered] {
+            let code = command::run(&Stream(false), &args, &mut input, out, &mut err);
+            assert_eq!(code, command::EXIT_OK);
+            assert!(err.is_empty());
+        }
+
+        let failure =
+            command::WithValue::new(command::NotReady("blocked".into()), json!({})).text("blocked");
+        let code = command::run_parsed(
+            &Echo,
+            &args,
+            Err(failure.into()),
+            &mut input,
+            &mut Closed,
+            &mut err,
+        );
+        assert_eq!(code, command::EXIT_NOT_READY);
+        assert_eq!(err, b"echo: not ready: blocked\n");
+    }
+
+    let args = ["--json".into()];
+    let mut err = Vec::new();
+    let code = command::run(&Echo, &args, &mut std::io::empty(), &mut Closed, &mut err);
+    assert_eq!(code, command::EXIT_FAIL);
+    assert_eq!(err, b"echo: nothing to say\n");
 }
 
 #[test]

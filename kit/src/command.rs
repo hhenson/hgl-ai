@@ -1,8 +1,8 @@
 //! A unit that is a command: `--json`, the exit codes 0, 1, 2, 3 and 10, `health`, a request
 //! file in and JSON out. v2's command part (`crates/hgl-ai/src/cmd/mod.rs`: `Ctx`,
 //! `NotReady`, `exit_code_for`; `crates/hgl-ai/src/cmd/note.rs`: a body file read as
-//! `--body-file` is) and its standard output policy (`crates/output`): a reader that
-//! closed it ends the command with success.
+//! `--body-file` is) and its standard output policy (`crates/output`). A closed
+//! reader ends the pipeline quietly. A raw writer preserves a command's failure.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -37,7 +37,11 @@ pub struct Usage(pub String);
 
 pub fn exit_code_for(e: &anyhow::Error) -> i32 {
     if let Some(w) = e.downcast_ref::<WithValue>() {
-        return exit_code_for(&w.error);
+        // A caller that supplied a result has mapped a usage error to a failure.
+        return match exit_code_for(&w.error) {
+            EXIT_USAGE => EXIT_FAIL,
+            code => code,
+        };
     }
     if e.is::<Usage>() {
         return EXIT_USAGE;
@@ -102,9 +106,9 @@ impl Done {
     }
 }
 
-/// A command that did not finish with JSON to print: a gate's findings, a failed health.
+/// A failure with a result to print. Wrapping [Usage] gives exit 1 with that result.
 #[derive(Debug, thiserror::Error)]
-#[error("{error}")]
+#[error("{error:#}")]
 pub struct WithValue {
     pub error: anyhow::Error,
     pub value: Value,
@@ -240,6 +244,8 @@ pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
 }
 
 /// Like [parse], with the process environment that [main] gives the command.
+/// Give it the full request stream. For `--request -` it reads up to
+/// [MAX_REQUEST_BYTES] plus one byte to detect overflow.
 pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = parse(args, stdin)?;
     ctx.env = std::env::vars_os().collect();
@@ -258,6 +264,31 @@ pub fn run(
     run_parsed(cmd, args, parsed, stdin, out, err)
 }
 
+// Tag only broken pipes from this output. A command may also write to a child
+// or read from a pipe, and those errors must still reach the caller.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+struct ClosedOutput(io::Error);
+
+fn output_error(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::BrokenPipe => io::Error::new(e.kind(), ClosedOutput(e)),
+        _ => e,
+    }
+}
+
+struct CommandOutput<'a>(&'a mut dyn Write);
+
+impl Write for CommandOutput<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf).map_err(output_error)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush().map_err(output_error)
+    }
+}
+
 /// Run the result of [parse] or [parse_process] with the caller's streams.
 /// The caller can map a parse error to [Usage] or [WithValue] before dispatch.
 /// Only `--json` is read from `args`, even on a parse error. The command gets
@@ -273,11 +304,21 @@ pub fn run_parsed(
     let json = args.iter().any(|a| a == "--json");
     let result = parsed.and_then(|ctx| match ctx.args.first().map(String::as_str) {
         Some("health") => health(cmd, &ctx),
-        _ => cmd.run_with_io(&ctx, &mut io::BufReader::new(stdin), out),
+        _ => cmd.run_with_io(
+            &ctx,
+            &mut io::BufReader::new(stdin),
+            &mut CommandOutput(out),
+        ),
     });
     let (code, value, text) = match result {
         Ok(done) => (EXIT_OK, done.value, done.text),
         Err(e) => {
+            if e.downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(|cause| cause.is::<ClosedOutput>())
+            {
+                return EXIT_OK;
+            }
             let code = exit_code_for(&e);
             drop(writeln!(err, "{}: {e:#}", cmd.unit()));
             if code == EXIT_USAGE {
@@ -302,8 +343,8 @@ pub fn run_parsed(
         writeln!(out, "{}", text.trim_end())
     };
     match printed {
-        // A reader that closed standard output: the command still did its work.
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => EXIT_OK,
+        // By the final write the command has already succeeded or failed.
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => code,
         Err(_) => EXIT_FAIL,
         Ok(()) => code,
     }
