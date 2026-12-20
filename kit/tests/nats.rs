@@ -293,7 +293,17 @@ async fn inbox_accepts_the_same_control_subjects_in_reverse_order() {
         .unwrap();
     let held = old.next().await.unwrap().unwrap();
     drop(old);
+    // Both the cap upgrade and a subsequent strict-create conflict
+    // preserve the existing order and pending delivery.
+    drop(reader.note_inbox("control-desk", &seat).await.unwrap());
     let mut inbox = reader.note_inbox("control-desk", &seat).await.unwrap();
+    let stream = f.hub.admin().get_stream("NOTE").await.unwrap();
+    let info = stream
+        .consumer_info("seat-host~control-desk")
+        .await
+        .unwrap();
+    assert_eq!(info.config.filter_subjects, filters);
+    assert_eq!(info.config.max_ack_pending, -1);
     assert_eq!(inbox.opened_pending, 1);
     held.nak(std::time::Duration::ZERO).await.unwrap();
     let replay = inbox.deliveries.next().await.unwrap().unwrap();

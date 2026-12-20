@@ -35,14 +35,17 @@ or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
 account and model. `Envelope::recipient` and `Envelope::from_seat` read either form.
 
 For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
-with the same durable and one reader per seat. Opening or reopening refuses
-a durable with different note subjects before updating it. Order is immaterial.
+with the same durable and one reader per seat. JetStream uses strict creation
+on open and reopen. Only removing a pre-existing cap requires an update.
+Keep the durable in place during this upgrade. Both hubs refuse a durable
+with different note subjects. Order is immaterial.
 Changing filters in place would retain old pending deliveries and could skip
 newly matched notes behind the cursor.
 JetStream can still return an older pending note or pull from a replacement
 durable. A subject outside the seat's filters ends the inbox with an error
 and leaves the note unsettled.
-`opened_pending` counts unacknowledged notes when opened and `opened_through`
+`opened_pending` counts all unacknowledged notes, including those inherited
+from earlier filters, and `opened_through`
 gives the delivered stream sequence. Earlier deliveries can still be renewed,
 settled or redelivered. Keep reading even while some are outstanding.
 
@@ -51,8 +54,8 @@ Index held notes by place and id. Keep `Delivery::into_acker()` to release the
 body and renew with `in_progress`. To read the body again, `nak` once when
 ready. If a redelivery replaces a live handle, retire the old handle with
 `superseded()` to avoid returning the replacement on drop. Acknowledge after
-the recorded end, including at the destination of a move. `Hub::settled` on
-JetStream confirms only through the acknowledgement floor. General JetStream
+the recorded end, including at the destination of a move. Both hubs confirm
+note settlement only through the acknowledgement floor. General JetStream
 consumers still take one outstanding delivery per stream.
 
 `Draft::host` addresses a request to one fleet host. `Hub::host` gives the host of

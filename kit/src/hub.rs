@@ -975,8 +975,8 @@ pub trait Hub: Send + Sync {
 
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
-    /// settlement whose settler stopped before it could write it down. JetStream
-    /// confirms only through the acknowledgement floor. A later note can be
+    /// settlement whose settler stopped before it could write it down. Both hubs
+    /// confirm notes only through the acknowledgement floor. A later note can be
     /// acknowledged and still read as false while an earlier one is outstanding.
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool>;
 

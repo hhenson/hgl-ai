@@ -401,6 +401,13 @@ async fn hold_through_answer(f: &dyn Fixture, worker: &Seat) -> (Message, Place)
     let env = &got.message.as_ref().unwrap().env;
     assert_eq!(env.about.as_ref().unwrap().ask.as_deref(), Some("build"));
     got.ack().await.unwrap();
+    // The answer will not replay, but the held note still pins the floor.
+    assert!(
+        !reader
+            .settled("seat-host", "held", &sent.place)
+            .await
+            .unwrap()
+    );
     let closure = sender
         .send_note_to(worker, Draft::new("note.closed", json!({})))
         .await
