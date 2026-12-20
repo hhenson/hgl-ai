@@ -29,6 +29,7 @@ fn compiler_job_budgets_follow_the_platform() {
     let shared = [
         ("fmt", 128, 256, 2),
         ("clippy", 512, 6144, 8),
+        ("check-analyser-layers", 512, 3072, 4),
         ("test", 512, 6144, 8),
         ("test-full", 512, 6144, 8),
     ];
@@ -498,6 +499,118 @@ exit "$STATUS"
     }
 }
 
+#[test]
+fn hgl_compiler_checks_layers_only_for_analyser_pull_requests() {
+    use hgl_ai_build::recipe::StepTrigger;
+    use hgl_ai_proto::build::Platform;
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let step = step_of(&recipe, "check-analyser-layers");
+    assert!(step.requires_base());
+    assert_eq!(step.on.as_deref(), Some(&[StepTrigger::PullRequest][..]));
+    for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
+        for (path, expected) in [
+            ("crates/hgl_analyser/layers.toml", true),
+            ("crates/hgl_analyser/src/values/calls.rs", true),
+            ("crates/hgl_analyser/tests/layers.rs", true),
+            ("crates/hgl_parser/src/lib.rs", false),
+        ] {
+            assert_eq!(
+                selected(&recipe, platform, &[path]).contains(&step.name),
+                expected,
+                "{platform} {path}"
+            );
+        }
+        let run = step.run_for(platform).unwrap();
+        assert!(run.contains("HGL_AI_BASE_SHA") && run.contains("git merge-base HEAD"));
+        assert!(run.contains(":crates/hgl_analyser/layers.toml"));
+        assert!(run.contains(
+            "cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "
+        ));
+        assert!(!run.contains("cargo build") && !run.contains("cargo test"));
+    }
+}
+
+/// Windows PowerShell 5.1 can lose embedded quotes when passing a script
+/// to cmd.exe. Give the output path directly to PowerShell as one argument.
+#[test]
+fn windows_layer_table_path_stays_out_of_the_native_command_line() {
+    use hgl_ai_proto::build::Platform;
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let run = step_of(&recipe, "check-analyser-layers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    assert!(!run.contains("cmd /"));
+    assert!(run.contains("-RedirectStandardOutput $table"));
+    assert!(run.contains("check-analyser-layers --base $table"));
+    assert!(run.contains("exit $show.ExitCode"));
+}
+
+/// A multi-commit fast-forward must compare against the pre-merge table,
+/// even when the last commit leaves the raised counts unchanged.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
+    use hgl_ai_proto::build::Platform;
+    use std::{fs, process::Command};
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let run = step_of(&recipe, "check-analyser-layers")
+        .run_for(Platform::Linux)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| assert_eq!(git_in(dir.path(), args).0, 0);
+    let table = dir.path().join("crates/hgl_analyser/layers.toml");
+    git(&["init", "-q"]);
+    fs::create_dir_all(table.parent().unwrap()).unwrap();
+    fs::write(&table, "uses = 1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "change"]);
+    fs::write(&table, "uses = 2\n").unwrap();
+    git(&["commit", "-qam", "raise"]);
+    git(&["commit", "--allow-empty", "-qm", "follow-up"]);
+    git(&["switch", "-q", "-"]);
+    git(&["merge", "--ff-only", "change"]);
+
+    let check = |base: Option<&str>, cold: bool, expected: Option<&str>| {
+        let mut sh = Command::new("sh");
+        sh.current_dir(dir.path())
+            .env("HGL_AI_BUILD_DIR", dir.path())
+            .env("HGL_AI_BUILD_COLD", if cold { "1" } else { "0" })
+            .env_remove("HGL_AI_BASE_SHA");
+        if let Some(base) = base {
+            sh.env("HGL_AI_BASE_SHA", base);
+        }
+        let script = format!(
+            r#"cargo() {{ cat "$9" && return 17; }}
+{run}"#
+        );
+        let result = sh.args(["-c", &script]).output().unwrap();
+        if let Some(table) = expected {
+            assert_eq!(result.status.code(), Some(17), "{result:?}");
+            assert_eq!(result.stdout, table.as_bytes());
+        } else {
+            assert!(
+                !result.status.success() && result.stdout.is_empty(),
+                "{result:?}"
+            );
+        }
+    };
+    // Pre-upgrade builders can use the merge in a fresh checkout only.
+    check(None, true, Some("uses = 1\n"));
+    let base = String::from_utf8(git_in(dir.path(), &["rev-parse", "HEAD~2"]).1).unwrap();
+    check(Some(base.trim()), false, Some("uses = 1\n"));
+    let head = String::from_utf8(git_in(dir.path(), &["rev-parse", "HEAD"]).1).unwrap();
+    // An up-to-date checkout has the head as its base. Ignore stale ORIG_HEAD.
+    check(Some(head.trim()), false, Some("uses = 2\n"));
+    check(None, false, None);
+    check(Some("none"), true, None);
+    git(&["update-ref", "-d", "ORIG_HEAD"]);
+    check(Some(head.trim()), true, Some("uses = 2\n"));
+    check(None, true, None);
+}
+
 /// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one
 /// recipe step per step of the job, split like the Linux `cpp` section so that
 /// each step keeps one parser. Linux and Windows keep ci.yml's steps.
@@ -517,6 +630,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         [
             "fmt",
             "clippy",
+            "check-analyser-layers",
             "test",
             "test-full",
             "runtime-plain",
@@ -549,6 +663,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         [
             "fmt",
             "clippy",
+            "check-analyser-layers",
             "test",
             "test-full",
             "macos-runtime-plain",
@@ -588,7 +703,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         "macos-sdk-sanitize-full",
         "macos-core-cases-sanitize",
     ];
-    for s in &mac[4..] {
+    for s in &mac[5..] {
         assert_eq!(
             s.platforms.as_deref(),
             Some(&[Platform::Macos][..]),
@@ -2039,6 +2154,11 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             }
         }
         for (name, target, expected) in [
+            (
+                "process-fixtures-integration",
+                "hgl_compiler_layer_check",
+                "default",
+            ),
             ("build_cli", "--test build_cli", "checkout-target"),
             ("hgl-ai-cli-integration", "--test build_cli", "default"),
             ("install-lock-integration", "--test install_lock", "default"),
@@ -2813,6 +2933,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     let compiler_groups = [
         ("fmt", Some("lint")),
         ("clippy", Some("lint")),
+        ("check-analyser-layers", Some("core")),
         ("test", None),
         ("test-full", None),
         ("runtime-plain", Some("cpp-plain")),

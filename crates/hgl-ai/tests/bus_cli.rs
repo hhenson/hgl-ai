@@ -8,6 +8,9 @@
 #[path = "bus_cli/forge_backup.rs"]
 mod forge_backup;
 
+#[path = "bus_cli/review_policy.rs"]
+mod review_policy;
+
 #[path = "bus_cli/runbook_guard.rs"]
 mod runbook_guard;
 

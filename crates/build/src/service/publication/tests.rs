@@ -252,7 +252,21 @@ async fn replay_after_each_publication_and_ack_boundary() {
                 None
             };
             let now = hub.now();
-            let result = crate::summary::bounded(&summary("a", "lab1", BuildStatus::Pass, now));
+            // Only drive two publishes. A restart after any write must
+            // recover both drives and send exactly one receipt per recipient.
+            let mut first = summary("a", "lab1", BuildStatus::Running, now);
+            first.attempt = Some(1);
+            first.steps.push(hgl_ai_proto::build::StepSummary::new(
+                "check",
+                StepStatus::Stopped,
+            ));
+            let mut result = summary("a", "lab1", BuildStatus::Pass, now);
+            driver::next_attempt(&mut result, &first, &hgl_ai_proto::utc_stamp(now));
+            result.steps.push(hgl_ai_proto::build::StepSummary::new(
+                "check",
+                StepStatus::Pass,
+            ));
+            let expected = crate::summary::bounded(&result);
             let store = DeliveryStore {
                 job,
                 hub,
@@ -273,7 +287,7 @@ async fn replay_after_each_publication_and_ack_boundary() {
                 }),
                 invalid_reply: false,
             };
-            let out = JobOutcome::Publish(Box::new(result));
+            let out = JobOutcome::Publish(Box::new(expected.clone()));
             assert!(store.attempt(out).now_or_never().is_none(), "{step}");
             assert_eq!(*store.writes.borrow(), *prefix);
             let bytes = serde_json::to_vec(&store.records.into_inner()).unwrap();
@@ -284,7 +298,6 @@ async fn replay_after_each_publication_and_ack_boundary() {
                 invalid_reply: step == "invalid-reply",
                 ..store
             };
-            let expected = crate::summary::bounded(&summary("a", "lab1", BuildStatus::Pass, now));
             fresh.check(&expected, prefix);
             if fresh.records.borrow().pending {
                 let previous = fresh.records.borrow().run.clone();
