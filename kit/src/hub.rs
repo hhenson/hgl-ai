@@ -81,6 +81,16 @@ pub struct Envelope {
         skip_serializing_if = "Option::is_none"
     )]
     pub role: Option<String>,
+    /// The instance a request names, if any.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host: Option<String>,
+    /// Set only by the hub on delivery from the unit's private pass subject.
+    #[serde(skip)]
+    pub(crate) passed: bool,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -179,6 +189,11 @@ impl Envelope {
         if !is_sender(&self.sender) {
             return bad("sender", &self.sender);
         }
+        if let Some(host) = &self.host
+            && (!self.kind.starts_with("req.") || !is_host(host))
+        {
+            return bad("host", host);
+        }
         for (field, value) in [("to", &self.to), ("seat", &self.seat)] {
             if let Some(v) = value
                 && !is_seat(v)
@@ -255,6 +270,13 @@ pub fn is_id(s: &str) -> bool {
 pub fn is_sender(s: &str) -> bool {
     token(s, 63, |c, first| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "._-".contains(c))
+    })
+}
+
+/// A fleet host, one token of a per-host identity.
+pub fn is_host(s: &str) -> bool {
+    token(s, 32, |c, first| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && c == '-')
     })
 }
 
@@ -351,6 +373,35 @@ struct Wire {
 }
 
 impl Message {
+    pub(crate) fn decode_on(subject: &str, bytes: &[u8], place: Place) -> Result<Self, String> {
+        let mut m = Self::decode(bytes, place)?;
+        if let Some(host) = &m.env.host {
+            m.env.passed = subject == host_subject(&m.env.kind, host, true);
+        }
+        Ok(m)
+    }
+
+    /// Only an unaddressed request of the unit itself can be passed.
+    fn to_host(&self, host: &str) -> Result<Self> {
+        check_name("req", &self.env.kind)?;
+        if self.env.host.is_some()
+            || !is_host(host)
+            || matches!(
+                self.env.kind.splitn(3, '.').nth(2),
+                Some("health" | "override")
+            )
+        {
+            return Err(HubError::Invalid(format!(
+                "cannot pass {} to {host:?}",
+                self.env.kind
+            )));
+        }
+        let mut m = self.clone();
+        m.env.host = Some(host.to_owned());
+        m.env.passed = true;
+        Ok(m)
+    }
+
     /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
     /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
@@ -387,6 +438,7 @@ pub struct Draft {
     pub about: Option<About>,
     pub seat: Option<String>,
     pub role: Option<String>,
+    pub host: Option<String>,
     pub body: Value,
 }
 
@@ -399,12 +451,19 @@ impl Draft {
             about: None,
             seat: None,
             role: None,
+            host: None,
             body,
         }
     }
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Address this request to one host's instance.
+    pub fn host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
         self
     }
 
@@ -437,11 +496,34 @@ impl Draft {
             to: None,
             seat: self.seat,
             role: self.role,
+            host: self.host,
+            passed: false,
             until: None,
             reply: None,
             extra: Map::new(),
         };
         (env, self.body)
+    }
+}
+
+/// Host requests have a separate prefix from the shared queue. Keep the entire
+/// request name after the routing tokens, including any further dots.
+pub(crate) const HOST_PREFIX: &str = "_req";
+
+pub(crate) fn host_subject(kind: &str, host: &str, passed: bool) -> String {
+    let mut parts = kind.splitn(3, '.').skip(1);
+    let unit = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    let via = if passed { "pass" } else { "ask" };
+    format!("{HOST_PREFIX}.{unit}.{host}.{via}.{name}")
+}
+
+impl Envelope {
+    pub(crate) fn request_subject(&self) -> String {
+        match &self.host {
+            None => self.kind.clone(),
+            Some(host) => host_subject(&self.kind, host, self.passed),
+        }
     }
 }
 
@@ -506,6 +588,8 @@ pub struct Delivery {
     /// How many times it has been given, this time included.
     pub delivered: u64,
     acker: Box<dyn Acker>,
+    /// In the player one running service stands in for several identities.
+    pub(crate) instance: Option<Arc<dyn Hub>>,
 }
 
 impl fmt::Debug for Delivery {
@@ -530,6 +614,7 @@ impl Delivery {
             message,
             delivered,
             acker,
+            instance: None,
         }
     }
 
@@ -637,6 +722,9 @@ pub trait Hub: Send + Sync {
     /// The identity this connection publishes as: the envelope's sender.
     fn identity(&self) -> &str;
 
+    /// The host of this per-host identity. A single identity has none.
+    fn host(&self) -> Option<&str>;
+
     /// The clock that stamps the envelope and that a request's `until` is read against.
     fn clock(&self) -> Arc<dyn Clock>;
 
@@ -651,8 +739,12 @@ pub trait Hub: Send + Sync {
     /// again: the unit answers what it did.
     async fn request(&self, request: Draft, until: Time) -> Result<Answer>;
 
-    /// Take the requests to `unit`, `req.<unit>.>`. Each is given to one taker.
+    /// Take the shared requests and those for this instance. A single identity takes all.
     async fn requests(&self, unit: &str) -> Result<Deliveries>;
+
+    /// Give an unaddressed request to one instance of this same unit, once for
+    /// its kind and id. The caller acknowledges the original after this succeeds.
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
     /// is `contracts/common/reply.v1`.
@@ -791,6 +883,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_request_can_name_a_fleet_host() {
+        let env = |kind: &str, host: &str| {
+            Draft::new(kind, Value::Null)
+                .host(host)
+                .stamp("asker", &crate::ScriptedClock::at_epoch())
+                .0
+        };
+        let req = "req.worker.run";
+        for host in ["a", "0", "a-1-", &"a".repeat(32)] {
+            let e = env(req, host);
+            e.check().unwrap();
+            assert_eq!(e.fixed()["host"], host);
+        }
+        for host in [
+            "",
+            "-a",
+            "a.b",
+            "a_b",
+            "A",
+            "é",
+            "a b",
+            "*",
+            &"a".repeat(33),
+        ] {
+            assert!(env(req, host).check().is_err(), "{host}");
+        }
+        for kind in ["evt.worker.up", "note.assign", "reply.worker.run"] {
+            assert!(env(kind, "h").check().is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn names() {
         assert_eq!(unit_of("evt.builder.built"), Some("builder"));
         assert_eq!(unit_of("doc.bridge.note.n1"), Some("bridge"));
@@ -868,7 +992,7 @@ mod tests {
             let read = Message::decode(bytes.as_bytes(), Place::new(EVENTS, 1));
             assert!(read.is_err(), "{bytes}: {read:?}");
         }
-        for field in ["reply", "about", "until", "to"] {
+        for field in ["reply", "about", "until", "to", "host"] {
             let mut env = good.clone();
             env[field] = Value::Null;
             let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));

@@ -1,0 +1,6 @@
+{
+  "env": { "id": "two", "kind": "req.router.run", "v": 1,
+    "time": "20261218T000000Z", "sender": "operator",
+    "until": "20261218T010000Z", "reply": "_INBOX.demo.two" },
+  "body": { "owner": "host-b" }
+}

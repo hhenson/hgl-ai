@@ -11,11 +11,14 @@ The kit runs the service. The host file supplies `[coordinator.hub]`,
 The rules supply the mix and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
-worker. Admission requires room for all reviews. If capacity shrinks, a
-first review preserves room for runnable finals and its own final. If
-its task cannot finish, the pick must also leave every other feasible
-review sequence intact. A handover checks
-independence against both the current and proposed bindings.
+worker. Admission requires room for all reviews at once. For work in
+hand, the picker counts how many tasks can land by fitting each task's
+remaining reviews together and releasing its slots on landing. It takes
+the first candidate in preference order that maximizes this count and
+waits if every choice would lower it. A new writing family must leave
+an independent family with a configured account for each unbound review,
+even during a hold. A pending handover keeps both bindings in force for
+independence checks.
 
 An issue label change supplies the class. If the queue has folded later
 events, the coordinator checks the task timeline and reads intervening
