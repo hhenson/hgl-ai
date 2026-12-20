@@ -114,35 +114,62 @@ struct Record {
     name: String,
     revision: Option<Revision>,
     value: Value,
-    writing: Option<Value>,
+    writing: Option<PendingWrite>,
+}
+
+struct PendingWrite {
+    value: Value,
+    fence_pending: bool,
 }
 
 impl Record {
-    // A cancelled save can leave the commit on the hub. Only adopt the
-    // exact write we attempted under this lease, never rebase a stale
-    // mutation on a successor's revision.
+    // A cancelled save may still commit after the read. Fence its expected
+    // revision before discarding the attempt, even for a read-only caller.
     async fn reconcile(&mut self, bus: &Bus) -> Result<()> {
-        let Some(writing) = &self.writing else {
+        let Some(writing) = &mut self.writing else {
             return Ok(());
         };
-        let live = bus.hub.doc_get(&self.name).await?;
-        if live.as_ref().map(|d| d.revision) != self.revision {
-            let live = live.context("seat disappeared")?;
-            let host = bus
-                .hub
-                .identity()
-                .strip_prefix("bridge.")
-                .context("wrong bridge")?;
-            ensure!(
-                Some(live.revision) > self.revision
-                    && self.value["serving"] == host
-                    && live.value["serving"] == host
-                    && live.value == *writing,
-                "seat changed during save"
-            );
-            self.revision = Some(live.revision);
-            self.value = live.value;
+        let host = bus
+            .hub
+            .identity()
+            .strip_prefix("bridge.")
+            .context("wrong bridge")?;
+        ensure!(self.value["serving"] == host, "seat not held");
+        let mut live = bus.hub.doc_get(&self.name).await?;
+        if live.as_ref().map(|d| d.revision) == self.revision {
+            // The fence can itself lose a reply. Remember both possible
+            // commits across cancellation, without replacing the draft.
+            let prior = writing.fence_pending;
+            writing.fence_pending = true;
+            match bus.put(&self.name, self.value.clone(), self.revision).await {
+                Ok(revision) => {
+                    self.revision = Some(revision);
+                    self.writing = None;
+                    return Ok(());
+                }
+                Err(e @ (kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))) => {
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    writing.fence_pending = prior;
+                    if !matches!(e, kit::HubError::Conflict { .. }) {
+                        return Err(e.into());
+                    }
+                    live = bus.hub.doc_get(&self.name).await?;
+                }
+            }
         }
+        // Only our exact write or an earlier unconfirmed fence may win.
+        let live = live.context("seat disappeared")?;
+        ensure!(
+            Some(live.revision) > self.revision
+                && live.value["serving"] == host
+                && (live.value == writing.value
+                    || (writing.fence_pending && live.value == self.value)),
+            "seat changed during save"
+        );
+        self.revision = Some(live.revision);
+        self.value = live.value;
         self.writing = None;
         Ok(())
     }
@@ -152,11 +179,14 @@ impl Record {
         ensure!(self.writing.is_none(), "unresolved seat write");
         // Set this before yielding. Both a transport error and a dropped
         // future can lose the reply after a successful compare-and-set.
-        self.writing = Some(next.clone());
+        self.writing = Some(PendingWrite {
+            value: next.clone(),
+            fence_pending: false,
+        });
         match bus.put(&self.name, next, self.revision).await {
             Ok(revision) => {
                 self.revision = Some(revision);
-                self.value = self.writing.take().unwrap();
+                self.value = self.writing.take().unwrap().value;
             }
             Err(e @ (kit::HubError::Unreachable { .. } | kit::HubError::Invalid(_))) => {
                 return Err(e.into());

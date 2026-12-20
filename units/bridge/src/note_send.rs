@@ -690,9 +690,17 @@ mod relay_tests {
         assert_eq!(hub.stored()[0].decode().unwrap().env.id, retry["id"]);
     }
 
+    async fn interrupted_update(handler: &Handler) -> (Revision, Value) {
+        let doc = handler.doc.lock().await;
+        (
+            doc.revision.unwrap(),
+            doc.writing.as_ref().unwrap().value.clone(),
+        )
+    }
+
     #[tokio::test(start_paused = true)]
     async fn lost_write_replies_preserve_the_ask_across_retry_refresh_and_finish() {
-        for stage in [true, false] {
+        for (stage, delayed) in [(true, false), (false, false), (true, true), (false, true)] {
             for next in ["retry", "refresh", "finish"] {
                 let (p, mut handler) = relay("designer");
                 let bus = &handler.bus;
@@ -710,7 +718,7 @@ mod relay_tests {
                 handler.turn = job.id.clone();
                 let mut doc = handler.doc.lock().await;
                 doc.value["turn"] = job.turn;
-                // Only updates pass the wrote gate. Make staging an update
+                // Only updates pass the gates. Make staging an update
                 // for the first cut and a create for the settlement cut.
                 if stage {
                     let initial = doc.value.clone();
@@ -718,15 +726,22 @@ mod relay_tests {
                 }
                 let key = doc.name.clone();
                 drop(doc);
-                let committed = p.hub.gate(&format!("wrote:{key}"));
+                let point = if delayed { "put" } else { "wrote" };
+                let cut = p.hub.gate(&format!("{point}:{key}"));
                 let message = question();
                 tokio::select! {
                     result = handler.send(&message) => panic!("missed cut: {result:?}"),
-                    () = committed.reached() => {}
+                    () = cut.reached() => {}
                 }
-                let live = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
-                assert_eq!(live.get("events").is_some(), stage);
-                let id = &live["asks"][0]["event_id"];
+                let (revision, attempted) = interrupted_update(&handler).await;
+                if !delayed {
+                    assert_eq!(
+                        bus.hub.doc_get(&key).await.unwrap().unwrap().value,
+                        attempted
+                    );
+                }
+                assert_eq!(attempted.get("events").is_some(), stage);
+                let id = &attempted["asks"][0]["event_id"];
                 let dir = tempfile::tempdir().unwrap();
                 let mut seat = SeatRt {
                     cfg: handler.cfg.clone(),
@@ -747,19 +762,40 @@ mod relay_tests {
                     }),
                     retiring: false,
                 };
-                match next {
-                    "retry" => assert_eq!(handler.send(&message).await.unwrap()["id"], *id),
-                    "refresh" => seat.refresh(bus).await.unwrap(),
-                    _ => {}
+                let resume = async {
+                    if delayed && next != "retry" {
+                        seat.beat(bus, &RunState::default()).await.unwrap();
+                    }
+                    match next {
+                        "retry" => assert_eq!(handler.send(&message).await.unwrap()["id"], *id),
+                        "refresh" => seat.refresh(bus).await.unwrap(),
+                        _ => {}
+                    }
+                    seat.finish(bus, Ok(TurnOut::failed("crashed")))
+                        .await
+                        .unwrap();
+                };
+                if delayed {
+                    // Deliver the cancelled request after the retry or the
+                    // read-only beat has already taken its snapshot at R.
+                    let snapshot = p.hub.gate(&format!("get:{key}"));
+                    let commit = async {
+                        snapshot.reached().await;
+                        bus.hub
+                            .doc_update(&key, attempted.clone(), revision)
+                            .await
+                            .unwrap();
+                        snapshot.open();
+                    };
+                    tokio::join!(commit, resume);
+                } else {
+                    resume.await;
                 }
-                seat.finish(bus, Ok(TurnOut::failed("crashed")))
-                    .await
-                    .unwrap();
                 if stage && next != "retry" {
                     seat.replays.join_next().await.unwrap().unwrap().unwrap();
                 }
                 let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
-                assert_eq!(saved["asks"], live["asks"]);
+                assert_eq!(saved["asks"], attempted["asks"]);
                 assert!(saved.get("events").is_none());
                 assert!(saved.get("turn").is_none());
                 assert_eq!(saved["turns"][0]["published"], true);
@@ -770,6 +806,49 @@ mod relay_tests {
                 assert_eq!(ids.next().unwrap().1, *id);
                 assert!(ids.next().is_none());
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_uncertain_fence_keeps_the_original_write_until_one_commit_wins() {
+        for fence_won in [false, true] {
+            let (p, handler) = relay("designer");
+            let bus = &handler.bus;
+            let mut doc = handler.doc.lock().await;
+            let initial = doc.value.clone();
+            doc.save(bus, initial).await.unwrap();
+            let key = doc.name.clone();
+            drop(doc);
+            let message = question();
+            p.hub.cut(&key, 0);
+            let error = handler.send(&message).await.unwrap_err();
+            let original = &error.downcast_ref::<requests::Unknown>().unwrap().0;
+            let (revision, attempted) = interrupted_update(&handler).await;
+            if fence_won {
+                let committed = p.hub.gate(&format!("wrote:{key}"));
+                tokio::select! {
+                    _ = bus.record(&handler.doc) => panic!("missed fence"),
+                    () = committed.reached() => {}
+                }
+                assert!(matches!(
+                    bus.hub.doc_update(&key, attempted, revision).await,
+                    Err(kit::HubError::Conflict { .. })
+                ));
+            } else {
+                p.hub.cut(&key, 0);
+                let retry = handler.send(&message).await.unwrap_err();
+                assert_eq!(
+                    &retry.downcast_ref::<requests::Unknown>().unwrap().0,
+                    original
+                );
+                bus.hub.doc_update(&key, attempted, revision).await.unwrap();
+            }
+            let id = handler.send(&message).await.unwrap()["id"].clone();
+            assert_eq!(id == *original, !fence_won);
+            assert_eq!(p.hub.sent_calls().len(), 1);
+            let saved = bus.hub.doc_get(&key).await.unwrap().unwrap().value;
+            assert_eq!(saved["asks"].as_array().unwrap().len(), 1);
+            assert_eq!(saved["asks"][0]["event_id"], id);
         }
     }
 

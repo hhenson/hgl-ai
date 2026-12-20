@@ -69,7 +69,7 @@ impl Event {
         let operation = self.operation();
         if let Err(error) = doc.reconcile(bus).await {
             // The operation can be on either side of the interrupted write.
-            for value in doc.writing.iter().chain([&doc.value]) {
+            for value in doc.writing.iter().map(|w| &w.value).chain([&doc.value]) {
                 if let Some(old) = pending(value)?.iter().find(|e| e.operation() == operation) {
                     return Err(old.unknown().into());
                 }
