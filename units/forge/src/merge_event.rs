@@ -75,6 +75,30 @@ impl ForgejoForge {
         self.read_recorded_merge(number, main_branch, None).await
     }
 
+    /// Forgejo preserves the closed PR head here even if the source
+    /// branch moves or disappears. REST head.sha can follow that branch.
+    pub(crate) async fn stored_pull_head(&self, number: u64) -> Result<String> {
+        const WHAT: &str = "Forgejo pull ref";
+        let reference = pull_ref(number);
+        let suffix = reference.strip_prefix("refs/").expect("pull ref prefix");
+        let api = self.repo_api(&self.repo)?;
+        let refs = self
+            .get(WHAT, &format!("{api}/git/refs/{suffix}"), MAX_JSON)
+            .await?;
+        let Some([found]) = refs.as_array().map(Vec::as_slice) else {
+            return Err(resp(WHAT, "expected one stored pull ref"));
+        };
+        if found["ref"] != reference || found["object"]["type"] != "commit" {
+            return Err(resp(
+                WHAT,
+                "response did not name the stored pull ref commit",
+            ));
+        }
+        let head =
+            sha_at(found, "/object/sha").ok_or_else(|| resp(WHAT, "invalid pull ref SHA"))?;
+        Ok(head.to_owned())
+    }
+
     async fn read_recorded_merge(
         &self,
         number: u64,
@@ -99,25 +123,7 @@ impl ForgejoForge {
                 "delivery merge_commit_sha disagrees with the recorded merge",
             ));
         }
-        // Forgejo preserves the merged head under the pull ref, even if the source
-        // branch moves or disappears. REST `head.sha` can reflect that branch.
-        let reference = pull_ref(number);
-        let suffix = reference.strip_prefix("refs/").expect("pull ref prefix");
-        let api = self.repo_api(repo)?;
-        let refs = self
-            .get(WHAT, &format!("{api}/git/refs/{suffix}"), MAX_JSON)
-            .await?;
-        let Some([found]) = refs.as_array().map(Vec::as_slice) else {
-            return Err(resp(WHAT, "expected one stored pull ref"));
-        };
-        if found["ref"] != reference || found["object"]["type"] != "commit" {
-            return Err(resp(
-                WHAT,
-                "response did not name the stored pull ref commit",
-            ));
-        }
-        let head =
-            sha_at(found, "/object/sha").ok_or_else(|| resp(WHAT, "invalid pull ref SHA"))?;
+        let head = self.stored_pull_head(number).await?;
         Ok(Some(
             ForgeFact::PullRequestMerged {
                 merge: EventMerge {
@@ -125,7 +131,7 @@ impl ForgejoForge {
                     resulting_main: merge.into(),
                 },
             }
-            .into_event(repo, Some(number), Some(head))
+            .into_event(repo, Some(number), Some(&head))
             .map_err(|_| resp(WHAT, "invalid merge fact"))?,
         ))
     }

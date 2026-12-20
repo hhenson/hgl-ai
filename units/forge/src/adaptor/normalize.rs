@@ -1,7 +1,7 @@
 //! Forgejo's grouped event headers and the subscribed event types they represent.
 
 use crate::fact::Event;
-use crate::fact::{ForgeFact, ReviewVerdict, Revision, exact_commit, timestamp};
+use crate::fact::{ForgeFact, ReviewVerdict, Revision, timestamp};
 use axum::http::StatusCode;
 use serde_json::Value;
 
@@ -124,10 +124,6 @@ impl Delivery {
             Self::IssueLabel => label_fact(issue, payload)?,
             Self::PullLabel => {
                 pr = Some(number(pull, payload)?);
-                commit = pull["head"]["sha"]
-                    .as_str()
-                    .filter(|s| exact_commit(s))
-                    .map(str::to_owned);
                 ForgeFact::PullRequestLabelled {
                     updated_at: date(&pull["updated_at"])?,
                     labels: labels(pull)?,
@@ -215,13 +211,13 @@ impl Delivery {
                     return Ok(vec![merged]);
                 }
                 pr = Some(number(pull, payload)?);
-                commit = pull["head"]["sha"]
-                    .as_str()
-                    .filter(|sha| exact_commit(sha))
-                    .map(str::to_owned);
                 pull_fact(action, pull)?
             }
         };
+        // For closed PRs the recorder resolves the closure's stored head.
+        if matches!(self, Self::PullRequest | Self::PullLabel) && pull["state"] != "closed" {
+            commit = crate::sha_at(pull, "/head/sha").map(str::to_owned);
+        }
         let mut observed = event(repo, pr, commit.as_deref(), fact)?;
         if matches!(self, Self::PullRequest | Self::PullLabel)
             && pull["state"] == "closed"

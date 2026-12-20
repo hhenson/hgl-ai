@@ -7,7 +7,12 @@ const API: &str = "https://forge.example/api/v1";
 const PR: &str = "repos/Owner/alpha/pulls/40";
 const ISSUE: &str = "repos/Owner/alpha/issues/12";
 const PR_ISSUE: &str = "repos/Owner/alpha/issues/40";
+const PULL_REF: &str = "repos/Owner/alpha/git/refs/pull/40/head";
 const OPEN: &str = "repos/Owner/alpha/issues?state=open&limit=50";
+
+fn stored_head(sha: &str) -> String {
+    json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":sha}}]).to_string()
+}
 
 fn scripted(bus: &MemoryHub, script: Scripted) -> Arc<Ingress> {
     fixture(Arc::new(bus.connect(ROLE)), provider(Arc::new(script)))
@@ -259,11 +264,12 @@ async fn open_pr_tracks_mergeability_at_the_same_head_and_time() {
 #[tokio::test(start_paused = true)]
 async fn merge_to_another_branch_is_a_closure_on_delivery_and_read() {
     let (bus, _) = MemoryHub::scripted();
-    let closed = json!({"state":"closed","number":40,"merged":true,"base":{"ref":"other"},"closed_at":DATE,"head":{"sha":HEAD}});
+    let closed = json!({"state":"closed","number":40,"merged":true,"base":{"ref":"other"},"closed_at":DATE,"head":{"sha":"c".repeat(40)}});
     let ingress = scripted(
         &bus,
         Scripted::new(API)
             .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
+            .ok(PULL_REF, &stored_head(HEAD))
             .ok(PR, &closed.to_string()),
     );
     delivery(
@@ -278,7 +284,9 @@ async fn merge_to_another_branch_is_a_closure_on_delivery_and_read() {
     read(&ingress, 40, Some("again")).await.unwrap();
     assert_eq!(bus.stored().len(), 2);
     for event in bus.stored() {
-        assert_eq!(event.decode().unwrap().body["kind"], "pull-request-closed");
+        let event = event.decode().unwrap();
+        assert_eq!(event.body["kind"], "pull-request-closed");
+        assert_eq!(event.env.about.unwrap().head.as_deref(), Some(HEAD));
     }
 }
 
@@ -331,4 +339,55 @@ async fn list_uses_numbered_pages_on_the_configured_api_only() {
 fn only_subscriptions_with_events_are_admitted() {
     assert!(!Delivery::supports_subscription("push"));
     assert!(Delivery::supports_subscription("pull_request_sync"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_webhooks_include_current_labels_only_when_subscribed() {
+    for (header, path, key, row, kind, subscription) in [
+        ("issues", ISSUE, "issue", issue(12), "issue", "issue_label"),
+        (
+            "pull_request",
+            PR,
+            "pull_request",
+            pr(),
+            "pull-request",
+            "pull_request_label",
+        ),
+    ] {
+        for action in ["opened", "reopened"] {
+            for subscribed in [true, false] {
+                let (bus, _) = MemoryHub::scripted();
+                let mut current = row.clone();
+                current["labels"] =
+                    json!([{"id":4,"name":"risk:sensitive"},{"id":2,"name":"ready"}]);
+                let mut ingress = scripted(&bus, Scripted::new(API).ok(path, &current.to_string()));
+                if !subscribed {
+                    Arc::get_mut(&mut ingress)
+                        .unwrap()
+                        .subscriptions
+                        .retain(|s| s != subscription);
+                }
+                let hook = |action: &str| {
+                    let mut payload = json!({"action":action});
+                    payload[key] = row.clone();
+                    signed(header, payload)
+                };
+                delivery(&ingress, hook(action)).await.unwrap();
+                let events = bus.stored();
+                assert_eq!(
+                    events[0].decode().unwrap().body["kind"],
+                    format!("{kind}-opened")
+                );
+                assert_eq!(events.len(), if subscribed { 2 } else { 1 });
+                if subscribed {
+                    let labels = events[1].decode().unwrap();
+                    assert_eq!(labels.body["kind"], format!("{kind}-labelled"));
+                    assert_eq!(labels.body["names"], json!(["ready", "risk:sensitive"]));
+                }
+                delivery(&ingress, hook("label_updated")).await.unwrap();
+                delivery(&ingress, hook(action)).await.unwrap();
+                assert_eq!(bus.sent_calls().len(), events.len());
+            }
+        }
+    }
 }

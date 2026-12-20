@@ -19,18 +19,20 @@ token. This slice only reads the forge.
 The listener serves during recovery and the open issue and PR scan.
 The scan uses numbered pages at the configured API base and restarts
 from page one if the listing changes. Webhooks read current fields even
-on closed items. Comment edits supersede creation and a delete receipt
+on closed items. Open and reopen deliveries include current labels in the
+same batch when the corresponding label subscription is enabled.
+Comment edits supersede creation and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
 the signed revision followed by the current PR if it differs. If a close
 or merge is already on the stream, a late push goes only in its durable
 `doc.forge.seen.*` receipt, with the timeline ID and original head.
 Publishing a v1 sync there would move the head after closure. For an
 unmerged PR, the close timeline ID distinguishes closures that share a
-`closed_at` timestamp. The adaptor keeps the first head recorded for
-each close, even if the source branch moves. Missing or conflicting
-timeline evidence fails the read for retry. A fork sync uses only
-the base repository's current PR. A merge
-outside `main_branch` records an ordinary closure.
+`closed_at` timestamp. The adaptor reads `refs/pull/N/head` on first
+observation of a closed PR and reuses the recorded head for that closure.
+Missing or conflicting ref or timeline evidence fails the read for retry.
+A fork sync uses only the base repository's current PR. A merge outside
+`main_branch` records an ordinary closure.
 
 Run one instance. It stages a batch in `doc.forge.part.*` and commits its
 first record and revision links in `doc.forge.pending.*`. Each publication
@@ -52,5 +54,7 @@ between a PR and an issue is inferred. Ready binding, outbound records and
 writes remain on #2392.
 
 `cargo test --locked` runs the unit and contract tests. With
-`--features integration` the program runs against JetStream and a loopback
-API fixture, including restart and redelivery.
+`--features integration` the integration binary also tests the HTTP transport
+on loopback and runs the program against JetStream and a loopback API
+fixture, including restart and redelivery. The release test binaries embed
+the contract fixtures and hub layout for use outside a checkout.

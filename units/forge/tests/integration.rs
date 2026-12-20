@@ -1,4 +1,7 @@
 //! The adaptor program with the kit's JetStream layout and a loopback API.
+#[path = "integration/http.rs"]
+mod http;
+
 use axum::{Router, routing::get};
 use futures::StreamExt;
 use hgl_ai_kit::{
@@ -51,7 +54,7 @@ async fn post(
 
 #[tokio::test]
 async fn signed_deliveries_after_catch_up_and_restart() {
-    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let layout = Layout::from_files(include!(concat!(env!("OUT_DIR"), "/layout.rs"))).unwrap();
     let hub = LaidOut::start(&layout, &["forge", "state"]).await;
     let reader = hub.connect("state", Arc::new(UtcClock)).await.unwrap();
     let mut events = reader
@@ -105,6 +108,32 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         "/api/v1/repos/owner/demo/issues/comments/4",
         get(move || async move { json!({"id":4,"body":"two","updated_at":date}).to_string() }),
     );
+    // Neither item was in the startup scan. The merged PR's source
+    // branch has advanced beyond the preserved pull ref.
+    let router = router
+        .route(
+            "/api/v1/repos/owner/demo/issues/99",
+            get(move || async move {
+                json!({"number":99,"state":"open","title":"New","created_at":date,"updated_at":date,
+                "labels":[{"id":1,"name":"ready"},{"id":2,"name":"risk:sensitive"}]})
+                .to_string()
+            }),
+        )
+        .route(
+            "/api/v1/repos/owner/demo/pulls/40",
+            get(move || async move {
+                json!({"number":40,"state":"closed","merged":true,"head":{"sha":"c".repeat(40)},
+                "updated_at":date,"labels":[]})
+                .to_string()
+            }),
+        )
+        .route(
+            "/api/v1/repos/owner/demo/git/refs/pull/40/head",
+            get(|| async {
+                json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":"a".repeat(40)}}])
+                    .to_string()
+            }),
+        );
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
@@ -130,7 +159,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
     let settings = json!({"forge":{
         "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
         "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
-        "review_bot":"advisory","events":["issues","issue_comment"],
+        "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label"],
         "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
     }});
     let config = private("host.toml", &toml::to_string(&settings).unwrap());
@@ -171,6 +200,23 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 );
             }
             next(&mut events, "up").await;
+            let opened = json!({"repository":repo,"issue":{"number":99},"action":"opened"});
+            let labels =
+                json!({"repository":repo,"pull_request":{"number":40},"action":"label_updated"});
+            assert_eq!(post(&client, &url, "issues", opened, true).await, 204);
+            assert_eq!(post(&client, &url, "pull_request", labels, true).await, 204);
+            if first {
+                assert_eq!(
+                    next(&mut events, "issue").await.body["kind"],
+                    "issue-opened"
+                );
+                let labelled = next(&mut events, "issue").await;
+                assert_eq!(labelled.body["kind"], "issue-labelled");
+                assert_eq!(labelled.body["names"], json!(["ready", "risk:sensitive"]));
+                let pr = next(&mut events, "pr").await;
+                assert_eq!(pr.body["kind"], "pull-request-labelled");
+                assert_eq!(pr.env.about.unwrap().head, Some("a".repeat(40)));
+            }
             assert_eq!(
                 post(
                     &client,

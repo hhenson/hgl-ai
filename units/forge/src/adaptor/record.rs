@@ -1,4 +1,5 @@
 //! Map provider facts into contract bodies before acknowledging the delivery.
+use super::{ForgejoForge, sync};
 use crate::fact::{Event, ForgeFact, digest, timestamp};
 use axum::http::StatusCode;
 use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
@@ -78,20 +79,20 @@ struct Record {
     body: Value,
 }
 
-// A closed PR's REST head can follow its source branch. For field changes
-// and explicit reads, reuse the head recorded for this particular closure.
+// Prefer evidence already bound to this closure. A later reopen can
+// move even the stored pull ref.
 async fn restore_closed_head(
     hub: &dyn Hub,
-    about: &mut About,
+    about: &About,
     pull: &Value,
     close_id: Option<u64>,
-) -> Outcome<()> {
+) -> Outcome<Option<String>> {
     let Some(last) = hub
         .doc_get(&state_key(about, "open"))
         .await
         .map_err(|_| UNAVAILABLE)?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let cursor = last.value;
     let same_closure = if let Some(at) = cursor.get("closed_at") {
@@ -105,14 +106,16 @@ async fn restore_closed_head(
             .get("merge_commit")
             .is_some_and(|sha| pull["merged"] == true && *sha == pull["merge_commit_sha"])
     };
-    if same_closure {
-        about.head = cursor["closed_head"].as_str().map(str::to_owned);
-    }
-    Ok(())
+    Ok(if same_closure {
+        crate::sha_at(&cursor, "/closed_head").map(str::to_owned)
+    } else {
+        None
+    })
 }
 
 async fn draft(
     hub: &dyn Hub,
+    repo: &ForgejoForge,
     event: Event,
     payload: &Value,
     read: Option<&str>,
@@ -127,13 +130,28 @@ async fn draft(
     let issue = &payload["issue"];
     use ForgeFact::*;
     let pull = &payload["pull_request"];
-    let use_recorded_head = match event.forge {
-        PullRequestEdited { .. } | PullRequestLabelled { .. } => true,
-        PullRequestClosed { .. } => read.is_some(),
-        _ => false,
-    };
-    if use_recorded_head && pull["state"] == "closed" {
-        restore_closed_head(hub, &mut about, pull, event.close_id).await?;
+    if pull["state"] == "closed"
+        && matches!(
+            event.forge,
+            PullRequestEdited { .. } | PullRequestLabelled { .. } | PullRequestClosed { .. }
+        )
+    {
+        about.head = restore_closed_head(hub, &about, pull, event.close_id).await?;
+        if about.head.is_none() {
+            let number = event.pr.ok_or(BAD)?;
+            let head = repo
+                .stored_pull_head(number)
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            // A reopen between the timeline and ref reads would bind
+            // another revision to this close, even in the same second.
+            if let Some(id) = event.close_id
+                && sync::close_id(repo, number, pull).await? != id
+            {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            about.head = Some(head);
+        }
     }
     match &event.forge {
         IssueOpened { .. } | IssueEdited { .. } => {
@@ -250,16 +268,16 @@ fn state_key(about: &About, field: &str) -> String {
 // and an edit supersedes a late creation, including across restarts.
 pub(super) async fn superseded(
     hub: &dyn Hub,
-    repo: &str,
+    repo: &ForgejoForge,
     number: u64,
     pull: bool,
     payload: &Value,
 ) -> Outcome<bool> {
     let comment = super::normalize::id(&payload["comment"]["id"])?;
     let deleted = ForgeFact::CommentDeleted { number, comment }
-        .into_event(repo, pull.then_some(number), None)
+        .into_event(&repo.repo, pull.then_some(number), None)
         .map_err(|_| BAD)?;
-    let tombstone = draft(hub, deleted, payload, None).await?;
+    let tombstone = draft(hub, repo, deleted, payload, None).await?;
     if hub
         .doc_get(&tombstone.receipt())
         .await
@@ -587,6 +605,7 @@ pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcom
 
 pub(super) async fn publish(
     hub: &dyn Hub,
+    repo: &ForgejoForge,
     events: Vec<Event>,
     payload: &Value,
     read: Option<&str>,
@@ -608,7 +627,7 @@ pub(super) async fn publish(
             event.forge,
             ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }
         );
-        let mut record = draft(hub, event, payload, read).await?;
+        let mut record = draft(hub, repo, event, payload, read).await?;
         if record.prepare(hub, read.is_some(), &mut staged).await? {
             batch.push(record);
         } else if terminal {

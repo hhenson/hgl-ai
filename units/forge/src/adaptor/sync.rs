@@ -71,7 +71,8 @@ pub(super) async fn close_id(
         return Err(UPSTREAM);
     }
     // A reclose may have occurred *between* reading the PR and reading
-    // the timeline. Do not bind the earlier head to the new close ID.
+    // the timeline. Check the lifecycle only. The REST branch tip can
+    // advance even while the pull ref and closure are unchanged.
     if same_second_reopen || created > closed {
         let current = repo
             .pr_value(&repo.repo, pr, MAX_JSON)
@@ -81,7 +82,6 @@ pub(super) async fn close_id(
             || current["state"] != "closed"
             || current["merged"] == true
             || date(&current["closed_at"]) != Some(closed)
-            || current["head"]["sha"] != pull["head"]["sha"]
         {
             return Err(UPSTREAM);
         }

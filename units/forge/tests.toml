@@ -3,13 +3,11 @@ unit = "forge"
 
 [[step]]
 name = "unit"
-run = "tests/hgl_ai_forge --format=json"
-parser = "cargo"
+run = "tests/hgl_ai_forge"
 time = "10m"
 
 [[step]]
 name = "integration"
-run = "tests/integration --format=json"
-parser = "cargo"
+run = "tests/integration"
 needs = ["tool:nats-server", "step:unit"]
 time = "10m"

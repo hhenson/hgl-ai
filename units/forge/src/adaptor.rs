@@ -325,17 +325,17 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     {
         let hub = ingress.hub.as_ref();
         record::resume(hub, &key).await?;
-        if record::superseded(hub, &repo.repo, number, pull, &payload).await? {
+        if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
     }
     let (delivery, payload, mut events) = delivery.current(ingress, repo, number, payload).await?;
     events.extend(
-        delivery
-            .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
+        ingress
+            .observations(repo, delivery, &payload, Some(&ingress.subscriptions))
             .await?,
     );
-    record::publish(ingress.hub.as_ref(), events, &payload, None).await
+    record::publish(ingress.hub.as_ref(), repo, events, &payload, None).await
 }
 
 #[cfg(test)]

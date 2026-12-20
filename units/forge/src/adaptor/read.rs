@@ -148,7 +148,7 @@ impl Ingress {
             let (facts, payload) = self.snapshot(repo, number).await?;
             let _guard = self.lock(&key).await;
             if before == revision().await? {
-                return record::publish(hub, facts, &payload, None).await;
+                return record::publish(hub, repo, facts, &payload, None).await;
             }
         }
         let _guard = self.lock(&key).await;
@@ -158,7 +158,7 @@ impl Ingress {
             return Ok(());
         }
         let (facts, payload) = self.snapshot(repo, number).await?;
-        record::publish(hub, facts, &payload, request).await
+        record::publish(hub, repo, facts, &payload, request).await
     }
 
     async fn snapshot(
@@ -176,16 +176,15 @@ impl Ingress {
             return Err(fail);
         }
         let pull = issue["pull_request"].is_object();
-        let (item, kind, label) = if pull {
+        let (item, kind) = if pull {
             (
                 repo.pr_value(&repo.repo, number, MAX_JSON)
                     .await
                     .map_err(|_| fail)?,
                 Delivery::PullRequest,
-                Delivery::PullLabel,
             )
         } else {
-            (issue, Delivery::Issue, Delivery::IssueLabel)
+            (issue, Delivery::Issue)
         };
         if item["number"] != number {
             return Err(fail);
@@ -209,17 +208,35 @@ impl Ingress {
         }
         let mut payload = json!({"action":action,"number":number,"repository":{"full_name":repo.full(&repo.repo)}});
         payload[if pull { "pull_request" } else { "issue" }] = item;
-        let mut facts = kind
-            .normalize(repo, &self.main_branch, &self.review_bot, &payload)
-            .await?;
-        if action == "opened" {
-            facts.extend(
-                label
-                    .normalize(repo, &self.main_branch, &self.review_bot, &payload)
-                    .await?,
-            );
-        }
+        let facts = self.observations(repo, kind, &payload, None).await?;
         Ok((facts, payload))
+    }
+
+    // Forgejo can open or reopen a labelled item without a separate
+    // label delivery. Record both parts of the same REST snapshot in one
+    // batch. Only webhook observations are subscription-filtered.
+    pub(super) async fn observations(
+        &self,
+        repo: &ForgejoForge,
+        kind: Delivery,
+        payload: &Value,
+        subscriptions: Option<&[String]>,
+    ) -> std::result::Result<Vec<Event>, StatusCode> {
+        let normalize = |delivery: Delivery| {
+            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload)
+        };
+        let mut facts = normalize(kind).await?;
+        let label = match kind {
+            Delivery::Issue => Delivery::IssueLabel,
+            Delivery::PullRequest => Delivery::PullLabel,
+            _ => return Ok(facts),
+        };
+        if matches!(payload["action"].as_str(), Some("opened" | "reopened"))
+            && subscriptions.is_none_or(|subs| label.in_scope(None, subs))
+        {
+            facts.extend(normalize(label).await?);
+        }
+        Ok(facts)
     }
 }
 

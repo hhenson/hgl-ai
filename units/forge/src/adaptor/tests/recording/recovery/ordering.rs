@@ -169,6 +169,7 @@ async fn closed_items_still_publish_edits_and_labels() {
             &bus,
             Scripted::new(API)
                 .ok(path, &row.to_string())
+                .ok(PULL_REF, &stored_head(HEAD))
                 .ok(TIMELINE, &json!([close_row(18, DATE)]).to_string()),
         );
         for action in ["edited", "label_updated"] {
@@ -255,6 +256,7 @@ async fn inconsistent_status_rows_leave_the_close_for_retry() {
     let closed = closed_pr(HEAD, DATE);
     let script = Scripted::new(API)
         .ok(PR, &closed.to_string())
+        .ok(PULL_REF, &stored_head(HEAD))
         .ok(TIMELINE, "[]")
         .ok(
             TIMELINE,
@@ -305,6 +307,9 @@ async fn delayed_reopen_distinguishes_two_closes_in_one_second() {
             .ok(PR, &first.to_string())
             .ok(PR, &during.to_string())
             .ok(PR, &second.to_string())
+            .ok(PULL_REF, &stored_head(HEAD))
+            .ok(PULL_REF, &stored_head(second_head))
+            .ok(TIMELINE, &initial.to_string())
             .ok(TIMELINE, &initial.to_string())
             .ok(TIMELINE, &later.to_string());
         let ingress = scripted(&bus, script);
@@ -312,15 +317,7 @@ async fn delayed_reopen_distinguishes_two_closes_in_one_second() {
             signed("pull_request", json!({"action":action,"pull_request":pr}))
         };
         delivery(&ingress, hook("closed", &first)).await.unwrap();
-        // If the timeline advanced between reads, retry without recording
-        // the stale head against the second timeline ID.
-        if racing {
-            assert_eq!(
-                delivery(&ingress, hook("reopened", &local(second_head))).await,
-                Err(StatusCode::BAD_GATEWAY)
-            );
-            assert_eq!(bus.stored().len(), 1);
-        }
+        // A moving REST branch tip during the timeline recheck is harmless.
         // The signed reopen arrives when REST already sees the second close.
         for _ in 0..2 {
             delivery(&ingress, hook("reopened", &local(second_head)))
@@ -373,11 +370,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             .ok(PR, &closed.to_string())
             .ok(PR, &later.to_string())
             .ok(TIMELINE, &timeline(true))
-            .ok(
-                "repos/Owner/alpha/git/refs/pull/40/head",
-                &json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":HEAD}}])
-                    .to_string(),
-            );
+            .ok(PULL_REF, &stored_head(HEAD));
         let ingress = scripted(&bus, script);
         let terminal = || {
             signed(
@@ -463,14 +456,22 @@ async fn repeated_reads_keep_the_closed_head_until_a_new_closure() {
     let reopened = local(C);
     let later = "2026-12-18T17:01:00Z";
     let next = closed_pr(B, later);
-    let script = Scripted::new(API).ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#);
+    let script = Scripted::new(API)
+        .ok(PULL_REF, &stored_head(HEAD))
+        .ok(PULL_REF, &stored_head(C))
+        .ok(PULL_REF, &stored_head(B))
+        .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#);
     let script = [&first, &moved, &moved, &moved, &reopened, &moved, &next]
         .into_iter()
         .fold(script, |s, row| s.ok(PR, &row.to_string()));
-    let script = [18, 18, 18, 18, 20, 22].into_iter().fold(script, |s, id| {
-        let at = if id == 22 { later } else { DATE };
-        s.ok(TIMELINE, &json!([close_row(id, at)]).to_string())
-    });
+    // Each new closure brackets the ref read with two timeline reads.
+    // Replays of closure 18 use its saved head and need only one each.
+    let script = [18, 18, 18, 18, 18, 20, 20, 22, 22]
+        .into_iter()
+        .fold(script, |s, id| {
+            let at = if id == 22 { later } else { DATE };
+            s.ok(TIMELINE, &json!([close_row(id, at)]).to_string())
+        });
     let ingress = scripted(&bus, script);
     for request in [None, None, Some("reread")] {
         read(&ingress, 40, request).await.unwrap();
@@ -580,15 +581,19 @@ async fn escaped_text_keeps_the_longest_wire_prefix_and_original_byte_length() {
     ] {
         delivery(&ingress, signed(header, payload)).await.unwrap();
     }
-    assert_eq!(bus.stored().len(), 3);
+    assert_eq!(bus.stored().len(), 4);
+    let dir = contracts();
     for event in bus.stored() {
         let mut message = event.decode().unwrap();
         let errors = contract::check(
-            &roots(),
+            &[dir.path().to_owned()],
             &format!("{}.v1", message.env.kind),
             &message.to_json(),
         );
         assert!(errors.is_empty(), "{errors:?}");
+        if message.body["kind"] == "issue-labelled" {
+            continue;
+        }
         assert_eq!(message.body["cut"], original.len());
         let prefix = message.body["body"].as_str().unwrap();
         assert!(!prefix.is_empty() && original.starts_with(prefix));
@@ -597,4 +602,98 @@ async fn escaped_text_keeps_the_longest_wire_prefix_and_original_byte_length() {
         message.body["body"] = json!(format!("{prefix}{next}"));
         assert!(message.encode().len() > MAX_MESSAGE_BYTES);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_closed_observation_uses_the_pull_ref_even_if_the_branch_moved() {
+    for merged in [false, true] {
+        let mut row = closed_pr(C, DATE);
+        row["merged"] = json!(merged);
+        row["merge_commit_sha"] = json!(B);
+        row["base"] = json!({"ref":"main"});
+        row["title"] = json!("edited");
+        row["body"] = json!("corrected");
+        for action in ["label_updated", "edited", "closed", "read"] {
+            let (bus, _) = MemoryHub::scripted();
+            let script = Scripted::new(API)
+                .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
+                .ok(PR, &row.to_string())
+                .ok(TIMELINE, &timeline(true))
+                .ok(PULL_REF, &stored_head(HEAD));
+            let ingress = scripted(&bus, script);
+            if action == "read" {
+                read(&ingress, 40, Some("first")).await.unwrap();
+            } else {
+                let payload = json!({"action":action,"pull_request":row});
+                delivery(&ingress, signed("pull_request", payload))
+                    .await
+                    .unwrap();
+            }
+            let events = bus.stored();
+            assert_eq!(events.len(), 1);
+            let observed = events[0].decode().unwrap().env.about.unwrap();
+            assert_eq!(
+                observed.head.as_deref(),
+                Some(HEAD),
+                "{action}, merged={merged}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_pull_ref_cannot_fall_back_to_the_live_branch() {
+    let (bus, _) = MemoryHub::scripted();
+    let row = closed_pr(C, DATE);
+    let script = Scripted::new(API)
+        .ok(PR, &row.to_string())
+        .ok(TIMELINE, &timeline(true))
+        .ok(PULL_REF, "[]")
+        .ok(PULL_REF, &stored_head(HEAD));
+    let ingress = scripted(&bus, script);
+    let hook = || {
+        signed(
+            "pull_request",
+            json!({"action":"closed","pull_request":row}),
+        )
+    };
+    assert_eq!(
+        delivery(&ingress, hook()).await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    assert!(bus.writes().is_empty());
+    delivery(&ingress, hook()).await.unwrap();
+    let event = bus.stored()[0].decode().unwrap();
+    assert_eq!(event.env.about.unwrap().head.as_deref(), Some(HEAD));
+}
+
+#[tokio::test(start_paused = true)]
+async fn reclose_during_pull_ref_read_cannot_bind_the_new_head_to_the_old_close() {
+    let (bus, _) = MemoryHub::scripted();
+    let row = closed_pr(HEAD, DATE);
+    let script = Scripted::new(API)
+        .ok(PR, &row.to_string())
+        .ok(TIMELINE, &json!([close_row(18, DATE)]).to_string())
+        .ok(PULL_REF, &stored_head(C))
+        .ok(
+            TIMELINE,
+            &json!([close_row(18, DATE),
+            {"type":"reopen","id":19,"created_at":DATE}, close_row(20, DATE)])
+            .to_string(),
+        );
+    let ingress = scripted(&bus, script);
+    let hook = || {
+        signed(
+            "pull_request",
+            json!({"action":"closed","pull_request":row}),
+        )
+    };
+    assert_eq!(
+        delivery(&ingress, hook()).await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    assert!(bus.writes().is_empty());
+    delivery(&ingress, hook()).await.unwrap();
+    let event = bus.stored()[0].decode().unwrap();
+    assert_eq!(event.env.about.unwrap().head.as_deref(), Some(C));
 }

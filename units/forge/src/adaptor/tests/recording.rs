@@ -59,15 +59,23 @@ fn signed(event: &str, mut payload: Value) -> Request {
         .unwrap()
 }
 
-fn roots() -> [std::path::PathBuf; 2] {
-    let root = Path::new("../../contracts");
-    [root.join("common"), root.join("forge")]
+fn contracts() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+    for (name, data) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+    dir
 }
 
 #[tokio::test(start_paused = true)]
 async fn contracts_for_signed_facts_and_read() {
-    let path = Path::new("unit.toml");
-    let report = contract::service(&roots(), path, |hub| async move {
+    let dir = contracts();
+    let path = dir.path().join("unit.toml");
+    std::fs::write(&path, include_str!("../../../unit.toml")).unwrap();
+    let report = contract::service(&[dir.path().to_owned()], &path, |hub| async move {
         let mut repo = provider(Arc::new(
             Scripted::new("https://forge.example/api/v1")
                 .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
@@ -126,7 +134,11 @@ async fn contracts_for_signed_facts_and_read() {
     assert_eq!(messages.len(), examples.len());
     assert_eq!(bus.sent_calls().len(), examples.len());
     for m in &messages {
-        let errors = contract::check(&roots(), &format!("{}.v1", m.env.kind), &m.to_json());
+        let errors = contract::check(
+            &[dir.path().to_owned()],
+            &format!("{}.v1", m.env.kind),
+            &m.to_json(),
+        );
         assert!(errors.is_empty(), "{errors:?}");
     }
     assert_eq!(messages[1].body["names"], json!(["unit:sample", "ready"]));
@@ -146,7 +158,8 @@ async fn restart_finishes_before_next_event_even_after_lost_receipt() {
     for (key, after) in [
         ("evt.forge.issue".to_owned(), 0),
         (format!("doc.forge.seen.{id}"), 0),
-        (control.writes()[0].name.clone(), 1),
+        ("evt.forge.issue".to_owned(), 1),
+        (record::key("alpha", 12), 1),
     ] {
         let (bus, _) = MemoryHub::scripted();
         bus.cut(&key, after);
@@ -162,15 +175,13 @@ async fn restart_finishes_before_next_event_even_after_lost_receipt() {
         .await
         .unwrap();
         delivery(&restarted, opened()).await.unwrap();
-        assert_eq!(bus.sent_calls().len(), 2);
-        assert_eq!(
-            bus.stored()[0].decode().unwrap().body["kind"],
-            "issue-opened"
-        );
-        assert_eq!(
-            bus.stored()[1].decode().unwrap().body["kind"],
-            "issue-edited"
-        );
+        assert_eq!(bus.sent_calls().len(), 3);
+        let kinds = bus
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap().body["kind"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["issue-opened", "issue-labelled", "issue-edited"]);
     }
 }
 
