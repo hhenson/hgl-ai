@@ -130,19 +130,16 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
         return;
     };
     let prior = stamp.earlier_scope.as_ref().unwrap_or(&Value::Null);
-    let focused = earlier != head
-        && scope.earlier_fetched
-        && prior == &json!([scope.main, stamp.review_base]);
     let _ = writeln!(
         s,
         "This is round {}. You reviewed `{earlier}`. Earlier scope (main, predecessor) {}.",
         stamp.round,
         single_line(&prior.to_string(), 128)
     );
-    if focused {
+    if scope.focused(review) {
         let _ = writeln!(
             s,
-            "Check each finding listed below against `git diff {earlier} {head}`, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
+            "Check each finding listed below against the supplied `git diff {earlier} {head}`, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
         );
     } else {
         if !scope.earlier_fetched {

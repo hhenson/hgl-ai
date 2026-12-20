@@ -9,9 +9,47 @@ use crate::{
     redact::single_line,
     work::{self, Rules, Stamp, Until},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+
+// Tree admits the same user again for crash recovery. Fence concurrent
+// deliveries before make, including the interval after the checkout lock
+// drops but before free returns. Use the bridge account's state directory,
+// independent of the invocation's cwd, request path or temporary directory.
+fn claim_lock(env: &Env, key: &str) -> Result<File> {
+    let absolute = |name: &str| {
+        env.get(std::ffi::OsStr::new(name))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let dir = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|p| p.join(".local/state")))
+        .context("missing roles state directory")?
+        .join("hgl-ai/roles");
+    std::fs::create_dir_all(&dir)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(dir.join(format!("{key}.lock")))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn prior_asks(j: &Job) -> Vec<Value> {
+    j.handoff
+        .as_ref()
+        .and_then(|h| h["record"]["role"]["asked"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
 
 impl Trees {
     pub fn head(&self) -> Result<String> {
@@ -198,7 +236,15 @@ pub async fn turn(
     replies: crate::soft_limit::Replies,
 ) -> Value {
     match execute(env, j, out, replies).await {
-        Ok(v) => v,
+        Ok(mut v) => {
+            // The coordinator retries a failed review with a new note, still
+            // round one. Publish a resumable first session only together with
+            // its checked receipt, including when release failed after launch.
+            if j.review.as_ref().is_some_and(|r| r.stamp.round == 1) && v["outcome"] != "clean" {
+                v.as_object_mut().unwrap().remove("run");
+            }
+            v
+        }
         Err(e) => {
             json!({"messages":[],"outcome":if e.to_string()=="in-use"{"busy"}else{"prep-failed"},"why":single_line(&e.to_string(),512)})
         }
@@ -211,11 +257,12 @@ async fn execute(
     out: &mut dyn Write,
     replies: crate::soft_limit::Replies,
 ) -> Result<Value> {
+    let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
+    let _claim = claim_lock(env, &key)?;
     let make = j.make();
     let made = launch::request(env, "hgl-ai", &["tree", "make"], &make).await?;
     // Even a rejected task file or a busy local lock owes this user a free.
     // Never trust a returned key to select a different tree for release.
-    let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
     let free = json!({"key":key,"user":make["user"]});
     let result = run_held(env, j, &made, out, replies).await;
     let released = launch::request(env, "hgl-ai", &["tree", "free"], &free)
@@ -228,18 +275,28 @@ async fn execute(
             Ok(())
         });
     if let Err(e) = released {
-        let mut result = result?;
-        fail(j, &mut result, &format!("tree free failed: {e}"), None);
+        let release = format!("tree free failed: {}", single_line(&e.to_string(), 200));
+        let mut result = result.map_err(|prep| {
+            anyhow::anyhow!(
+                "{release}. Preparation failed: {}",
+                single_line(&prep.to_string(), 200)
+            )
+        })?;
+        fail(j, &mut result, &release, None);
         result["messages"]
             .as_array_mut()
             .unwrap()
             .retain(|m| m["kind"] == "evt.roles.run");
-        if let Some(record) = result.get_mut("record") {
-            record["phase"] = json!("failed");
-            record["outcome"] = json!("failed");
-            record["error"] = json!(single_line(&e.to_string(), 512));
-            record["ending"] = json!({"kind":"crashed","why":record["error"]});
+        // Keep durable commit/push facts. Without a build or Ready event,
+        // no wait was added or retired. Omission preserves the prior model.
+        if let Some(handoff) = result.get_mut("handoff") {
+            handoff.as_object_mut().unwrap().remove("model");
+            handoff["role"]["asked"] = json!(prior_asks(j));
         }
+        result["record"]["phase"] = json!("failed");
+        result["record"]["outcome"] = json!("failed");
+        result["record"]["error"] = result["failure"]["why"].clone();
+        result["record"]["ending"] = result["failure"]["ending"].clone();
         return Ok(result);
     }
     result
@@ -276,12 +333,7 @@ async fn run_held(
     {
         anyhow::bail!("{reason}");
     }
-    let mut asked = j
-        .handoff
-        .as_ref()
-        .and_then(|h| h["record"]["role"]["asked"].as_array())
-        .cloned()
-        .unwrap_or_default();
+    let mut asked = prior_asks(j);
     let mut held = j
         .owed
         .as_ref()
@@ -474,7 +526,8 @@ async fn review_turn(
         scope: Some(&scope),
         out: Default::default(),
     };
-    let prompt = prompt::review(j, review, &scope);
+    let mut prompt = prompt::review(j, review, &scope);
+    scope.append_diff(&ck.trees, review, &mut prompt)?;
     let mut run = Run::default();
     if let Err(e) = launch::launch(env, &handler, &ck.dir, prompt, out, replies, &mut run).await {
         run.failed(e);

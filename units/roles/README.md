@@ -7,6 +7,9 @@ connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
+An account-local task lock covers both commands so a concurrent retry
+cannot release the active turn's claim. If release fails, the role keeps
+the commit and push facts and restores the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
 A journal beside the checkout records the writer and starting head before
@@ -34,6 +37,14 @@ The PR number comes from the note. Only the binding's session directory
 is writable. A later round can resume that worker's session. It checks
 the delta only when the earlier commit is available, the head changed
 and both main and the stack predecessor match the earlier scope.
+The first successful receipt makes the session resumable. A failed
+first round leaves the binding fresh for the coordinator's next note.
+
+Roles pins a branch base from origin once per review or uses the requested
+commit directly. It supplies the Git patch on stdin so the model needs no
+access to the shared clone. A full review uses the merge base. A stack or
+fix delta starts at its exact predecessor. An unreadable patch or a prompt
+over 16 MiB fails preparation.
 
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.

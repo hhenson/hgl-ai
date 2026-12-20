@@ -5,6 +5,17 @@ impl Fixture {
         let f = Self::new();
         f.tree.answer("reviewer-at-head.json").unwrap();
         fs::write(f.root.join("task-main"), f.head()).unwrap();
+        // Like tree make, keep the object store outside the task checkout.
+        let shared = f.root.join("shared");
+        fs::rename(&f.src, &shared).unwrap();
+        f.git.run(&shared, ["checkout", "-q", "--detach"]).unwrap();
+        f.git
+            .run(
+                &shared,
+                ["worktree", "add", "-q", f.src.to_str().unwrap(), "q12-fix"],
+            )
+            .unwrap();
+        assert!(f.src.join(".git").is_file());
         f.change("first");
         script(
             &f.root.join("bin/seat-claude"),
@@ -68,6 +79,10 @@ exec run/program "$@"
 
     fn checked_review(&self, req: &Value, outcome: &str) -> Value {
         let src = &self.src;
+        let git_dir = self
+            .git
+            .run(src, ["rev-parse", "--absolute-git-dir"])
+            .unwrap();
         let snapshot = || {
             (
                 self.head(),
@@ -76,7 +91,7 @@ exec run/program "$@"
                     .unwrap(),
                 fs::read(src.join("file")).unwrap(),
                 self.git.run(&self.forge, ["show-ref"]).unwrap(),
-                fs::read(src.join(".git/index")).unwrap(),
+                fs::read(Path::new(git_dir.trim()).join("index")).unwrap(),
             )
         };
         let before = snapshot();
@@ -162,7 +177,7 @@ exec run/program "$@"
         assert_eq!(receipt["body"]["head"], self.head());
         assert_eq!(
             receipt["body"]["main"],
-            fs::read_to_string(self.root.join("task-main")).unwrap()
+            read(self.root.join("receipt"))["main"]
         );
         assert_eq!(
             receipt["body"]["receipt_checkout"]["request"],
@@ -185,6 +200,7 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     let first = f.review("review", "findings");
     let result = f.review_run(&first, "findings", 0);
     assert!(prompt().contains("Read the whole diff") && prompt().contains("Fix drain"));
+    assert!(prompt().contains("+first"));
     let main = &find(&result, "evt.roles.receipt").unwrap()["body"]["main"];
     let earlier = f.head();
     f.change("corrected");
@@ -199,6 +215,7 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
         "findings":[{"seq":116020,"reviewer":first["seat"],"link":"pulls/40","text":"drain answers early"}]});
     f.review_run(&second, "clean", 1);
     assert!(prompt().contains(&format!("git diff {earlier} {}", f.head())));
+    assert!(prompt().contains("-first") && prompt().contains("+corrected"));
     assert!(prompt().contains("drain answers early") && !prompt().contains("Task thread"));
     let mut last = f.review("review-final", "clean");
     last["binding"]["session"] = result["run"]["session"].clone();
@@ -293,13 +310,11 @@ fn reviewer_cannot_grant_the_task_as_its_session_or_publish_after_a_lost_release
     let req = f.review("review", "clean");
     f.free.answer("read-error.json").unwrap();
     let r = f.checked_review(&req, "failed");
+    assert!(r.get("run").is_none());
     assert!(r["failure"]["why"].as_str().unwrap().contains("tree free"));
 }
 
-#[test]
-fn detached_task_at_the_requested_head_uses_main_not_the_detached_tip() {
-    let f = Fixture::reviewer();
-    let req = f.review("review-light", "clean");
+fn detach(f: &Fixture) {
     f.git.run(&f.src, ["checkout", "--detach", "-q"]).unwrap();
     let mut made = read(roots()[0].join("tree/cmd.tree.make.v1.examples/ok/reviewer-at-head.json"))
         ["result"]
@@ -311,6 +326,13 @@ fn detached_task_at_the_requested_head_uses_main_not_the_detached_tip() {
         file[field] = json!(f.head());
     }
     fs::write(f.root.join("detached"), made.to_string()).unwrap();
+}
+
+#[test]
+fn detached_task_at_the_requested_head_uses_main_not_the_detached_tip() {
+    let f = Fixture::reviewer();
+    let req = f.review("review-light", "clean");
+    detach(&f);
     f.review_run(&req, "clean", 0);
 }
 
@@ -333,4 +355,115 @@ fn a_checkout_changed_after_the_ack_loses_the_receipt_and_keeps_the_edit() {
         "unexpected\n"
     );
     assert_eq!(f.free.runs().len(), 1);
+}
+
+#[test]
+fn a_moved_main_widens_the_scope_and_a_pinned_base_stays_pinned() {
+    for detached in [false, true] {
+        let f = Fixture::reviewer();
+        let earlier = f.head();
+        f.change("fixed");
+        if detached {
+            detach(&f);
+        }
+        let old = fs::read_to_string(f.root.join("task-main")).unwrap();
+        let shared = f.root.join("shared");
+        f.git
+            .run(&shared, ["commit", "--allow-empty", "-qm", "new main"])
+            .unwrap();
+        f.git
+            .run(&shared, ["push", "-q", "origin", "HEAD:main"])
+            .unwrap();
+        let new = f
+            .git
+            .run(&shared, ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        // tree make(at) fetches objects without updating the tracking ref.
+        f.git
+            .run(&shared, ["update-ref", "refs/remotes/origin/main", &old])
+            .unwrap();
+        let mut req = f.review("review", "clean");
+        req["notes"][0]["note"]["body"]["review"] =
+            json!({"round":2,"earlier":earlier,"earlier_scope":[old,null]});
+        let mut receipt = read(f.root.join("receipt"));
+        receipt["main"] = json!(new);
+        fs::write(f.root.join("receipt"), receipt.to_string()).unwrap();
+        f.review_run(&req, "clean", 0);
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(
+            prompt.contains("whole assigned diff")
+                && prompt.contains("+fixed")
+                && !prompt.contains("-first")
+        );
+
+        req["notes"][0]["note"]["body"]["base"] = json!(old);
+        req["notes"][0]["note"]["body"]["review"]["review_base"] = json!(earlier);
+        receipt["main"] = json!(old);
+        receipt["review_base"] = json!(earlier);
+        fs::write(f.root.join("receipt"), receipt.to_string()).unwrap();
+        let r = f.review_run(&req, "clean", 1);
+        let body = &find(&r, "evt.roles.receipt").unwrap()["body"];
+        assert_eq!(body["receipt_checkout"]["base"], old);
+        assert_eq!(body["review_base"], earlier);
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(prompt.contains("-first") && prompt.contains("+fixed"));
+    }
+}
+
+#[test]
+fn first_round_failure_leaves_a_fresh_binding_for_the_new_note() {
+    let f = Fixture::reviewer();
+    let mut req = f.review("review", "clean");
+    fs::rename(f.root.join("receipt"), f.root.join("saved")).unwrap();
+    let result = f.checked_review(&req, "failed");
+    assert_eq!(result["failure"]["why"], "missing review receipt");
+    assert!(result.get("run").is_none());
+    assert!(find(&result, "evt.roles.run").is_some());
+    req["notes"][0]["note"]["env"]["id"] = json!("note-retry");
+    req["notes"][0]["seq"] = json!(116030);
+    req["turn_id"] = json!("20261219T110000Z-host-a-review-demo-12-1-2");
+    fs::rename(f.root.join("saved"), f.root.join("receipt")).unwrap();
+    let retried = f.review_run(&req, "clean", 1);
+    assert!(retried["run"]["session"].is_string());
+    assert!(
+        fs::read_to_string(f.root.join("prompt"))
+            .unwrap()
+            .contains("Read the whole diff")
+    );
+}
+
+#[test]
+fn a_duplicate_cannot_take_or_free_the_running_turns_claim() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    // The active adaptor synchronously replays the very same request.
+    // A second make would succeed in the player just as in tree.
+    fs::write(
+        f.root.join("before"),
+        r#"
+XDG_STATE_HOME="$PWD/state" roles roles turn --request request --json >duplicate
+test ! -f released
+"#,
+    )
+    .unwrap();
+    f.review_run(&req, "clean", 0);
+    assert_eq!(read(f.root.join("duplicate"))["outcome"], "busy");
+    assert_eq!(f.tree.runs().len(), 1);
+    assert_eq!(f.free.runs().len(), 1);
+}
+
+#[test]
+fn both_prep_and_release_errors_survive() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    f.free.answer("read-error.json").unwrap();
+    fs::write(f.src.join("dirty"), "keep").unwrap();
+    let r = f.checked_review(&req, "prep-failed");
+    let why = r["why"].as_str().unwrap();
+    assert!(
+        why.contains("dirty review checkout") && why.contains("tree free failed"),
+        "{why}"
+    );
 }

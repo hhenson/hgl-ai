@@ -172,6 +172,7 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-roles"));
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
+            .env("XDG_STATE_HOME", self.root.join("state"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
@@ -1420,4 +1421,53 @@ exec location/program "$@""#,
         json!({"kind":"controller-ended","reason":"in-process stop"}),
         "{response}"
     );
+}
+
+#[test]
+fn a_failed_free_keeps_push_facts_and_the_prior_handoff_waits() {
+    let f = Fixture::new();
+    let mut j = assign();
+    let first = f.turn(&j);
+    let prior = first["handoff"]["role"]["asked"].clone();
+    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    j["handoff"]["record"]["model"] = json!({"turn":j["turn_id"],"done":"earlier summary"});
+    j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    f.free.answer("read-error.json").unwrap();
+    f.adaptor(r#"run/program "$@" | sed '/"line":"result"/s|^{|{"summary":"new summary",|'"#);
+    let failed = f.turn(&j);
+    assert_eq!(failed["outcome"], "failed");
+    assert!(find(&failed, "req.builder.run").is_none());
+    assert!(find(&failed, "evt.roles.run").is_some());
+    assert_eq!(failed["handoff"]["role"]["asked"], prior);
+    assert!(failed["handoff"].get("model").is_none());
+    assert_eq!(failed["handoff"]["role"]["commits"], json!([f.head()]));
+    f.pushed(&failed);
+}
+
+#[test]
+fn a_failed_free_does_not_retire_the_ready_wait() {
+    let f = Fixture::new();
+    let mut j = assign();
+    let first = f.turn(&j);
+    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
+    pass["body"]["head"] = json!(f.head());
+    pass["env"]["about"]["head"] = json!(f.head());
+    pass["body"]["build"] = find(&first, "req.builder.run").unwrap()["body"]["id"].clone();
+    j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    j["notes"][0]["note"] = pass;
+    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    f.free.answer("read-error.json").unwrap();
+    let failed = f.turn(&j);
+    assert_eq!(failed["outcome"], "failed");
+    assert!(find(&failed, "evt.roles.ready").is_none());
+    assert_eq!(
+        failed["handoff"]["role"]["asked"],
+        first["handoff"]["role"]["asked"]
+    );
+    f.pushed(&failed);
+    f.free.answer("gate-builder.json").unwrap();
+    j["handoff"]["record"] = failed["handoff"].clone();
+    let retry = f.turn(&j);
+    assert!(find(&retry, "evt.roles.ready").is_some());
+    assert_eq!(retry["handoff"]["role"]["asked"], json!([]));
 }
