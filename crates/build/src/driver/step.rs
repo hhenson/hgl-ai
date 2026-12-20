@@ -93,6 +93,24 @@ impl StepContext<'_> {
         let scratch = crate::exec::step_tmp(&self.scratch_root, index);
         let mut paths = Vec::from(outputs);
         paths.push(("TMPDIR".into(), scratch.clone()));
+        // Use the prepared commit even for manual steps. Only a local PR build
+        // gets its base from the trigger (--pr-base). Reserve the variable so a
+        // missing base cannot inherit one from the builder or the recipe.
+        if step.requires_base() {
+            let base = match (&self.ws.base_sha, &self.opts.trigger) {
+                (Some(sha), _) => Some(sha),
+                (None, super::Trigger::PullRequest { base, .. }) if !self.builder_job => {
+                    base.as_ref()
+                }
+                _ => None,
+            };
+            // A nonempty sentinel survives Windows PowerShell's environment handling.
+            let sha = base.filter(|s| hgl_ai_proto::check_head(s).is_ok());
+            paths.push((
+                "HGL_AI_BASE_SHA".into(),
+                sha.cloned().unwrap_or_else(|| "none".into()),
+            ));
+        }
         if exec.platform() == hgl_ai_proto::build::Platform::Windows {
             paths.extend([
                 ("TEMP".into(), scratch.clone()),

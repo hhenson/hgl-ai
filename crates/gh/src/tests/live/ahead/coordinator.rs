@@ -2038,6 +2038,30 @@ async fn strict_ancestry_overrides_receipt_order_and_divergence_breaks_the_cycle
 }
 
 #[tokio::test]
+async fn a_marked_ready_does_not_join_a_manual_job_on_an_old_base() {
+    let mut t = Rig::start(false).await;
+    let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+    runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+    let original = t.ask("9").await;
+    git(&t.r.seed, &["checkout", "main"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+    git(&t.r.seed, &["push", "origin", "main"]);
+    t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    let fx = t.queue_forge(false);
+    super::super::at_ready::look_at_ready(&fx, &t.r.b, Some((9, &t.c))).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_ne!(jobs[0].base, jobs[1].base);
+    assert_eq!(jobs[1].base.as_ref(), Some(&t.main));
+    let gate = t.ask("9").await;
+    assert_eq!(original.positions[0].tree, gate.positions[0].tree);
+    assert!(
+        matches!(&gate.positions[0].states[0].1, VerdictState::Building(id) if id == &jobs[1].id)
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn manual_and_ready_share_jobs_across_lease_takeover_and_main_changes() {
     use super::super::at_ready::look_at_ready;
 
@@ -2935,6 +2959,46 @@ fn second_platform(
 }
 
 #[tokio::test]
+async fn a_marked_gate_replaces_a_projected_job_when_its_predecessor_lands() {
+    for finished in [true, false] {
+        let mut t = Rig::start(false).await;
+        let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+        runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+        let mut coord = Coordinator::default();
+        t.review(7, &t.r.head, Verdict::Clean).await;
+        t.review(8, &t.b, Verdict::Clean).await;
+        t.reconcile(&mut coord, false).await.unwrap();
+        let jobs = t.jobs().await;
+        let original = t.snapshot().await;
+        let tree = &original["positions"][1]["tree"];
+        t.finish(
+            &jobs[0],
+            &original["positions"][0]["tree"],
+            BuildStatus::Pass,
+        )
+        .await;
+        if finished {
+            t.finish(&jobs[1], tree, BuildStatus::Pass).await;
+        }
+        t.main = t.land(&t.main, &t.r.head);
+        assert_ne!(jobs[1].base.as_ref(), Some(&t.main));
+        t.reconcile(&mut coord, true).await.unwrap();
+        let current = t.snapshot().await;
+        assert_eq!(current["positions"][0]["tree"], *tree);
+        assert_eq!(current["positions"][0]["base"], t.main);
+        let jobs = t.jobs().await;
+        assert_eq!(jobs.len(), 3, "finished={finished}");
+        assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+        t.finish(&jobs[2], tree, BuildStatus::Pass).await;
+        let gate = t.ask("8").await;
+        assert!(
+            matches!(&gate.positions[0].states[0].1, VerdictState::Pass(v) if v.contains(&jobs[2].id))
+        );
+        t.r.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     use hgl_ai_proto::build::verdict_key;
     let mut t = Rig::start(false).await;
@@ -3494,6 +3558,36 @@ async fn land_citations_hold_a_release_cut_to_the_nightlys_steps() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("requires gate build verdicts"), "{err}");
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_marked_land_citation_needs_the_live_base_even_for_the_same_tree() {
+    let mut t = Rig::manual(false).await;
+    let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+    runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+    let report = t.ask("7 8").await;
+    let jobs = t.jobs().await;
+    let tree = json!(report.positions[1].tree);
+    t.finish(&jobs[1], &tree, BuildStatus::Pass).await;
+    t.main = t.land(&t.main, &t.r.head);
+    assert_ne!(jobs[1].base.as_ref(), Some(&t.main));
+    let fx = t.queue_forge(true);
+    let ask = |job: &BuildJob| {
+        let body = format!(
+            "Land: demo#8 head {}\nBuilds: {} {}\n",
+            t.b, t.r.name, job.id
+        );
+        verify_ask(&fx, &t.r.b, 8, &t.b, body)
+    };
+    let err = ask(&jobs[1]).await.unwrap_err().to_string();
+    assert!(err.contains("no matching builder verdict"), "{err}");
+    let report = t.ask("8").await;
+    assert_eq!(json!(report.positions[0].tree), tree);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    t.finish(&jobs[2], &tree, BuildStatus::Pass).await;
+    assert!(ask(&jobs[2]).await.unwrap().is_some());
     t.r.stop().await;
 }
 

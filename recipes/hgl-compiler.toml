@@ -87,6 +87,45 @@ memcap_gb = 8
 time = "40m"
 parser = "cargo"
 
+# Only a cold checkout on a pre-upgrade builder may use ORIG_HEAD.
+# A warm slot's ORIG_HEAD can belong to a previous job.
+# Share the Core target that also runs hgl_build_tool.
+[[step]]
+name = "check-analyser-layers"
+on = ["pull-request"]
+paths = ["crates/hgl_analyser/**"]
+env = { HGL_AI_REQUIRES_BASE = "1" }
+run.default = '''
+set -e
+ref=${HGL_AI_BASE_SHA:-}
+if [ -z "$ref" ] && [ "${HGL_AI_BUILD_COLD:-}" = 1 ]; then ref=ORIG_HEAD; fi
+case "$ref" in ''|none) echo 'check-analyser-layers requires a build base' >&2; exit 1 ;; esac
+base=$(git merge-base HEAD "$ref")
+table="$HGL_AI_BUILD_DIR/base-layers.toml"
+git show "$base:crates/hgl_analyser/layers.toml" > "$table"
+cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "$table"
+'''
+run.windows = '''
+$ref = $env:HGL_AI_BASE_SHA
+if (!$ref -and $env:HGL_AI_BUILD_COLD -eq '1') { $ref = 'ORIG_HEAD' }
+if (!$ref -or $ref -eq 'none') { throw 'check-analyser-layers requires a build base' }
+$base = git merge-base HEAD $ref
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+# Redirect bytes without PowerShell's UTF-16 conversion or cmd.exe quoting.
+$table = Join-Path $env:HGL_AI_BUILD_DIR 'base layers.toml'
+$show = Start-Process git -ArgumentList 'show', "${base}:crates/hgl_analyser/layers.toml" -RedirectStandardOutput $table -NoNewWindow -Wait -PassThru -ErrorAction Stop
+if ($show.ExitCode) { exit $show.ExitCode }
+cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base $table
+'''
+cargo_group = "core"
+parallel_safe = true
+memory_per_job_mib = 512
+job_budget_mib = 3072
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:git", "tool:cargo"]
+
 # --- test (ci.yml `test`, all three platforms) ---
 # On macOS the release's cpp-macos runs the workspace tests with the
 # dependencies at opt-level=3 (the --config flag); the other platforms keep

@@ -291,8 +291,7 @@ impl Coordinator {
                 bus,
                 forge,
                 Some((&lock, &self.candidates.open)),
-                repo,
-                request.recipe,
+                &request,
                 &record,
             ))
             .await?;
@@ -420,7 +419,10 @@ impl Replacement<'_> {
         let mut order = order::Order::new(&old.targets, &old.positions, round.interrupted);
         order.recover(&mut next.failed, &old.targets, round.queue_revision);
         Box::pin(self.admit(round, &mut next, &mut order)).await?;
-        let policy_changed = old.recipe != next.recipe
+        // Reproject a retained pre-upgrade queue even if main has not moved
+        // again. A marked platform must dispatch against the live base.
+        let policy_changed = (!self.base_required.is_empty() && !old.live_bases.is_empty())
+            || old.recipe != next.recipe
             || old.names != next.names
             || old.skip_paths != next.skip_paths;
         if policy_changed {
@@ -470,6 +472,9 @@ impl Replacement<'_> {
             let landing = changed
                 && !policy_changed
                 && !drift
+                // Positions are shared across platforms. Reproject on a landing
+                // if any needs the new base. Others may still reuse by tree.
+                && self.base_required.is_empty()
                 && only_landing(forge, repo, old, &next, &report).await?;
             next.live_bases = if landing {
                 report
