@@ -153,6 +153,19 @@ pub fn least_loaded<'a>(
     job: &Plan,
     change: Option<&ChangeSlot>,
 ) -> Option<&'a BuilderRecord> {
+    ranked(builders, Some(recipe), job, change)
+}
+
+pub(crate) fn can_serve(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
+    coverage(recipe, job, b).is_some()
+}
+
+pub(crate) fn ranked<'a>(
+    builders: &'a [BuilderRecord],
+    recipe: Option<&Recipe>,
+    job: &Plan,
+    change: Option<&ChangeSlot>,
+) -> Option<&'a BuilderRecord> {
     builders
         .iter()
         .filter(|b| {
@@ -160,7 +173,11 @@ pub fn least_loaded<'a>(
                 && b.reachable
                 && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
         })
-        .filter_map(|b| coverage(recipe, job, b).map(|sdk| (b, sdk)))
+        .filter_map(|b| {
+            recipe
+                .map_or(Some(Coverage::Unknown), |r| coverage(r, job, b))
+                .map(|sdk| (b, sdk))
+        })
         .min_by_key(|(b, sdk)| {
             (
                 b.state == "draining",

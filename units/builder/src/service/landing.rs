@@ -27,11 +27,7 @@ impl Worker {
         asked: Value,
     ) -> Result<()> {
         let name = format!("{CLAIMS}{id}");
-        let claim = if let Some(d) = h.doc_get(&name).await? {
-            d.value
-        } else {
-            // A landing first processed before the per-host cutover
-            // already has an owner, even if eligibility has since changed.
+        if h.doc_get(&name).await?.is_none() {
             let selected = if let Some(old) = h.doc_get(&key(id)).await? {
                 ensure!(
                     old.value["asked"] == asked && old.value["landing"] == issue,
@@ -44,62 +40,122 @@ impl Worker {
             };
             let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
                 "unsupported":selected.is_none(), "asked":asked, "landing":issue});
-            match h.doc_create(&name, candidate.clone()).await {
-                Ok(_) => candidate,
-                Err(HubError::Conflict { .. }) => {
-                    h.doc_get(&name)
-                        .await?
-                        .context("lost artifact claim")?
-                        .value
-                }
+            match h.doc_create(&name, candidate).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
-        };
-        ensure!(
-            claim["asked"] == asked && claim["landing"] == issue,
-            "artifact id collision"
-        );
-        self.submit_owned(h, &claim).await
+        }
+        self.submit_owned(h, &name, &asked, issue).await
     }
 
-    async fn submit_owned(&self, h: Bus, claim: &Value) -> Result<()> {
-        if claim["host"] != self.lane.cfg.host {
-            return Ok(());
-        }
-        let asked = &claim["asked"];
-        let id = field(asked_body(asked), "id")?;
-        if let Some(d) = h.doc_get(&key(id)).await? {
+    // The election is revisable until the conditional build create.
+    // Only its winner dispatches. If a concurrent election crossed that
+    // create, repair the claim from the immutable owner in the build.
+    async fn submit_owned(&self, h: Bus, name: &str, asked: &Value, issue: u64) -> Result<()> {
+        let body = asked_body(asked);
+        let id = field(body, "id")?;
+        let here = &self.lane.cfg.host;
+        loop {
+            let mut claim = h.doc_get(name).await?.context("lost artifact claim")?;
             ensure!(
-                d.value["host"] == claim["host"] && d.value["asked"] == *asked,
-                "artifact id already taken"
+                claim.value["asked"] == *asked && claim.value["landing"] == issue,
+                "artifact id collision"
             );
-            if d.value["not_run_cause"] == "no-builder" && d.value["published"] != true {
-                publish(h.as_ref(), &d.value).await?;
-                self.artifact_ended(h.as_ref(), id).await?;
+            if let Some(d) = h.doc_get(&key(id)).await? {
+                ensure!(
+                    d.value["asked"] == *asked && d.value["landing"] == issue,
+                    "artifact id already taken"
+                );
+                if d.value["host"] != claim.value["host"] {
+                    claim.value["host"] = d.value["host"].clone();
+                    claim.value["unsupported"] = (d.value["not_run_cause"] == "no-builder").into();
+                    match h.doc_update(name, claim.value, claim.revision).await {
+                        Ok(_) => {}
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if d.value["host"] == *here
+                    && d.value["not_run_cause"] == "no-builder"
+                    && d.value["published"] != true
+                {
+                    publish(h.as_ref(), &d.value).await?;
+                    self.artifact_ended(h.as_ref(), id).await?;
+                }
+                return Ok(());
+            }
+            let owner = field(&claim.value, "host")?;
+            if claim.value["unsupported"] != true
+                && self
+                    .select(h.as_ref(), body, None, Some(owner))
+                    .await?
+                    .is_some()
+            {
+                if owner != here {
+                    // Revisit if the owner retires before receiving the event.
+                    self.retry_claim(name);
+                    return Ok(());
+                }
+            } else {
+                let selected = self.select(h.as_ref(), body, None, None).await?;
+                let next = selected.as_ref().unwrap_or(here);
+                if next != owner || claim.value["unsupported"] != selected.is_none() {
+                    claim.value["host"] = next.clone().into();
+                    claim.value["unsupported"] = selected.is_none().into();
+                    match h.doc_update(name, claim.value, claim.revision).await {
+                        Ok(_) => owner::replace(h.as_ref(), WAKE, json!({})).await?,
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    continue;
+                }
+            }
+
+            let mut r = self.initial(h.as_ref(), id, asked.clone());
+            r["landing"] = issue.into();
+            let unavailable = claim.value["unsupported"] == true;
+            if unavailable {
+                unsupported(h.as_ref(), &mut r);
+            }
+            match h.doc_create(&key(id), r.clone()).await {
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) if unavailable => {
+                    publish(h.as_ref(), &r).await?;
+                    self.artifact_ended(h.as_ref(), id).await?;
+                }
+                Ok(_) => self.dispatch(h, id.into()),
             }
             return Ok(());
         }
-        let mut r = self.initial(h.as_ref(), id, asked.clone());
-        r["landing"] = claim["landing"].clone();
-        if claim["unsupported"] == true {
-            unsupported(h.as_ref(), &mut r);
-            self.submit(h.clone(), r).await?;
-            self.artifact_ended(h.as_ref(), id).await?;
-        } else {
-            self.validate_local(h.as_ref(), asked).await?;
-            self.submit(h, r).await?;
-        }
-        Ok(())
     }
 
-    pub(super) async fn resume_artifacts(&self, h: Bus) -> Result<()> {
-        for name in h.doc_keys(CLAIMS).await? {
-            let d = h.doc_get(&name).await?.context("lost artifact claim")?;
-            self.submit_owned(h.clone(), &d.value).await?;
+    fn retry_claim(&self, name: &str) {
+        self.unsubmitted.lock().unwrap().insert(name.into());
+        self.retry_landing.notify_one();
+    }
+
+    pub(super) async fn resume_artifacts(&self, h: Bus, startup: bool) -> Result<()> {
+        let names = if startup {
+            h.doc_keys(CLAIMS).await?
+        } else {
+            std::mem::take(&mut *self.unsubmitted.lock().unwrap())
+                .into_iter()
+                .collect()
+        };
+        for name in names {
+            let result = async {
+                let d = h.doc_get(&name).await?.context("lost artifact claim")?;
+                let issue = d.value["landing"].as_u64().context("missing landing")?;
+                self.submit_owned(h.clone(), &name, &d.value["asked"], issue)
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%name,%error,"artifact submission needs retry");
+                self.retry_claim(&name);
+            }
         }
-        // Recovery could have stopped after a terminal write, before
-        // waking the other hosts. Recheck their outstanding joins too.
-        owner::replace(h.as_ref(), WAKE, json!({})).await?;
         Ok(())
     }
 
@@ -129,7 +185,10 @@ impl Worker {
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
-                Ok(_) => return self.try_remove(h, &name).await,
+                Ok(_) => {
+                    self.attempt_remove(h, &name).await;
+                    return Ok(());
+                }
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -139,7 +198,7 @@ impl Worker {
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
         for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;
-            self.try_remove(h, &name).await?;
+            self.attempt_remove(h, &name).await;
         }
         Ok(())
     }
@@ -151,17 +210,15 @@ impl Worker {
                 owner::replace(h, WAKE, json!({"repo":repo, "issue":issue})).await?;
             }
             let _lock = self.cleanup.lock().await;
-            self.try_remove(h, &landing(h, repo, issue)).await?;
+            self.attempt_remove(h, &landing(h, repo, issue)).await;
         }
         Ok(())
     }
 
-    pub(super) async fn changed(&self, h: &dyn Hub, row: &Value) -> Result<()> {
-        if let (Some(repo), Some(issue)) = (row["repo"].as_str(), row["issue"].as_u64()) {
-            let _lock = self.cleanup.lock().await;
-            self.try_remove(h, &landing(h, repo, issue)).await
-        } else {
-            self.resume_landings(h).await
+    async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
+        if let Err(error) = self.try_remove(h, name).await {
+            tracing::warn!(%name,%error,"task cleanup needs retry");
+            self.retry_landing.notify_one();
         }
     }
 
@@ -212,7 +269,7 @@ impl Worker {
                     .context("lost artifact claim")?;
                 ensure!(
                     claim.value["asked"] == build.value["asked"]
-                        && claim.value["host"] == build.value["host"]
+                        && claim.value["landing"] == issue
                         && build.value["landing"] == issue,
                     "wrong landing artifact"
                 );

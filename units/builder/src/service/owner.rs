@@ -70,10 +70,22 @@ impl Worker {
                 bail!("lost ownership")
             };
             let joins = async {
-                while let Some(change) = artifacts.next().await {
-                    worker.changed(h.as_ref(), &change?.value).await?;
+                loop {
+                    tokio::select! {
+                        change = artifacts.next() => { change.context("lost artifact watch")??; }
+                        _ = async {
+                            worker.retry_landing.notified().await;
+                            let clock = h.clock();
+                            clock.until(clock.now() + chrono::Duration::seconds(30)).await;
+                        } => {}
+                    }
+                    // KV watches can coalesce updates. Each is a hint to
+                    // reconcile all pending joins, including other tasks.
+                    if h.host().is_some() {
+                        worker.resume_artifacts(h.clone(), false).await?;
+                    }
+                    worker.resume_landings(h.as_ref()).await?;
                 }
-                bail!("lost artifact watch")
             };
             tokio::select! {
                 result = fence => result,

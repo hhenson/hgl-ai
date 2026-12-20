@@ -457,6 +457,197 @@ async fn competing_consumers_restart_after_election_before_any_queue_write() {
     }
 }
 
+async fn second_linux(site: &Site, linux: &Site) -> Worker {
+    let mut lane = Lane::for_shell(site.worker.lane.cfg.clone()).await.unwrap();
+    lane.arch = "x86_64".into();
+    lane.exec = linux.worker.lane.exec.clone();
+    Worker::new(lane)
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsubmitted_claim_moves_after_retirement_and_cannot_move_after_submission() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let other = Site::new(&memory, MAC).await;
+    let standby = second_linux(&other, &linux).await;
+    other.control("draining").await;
+    let mut event = landed(&"a".repeat(40));
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    standby.handle(other.h.clone(), &event).await.unwrap();
+    let id = next_id(&event, "demo-linux-x86_64");
+    let claim = format!("doc.builder.artifact-owner.{id}");
+    let h = other.h.as_ref();
+    assert_eq!(
+        h.doc_get(&claim).await.unwrap().unwrap().value["host"],
+        LINUX
+    );
+    assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+    linux.control("retired").await;
+    standby
+        .resume_artifacts(other.h.clone(), false)
+        .await
+        .unwrap();
+    assert_eq!(get(h, &id).await.unwrap().value["host"], MAC);
+    assert_eq!(h.doc_get(&claim).await.unwrap().unwrap().value["host"], MAC);
+    linux.control("active").await;
+    other.control("retired").await;
+    linux.worker.reconcile_runs(linux.h.clone()).await.unwrap();
+    linux.worker.handle(linux.h.clone(), &event).await.unwrap();
+    assert_eq!(
+        memory
+            .writes()
+            .iter()
+            .filter(|w| w.name == key(&id))
+            .count(),
+        1
+    );
+    assert!(linux.worker.active.lock().unwrap().is_empty());
+    standby.quiesce();
+    standby.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_owner_can_restart_and_settle_a_claim_with_no_alternative() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let mut event = landed(&"a".repeat(40));
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    linux.control("retired").await;
+    linux.worker.reconcile_runs(linux.h.clone()).await.unwrap();
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    let id = next_id(&event, "demo-linux-x86_64");
+    let r = get(linux.h.as_ref(), &id).await.unwrap().value;
+    assert_eq!(r["not_run_cause"], "no-builder");
+    assert_eq!(r["published"], true);
+    assert!(linux.worker.active.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_different_revision_cannot_veto_a_new_step_or_landed_platform() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let h = site.h.as_ref();
+    let mut body = ready(FIRST).body;
+    body["purpose"] = "iterate".into();
+    body["steps"] = json!(["new"]);
+    body["worktree_trigger"] = "manual".into();
+    let select = |b: Value| {
+        let worker = &site.worker;
+        async move { worker.select(h, &b, None, None).await.unwrap() }
+    };
+    assert_eq!(select(body.clone()).await.as_deref(), Some(LINUX));
+    let placement = site.worker.lane.cfg.root.join("placement");
+    let stale = format!("{RECIPE}platforms=['macos']\n");
+    fs::write(placement.join("demo"), &stale).unwrap();
+    let mut artifact = ready(SECOND).body;
+    artifact["purpose"] = "artifact".into();
+    assert_eq!(select(artifact.clone()).await.as_deref(), Some(LINUX));
+    let exact = placement.join("a".repeat(40));
+    fs::create_dir(&exact).unwrap();
+    fs::write(exact.join("demo"), stale).unwrap();
+    assert_eq!(select(artifact).await, None);
+    assert_eq!(select(body).await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_and_again_check_only_the_remaining_sdk_needs() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let dir = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join("placement")
+        .join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("demo"),
+        format!("{RECIPE}[[step]]\nname='compile'\nrun='true'\nneeds=['sdk:compiler']\n"),
+    )
+    .unwrap();
+    let h = site.h.as_ref();
+    let mut b = ready(FIRST).body;
+    b["purpose"] = "artifact".into();
+    let mut old = record(FIRST, "not-run");
+    old["purpose"] = "artifact".into();
+    old["planned"] = json!(["lint", "compile"]);
+    old["asked"] = json!({"event":{"body":b}});
+    h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+    assert!(
+        site.worker
+            .validate_local(h, &old["asked"], None)
+            .await
+            .is_err()
+    );
+    let mut msg = landed(&"a".repeat(40));
+    msg.body = json!({"value":"compile"});
+    for way in ["without", "again"] {
+        let reply = site
+            .worker
+            .again(site.h.clone(), &msg, &old, way)
+            .await
+            .unwrap();
+        let id = reply.value.unwrap()["id"].as_str().unwrap().to_owned();
+        old = get(h, &id).await.unwrap().value;
+        assert_eq!(old["status"], "queued");
+        assert_eq!(old["without"], "compile");
+        old["status"] = "not-run".into();
+    }
+    site.worker.quiesce();
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_follows_complete_inputs_even_on_a_draining_peer() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let other = Site::new(&memory, MAC).await;
+    linux.control("draining").await;
+    let pair = second_linux(&other, &linux).await;
+    let dir = pair.lane.cfg.root.join("placement");
+    fs::write(
+        dir.join("release"),
+        RECIPE.replace("unit='demo'", "unit='release'"),
+    )
+    .unwrap();
+    let h = other.h.as_ref();
+    let mut b = ready(SECOND).body;
+    b["unit"] = "release".into();
+    b["purpose"] = "release".into();
+    let mut input = record(FIRST, "pass");
+    input["purpose"] = "artifact".into();
+    input["version"] = "b".repeat(40).into();
+    input["head"] = b["head"].clone();
+    h.doc_create(&key(FIRST), input.clone()).await.unwrap();
+    assert_eq!(
+        pair.select(h, &b, None, None).await.unwrap().as_deref(),
+        Some(LINUX)
+    );
+    let exact = dir.join("a".repeat(40));
+    fs::create_dir(&exact).unwrap();
+    fs::write(
+        exact.join("packages.json"),
+        json!({"linux-x86_64":{"demo":input["version"]}}).to_string(),
+    )
+    .unwrap();
+    let mut wrong = input.clone();
+    wrong["id"] = THIRD.into();
+    wrong["host"] = MAC.into();
+    wrong["version"] = "c".repeat(40).into();
+    h.doc_create(&key(THIRD), wrong).await.unwrap();
+    assert_eq!(
+        pair.select(h, &b, None, None).await.unwrap().as_deref(),
+        Some(LINUX)
+    );
+    input["replaced"] = json!({"by":THIRD});
+    owner::replace(h, &key(FIRST), input).await.unwrap();
+    assert_eq!(pair.select(h, &b, None, None).await.unwrap(), None);
+}
+
 #[cfg(feature = "integration")]
 mod execution {
     use super::*;
@@ -516,6 +707,120 @@ mod execution {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn release_activation_routes_unchanged_package_versions_to_their_checkout() {
+        let repo = tempfile::tempdir().unwrap();
+        let version = origin(repo.path());
+        let dir = repo.path().join("units/release");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("recipe.toml"),
+            RECIPE.replace("unit='demo'", "unit='release'"),
+        )
+        .unwrap();
+        fs::write(dir.join("unit.toml"), "name='release'\n").unwrap();
+        fs::write(dir.join("tests.toml"), "").unwrap();
+        fs::write(
+            dir.join("release.toml"),
+            "[[release]]\n[[release.platform]]\nname='linux-x86_64'\nunits=['demo','release']\n",
+        )
+        .unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-m", "release"]);
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let linux = Site::new(&memory, LINUX).await;
+        let other = Site::new(&memory, MAC).await;
+        linux.control("draining").await;
+        linux.checkout(repo.path(), false);
+        other.checkout(repo.path(), false);
+        let pair = second_linux(&other, &linux).await;
+        let mut input = record(FIRST, "pass");
+        input["purpose"] = "artifact".into();
+        input["version"] = version.into();
+        linux
+            .h
+            .doc_create(&key(FIRST), input.clone())
+            .await
+            .unwrap();
+        fs::create_dir_all(linux.worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
+        input["id"] = THIRD.into();
+        input["host"] = MAC.into();
+        input["version"] = "e".repeat(40).into();
+        other.h.doc_create(&key(THIRD), input).await.unwrap();
+        for worker in [&pair, &linux.worker] {
+            worker.lane.refresh_recipe("release").unwrap();
+        }
+        let b = json!({"repo":"demo","unit":"release","id":SECOND,"head":head,
+             "purpose":"release","platform":"linux","arch":"x86_64"});
+        assert_eq!(
+            pair.select(other.h.as_ref(), &b, None, None)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(LINUX)
+        );
+        let h = linux.h.as_ref();
+        let r = linux
+            .worker
+            .initial(h, SECOND, json!({"request":{"body":b}}));
+        linux
+            .worker
+            .validate_local(h, &r["asked"], None)
+            .await
+            .unwrap();
+        let job = linux.worker.prepare(h, &r).await.unwrap();
+        assert_eq!(job.packed[0]["build"], FIRST);
+        linux.worker.free(&job.tree_key, SECOND).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_unrelated_wake_recovers_all_skipped_and_refused_removals() {
+        let repo = tempfile::tempdir().unwrap();
+        origin(repo.path());
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(repo.path(), false);
+        let root = site.root.path();
+        let refusal: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/in-use.json"
+        ))
+        .unwrap();
+        fs::write(root.join("remove.json"), refusal["result"].to_string()).unwrap();
+        fs::write(root.join("remove.exit"), refusal["exit"].to_string()).unwrap();
+        let h = site.h.as_ref();
+        site.worker
+            .record_landing(h, "demo", 12, json!({"ended":true,"builds":[]}))
+            .await
+            .unwrap();
+        let owner = site.worker.start(site.h.clone()).await.unwrap();
+        site.worker
+            .record_landing(h, "demo", 13, json!({"ended":true,"builds":[]}))
+            .await
+            .unwrap();
+        for issue in [12, 13] {
+            let name = format!("doc.builder.retire.host-a.demo.{issue}");
+            assert_ne!(h.doc_get(&name).await.unwrap().unwrap().value["done"], true);
+        }
+        fs::remove_file(root.join("remove.json")).unwrap();
+        owner::replace(h, landing::WAKE, json!({"repo":"other","issue":44}))
+            .await
+            .unwrap();
+        memory
+            .until(|m| {
+                m.writes()
+                    .iter()
+                    .filter(|w| {
+                        w.name.starts_with("doc.builder.retire.") && w.value["done"] == true
+                    })
+                    .count()
+                    == 2
+            })
+            .await;
+        assert!(!owner.is_finished());
+        owner.abort();
     }
 
     #[tokio::test]

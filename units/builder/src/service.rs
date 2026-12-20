@@ -50,6 +50,13 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     crate::build::check_build_id(id)?;
     h.doc_get(&key(id)).await?.context("unknown build")
 }
+pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<String> {
+    let mut row = get(h, id).await?;
+    if follow && work(&row.value) != id {
+        row = get(h, work(&row.value)).await?;
+    }
+    Ok(field(&row.value, "host")?.to_owned())
+}
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
     format!(
@@ -185,6 +192,8 @@ pub struct Worker {
     slots: Arc<tokio::sync::Semaphore>,
     main_tree: Arc<tokio::sync::Semaphore>,
     task_trees: TreeLocks,
+    unsubmitted: Arc<Mutex<BTreeSet<String>>>,
+    retry_landing: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
@@ -201,6 +210,8 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             task_trees: Default::default(),
             main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
+            unsubmitted: Default::default(),
+            retry_landing: Default::default(),
             cleanup: Default::default(),
             shutdown: Cancel::default(),
         }
@@ -555,7 +566,9 @@ impl Worker {
             }
         }
         if h.host().is_some() {
-            self.resume_artifacts(h.clone()).await?;
+            self.resume_artifacts(h.clone(), true).await?;
+            // Recovery may have finished a build without waking its peers.
+            owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
         self.resume_landings(h.as_ref()).await
     }
@@ -839,7 +852,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
-fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a str>> {
+pub(crate) fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a str>> {
     let mut seen = BTreeSet::new();
     let mut units = Vec::new();
     for release in list["release"].as_array().context("missing release list")? {
@@ -867,6 +880,33 @@ fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a st
     Ok(units)
 }
 
+// The passer can inspect saved records on all hosts. The destination
+// additionally checks the actual directory before accepting the input.
+fn package_available(
+    rows: &[Value],
+    v: &Value,
+    target: &Value,
+    host: &str,
+    os: &str,
+    arch: &str,
+) -> bool {
+    let usable = |r: &Value| {
+        r["repo"] == target["repo"]
+            && r["unit"] == v["unit"]
+            && r["host"] == host
+            && r["platform"] == os
+            && r["arch"] == arch
+            && r["status"] == "pass"
+            && r["without"].is_null()
+            && r["replaced"].is_null()
+            && r["removed"] != true
+    };
+    v["purpose"] == "artifact"
+        && usable(v)
+        && work(v) != target["id"]
+        && (v["id"] == work(v) || rows.iter().any(|w| w["id"] == work(v) && usable(w)))
+}
+
 impl Worker {
     async fn resolve_packages(&self, h: &dyn Hub, job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
@@ -884,30 +924,10 @@ impl Worker {
                 .iter()
                 .rev()
                 .find(|v| {
-                    v["repo"] == r["repo"]
-                        && v["unit"] == unit
+                    v["unit"] == unit
                         && v["version"] == version
-                        && v["platform"] == os
-                        && v["arch"] == arch
-                        && v["host"] == self.lane.cfg.host
-                        && v["purpose"] == "artifact"
-                        && v["status"] == "pass"
-                        && v["without"].is_null()
-                        && v["replaced"].is_null()
-                        && v["removed"] != true
-                        && rows.iter().any(|w| {
-                            w["id"] == work(v)
-                                && w["host"] == self.lane.cfg.host
-                                && self.lane.cfg.root.join("artifacts").join(work(v)).is_dir()
-                                && w["id"] != r["id"]
-                                && w["unit"] == unit
-                                && w["platform"] == os
-                                && w["arch"] == arch
-                                && w["status"] == "pass"
-                                && w["without"].is_null()
-                                && w["replaced"].is_null()
-                                && w["removed"] != true
-                        })
+                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
+                        && self.lane.cfg.root.join("artifacts").join(work(v)).is_dir()
                 })
                 .context("release input unavailable")?;
             ensure!(
@@ -992,11 +1012,14 @@ impl Worker {
             leader.value["host"] == self.lane.cfg.host,
             "different builder"
         );
-        if h.doc_get(&key(&id)).await?.is_none() {
-            self.validate_local(h.as_ref(), &r["asked"]).await?;
-        }
-        if !old["without"].is_null() {
+        if way == "without" {
+            r["without"] = field(&m.body, "value")?.into();
+        } else if !old["without"].is_null() {
             r["without"] = old["without"].clone();
+        }
+        if h.doc_get(&key(&id)).await?.is_none() {
+            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
+                .await?;
         }
         if way == "again" {
             if old["replaces"].is_string() {
@@ -1041,7 +1064,6 @@ impl Worker {
                         ),
                     "unknown step"
                 );
-                r["without"] = step.into();
             }
             _ => ensure!(
                 !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
@@ -1111,7 +1133,7 @@ impl Worker {
                         return self.submit(h, r).await;
                     }
                     if m.env.host.is_some() {
-                        self.validate_local(h.as_ref(), &r["asked"]).await?;
+                        self.validate_local(h.as_ref(), &r["asked"], None).await?;
                     } else {
                         match self.route(h.as_ref(), m).await? {
                             Some(host) => ensure!(host == here, "placement changed"),

@@ -499,6 +499,10 @@ impl Lane {
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
+        self.version_at(src, dir, "HEAD")
+    }
+
+    pub(crate) fn version_at(&self, src: &str, dir: &str, rev: &str) -> Result<String> {
         let version = self.git(
             src,
             &[
@@ -507,7 +511,7 @@ impl Lane {
                 "-m",
                 "-1",
                 "--format=%H",
-                "HEAD",
+                rev,
                 "--",
                 dir,
             ],
@@ -909,7 +913,9 @@ impl Lane {
             )?;
             let src = &format!("{}/src", self.checkout_dir(&result)?);
             self.fetch_main(src, "hgl-ai")?;
-            self.landed_recipe(src, unit, "origin/main", true)?;
+            let head = self.git(src, &["rev-parse", "origin/main"])?;
+            crate::check_head(&head)?;
+            self.landed_recipe(src, unit, &head, true)?;
             Ok(())
         })();
         self.free_owned(&id)?;
@@ -933,7 +939,31 @@ impl Lane {
         let r = Recipe::parse(&text)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         if refresh {
-            self.install(&self.cfg.root.join("placement"), unit, text.as_bytes())?;
+            let placement = self.cfg.root.join("placement");
+            crate::check_head(rev)?;
+            if unit == "release" {
+                let list: Value = toml::from_str(
+                    &self.git(src, &["show", &format!("{rev}:units/release/release.toml")])?,
+                )?;
+                let mut versions = json!({});
+                for os in ["linux", "macos"] {
+                    for arch in ["x86_64", "aarch64"] {
+                        let mut inputs = json!({});
+                        for unit in crate::service::release_units(&list, os, arch)? {
+                            inputs[unit] =
+                                self.version_at(src, &format!("units/{unit}"), rev)?.into();
+                        }
+                        versions[format!("{os}-{arch}")] = inputs;
+                    }
+                }
+                self.install(
+                    &placement.join(rev),
+                    "packages.json",
+                    &serde_json::to_vec(&versions)?,
+                )?;
+            }
+            self.install(&placement.join(rev), unit, text.as_bytes())?;
+            self.install(&placement, unit, text.as_bytes())?;
         }
         Ok(r)
     }

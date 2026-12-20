@@ -51,15 +51,25 @@ builders take no new work.
 
 Keep each service root outside checkouts. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
-Recipe activation refreshes this copy on the receiving instance. It
-guides selection before any checkout. The lane still reads the recipe
-at the required commit. A missing placement recipe blocks selection.
+Run `recipe activate UNIT --host HOST` on behalf of each instance to
+refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.
+Activate `release` on all instances at the release commit to index the
+exact unit versions in `packages.json`. A release needs its packages
+together on one host. Without that index, placement prefers complete
+artifacts for the requested head, then earlier versions. The lane
+verifies the actual versions and local directories at checkout.
+
+Ready uses the installed main recipe. For requests that name a recipe
+commit, an older copy guides placement but cannot rule out new steps
+or platforms. The lane always reads the recipe at the required commit.
 
 The kit forwards a shared request once. Saved work owns reads and
 retries. A worker defaults to its own installed builder, a tree pins its
 host and a custom build follows the named artifact. Each landed platform
-has one hub claim. Each host waits for all platforms before removing its
-own task place.
+has one hub claim. A revision check allows reassignment until the first
+build record fixes the execution host. Each host waits for all platforms
+before removing its own task place. A completion wakes all pending
+cleanups. The builder retries temporary refusals after 30 seconds.
 
 ## Compiler cache
 
@@ -74,9 +84,11 @@ the wrapper.
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT`
+`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
+Build and tree overrides follow the saved owner. Use `--host HOST` for
+recipe activation and `override recipe` on a per-host installation.
 
 At task end the builder runs `tree remove KEY --json`. If tree reports
 `not-on-forge`, the builder acknowledges the event and saves the pending
