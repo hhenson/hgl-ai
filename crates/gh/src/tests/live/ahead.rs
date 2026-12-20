@@ -13,6 +13,8 @@ use hgl_ai_proto::build::{BuildStatus, Summary, builder_inbox};
 
 #[path = "ahead/coordinator.rs"]
 mod coordinator;
+#[path = "ahead/landing_tree.rs"]
+mod landing_tree;
 
 struct Rig {
     s: crate::Settings,
