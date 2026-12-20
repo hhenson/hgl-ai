@@ -49,8 +49,8 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_kv_key, check_name, is_host, is_sender, reply_kind, unit_of,
+    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
+    check_durable, check_kv_key, check_name, is_host, is_sender, is_token, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -353,6 +353,22 @@ impl NatsHub {
             consumer,
             last: None,
         })
+    }
+
+    /// Both paths update the same durable in place, preserving pending deliveries.
+    fn durable(&self, durable: &str, filter_subjects: Vec<String>) -> pull::Config {
+        let identity = &self.conn.identity;
+        pull::Config {
+            durable_name: Some(consumer_name(identity, durable)),
+            description: Some(format!("{durable} of {identity}")),
+            // Serial by default so the ack floor confirms each settlement, a term too.
+            max_ack_pending: 1,
+            ack_policy: AckPolicy::Explicit,
+            ack_wait: ACK_WAIT,
+            max_deliver: -1,
+            filter_subjects,
+            ..Default::default()
+        }
     }
 
     /// The deliveries of `reader`, settled on this connection.
@@ -728,7 +744,9 @@ fn delivery(msg: jetstream::Message, conn: Arc<Conn>) -> Result<Delivery> {
             reason,
         });
     let acker = NatsAck {
-        msg: Some(msg),
+        // Copy just the reply subject. Even a slice of the wire buffer
+        // could retain the whole payload while the bridge holds this note.
+        reply: msg.reply.as_ref().map(|r| r.to_string().into()),
         conn,
         settled: Once::default(),
     };
@@ -762,7 +780,7 @@ impl Once {
 
 /// One delivery's settlement on JetStream.
 struct NatsAck {
-    msg: Option<jetstream::Message>,
+    reply: Option<async_nats::Subject>,
     conn: Arc<Conn>,
     settled: Once,
 }
@@ -774,10 +792,9 @@ impl NatsAck {
 
     /// Settle with `kind`, once, and wait for the hub to confirm it (v2's `term`).
     async fn settle(&self, kind: AckKind, what: &str) -> Result<()> {
-        let Some(msg) = &self.msg else { return Ok(()) };
         self.settled
             .run(async {
-                let reply = msg.reply.clone();
+                let reply = self.reply.clone();
                 let reply = reply.ok_or_else(|| self.unsettled(what, "no ack subject"))?;
                 let asked = self.conn.client.request(reply, kind.into());
                 match tokio::time::timeout(SIGNAL_WAIT, asked).await {
@@ -807,11 +824,17 @@ impl Acker for NatsAck {
 
     /// Not a settlement: bounded, as a hub that does not answer must not hold the caller.
     async fn in_progress(&self) -> Result<()> {
-        let Some(msg) = self.msg.as_ref().filter(|_| !self.settled.done()) else {
+        if self.settled.done() {
             return Ok(());
-        };
+        }
         let what = "extending";
-        msg.ack_with(AckKind::Progress)
+        let reply = self
+            .reply
+            .clone()
+            .ok_or_else(|| self.unsettled(what, "no ack subject"))?;
+        self.conn
+            .client
+            .publish(reply, AckKind::Progress.into())
             .await
             .map_err(|e| self.unsettled(what, e))?;
         match tokio::time::timeout(SIGNAL_WAIT, self.conn.client.flush()).await {
@@ -819,16 +842,20 @@ impl Acker for NatsAck {
             Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
         }
     }
+
+    fn superseded(mut self: Box<Self>) {
+        self.reply = None;
+    }
 }
 
 impl Drop for NatsAck {
     /// A delivery dropped unsettled, as by a reader that stopped, comes again at once.
     fn drop(&mut self) {
         let rt = tokio::runtime::Handle::try_current();
-        if let (Some(msg), false, Ok(rt)) = (self.msg.take(), self.settled.done(), rt) {
+        if let (Some(reply), false, Ok(rt)) = (self.reply.take(), self.settled.done(), rt) {
             let client = self.conn.client.clone();
             rt.spawn(async move {
-                drop(msg.ack_with(AckKind::Nak(None)).await);
+                drop(client.publish(reply, AckKind::Nak(None).into()).await);
                 drop(client.flush().await);
             });
         }
@@ -1005,11 +1032,6 @@ fn check_prefix(prefix: &str) -> Result<(&str, &str)> {
     }
 }
 
-fn is_token(t: &str) -> bool {
-    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    !t.is_empty() && t.chars().all(ok)
-}
-
 /// A subscription filter of `evt.` or `note.`: tokens, or `*`, and `>` last.
 fn stream_of_filter(f: &str) -> Option<&'static str> {
     let tokens: Vec<&str> = f.split('.').collect();
@@ -1157,16 +1179,11 @@ impl Hub for NatsHub {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        if !is_token(durable) {
-            return Err(HubError::Invalid(format!(
-                "{durable:?} is not a durable name"
-            )));
-        }
+        check_durable(durable)?;
         if let Some(f) = filters.iter().find(|f| stream_of_filter(f).is_none()) {
             let why = format!("{f:?} is not a filter of evt. or note.");
             return Err(HubError::Invalid(why));
         }
-        let identity = &self.conn.identity;
         let mut all = Vec::new();
         for stream in [EVENTS, NOTES] {
             let of = |f: &&String| stream_of_filter(f) == Some(stream);
@@ -1174,18 +1191,7 @@ impl Hub for NatsHub {
             if filter_subjects.is_empty() {
                 continue;
             }
-            let config = pull::Config {
-                durable_name: Some(consumer_name(identity, durable)),
-                description: Some(format!("{durable} of {identity}")),
-                // One delivery out at a time: the ack floor then confirms each settlement
-                // (`settled`), a term too.
-                max_ack_pending: 1,
-                ack_policy: AckPolicy::Explicit,
-                ack_wait: ACK_WAIT,
-                max_deliver: -1,
-                filter_subjects,
-                ..Default::default()
-            };
+            let config = self.durable(durable, filter_subjects);
             all.push(self.deliveries(self.reader(stream, config).await?));
         }
         // No filter: nothing comes, and the consumer stays open, as on the hub in memory.
@@ -1193,6 +1199,21 @@ impl Hub for NatsHub {
             return Ok(futures::stream::pending().boxed());
         }
         Ok(futures::stream::select_all(all).boxed())
+    }
+
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
+        check_durable(durable)?;
+        let mut config = self.durable(durable, seat.note_filters().map_err(HubError::Invalid)?);
+        // Any finite cap could hide the answer behind that many held notes.
+        // Reader still pulls just one message on demand, including on reopen.
+        config.max_ack_pending = -1;
+        let reader = self.reader(NOTES, config).await?;
+        let info = reader.consumer.cached_info();
+        Ok(NoteInbox {
+            opened_pending: info.num_ack_pending,
+            opened_through: info.delivered.stream_sequence,
+            deliveries: self.deliveries(reader),
+        })
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {

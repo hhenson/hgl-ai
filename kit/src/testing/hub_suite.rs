@@ -75,6 +75,7 @@ pub async fn run(f: &dyn Fixture) {
     gives_again_what_is_not_acknowledged(f).await;
     keeps_what_a_durable_acknowledged(f).await;
     Box::pin(delivers_by_parts(f)).await;
+    Box::pin(answer_past_held_notes(f)).await;
     delivers_a_note_to_its_seat(f).await;
     refuses_a_misaddressed_note(f).await;
     checks_explicit_control_recipients(f).await;
@@ -316,6 +317,124 @@ pub async fn delivers_by_parts(f: &dyn Fixture) {
             got.ack().await.unwrap();
         }
     }
+}
+
+/// Upgrade a full serial inbox in place. Read past held deliveries with
+/// just their handles resident, then reconnect with a gap in the ack floor.
+pub async fn answer_past_held_notes(f: &dyn Fixture) {
+    let worker = Seat::from_key("worker.impl.x_2ey.42").unwrap();
+    let (original, answer) = Box::pin(hold_through_answer(f, &worker)).await;
+
+    let reader = f.connect("seat-host").await;
+    let inbox = reader.note_inbox("held", &worker).await.unwrap();
+    assert_eq!(inbox.opened_pending, 1);
+    let mut notes = inbox.deliveries;
+    let replay = next(&mut notes).await;
+    assert_eq!(replay.delivered, 2);
+    assert_eq!(replay.message.as_ref().unwrap(), &original);
+    replay.ack().await.unwrap();
+    // A fresh marker follows the replay directly, without the settled answer.
+    let marker = f
+        .connect("noter")
+        .await
+        .send_note_to(&worker, Draft::new("note.note", json!({})))
+        .await
+        .unwrap();
+    let got = next(&mut notes).await;
+    assert_eq!(got.place(), &marker.place);
+    got.ack().await.unwrap();
+    assert!(reader.settled("seat-host", "held", &answer).await.unwrap());
+}
+
+async fn hold_through_answer(f: &dyn Fixture, worker: &Seat) -> (Message, Place) {
+    use crate::About;
+    let sender = f.connect("noter").await;
+    let reader = f.connect("seat-host").await;
+    let topic = Seat::from_key("topic.help.x_2ey.42").unwrap();
+    let ordinary = || Draft::new("note.note", json!({"text":"waiting"}));
+    let first = sender.send_note_to(worker, ordinary()).await.unwrap();
+    let mut serial = reader
+        .consume("held", &worker.note_filters().unwrap())
+        .await
+        .unwrap();
+    let got = next(&mut serial).await;
+    assert_eq!(got.place(), &first.place);
+    let original = got.message.as_ref().unwrap().clone();
+    let held = got.into_acker();
+    held.in_progress().await.unwrap();
+    drop(serial);
+
+    let inbox = reader.note_inbox("held", worker).await.unwrap();
+    assert_eq!(
+        (inbox.opened_pending, inbox.opened_through),
+        (1, first.place.seq)
+    );
+    let mut notes = inbox.deliveries;
+    let displaced = sender.send_note_to(worker, ordinary()).await.unwrap();
+    let moving = next(&mut notes).await;
+    assert_eq!(moving.place(), &displaced.place);
+    let moving = moving.into_acker();
+    let moved = Draft::new("note.moved", json!({})).about(About {
+        note: Some(displaced.id.clone()),
+        ..Default::default()
+    });
+    let destination = sender.send_note_to(&topic, moved).await.unwrap();
+
+    // Each pull gives one fresh place. No cycling the backlog with NAK.
+    let mut backlog = Vec::new();
+    for n in 0..64 {
+        let sent = sender
+            .send_note_to(worker, event("note.note", n))
+            .await
+            .unwrap();
+        let got = next(&mut notes).await;
+        assert_eq!((got.place(), got.delivered), (&sent.place, 1));
+        backlog.push(got.into_acker());
+    }
+    let answer = Draft::new("note.test", json!({"result":"pass"})).about(About {
+        ask: Some("build".into()),
+        ..Default::default()
+    });
+    let sent = sender.send_note_to(worker, answer).await.unwrap();
+    let got = next(&mut notes).await;
+    assert_eq!(got.place(), &sent.place);
+    let env = &got.message.as_ref().unwrap().env;
+    assert_eq!(env.about.as_ref().unwrap().ask.as_deref(), Some("build"));
+    got.ack().await.unwrap();
+    let closure = sender
+        .send_note_to(worker, Draft::new("note.closed", json!({})))
+        .await
+        .unwrap();
+    let closed = next(&mut notes).await;
+    assert_eq!(closed.place(), &closure.place);
+    closed.ack().await.unwrap();
+    for handle in backlog {
+        handle.ack().await.unwrap();
+    }
+    let mut other = reader.note_inbox("help", &topic).await.unwrap().deliveries;
+    let moved = next(&mut other).await;
+    assert_eq!(moved.place(), &destination.place);
+    let env = &moved.message.as_ref().unwrap().env;
+    assert_eq!(
+        env.about.as_ref().unwrap().note.as_ref(),
+        Some(&displaced.id)
+    );
+    assert!(
+        !reader
+            .settled("seat-host", "held", &displaced.place)
+            .await
+            .unwrap()
+    );
+    moved.ack().await.unwrap();
+    moving.ack().await.unwrap();
+    assert!(
+        !reader
+            .settled("seat-host", "held", &first.place)
+            .await
+            .unwrap()
+    );
+    // Disconnect with only the first delivery left unsettled.
+    (original, sent.place)
 }
 
 pub async fn refuses_a_misaddressed_note(f: &dyn Fixture) {

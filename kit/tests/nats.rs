@@ -20,7 +20,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout};
-use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, State};
+use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, Seat, State};
 use serde_json::json;
 
 const COMMON: &str = "operator = \"operator\"\n\
@@ -148,6 +148,68 @@ impl Fixture for Nats {
 #[tokio::test]
 async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
+}
+
+#[tokio::test]
+async fn only_the_seat_inbox_can_read_ahead_and_its_floor_stops_at_a_gap() {
+    let f = Nats::start().await;
+    let hub = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::from_key("control.desk_5fa").unwrap();
+    let filters = seat.note_filters().unwrap();
+    let mut general = filters.clone();
+    general.push("evt.docs.>".into());
+    let _serial = hub.consume("service", &general).await.unwrap();
+    let _events = hub.consume("desk", &["evt.docs.>".into()]).await.unwrap();
+    let mut notes = hub.note_inbox("desk", &seat).await.unwrap().deliveries;
+    let admin = f.hub.admin();
+    let stream = admin.get_stream("NOTE").await.unwrap();
+    let events = admin.get_stream("EVT").await.unwrap();
+    for (s, name) in [
+        (&stream, "seat-host~service"),
+        (&events, "seat-host~service"),
+        (&events, "seat-host~desk"),
+    ] {
+        assert_eq!(
+            s.consumer_info(name).await.unwrap().config.max_ack_pending,
+            1
+        );
+    }
+    let name = "seat-host~desk";
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!(info.config.max_ack_pending, -1);
+    assert_eq!(info.config.filter_subjects, filters);
+    let first = sender
+        .send_note("desk_a", Draft::new("note.note", json!({})))
+        .await
+        .unwrap();
+    let answer = sender
+        .send_note_to(&seat, Draft::new("note.test", json!({})))
+        .await
+        .unwrap();
+    let held = notes.next().await.unwrap().unwrap();
+    assert_eq!(held.place(), &first.place);
+    let held = held.into_acker();
+    held.in_progress().await.unwrap();
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!((info.num_ack_pending, info.num_pending), (1, 1));
+    let got = notes.next().await.unwrap().unwrap();
+    assert_eq!(got.place(), &answer.place);
+    got.ack().await.unwrap();
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!((info.num_ack_pending, info.num_pending), (1, 0));
+    assert!(info.ack_floor.stream_sequence < first.place.seq);
+    assert!(
+        !hub.settled("seat-host", "desk", &answer.place)
+            .await
+            .unwrap()
+    );
+    held.term().await.unwrap();
+    assert!(
+        hub.settled("seat-host", "desk", &answer.place)
+            .await
+            .unwrap()
+    );
 }
 
 /// What the hub in memory's own tests hold of it, on NATS: a delivery dropped unsettled

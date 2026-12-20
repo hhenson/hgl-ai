@@ -1590,6 +1590,10 @@ impl Hub for Fence {
         self.hub.consume(durable, filters).await
     }
 
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
     }

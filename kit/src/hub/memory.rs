@@ -34,8 +34,8 @@ use tokio::sync::watch;
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_kv_key, check_name, covers, is_host, matches, reply_kind, unit_of,
+    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
+    check_durable, check_kv_key, check_name, covers, is_host, matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -687,6 +687,10 @@ impl Acker for MemoryAck {
         self.hub.record(&self.place, Ev::Progress);
         Ok(())
     }
+
+    fn superseded(self: Box<Self>) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for MemoryAck {
@@ -1097,6 +1101,34 @@ impl Hub for MemoryClient {
         ))
     }
 
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
+        check_durable(durable)?;
+        let filters = seat.note_filters().map_err(HubError::Invalid)?;
+        let deliveries = self.consume(durable, &filters).await?;
+        let state = self.hub.lock();
+        let mut opened_pending = 0;
+        let mut opened_through = 0;
+        if let Some(c) = state
+            .consumers
+            .get(&format!("{}\0{durable}", self.identity))
+        {
+            // A returned note is still pending, even while absent from taken.
+            for m in &state.messages {
+                if c.delivered.contains_key(&m.order) && filters.contains(&m.subject) {
+                    opened_through = m.place.seq;
+                    if !c.acked.contains(&m.order) {
+                        opened_pending += 1;
+                    }
+                }
+            }
+        }
+        Ok(NoteInbox {
+            opened_pending,
+            opened_through,
+            deliveries,
+        })
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         let state = self.hub.lock();
         let consumer = state.consumers.get(&format!("{identity}\0{durable}"));
@@ -1230,6 +1262,37 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn inbox_checks_both_control_subjects_and_replaces_a_stale_handle() {
+        let (hub, _) = MemoryHub::scripted();
+        let seat = Seat::from_key("control.desk_5fa").unwrap();
+        let reader = hub.connect("reader");
+        hub.reads("reader", &["note.control.desk_5fa".into()]);
+        assert!(matches!(reader.note_inbox("inbox", &seat).await,
+            Err(HubError::Denied { subject, .. }) if subject == "note.desk_a"));
+        assert_eq!(
+            hub.refused_reads(),
+            [("reader".into(), "note.desk_a".into())]
+        );
+        hub.reads("reader", &["note.desk_a".into()]);
+        let mut notes = reader.note_inbox("inbox", &seat).await.unwrap().deliveries;
+        hub.grant("noter", "note.>");
+        let sent = hub
+            .connect("noter")
+            .send_note("desk_a", Draft::new("note.note", json!({})))
+            .await
+            .unwrap();
+        let old = notes.next().await.unwrap().unwrap().into_acker();
+        hub.redeliver(&sent.place);
+        let new = notes.next().await.unwrap().unwrap();
+        old.superseded();
+        assert_eq!((new.place(), new.delivered), (&sent.place, 2));
+        assert!(futures::poll!(notes.next()).is_pending());
+        assert!(hub.events(&sent.place).is_empty());
+        new.ack().await.unwrap();
+        assert_eq!(hub.events(&sent.place), [Ev::Ack]);
     }
 
     #[tokio::test]
