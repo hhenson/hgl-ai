@@ -394,23 +394,24 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
                 .any(|r| r["name"] == "compile" && r["status"] == "pass")
         );
     }
-    play_tree("host-a=hgl-ai=12");
+    // Use the contract's distinct task and PR numbers with this checkout.
     let mut gate = examples
         .iter()
-        .find(|e| e.value["body"]["purpose"] == "gate")
+        .find(|e| e.file.ends_with("gate-task.json"))
         .unwrap()
         .value
         .clone();
-    gate["body"]["id"] = "20261218-163500-4c2a25".into();
+    gate["body"]["repo"] = "hgl-ai".into();
+    gate["env"]["about"]["repo"] = "hgl-ai".into();
     gate["body"]["unit"] = "demo".into();
     gate["body"]["base"] = head.clone().into();
     gate["body"]["head"] = head.clone().into();
     gate["body"]["platform"] = std::env::consts::OS.into();
     gate["body"]["arch"] = std::env::consts::ARCH.into();
     gate["env"]["about"]["head"] = head.clone().into();
-    gate["env"]["about"]["issue"] = 12.into();
-    gate["env"]["about"]["pr"] = 40.into();
-    gate["body"]["issue"] = 40.into();
+    assert_eq!(gate["env"]["about"]["issue"], 12);
+    assert_eq!(gate["env"]["about"]["pr"], 34);
+    assert_eq!(gate["body"]["issue"], 34);
     gate["body"]["cold"] = true.into();
     play_tree("host-a=hgl-ai=12=gate");
     let gate_id = ask(&mut p, &gate).await["id"].clone();
@@ -420,6 +421,30 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     assert_eq!(copy["purpose"], "gate");
     assert_eq!(copy["task"]["issue"], 12);
     assert_eq!(copy["merge"], json!({"head":head,"base":head}));
+    let events: Vec<_> = p
+        .hub
+        .stored()
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.subject.as_str(),
+                "evt.builder.progress" | "evt.builder.built" | "evt.builder.not_run"
+            )
+        })
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.body["id"] == gate_id || m.body["work"]["id"] == gate_id)
+        .collect();
+    let (built, progress) = events.split_last().unwrap();
+    assert_eq!(built.env.kind, "evt.builder.built", "{}", built.body);
+    assert_eq!(built.body["status"], "pass", "{}", built.body);
+    let about = built.env.about.as_ref().unwrap();
+    assert_eq!(about.issue, Some(12));
+    assert_eq!(about.pr, Some(34));
+    assert!(!progress.is_empty());
+    for event in progress {
+        assert_eq!(event.env.kind, "evt.builder.progress");
+        assert_eq!(event.body["task"], copy["task"]);
+    }
     play_tree("host-a=hgl-ai=12");
     let mut probe = req.clone();
     probe["body"]["id"] = "20261218-163500-4c2a23".into();
