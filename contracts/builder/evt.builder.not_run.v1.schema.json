@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required.",
+  "description": "evt.builder.not_run: a build that could not run, or that `end` or a restart ended as not run (builder card, builder 8). No result and no note follow. The body is v2's `Summary` (`summary.v1`) as the `not-run` event carries it (`NotRunCause`; `not_run` in crates/build-client/src/summary.rs). Narrowed: `status`; `reason`, `purpose` and `unit` are required. The envelope carries the request's `about`, so a gate that did not run names the task where the request did.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {

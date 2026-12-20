@@ -2065,6 +2065,50 @@ mod tests {
     }
 
     #[test]
+    fn profiled_macos_admits_all_eight_compiler_groups_together() {
+        use hgl_ai_proto::build::Platform;
+        let recipe = crate::driver::compiler_recipe();
+        // Hold the largest reservation in each group, including clippy
+        // after fmt. A session charges the whole cap even at three jobs.
+        let mut groups = BTreeMap::new();
+        for step in recipe.plan(Platform::Macos, None).unwrap() {
+            let largest = groups
+                .entry(step.cargo_group.as_deref().unwrap_or("default"))
+                .or_insert(step);
+            if step.memcap_bytes() > largest.memcap_bytes() {
+                *largest = step;
+            }
+        }
+        let ready: Vec<_> = groups.into_values().collect();
+        let mut host = Host::new(168 << 30, 24, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.session_jobs = Some(6);
+        let policy = host.build();
+        assert_eq!(ready.len(), 8);
+        assert_eq!(policy.width(), ready.len());
+        let client = policy.client(|| {});
+        let mut permits = Vec::new();
+        for (i, step) in ready.iter().enumerate() {
+            let pending = &ready[i..];
+            let permit = client
+                .admit_ready(
+                    i,
+                    &recipe.repo,
+                    step,
+                    pending.len(),
+                    pending,
+                    policy.width(),
+                )
+                .unwrap()
+                .unwrap_or_else(|| panic!("{} blocked by sibling reservations", step.name));
+            assert_eq!(permit.jobs, 3, "{}", step.name);
+            permits.push(permit);
+        }
+        assert_eq!(host.state.lock().unwrap().reserved, 152 << 30);
+    }
+
+    #[test]
     fn serial_fallback_rechecks_stale_dispatch_and_sizes_jobs_from_idle_cores() {
         let mut host = Host::new(80 << 30, 12, false);
         let pool = Arc::get_mut(&mut host).unwrap();
