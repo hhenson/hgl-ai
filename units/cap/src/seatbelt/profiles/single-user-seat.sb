@@ -1,0 +1,8 @@
+; Single-user mode, seats only: appended after single-user.sb.
+; Loopback reaches every local service of the owner. A seat gets the hub port
+; and nothing else on loopback. `remote tcp`, not `remote ip`: a later deny
+; written with `remote ip` is ignored (hgl-ai#404 check 5.2).
+; Builder steps keep loopback: their tests start servers on it.
+(deny network-outbound (remote tcp "localhost:*"))
+(allow network-outbound
+  (remote tcp (string-append "localhost:" (param "HUB_PORT"))))

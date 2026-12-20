@@ -1,0 +1,6 @@
+name = "cap"
+job = "Runs a command under memory and time limits and a sandbox."
+platforms = ["linux-x86_64", "macos-arm64"]
+provides = ["cmd.cap.run.v1"]
+consumes = []
+commands = ["cap"]
