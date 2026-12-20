@@ -232,7 +232,7 @@
           "description": "v2 tree RemoveArgs named SEAT REPO ISSUE [--review]; here the key names a place, removed whole (cmd.tree.remove)."
         }
       },
-      "description": "tree-remove: rewrite a record: `hgl-ai tree remove` on that host."
+      "description": "tree-remove (rewrite a record): the bridge on that host runs `hgl-ai tree remove` with the key and `--salvage`."
     },
     {
       "properties": {
