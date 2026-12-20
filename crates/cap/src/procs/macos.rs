@@ -149,19 +149,16 @@ impl StepTree {
                 // Recovery includes the recorded shell even if it had not
                 // yet exec'd sandbox-exec when its supervisor died.
                 let shell = match gate {
-                    Some((id, token)) if id == pid => {
-                        p.start_token().map_err(|_| Gap::ProfileQuery)? == token
-                    }
+                    Some((id, token)) if id == pid => p.start_token()? == token,
                     _ => false,
                 };
-                let profile = if shell || self.contains(pid).map_err(|_| Gap::ProfileQuery)? {
-                    Profile::Worker(get(pid).map(|info| info.rss))
+                if shell || self.contains(pid)? {
+                    Ok(Profile::Worker(get(pid).map(|info| info.rss)))
                 } else {
-                    Profile::Other
-                };
-                p.handle.still(pid).map_err(|_| Gap::IdentityChanged)?;
-                Ok(profile)
+                    Ok(Profile::Other)
+                }
             },
+            |pid, p| p.handle.still(pid).is_ok(),
         )?;
         // Missing inputs could hide a worker or misclassify the supervisor.
         // Reject that census before using either its signals or its emptiness.
@@ -338,8 +335,18 @@ fn settle<P>(
     mut list: impl FnMut() -> io::Result<Vec<u32>>,
     mut pin: impl FnMut(u32) -> io::Result<P>,
     mut zombie_birth: impl FnMut(u32) -> Option<(u64, u64)>,
-    mut classify: impl FnMut(u32, &P) -> Result<Profile, Gap>,
+    mut query: impl FnMut(u32, &P) -> io::Result<Profile>,
+    mut still: impl FnMut(u32, &P) -> bool,
 ) -> io::Result<Sample<P>> {
+    let mut classify = |pid, p: &P| {
+        // Exit or PID reuse can itself make a token or profile query fail.
+        // Check the pin before interpreting either success or failure.
+        let profile = query(pid, p);
+        if !still(pid, p) {
+            return Err(Gap::IdentityChanged);
+        }
+        profile.map_err(|_| Gap::ProfileQuery)
+    };
     let mut bound = BTreeMap::new();
     let ready = |bound: &BTreeMap<u32, Bound<P>>, pid: &u32| {
         *pid == leader || matches!(bound.get(pid), Some(Bound::Pinned(_) | Bound::Zombie(_)))
@@ -581,6 +588,7 @@ mod tests {
             },
             |_| None,
             |_, _| Ok(Profile::Worker(Some(10))),
+            |_, _| true,
         )
         .unwrap();
         assert_eq!(calls, 4);
@@ -600,6 +608,7 @@ mod tests {
             Ok,
             |_| None,
             |_, _| Ok(Profile::Worker(Some(10))),
+            |_, _| true,
         )
         .unwrap();
         assert_eq!(next, 11 + MAX_INCOMPLETE as u32);
@@ -620,6 +629,7 @@ mod tests {
             },
             |_| None,
             |_, _| Ok(Profile::Worker(Some(10))),
+            |_, _| true,
         )
         .unwrap();
         assert!(matches!(sample.gap, Some(Gap::Unpinned)));
@@ -640,10 +650,11 @@ mod tests {
             |_| None,
             |pid, _| match pid {
                 1 => Ok(Profile::Worker(Some(10))),
-                2 => Err(Gap::IdentityChanged),
+                2 => Ok(Profile::Other),
                 3 => Ok(Profile::Worker(Some(20))),
                 _ => unreachable!(),
             },
+            |pid, _| pid != 2,
         )
         .unwrap();
         assert!(listings.next().is_none());
@@ -664,6 +675,7 @@ mod tests {
             |pid| Ok((pid, listings.get())),
             |_| (listings.get() == 1).then_some((1, 2)),
             |_, _| Ok(Profile::Worker(Some(100))),
+            |_, _| true,
         )
         .unwrap();
         assert_eq!(listings.get(), 3);
@@ -685,7 +697,8 @@ mod tests {
             || listings.next().unwrap(),
             Ok,
             |_| None,
-            |_, _| Err(Gap::IdentityChanged),
+            |_, _| Ok(Profile::Other),
+            |_, _| false,
         );
         assert_eq!(
             result.err().unwrap().kind(),
@@ -712,10 +725,8 @@ mod tests {
                 }
             },
             |_| None,
-            |pid, _| match pid {
-                1 => Err(Gap::IdentityChanged),
-                _ => Ok(Profile::Worker(Some(50))),
-            },
+            |_, _| Ok(Profile::Worker(Some(50))),
+            |pid, _| pid != 1,
         )
         .unwrap();
         assert_eq!(listings, MAX_INCOMPLETE + 1);
@@ -723,6 +734,33 @@ mod tests {
         assert!(matches!(sample.gap, Some(Gap::IdentityChanged)));
         assert_eq!(sample.members, [(2, 1)]);
         assert_eq!(sample.rss, 50);
+    }
+
+    #[test]
+    fn a_failed_query_retries_only_if_the_pinned_identity_was_lost() {
+        // The same error can mean a denied query or reuse by another UID.
+        for stable in [true, false] {
+            let mut listings = 0;
+            let sample = settle(
+                0,
+                || {
+                    listings += 1;
+                    Ok(vec![7])
+                },
+                Ok,
+                |_| None,
+                |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+                |_, _| stable,
+            )
+            .unwrap();
+            if stable {
+                assert_eq!(listings, 2);
+                assert!(matches!(sample.gap, Some(Gap::ProfileQuery)));
+            } else {
+                assert_eq!(listings, MAX_INCOMPLETE + 1);
+                assert!(matches!(sample.gap, Some(Gap::IdentityChanged)));
+            }
+        }
     }
 
     #[test]
@@ -739,10 +777,10 @@ mod tests {
                 |_| None,
                 |pid, _| match pid {
                     1 if missing_rss => Ok(Profile::Worker(None)),
-                    1 => Err(Gap::ProfileQuery),
-                    2 => Err(Gap::IdentityChanged),
+                    1 => Err(io::ErrorKind::PermissionDenied.into()),
                     _ => Ok(Profile::Worker(Some(50))),
                 },
+                |pid, _| pid != 2,
             )
             .unwrap();
             assert_eq!(listings, 2);
