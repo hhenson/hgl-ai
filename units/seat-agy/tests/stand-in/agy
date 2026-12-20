@@ -1,0 +1,56 @@
+#!/bin/sh
+# Disposable Agy double. Only the fixture's selected file can authenticate.
+set -eu
+umask 077
+test "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = 1
+test -z "${GEMINI_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
+dir=$HOME/.gemini/antigravity-cli
+token=$dir/antigravity-oauth-token-unified
+case "$1" in
+  --version) echo 'agy version 1.6.1'; exit 0 ;;
+  login)
+    test "$2" = --no-browser
+    echo 'Open https://login.example/authorize' >&2
+    IFS= read -r code
+    test "$code" = pasted-code-0f3a
+    echo disposable > "$token"
+    exit 0 ;;
+esac
+test "$AGY_CLI_NONINTERACTIVE_HEADLESS" = 1
+test "$AGY_CLI_INTERACTIVE_HEADLESS" = 0
+test -f "$token" || token=$dir/antigravity-oauth-token
+test "$(cat "$token")" = disposable
+case "$1" in
+  models) echo fixture-model; exit 0 ;;
+  -p)
+    test "$*" = '-p /usage --output-format json'
+    cat "$HOME/usage.json"
+    exit 0 ;;
+esac
+test "$1 $2 $3 $4 $5" = '--input-format stream-json --output-format stream-json --model'
+test -L "$token"
+shift 6
+id=C1
+if test "$1" = --conversation; then
+    id=$2
+    test -s "$dir/conversations/$id.pb"
+    shift 2
+else
+    echo '[{"role":"user","content":"first"},{"role":"assistant","content":"answer","thinking":"private"},{"role":"tool","content":"hidden"}]' > "$dir/conversations/$id.pb"
+fi
+test "$1" = --dangerously-skip-permissions
+IFS= read -r input
+case "$input" in *'"event":"user"'*) ;; *) exit 8 ;; esac
+printf '{"event":"init","conversation_id":"%s"}\n' "$id"
+case "$input" in
+  *quota*)
+    echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded for the current plan","resets_at":"2026-12-03T13:55:17Z"}}'
+    exit 3 ;;
+  *refusal*)
+    echo '{"event":"result","result":{"status":"ERROR","error":"PERMISSION_DENIED: model unavailable"}}'
+    exit 1 ;;
+  *crash*) echo 'error in quota.rs:429' >&2; exit 9 ;;
+  *typed*) echo 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}' >&2; exit 3 ;;
+esac
+echo '{"event":"step_update","step_update":{"step_type":"run_command","command":"ls"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"OK","usage":{"input_tokens":9568,"output_tokens":1}}}'

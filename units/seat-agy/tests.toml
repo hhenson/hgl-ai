@@ -1,0 +1,19 @@
+# The release tests of seat-agy (file.tester.tests.v1, design/v3/5-build-and-change.md),
+# run whole on a build's artifacts. Until v3's tester reads it, `sh ci/v3-gate.sh
+# seat-agy` runs these tiers.
+repo = "hgl-ai"
+unit = "seat-agy"
+
+# No real time, no process, no hub.
+[[step]]
+name = "unit"
+run = "tests/hgl_ai_seat_agy"
+time = "10m"
+
+# The built program with the stand-in for the `agy` CLI (tests/stand-in/agy).
+# The kit runs the process tests. No real CLI, sign-in or login of the fleet.
+[[step]]
+name = "integration"
+run = "tests/seat"
+needs = ["step:unit"]
+time = "20m"
