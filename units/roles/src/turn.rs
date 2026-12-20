@@ -343,10 +343,10 @@ async fn execute(
     // No early return from launch can bypass the writer's round end.
     let (end, committed) = ck.round_end(&start, Until::Push);
     draft.round_end(&end, committed);
-    // A commit or an owed commit links this writer even on a start failure.
-    // Only a completed round with no commits needs the launch evidence.
-    let can_write = !committed || end["commits"].get(0).is_some() || run.can_write();
     let head = end["head"].as_str().unwrap();
+    // A rewind or a failed rev-list can leave an empty commit list despite
+    // a changed head. Only a completed round at the same head needs launch evidence.
+    let can_write = !committed || head != start || run.can_write();
     if end["pushed"] == true && result.get("owed_end").is_some() {
         // work_turn_end requires the pushed commit to hold the earlier debt.
         let previous = result["owed_end"].as_object_mut().unwrap();

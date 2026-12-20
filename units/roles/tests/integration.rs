@@ -1140,6 +1140,57 @@ fn edits_identify_the_writer_even_when_cap_denies_a_start() {
 }
 
 #[test]
+fn a_first_turn_rewind_keeps_the_writer_on_start_failure() {
+    let f = Fixture::new();
+    let parent = f.head();
+    f.git
+        .run(&f.src, ["commit", "-q", "--allow-empty", "-m", "tip"])
+        .unwrap();
+    let start = f.head();
+    f.adaptor(
+        r#"git -C "$9" add file
+git -C "$9" reset -q --hard HEAD^
+exec run/program "$@""#,
+    );
+    f.run.answer("cannot-start.json").unwrap();
+    let j = assign();
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_eq!(r["record"]["end_head"], parent);
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
+fn a_failed_rev_list_after_commit_keeps_the_writer_on_start_failure() {
+    let f = Fixture::new();
+    let start = f.head();
+    // Fixture::command prepends the fixture bin directory to PATH.
+    script(
+        &f.root.join("bin/git"),
+        r#"if [ "$1" = rev-list ]; then echo "cannot list commits" >&2; exit 1; fi
+PATH=${PATH#*:}
+exec git "$@""#,
+    );
+    f.run.answer("cannot-start.json").unwrap();
+    let j = assign();
+    let r = f.turn(&j);
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_ne!(f.head(), start);
+    assert_eq!(r["record"]["end_head"], f.head());
+    assert_eq!(r["round_end"]["commits"], json!([]));
+    assert!(
+        r["round_end"]["refusal"]
+            .as_str()
+            .unwrap()
+            .contains("cannot list commits")
+    );
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_writer(&r, &j, &start);
+}
+
+#[test]
 fn an_owed_commit_keeps_the_writer_even_on_start_failure() {
     let f = Fixture::new();
     f.adaptor(r#"touch "$9/reject.rej"; exit 127"#);
