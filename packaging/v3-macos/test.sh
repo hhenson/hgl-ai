@@ -13,8 +13,8 @@ parent=$library/fixture-v3
 stage=$parent/bootstrap
 runner=$stage/bootstrap.sh
 state=$fixture/state
-mkdir -p "$daemons" "$stage/bin" "$stage/tools" "$parent/a" "$parent/b/toolchain/bin" "$state" "$fixture/commands"
-chmod 755 "$library" "$daemons" "$parent" "$stage" "$stage/bin" "$stage/tools"
+mkdir -p "$daemons" "$stage/tools" "$parent/a" "$parent/b/toolchain/bin" "$state" "$fixture/commands"
+chmod 755 "$library" "$daemons" "$parent" "$stage" "$stage/tools"
 for cmd in scutil id dscl sysadminctl dseditgroup stat df sudo launchctl; do
     install -m 755 doubles.sh "$fixture/commands/$cmd"
 done
@@ -28,9 +28,9 @@ chmod 755 "$runner"
 grep -Fx "library=$library" "$runner" >/dev/null
 grep -F "PATH=$fixture/commands:" "$runner" >/dev/null
 
-printf '%s\n' host=fixture seat=_v3seat seat_uid=471 seat_home="$parent/a" \
-    build=_v3build build_uid=472 build_home="$parent/b" git_dir="$stage/tools" \
-    min_free_kib=500 endpoint=nats://private.invalid:1234 multi_host=none > "$stage/profile"
+printf '%s\n' host=fixture seat=_v3seat seat_uid=471 seat_gid=77 seat_home="$parent/a" \
+    build=_v3build build_uid=472 build_gid=77 build_home="$parent/b" git_dir="$stage/tools" \
+    min_free_kib=500 endpoint=nats://private.invalid:1234 > "$stage/profile"
 cp "$stage/profile" "$state/profile"
 echo 0 > "$state/root"
 echo 472 > "$state/build-owner"
@@ -39,6 +39,8 @@ echo staff > "$state/groups"
 printf '%s\n' '_v3seat 471' '_v3build 472' '_old 470' > "$state/users"
 account() {
     echo "UniqueID: $2" > "$state/$1.UniqueID"
+    echo 'PrimaryGroupID: 77' > "$state/$1.PrimaryGroupID"
+    echo 77 > "$state/$1.gid"
     echo "IsHidden: 1" > "$state/$1.IsHidden"
     echo "UserShell: /usr/bin/false" > "$state/$1.UserShell"
     echo "NFSHomeDirectory: $parent/$3" > "$state/$1.NFSHomeDirectory"
@@ -100,7 +102,8 @@ cp "$state/users" "$state/saved"
 echo 'alias 471' >> "$state/users"; before_writes duplicate
 grep -v _v3build "$state/saved" > "$state/users"; before_writes absent
 cp "$state/saved" "$state/users"
-for attr in NFSHomeDirectory IsHidden UserShell UniqueID; do
+echo 999 > "$state/_v3seat.gid"; before_writes seat-gid; echo 77 > "$state/_v3seat.gid"
+for attr in NFSHomeDirectory IsHidden UserShell UniqueID PrimaryGroupID gid; do
     echo wrong > "$state/_v3build.$attr"
     before_writes "$attr"
     account _v3build 472 b
@@ -110,57 +113,95 @@ ln -s "$parent/moved" "$parent/b"; before_writes home-link
 rm "$parent/b"; mv "$parent/moved" "$parent/b"
 ln -s "$old" "$parent/b/cache"; before_writes role-link; rm "$parent/b/cache"
 chmod 600 "$parent/b/toolchain/bin/cargo"; before_writes tool; chmod 755 "$parent/b/toolchain/bin/cargo"
-ln -s "$old/data" "$stage/bin/deploy"; before_writes executable; rm "$stage/bin/deploy"
+ln -s "$old/data" "$parent/launch-deploy"; before_writes executable; rm "$parent/launch-deploy"
 echo other > "$daemons/$label.deploy.plist"; before_writes occupied; rm "$daemons/$label.deploy.plist"
 touch "$state/unreadable"; before_writes inspection; rm "$state/unreadable"
 touch "$state/loaded.$label.deploy"; before_writes collision; rm "$state/loaded.$label.deploy"
 
+mkdir "$parent/a/queue-bridge"
+touch "$parent/a/queue-bridge/ready"
+before_writes stale-trigger
+rm "$parent/a/queue-bridge/ready"
+
+touch "$state/refuse.$label.builder"
+reject refused apply
+[ ! -e "$state/loaded.$label.builder" ] && [ -z "$(ls -A "$parent/b/queue-builder")" ] || fail
+rm "$state/refuse.$label.builder"
 touch "$state/interrupt.$label.tester"
 reject interrupted apply
-[ -f "$daemons/$label.builder.plist" ] && [ ! -e "$daemons/$label.tester.plist" ] || fail
+[ -f "$daemons/$label.builder.plist" ] && [ ! -e "$daemons/$label.deploy.plist" ] || fail
 rm "$state/interrupt.$label.tester"
+touch "$state/lost-reply"
 pass apply
-grep -q 'changed tester definition' "$out" || fail
-grep -q 'pending tester multi-host support' "$out" || fail
-grep -q 'pending bridge program' "$out" || fail
+grep -q 'changed tester registered' "$out" || fail
+grep -q 'pending tester activation' "$out" || fail
+grep -q 'pending bridge activation' "$out" || fail
 grep -q 'pending automatic rolls' "$out" || fail
 [ -d "$parent/a/logins" ] && [ -d "$parent/b/credentials" ] || fail
 pass apply
 if grep -q '^changed' "$out"; then fail; fi
 pass verify
-reject missing start bridge
-[ "$(wc -l < "$state/writes")" -eq 5 ] || fail
-for job in bridge builder tester deploy; do
-    plist=$daemons/$label.$job.plist
-    case "$job" in bridge|deploy) role=_v3seat ;; *) role=_v3build ;; esac
-    [ "$(plutil -extract UserName raw -o - "$plist")" = "$role" ] || fail
-    [ "$(plutil -extract Disabled raw -o - "$plist")" = true ] || fail
-    [ "$(stat -f %Lp "$plist")" = 600 ] || fail
-    install -m 755 doubles.sh "$stage/bin/$job"
-done
-pass apply
-reject singleton start builder
-reject singleton start tester
-sed 's/multi_host=none/multi_host=builder/' "$state/profile" > "$stage/profile"
-reject singleton start tester
-[ "$(wc -l < "$state/writes")" -eq 5 ] || fail
-sed 's/multi_host=none/multi_host=both/' "$state/profile" > "$stage/profile"
-touch "$state/refuse"
-reject refused start bridge
-rm "$state/refuse"
-touch "$state/lost-reply"
-for job in bridge builder tester deploy; do
-    pass start "$job"
-    grep -q "changed $job loaded" "$out" || fail
-    pass start "$job"
-    grep -q "unchanged $job loaded" "$out" || fail
-done
-pass verify
 [ "$(grep -c '^bootstrap ' "$state/writes")" -eq 5 ] || fail
+[ -z "$(ls -A "$parent/b/queue-builder")" ] && [ -z "$(ls -A "$parent/b/queue-tester")" ] || fail
+cp "$state/loaded.$label.builder" "$state/ours"
 echo other > "$state/loaded.$label.builder"
 reject foreign verify
+mv "$state/ours" "$state/loaded.$label.builder"
+
+# Exercise the README owner transaction in a fresh mock Library. Replace only
+# the outer sudo and temporary directory. The same script must then verify.
+case_name=owner
+sed -n '/^sudo -n \/usr\/bin\/env /,/^.*profile_sha.*dev\/null$/p' README.md |
+    sed -e 's/^sudo -n //' -e "s|mktemp -d /Library/|mktemp -d $library/|" > "$fixture/owner"
+grep -F "mktemp -d $library/" "$fixture/owner" >/dev/null || fail
+rm "$parent"/launch-* "$daemons"/"$label".*.plist "$state"/loaded."$label".* "$state/writes"
+script_sha=$(shasum -a 256 "$runner" | cut -d ' ' -f 1)
+profile_sha=$(shasum -a 256 "$stage/profile" | cut -d ' ' -f 1)
+export script_sha profile_sha
+if (cd "$stage" && script_sha=wrong /bin/sh "$fixture/owner" <&- >"$out" 2>&1); then fail; fi
+[ ! -e "$state/writes" ] || fail
+(cd "$stage" && /bin/sh "$fixture/owner" <&- >"$out" 2>&1) || fail
+[ "$(grep -c '^unchanged .* registered$' "$out")" -eq 4 ] || fail
+echo 501 > "$state/root"
+reject no-root apply
+sudo=$fixture/commands/sudo
+printf '%s\n' '#!/bin/sh' 'id -u >> "$HOME/ran.${0##*/}"' > "$fixture/reviewed"
+for job in bridge builder tester deploy; do
+    case_name=$job
+    plist=$daemons/$label.$job.plist
+    case "$job" in
+        bridge|deploy) role=_v3seat uid=471 home=$parent/a verb=start ;;
+        builder|tester) role=_v3build uid=472 home=$parent/b verb=start-multi-host ;;
+    esac
+    [ "$(stat -f %Lp "$plist")" = 600 ] || fail
+    [ "$(plutil -extract UserName raw -o - "$plist")" = "$role" ] || fail
+    if plutil -extract RunAtLoad raw -o - "$plist" >/dev/null 2>&1; then fail; fi
+    queue=$(plutil -extract QueueDirectories.0 raw -o - "$plist")
+    launcher=$(plutil -extract ProgramArguments.0 raw -o - "$plist")
+    action=$(plutil -extract ProgramArguments.1 raw -o - "$plist")
+    [ "$queue" = "$home/queue-$job" ] && [ -z "$(ls -A "$queue")" ] || fail
+    [ "$launcher" = "$parent/launch-$job" ] && [ "$action" = run ] || fail
+    [ "$(stat -f %Lp "$launcher")" = 755 ] || fail
+    as_role() { "$sudo" -n -H -u "$role" "$@" <&- >"$out" 2>&1; }
+    if as_role "$launcher" "$verb"; then fail; fi
+    as_role /usr/bin/install -m 700 "$fixture/reviewed" "$home/bin/$job" || fail
+    if as_role "$launcher" run; then fail; fi
+    if [ "$verb" != start ] && as_role "$launcher" start; then fail; fi
+    [ ! -e "$queue/ready" ] && [ ! -e "$home/ran.$job" ] || fail
+    as_role "$launcher" "$verb" || fail
+    grep -q "changed $job requested" "$out" || fail
+    # Deliver QueueDirectories as the registered UserName, with no root.
+    [ -f "$queue/ready" ] || fail
+    if ROLE=0 "$launcher" "$action" <&-; then fail; fi
+    if ROLE=473 "$launcher" "$action" <&-; then fail; fi
+    as_role "$launcher" "$action" || fail
+    as_role "$launcher" "$verb" || fail
+    grep -q "^unchanged $job requested" "$out" || fail
+    [ "$(cat "$home/ran.$job")" = "$uid" ] || fail
+done
+[ ! -e "$state/forbidden" ] || fail
 for file in "$old/data" "$daemons/retired.builder.plist" "$state/loaded.retired.builder"; do
     [ "$(cat "$file")" = preserve ] || fail
 done
 [ "$(ls -A "$old")" = data ] || fail
-echo 'PASS syntax, preflight refusals, offline apply, retry, four launches and isolation (macOS doubles)'
+echo 'PASS syntax, preflight refusals, retry, owner transaction, four role-only launches and isolation (macOS doubles)'

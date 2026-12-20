@@ -7,11 +7,9 @@ cd /
 library=/Library
 daemons=$library/LaunchDaemons
 stage=${0%/*}
-parent=${stage%/*}
 profile=$stage/profile
 jobs='bridge builder tester deploy'
 mode=${1:-}
-target=${2:-}
 step=invocation
 tmp=
 
@@ -27,8 +25,8 @@ trap 'exit 130' INT TERM HUP
 
 # No child diagnostics or profile values in the installation transcript.
 exec </dev/null 2>/dev/null
-case "$#:$mode:$target" in
-    1:plan:|1:apply:|1:verify:|2:start:bridge|2:start:builder|2:start:tester|2:start:deploy) ;;
+case "$#:$mode" in
+    1:plan|1:apply|1:verify) ;;
     *) exit 1 ;;
 esac
 
@@ -66,11 +64,8 @@ step='target and root authority'
 [ "$(uname -s)" = Darwin ] && [ "$(id -u)" = 0 ] || exit 1
 step='trusted staging directory and profile'
 absolute "$0"
-[ "$0" = "$parent/bootstrap/bootstrap.sh" ] || exit 1
-[ "${parent%/*}" = "$library" ] || exit 1
-case "${parent##*/}" in *v3*) ;; *) exit 1 ;; esac
+[ "$0" = "$stage/bootstrap.sh" ] || exit 1
 protected_dir "$stage"
-[ "$(stat -f %Lp "$parent")" = 755 ] && [ "$(stat -f %Lp "$stage")" = 755 ] || exit 1
 protected_file "$0" 755
 protected_file "$profile" 600
 protected_dir "$daemons"
@@ -90,15 +85,15 @@ exec 4<"$profile"
 field host; host=$value
 field seat; seat=$value
 field seat_uid; seat_uid=$value
+field seat_gid; seat_gid=$value
 field seat_home; seat_home=$value
 field build; build=$value
 field build_uid; build_uid=$value
+field build_gid; build_gid=$value
 field build_home; build_home=$value
 field git_dir; git_dir=$value
 field min_free_kib; minimum=$value
 field endpoint; endpoint=$value
-field multi_host; multi_host=$value
-case "$multi_host" in none|builder|tester|both) ;; *) exit 1 ;; esac
 if IFS= read -r line <&4 || [ -n "$line" ]; then exit 1; fi
 exec 4<&-
 printf '%s\n' "$endpoint" | awk -F: '
@@ -111,8 +106,13 @@ step='staged tools'
 absolute "$git_dir"
 protected_dir "$git_dir"
 protected_file "$git_dir/git" 755
-protected_dir "$stage/bin"
-[ "$(stat -f %Lp "$stage/bin")" = 755 ] || exit 1
+step='trusted home parent'
+absolute "$seat_home"
+parent=${seat_home%/*}
+[ "${parent%/*}" = "$library" ] || exit 1
+case "${parent##*/}" in *v3*) ;; *) exit 1 ;; esac
+protected_dir "$parent"
+[ "$(stat -f %Lp "$parent")" = 755 ] || exit 1
 step='available space'
 case "$minimum" in ''|0*|*[!0-9]*) exit 1 ;; esac
 space=$(df -Pk "$parent")
@@ -126,20 +126,23 @@ step='distinct role accounts'
 users=$(dscl . -list /Users UniqueID)
 console=$(stat -f %u /dev/console)
 check_account() (
-    name=$1 uid=$2 home=$3
+    name=$1 uid=$2 home=$3 gid=$4
     case "$name" in _*v3*) ;; *) exit 1 ;; esac
     case "$uid" in 4[5-9][0-9]) ;; *) exit 1 ;; esac
+    case "$gid" in 0*|*[!0-9]*) exit 1 ;; esac
     absolute "$home"
     [ "${home%/*}" = "$parent" ] && [ "$uid" != "$console" ] || exit 1
     printf '%s\n' "$users" | awk -v uid="$uid" -v name="$name" '
         $2 == uid || $1 == name { count++; if ($1 == name && $2 == uid) hit=1 }
         END { exit !(count == 1 && hit) }'
     [ "$(id -u "$name")" = "$uid" ] && [ "$(id -un "$uid")" = "$name" ] || exit 1
+    [ "$(id -g "$name")" = "$gid" ] || exit 1
     groups=$(id -Gn "$name")
     [ -n "$groups" ] || exit 1
     case " $groups " in *" admin "*|*" wheel "*) exit 1 ;; esac
     record=/Users/$name
     [ "$(dscl . -read "$record" UniqueID)" = "UniqueID: $uid" ] &&
+        [ "$(dscl . -read "$record" PrimaryGroupID)" = "PrimaryGroupID: $gid" ] &&
         [ "$(dscl . -read "$record" IsHidden)" = 'IsHidden: 1' ] &&
         [ "$(dscl . -read "$record" UserShell)" = 'UserShell: /usr/bin/false' ] &&
         [ "$(dscl . -read "$record" NFSHomeDirectory)" = "NFSHomeDirectory: $home" ] || exit 1
@@ -148,10 +151,10 @@ check_account() (
     no_acl "$home"
 )
 step='seat account and home'
-check_account "$seat" "$seat_uid" "$seat_home"
+check_account "$seat" "$seat_uid" "$seat_home" "$seat_gid"
 echo "unchanged $step"
 step='build account and home'
-check_account "$build" "$build_uid" "$build_home"
+check_account "$build" "$build_uid" "$build_home" "$build_gid"
 echo "unchanged $step"
 
 # Never create or repair anything in a role-writable tree as root. Drop
@@ -163,11 +166,11 @@ directories() {
         [ "$(id -u)" = "$2" ] || exit 1
         cd -P "$3"
         [ "$(pwd -P)" = "$3" ] && [ -x "$5/git" ] || exit 1
-        dirs="work logs cache credentials"
+        dirs="work logs cache credentials bin"
         if [ "$1" = seat ]; then
-            dirs="$dirs logins"
+            dirs="$dirs logins queue-bridge queue-deploy"
         else
-            dirs="$dirs cargo"
+            dirs="$dirs cargo queue-builder queue-tester"
             for dir in toolchain toolchain/bin; do
                 [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f %u "$dir")" = "$2" ] &&
                     [ "$(stat -f %Lp "$dir")" = 700 ] || exit 1
@@ -192,9 +195,57 @@ directories() {
                 [ "$(stat -f %Lp "$dir")" = 700 ] || exit 1
             listing=$(ls -lde "$dir")
             [ "$(printf "%s\n" "$listing" | wc -l)" -eq 1 ] || exit 1
+            case "$dir" in
+                queue-*)
+                    contents=$(ls -A "$dir")
+                    if [ -n "$contents" ]; then
+                        [ "$contents" = ready ] && [ -f "$dir/ready" ] && [ ! -L "$dir/ready" ] || exit 1
+                        case " $6 " in *" ${dir#queue-} "*) ;; *) exit 1 ;; esac
+                    elif [ "$4" != check ]; then
+                        echo "pending ${dir#queue-} activation"
+                    fi ;;
+            esac
             if [ "$4" != check ]; then echo "$result $1 $dir"; fi
         done
-    ' sh "$1" "$2" "$3" "$4" "$git_dir"
+    ' sh "$1" "$2" "$3" "$4" "$git_dir" "$registered"
+}
+
+# The role queues the request. launchd invokes the same protected launcher
+# as UserName. Neither path accepts program names or commands from the caller.
+launcher() {
+    printf '%s\n' '#!/bin/sh -p' 'set -efu' 'umask 077' \
+        "export PATH=$PATH LC_ALL=C" "uid=$uid" "home=$home" "job=$job" \
+        "service_path=$path" '
+[ "$(id -u)" = "$uid" ] || exit 1
+cd -P "$home"
+[ "$(pwd -P)" = "$home" ] || exit 1
+queue=queue-$job
+for dir in "$queue" bin; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f %u "$dir")" = "$uid" ] &&
+        [ "$(stat -f %Lp "$dir")" = 700 ] || exit 1
+done
+exe=bin/$job
+[ -f "$exe" ] && [ -s "$exe" ] && [ ! -L "$exe" ] && [ -x "$exe" ] &&
+    [ "$(stat -f %u "$exe")" = "$uid" ] && [ "$(stat -f %Lp "$exe")" = 700 ] &&
+    [ "$(stat -f %l "$exe")" = 1 ] || { echo "failed $job program" >&2; exit 1; }
+[ "$#" = 1 ] || exit 1
+marker=$queue/ready
+[ ! -L "$marker" ] || exit 1
+case "$1:$job" in
+    run:*)
+        [ -f "$marker" ] || exit 1
+        export PATH="$service_path" HOME="$home"
+        exec "$home/$exe" ;;
+    start:bridge|start:deploy|start-multi-host:builder|start-multi-host:tester)
+        if [ -f "$marker" ]; then
+            echo "unchanged $job requested"
+        else
+            [ ! -e "$marker" ] || exit 1
+            (set -C; : > "$marker")
+            echo "changed $job requested"
+        fi ;;
+    *) exit 1 ;;
+esac'
 }
 
 # All substitutions have passed the restricted profile grammar.
@@ -205,16 +256,14 @@ render() {
   <key>UserName</key><string>$role</string>
   <key>Umask</key><integer>63</integer>
   $session
-  <key>ProgramArguments</key><array><string>$program</string></array>
+  <key>ProgramArguments</key><array><string>$program</string><string>run</string></array>
   <key>EnvironmentVariables</key><dict>
     <key>HOME</key><string>$home</string>
-    <key>PATH</key><string>$path</string>
+    <key>PATH</key><string>$PATH</string>
     <key>HGL_V3_ENDPOINT</key><string>$endpoint</string>
     $cargo
   </dict>
-  <key>Disabled</key><true/>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>QueueDirectories</key><array><string>$home/queue-$job</string></array>
 </dict></plist>"
 }
 
@@ -237,28 +286,27 @@ loaded() {
 job_state() {
     step="$job program"
     label=org.hgl-ai.v3.$job
-    program=$stage/bin/$job
+    program=$parent/launch-$job
     plist=$daemons/$label.plist
-    role=$seat home=$seat_home path=$git_dir:$PATH cargo= session= held=no
+    role=$seat uid=$seat_uid home=$seat_home path=$git_dir:$PATH cargo= session=
     case "$job" in
         bridge) session='<key>SessionCreate</key><true/>' ;;
         builder|tester)
-            # The initial profile runs these singletons on Linux (#2544).
-            case "$multi_host" in both|"$job") ;; *) held=yes ;; esac
-            role=$build home=$build_home
+            role=$build uid=$build_uid home=$build_home
             path=$home/toolchain/bin:$path
             cargo="<key>CARGO_HOME</key><string>$home/cargo</string>" ;;
     esac
     available=no
     if [ -e "$program" ] || [ -L "$program" ]; then
         protected_file "$program" 755
-        [ -s "$program" ] || exit 1
+        launcher | cmp -s - "$program"
         available=yes
     fi
     step="$job launchd definition or label conflict"
     installed=no
     if [ -e "$plist" ] || [ -L "$plist" ]; then
         protected_file "$plist" 600
+        [ "$available" = yes ] || exit 1
         render | cmp -s - "$plist"
         installed=yes
     fi
@@ -267,13 +315,23 @@ job_state() {
         [ "$available" = yes ] || exit 1
         active=yes
     fi
-    if [ "$held" = yes ]; then
-        step="$job requires multi-host support"
-        [ "$active" = no ] && [ "$target" != "$job" ] || exit 1
-    fi
 }
 
 install_job() {
+    if [ "$available" = yes ]; then
+        echo "unchanged $job launcher"
+    elif [ "$mode" = apply ]; then
+        step="$job launcher"
+        tmp=$(mktemp "$parent/.v3.XXXXXXXX")
+        launcher >"$tmp"
+        /bin/sh -n "$tmp"
+        chmod 755 "$tmp"
+        mv "$tmp" "$program"
+        tmp=
+        echo "changed $job launcher"
+    else
+        echo "pending $job launcher"
+    fi
     if [ "$installed" = yes ]; then
         echo "unchanged $job definition"
     elif [ "$mode" = apply ]; then
@@ -281,7 +339,6 @@ install_job() {
         tmp=$(mktemp "$daemons/.v3.XXXXXXXX")
         render >"$tmp"
         plutil -lint "$tmp" >/dev/null
-        launchctl disable "system/$label"
         mv "$tmp" "$plist"
         tmp=
         echo "changed $job definition"
@@ -289,33 +346,29 @@ install_job() {
         echo "pending $job definition"
     fi
     if [ "$active" = yes ]; then
-        echo "unchanged $job loaded"
-    elif [ "$held" = yes ]; then
-        echo "pending $job multi-host support"
-    elif [ "$available" = no ]; then
-        echo "pending $job program"
-    elif [ "$target" = "$job" ]; then
-        step="$job start"
+        echo "unchanged $job registered"
+    elif [ "$mode" = apply ]; then
+        step="$job register"
         launchctl enable "system/$label"
         # A lost bootstrap reply can still leave the intended daemon loaded.
         launchctl bootstrap system "$plist" || :
         loaded || exit 1
-        echo "changed $job loaded"
+        echo "changed $job registered"
     else
-        echo "pending $job start"
+        echo "pending $job registration"
     fi
 }
 
-# Complete both sides of preflight before the first mkdir or launchctl change.
-directories seat "$seat_uid" "$seat_home" check
-directories build "$build_uid" "$build_home" check
+# Only jobs already registered here may have a previous activation request.
+registered=
 for job in $jobs; do
     job_state
-    case "$mode" in
-        verify|start) [ "$installed" = yes ] || exit 1 ;;
-    esac
-    if [ "$job" = "$target" ] && [ "$available" = no ]; then exit 1; fi
+    if [ "$active" = yes ]; then registered="$registered $job"
+    elif [ "$mode" = verify ]; then exit 1
+    fi
 done
+directories seat "$seat_uid" "$seat_home" check
+directories build "$build_uid" "$build_home" check
 directories seat "$seat_uid" "$seat_home" "$mode"
 directories build "$build_uid" "$build_home" "$mode"
 for job in $jobs; do

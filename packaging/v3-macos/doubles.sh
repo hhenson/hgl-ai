@@ -13,6 +13,7 @@ case "${0##*/}" in
             '-u _v3build') echo 472 ;;
             '-un 471') echo _v3seat ;;
             '-un 472') echo _v3build ;;
+            '-g '*) cat "$state/$2.gid" ;;
             '-Gn '*) cat "$state/groups" ;;
             *) exit 1 ;;
         esac ;;
@@ -33,6 +34,15 @@ case "${0##*/}" in
         esac ;;
     df) printf 'Filesystem blocks Used Available\nfixture 1000 100 900\n' ;;
     sudo)
+        if [ "$(cat "$state/root")" != 0 ]; then
+            case "$*" in
+                '-n -H -u _v3seat '*) uid=471 ;;
+                '-n -H -u _v3build '*) uid=472 ;;
+                *) touch "$state/forbidden"; exit 1 ;;
+            esac
+            shift 4
+            exec /usr/bin/env -i ROLE="$uid" "$@"
+        fi
         case "$*" in
             '-n -H -u #47'[12]' /usr/bin/env -i '*) ;;
             *) touch "$state/forbidden"; exit 1 ;;
@@ -41,6 +51,7 @@ case "${0##*/}" in
         shift 6
         exec /usr/bin/env -i ROLE="$uid" "$@" ;;
     launchctl)
+        [ "$(cat "$state/root")" = 0 ] || { touch "$state/forbidden"; exit 1; }
         key=${2##*/}
         if [ "$1" = bootstrap ]; then key=${3##*/}; key=${key%.plist}; fi
         case "$key" in org.hgl-ai.v3.*) ;; *) touch "$state/forbidden"; exit 1 ;; esac
@@ -52,18 +63,16 @@ case "${0##*/}" in
         fi
         echo "$1 $key" >> "$state/writes"
         case "$1" in
-            disable)
-                [ ! -e "$state/interrupt.$key" ] || exit 1
-                touch "$state/disabled.$key" ;;
-            enable) rm -f "$state/disabled.$key" ;;
+            enable)
+                [ ! -e "$state/interrupt.$key" ] || exit 1 ;;
             bootstrap)
                 [ "$2" = system ] && [ ! -e "$state/disabled.$key" ] || exit 1
-                [ ! -e "$state/refuse" ] || exit 5
+                [ ! -e "$state/refuse.$key" ] || exit 5
                 {
                     echo "path = $3"
                     echo "username = $(plutil -extract UserName raw -o - "$3")"
                     echo "program = $(plutil -extract ProgramArguments.0 raw -o - "$3")"
-                    echo 'state = running'
+                    echo 'state = not running'
                 } > "$state/loaded.$key"
                 [ ! -e "$state/lost-reply" ] ;;
             *) touch "$state/forbidden"; exit 1 ;;
