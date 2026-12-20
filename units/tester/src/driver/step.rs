@@ -402,6 +402,11 @@ impl StepContext<'_> {
             _ => None,
         };
         // Artifacts, then the parse (which may read XML reports among them).
+        let uses_xml = matches!(
+            step.parser,
+            crate::ParserKind::Junit | crate::ParserKind::Catch2
+        );
+        let mut reports_incomplete = false;
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
             let mut dest = log_dir.join("artifacts").join(&step.name);
@@ -412,13 +417,18 @@ impl StepContext<'_> {
                 dir: &dest,
                 seen: versions,
             };
-            for p in exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel) {
+            let collected = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
+            reports_incomplete = collected.reports_incomplete;
+            for (p, size) in collected.files {
                 let rel = p
                     .strip_prefix(log_dir)
                     .map(|r| r.display().to_string())
                     .unwrap_or_else(|_| p.display().to_string());
-                if rel.ends_with(".xml") {
-                    reports.push((rel.clone(), read_log(&p)));
+                if uses_xml && rel.ends_with(".xml") {
+                    match read_report(&p, size) {
+                        Ok(bytes) => reports.push((rel.clone(), bytes)),
+                        Err(_) => reports_incomplete = true,
+                    }
                 }
                 st.artifacts.push(rel);
             }
@@ -445,6 +455,9 @@ impl StepContext<'_> {
         {
             st.status = StepStatus::Fail;
             st.reason = Some("test report contains failures".into());
+        } else if st.status == StepStatus::Pass && uses_xml && reports_incomplete {
+            st.status = StepStatus::NotRun;
+            st.reason = Some("incomplete XML reports for verdict".into());
         } else if st.status == StepStatus::Pass
             && (r.output_incomplete || bytes.len() as u64 != st.log_bytes)
         {
@@ -468,34 +481,133 @@ impl StepContext<'_> {
     }
 }
 
+fn read_report(path: &std::path::Path, expected: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path)?;
+    file.take(expected.min(super::PARSE_LIMIT) + 1)
+        .read_to_end(&mut bytes)?;
+    if expected > super::PARSE_LIMIT || bytes.len() as u64 != expected {
+        return Err(std::io::Error::other("incomplete XML report"));
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn unreadable_or_short_report_is_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.xml");
+    assert!(read_report(&path, 42).is_err());
+    std::fs::write(&path, b"<testsuite/>").unwrap();
+    assert!(read_report(&path, 42).is_err());
+}
+
+#[cfg(all(test, feature = "integration"))]
+fn packed_suite(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    times: u32,
+    budget: u64,
+) -> StepSummary {
+    use crate::exec::{launch::Launcher, local::Local};
+    use std::os::unix::fs::PermissionsExt;
+    let step = &recipe.steps[0];
+    let path = |name: &str| {
+        let p = root.join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p.display().to_string()
+    };
+    let ws = Workspace {
+        src: path("pack"),
+        build: path("out"),
+        tmp: path("scratch"),
+    };
+    path("pack/tests");
+    let program = root.join("pack/tests/check");
+
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exec = Local {
+        launcher: Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit),
+        input_root: root.clone(),
+        inputs: Default::default(),
+        sdk: Default::default(),
+    };
+    let opts = Options {
+        release: true,
+        times,
+        log_dir: root,
+        ..Default::default()
+    };
+    let cancel = Cancel::default();
+    let ctx = StepContext {
+        started: Instant::now(),
+        exec: &exec,
+        ws: &ws,
+        opts: &opts,
+        recipe,
+        build_stop: &cancel,
+        build_env: vec![],
+        scratch_root: exec.prepare_step_dirs(&ws, &[0]).unwrap(),
+    };
+    let mut spec = ctx.prepare(0, step).unwrap();
+
+    spec.log_budget = budget;
+    let initial = StepSummary::new("suite", StepStatus::Running);
+    ctx.execute(step, spec, initial, &cancel, || {}).summary
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn lost_xml_report_prevents_a_zero_exit_pass() {
+    use crate::exec::{ARTIFACT_FILES, ARTIFACT_LIMIT, launch::PIPED_LOG_BYTES};
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+i=0
+while test "$i" -lt {ARTIFACT_FILES}; do
+  echo '<testsuite><testcase name="passed"/></testsuite>' >"a$i.xml"
+  i=$((i+1))
+done
+echo '<testsuite><testcase name="lost"><failure/></testcase></testsuite>' >z.xml
+"#
+        );
+        let result = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
+        assert_eq!(result.exit, Some(0), "{result:?}");
+        assert_eq!(result.artifacts.len(), ARTIFACT_FILES);
+        assert_eq!(result.status, StepStatus::NotRun);
+        assert!(result.reason.unwrap().contains("XML"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("pack")).unwrap();
+        std::fs::File::create(root.join("pack/large.xml"))
+            .unwrap()
+            .set_len(ARTIFACT_LIMIT + 1)
+            .unwrap();
+        let result = packed_suite(root, &recipe, "#!/bin/sh\nexit 0\n", 1, PIPED_LOG_BYTES);
+        assert_eq!(result.exit, Some(0), "{result:?}");
+        assert_eq!(result.status, StepStatus::NotRun);
+        assert!(result.reason.unwrap().contains("XML"));
+    }
+}
+
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn zero_exit_packed_failure_after_the_last_retained_byte_cannot_pass() {
-    use crate::exec::{launch::Launcher, local::Local};
-    use std::os::unix::fs::PermissionsExt;
     let recipe =
         Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='cargo'")
             .unwrap();
-    let step = &recipe.steps[0];
     for (times, first) in [(1, "FAILED"), (2, "ok")] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let path = |name: &str| {
-            let p = root.join(name);
-            std::fs::create_dir_all(&p).unwrap();
-            p.display().to_string()
-        };
-        let ws = Workspace {
-            src: path("pack"),
-            build: path("out"),
-            tmp: path("scratch"),
-        };
-        path("pack/tests");
-        let program = root.join("pack/tests/check");
-        std::fs::write(
-            &program,
-            format!(
-                r#"#!/bin/sh
+        let script = format!(
+            r#"#!/bin/sh
 if test -e ran; then
   echo 'test x ... FAILED'
   touch twice
@@ -504,39 +616,11 @@ else
   touch ran
 fi
 "#
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let exec = Local {
-            launcher: Launcher::recorded(root.join("records"), crate::cap::Method::Rlimit),
-            input_root: root.clone(),
-            inputs: Default::default(),
-            sdk: Default::default(),
-        };
-        let opts = Options {
-            release: true,
-            times,
-            log_dir: root,
-            ..Default::default()
-        };
-        let cancel = Cancel::default();
-        let ctx = StepContext {
-            started: Instant::now(),
-            exec: &exec,
-            ws: &ws,
-            opts: &opts,
-            recipe: &recipe,
-            build_stop: &cancel,
-            build_env: vec![],
-            scratch_root: exec.prepare_step_dirs(&ws, &[0]).unwrap(),
-        };
-        let mut spec = ctx.prepare(0, step).unwrap();
+        );
         // Spend the entire budget on the first complete line.
-        spec.log_budget = format!("test x ... {first}\n").len() as u64;
-        let initial = StepSummary::new("suite", StepStatus::Running);
-        let result = ctx.execute(step, spec, initial, &cancel, || {}).summary;
-        assert!(opts.log_dir.join("pack/twice").exists(), "{result:?}");
+        let budget = format!("test x ... {first}\n").len() as u64;
+        let result = packed_suite(root.clone(), &recipe, &script, times, budget);
+        assert!(root.join("pack/twice").exists(), "{result:?}");
         assert_eq!(result.exit, Some(0));
         assert_eq!(result.status, StepStatus::NotRun);
         assert!(!result.flaky);

@@ -6,10 +6,15 @@ while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
   shift
 done
 shift
-trap 'kill "$child" 2>/dev/null; wait "$child"; exit 143' TERM
-"$@" &
+result() {
+  printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":%s}\n' "$1" "$1" "$2" >&2
+  exit "$1"
+}
+trap 'kill "$child" 2>/dev/null; wait "$child"; result 143 true' TERM
+# Preserve the permit pipe across the shell's background stdin redirect.
+exec 3<&0
+"$@" <&3 3<&- &
 child=$!
+exec 3<&-
 wait "$child"
-status=$?
-printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":false}\n' "$status" "$status" >&2
-exit "$status"
+result "$?" false

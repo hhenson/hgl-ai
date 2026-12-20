@@ -100,6 +100,16 @@ pub(crate) fn command(
 }
 
 fn execute() -> io::Result<u8> {
+    use std::io::{Read, Write};
+    // This helper only runs once cap has installed its signal handlers.
+    // Wait for the owner to authorize the pack before launching any child.
+    io::stdout().write_all(b"R")?;
+    io::stdout().flush()?;
+    let mut start = [0; 4];
+    io::stdin().read_exact(&mut start)?;
+    if &start != b"run\n" {
+        return Err(io::Error::other("missing test permit"));
+    }
     let mut args = std::env::args().skip(2);
     let script = args
         .next()
@@ -125,6 +135,7 @@ fn execute() -> io::Result<u8> {
         let status = Command::new(program)
             .args(&command[1..])
             .current_dir(&cwd)
+            .stdin(Stdio::null())
             .env_clear()
             .envs(&env)
             .env(

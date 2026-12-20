@@ -28,9 +28,14 @@ also ends pending runs during recovery or publication retry. Recovery waits for 
 private result or the gate's proof that it never received permission
 to start. Missing or ambiguous evidence keeps the claim and blocks startup.
 
-Inside cap, the tester starts each packed program and records its exit
-separately from launch errors. A suite shares 64 MiB of log space across
-attempts. When output is lost, an otherwise passing attempt is inconclusive.
+The first permit starts cap. Its inner launcher reports readiness and
+waits for a second permit before starting a test. Cancellation before
+readiness closes the permit pipe. Later cancellation signals cap.
+The tester records program exits separately from launch errors.
+
+A suite shares 64 MiB of log space across attempts. Lost output makes
+an otherwise passing attempt inconclusive. The same applies to JUnit
+and Catch2 when a matching XML report cannot be collected or read.
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics identify
 reports by attempt, artifact pattern and filename.

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{Driven, Meta, Options, Trigger, drive_at_width};
 use crate::build::{BuildStatus, Platform, StepStatus, Summary};
@@ -41,8 +41,8 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         _: &[(String, String)],
         _: crate::exec::ArtifactTarget<'_>,
         _: &Cancel,
-    ) -> Vec<PathBuf> {
-        Vec::new()
+    ) -> crate::exec::Collected {
+        Default::default()
     }
 }
 

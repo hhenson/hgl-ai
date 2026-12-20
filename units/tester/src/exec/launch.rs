@@ -71,6 +71,60 @@ struct Recorder {
 
 type SignalTarget = Arc<std::sync::Mutex<Option<u32>>>;
 
+struct StepLog {
+    file: std::fs::File,
+    remaining: u64,
+    incomplete: bool,
+}
+
+impl io::Write for StepLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let kept = buf.len().min(self.remaining as usize);
+        self.incomplete |= self.file.write_all(&buf[..kept]).is_err() || kept < buf.len();
+        self.remaining -= kept as u64;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl StepLog {
+    fn drain(
+        &mut self,
+        mut reader: std::process::ChildStdout,
+        finish: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::io::{Read, Write};
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            let finished = finish.load(std::sync::atomic::Ordering::Acquire);
+            if self.incomplete && finished {
+                break;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = self.write_all(&buf[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Drain already buffered data, then release the log even
+                    // if a descendant keeps the pipe open.
+                    if finished {
+                        break;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.incomplete = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(test, feature = "integration"))]
 type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 
@@ -78,6 +132,8 @@ type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 pub struct Launch {
     #[cfg(all(test, feature = "integration"))]
     before_permit: Option<GateProbe>,
+    #[cfg(all(test, feature = "integration"))]
+    after_permit: Option<GateProbe>,
     pub(super) log_budget: u64,
     pub(super) packed: bool,
     fenced: Arc<std::sync::atomic::AtomicBool>,
@@ -157,6 +213,8 @@ impl Launcher {
         Ok(Launch {
             #[cfg(all(test, feature = "integration"))]
             before_permit: None,
+            #[cfg(all(test, feature = "integration"))]
+            after_permit: None,
             log_budget: PIPED_LOG_BYTES,
             packed: false,
             fenced: self.fenced.clone(),
@@ -309,82 +367,24 @@ impl Launch {
     /// log file, which it could seek, truncate or keep after the build. The copier has
     /// ended and released `log` before this returns, even if a descendant holds the pipe.
     pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        use std::io::{Read as _, Write as _};
         let mut r = StepRun {
             cap: Some(spec.mem_bytes),
             ..StepRun::default()
         };
-        let mut file = match std::fs::File::create(log) {
+        let file = match std::fs::File::create(log) {
             Ok(f) => f,
             Err(e) => {
                 r.error = Some(format!("{}: {e}", log.display()));
                 return r;
             }
         };
-        // Both ends close on exec: the child gets only the write end, as its stdout and
-        // stderr.
-        let (mut reader, writer) = match std::io::pipe() {
-            Ok(p) => p,
-            Err(e) => {
-                r.error = Some(format!("a pipe for the test output: {e}"));
-                return r;
-            }
+        let mut output = StepLog {
+            file,
+            remaining: self.log_budget,
+            incomplete: false,
         };
-        if let Err(e) = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK) {
-            r.error = Some(format!("a pipe for the test output: {e}"));
-            return r;
-        }
-        let err = match writer.try_clone() {
-            Ok(w) => w,
-            Err(e) => {
-                r.error = Some(format!("a pipe for the test output: {e}"));
-                return r;
-            }
-        };
-        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let budget = self.log_budget;
-        let copier = {
-            let finish = finish.clone();
-            std::thread::spawn(move || {
-                let mut buf = vec![0u8; 64 << 10];
-                let mut kept = 0u64;
-                let mut incomplete = false;
-                loop {
-                    // Even with no room left, check for actual lost bytes
-                    // before declaring the retained stream complete.
-                    let finished = finish.load(std::sync::atomic::Ordering::Acquire);
-                    if incomplete && finished {
-                        break;
-                    }
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let room = budget.saturating_sub(kept) as usize;
-                            let len = n.min(room);
-                            incomplete |= file.write_all(&buf[..len]).is_err() || len < n;
-                            kept += len as u64;
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            // Drain what is already available after the child ends, then
-                            // release the log even if a descendant keeps the pipe open.
-                            if finished {
-                                break;
-                            }
-                            std::thread::park_timeout(Duration::from_millis(10));
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => return true,
-                    }
-                }
-                incomplete
-            })
-        };
-        // The command, and with it this process's copies of the write end, is consumed
-        // by the spawn.
-        let mut r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
-        finish.store(true, std::sync::atomic::Ordering::Release);
-        copier.thread().unpark();
-        r.output_incomplete = copier.join().unwrap_or(true);
+        let mut r = self.capped(cmd, spec, &mut output, cancel, r);
+        r.output_incomplete = output.incomplete;
         r
     }
 
@@ -392,11 +392,11 @@ impl Launch {
         mut self,
         cmd: &Command,
         spec: CapSpec,
-        stdout: Stdio,
-        stderr: Box<dyn io::Write + Send>,
+        output: &mut StepLog,
         cancel: &Cancel,
         mut r: StepRun,
     ) -> StepRun {
+        use std::io::Read;
         use std::os::unix::process::CommandExt;
         #[cfg(all(test, feature = "integration"))]
         let mut command = Command::new(
@@ -441,13 +441,16 @@ impl Launch {
             // Redirect diagnostics in a trusted shell
             // before exec, so even a detached child cannot inherit this pipe.
             command.args(["--", "/bin/sh", "-c"]);
+            let start = r#"printf R && IFS= read -r start && [ "$start" = run ] || exit 125; exec </dev/null;"#;
             if let Some(path) = &self.diagnostics {
                 command
-                    .arg(r#"file=$1; shift; exec "$@" 2>"$file""#)
+                    .arg(format!(r#"{start} file=$1; shift; exec "$@" 2>"$file""#))
                     .arg("capture")
                     .arg(path);
             } else {
-                command.arg(r#"exec "$@" 2>&1"#).arg("step");
+                command
+                    .arg(format!(r#"{start} exec "$@" 2>&1"#))
+                    .arg("step");
             }
             let tagged = self.tag(cmd);
             let cmd = &tagged;
@@ -471,7 +474,7 @@ impl Launch {
             command.current_dir(dir);
         }
         let mut gated = gate(&self.tag(&command));
-        gated.stdin(Stdio::piped()).stdout(stdout);
+        gated.stdin(Stdio::piped()).stdout(Stdio::piped());
         // SAFETY: setsid is async signal safe and has no arguments.
         unsafe {
             gated.pre_exec(|| {
@@ -500,31 +503,68 @@ impl Launch {
             }
             let mut child = gated.spawn()?;
             drop(gated);
-            let Some((pid, _hook)) = self.permit(&mut child, cancel)? else {
+            let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
                 return Ok(());
             };
-            r.launched = Some(started);
-            let exited = wait_for_exit(&child);
-            *pid.lock().unwrap() = None;
-            let status = child.wait();
-            exited?;
+            #[cfg(all(test, feature = "integration"))]
+            if let Some(after) = self.after_permit.take() {
+                after(&child);
+            }
+            // The trusted command inside cap acknowledges that forwarding
+            // is installed. Only then can we release it and arm TERM.
+            let mut reader = child.stdout.take().unwrap();
+            let mut ready = [0];
+            let mut input = child.stdin.take().unwrap();
+            let armed = if reader.read_exact(&mut ready).is_ok()
+                && ready == *b"R"
+                && rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK).is_ok()
+            {
+                self.start_command(child.id(), leader, &mut input, cancel)
+                    .unwrap_or_else(|e| {
+                        r.error = Some(e.to_string());
+                        None
+                    })
+            } else {
+                None
+            };
+            // Cancellation or owner loss before the second permit is EOF
+            // for the trusted command. Cap still drains and reports normally.
+            drop(input);
+            let status = if let Some((pid, _hook)) = armed {
+                r.launched = Some(started);
+                let finish = std::sync::atomic::AtomicBool::new(false);
+                let (status, lost) = std::thread::scope(|scope| {
+                    let copier = scope.spawn(|| output.drain(reader, &finish));
+                    let exited = wait_for_exit(&child);
+                    *pid.lock().unwrap() = None;
+                    let status = child.wait();
+                    finish.store(true, std::sync::atomic::Ordering::Release);
+                    copier.thread().unpark();
+                    (exited.and(status), copier.join().is_err())
+                });
+                output.incomplete |= lost;
+                status
+            } else {
+                drop(reader);
+                child.wait()
+            };
             let status = status?
                 .code()
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
             use std::io::Seek;
             let mut evidence = evidence;
             evidence.rewind()?;
-            let reply = cap_output(evidence, stderr)?;
+            let reply = cap_output(evidence, output)?;
             let missing_launch = self.packed
                 && matches!(&reply, CapReply::Result(out)
                 if !out.stopped && !out.memory_limit && !out.time_limit && out.packed_exit != Some(out.command_status));
             let complete = matches!(reply, CapReply::Result(_)) || matches!(status, 2 | 126 | 127);
             apply_reply(&mut r, status, reply)?;
-            if missing_launch {
+            if missing_launch || (r.launched.is_none() && r.error.is_none()) {
                 r.launched = None;
                 r.exit = None;
-                r.error = Some("packed command could not start or report its exit".into());
+                r.error = Some("test command could not start or report its exit".into());
             }
             if complete && let Some((held, _)) = self.recorded.take() {
                 held.remove()?;
@@ -541,64 +581,39 @@ impl Launch {
         }
         r
     }
-    // The gate can only run the command after a complete permit. Register
-    // the TERM hook in the same cancellation critical section as that write.
-    fn permit(
+    // The first permit only starts cap. No signal hook is safe here.
+    fn permit_gate(
         &mut self,
         child: &mut std::process::Child,
         cancel: &Cancel,
-    ) -> io::Result<Option<(SignalTarget, super::Hook)>> {
+    ) -> io::Result<Option<u64>> {
         use std::io::Write;
         let decision = (|| {
-            let cap = if let Some((held, _)) = &mut self.recorded {
+            let leader = if let Some((held, _)) = &mut self.recorded {
                 let leader = leader_token(child.id())?;
                 held.set_container(Container::Gate)?;
-                Some(Container::Cap {
-                    pid: child.id(),
-                    leader,
-                })
+                leader
             } else {
-                None
+                0
             };
             #[cfg(all(test, feature = "integration"))]
             if let Some(before) = self.before_permit.take() {
                 before(child);
             }
-            cancel.launch(|| {
-                // A concurrent fork can briefly hold the pipe's read end
-                // even after the gate has exited. Do not rely on EPIPE.
-                if child.try_wait()?.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "gate exited before permit",
-                    ));
-                }
-                let pid = Arc::new(std::sync::Mutex::new(Some(child.id())));
-                let active = pid.clone();
-                child.stdin.take().unwrap().write_all(b"go\n")?;
-                // No fallible return after delivery. A lost record update
-                // leaves Gate waiting for cap's private result.
-                if let (Some((held, _)), Some(cap)) = (&mut self.recorded, cap)
-                    && let Err(e) = held.set_container(cap)
-                {
-                    tracing::warn!(%e, "retaining gate record until cap exits");
-                }
-                if let Some(registration) = &self.registration {
-                    registration.started(self.nonce().map(str::to_owned));
-                }
-                Ok::<_, io::Error>((pid, move || {
-                    if let Some(pid) = *active.lock().unwrap() {
-                        // SAFETY: the child cannot be reaped while the signal lock is held.
-                        unsafe {
-                            libc::kill(pid as i32, libc::SIGTERM);
-                        }
-                    }
-                }))
-            })
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // A concurrent fork can briefly hold a dead gate's read end.
+            if child.try_wait()?.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "gate exited before permit",
+                ));
+            }
+            child.stdin.as_mut().unwrap().write_all(b"go\n")?;
+            Ok(Some(leader))
         })();
         if !matches!(decision, Ok(Some(_))) {
-            // No complete permit was delivered, even on EPIPE. Once the
-            // gate is reaped the owner can prove no start without a marker.
             drop(child.stdin.take());
             child.wait()?;
             if let Some((held, _)) = self.recorded.take() {
@@ -606,6 +621,35 @@ impl Launch {
             }
         }
         decision
+    }
+
+    fn start_command(
+        &mut self,
+        child: u32,
+        leader: u64,
+        input: &mut std::process::ChildStdin,
+        cancel: &Cancel,
+    ) -> io::Result<Option<(SignalTarget, super::Hook)>> {
+        use std::io::Write;
+        cancel.launch(|| {
+            let pid = Arc::new(std::sync::Mutex::new(Some(child)));
+            let active = pid.clone();
+            if let Some((held, _)) = &mut self.recorded {
+                held.set_container(Container::Cap { pid: child, leader })?;
+            }
+            input.write_all(b"run\n")?;
+            if let Some(registration) = &self.registration {
+                registration.started(self.nonce().map(str::to_owned));
+            }
+            Ok((pid, move || {
+                if let Some(pid) = *active.lock().unwrap() {
+                    // SAFETY: the child cannot be reaped while the signal lock is held.
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
+                }
+            }))
+        })
     }
 
     fn finish(&mut self, child: Option<&std::process::Child>) {
@@ -727,8 +771,7 @@ fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> 
     Ok(())
 }
 
-fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Result<CapReply> {
-    use std::io::Write;
+fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result<CapReply> {
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
     let mut result: Option<Outcome> = None;
@@ -809,7 +852,7 @@ const NO_START: &[u8; 21] = b"tester-gate:no-start\n";
 
 /// What a session's leader runs first: it waits for its owner's word on stdin, then
 /// becomes the command; on end of file (the owner gone) it runs nothing.
-const GATE: &str = r#"if ! IFS= read -r go || [ "$go" != go ]; then echo tester-gate:no-start >&2; exit 125; fi; exec "$@" </dev/null"#;
+const GATE: &str = r#"if ! IFS= read -r go || [ "$go" != go ]; then echo tester-gate:no-start >&2; exit 125; fi; exec "$@""#;
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
@@ -849,6 +892,50 @@ fn children_cpu() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn cancellation_after_gate_permit_waits_for_cap_before_releasing_the_lane() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let program = root.join("probe");
+        std::fs::write(&program, b"#!/bin/sh\ntouch ran\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = packed::command(root, "./probe", &Default::default()).unwrap();
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[root]).unwrap();
+        launch.packed = true;
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
+        launch.before_permit = Some(Box::new(|child| {
+            // SAFETY: this is the unreaped gate, blocked before its first read.
+            let pid = child.id() as i32;
+            let mut status = 0;
+            unsafe {
+                assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+                assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+            }
+            assert!(libc::WIFSTOPPED(status));
+        }));
+        launch.after_permit = Some(Box::new(move |child| {
+            stop.cancel();
+            // SAFETY: the same stopped gate is still our child.
+            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGCONT) }, 0);
+        }));
+        let log = root.join("log");
+        let result = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &cancel);
+        assert!(result.stopped && result.launched.is_none(), "{result:?}");
+        assert!(!root.join("ran").exists());
+        assert!(!launcher.fenced());
+        assert_eq!(launcher.take_over().unwrap(), Survey::default());
+        let mut next = launcher.start("step", &[root]).unwrap();
+        next.packed = true;
+        let result = next.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+        assert_eq!(result.exit, Some(0), "{result:?}");
+        assert!(root.join("ran").exists());
+        assert!(std::fs::read(log).unwrap().is_empty());
+    }
 
     #[cfg(feature = "integration")]
     #[test]

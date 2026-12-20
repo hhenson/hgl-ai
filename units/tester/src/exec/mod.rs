@@ -188,6 +188,13 @@ pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
 }
+#[derive(Default)]
+pub struct Collected {
+    /// Complete copies and their original byte counts.
+    pub files: Vec<(PathBuf, u64)>,
+    pub reports_incomplete: bool,
+}
+
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
@@ -222,7 +229,7 @@ pub trait Executor: Send + Sync {
         env: &[(String, String)],
         target: ArtifactTarget<'_>,
         cancel: &Cancel,
-    ) -> Vec<PathBuf>;
+    ) -> Collected;
     fn verify_retry(&self) -> bool {
         true
     }

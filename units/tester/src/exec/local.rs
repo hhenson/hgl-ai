@@ -242,12 +242,11 @@ impl Executor for Local {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        target: super::ArtifactTarget<'_>,
+        mut target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
-    ) -> Vec<PathBuf> {
-        use std::os::unix::fs::MetadataExt;
+    ) -> super::Collected {
         let base = Path::new(&ws.src).join(cwd);
-        let mut out = Vec::new();
+        let mut out = super::Collected::default();
         let mut total = 0u64;
         // A glob matches files in a single directory. Use its ordinal
         // instead of copying absolute or child-controlled parent paths.
@@ -259,81 +258,117 @@ impl Executor for Local {
             } else {
                 base.join(&p)
             };
-            let (dir, pat) = match (full.parent(), full.file_name()) {
-                (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
-                _ => continue,
-            };
-            let Ok(directory) = artifact_directory(ws, &dir) else {
+            let (Some(dir), Some(pat)) = (full.parent(), full.file_name()) else {
+                out.reports_incomplete = true;
                 continue;
+            };
+            let pat = pat.to_string_lossy();
+            let directory = match artifact_directory(ws, dir) {
+                Ok(fd) => fd,
+                // A glob in a directory that was never produced has no matches.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    out.reports_incomplete = true;
+                    continue;
+                }
             };
             let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                out.reports_incomplete = true;
                 continue;
             };
-            let mut names: Vec<_> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().to_str().ok()?;
-                    (name != "." && name != ".." && wildcard(&pat, name)).then(|| name.to_owned())
-                })
-                .collect();
+            let mut names = Vec::new();
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    out.reports_incomplete = true;
+                    continue;
+                };
+                let name = entry.file_name();
+                if let Ok(n) = name.to_str() {
+                    if n != "." && n != ".." && wildcard(&pat, n) {
+                        names.push(n.to_owned());
+                    }
+                } else if name.to_bytes().ends_with(b".xml") {
+                    out.reports_incomplete = true;
+                }
+            }
             names.sort();
-            for n in names {
+            for name in names {
                 if cancel.is_cancelled() {
+                    out.reports_incomplete = true;
                     return out;
                 }
-                use rustix::fs::{Mode, OFlags, openat};
-                use std::io::Read as _;
-                let Ok(fd) = openat(
+                let copy = copy_artifact(
                     &directory,
-                    n.as_str(),
-                    OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                ) else {
-                    continue;
-                };
-                let file = std::fs::File::from(fd);
-                let Ok(meta) = file.metadata() else { continue };
-                let version = format!(
-                    "{}:{}:{}:{}:{}",
-                    meta.dev(),
-                    meta.ino(),
-                    meta.len(),
-                    meta.mtime(),
-                    meta.mtime_nsec()
+                    dir,
+                    &name,
+                    &dest,
+                    &mut target,
+                    out.files.len(),
+                    ARTIFACT_LIMIT - total,
                 );
-                if !target.seen.insert((dir.join(&n), version)) {
-                    continue;
-                }
-                let budget = ARTIFACT_LIMIT - total;
-                // The copy limit must not truncate the first attempt's inventory.
-                if out.len() >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
-                    continue;
-                }
-                if std::fs::create_dir_all(&dest).is_err() {
-                    continue;
-                }
-                // Publish only a complete regular file. Never replace another report.
-                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dest) else {
-                    continue;
-                };
-                let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
-                    continue;
-                };
-                let to = dest.join(&n);
-                use std::os::unix::fs::PermissionsExt;
-                let permissions =
-                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
-                if bytes <= budget
-                    && tmp.as_file().set_permissions(permissions).is_ok()
-                    && tmp.persist_noclobber(&to).is_ok()
-                {
-                    total += bytes;
-                    out.push(to);
+                match copy {
+                    Ok(Some((path, len))) => {
+                        total += len;
+                        out.files.push((path, len));
+                    }
+                    Ok(None) => {}
+                    Err(_) => out.reports_incomplete |= name.ends_with(".xml"),
                 }
             }
         }
         out
     }
+}
+
+/// Ok(None) is a previously seen version, not a missing report.
+fn copy_artifact(
+    directory: &std::os::fd::OwnedFd,
+    dir: &Path,
+    name: &str,
+    dest: &Path,
+    target: &mut super::ArtifactTarget<'_>,
+    count: usize,
+    budget: u64,
+) -> std::io::Result<Option<(PathBuf, u64)>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = std::fs::File::from(openat(
+        directory,
+        name,
+        OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    let version = format!(
+        "{}:{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    );
+    // Inventory every version even at the limit, so retries
+    // continue to exclude unchanged first-attempt reports.
+    if !target.seen.insert((dir.join(name), version)) {
+        return Ok(None);
+    }
+    if count >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
+        return Err(std::io::Error::other("artifact unavailable or over limit"));
+    }
+    std::fs::create_dir_all(dest)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
+    let bytes = std::io::copy(&mut file.take(meta.len() + 1), &mut tmp)?;
+    if bytes != meta.len() {
+        return Err(std::io::Error::other("artifact changed during collection"));
+    }
+    let to = dest.join(name);
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777,
+        ))?;
+    tmp.persist_noclobber(&to)?;
+    Ok(Some((to, bytes)))
 }
 
 #[test]
