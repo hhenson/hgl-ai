@@ -259,7 +259,18 @@ mod git_cases {
         ask.body["head"] = head.clone().into();
         ask.env.about.as_mut().unwrap().head = Some(head.clone());
         ask.body["base"] = base.clone().into();
-        let count = git(repo, &["count-objects", "-v"]);
+        // Disk allocation can change while the object set stays fixed.
+        let objects = || {
+            git(
+                repo,
+                &[
+                    "cat-file",
+                    "--batch-all-objects",
+                    "--batch-check=%(objectname)",
+                ],
+            )
+        };
+        let before = objects();
         assert!(worker.route(h, &ask).await.unwrap().is_none());
         let mut input = record(FIRST, "pass");
         input["purpose"] = "artifact".into();
@@ -267,7 +278,7 @@ mod git_cases {
         h.doc_create(&key(FIRST), input).await.unwrap();
         fs::create_dir_all(worker.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
         assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
-        assert_eq!(git(repo, &["count-objects", "-v"]), count);
+        assert_eq!(objects(), before);
         assert!(!site.root.path().join("make.json").exists());
         git(
             &site.root.path().join("src"),

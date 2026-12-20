@@ -5,6 +5,9 @@ use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
 mod election;
+#[cfg(feature = "integration")]
+use crate::integration::examples;
+#[cfg(not(feature = "integration"))]
 #[path = "../../../tests/support/examples.rs"]
 mod examples;
 mod placement;
