@@ -39,6 +39,9 @@ with the same durable and one reader per seat. Opening or reopening refuses
 a durable with different note subjects before updating it. Order is immaterial.
 Changing filters in place would retain old pending deliveries and could skip
 newly matched notes behind the cursor.
+JetStream can still return an older pending note or pull from a replacement
+durable. A subject outside the seat's filters ends the inbox with an error
+and leaves the note unsettled.
 `opened_pending` counts unacknowledged notes when opened and `opened_through`
 gives the delivered stream sequence. Earlier deliveries can still be renewed,
 settled or redelivered. Keep reading even while some are outstanding.

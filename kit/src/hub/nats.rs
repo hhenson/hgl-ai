@@ -442,6 +442,27 @@ impl NatsHub {
             .boxed()
     }
 
+    /// Pending notes can predate the current filters, and a pull by name can
+    /// reach a replacement durable without a reopen. Stop on a foreign subject
+    /// before constructing an acker whose drop would immediately NAK the note.
+    fn inbox_deliveries(&self, reader: Reader) -> Deliveries {
+        let filters = reader.config.filter_subjects.clone();
+        let state = (pulled(reader), filters, self.conn.clone());
+        futures::stream::try_unfold(state, |(mut messages, filters, conn)| async move {
+            let Some(msg) = messages.next().await.transpose()? else {
+                return Ok(None);
+            };
+            if !filters.iter().any(|f| f == msg.subject.as_str()) {
+                return Err(HubError::Invalid(
+                    "note delivered outside the seat's inbox subjects".into(),
+                ));
+            }
+            let note = delivery(msg, conn.clone())?;
+            Ok(Some((note, (messages, filters, conn))))
+        })
+        .boxed()
+    }
+
     async fn note(&self, target: NoteTarget<'_>, note: Draft) -> Result<SendReceipt> {
         let mut msg = self.message(note);
         let subject = msg.address_note(target)?;
@@ -1278,7 +1299,7 @@ impl Hub for NatsHub {
         Ok(NoteInbox {
             opened_pending: info.num_ack_pending,
             opened_through: info.delivered.stream_sequence,
-            deliveries: self.deliveries(reader),
+            deliveries: self.inbox_deliveries(reader),
         })
     }
 
