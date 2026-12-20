@@ -125,13 +125,17 @@ impl Event {
             row["event_id"] = json!(self.id);
             note_send::Handler::insert_ask(&mut next, row)?;
         }
+        // Reserve the authorization field while the draft is still staged.
+        // Setting it to true must fit wherever this write fits.
+        let mut staged = json!(self);
+        staged["publishing"] = json!(false);
         next.as_object_mut()
             .unwrap()
             .entry("events")
             .or_insert(json!([]))
             .as_array_mut()
             .context("invalid pending events")?
-            .push(json!(self));
+            .push(staged);
         if let Err(e) = doc.save(bus, next).await {
             if matches!(
                 e.downcast_ref::<kit::HubError>(),
@@ -148,17 +152,32 @@ impl Event {
         if !matches!(self.authorize(bus, &mut doc).await, Ok(true)) {
             return Err(self.unknown().into());
         }
-        let result = bus.hub.publish(draft).await;
-        let refused = match &result {
-            Ok(receipt) if !receipt.duplicate => false,
-            Err(kit::HubError::Denied { .. }) => true,
-            // Invalid can describe a malformed acknowledgement as well.
-            _ => return Err(self.unknown().into()),
-        };
-        self.settle(bus, &mut doc, refused)
+        // The authorization can commit before takeover while its reply is
+        // still in flight. Confirm the live revision, then check for replay.
+        let live = bus
+            .hub
+            .doc_get(&doc.name)
             .await
             .map_err(|_| self.unknown())?;
-        result?;
+        if live.map(|live| live.revision) != doc.revision {
+            return Err(self.unknown().into());
+        }
+        let denied = if self.visible(bus, seat).await.map_err(|_| self.unknown())? {
+            None
+        } else {
+            match bus.hub.publish(draft).await {
+                Ok(receipt) if !receipt.duplicate => None,
+                Err(e @ kit::HubError::Denied { .. }) => Some(e),
+                // Invalid can describe a malformed acknowledgement as well.
+                _ => return Err(self.unknown().into()),
+            }
+        };
+        self.settle(bus, &mut doc, denied.is_some())
+            .await
+            .map_err(|_| self.unknown())?;
+        if let Some(error) = denied {
+            return Err(error.into());
+        }
         Ok(json!({"id":self.id}))
     }
 

@@ -888,8 +888,13 @@ mod relay_tests {
         assert!(p.hub.sent_calls().is_empty());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_successor_can_close_an_ask_before_the_first_publish() {
+    enum TakeoverAt {
+        StagingReply,
+        AuthorizationReply,
+        LiveRead,
+    }
+
+    async fn takeover_during_first_send(at: TakeoverAt) {
         let (p, mut handler) = relay("designer");
         let bus = &handler.bus;
         handler.cfg.binding = json!({"host":kit::testing::player::PLAYED_HOST,
@@ -932,19 +937,31 @@ mod relay_tests {
         let key = doc.name.clone();
         drop(doc);
 
-        let staged = p.hub.gate(&format!("wrote:{key}"));
+        let wrote = format!("wrote:{key}");
+        let authorized = !matches!(at, TakeoverAt::StagingReply);
+        let reply = match at {
+            TakeoverAt::StagingReply => p.hub.gate(&wrote),
+            TakeoverAt::AuthorizationReply => {
+                p.hub.gate(&wrote).open(); // Let staging finish.
+                p.hub.gate(&wrote)
+            }
+            TakeoverAt::LiveRead => p.hub.gate(&format!("get:{key}")),
+        };
         let message = json!({"kind":"evt.roles.asked","about":about,
             "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
         let send = handler.send(&message);
         tokio::pin!(send);
         tokio::select! {
-            result = &mut send => panic!("missed staging: {result:?}"),
-            () = staged.reached() => {}
+            result = &mut send => panic!("missed reply: {result:?}"),
+            () = reply.reached() => {}
         }
         let committed = bus.hub.doc_get(&key).await.unwrap().unwrap();
         let id = committed.value["events"][0]["id"].as_str().unwrap();
         assert_eq!(committed.value["asks"][0]["event_id"], id);
-        assert_ne!(committed.value["events"][0]["publishing"], true);
+        assert_eq!(
+            committed.value["events"][0]["publishing"] == true,
+            authorized
+        );
 
         p.clock.advance(activity::GAP);
         let dir = tempfile::tempdir().unwrap();
@@ -967,6 +984,17 @@ mod relay_tests {
             .unwrap();
         assert!(!Arc::ptr_eq(&seat.doc, &handler.doc));
         assert!(seat.doc.lock().await.value.get("turn").is_none());
+        if authorized {
+            // The original sender can serve replay while the send is still
+            // waiting on its authorization reply.
+            tokio::select! {
+                result = requests::serve_replays(bus.clone()) => panic!("sender stopped: {result:?}"),
+                result = seat.replays.join_next() => result.unwrap().unwrap().unwrap(),
+            }
+            assert!(seat.doc.lock().await.value.get("events").is_none());
+            assert_eq!(seat.doc.lock().await.value["asks"][0]["event_id"], id);
+            assert!(successor.hub.fetch(id).await.unwrap().is_some());
+        }
         coordinator
             .send_note(
                 "desk",
@@ -996,17 +1024,37 @@ mod relay_tests {
         assert_eq!(closed.value["asks"], json!([]));
         assert!(closed.value.get("events").is_none());
 
-        staged.open();
+        reply.open();
         let error = send.await.unwrap_err();
         assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
-        assert!(
-            p.hub.sent_calls().iter().all(|(_, sent)| sent != id),
-            "the old holder published retired event {id}"
+        assert_eq!(
+            p.hub
+                .sent_calls()
+                .iter()
+                .filter(|(_, sent)| sent == id)
+                .count(),
+            usize::from(authorized),
+            "the old send published retired event {id}"
         );
         assert_eq!(
             successor.hub.doc_get(&key).await.unwrap().unwrap().revision,
             closed.revision
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_successor_can_close_an_ask_before_the_first_publish() {
+        takeover_during_first_send(TakeoverAt::StagingReply).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_authorization_reply_cannot_republish_a_recovered_event() {
+        takeover_during_first_send(TakeoverAt::AuthorizationReply).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_live_read_cannot_republish_a_recovered_event() {
+        takeover_during_first_send(TakeoverAt::LiveRead).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1116,6 +1164,15 @@ mod relay_tests {
         message["body"]["context"] = json!("a".repeat(room));
         handler.send(&message).await.unwrap();
         assert_eq!(p.hub.stored().len(), 1);
+        let writes = p.hub.writes();
+        let staged = &writes[0].value;
+        let authorized = &writes[1].value;
+        assert!(
+            serde_json::to_vec(authorized).unwrap().len()
+                <= serde_json::to_vec(staged).unwrap().len()
+        );
+        assert_eq!(staged["events"][0]["publishing"], false);
+        assert_eq!(authorized["events"][0]["publishing"], true);
     }
 
     async fn closure_during_replay(moved: bool) {
