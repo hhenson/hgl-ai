@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 use anyhow::{Context, Result, anyhow, ensure};
 use async_nats::jetstream::{
     self,
-    stream::{RetentionPolicy, StorageType},
+    stream::{Config, DiscardPolicy, RetentionPolicy, StorageType},
 };
 use hgl_ai_kit::{
     Hub, HubError, Place, UtcClock,
@@ -109,7 +109,7 @@ impl Keys {
 port: {client}
 max_payload: {MAX_PAYLOAD}
 pid_file: "{root}/nats.pid"
-http: "127.0.0.1:{monitor}"
+http: "{monitor}"
 jetstream {{
   store_dir: "{root}/store"
   max_memory_store: {memory}
@@ -118,7 +118,7 @@ jetstream {{
 {accounts}"#,
             listen = profile.listen,
             client = profile.client,
-            monitor = profile.monitor,
+            monitor = profile.monitor_addr(),
             root = root.display(),
             memory = profile.memory_bytes(),
             file = profile.file_bytes()
@@ -191,6 +191,17 @@ pub fn checked_name(conf: &str) -> Result<String> {
     Ok(name)
 }
 
+fn stream_limits(cfg: &Config) -> bool {
+    cfg.storage == StorageType::File
+        && cfg.max_messages == -1
+        && cfg.max_bytes == -1
+        && cfg.max_message_size == (nats::MAX_MESSAGE_BYTES + (64 << 10)) as i32
+        && cfg.duplicate_window == DUPLICATE_WINDOW
+        && cfg.discard == DiscardPolicy::Old
+        && !cfg.no_ack
+        && !cfg.sealed
+}
+
 pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) -> Result<()> {
     if apply {
         let mut made = 0;
@@ -204,18 +215,20 @@ pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) ->
         let stream = js.get_stream(&row.name).await?;
         let cfg = &stream.cached_info().config;
         ensure!(
-            cfg.storage == StorageType::File
+            stream_limits(cfg)
+                && cfg.retention == RetentionPolicy::Limits
+                && cfg.max_messages_per_subject == -1
                 && cfg.allow_direct
                 && cfg.subjects == row.subjects
-                && cfg.max_age == MAX_AGE
-                && cfg.duplicate_window == DUPLICATE_WINDOW,
+                && cfg.max_age == MAX_AGE,
             "common stream drift"
         );
     }
     let req = js.get_stream(REQUESTS).await?;
     let cfg = &req.cached_info().config;
     ensure!(
-        cfg.storage == StorageType::File
+        stream_limits(cfg)
+            && cfg.max_messages_per_subject == -1
             && cfg.retention == RetentionPolicy::WorkQueue
             && cfg.max_age.is_zero()
             && cfg.subjects == ["req.>", "_req.>"],
@@ -224,7 +237,8 @@ pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) ->
     let reply = js.get_stream(REPLIES).await?;
     let cfg = &reply.cached_info().config;
     ensure!(
-        cfg.storage == StorageType::File
+        stream_limits(cfg)
+            && cfg.retention == RetentionPolicy::Limits
             && cfg.max_messages_per_subject == 1
             && cfg.max_age == DUPLICATE_WINDOW
             && cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
@@ -235,6 +249,18 @@ pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) ->
         let cfg = &kv.stream.cached_info().config;
         ensure!(
             cfg.storage == StorageType::File
+                && cfg.subjects == [format!("$KV.{}.>", nats::bucket(&u.unit))]
+                && cfg.retention == RetentionPolicy::Limits
+                && cfg.max_age.is_zero()
+                && cfg.max_bytes == -1
+                && cfg.max_messages == -1
+                && cfg.allow_direct
+                && cfg.allow_rollup
+                && cfg.deny_delete
+                && !cfg.deny_purge
+                && cfg.discard == DiscardPolicy::New
+                && !cfg.sealed
+                && !cfg.no_ack
                 && cfg.max_messages_per_subject == nats::HISTORY
                 && cfg.max_message_size == nats::MAX_DOC_BYTES as i32,
             "bucket drift"

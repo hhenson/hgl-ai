@@ -1,7 +1,6 @@
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -15,7 +14,7 @@ use hgl_ai_kit::{
 use crate::{
     Mode, Profile,
     hub::{self, Keys},
-    linux::Host,
+    managed::Managed,
 };
 
 pub const HUB: &str = "nats";
@@ -30,6 +29,7 @@ pub struct Paths {
     units: PathBuf,
     logs: PathBuf,
     work: PathBuf,
+    pub managed: Managed,
 }
 
 impl Paths {
@@ -47,6 +47,7 @@ impl Paths {
             units: check(".config/systemd/user")?,
             logs: check(".local/state/hgl-v3/logs")?,
             work: check("work")?.join("hgl-v3"),
+            managed: Managed::new(&p.home, p.uid),
         })
     }
 
@@ -86,44 +87,14 @@ fn regular(path: &Path, uid: u32) -> Result<bool> {
     Ok(true)
 }
 
-fn read(path: &Path, uid: u32) -> Result<Option<String>> {
-    if regular(path, uid)? {
-        Ok(Some(fs::read_to_string(path)?))
-    } else {
-        Ok(None)
-    }
-}
-
-fn write(path: &Path, data: &str) -> Result<()> {
-    let dir = path.parent().unwrap();
-    // Before the first rename even a torn staging file must not make the
-    // unclaimed store look occupied. Both directories are under the v3 root.
-    let stage = if path.ends_with("admin.cred") {
-        dir.parent().unwrap()
-    } else {
-        dir
-    };
-    let temp = stage.join(format!(".hgl-v3-{}", new_id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)?;
-    file.write_all(data.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&temp, path)?;
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
 // systemd --user owns startup. Only the hub is enabled by this installer.
-fn service(role: &str, server: &Path, monitor: u16) -> String {
+fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String {
     let (condition, start) = if role == HUB {
         (
             String::new(),
             format!(
                 "ExecStart={} -c %h/.local/share/hgl-v3/nats/nats.conf\n\
-             ExecStartPost=/usr/bin/curl -q -fsS --noproxy '*' --retry-connrefused --retry 10 --retry-max-time 60 --max-time 5 http://127.0.0.1:{monitor}/healthz?js-enabled-only=true\n",
+             ExecStartPost=/usr/bin/curl -q -fsS --noproxy '*' --retry-connrefused --retry 10 --retry-max-time 60 --max-time 5 http://{monitor}/healthz?js-enabled-only=true\n",
                 server.display()
             ),
         )
@@ -156,11 +127,28 @@ struct Plan {
     files: Vec<(PathBuf, String)>,
     dirs: Vec<PathBuf>,
     config_changed: bool,
+    old: Option<String>,
+    journal: Option<String>,
 }
 
 impl Plan {
     fn build(p: &Profile, paths: &Paths, server: &Path, layout: &Layout) -> Result<Self> {
         let root = &paths.root;
+        let managed = &paths.managed;
+        for dest in [
+            root.as_path(),
+            root.parent().unwrap(),
+            &paths.units,
+            &paths.logs,
+            paths.work.parent().unwrap(),
+        ] {
+            managed.destination(dest)?;
+        }
+        ensure!(
+            managed.dir(root)?.metadata()?.dev()
+                == managed.dir(root.parent().unwrap())?.metadata()?.dev(),
+            "admin staging and NATS root require the same filesystem"
+        );
         let marker = root.join("admin.cred");
         let binding = format!(
             "# hgl-v3 {} {} {} {} {} {} {} {}\n",
@@ -171,10 +159,10 @@ impl Plan {
             p.listen,
             p.client,
             p.local,
-            p.monitor
+            p.monitor_addr()
         );
         let mut files = Vec::new();
-        let existing = read(&marker, p.uid)?;
+        let existing = managed.read(&marker)?;
         let admin = if let Some(text) = &existing {
             ensure!(
                 root.symlink_metadata()?.mode() & 0o777 == 0o700,
@@ -184,7 +172,12 @@ impl Plan {
                 text.starts_with(&binding),
                 "profile does not own this instance"
             );
-            Credential::load("admin", &marker).map_err(|_| anyhow::anyhow!("invalid admin key"))?
+            let key = Credential::parse(text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+            ensure!(
+                key.identity == "admin" && *text == format!("{binding}{}", key.render()),
+                "invalid admin credential"
+            );
+            key
         } else {
             ensure!(
                 fs::read_dir(root)?.next().is_none(),
@@ -194,9 +187,16 @@ impl Plan {
             files.push((marker, binding + &admin.render()));
             admin
         };
-        let old = read(&root.join("nats.conf"), p.uid)?;
+        let old = managed.read(&root.join("nats.conf"))?;
+        let journal = managed.read(&root.join("generation"))?;
         if let Some(conf) = &old {
-            hub::checked_name(conf)?;
+            let disk = hub::checked_name(conf)?;
+            ensure!(
+                journal
+                    .as_deref()
+                    .is_some_and(|j| j.lines().any(|name| name == disk)),
+                "untracked disk generation"
+            );
             ensure!(
                 conf.contains(&format!(
                     r#"nkey: "{}" }}  # administrator"#,
@@ -209,7 +209,7 @@ impl Plan {
         let store = root.join("store");
         for dir in [&creds, &store] {
             if present(dir)? {
-                owned_dir(dir, p.uid)?;
+                managed.destination(dir)?;
                 ensure!(
                     dir.symlink_metadata()?.mode() & 0o077 == 0,
                     "private directory required"
@@ -222,10 +222,7 @@ impl Plan {
             if old.is_none() {
                 ensure!(fs::read_dir(&store)?.next().is_none(), "unmanaged store");
             }
-            let js = store.join("jetstream");
-            if present(&js)? {
-                owned_dir(&js, p.uid)?;
-            }
+            managed.store_bytes(root)?;
         }
         if regular(&root.join("nats.pid"), p.uid)? {
             ensure!(old.is_some(), "unknown PID file");
@@ -241,11 +238,16 @@ impl Plan {
                 .lines()
                 .filter(|l| l.ends_with(&label))
                 .collect();
-            let c = if regular(&file, p.uid)? {
-                let key = Credential::load(&id, &file)
+            let issued = if present(&creds)? {
+                managed.read(&file)?
+            } else {
+                None
+            };
+            let c = if let Some(text) = issued {
+                let key = Credential::parse(&text)
                     .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
                 ensure!(
-                    fs::read_to_string(&file)? == format!("{origin}{}", key.render()),
+                    key.identity == id && text == format!("{origin}{}", key.render()),
                     "foreign identity file"
                 );
                 if !prior.is_empty() {
@@ -284,7 +286,7 @@ impl Plan {
         .chain([paths.work.clone()])
         {
             if present(&path)? {
-                owned_dir(&path, p.uid)?;
+                managed.destination(&path)?;
                 ensure!(
                     path.symlink_metadata()?.mode() & 0o777 == 0o700,
                     "nonprivate application directory"
@@ -299,7 +301,9 @@ impl Plan {
             p.host,
             base = base.display()
         );
-        if let Some(text) = read(&settings, p.uid)? {
+        if present(settings.parent().unwrap())?
+            && let Some(text) = managed.read(&settings)?
+        {
             ensure!(
                 existing.is_some() && text == bridge,
                 "bridge settings collision"
@@ -309,7 +313,7 @@ impl Plan {
         }
         let wants = paths.units.join("default.target.wants");
         if present(&wants)? {
-            owned_dir(&wants, p.uid)?;
+            managed.destination(&wants)?;
         }
         for role in services() {
             let unit = paths.unit(role);
@@ -323,7 +327,7 @@ impl Plan {
                     "enable link collision"
                 );
             }
-            let wanted = service(role, server, p.monitor);
+            let wanted = service(role, server, p.monitor_addr());
             let log = paths.logs.join(format!("{role}.log"));
             if regular(&log, p.uid)? {
                 ensure!(existing.is_some(), "log collision");
@@ -332,7 +336,7 @@ impl Plan {
                 !present(&unit.with_extension("service.d"))?,
                 "unit overrides present"
             );
-            if let Some(text) = read(&unit, p.uid)? {
+            if let Some(text) = managed.read(&unit)? {
                 ensure!(existing.is_some() && text == wanted, "unit collision");
             } else {
                 files.push((unit, wanted));
@@ -344,68 +348,105 @@ impl Plan {
             files,
             dirs,
             config_changed,
+            old,
+            journal,
         })
+    }
+
+    fn accepts(&self, running: &str) -> Result<()> {
+        let disk = hub::checked_name(self.old.as_deref().context("running without config")?)?;
+        let journal = self.journal.as_deref().context("untracked instance")?;
+        ensure!(
+            running == disk || (!self.config_changed && journal == format!("{running}\n{disk}")),
+            "unknown running generation"
+        );
+        Ok(())
     }
 
     fn install(&self, paths: &Paths, server: &Path) -> Result<()> {
         let root = &paths.root;
+        let managed = &paths.managed;
         // An interruption before the first commit must leave an empty root.
         // The validation file contains only public keys.
         let candidate = root.parent().unwrap().join(format!(".nats-{}", new_id()));
-        write(&candidate, &self.conf)?;
+        managed.write(&candidate, &self.conf, None)?;
         let test = Command::new(server)
             .arg("-t")
             .arg("-c")
             .arg(&candidate)
             .stdin(Stdio::null())
             .output();
-        fs::remove_file(candidate)?;
+        let validated = managed.read(&candidate)?.as_deref() == Some(&self.conf);
+        managed.remove_temp(&candidate)?;
+        ensure!(validated, "candidate changed during validation");
         ensure!(test?.status.success(), "nats-server rejected candidate");
-        if root.symlink_metadata()?.mode() & 0o777 != 0o700 {
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let pinned = managed.destination(root)?;
+        if pinned.metadata()?.mode() & 0o777 != 0o700 {
+            pinned.set_permissions(fs::Permissions::from_mode(0o700))?;
         }
         for (path, data) in &self.files {
             if path.ends_with("admin.cred") {
-                write(path, data)?;
+                managed.write(path, data, None)?;
             }
         }
         for dir in ["credentials", "store"] {
             let path = root.join(dir);
             if !present(&path)? {
-                DirBuilder::new().mode(0o700).create(path)?;
+                managed.mkdir(&path)?;
+            } else {
+                managed.destination(&path)?;
             }
         }
         for dir in &self.dirs {
-            DirBuilder::new().mode(0o700).create(dir)?;
+            managed.mkdir(dir)?;
         }
         for (path, data) in &self.files {
             if !path.ends_with("admin.cred") {
-                write(path, data)?;
+                managed.write(path, data, None)?;
             }
         }
         if self.config_changed {
-            write(&root.join("nats.conf"), &self.conf)?;
+            let name = hub::checked_name(&self.conf)?;
+            let intent = match &self.old {
+                Some(conf) => format!("{}\n{name}", hub::checked_name(conf)?),
+                None => name,
+            };
+            managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
+            managed.write(&root.join("nats.conf"), &self.conf, self.old.as_deref())?;
         }
         Ok(())
     }
 }
 
-pub async fn run(p: &Profile, host: &Host<'_>, mode: Mode) -> Result<()> {
+// A fixture exercises the complete transition with real ephemeral NATS servers.
+pub trait Manager {
+    fn server(&self) -> &Path;
+    fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>>;
+    fn control(&self, args: &[&str]) -> Result<String>;
+    fn url(&self) -> String;
+    fn capacity(&self, paths: &Paths, used_memory: u64) -> Result<()>;
+    fn health(&self, paths: &Paths) -> Result<()>;
+}
+
+pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     let layout = hub::contracts()?;
     let paths = Paths::open(p)?;
-    let lock = File::open(&paths.root)?;
+    let lock = paths.managed.dir(&paths.root)?;
     lock.try_lock().context("another installer owns the hub")?;
-    let plan = Plan::build(p, &paths, &host.server, &layout)?;
+    let plan = Plan::build(p, &paths, host.server(), &layout)?;
     let pid = host.inspect(&paths, false)?;
-    let url = format!("nats://{}:{}", p.listen, p.client);
     let name = hub::checked_name(&plan.conf)?;
-    let current = if pid.is_some() {
-        let (running, _) = plan.keys.admin(&url).await?;
-        ensure!(running.starts_with("hgl-v3-"), "foreign instance");
-        running == name
+    let (before, memory) = if pid.is_some() {
+        let (running, js) = plan.keys.admin(&host.url()).await?;
+        plan.accepts(&running)?;
+        (Some(running), js.query_account().await?.memory)
     } else {
-        false
+        (None, 0)
     };
+    let current = before.as_ref() == Some(&name);
+    if mode != Mode::Verify {
+        host.capacity(&paths, memory)?;
+    }
     println!(
         "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
         plan.dirs.len(),
@@ -418,7 +459,7 @@ pub async fn run(p: &Profile, host: &Host<'_>, mode: Mode) -> Result<()> {
     match mode {
         Mode::Prepare => return Ok(()),
         Mode::Apply => {
-            plan.install(&paths, &host.server)?;
+            plan.install(&paths, host.server())?;
             host.control(&["daemon-reload"])?;
             ensure!(
                 host.inspect(&paths, true)? == pid,
@@ -426,6 +467,14 @@ pub async fn run(p: &Profile, host: &Host<'_>, mode: Mode) -> Result<()> {
             );
             host.control(&["enable", SERVICE])?;
             if !current {
+                if let Some(before) = before {
+                    let (running, _) = plan.keys.admin(&host.url()).await?;
+                    ensure!(running == before, "running generation changed");
+                }
+                ensure!(
+                    host.inspect(&paths, true)? == pid,
+                    "service changed before activation"
+                );
                 host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
             }
         }
@@ -439,13 +488,26 @@ pub async fn run(p: &Profile, host: &Host<'_>, mode: Mode) -> Result<()> {
             && host.inspect(&paths, true)?.is_some(),
         "hub inactive"
     );
-    crate::linux::health(p, &paths)?;
-    let (running, js) = plan.keys.admin(&url).await?;
+    host.health(&paths)?;
+    let (running, js) = plan.keys.admin(&host.url()).await?;
     ensure!(running == name, "wrong server generation");
+    let journal = paths.root.join("generation");
+    let recorded = paths
+        .managed
+        .read(&journal)?
+        .context("lost generation record")?;
+    if recorded != name {
+        ensure!(
+            mode == Mode::Apply && recorded.lines().last() == Some(&name),
+            "pending activation"
+        );
+        paths.managed.write(&journal, &name, Some(&recorded))?;
+    }
+    paths.managed.store_bytes(&paths.root)?;
     hub::provision(&js, &layout, mode == Mode::Apply).await?;
-    plan.keys.access(&url, &layout).await
+    plan.keys.access(&host.url(), &layout).await
 }
 
 #[cfg(all(test, feature = "integration"))]
-#[path = "fixtures.rs"]
+#[path = "tests.rs"]
 mod fixtures;

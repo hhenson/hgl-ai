@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     Profile,
-    plan::{HUB, Paths, owned_dir},
+    plan::{HUB, Manager, Paths, owned_dir},
 };
 
 pub struct Host<'a> {
@@ -28,7 +28,13 @@ fn output(tool: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-fn resources(profile: &Profile, memory: &str, disk: &str) -> Result<()> {
+fn resources(
+    profile: &Profile,
+    memory: &str,
+    disk: &str,
+    used_memory: u64,
+    used_disk: u64,
+) -> Result<()> {
     let available = memory
         .lines()
         .find_map(|l| l.strip_prefix("MemAvailable:"))
@@ -42,7 +48,8 @@ fn resources(profile: &Profile, memory: &str, disk: &str) -> Result<()> {
         .context("disk availability")?
         .parse::<u64>()?;
     ensure!(
-        available >= profile.memory_bytes() / 1024 && free >= profile.file_bytes() / 1024,
+        available.saturating_mul(1024) >= profile.memory_bytes().saturating_sub(used_memory)
+            && free.saturating_mul(1024) >= profile.file_bytes().saturating_sub(used_disk),
         "insufficient free memory or disk for profile"
     );
     Ok(())
@@ -118,8 +125,9 @@ impl<'a> Host<'a> {
         ensure!(!version.is_empty(), "user manager unavailable");
         Ok(host)
     }
-
-    pub fn control(&self, args: &[&str]) -> Result<String> {
+}
+impl crate::plan::Manager for Host<'_> {
+    fn control(&self, args: &[&str]) -> Result<String> {
         let out = Command::new("systemctl")
             .args(["--user", "--no-ask-password", "--no-pager"])
             .args(args)
@@ -143,12 +151,27 @@ impl<'a> Host<'a> {
         Ok(text.trim().to_owned())
     }
 
-    pub fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
+    fn server(&self) -> &Path {
+        &self.server
+    }
+    fn url(&self) -> String {
+        format!("nats://{}:{}", self.profile.listen, self.profile.client)
+    }
+    fn health(&self, paths: &Paths) -> Result<()> {
+        health(self.profile, paths)
+    }
+    fn capacity(&self, paths: &Paths, used_memory: u64) -> Result<()> {
         resources(
             self.profile,
             &fs::read_to_string("/proc/meminfo")?,
             &output("df", &["-Pk", paths.root.to_str().unwrap()])?,
-        )?;
+            used_memory,
+            paths.managed.store_bytes(&paths.root)?,
+        )
+    }
+
+    fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
+        paths.managed.store_bytes(&paths.root)?;
         let mut pid = None;
         for role in crate::plan::services() {
             let path = paths.unit(role);
@@ -186,7 +209,10 @@ impl<'a> Host<'a> {
                     && fs::read(process.join("cmdline"))?
                         == format!("{}\0-c\0{}\0", self.server.display(), conf.display())
                             .as_bytes()
-                    && fs::read_to_string(paths.root.join("nats.pid"))?.trim() == id.to_string(),
+                    && paths
+                        .managed
+                        .read(&paths.root.join("nats.pid"))?
+                        .is_some_and(|s| s.trim() == id.to_string()),
                 "unknown hub process"
             );
         }
@@ -195,13 +221,13 @@ impl<'a> Host<'a> {
             // Also catch a wrong client address or a socket bound without listen().
             for (addr, port) in [
                 (self.profile.listen, self.profile.client),
-                (std::net::Ipv4Addr::LOCALHOST, self.profile.monitor),
+                (self.profile.loopback, self.profile.monitor),
             ] {
                 std::net::TcpListener::bind((addr, port))
                     .context("cannot bind requested endpoint")?;
             }
         }
-        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.profile.local))
+        std::net::TcpListener::bind((self.profile.loopback, self.profile.local))
             .context("reserved console port in use")?;
         Ok(pid)
     }
@@ -209,7 +235,7 @@ impl<'a> Host<'a> {
 
 pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
     let read = |endpoint: &str| -> Result<serde_json::Value> {
-        let url = format!("http://127.0.0.1:{}/{endpoint}", p.monitor);
+        let url = format!("http://{}/{endpoint}", p.monitor_addr());
         let response = output(
             "/usr/bin/curl",
             &["-q", "-fsS", "--noproxy", "*", "--max-time", "10", &url],
@@ -232,7 +258,12 @@ pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn manager(text: &str, expected: &Path, hub: bool, installed: bool) -> Result<Option<u32>> {
+pub(crate) fn manager(
+    text: &str,
+    expected: &Path,
+    hub: bool,
+    installed: bool,
+) -> Result<Option<u32>> {
     let fields = text
         .lines()
         .filter_map(|l| l.split_once('='))
@@ -292,7 +323,7 @@ fn listeners(p: &Profile, text: &str, pid: Option<u32>) -> Result<()> {
             let expected = if port == p.client {
                 p.listen
             } else {
-                std::net::Ipv4Addr::LOCALHOST
+                p.loopback
             };
             ensure!(
                 addr == expected.to_string()
@@ -319,6 +350,7 @@ mod tests {
             uid: 42,
             home: "/srv/example".into(),
             host: "work".into(),
+            loopback: std::net::Ipv4Addr::LOCALHOST,
             listen: "10.0.0.8".parse().unwrap(),
             client: 18001,
             local: 18002,
@@ -367,6 +399,9 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
     fn private_endpoints_and_available_resources() {
         let mut p = profile();
         p.validate().unwrap();
+        p.loopback = p.listen;
+        assert!(p.validate().is_err());
+        p = profile();
         p.local = p.client;
         assert!(p.validate().is_err());
         p = profile();
@@ -375,12 +410,14 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p = profile();
         let memory = "MemAvailable:  131072 kB";
         let disk = "fs 400000 0 262144 0% /";
-        resources(&p, memory, disk).unwrap();
+        resources(&p, memory, disk, 0, 0).unwrap();
         p.file_mib += 1;
-        assert!(resources(&p, memory, disk).is_err());
+        assert!(resources(&p, memory, disk, 0, 0).is_err());
+        resources(&p, memory, disk, 0, 1 << 20).unwrap();
         p.file_mib -= 1;
         p.memory_mib += 1;
-        assert!(resources(&p, memory, disk).is_err());
+        assert!(resources(&p, memory, disk, 0, 0).is_err());
+        resources(&p, memory, disk, 1 << 20, 0).unwrap();
         p.file_mib = 0;
         assert!(p.validate().is_err());
         p.memory_mib = 4096;

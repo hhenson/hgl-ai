@@ -1,6 +1,7 @@
 # Linux v3 hub bootstrap
 
 Operator only, after review. The existing unprivileged service login needs
+an existing nologin shell (`/usr/sbin/nologin` or `/sbin/nologin`),
 linger, a running user manager and noninteractive sudo access **as that
 login** from the SSH operator. No root session, account changes, v2 tools,
 Forge provisioning, migration, dispatch or landing setup.
@@ -8,28 +9,33 @@ Forge provisioning, migration, dispatch or landing setup.
 ## Stage
 
 Build on a compatible Linux builder from the reviewed checkout. The binary
-embeds that revision's `contracts/*/hub.toml` and links the kit.
+embeds that revision's `contracts/*/hub.toml` and links the kit. Derive the
+local package lock from the same revision's kit and workspace pins before
+building or testing. Use a builder with those dependencies cached.
+`lock.sh` checks the generated lock against the reviewed SHA-256 digest.
 
 ```sh
 cd packaging/v3-linux
+sh lock.sh
 cargo build --release --locked
 ```
 
 Stage the resulting `hgl-v3-linux` at an absolute path executable by the
 service user. Use a trusted operator-owned directory and binary with no
 other writers. Check the staged digest against the reviewed build. The
-target needs systemd, loginctl, getent, ss, df, curl and a root-owned
+target needs systemd, loginctl, getent, ss, df, `/usr/bin/curl` and a root-owned
 `nats-server` in the system or local bin directory (tested with 2.15.3).
 The existing user home must contain these user-owned directories without
 symlinks or group/other write access.
 
 - `.config/systemd/user`
-- `.local/share/hgl-v3/nats` (empty at first install)
+- `.local/share/hgl-v3/nats` (empty at first install, same filesystem as its parent)
 - `.local/state/hgl-v3/logs`
 - `work`
 
 Create an operator-owned 0600 TOML profile outside the checkout. Use the
-private reservation in #2675 comment 96024. Never include credentials.
+private reservation in #2675 comment 96024 and limits in comment 96071.
+Never include credentials.
 
 | Field | Value |
 | --- | --- |
@@ -37,6 +43,7 @@ private reservation in #2675 comment 96024. Never include credentials.
 | `uid` | Numeric service UID |
 | `host` | Single Linux fleet host token for both the bridge setting and its identity |
 | `listen` | Private IPv4 string on the encrypted fleet network, including shared address space |
+| `loopback` | Local IPv4 string for the monitor and reserved console port. Non-loopback addresses are rejected. |
 | `client`, `local`, `monitor` | Three distinct reserved integer ports above 1023 for private NATS, future loopback WebSocket and loopback HTTP. Leave the WebSocket port unused until a console origin is configured. |
 | `memory_mib`, `file_mib` | Integer JetStream ceilings of 4096 and 65536 MiB respectively, reducible to 64 each. Check free resources and allow headroom for v2, builds and logs. |
 
@@ -94,7 +101,10 @@ All paths below are relative to the service home.
   sessions and role grants as the service user. Never grant seats, builds
   or tests the shared parent, bridge state or NATS tree. Start at N=1 and
   stagger author and reviewer after checking aggregate headroom.
-- After interruption rerun the same invocation. Restore missing issued keys
+- After interruption rerun the same invocation. The private `generation`
+  file records the old and pending server names through restart. Only
+  remaining storage and memory capacity are charged on reapply.
+  Restore missing issued keys
   from private backup. Investigate collisions without deleting the store.
   To back out, run `systemctl --user disable --now hgl-v3-nats.service` in
   the same service user manager. Keep its files.
@@ -125,6 +135,7 @@ system units, paired handover, proxy, launchd and v2 rights. The kit owns
 credential format, grants and provisioning. No v2 crate dependency.
 
 ```sh
+sh lock.sh
 sh -n install.sh
 cargo fmt --check
 cargo clippy --locked --all-targets --features integration -- -D warnings
@@ -132,5 +143,7 @@ cargo test --locked
 cargo test --locked --features integration
 ```
 
-Integration uses scratch directories, stub SSH, curl and a local
-`nats-server` on ephemeral ports. No live SSH, sudo or systemd changes.
+Integration uses scratch directories, stub SSH and user manager, curl and
+a local `nats-server` on ephemeral ports. It restarts after an interrupted
+config change and checks data, keys and layout drift. No live SSH, sudo or
+systemd changes.

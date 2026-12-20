@@ -1,5 +1,6 @@
 mod hub;
 mod linux;
+mod managed;
 mod plan;
 
 use anyhow::{Context, Result, ensure};
@@ -10,7 +11,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     machine: String,
@@ -19,6 +20,7 @@ struct Profile {
     home: PathBuf,
     host: String,
     listen: Ipv4Addr,
+    loopback: Ipv4Addr,
     client: u16,
     local: u16,
     monitor: u16,
@@ -27,6 +29,9 @@ struct Profile {
 }
 
 impl Profile {
+    fn monitor_addr(&self) -> std::net::SocketAddrV4 {
+        std::net::SocketAddrV4::new(self.loopback, self.monitor)
+    }
     fn memory_bytes(&self) -> u64 {
         u64::from(self.memory_mib) << 20
     }
@@ -65,6 +70,7 @@ impl Profile {
             self.listen.is_private() || (a == 100 && (64..128).contains(&b)),
             "private client address required"
         );
+        ensure!(self.loopback.is_loopback(), "loopback address required");
         let mut ports = self.ports();
         ports.sort();
         ensure!(
