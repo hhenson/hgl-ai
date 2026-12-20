@@ -67,6 +67,10 @@ the same record lock or a takeover. A successor that claims the seat before
 authorization can admit closure and remove the draft. On replay, the holder
 checks the retained envelope and body. For a missing event, the sender checks
 durable authorization before publishing, using the replay mailbox after a move.
+The sender serializes first publication with replay of the same ID. If replay
+reaches publication first, it stops the original send from publishing on a
+stale seat snapshot. A relay retry that finds its draft removed confirms the
+retained event before returning its ID.
 Admission defers matching closure until replay confirms publication or a
 definite denial with no retained event. Retired seats finish their events
 before release without taking new notes.

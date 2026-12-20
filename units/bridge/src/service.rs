@@ -65,6 +65,7 @@ pub(super) async fn start(
     let bus = Bus {
         hub: hub.clone(),
         contracts: Arc::new(Mutex::new(contracts)),
+        first_sends: Default::default(),
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
@@ -391,6 +392,7 @@ mod tests {
         let bus = Bus {
             hub: hub.clone(),
             contracts: Arc::new(Mutex::new(p.contracts)),
+            first_sends: Default::default(),
         };
         let mut bridge = Bridge {
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),

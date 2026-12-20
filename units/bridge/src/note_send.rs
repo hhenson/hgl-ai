@@ -479,6 +479,7 @@ mod relay_tests {
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            first_sends: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -656,6 +657,51 @@ mod relay_tests {
             assert_eq!(saved["asks"].as_array().unwrap().len(), 2);
             assert_eq!(saved["asks"][0], other);
             assert_eq!(hub.stored().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_needs_publication_evidence_after_another_retry_settles() {
+        for published in [false, true] {
+            let (_, mut handler) = relay("designer");
+            let (hub, _) = kit::hub::memory::MemoryHub::scripted();
+            hub.unit("bridge", "bridge", true);
+            handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+            let mut doc = handler.doc.lock().await;
+            doc.value["serving"] = json!("first");
+            let key = doc.name.clone();
+            drop(doc);
+            let message = question();
+            hub.cut(&key, 2); // Interrupt rollback of the first denial.
+            let first = handler.send(&message).await.unwrap_err();
+            let id = &first.downcast_ref::<requests::Unknown>().unwrap().0;
+            drop(handler.bus.record(&handler.doc).await.unwrap());
+
+            let prepare = hub.gate(&format!("get:{key}"));
+            let retry = handler.send(&message);
+            tokio::pin!(retry);
+            tokio::select! {
+                result = &mut retry => panic!("missed prepare: {result:?}"),
+                () = prepare.reached() => {}
+            }
+            if published {
+                hub.grant("bridge", "evt.roles.>");
+                assert_eq!(handler.send(&message).await.unwrap()["id"], *id);
+            } else {
+                assert_eq!(
+                    relay_reply(handler.send(&message).await)["error"],
+                    "command refused for this turn"
+                );
+            }
+            assert!(handler.doc.lock().await.value.get("events").is_none());
+            prepare.open();
+            if published {
+                assert_eq!(retry.await.unwrap()["id"], *id);
+            } else {
+                let error = retry.await.unwrap_err();
+                assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, *id);
+            }
+            assert_eq!(hub.stored().len(), usize::from(published));
         }
     }
 
@@ -892,6 +938,7 @@ mod relay_tests {
         StagingReply,
         AuthorizationReply,
         LiveRead,
+        LiveReadWithClockSkew,
         Rollback,
     }
 
@@ -954,7 +1001,9 @@ mod relay_tests {
                 p.hub.gate(&wrote).open(); // Let staging finish.
                 p.hub.gate(&wrote)
             }
-            TakeoverAt::LiveRead => p.hub.gate(&format!("get:{key}")),
+            TakeoverAt::LiveRead | TakeoverAt::LiveReadWithClockSkew => {
+                p.hub.gate(&format!("get:{key}"))
+            }
             TakeoverAt::Rollback => {
                 let put = format!("put:{key}");
                 p.hub.gate(&put).open(); // Staging.
@@ -990,6 +1039,7 @@ mod relay_tests {
         let successor = Bus {
             hub: p.connect("bridge.second"),
             contracts: bus.contracts.clone(),
+            first_sends: Default::default(),
         };
         let mut cfg = handler.cfg.clone();
         cfg.binding["host"] = json!(opts.host);
@@ -1043,6 +1093,15 @@ mod relay_tests {
         assert_eq!(closed.value["asks"], json!([]));
         assert!(closed.value.get("events").is_none());
 
+        if matches!(at, TakeoverAt::LiveReadWithClockSkew) {
+            // The successor reached lease expiry. Resume the old sender at
+            // the reading of a clock one second behind the successor's.
+            p.clock.advance(chrono::Duration::seconds(-1));
+            assert_eq!(
+                bus.hub.clock().now() - committed.created,
+                activity::GAP - chrono::Duration::seconds(1)
+            );
+        }
         reply.open();
         let error = send.await.unwrap_err();
         assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
@@ -1074,6 +1133,11 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_delayed_live_read_cannot_republish_a_recovered_event() {
         takeover_during_first_send(TakeoverAt::LiveRead).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sender_with_a_slow_clock_cannot_republish_a_recovered_event() {
+        takeover_during_first_send(TakeoverAt::LiveReadWithClockSkew).await;
     }
 
     #[tokio::test(start_paused = true)]

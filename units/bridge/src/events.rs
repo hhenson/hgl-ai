@@ -11,6 +11,53 @@ const CAS_HEADER_BYTES: usize = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequenc
     + u64::MAX.ilog10() as usize
     + 1;
 
+// A moved seat still publishes from the original bridge. If replay gets there
+// first, it revokes the original call's permission to publish. If the first
+// call is publishing, replay waits for its attempt before checking retention.
+#[derive(Default)]
+pub(super) struct FirstSends(Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<bool>>>>);
+
+struct FirstSend<'a> {
+    sends: &'a FirstSends,
+    id: &'a str,
+    replay_started: Arc<tokio::sync::Mutex<bool>>,
+}
+
+impl FirstSends {
+    fn start<'a>(&'a self, id: &'a str) -> FirstSend<'a> {
+        let replay_started = Arc::new(tokio::sync::Mutex::new(false));
+        self.0
+            .lock()
+            .unwrap()
+            .insert(id.into(), replay_started.clone());
+        FirstSend {
+            sends: self,
+            id,
+            replay_started,
+        }
+    }
+
+    async fn begin_replay(&self, id: &str) {
+        let first = self.0.lock().unwrap().get(id).cloned();
+        if let Some(first) = first {
+            *first.lock().await = true;
+        }
+    }
+}
+
+impl Drop for FirstSend<'_> {
+    fn drop(&mut self) {
+        self.sends.0.lock().unwrap().remove(self.id);
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Replay {
+    Published,
+    Refused,
+    Retired,
+}
+
 #[derive(serde::Serialize, Deserialize, PartialEq)]
 pub(super) struct Event {
     pub id: String,
@@ -88,11 +135,21 @@ impl Event {
         for old in pending(&doc.value)? {
             if old.operation() == operation {
                 drop(doc);
-                let refused = old
+                match old
                     .replay(bus, record, seat)
                     .await
-                    .map_err(|_| old.unknown())?;
-                ensure!(!refused, "event publication refused");
+                    .map_err(|_| old.unknown())?
+                {
+                    Replay::Published => {}
+                    Replay::Refused => anyhow::bail!("event publication refused"),
+                    Replay::Retired => {
+                        // Closure or rollback may remove the draft without any
+                        // publication. Only acknowledge a confirmed event.
+                        if !old.visible(bus, seat).await.map_err(|_| old.unknown())? {
+                            return Err(old.unknown().into());
+                        }
+                    }
+                }
                 return Ok(json!({"id":old.id}));
             }
             if old.about.ask == self.about.ask {
@@ -149,6 +206,7 @@ impl Event {
             serde_json::to_vec(&next)?.len() <= MAX_DOC_BYTES - CAS_HEADER_BYTES,
             "seat document too large to authorize an event"
         );
+        let first = bus.first_sends.start(&self.id);
         if let Err(e) = doc.save(bus, next).await {
             if matches!(
                 e.downcast_ref::<kit::HubError>(),
@@ -165,9 +223,8 @@ impl Event {
         if !matches!(self.authorize(bus, &mut doc).await, Ok(true)) {
             return Err(self.unknown().into());
         }
-        // A replay of this fresh ID needs either this lock or a takeover
-        // that advances the revision. Check the fence as the last hub read
-        // before publishing, including expiry if the read reply was delayed.
+        // A successor needs a new revision before it can replay under this
+        // sender's identity or retire an unauthorized draft.
         let live = bus
             .hub
             .doc_get(&doc.name)
@@ -179,7 +236,13 @@ impl Event {
         }) {
             return Err(self.unknown().into());
         }
-        let denied = match bus.hub.publish(draft).await {
+        let replay_started = first.replay_started.lock().await;
+        if *replay_started {
+            return Err(self.unknown().into());
+        }
+        let result = bus.hub.publish(draft).await;
+        drop(replay_started);
+        let denied = match result {
             Ok(receipt) if !receipt.duplicate => None,
             Err(e @ kit::HubError::Denied { .. }) => Some(e),
             // Invalid can describe a malformed acknowledgement as well.
@@ -318,12 +381,15 @@ impl Event {
             .flatten()
             .find(|e| e["id"] == id && e["sender"] == bus.hub.identity())
             .context("event no longer pending")?;
+        if !prepare {
+            ensure!(row["publishing"] == true, "event not authorized");
+            bus.first_sends.begin_replay(id).await;
+        }
         ensure!(
             until.is_none_or(|t| bus.hub.clock().now() < t),
             "replay expired"
         );
         if !prepare {
-            ensure!(row["publishing"] == true, "event not authorized");
             let event: Self = serde_json::from_value(row.clone())?;
             return event.publish_once(bus, seat).await;
         }
@@ -350,14 +416,13 @@ impl Event {
         }
     }
 
-    // A true result means that refusal is durable and the ask can be retried.
-    pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<bool> {
+    pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<Replay> {
         // Admission can resolve the ask before the replay task starts.
         if !bus.record(record).await?.value["events"]
             .as_array()
             .is_some_and(|events| events.iter().any(|event| event["id"] == self.id))
         {
-            return Ok(false);
+            return Ok(Replay::Retired);
         }
         let refused = if self.visible(bus, seat).await? {
             false
@@ -368,7 +433,7 @@ impl Event {
                 // also fences a lost rollback acknowledgement or a lost lease.
                 let mut doc = bus.record(record).await?;
                 if !self.authorize(bus, &mut doc).await? {
-                    return Ok(false);
+                    return Ok(Replay::Retired);
                 }
             }
             let denied = self.contact(bus, seat, false).await?;
@@ -378,6 +443,10 @@ impl Event {
         };
         let mut doc = bus.record(record).await?;
         self.settle(bus, &mut doc, refused).await?;
-        Ok(refused)
+        Ok(if refused {
+            Replay::Refused
+        } else {
+            Replay::Published
+        })
     }
 }
