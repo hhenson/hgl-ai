@@ -109,6 +109,9 @@ impl Deploy {
                 );
                 return Ok(());
             }
+            // A delayed confirmation of an order we already issued must
+            // never be interpreted as a fresh request to roll the unit.
+            ensure!(!plan.seen.contains(&m.env.id), "inactive signed order");
             roll.signed = Some(signed);
         } else {
             ensure!(
@@ -131,7 +134,9 @@ impl Deploy {
         if m.env.kind == "evt.scheduler.tick" {
             let nightly = m.body["schedule"] == "rehearsal";
             if let Err(e) = self.round(h, &mut p, nightly).await {
-                if let Some(r) = e.downcast_ref::<Replaced>() {
+                if let Some(r) = e.downcast_ref::<Replaced>()
+                    && !p.retried.contains_key(&r.id)
+                {
                     p.retries.insert(r.id.clone(), r.kind.clone());
                 }
                 p.blocked = Some(e.to_string());
@@ -146,6 +151,7 @@ impl Deploy {
             hub: h,
             schemas: &self.schemas,
             repo: &self.options.repo,
+            manifests: &self.options.manifests,
         };
         p.last_round = stamp(h);
         let mut hosts = Map::new();
@@ -191,6 +197,12 @@ impl Deploy {
             if r.completed.as_deref() != Some(f.id()) {
                 return Ok(());
             }
+            p.seen.insert(f.id().into());
+            if let Some(id) = &f.request
+                && p.asks.get(id).is_some_and(|r| r.signed.is_some())
+            {
+                p.asks.remove(id);
+            }
             if r.build != op.build {
                 if let Some(id) = &f.request {
                     p.asks.remove(id);
@@ -206,9 +218,13 @@ impl Deploy {
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest((&p.tick, &id, &unit)));
             let reply = ask(h, draft).await?;
+            let new = reply["id"]
+                .as_str()
+                .filter(|s| build_id(s))
+                .context("missing retry id")?;
+            p.retried.insert(id.clone(), new.into());
             if let Some(r) = &mut p.release.rehearsal
                 && r.run == id
-                && let Some(new) = reply["id"].as_str().filter(|s| build_id(s))
             {
                 r.run = new.into();
             }
@@ -222,6 +238,10 @@ impl Deploy {
             .or_else(|| p.asks.iter().next())
             .map(|(id, r)| (id.clone(), r.clone()));
         let forced = request.as_ref().is_some_and(|(_, r)| r.force.is_some());
+        let signed_target = request
+            .as_ref()
+            .and_then(|(_, r)| r.signed.as_ref())
+            .map(|s| &s.order.operation);
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if !forced {
             if let Some((id, r)) = &request {
@@ -232,23 +252,40 @@ impl Deploy {
                     "waiting for landing {}",
                     r.version
                 );
-                if hosts.values().any(|host| {
-                    host.units.get(&r.unit).is_some_and(|rec| {
-                        r.prior.as_ref().is_some_and(|prior| {
-                            rec.installed.as_ref() != Some(prior)
-                                && rec.installed.as_ref() != Some(&r.version)
+                if let Some(op) = signed_target {
+                    let host = hosts
+                        .get(&op.host)
+                        .filter(|host| host.units.contains_key(&op.unit))
+                        .context("unknown signed host or unit")?;
+                    let (_, artifact) =
+                        p.artifact(&op.unit, &op.version, &host.platform, Some(&op.build))?;
+                    ensure!(
+                        artifact.without.is_empty(),
+                        "marked build requires override"
+                    );
+                }
+                if hosts
+                    .iter()
+                    .filter(|(name, _)| signed_target.is_none_or(|op| op.host == **name))
+                    .any(|(_, host)| {
+                        host.units.get(&r.unit).is_some_and(|rec| {
+                            r.prior.as_ref().is_some_and(|prior| {
+                                rec.installed.as_ref() != Some(prior)
+                                    && (rec.installed.as_ref() != Some(&r.version)
+                                        || signed_target.is_some_and(|op| rec.build != op.build))
+                            })
                         })
                     })
-                }) {
+                {
                     p.asks.remove(id);
                     bail!("wrong prior version");
                 }
-                if p.wanted.get(&r.unit) != Some(&r.version) {
+                if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
                     p.release.rehearsal = None;
                 }
             }
-            let candidate = p.candidate()?;
+            let candidate = p.candidate(signed_target)?;
             for unit in hosts.values().flat_map(|host| host.units.keys()) {
                 ensure!(
                     candidate.units.contains_key(unit),
@@ -286,7 +323,9 @@ impl Deploy {
         }
         let mut stalled = None;
         let mut targets = p.wanted.clone();
-        if forced && let Some((_, r)) = &request {
+        if (forced || signed_target.is_some())
+            && let Some((_, r)) = &request
+        {
             targets = Map::from([(r.unit.clone(), r.version.clone())]);
         }
         // Finish a partially rolled unit before considering its successors.
@@ -310,7 +349,9 @@ impl Deploy {
                 if signed.is_some_and(|s| s.order.operation.host != *name) {
                     continue;
                 }
-                let explicit = roll.and_then(|r| r.builds.get(&host.platform));
+                let explicit = signed
+                    .map(|s| &s.order.operation.build)
+                    .or_else(|| roll.and_then(|r| r.builds.get(&host.platform)));
                 let (build, a) = p.artifact(&unit, &version, &host.platform, explicit)?;
                 if r.build == build && r.installed.as_ref() == Some(&version) {
                     continue;
@@ -325,7 +366,7 @@ impl Deploy {
                 };
                 if !forced
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| self.compatible(&op, &hosts))
+                        .and_then(|_| self.compatible(&op, &hosts, &p.release))
                 {
                     if hosts.values().any(|other| {
                         other
@@ -342,7 +383,7 @@ impl Deploy {
                     r.state == State::Idle && host.blocked.is_none(),
                     "host {name} not idle"
                 );
-                proof.build(&op, &host.platform, &a.without).await?;
+                proof.build(p, &op, &host.platform, &a.without).await?;
                 let signed = if let Some(s) = signed {
                     ensure!(s.order.operation == op, "signed target changed");
                     s.clone()
@@ -395,13 +436,39 @@ impl Deploy {
         Ok(manifest)
     }
 
-    fn compatible(&self, op: &Operation, hosts: &Map<String, Host>) -> Result<()> {
+    fn compatible(
+        &self,
+        op: &Operation,
+        hosts: &Map<String, Host>,
+        release: &Release,
+    ) -> Result<()> {
         let new = self.manifest(&op.unit, &op.version)?;
         let old = self.manifest(&op.unit, &op.prior)?;
         ensure!(
             new.platforms.contains(&hosts[&op.host].platform),
             "unsupported platform"
         );
+        // Names such as note.assign and cmd.seat.run do not encode
+        // ownership. Every instance of a required provider must be ready.
+        let mut providers = Map::new();
+        for (name, entry) in &release.units {
+            if *name == op.unit {
+                continue;
+            }
+            let target = self.manifest(name, &entry.version)?;
+            let needs: Vec<_> = new
+                .consumes
+                .iter()
+                .filter(|c| !new.provides.contains(c) && target.provides.contains(c))
+                .collect();
+            if !needs.is_empty() {
+                ensure!(
+                    hosts.values().any(|h| h.units.contains_key(name)),
+                    "missing provider {name}"
+                );
+                providers.insert(name, needs);
+            }
+        }
         for host in hosts.values() {
             for (name, r) in &host.units {
                 if *name == op.unit {
@@ -413,10 +480,11 @@ impl Deploy {
                         .as_deref()
                         .context("unknown installed version")?,
                 )?;
-                for c in &new.consumes {
-                    if c.split('.').nth(1) == Some(name) && !installed.provides.contains(c) {
-                        bail!("{name} does not yet provide {c}");
-                    }
+                for c in providers.get(name).into_iter().flatten() {
+                    ensure!(
+                        installed.provides.contains(c),
+                        "{name} does not yet provide {c}"
+                    );
                 }
                 for other in std::iter::once(installed).chain(
                     r.prior
@@ -549,11 +617,13 @@ impl Unit for Deploy {
                 hub: h,
                 schemas: &self.schemas,
                 repo: &self.options.repo,
+                manifests: &self.options.manifests,
             };
             for platform in platforms {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof
                     .build(
+                        &p,
                         &Operation {
                             unit: unit.into(),
                             version: version.into(),
@@ -566,7 +636,7 @@ impl Unit for Deploy {
                     )
                     .await?;
                 selected.insert(platform.clone(), id.to_owned());
-                skipped.push(format!("release tests of {id}"));
+                skipped.push(format!("release tests of {id} on {platform}"));
                 skipped.extend(a.without.iter().map(|step| format!("{id} without {step}")));
             }
             self.queue(
@@ -607,7 +677,7 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
                 let d=h.doc_get(&key).await?.context("missing report")?;
                 let r=&d.value["units"][unit];
                 if !r.is_null(){
-                    let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"]});
+                    let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"].as_str().context("unknown installed version")?});
                     ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback");
                     pair=Some(body);
                 }

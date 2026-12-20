@@ -234,17 +234,24 @@ mod tests {
         let gate = Quiesce::default();
         let done = RefCell::new(Vec::new());
         let stop = tokio::sync::Notify::new();
+        let stopping = tokio::sync::Notify::new();
         let work = async {
             for n in 0..10 {
                 let _unit = gate.unit().await;
                 if n == 1 {
                     stop.notify_one();
-                    tokio::task::yield_now().await;
+                    stopping.notified().await;
                 }
                 done.borrow_mut().push(n);
             }
         };
-        assert_eq!(until_stopped(&gate, work, stop.notified()).await, None);
+        let shutdown = async {
+            stop.notified().await;
+            // until_stopped queues its writer in this same poll. Work can
+            // finish the second unit only once shutdown has observed it.
+            stopping.notify_one();
+        };
+        assert_eq!(until_stopped(&gate, work, shutdown).await, None);
         assert_eq!(*done.borrow(), vec![0, 1]);
         // Work that ends on its own is returned.
         assert_eq!(

@@ -11,7 +11,9 @@ Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
 The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
 `hub`, `credential` and `keys.install` (public NKeys). The service also needs
 a separate signing credential at `signer` and the manifest archive at
-`manifests/<commit>/<unit>/unit.toml`. Agents need no signing seed.
+`manifests/<commit>/<unit>/unit.toml`. Both service and agents use the
+archived `manifests/<commit>/release/release.toml` to check package inputs
+against the versions at that landing. Agents need no signing seed.
 
 The service stores the current set, proof references, pending requests and
 one signed order in `doc.deploy.set`. It rereads the underlying work before

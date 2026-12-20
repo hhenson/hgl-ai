@@ -95,6 +95,9 @@ impl Fleet {
             .unwrap();
     }
     async fn seed(&self) {
+        self.seed_with_package(None).await;
+    }
+    async fn seed_with_package(&self, packed: Option<Value>) {
         let mut host = Host {
             running_version: "1".into(),
             started_at: BOOT.into(),
@@ -110,8 +113,23 @@ impl Fleet {
         let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-override");
         landed["body"]["merge"]["resulting_main"] = json!(MAIN);
         landed["body"]["merge"]["merge_commit"] = json!(MAIN);
-        for (i, name) in ["builder", "deploy"].iter().enumerate() {
-            landed["body"]["units"][i]["unit"] = json!(name);
+        let mut units = vec![
+            ("builder", BUILD, RUN),
+            ("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"),
+        ];
+        if packed.is_some() {
+            units.push((
+                "release",
+                "20261218-161020-123456",
+                "20261218-172235-123456",
+            ));
+        }
+        landed["body"]["units"] = json!([]);
+        for (name, _, _) in &units {
+            landed["body"]["units"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"unit":name,"platforms":["linux-x86_64"]}));
             let mut r = Record {
                 build: BASE.into(),
                 ..Default::default()
@@ -142,10 +160,7 @@ impl Fleet {
             )
             .await
             .unwrap();
-        for (unit, build, run) in [
-            ("builder", BUILD, RUN),
-            ("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"),
-        ] {
+        for (unit, build, run) in units {
             let mut b =
                 example("builder/evt.builder.built.v1.examples/ok/gate-pass-retried")["body"]
                     .clone();
@@ -155,6 +170,14 @@ impl Fleet {
             b["version"] = json!(MAIN);
             b["base_sha"] = json!(MAIN);
             b["id"] = json!(build);
+            if unit == "release" {
+                b["packed"] = packed.clone().unwrap();
+                let mut list =
+                    example("release/file.release.release.v1.examples/ok/with-the-lists");
+                list["release"][0]["platform"][0]["units"] = json!(["builder", "release"]);
+                let path = self.dir.path().join(MAIN).join("release/release.toml");
+                std::fs::write(path, toml::to_string(&list).unwrap()).unwrap();
+            }
             let mut doc = b.clone();
             doc["asked"] = example(
                 "builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed",
@@ -235,11 +258,15 @@ impl Fleet {
             self.answer("tester", "req.tester.run", Value::Null)
         );
         assert!(p.flight.is_none());
+        self.pass_rehearsal(&m, m.body["id"].as_str().unwrap())
+            .await;
+    }
+
+    async fn pass_rehearsal(&self, m: &Message, id: &str) {
         let mut v =
             example("tester/evt.tester.verdict.v1.examples/ok/rehearsal-fail")["body"].clone();
-        for key in ["id", "set"] {
-            v[key] = m.body[key].clone();
-        }
+        v["id"] = json!(id);
+        v["set"] = m.body["set"].clone();
         v["word"] = json!("pass");
         v["status"] = json!("pass");
         v["steps"][0]["status"] = json!("pass");
@@ -425,6 +452,9 @@ impl Helper for Fake {
 }
 
 async fn memory() -> (Fleet, hgl_ai_kit::Running) {
+    signed_memory(&Credential::generate("signer").unwrap()).await
+}
+async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     let (hub, _) = MemoryHub::scripted();
     for subject in [
         "req.deploy.roll",
@@ -437,7 +467,6 @@ async fn memory() -> (Fleet, hgl_ai_kit::Running) {
         hub.only(subject, &["deploy"]);
     }
     hub.only("req.deploy.override", &["operator"]);
-    let key = Credential::generate("signer").unwrap();
     let f = Fleet::new(
         IDS.iter()
             .chain(["operator"].iter())
@@ -811,7 +840,10 @@ async fn gate_work_replaced_under_a_restated_build() {
         f.tick(),
         f.answer("builder", "req.builder.again", json!({"id":BUILD}))
     );
-    assert_eq!(m.body["id"], maker);
+    assert_eq!(m.body["id"], BUILD);
+    let p = f.tick().await;
+    assert!(p.retries.is_empty());
+    assert!(p.blocked.unwrap().contains(maker));
     running.stop().await.unwrap();
 }
 
@@ -934,15 +966,21 @@ async fn restart_reports_a_bridge_that_did_not_stop() {
     let (f, running) = memory().await;
     f.seed().await;
     let h = f.hub("deploy");
+    let rules = f.hub("rules");
+    let rev = rules.doc_get(RULES).await.unwrap().unwrap().revision;
+    rules
+        .doc_update(RULES, json!({"dispatch_hold":{"next":0}}), rev)
+        .await
+        .unwrap();
     let args = ["restart".into(), "demo".into()];
     let (result, ()) = tokio::join!(hgl_ai_deploy::command(h, &args), async {
         let hold = f
             .answer("rules", "req.rules.set", json!({"changed":2}))
             .await;
-        assert_eq!(hold.body["key"], "dispatch_hold.1");
+        assert_eq!(hold.body["key"], "dispatch_hold.0");
         assert!(hold.body["value"]["until"].is_null());
         let mut d = h.doc_get(HOST).await.unwrap().unwrap();
-        d.value["restarts"]["1"] = json!("Refused");
+        d.value["restarts"]["0"] = json!("Refused");
         h.doc_update(HOST, d.value, d.revision).await.unwrap();
     });
     assert!(
@@ -993,4 +1031,314 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
         );
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_of_a_rehearsal_keeps_the_original_request() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let (p, original) = tokio::join!(f.tick(), f.answer("tester", "req.tester.run", Value::Null));
+    let first = p.release.rehearsal.unwrap().run;
+    let mut missing = example("tester/evt.tester.not_run.v1.examples/ok/no-tester")["body"].clone();
+    for key in ["build", "unit", "purpose", "head"] {
+        missing.as_object_mut().unwrap().remove(key);
+    }
+    missing["id"] = json!(first);
+    missing["set"] = original.body["set"].clone();
+    missing["kind"] = json!("rehearsal");
+    f.publish("tester", "not_run", missing).await;
+    let new = "20261218-173100-ccdddd";
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("tester", "req.tester.again", json!({"id":new}))
+    );
+    assert_eq!(retry.body["id"], first);
+    assert_eq!(p.release.rehearsal.unwrap().run, new);
+    assert!(p.flight.is_none());
+    f.pass_rehearsal(&original, new).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_some(), "{:?}", p.blocked);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_of_reused_tests_names_the_artifact_run_and_waits_for_its_answer() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let maker = "20261218-164000-aabbcc";
+    let h = f.hub("tester");
+    let key = format!("doc.tester.run.{RUN}");
+    let mut d = h.doc_get(&key).await.unwrap().unwrap();
+    let mut source = d.value.clone();
+    source["id"] = json!(maker);
+    source["purpose"] = json!("gate");
+    let original = format!("doc.tester.run.{maker}");
+    h.doc_create(&original, source).await.unwrap();
+    replace(h, &original).await;
+    d.value["reused"] = json!({"from":maker,"how":"pass","host":"demo"});
+    f.check("doc.tester.run.v1", &d.value);
+    h.doc_update(&key, d.value, d.revision).await.unwrap();
+    let p = f.tick().await;
+    assert!(
+        p.blocked.as_deref().unwrap().contains(maker),
+        "{:?}",
+        p.blocked
+    );
+    let new = "20261218-181000-010101";
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("tester", "req.tester.again", json!({"id":new}))
+    );
+    assert_eq!(retry.body["id"], RUN);
+    assert!(p.retries.is_empty());
+    assert_eq!(f.tick().await.retried[RUN], new);
+    let mut missing = example("tester/evt.tester.not_run.v1.examples/ok/no-tester")["body"].clone();
+    missing["id"] = json!(new);
+    missing["purpose"] = json!("artifact");
+    missing["build"] = json!(BUILD);
+    f.publish("tester", "not_run", missing).await;
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer(
+            "tester",
+            "req.tester.again",
+            json!({"id":"20261218-181500-101010"})
+        )
+    );
+    assert_eq!(retry.body["id"], new);
+    assert!(p.retries.is_empty());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_order_follows_manifests_and_allows_self_consumption() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    for (name, extra) in [
+        (
+            "builder",
+            "provides = ['evt.deploy.question.v1']\nconsumes = ['evt.deploy.question.v1','note.assign.v1']",
+        ),
+        ("deploy", "provides = ['note.assign.v1']"),
+    ] {
+        let path = f.dir.path().join(MAIN).join(name).join("unit.toml");
+        let orig = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{orig}{extra}\n")).unwrap();
+    }
+    f.rehearse().await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().unit, "builder");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_version_new_build_clears_rollback_and_idle_replay_reports_liveness() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    d.value["units"]["builder"]["rollback"] =
+        json!({"version":MAIN,"build":"20261218-100005-010101","reason":"failed"});
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    f.rehearse().await;
+    let p = f.tick().await;
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    assert!(d.value["units"]["builder"]["rollback"].is_null());
+    d.value["units"]["builder"]["last_round"] = json!("20010101T000000Z");
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    f.apply(&p, &local).await.unwrap();
+    let report = f.report().await;
+    assert_eq!(
+        report["units"]["builder"]["last_round"],
+        report["updated_at"]
+    );
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install", "health"]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rollback_requires_a_known_installed_version() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    d.value["units"]["builder"]["prior"] = json!(OLD);
+    d.value["units"]["builder"]["installed"] = Value::Null;
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    let error = hgl_ai_deploy::command(h, &["deploy".into(), "rollback".into(), "builder".into()])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown installed version"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
+    let (f, running) = memory().await;
+    let input = "20261218-161002-abcdef";
+    let maker = "20261218-161001-aabbcc";
+    f.seed_with_package(Some(
+        json!([{"unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":input}]),
+    ))
+    .await;
+    let builder = f.hub("builder");
+    let mut d = builder
+        .doc_get(&format!("doc.builder.build.{BUILD}"))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    d["id"] = json!(maker);
+    let source = format!("doc.builder.build.{maker}");
+    builder.doc_create(&source, d.clone()).await.unwrap();
+    d["id"] = json!(input);
+    d["reused"] = json!({"from":maker,"host":"demo","how":"pass"});
+    let key = format!("doc.builder.build.{input}");
+    let mut marked = d.clone();
+    marked["without"] = json!("fmt");
+    let rev = builder.doc_create(&key, marked).await.unwrap();
+    let blocked = f.tick().await.blocked.unwrap();
+    assert!(
+        blocked.contains("different work") || blocked.contains("invalid packed"),
+        "{blocked}"
+    );
+    builder.doc_update(&key, d, rev).await.unwrap();
+    f.rehearse().await;
+    replace(builder, &source).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.blocked.unwrap().contains(maker));
+    assert!(p.retries.contains_key("20261218-161020-123456"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn package_requires_the_whole_platform_list() {
+    let (f, running) = memory().await;
+    f.seed_with_package(Some(json!([]))).await;
+    let p = f.tick().await;
+    assert!(
+        p.blocked
+            .as_deref()
+            .unwrap()
+            .contains("missing packed units"),
+        "{:?}",
+        p.blocked
+    );
+    assert!(p.release.rehearsal.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_roll_selects_only_its_host_and_its_proven_build() {
+    use hgl_ai_deploy::proto::{Operation, Order};
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    let hub = f.hub("deploy");
+    let mut other = f.report().await;
+    other["units"]["builder"]["installed"] = json!("3333333333333333333333333333333333333333");
+    hub.doc_create("doc.deploy.host.another", other)
+        .await
+        .unwrap();
+    let mut latest = f
+        .hub("builder")
+        .doc_get(&format!("doc.builder.build.{BUILD}"))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    latest.as_object_mut().unwrap().remove("asked");
+    latest["id"] = json!("20261218-182200-cceeff");
+    f.publish("builder", "built", latest).await;
+
+    let signed = Order {
+        id: "signed-roll".into(),
+        operation: Operation {
+            host: "demo".into(),
+            unit: "builder".into(),
+            prior: OLD.into(),
+            version: MAIN.into(),
+            build: BUILD.into(),
+        },
+    }
+    .sign(&key.keypair())
+    .unwrap();
+    let mut body = json!(signed.order.operation);
+    body["signature"] = json!(signed.signature);
+    body["signer"] = json!(signed.signer);
+    let draft = Draft::new("req.deploy.roll", body).id(&signed.order.id);
+    let answer = hub
+        .request(draft, hub.clock().now() + chrono::Duration::seconds(30))
+        .await
+        .unwrap();
+    let hgl_ai_kit::Answer::Reply(reply) = answer else {
+        panic!()
+    };
+    assert_eq!(
+        Reply::of(&reply.body).unwrap().1.state,
+        hgl_ai_kit::State::Accepted
+    );
+    f.rehearse().await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    assert!(p.seen.contains(&signed.order.id));
+    running.stop().await.unwrap();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
+    let (mem, _) = MemoryHub::scripted();
+    let deploy = Arc::new(mem.connect("deploy"));
+    let rules = mem.connect("rules");
+    let dir = tempfile::tempdir().unwrap();
+    // An invalid path stops at the helper boundary without starting a process.
+    let opts = Options {
+        repo: "hgl-ai".into(),
+        host: "demo".into(),
+        contracts: PathBuf::from("../../contracts"),
+        manifests: PathBuf::new(),
+        keys: Default::default(),
+        hub: String::new(),
+        credential: PathBuf::new(),
+        signer: None,
+        agent: Some(hgl_ai_deploy::local::Config {
+            platform: "linux-x86_64".into(),
+            units: Default::default(),
+            reboot: PathBuf::from("disabled"),
+            lock: dir.path().join("agent.lock"),
+        }),
+    };
+    let mut reports = deploy.doc_watch(HOST).await.unwrap();
+    let (agent, ()) = tokio::join!(hgl_ai_deploy::serve(deploy.clone(), &opts, BOOT), async {
+        let bootstrap = reports.next().await.unwrap().unwrap();
+        assert_eq!(bootstrap.value["boot"], BOOT);
+        assert!(deploy.doc_get(SET).await.unwrap().is_none());
+        rules
+            .doc_create(
+                RULES,
+                json!({"dispatch_hold":{"holds":[{"id":0,"host":"demo","restart":true}]}}),
+            )
+            .await
+            .unwrap();
+    });
+    assert!(
+        agent
+            .unwrap_err()
+            .to_string()
+            .contains("helper must be absolute")
+    );
+    assert_eq!(
+        deploy.doc_get(HOST).await.unwrap().unwrap().value["restarts"]["0"]["Rebooting"],
+        BOOT
+    );
 }

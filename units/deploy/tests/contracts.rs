@@ -125,6 +125,21 @@ async fn every_contract_of_the_service() {
                     matches!(deploy.handle(&ctx, &m).await, Handled::Done)
                 };
                 assert_eq!(accepted, good, "{}", e.file.display());
+                if good && id == "req.deploy.roll.v1" && m.body.get("host").is_some() {
+                    let (mut plan, rev) =
+                        hgl_ai_deploy::Plan::load(ctx.hub.as_ref()).await.unwrap();
+                    plan.asks.clear();
+                    plan.save(ctx.hub.as_ref(), rev).await.unwrap();
+                    assert_eq!(deploy.request(&ctx, &m).await.state, State::Refused);
+                    assert!(
+                        hgl_ai_deploy::Plan::load(ctx.hub.as_ref())
+                            .await
+                            .unwrap()
+                            .0
+                            .asks
+                            .is_empty()
+                    );
+                }
                 if let Some(d) = ctx.hub.doc_get("doc.deploy.set").await.unwrap() {
                     assert!(c.check_value("doc.deploy.set.v1", &d.value).is_empty());
                 }

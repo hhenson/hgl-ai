@@ -30,10 +30,14 @@ pub struct Plan {
     pub release: Release,
     pub landed: Map<String, Map<String, Vec<String>>>,
     pub wanted: Map<String, String>,
+    // Unlike a roll request, only a landing changes the tree a package saw.
+    pub main_versions: Map<String, String>,
+    pub release_inputs: Map<String, Map<String, String>>,
     pub builds: Map<String, Artifact>,
     pub runs: Map<String, String>,
     pub verdicts: Map<String, String>,
     pub retries: Map<String, String>,
+    pub retried: Map<String, String>,
     pub up: Map<String, Map<String, Value>>,
     pub drains: Map<String, Map<u64, Value>>,
     pub asks: Map<String, Roll>,
@@ -151,6 +155,11 @@ impl Plan {
                         serde_json::from_value(row["platforms"].clone()).unwrap(),
                     );
                     self.wanted.insert(unit.into(), head.into());
+                    self.main_versions.insert(unit.into(), head.into());
+                }
+                if self.main_versions.get("release").is_some_and(|v| v == head) {
+                    self.release_inputs
+                        .insert(head.into(), self.main_versions.clone());
                 }
             }
             "evt.builder.built"
@@ -241,16 +250,29 @@ impl Plan {
     }
 
     // Do not publish a partial update of a landing or a set with unequal platforms.
-    pub fn candidate(&self) -> Result<Release> {
+    pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
         let mut candidate = self.release.clone();
-        for (unit, version) in &self.wanted {
+        let mut wanted = self.wanted.clone();
+        if let Some(op) = signed {
+            wanted.insert(op.unit.clone(), op.version.clone());
+        }
+        for (unit, version) in &wanted {
             let mut e = Entry {
                 version: version.clone(),
                 commit: Some(version.clone()),
                 ..Default::default()
             };
             for platform in &self.landed[unit][version] {
-                let (id, _) = self.artifact(unit, version, platform, None)?;
+                let explicit = signed
+                    .filter(|op| {
+                        op.unit == *unit
+                            && self
+                                .builds
+                                .get(&op.build)
+                                .is_some_and(|a| a.platform == *platform)
+                    })
+                    .map(|op| &op.build);
+                let (id, _) = self.artifact(unit, version, platform, explicit)?;
                 let run = self
                     .runs
                     .get(id)
@@ -272,6 +294,7 @@ pub struct Proof<'a> {
     pub hub: &'a dyn Hub,
     pub schemas: &'a Schemas,
     pub repo: &'a str,
+    pub manifests: &'a std::path::Path,
 }
 
 impl Proof<'_> {
@@ -300,14 +323,15 @@ impl Proof<'_> {
             if d.get("replaced").is_some_and(|r| !r.is_null()) {
                 return Err(Replaced {
                     kind: kind.into(),
-                    id: current,
+                    id: id.to_owned(),
+                    current,
                 }
                 .into());
             }
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
             if let Some(initial) = &first {
                 ensure!(
-                    ["unit", "recipe_rev", "without", "full", "kind"]
+                    ["unit", "recipe_rev", "without", "full", "kind", "packed"]
                         .iter()
                         .all(|k| d[*k] == initial[*k])
                         && platform(&d) == platform(initial)
@@ -328,6 +352,7 @@ impl Proof<'_> {
 
     pub async fn build(
         &self,
+        plan: &Plan,
         op: &Operation,
         platform_key: &str,
         without: &[String],
@@ -348,7 +373,79 @@ impl Proof<'_> {
             "wrong artifact {}",
             op.build
         );
+        if op.unit == "release" {
+            self.packed(plan, op, platform_key, &d).await?;
+        }
         Ok(d)
+    }
+
+    async fn packed(&self, plan: &Plan, op: &Operation, key: &str, build: &Value) -> Result<()> {
+        let versions = plan
+            .release_inputs
+            .get(&op.version)
+            .context("unknown package tree")?;
+        ensure!(hgl_ai_kit::hub::is_head(&op.version), "bad release commit");
+        let path = self
+            .manifests
+            .join(&op.version)
+            .join("release/release.toml");
+        let list: toml::Value =
+            toml::from_str(&std::fs::read_to_string(path).context("missing release list")?)?;
+        let list = json!(list);
+        self.schemas.check("file.release.release.v1", &list)?;
+        // The packager itself is not its own input.
+        let mut expected = Set::new();
+        for entry in list["release"].as_array().into_iter().flatten() {
+            for row in entry["platform"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["name"] == key)
+            {
+                for unit in row["units"].as_array().into_iter().flatten() {
+                    if unit != "release" {
+                        expected.insert(string(unit));
+                    }
+                }
+            }
+        }
+        let mut ids = Set::from([op.build.as_str()]);
+        for row in build["packed"]
+            .as_array()
+            .context("missing packed inputs")?
+        {
+            let unit = string(&row["unit"]);
+            let id = string(&row["build"]);
+            let version = versions.get(unit).context("unknown packed unit")?;
+            ensure!(
+                ids.insert(id)
+                    && expected.remove(unit)
+                    && row["version"] == *version
+                    && platform(row) == key
+                    && row["without"].is_null(),
+                "wrong packed input {unit} {id}"
+            );
+            let input = self.work("builder", id).await.map_err(|mut e| {
+                // Only another packaging attempt can choose different inputs.
+                if let Some(r) = e.downcast_mut::<Replaced>() {
+                    r.id.clone_from(&op.build);
+                }
+                e
+            })?;
+            ensure!(
+                input["purpose"] == "artifact"
+                    && input["unit"] == unit
+                    && input["version"] == *version
+                    && input["head"] == *version
+                    && input["base_sha"] == *version
+                    && platform(&input) == key
+                    && input["dirty"] != true
+                    && input["without"].is_null(),
+                "invalid packed build {id}"
+            );
+        }
+        ensure!(expected.is_empty(), "missing packed units {expected:?}");
+        Ok(())
     }
 
     pub async fn check(&self, p: &Plan, rehearsed: bool) -> Result<()> {
@@ -362,7 +459,7 @@ impl Proof<'_> {
                     prior: String::new(),
                     build: id.clone(),
                 };
-                let build = self.build(&op, key, &[]).await?;
+                let build = self.build(p, &op, key, &[]).await?;
                 ensure!(
                     p.builds
                         .get(id)
@@ -393,7 +490,6 @@ impl Proof<'_> {
                     && set["deploy"] == r.deploy_build
                     && d["reused"].is_null()
                     && d["asked"]["request"]["body"]["set"] == set
-                    && d["asked"]["request"]["body"]["id"] == r.run
                     && d["asked"]["request"]["env"]["sender"] == "deploy",
                 "wrong rehearsal {}",
                 r.run
@@ -417,8 +513,9 @@ impl Proof<'_> {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{kind} work {id} replaced")]
+#[error("{kind} work {current} replaced under {id}")]
 pub struct Replaced {
+    pub current: String,
     pub kind: String,
     pub id: String,
 }
@@ -442,5 +539,11 @@ fn verdict_key(d: &Value, word: &Value) -> String {
 }
 
 fn build_key(b: &Value) -> String {
-    digest((&b["recipe_rev"], &b["reused"], &b["steps"], &b["without"]))
+    digest((
+        &b["recipe_rev"],
+        &b["reused"],
+        &b["steps"],
+        &b["without"],
+        &b["packed"],
+    ))
 }

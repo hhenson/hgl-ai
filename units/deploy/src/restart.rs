@@ -14,16 +14,18 @@ pub async fn request(h: &dyn Hub, host: &str) -> Result<Value> {
     ensure!(h.doc_get(&host_key(host)).await?.is_some(), "unknown host");
     let doc = h.doc_get(RULES).await?.context("rules missing")?;
     let holds = &doc.value["dispatch_hold"];
-    let next = holds["holds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v["id"].as_u64())
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .context("hold ids exhausted")?;
-    let id = holds["next"].as_u64().unwrap_or(1).max(next);
+    let id = match holds["next"].as_u64() {
+        Some(next) => next,
+        None => holds["holds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["id"].as_u64())
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("hold ids exhausted")?,
+    };
     let reason = "planned host restart";
     let row =
         json!({"id":id,"host":host,"reason":reason,"by":"deploy","at":stamp(h),"restart":true});
@@ -120,6 +122,8 @@ pub async fn step(
             continue;
         };
         if action == Restart::Done && ids.contains(&id) {
+            // Every successful clear advances the document revision.
+            let rules = h.doc_get(RULES).await?.context("missing rules")?;
             let body = json!({"key":format!("dispatch_hold.{id}"),"value":null,"by":"deploy","reason":"services up after reboot","if_revision":rules.revision.0});
             ask(
                 h,
@@ -203,6 +207,64 @@ impl FleetHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn each_cleared_hold_uses_the_latest_rules_revision() {
+        use futures::StreamExt;
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.only("req.rules.set", &["deploy"]);
+        let rules = hub.connect("rules");
+        let deploy = hub.connect("deploy");
+        let mut host = Host {
+            boot: B.into(),
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        for id in [0, 1] {
+            rows.push(json!({"host":"demo","restart":true,"id":id}));
+            host.restarts.insert(id, Restart::Rebooting(A.into()));
+        }
+        let mut rev = rules
+            .doc_create(RULES, json!({"dispatch_hold":{"holds":rows}}))
+            .await
+            .unwrap();
+        let opts = Options {
+            repo: String::new(),
+            host: "demo".into(),
+            contracts: PathBuf::new(),
+            manifests: PathBuf::new(),
+            keys: Default::default(),
+            hub: String::new(),
+            credential: PathBuf::new(),
+            signer: None,
+            agent: None,
+        };
+        let mut stream = rules.requests("rules").await.unwrap();
+        let plan = Plan::default();
+        let (result, ()) = tokio::join!(step(&deploy, &mut host, &plan, &opts), async {
+            for id in [0, 1] {
+                let delivery = stream.next().await.unwrap().unwrap();
+                let msg = delivery.message.as_ref().unwrap();
+                assert_eq!(msg.body["if_revision"], rev.0);
+                assert_eq!(msg.body["key"], format!("dispatch_hold.{id}"));
+                rows.remove(0);
+                rev = rules
+                    .doc_update(RULES, json!({"dispatch_hold":{"holds":rows}}), rev)
+                    .await
+                    .unwrap();
+                rules
+                    .answer(
+                        msg,
+                        Reply::value(json!({"changed":rev.0})).body(&msg.env.id),
+                    )
+                    .await
+                    .unwrap();
+                delivery.ack().await.unwrap();
+            }
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(host.restarts.values().all(|r| *r == Restart::Done));
+    }
+
     const A: &str = "20261218T000000Z";
     const B: &str = "20261218T010000Z";
 

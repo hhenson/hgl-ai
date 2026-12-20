@@ -71,15 +71,25 @@ impl<'h> Store<'h> {
                 hub,
                 schemas,
                 repo: &options.repo,
+                manifests: &options.manifests,
             },
         };
+        let revision = d.store.revision;
         let result = d.recover(&options.keys).await;
         let record = d.record;
         self.host.units.insert(unit.clone(), record);
-        result
+        result?;
+        // Even an already completed or still reserved order is a live round.
+        if self.revision == revision {
+            self.save().await?;
+        }
+        Ok(())
     }
     async fn save(&mut self) -> Result<()> {
         self.host.updated_at = stamp(self.hub);
+        for record in self.host.units.values_mut() {
+            record.last_round.clone_from(&self.host.updated_at);
+        }
         self.host.active = self
             .host
             .units
@@ -153,16 +163,15 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
+    let mut rules = h.doc_watch(RULES).await?;
     let mut watch = upgrade::watch_binary();
     loop {
         tokio::select! {
             _=upgrade::fired(&mut watch)=>return Ok(()),
             next=feed.next()=>{next.context("set watch ended")??;}
+            next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
-        for r in store.host.units.values_mut() {
-            r.last_round = stamp(h.as_ref());
-        }
         if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
             let unit = &f.op().unit;
             let local = cfg.units.get(unit).context("unknown unit")?;
@@ -262,9 +271,15 @@ impl Deployer<'_, '_> {
                 .await?
                 .value;
             service::allowed(op, &self.record, &rules, &stamp(self.proof.hub))?;
-            ensure!(p.candidate()? == p.release, "release set changed");
+            let signed = f
+                .request
+                .as_ref()
+                .and_then(|id| p.asks.get(id))
+                .and_then(|r| r.signed.as_ref())
+                .map(|s| &s.order.operation);
+            ensure!(p.candidate(signed)? == p.release, "release set changed");
             ensure!(
-                p.wanted.get(&op.unit) == Some(&op.version)
+                (signed == Some(op) || p.wanted.get(&op.unit) == Some(&op.version))
                     && p.release
                         .units
                         .get(&op.unit)
@@ -275,7 +290,7 @@ impl Deployer<'_, '_> {
             );
             self.proof.check(&p, true).await?;
         }
-        self.proof.build(op, &f.platform, &f.without).await
+        self.proof.build(&p, op, &f.platform, &f.without).await
     }
 
     async fn recover(&mut self, keys: &proto::HostKeys) -> Result<()> {
@@ -604,7 +619,7 @@ impl Deployer<'_, '_> {
                 .record
                 .rollback
                 .as_ref()
-                .is_some_and(|r| r["version"] != op.version)
+                .is_some_and(|r| r["version"] != op.version || r["build"] != op.build)
             {
                 self.record.rollback = None;
             }
