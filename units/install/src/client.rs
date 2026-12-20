@@ -1,5 +1,6 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
+mod launch;
 use crate::{
     files,
     managed::Managed,
@@ -30,10 +31,21 @@ pub struct Stage {
     endpoint: String,
     program: BTreeMap<String, Program>,
     landing: Option<Policy>,
+    tree: Option<Tree>,
+    #[serde(default)]
+    skills: BTreeMap<String, Policy>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tree {
+    clone_url: String,
+    branch_prefix: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Program {
+    #[serde(default)]
+    settings: toml::Table,
     manifest: PathBuf,
     path: PathBuf,
     sha256: String,
@@ -54,6 +66,26 @@ pub struct Settings {
     pub landing: Option<Policy>,
     #[serde(default)]
     pub logins: BTreeMap<String, Login>,
+    files: BTreeMap<String, launch::Pin>,
+}
+
+impl Settings {
+    pub fn skill_paths(&self, home: &Path) -> Vec<String> {
+        self.files
+            .keys()
+            .filter(|k| k.starts_with(".local/bin/v3/skills/"))
+            .map(|k| home.join(k).display().to_string())
+            .collect()
+    }
+
+    pub(crate) fn bootstrap(host: &str, user: &str, endpoint: &str) -> Self {
+        Self {
+            host: host.into(),
+            user: user.into(),
+            endpoint: endpoint.into(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -145,42 +177,64 @@ fn service_path(exe: &Path) -> String {
     parts.join(":")
 }
 
+fn host_digest(text: Option<&str>) -> String {
+    text.map(|s| digest(s.as_bytes()))
+        .unwrap_or_else(|| "absent".into())
+}
+
+// Accept either side of an interrupted host file rename. Before the first
+// stage the Linux host file must be exactly the reviewed bootstrap stub.
+pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&str>) -> Result<()> {
+    let journal = managed.read(&base.join(".host-generation"))?;
+    let current = host_digest(text);
+    if let Some(record) = &journal {
+        ensure!(
+            record.lines().count() <= 2 && record.lines().any(|v| v == current),
+            "unexplained host file drift"
+        );
+    }
+    let Some(text) = text else { return Ok(()) };
+    let tables: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid host file"))?;
+    if let Some(meta) = tables.get("install") {
+        ensure!(journal.is_some(), "missing host generation");
+        let settings: Settings = meta
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid install record"))?;
+        launch::verify(managed, home, &settings)?;
+    } else {
+        let host = tables
+            .get("bridge")
+            .and_then(|v| v.get("host"))
+            .and_then(|v| v.as_str())
+            .context("missing bootstrap identity")?;
+        ensure!(
+            text == crate::plan::stub(base, host),
+            "unrecognized bootstrap settings"
+        );
+    }
+    Ok(())
+}
+
 impl Host {
-    fn stage_command(&self, unit: &str, manifest: &str, bytes: &[u8]) -> Result<()> {
-        let mut root = self.base.clone();
-        for component in ["units", unit, "bin"] {
-            root.push(component);
-            files::directory(&root, true)?;
-            self.managed.destination(&root)?;
-        }
-        let path = root.join(format!("hgl-ai-{unit}"));
-        match path.symlink_metadata() {
-            Ok(_) => ensure!(image(&path, true)? == bytes, "command collision"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => put_file(
-                &self.managed.destination(&root)?,
-                path.file_name().unwrap().to_str().unwrap(),
-                bytes,
-            )?,
-            Err(e) => return Err(e.into()),
-        }
-        let meta = root.parent().unwrap().join("unit.toml");
-        if let Some(old) = self.managed.read(&meta)? {
-            ensure!(old == manifest, "manifest collision");
-        } else {
-            self.managed.write(&meta, manifest, None)?;
-        }
-        Ok(())
+    pub fn commands(&self) -> PathBuf {
+        self.home.join(".local/bin/v3")
     }
 
     pub fn open() -> Result<Self> {
         let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+        Self::open_at(home, cfg!(target_os = "macos"))
+    }
+
+    pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
         ensure!(
             home.is_absolute() && home.canonicalize()? == home,
             "expected canonical service home"
         );
         let uid = unsafe { libc::geteuid() };
         let managed = Managed::new(&home, uid);
-        let base = if cfg!(target_os = "macos") {
+        let base = if mac {
             home.clone()
         } else {
             home.join(".local/share/hgl-v3")
@@ -188,7 +242,7 @@ impl Host {
         let root = managed.dir(&base)?;
         files::child_dir(&root, "bin", false)?;
         files::child_dir(&root, "logins", false)?;
-        let (lock, file) = if cfg!(target_os = "macos") {
+        let (lock, file) = if mac {
             files::directory(&home, false)?;
             files::child_dir(&root, "queue-bridge", false)?;
             (root, home.join("host.toml"))
@@ -201,6 +255,7 @@ impl Host {
         };
         lock.try_lock().context("installation in progress")?;
         let previous = managed.read(&file)?;
+        verify_host(&managed, &base, &home, previous.as_deref())?;
         let tables = toml::from_str(previous.as_deref().unwrap_or_default())
             .map_err(|_| anyhow::anyhow!("invalid host file"))?;
         Ok(Self {
@@ -230,13 +285,32 @@ impl Host {
     }
 
     pub fn save(&mut self, settings: &Settings) -> Result<()> {
+        // Kit readers see only their own table. Rebuild the bridge view on
+        // every save, including logins installed before bridge staging.
+        let bridge = self
+            .tables
+            .entry("bridge".to_owned())
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+            .context("invalid bridge settings")?;
+        bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
         self.tables
             .insert("install".into(), toml::Value::try_from(settings)?);
         let text = toml::to_string(&self.tables)?;
+        let journal = self.base.join(".host-generation");
+        let before = self.managed.read(&journal)?;
         if Some(&text) != self.previous.as_ref() {
+            let current = host_digest(self.previous.as_deref());
+            let next = host_digest(Some(&text));
+            let intent = format!("{current}\n{next}");
+            self.managed.write(&journal, &intent, before.as_deref())?;
             self.managed
                 .write(&self.file, &text, self.previous.as_deref())?;
+            self.managed.write(&journal, &next, Some(&intent))?;
             self.previous = Some(text);
+        } else if before.as_ref().is_some_and(|v| v.contains('\n')) {
+            self.managed
+                .write(&journal, &host_digest(Some(&text)), before.as_deref())?;
         }
         Ok(())
     }
@@ -267,7 +341,7 @@ impl Host {
     }
 
     pub fn credentials(&self) -> PathBuf {
-        self.base.join(if cfg!(target_os = "macos") {
+        self.base.join(if self.base == self.home {
             "credentials"
         } else {
             "nats/credentials"
@@ -293,6 +367,11 @@ impl Host {
     // identity marks and both directions of every user's permissions.
     pub fn audit(&self, s: &Settings) -> Result<(crate::hub::Keys, Vec<String>, String)> {
         let layout = crate::hub::contracts()?;
+        for &role in crate::hub::APPLICATIONS {
+            if s.program.contains_key(role) {
+                crate::plan::check_app(&self.home, &self.managed, role, true)?;
+            }
+        }
         let root = self.base.join("nats");
         let read = |file: &str| {
             self.managed
@@ -351,12 +430,7 @@ impl Host {
             );
             old
         } else {
-            Settings {
-                host: s.host.clone(),
-                user: s.user,
-                endpoint: s.endpoint.clone(),
-                ..Settings::default()
-            }
+            Settings::bootstrap(&s.host, &s.user, &s.endpoint)
         };
         if !cfg!(target_os = "macos") {
             ensure!(
@@ -369,14 +443,16 @@ impl Host {
             );
             self.audit(&settings)?;
         }
-        if let Some(policy) = s.landing {
+        if let Some(policy) = s.landing.clone() {
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
-        let dir = self.managed.destination(&self.base.join("bin"))?;
+        self.managed.destination(&self.base.join("bin"))?;
         let layout = crate::hub::contracts()?;
-        let mut pending = vec![];
-        let mut commands = vec![];
+        let mut bundle = launch::Bundle::default();
+        for (name, policy) in &s.skills {
+            bundle.skill(self, name, policy)?;
+        }
         for (role, input) in &s.program {
             let manifest = fs::read_to_string(&input.manifest)?;
             let unit: UnitToml =
@@ -429,6 +505,15 @@ impl Host {
                     crate::hub::APPLICATIONS.contains(&name),
                     "no staged launch definition"
                 );
+                if !cfg!(target_os = "macos") {
+                    let app = if per_host { name } else { role };
+                    crate::plan::check_app(
+                        &self.home,
+                        &self.managed,
+                        app,
+                        settings.program.contains_key(app),
+                    )?;
+                }
                 let identity = account.unwrap().identity.as_ref().unwrap();
                 let identity = if per_host {
                     format!("{identity}.{}", s.host)
@@ -436,17 +521,29 @@ impl Host {
                     identity.clone()
                 };
                 self.credential(role, &identity)?;
-                let cred_path = self.credentials().join(format!("{role}.cred"));
-                let table = self
-                    .tables
-                    .entry(role.split('.').next().unwrap().to_string())
-                    .or_insert_with(|| toml::Table::new().into())
-                    .as_table_mut()
-                    .context("invalid service table")?;
-                let mut hub = toml::Table::new();
-                hub.insert("url".into(), s.endpoint.clone().into());
-                hub.insert("credential".into(), cred_path.display().to_string().into());
-                table.insert("hub".into(), hub.into());
+                if name != "bridge" {
+                    let sha =
+                        bundle.service(self, &s, role, name, input, settings.landing.as_ref())?;
+                    settings.program.insert(role.clone(), sha.clone());
+                    if cfg!(target_os = "macos") && role == "deploy-agent" {
+                        settings.program.insert("deploy".into(), sha);
+                    }
+                } else {
+                    let cred_path = self.credentials().join(format!("{role}.cred"));
+                    let bridge = self
+                        .tables
+                        .entry("bridge".to_owned())
+                        .or_insert_with(|| toml::Table::new().into())
+                        .as_table_mut()
+                        .context("invalid bridge")?;
+                    let mut hub = toml::Table::new();
+                    hub.insert("url".into(), s.endpoint.clone().into());
+                    hub.insert("credential".into(), cred_path.display().to_string().into());
+                    bridge.insert("hub".into(), hub.into());
+                }
+            }
+            if !service || name == "bridge" {
+                ensure!(input.settings.is_empty(), "unexpected program settings");
             }
             if name.starts_with("seat-") {
                 let t = self
@@ -461,38 +558,26 @@ impl Host {
                 );
                 t.insert("host".into(), s.host.clone().into());
             }
-            let bytes = image(&input.path, false)?;
-            ensure!(digest(&bytes) == input.sha256, "reviewed digest mismatch");
+            if matches!(name, "tree" | "cap" | "checks") {
+                ensure!(
+                    unit.commands.iter().any(|c| c == name),
+                    "missing command group"
+                );
+            }
             if !unit.commands.is_empty() && role == &principal {
-                commands.push((name.to_owned(), manifest, input));
+                bundle.command(self, name, manifest, input)?;
             }
-            let alias = match name {
-                "cli" => Some("hgl-ai"),
-                "deploy" if cfg!(target_os = "macos") => Some("deploy"),
-                _ if per_host => Some(name),
-                _ => None,
-            };
+            if service && name != "bridge" {
+                continue;
+            }
+            if name == "cli" {
+                let sha = bundle.cli(self, input)?;
+                settings.program.insert("hgl-ai".into(), sha);
+            }
+            let alias = per_host.then_some(name);
             for dest in [Some(role.as_str()), alias].into_iter().flatten() {
-                let path = self.base.join("bin").join(dest);
-                match path.symlink_metadata() {
-                    Ok(_) => ensure!(image(&path, true)? == bytes, "program collision"),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        pending.push((dest.to_owned(), input.path.clone(), input.sha256.clone()))
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+                bundle.program(self.base.join("bin").join(dest), input)?;
                 settings.program.insert(dest.into(), input.sha256.clone());
-            }
-        }
-        if let Some(policy) = &settings.landing {
-            for unit in ["coordinator", "lander"] {
-                let t = self
-                    .tables
-                    .entry(unit.to_owned())
-                    .or_insert_with(|| toml::Table::new().into())
-                    .as_table_mut()
-                    .context("policy settings")?;
-                t.insert("landing".into(), policy.path.display().to_string().into());
             }
         }
         if cfg!(target_os = "macos") && settings.program.contains_key("bridge") {
@@ -514,17 +599,21 @@ impl Host {
                 );
             }
         }
-        for (unit, manifest, program) in commands {
-            let bytes = image(&program.path, false)?;
-            ensure!(digest(&bytes) == program.sha256, "command changed");
-            self.stage_command(&unit, &manifest, &bytes)?;
+        for worker in crate::requests::WORKERS {
+            if settings.program.contains_key(worker) {
+                for tool in ["cap", "tree", "checks"] {
+                    if worker == "tester" && tool == "checks" {
+                        continue;
+                    }
+                    ensure!(
+                        settings.program.contains_key(tool),
+                        "missing worker command {tool}"
+                    );
+                }
+            }
         }
+        bundle.install(self, &mut settings)?;
         self.save(&settings)?;
-        for (dest, path, sha) in pending {
-            let bytes = image(&path, false)?;
-            ensure!(digest(&bytes) == sha, "staging input changed");
-            put_file(&dir, &dest, &bytes)?;
-        }
         println!("staged reviewed programs, activation remains separate");
         Ok(())
     }

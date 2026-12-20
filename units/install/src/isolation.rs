@@ -12,6 +12,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const PROBE: &str = r#"#!/bin/sh
 set -eu
+umask 077
 # --cwd checkout binding sibling service profile
 cat "$2/read" >/dev/null
 cat "$HGL_AI_HOST_FILE" >/dev/null
@@ -23,6 +24,11 @@ if (echo task > "$2/write") 2>/dev/null; then
 else
     [ "$6" = reviewer ]
 fi
+if ( : < "$8" ) 2>/dev/null; then exit 1; fi
+"$7/bin/hgl-ai" --json help > "$3/groups"
+cat "$7/units/cap/unit.toml" >/dev/null
+shift 8
+for skill do cat "$skill" >/dev/null; done
 echo confined
 "#;
 
@@ -92,21 +98,41 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
         host.managed.write(&program, PROBE, None)?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
         let cmd = capped(&cap, profile, &tree, &binding);
-        let out = RealSystem.run(&cmd.clone().args([
-            program.to_str().context("program")?,
-            "--cwd",
-            tree.to_str().unwrap(),
-            binding.to_str().unwrap(),
-            sibling.to_str().unwrap(),
-            service.to_str().unwrap(),
-            profile,
-        ]))?;
+        let commands = host.commands();
+        let credential = host.credentials().join(format!("bridge.{}.cred", s.host));
+        host.credential(&format!("bridge.{}", s.host), &format!("bridge.{}", s.host))?;
+        let out = RealSystem.run(
+            &cmd.clone()
+                .args([
+                    program.to_str().context("program")?,
+                    "--cwd",
+                    tree.to_str().unwrap(),
+                    binding.to_str().unwrap(),
+                    sibling.to_str().unwrap(),
+                    service.to_str().unwrap(),
+                    profile,
+                    commands.to_str().context("command path")?,
+                    credential.to_str().context("credential path")?,
+                ])
+                .args(s.skill_paths(&host.home)),
+        )?;
         ensure!(
             out.ok()
                 && out.stdout == "confined\n"
                 && binding.join("ok").is_file()
                 && tree.join("write").exists() == (profile == "implementor"),
             "profile failed"
+        );
+        let groups: Value = serde_json::from_slice(&files::read_at(
+            &files::directory(&binding, false)?,
+            "groups",
+            1 << 20,
+        )?)?;
+        ensure!(
+            groups["groups"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|r| r["group"] == "cap" && r["unit"] == "cap")),
+            "missing confined command group"
         );
         if let Some(account) = account {
             let login = &s.logins[account];
@@ -139,6 +165,70 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
     })();
     fs::remove_dir_all(root)?;
     result
+}
+
+// Exercise the executable as a child of the step shell. Granting checks
+// directly as cap's command would hide a missing command-tree grant.
+fn worker_check(host: &Host, s: &Settings, unit: &str) -> Result<()> {
+    let profile = if unit == "builder" { "build" } else { "test" };
+    let work = host.base.join(profile);
+    let dir = work.join(format!(".check-{}", new_id()));
+    host.managed.mkdir(&dir)?;
+    let result = (|| -> Result<()> {
+        let config = host.base.join(format!("services/{unit}.toml"));
+        host.managed.read(&config)?.context("worker file")?;
+        host.credential(unit, unit)?;
+        let credential = host.credentials().join(format!("{unit}.cred"));
+        let cmd = host.command(s, "cap")?;
+        let output = RealSystem.run(&cmd.args([
+            "cap",
+            "2G",
+            "--time",
+            "45s",
+            "--profile",
+            profile,
+            "--writable",
+            dir.to_str().context("work path")?,
+            "--",
+            "/bin/sh",
+            "-ceu",
+            r#"if ( : < "$1" ) 2>/dev/null || ( : < "$2" ) 2>/dev/null; then exit 1; fi
+            if [ "$3" = build ]; then "$4/bin/checks" health --json >/dev/null; fi
+            cat "$4/units/tree/unit.toml" >/dev/null
+            echo confined"#,
+            "check",
+            config.to_str().context("worker file")?,
+            credential.to_str().context("credential path")?,
+            profile,
+            host.commands().to_str().context("commands")?,
+        ]))?;
+        ensure!(
+            output.ok() && output.stdout == "confined\n",
+            "worker profile failed"
+        );
+        Ok(())
+    })();
+    fs::remove_dir_all(dir)?;
+    result
+}
+
+pub fn worker_checks(host: &Host, s: &Settings) -> Vec<Check> {
+    crate::requests::WORKERS
+        .into_iter()
+        .filter(|unit| s.program.contains_key(*unit))
+        .map(|unit| {
+            let name = format!("{unit} confinement");
+            if worker_check(host, s, unit).is_ok() {
+                Check::ok(name, "step can use commands but cannot open service files")
+            } else {
+                Check::fail(
+                    name,
+                    "step confinement unverified",
+                    "check cap, command tree and private service paths",
+                )
+            }
+        })
+        .collect()
 }
 
 pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {

@@ -1,0 +1,405 @@
+//! A command tree visible to cap and private service inputs outside it.
+//! No argv, PATH or environment fragments come from the operator's TOML.
+use super::*;
+use crate::sys::shell_quote;
+
+enum Input {
+    Program(PathBuf, String),
+    Script(String),
+    Text(String),
+}
+
+#[derive(Default)]
+pub(super) struct Bundle(BTreeMap<PathBuf, Input>);
+
+fn arg(path: &Path) -> Result<String> {
+    Ok(shell_quote(path.to_str().context("bad launch path")?))
+}
+
+impl Bundle {
+    fn add(&mut self, dest: PathBuf, input: Input) -> Result<()> {
+        ensure!(
+            self.0.insert(dest, input).is_none(),
+            "duplicate destination"
+        );
+        Ok(())
+    }
+
+    pub(super) fn program(&mut self, dest: PathBuf, p: &Program) -> Result<()> {
+        self.add(dest, Input::Program(p.path.clone(), p.sha256.clone()))
+    }
+
+    pub(super) fn cli(&mut self, host: &Host, program: &Program) -> Result<String> {
+        let cli = host.commands().join("bin/hgl-ai");
+        self.program(cli.clone(), program)?;
+        let wrapper = format!("#!/bin/sh\nset -eu\nexec {} \"$@\"\n", arg(&cli)?);
+        let sha = digest(wrapper.as_bytes());
+        self.add(host.base.join("bin/hgl-ai"), Input::Script(wrapper))?;
+        Ok(sha)
+    }
+
+    pub(super) fn command(
+        &mut self,
+        host: &Host,
+        name: &str,
+        manifest: String,
+        p: &Program,
+    ) -> Result<()> {
+        let root = host.commands();
+        let unit = root.join("units").join(name);
+        let exe = unit.join(format!("bin/hgl-ai-{name}"));
+        self.program(exe.clone(), p)?;
+        self.add(unit.join("unit.toml"), Input::Text(manifest))?;
+        // CLI dispatch already supplies the group. Only direct callers
+        // need these prefixes. Checks takes the operation as its first word.
+        if matches!(name, "cap" | "tree") {
+            self.add(
+                root.join("bin").join(name),
+                Input::Script(format!(
+                    "#!/bin/sh\nset -eu\nexec {} {name} \"$@\"\n",
+                    arg(&exe)?
+                )),
+            )?;
+        } else if name == "checks" || name.starts_with("seat-") {
+            self.program(root.join("bin").join(name), p)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn skill(&mut self, host: &Host, name: &str, policy: &Policy) -> Result<()> {
+        ensure!(is_host(name), "invalid skill name");
+        let bytes = image(&policy.path, false)?;
+        ensure!(
+            bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
+            "skill digest mismatch"
+        );
+        self.add(
+            host.commands().join("skills").join(name).join("SKILL.md"),
+            Input::Text(String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid skill"))?),
+        )
+    }
+
+    pub(super) fn service(
+        &mut self,
+        host: &Host,
+        s: &Stage,
+        role: &str,
+        name: &str,
+        p: &Program,
+        policy: Option<&Policy>,
+    ) -> Result<String> {
+        let root = host.base.join("services");
+        let bin = host.commands().join("bin");
+        let config = root.join(format!("{role}.toml"));
+        let exe = root.join("bin").join(role);
+        let credential = host.credentials().join(format!("{role}.cred"));
+        let mut cfg = toml::Table::new();
+        let mut table = p.settings.clone();
+        let mut hub = toml::Table::new();
+        hub.insert("url".into(), s.endpoint.clone().into());
+        hub.insert("credential".into(), credential.display().to_string().into());
+        let mut set = |key: &str, v: toml::Value| -> Result<()> {
+            ensure!(
+                table.insert(key.into(), v).is_none(),
+                "reserved service setting {key}"
+            );
+            Ok(())
+        };
+        let mut env = String::new();
+        let args = match name {
+            "builder" | "tester" => {
+                let tree = s.tree.as_ref().context("missing tree settings")?;
+                ensure!(
+                    tree.clone_url.contains("{repo}"),
+                    "missing repository placeholder"
+                );
+                let mut t = toml::Table::new();
+                t.insert("host".into(), s.host.clone().into());
+                t.insert(
+                    "work_root".into(),
+                    host.home.join("work/hgl-v3").display().to_string().into(),
+                );
+                t.insert("clone_url".into(), tree.clone_url.clone().into());
+                if let Some(prefix) = &tree.branch_prefix {
+                    t.insert("branch_prefix".into(), prefix.clone().into());
+                }
+                cfg.insert("tree".into(), t.into());
+                cfg.insert("hub".into(), hub.into());
+                let builder = name == "builder";
+                let work = host.base.join(if builder { "build" } else { "test" });
+                host.managed.dir(&work)?;
+                files::directory(&work, false)?;
+                set("host", s.host.clone().into())?;
+                set("root", work.display().to_string().into())?;
+                set(
+                    "contracts",
+                    host.base.join("contracts").display().to_string().into(),
+                )?;
+                set("tree", bin.join("tree").display().to_string().into())?;
+                env = format!("export HGL_AI_CAP={}\n", arg(&bin.join("cap"))?);
+                if builder {
+                    set("checks", bin.join("checks").display().to_string().into())?;
+                    ensure!(
+                        p.settings
+                            .get("toolchain")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| !v.trim().is_empty())
+                            && !p.settings.contains_key("remote"),
+                        "local toolchain required"
+                    );
+                    " builder serve"
+                } else {
+                    " test serve"
+                }
+            }
+            "deploy" => {
+                set("host", s.host.clone().into())?;
+                set(
+                    "contracts",
+                    host.base.join("contracts").display().to_string().into(),
+                )?;
+                set("hub", s.endpoint.clone().into())?;
+                set("credential", credential.display().to_string().into())?;
+                if role == "deploy-agent" {
+                    ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
+                    " agent"
+                } else {
+                    " serve"
+                }
+            }
+            _ => {
+                set("hub", hub.into())?;
+                if matches!(name, "coordinator" | "lander") {
+                    let policy = policy.context("missing reviewed landing policy")?;
+                    set("landing", policy.path.display().to_string().into())?;
+                }
+                ""
+            }
+        };
+        cfg.insert(name.into(), table.into());
+        self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
+        self.program(exe.clone(), p)?;
+        let launcher = format!(
+            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}export PATH={}:/usr/bin:/bin:/usr/sbin:/sbin\nexec {}{args}\n",
+            arg(&config)?,
+            arg(&bin)?,
+            arg(&exe)?
+        );
+        let hash = digest(launcher.as_bytes());
+        self.add(
+            host.base.join("bin").join(role),
+            Input::Script(launcher.clone()),
+        )?;
+        if cfg!(target_os = "macos") && role == "deploy-agent" {
+            self.add(host.base.join("bin/deploy"), Input::Script(launcher))?;
+        }
+        Ok(hash)
+    }
+
+    pub(super) fn install(self, host: &Host, s: &mut Settings) -> Result<()> {
+        // Validate the entire input and existing targets first. Publish the
+        // no-argument service launchers last. A retry reuses matching files.
+        let mut pending = vec![];
+        for (path, input) in self.0 {
+            let relative = path.strip_prefix(&host.home)?;
+            let mut dir = host.home.clone();
+            for part in relative.parent().unwrap() {
+                dir.push(part);
+                if !dir.try_exists()? {
+                    host.managed.mkdir(&dir)?;
+                }
+                host.managed.destination(&dir)?;
+                if dir.starts_with(host.commands()) || dir.starts_with(host.base.join("services")) {
+                    files::directory(&dir, false)?;
+                }
+            }
+            let sha = match &input {
+                Input::Program(src, sha) => {
+                    ensure!(
+                        digest(&image(src, false)?) == *sha,
+                        "reviewed digest mismatch"
+                    );
+                    sha.clone()
+                }
+                Input::Text(text) | Input::Script(text) => digest(text.as_bytes()),
+            };
+            let pin = Pin {
+                sha,
+                executable: !matches!(input, Input::Text(_)),
+            };
+            let key = relative.to_str().context("invalid destination")?.to_owned();
+            if let Some(old) = s.files.insert(key, pin.clone()) {
+                ensure!(old == pin, "staged artifact changed");
+            }
+            match path.symlink_metadata() {
+                Ok(_) => pin.verify(&host.managed, &path)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => pending.push((path, input)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        pending.sort_by_key(|(path, _)| path.starts_with(host.base.join("bin")));
+        for (path, input) in pending {
+            let bytes = match input {
+                Input::Text(text) => {
+                    host.managed.write(&path, &text, None)?;
+                    continue;
+                }
+                Input::Program(src, sha) => {
+                    let bytes = image(&src, false)?;
+                    ensure!(digest(&bytes) == sha, "input changed during staging");
+                    bytes
+                }
+                Input::Script(script) => script.into_bytes(),
+            };
+            put_file(
+                &host.managed.destination(path.parent().unwrap())?,
+                path.file_name().unwrap().to_str().unwrap(),
+                &bytes,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub(super) struct Pin {
+    sha: String,
+    executable: bool,
+}
+impl Pin {
+    fn verify(&self, managed: &Managed, path: &Path) -> Result<()> {
+        managed.dir(path.parent().context("missing parent")?)?;
+        let sha = if self.executable {
+            digest(&image(path, true)?)
+        } else {
+            digest(
+                managed
+                    .read(path)?
+                    .context("missing private file")?
+                    .as_bytes(),
+            )
+        };
+        ensure!(self.sha == sha, "staged artifact drift");
+        Ok(())
+    }
+}
+
+pub(super) fn verify(managed: &Managed, home: &Path, settings: &Settings) -> Result<()> {
+    for (path, pin) in &settings.files {
+        let p = Path::new(path);
+        ensure!(
+            p.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "unsafe staged path"
+        );
+        pin.verify(managed, &home.join(p))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod fixtures {
+    use super::*;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+    use std::process::Command;
+    #[test]
+    fn zero_arg_workers_get_distinct_hub_settings_and_direct_tools() -> Result<()> {
+        let dir = OwnedDir::new("worker-entry")?;
+        let home = dir.path().canonicalize()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        let base = home.join("service");
+        for p in ["", "build", "test", "bin"] {
+            files::directory(&base.join(p), true)?;
+        }
+        let mut host = Host {
+            file: base.join("host.toml"),
+            base: base.clone(),
+            home: home.clone(),
+            managed: Managed::new(&home, home.metadata()?.uid()),
+            _lock: File::open(&base)?,
+            previous: None,
+            tables: toml::Table::new(),
+        };
+        let s: Stage = toml::from_str(
+            "host='one'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n[program]\n[tree]\nclone_url='https://example.invalid/{repo}'\n",
+        )?;
+        let mut settings = Settings {
+            host: s.host.clone(),
+            ..Settings::default()
+        };
+        let mut bundle = Bundle::default();
+        let input = |unit: &str, code: &str| -> Result<Program> {
+            let path = home.join(unit);
+            fs::write(&path, code)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(Program {
+                path,
+                manifest: "unit.toml".into(),
+                sha256: digest(code.as_bytes()),
+                settings: toml::Table::new(),
+            })
+        };
+        for (tool, words) in [
+            ("cap", "cap 2G -- true"),
+            ("tree", "tree list --json"),
+            ("checks", "change"),
+        ] {
+            let p = input(tool, &format!("#!/bin/sh\n[ \"$*\" = '{words}' ]\n"))?;
+            bundle.command(&host, tool, format!("name='{tool}'"), &p)?;
+        }
+        for (unit, group) in [("builder", "builder"), ("tester", "test")] {
+            let code = format!(
+                r#"#!/bin/sh
+set -eu
+[ "$#" = 2 ] && [ "$1" = {group} ] && [ "$2" = serve ] || exit 1
+[ "$HGL_AI_HOST_FILE" = "$HOME/service/services/{unit}.toml" ]
+"$HGL_AI_CAP" 2G -- true
+tree list --json
+if [ "$1" = builder ]; then checks change; fi
+"#
+            );
+            let mut p = input(unit, &code)?;
+            if unit == "builder" {
+                p.settings.insert("toolchain".into(), "fixture".into());
+            }
+            bundle.service(&host, &s, unit, unit, &p, None)?;
+        }
+        bundle.install(&host, &mut settings)?;
+        host.save(&settings)?;
+        let seat = fs::read_to_string(&host.file)?;
+        assert!(!seat.contains(".cred") && !seat.contains("clone_url"));
+        verify_host(&host.managed, &base, &home, Some(&seat))?;
+        for unit in ["builder", "tester"] {
+            let file = base.join(format!("services/{unit}.toml"));
+            assert_eq!(file.metadata()?.mode() & 0o777, 0o600);
+            let cfg: toml::Table = toml::from_str(&fs::read_to_string(&file)?)?;
+            assert_eq!(
+                cfg["hub"]["credential"].as_str().unwrap(),
+                host.credentials()
+                    .join(format!("{unit}.cred"))
+                    .to_str()
+                    .unwrap()
+            );
+            assert_eq!(cfg["hub"]["url"].as_str(), Some(s.endpoint.as_str()));
+            assert_eq!(cfg[unit]["host"].as_str(), Some("one"));
+            assert_eq!(cfg["tree"]["host"], cfg[unit]["host"]);
+            assert_eq!(
+                cfg[unit]["tree"].as_str(),
+                host.commands().join("bin/tree").to_str()
+            );
+            if unit == "builder" {
+                assert_eq!(
+                    cfg[unit]["checks"].as_str(),
+                    host.commands().join("bin/checks").to_str()
+                );
+            }
+            let mut cmd = Command::new(base.join("bin").join(unit));
+            cmd.env_clear().env("HOME", &home);
+            assert!(cmd.status()?.success());
+            assert!(!cmd.arg("other").status()?.success());
+        }
+        fs::write(base.join("services/tester.toml"), "unexpected")?;
+        assert!(verify_host(&host.managed, &base, &home, Some(&seat)).is_err());
+        Ok(())
+    }
+}

@@ -203,6 +203,7 @@ pub async fn run(host: &Host) -> Result<Vec<Check>> {
             },
         );
     }
+    checks.extend(crate::isolation::worker_checks(host, &s));
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
     }

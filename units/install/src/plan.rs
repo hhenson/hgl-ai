@@ -89,8 +89,9 @@ fn regular(path: &Path, uid: u32) -> Result<bool> {
 
 // systemd --user owns startup. Only the hub is enabled by this installer.
 fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String {
-    let (condition, start) = if role == HUB {
-        (
+    if role == HUB {
+        unit_text(
+            role,
             String::new(),
             format!(
                 "ExecStart={} -c %h/.local/share/hgl-v3/nats/nats.conf\n\
@@ -99,17 +100,25 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
             ),
         )
     } else {
-        let program = format!("%h/.local/share/hgl-v3/bin/{role}");
-        let env = if role == "bridge" {
-            "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n"
-        } else {
-            ""
-        };
-        (
-            format!("After={SERVICE}\nConditionFileIsExecutable={program}\n"),
-            format!("{env}ExecStart={program}\n"),
-        )
+        application(role)
+    }
+}
+
+fn application(role: &str) -> String {
+    let program = format!("%h/.local/share/hgl-v3/bin/{role}");
+    let env = if role == "bridge" {
+        "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n"
+    } else {
+        ""
     };
+    unit_text(
+        role,
+        format!("After={SERVICE}\nConditionFileIsExecutable={program}\n"),
+        format!("{env}ExecStart={program}\n"),
+    )
+}
+
+fn unit_text(role: &str, condition: String, start: String) -> String {
     format!(
         "# Written by hgl-v3-linux\n\
         [Unit]\nDescription=HGL v3 {role}\n{condition}\n\
@@ -121,6 +130,40 @@ fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String
     )
 }
 
+// Read-only adoption is also valid after the operator enables a staged
+// application. Keep stopped/disabled requirements on the mutating hub plan.
+pub fn check_app(home: &Path, managed: &Managed, role: &str, staged: bool) -> Result<()> {
+    ensure!(hub::APPLICATIONS.contains(&role), "unexpected application");
+    let units = home.join(".config/systemd/user");
+    let name = format!("hgl-v3-{role}.service");
+    let path = units.join(&name);
+    ensure!(
+        managed.read(&path)?.as_ref() == Some(&application(role))
+            && !present(&path.with_extension("service.d"))?,
+        "application definition drift"
+    );
+    let wants = units.join("default.target.wants");
+    if present(&wants)? {
+        managed.dir(&wants)?;
+        let link = wants.join(&name);
+        if present(&link)? {
+            let target = fs::read_link(link)?;
+            ensure!(
+                staged && (target == path || target == Path::new("..").join(name)),
+                "unexpected application enable link"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn stub(base: &Path, host: &str) -> String {
+    format!(
+        "[bridge]\nhost = \"{}\"\nroles = \"{base}/bin/roles\"\ndata_dir = \"{base}/bridge\"\ncontracts = \"{base}/contracts\"\n",
+        host,
+        base = base.display()
+    )
+}
 fn bootstrap_settings(text: &str, bridge: &str) -> Result<bool> {
     let expected: toml::Table = toml::from_str(bridge)?;
     let actual: toml::Table =
@@ -383,11 +426,7 @@ impl Plan {
             }
         }
         let settings = base.join("bridge/host.toml");
-        let bridge = format!(
-            "[bridge]\nhost = \"{}\"\nroles = \"{base}/bin/roles\"\ndata_dir = \"{base}/bridge\"\ncontracts = \"{base}/contracts\"\n",
-            p.host,
-            base = base.display()
-        );
+        let bridge = stub(base, &p.host);
         if present(settings.parent().unwrap())?
             && let Some(text) = managed.read(&settings)?
         {
@@ -395,7 +434,12 @@ impl Plan {
                 existing.is_some() && bootstrap_settings(&text, &bridge)?,
                 "bridge settings collision"
             );
+            crate::client::verify_host(managed, base, &p.home, Some(&text))?;
         } else {
+            ensure!(
+                managed.read(&base.join(".host-generation"))?.is_none(),
+                "missing adopted host file"
+            );
             files.push((settings, bridge));
         }
         let wants = paths.units.join("default.target.wants");

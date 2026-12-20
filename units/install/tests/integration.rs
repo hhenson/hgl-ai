@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -83,6 +83,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = OwnedDir::new("install").unwrap();
         let home = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         let mac = cfg!(target_os = "macos");
         let base = if mac {
             home.clone()
@@ -97,6 +98,9 @@ impl Fixture {
         for name in [
             "",
             "queue-bridge",
+            "build",
+            "test",
+            "contracts",
             "bin",
             "logins",
             "credentials",
@@ -105,7 +109,11 @@ impl Fixture {
             "bridge",
         ] {
             let path = base.join(name);
-            fs::create_dir_all(&path).unwrap();
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let creds = base.join(if mac {
@@ -116,7 +124,23 @@ impl Fixture {
         let key = Credential::generate("bridge.one").unwrap();
         write(&creds.join("bridge.one.cred"), &key.render());
         if !mac {
-            write(&file, "[bridge]\nhost='one'\n");
+            let units = home.join(".config/systemd/user");
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&units)
+                .unwrap();
+            write(
+                &units.join("hgl-v3-bridge.service"),
+                include_str!("bridge.service"),
+            );
+            write(
+                &file,
+                &format!(
+                    "[bridge]\nhost = \"one\"\nroles = \"{base}/bin/roles\"\ndata_dir = \"{base}/bridge\"\ncontracts = \"{base}/contracts\"\n",
+                    base = base.display()
+                ),
+            );
             let admin = Credential::generate("admin").unwrap();
             write(&base.join("nats/admin.cred"), &admin.render());
             let layout =
@@ -294,12 +318,35 @@ fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
 fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     let f = Fixture::new();
     f.adaptor("claude");
+    let bridge = || hgl_ai_kit::settings::load_from::<toml::Table>(&f.file, "bridge").unwrap();
     let before = fs::read(&f.file).unwrap();
     let out = f.login("claude", "claude-b", "bad-paste\n");
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("secret-on-error"));
     assert_eq!(fs::read(&f.file).unwrap(), before);
+    assert!(bridge()["logins"].as_table().unwrap().is_empty());
     ok(&f.login("claude", "claude-b", "correct\n"));
+    let logins = bridge()["logins"].clone();
+    let row = logins["claude-b"].as_table().unwrap();
+    assert_eq!(row.len(), 3);
+    assert_eq!(row["runtime"].as_str(), Some("claude"));
+    assert_eq!(row["user"].as_str(), Some(f.user.as_str()));
+    assert_eq!(row["login_dir"].as_bool(), Some(true));
+    let stage = f.stage("bridge", "#!/bin/sh\nexit 0\n");
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    let saved = fs::read(&f.file).unwrap();
+    ok(&run(&f.home, &["install", "stage"], &stage));
+    assert_eq!(fs::read(&f.file).unwrap(), saved);
+    let table = bridge();
+    assert_eq!(table["logins"], logins);
+    assert_eq!(table["host"].as_str(), Some("one"));
+    assert_eq!(table["roles"].as_str(), f.base.join("bin/roles").to_str());
+    let hub: hgl_ai_kit::settings::HubSettings = table["hub"].clone().try_into().unwrap();
+    assert_eq!(hub.url, "nats://127.0.0.1:4222");
+    assert!(hub.credential.ends_with("/bridge.one.cred"));
+    let seat: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "seat-claude").unwrap();
+    assert_eq!(seat["host"].as_str(), Some("one"));
+    assert_eq!(seat["logins"].as_str(), f.base.join("logins").to_str());
     let text = fs::read_to_string(&f.file).unwrap();
     assert!(!text.contains("correct"));
     assert!(text.contains("[install.logins.claude-b]"));
@@ -331,6 +378,11 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     ok(&f.login("agy", "claude-b", ""));
     assert!(!f.login("agy", "other", "").status.success());
     assert!(!f.base.join("logins/other").exists());
+    let table: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "bridge").unwrap();
+    assert_eq!(
+        table["logins"]["claude-b"]["login_dir"].as_bool(),
+        Some(false)
+    );
 }
 
 #[test]
@@ -341,7 +393,7 @@ fn cli_dispatch_layout_is_private_and_repeatable() {
     write(&f.home.join("manifest"), include_str!("../unit.toml"));
     let args = ["install", "stage"];
     ok(&run(&f.home, &args, &stage));
-    let unit = f.base.join("units/install");
+    let unit = f.home.join(".local/bin/v3/units/install");
     let program = unit.join("bin/hgl-ai-install");
     assert_eq!(fs::read_to_string(&program).unwrap(), script);
     let before = program.metadata().unwrap();
@@ -354,4 +406,72 @@ fn cli_dispatch_layout_is_private_and_repeatable() {
     );
     ok(&run(&f.home, &args, &stage));
     assert_eq!(before.ino(), program.metadata().unwrap().ino());
+}
+
+#[test]
+fn cli_cap_tree_and_checks_receive_the_exact_caller_argv() {
+    let f = Fixture::new();
+    let command_root = f.home.join(".local/bin/v3");
+    for (unit, words) in [
+        ("cli", "help"),
+        ("tree", "tree list --json"),
+        ("cap", "cap 2G -- true"),
+        ("checks", "change --json"),
+    ] {
+        let script = format!("#!/bin/sh\nset -eu\n[ \"$*\" = '{words}' ] || exit 1\necho {unit}\n");
+        let mut stage = f.stage(unit, &script);
+        if unit != "cli" {
+            let manifest = f.home.join("manifest");
+            let original = fs::read_to_string(&manifest).unwrap();
+            write(&manifest, &format!("{original}commands=['{unit}']\n"));
+        } else {
+            let skill = f.home.join("guide");
+            write(&skill, "guide");
+            stage += &format!(
+                "[skills.worker]\npath='{}'\nsha256='{:x}'\n",
+                skill.display(),
+                Sha256::digest("guide")
+            );
+        }
+        ok(&run(&f.home, &["install", "stage"], &stage));
+        ok(&run(&f.home, &["install", "stage"], &stage));
+        let name = if unit == "cli" { "hgl-ai" } else { unit };
+        let direct = command_root.join("bin").join(name);
+        let args = words
+            .strip_prefix("cap ")
+            .or_else(|| words.strip_prefix("tree "))
+            .unwrap_or(words);
+        let check = |path: &Path, args: &str| {
+            let output = Command::new(path)
+                .args(args.split_whitespace())
+                .output()
+                .unwrap();
+            ok(&output);
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), unit);
+        };
+        check(&direct, args);
+        if unit == "cli" {
+            check(&f.base.join("bin/hgl-ai"), words);
+        } else {
+            check(
+                &command_root.join(format!("units/{unit}/bin/hgl-ai-{unit}")),
+                words,
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(command_root.join("skills/worker/SKILL.md")).unwrap(),
+        "guide"
+    );
+    assert!(!command_root.join("services").exists());
+    assert!(!command_root.join("credentials").exists());
+    let old = fs::read_to_string(&f.file).unwrap();
+    let stage = f.stage("another", "#!/bin/sh\nexit 0\n");
+    write(&f.file, &format!("{old}\n[unexpected]\n"));
+    let result = run(&f.home, &["install", "stage"], &stage);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("host file drift"));
+    write(&f.file, &old);
+    write(&command_root.join("skills/worker/SKILL.md"), "changed");
+    let result = run(&f.home, &["install", "stage"], &stage);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("artifact drift"));
 }

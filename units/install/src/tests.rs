@@ -216,6 +216,18 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
         assert!(!paths.root.starts_with(dir) && !dir.starts_with(&paths.root));
     }
     let unit = fs::read_to_string(paths.unit("bridge"))?;
+    assert_eq!(unit, include_str!("../tests/bridge.service"));
+    check_app(&p.home, &paths.managed, "bridge", false)?;
+    let wants = paths.units.join("default.target.wants");
+    paths.managed.mkdir(&wants)?;
+    let link = wants.join("hgl-v3-bridge.service");
+    symlink("../hgl-v3-bridge.service", &link)?;
+    assert!(check_app(&p.home, &paths.managed, "bridge", false).is_err());
+    check_app(&p.home, &paths.managed, "bridge", true)?;
+    fs::remove_file(link)?;
+    write(&paths.unit("bridge"), "edited")?;
+    assert!(check_app(&p.home, &paths.managed, "bridge", true).is_err());
+    write(&paths.unit("bridge"), &unit)?;
     assert!(unit.contains("ConditionFileIsExecutable=%h/.local/share/hgl-v3/bin/bridge"));
     assert!(unit.contains("HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml"));
     let settings = fs::read_to_string(base.join("bridge/host.toml"))?;
@@ -434,6 +446,31 @@ async fn manager_recovers_after_config_rename_and_rejects_unrelated_generation()
     run(&p, &manager, Mode::Verify).await?;
     let layout = hub::contracts()?;
     let first = Plan::build(&p, &paths, &manager.server, &layout)?;
+    let generation = fs::read(paths.root.join("generation"))?;
+    let base = paths.root.parent().unwrap();
+    let file = base.join("bridge/host.toml");
+    let pristine = fs::read_to_string(&file)?;
+    write(&file, &format!("{pristine}\n[unknown]\n"))?;
+    assert!(Plan::build(&p, &paths, &manager.server, &layout).is_err());
+    write(&file, &pristine)?;
+    {
+        let mut staged = crate::client::Host::open_at(p.home.clone(), false)?;
+        let settings =
+            crate::client::Settings::bootstrap(&p.host, &p.account, &hub::endpoint(&first.conf)?);
+        let (keys, hosts, name) = staged.audit(&settings)?;
+        assert_eq!(keys.users, first.keys.users);
+        assert_eq!(hosts, p.hosts());
+        assert_eq!(name, hub::checked_name(&first.conf)?);
+        staged.save(&settings)?;
+    }
+    let completed = fs::read_to_string(&file)?;
+    assert_ne!(completed, pristine);
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(fs::read(paths.root.join("generation"))?, generation);
+    assert_eq!(fs::read_to_string(&file)?, completed);
+    write(&file, &format!("{completed}\n[unknown]\n"))?;
+    assert!(Plan::build(&p, &paths, &manager.server, &layout).is_err());
+    write(&file, &completed)?;
     {
         let (_, js) = first.keys.admin(&manager.url()).await?;
         js.get_key_value("doc_builder")

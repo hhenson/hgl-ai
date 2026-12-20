@@ -32,23 +32,43 @@ a clean environment. The installed front accepts the same arguments after
    and `endpoint` to the client URL. For each reviewed entry point supply
    `[program."<role>"]` with absolute `path`, lowercase `sha256` and matching
    `unit.toml` path in `manifest`. Use `bridge.<host>`, `rules`, `state`, etc.
-   Each service input must start with **no arguments**. Provide any required
-   unit configuration in the reviewed launcher or its unit table. Only the
-   Linux bridge unit exports `HGL_AI_HOST_FILE` automatically. Supply that
-   variable in other launchers that need it.
+   Supply service-specific values in `[program.<role>.settings]`. The
+   installer fixes the hub endpoint and credential paths. Stage the
+   worker tools first or together with the workers. Set
+   `program.builder.settings.toolchain` to the compiler fingerprint and
+   `tree.clone_url` to a URL template containing `{repo}`. Optional
+   `tree.branch_prefix` applies to both workers. Supply reviewed skills
+   under `[skills.<name>]` with absolute `path` and `sha256`.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
-   Mac seat home. Staging installs private `bin/<role>` files, the launch
-   aliases `bridge` and (on Mac) `deploy` for `deploy-agent`, and `hgl-ai`
-   for `cli`. Units declaring commands also get the front's
-   `units/<unit>/unit.toml` and `units/<unit>/bin/hgl-ai-<unit>`.
-   Identical files are reused. Conflicting files stop installation. No
-   application is enabled. Retry an interruption with the same inputs.
+   Mac seat home. Service managers call `bin/<role>` with zero arguments.
+   The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
+   host file. The bridge calls `bin/roles`. Other services get private
+   `services/<role>.toml` files through `HGL_AI_HOST_FILE`. The builder
+   runs `builder serve`, the tester runs `test serve`, each with its own
+   `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
+   The Mac deploy job takes only the agent launcher. Other service inputs
+   must support a zero-argument start.
+
+   The command tree is `.local/bin/v3` under the role home, inside cap's
+   existing read grant. Only commands, manifests and reviewed skills go
+   there. Its `bin/hgl-ai` is the front, with separate group binaries
+   under `units/<unit>/bin/hgl-ai-<unit>`. Direct `bin/tree` and `bin/cap`
+   prepend the group for worker calls. Direct `bin/checks` receives the
+   operation first. The base's `bin/hgl-ai` forwards to the front.
+
+   No application is enabled. Retry interruptions with the same inputs.
+   Stage and doctor check the host generation, file digests and Linux
+   application definitions after setup. Keep the original bootstrap stub
+   unchanged before staging. A changed managed file stops adoption.
+   Quiesce and disable applications before reconciling hub grants.
 5. Stage selected seat adaptors and cap. Keep vendor programs private on
-   the staged path or set their adaptor's program setting. Run
+   the staged path. Run
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
    rules row. Claude uses a paste, others a device code unless given
    `--pasted`. A successful sign-in records the runtime, user and
-   `login_dir` capability under `[install.logins.<account>]`. Native logins
+   `login_dir` capability under `[install.logins.<account>]`. Each host
+   file write also generates `[bridge.logins.<account>]` for discovery.
+   Native logins
    are limited to one per user and runtime. The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
@@ -66,7 +86,10 @@ a clean environment. The installed front accepts the same arguments after
 
 `doctor [--json]` reports local checks and aggregates health for staged
 units. Run it on the hub for service health. Missing or malformed reports
-fail. The bridge checks use disposable files under the cap profiles and
+fail. The worker checks run inside the cap step profiles, test direct
+checks access for the builder and refuse readable service settings or
+credentials. The bridge checks verify CLI discovery, skill access and
+disposable files under the cap profiles and
 require confined usage matching the selected login with available buckets
 and observations no older than five minutes. Missing confined access,
 including an unverified further user, fails closed. This does not prove
