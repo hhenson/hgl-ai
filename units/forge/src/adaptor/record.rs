@@ -78,7 +78,39 @@ struct Record {
     body: Value,
 }
 
-fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, StatusCode> {
+// A closed PR's REST head can follow its source branch. For field changes
+// and explicit reads, reuse the head recorded for this particular closure.
+async fn restore_closed_head(hub: &dyn Hub, about: &mut About, pull: &Value) -> Outcome<()> {
+    let Some(last) = hub
+        .doc_get(&state_key(about, "open"))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    else {
+        return Ok(());
+    };
+    let cursor = last.value;
+    let same_closure = if let Some(at) = cursor.get("closed_at") {
+        pull["closed_at"]
+            .as_str()
+            .and_then(timestamp)
+            .is_some_and(|s| *at == s)
+    } else {
+        cursor
+            .get("merge_commit")
+            .is_some_and(|sha| pull["merged"] == true && *sha == pull["merge_commit_sha"])
+    };
+    if same_closure {
+        about.head = cursor["closed_head"].as_str().map(str::to_owned);
+    }
+    Ok(())
+}
+
+async fn draft(
+    hub: &dyn Hub,
+    event: Event,
+    payload: &Value,
+    read: Option<&str>,
+) -> Result<Record, StatusCode> {
     let mut body = json!(event.forge);
     let mut about = About {
         repo: Some(event.repo),
@@ -88,6 +120,15 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
     };
     let issue = &payload["issue"];
     use ForgeFact::*;
+    let pull = &payload["pull_request"];
+    let use_recorded_head = match event.forge {
+        PullRequestEdited { .. } | PullRequestLabelled { .. } => true,
+        PullRequestClosed { .. } => read.is_some(),
+        _ => false,
+    };
+    if use_recorded_head && pull["state"] == "closed" {
+        restore_closed_head(hub, &mut about, pull).await?;
+    }
     match &event.forge {
         IssueOpened { .. } | IssueEdited { .. } => {
             details(&mut body, issue, matches!(event.forge, IssueEdited { .. }));
@@ -161,16 +202,20 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
     .and_then(timestamp);
     let state = field.map(|field| State {
         key: state_key(&about, &field),
-        // At the same head, a push already supplies the open snapshot.
-        // Keep the timeline ID out of this comparison, but in its receipt.
-        value: if matches!(event.forge, PullRequestSynchronized { .. }) {
-            let mut open = json!(PullRequestOpened);
-            if let Some(mergeable) = body.get("mergeable") {
-                open["mergeable"] = mergeable.clone();
+        value: match event.forge {
+            // The cursor is scoped to the PR. Its closure is identified
+            // by closed_at, even if REST now shows a different branch tip.
+            PullRequestClosed { .. } => digest(&body),
+            // At the same head, a push already supplies the open snapshot.
+            // Keep the timeline ID out of this comparison, but in its receipt.
+            PullRequestSynchronized { .. } => {
+                let mut open = json!(PullRequestOpened);
+                if let Some(mergeable) = body.get("mergeable") {
+                    open["mergeable"] = mergeable.clone();
+                }
+                digest(&(open, &about, updated))
             }
-            digest(&(open, &about, updated))
-        } else {
-            digest(&(&body, &about, updated))
+            _ => digest(&(&body, &about, updated)),
         },
     });
     let id = format!("forge-{}", digest(&(event.id, &about, read)));
@@ -204,7 +249,7 @@ pub(super) async fn superseded(
     let deleted = ForgeFact::CommentDeleted { number, comment }
         .into_event(repo, pull.then_some(number), None)
         .map_err(|_| BAD)?;
-    let tombstone = draft(deleted, payload, None)?;
+    let tombstone = draft(hub, deleted, payload, None).await?;
     if hub
         .doc_get(&tombstone.receipt())
         .await
@@ -240,6 +285,18 @@ fn read_key(id: &str) -> String {
 }
 
 impl Record {
+    fn cursor(&self, state: &State) -> Value {
+        let mut cursor = json!({"value":state.value,"id":self.id});
+        if self.body["kind"] == "pull-request-closed" {
+            cursor["closed_head"] = json!(self.about.head);
+            cursor["closed_at"] = self.body["closed_at"].clone();
+        } else if self.body["kind"] == "pull-request-merged" {
+            cursor["closed_head"] = json!(self.about.head);
+            cursor["merge_commit"] = self.body["merge"]["merge_commit"].clone();
+        }
+        cursor
+    }
+
     fn is_push(&self) -> bool {
         self.body["kind"] == "pull-request-synchronized"
     }
@@ -346,7 +403,7 @@ impl Record {
                     self.id = format!("forge-{}", digest(&(&self.id, &state.value)));
                 }
             }
-            staged.insert(state.key.clone(), json!({"value":state.value,"id":self.id}));
+            staged.insert(state.key.clone(), self.cursor(state));
         }
         self.fit(hub)?;
         Ok(true)
@@ -389,7 +446,7 @@ impl Record {
                 .map_err(|_| UNAVAILABLE)?;
         }
         if let Some(state) = &self.state {
-            let value = json!({"value":state.value,"id":self.id});
+            let value = self.cursor(state);
             match hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)? {
                 Some(doc) if doc.value == value => return Ok(()),
                 Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
@@ -538,7 +595,7 @@ pub(super) async fn publish(
             event.forge,
             ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }
         );
-        let mut record = draft(event, payload, read)?;
+        let mut record = draft(hub, event, payload, read).await?;
         if record.prepare(hub, read.is_some(), &mut staged).await? {
             batch.push(record);
         } else if terminal {

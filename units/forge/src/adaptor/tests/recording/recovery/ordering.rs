@@ -201,6 +201,7 @@ async fn changing_listing_restarts_at_page_one_before_reading_any_items() {
 }
 
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const TIMELINE: &str = "repos/Owner/alpha/issues/40/timeline?page=0";
 
 fn local(head: &str) -> Value {
@@ -228,7 +229,14 @@ fn timeline() -> String {
 
 #[tokio::test(start_paused = true)]
 async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
-    for (merged, already_closed) in [(false, true), (true, true), (false, false), (true, false)] {
+    for (merged, already_closed, live_head) in [
+        (false, true, HEAD),
+        (false, true, C),
+        (true, true, HEAD),
+        (true, true, C),
+        (false, false, HEAD),
+        (true, false, HEAD),
+    ] {
         let (bus, _) = MemoryHub::scripted();
         let mut closed = local(HEAD);
         closed["state"] = json!("closed");
@@ -236,8 +244,12 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
         closed["merged"] = json!(merged);
         closed["base"] = json!({"ref":"main"});
         closed["merge_commit_sha"] = json!(HEAD);
+        // The source branch can move independently of the closed PR.
+        let mut later = closed.clone();
+        later["head"]["sha"] = json!(live_head);
         let script = Scripted::new(API)
             .ok(PR, &closed.to_string())
+            .ok(PR, &later.to_string())
             .ok(TIMELINE, &timeline())
             .ok(
                 "repos/Owner/alpha/git/refs/pull/40/head",
@@ -306,7 +318,63 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             assert_eq!(events[0].body["push"], 17);
             assert!(history.is_empty());
         }
+        if live_head != HEAD {
+            let payload = json!({"action":"label_updated","pull_request":later});
+            delivery(&ingress, signed("pull_request", payload))
+                .await
+                .unwrap();
+            let labels = bus.stored().last().unwrap().decode().unwrap();
+            assert_eq!(labels.body["kind"], "pull-request-labelled");
+            assert_eq!(labels.env.about.unwrap().head.as_deref(), Some(HEAD));
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_reads_keep_the_closed_head_until_a_new_closure() {
+    let (bus, _) = MemoryHub::scripted();
+    let closed = |head: &str, date: &str| {
+        let mut row = local(head);
+        row["state"] = json!("closed");
+        row["merged"] = json!(false);
+        row["closed_at"] = json!(date);
+        row
+    };
+    let first = closed(HEAD, DATE);
+    let mut moved = closed(C, DATE);
+    moved["title"] = json!("corrected after closure");
+    moved["body"] = json!("edited");
+    moved["base"] = json!({"ref":"main"});
+    let reopened = local(C);
+    let next = closed(B, "2026-12-18T17:01:00Z");
+    let script = Scripted::new(API).ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#);
+    let script = [&first, &moved, &moved, &moved, &reopened, &moved, &next]
+        .into_iter()
+        .fold(script, |s, row| s.ok(PR, &row.to_string()));
+    let ingress = scripted(&bus, script);
+    for request in [None, None, Some("reread")] {
+        read(&ingress, 40, request).await.unwrap();
+    }
+    let payload = json!({"action":"edited","pull_request":moved});
+    delivery(&ingress, signed("pull_request", payload))
+        .await
+        .unwrap();
+    let edit = bus.stored().last().unwrap().decode().unwrap();
+    assert_eq!(edit.body["kind"], "pull-request-edited");
+    assert_eq!(edit.env.about.unwrap().head.as_deref(), Some(HEAD));
+    for _ in 0..3 {
+        read(&ingress, 40, None).await.unwrap();
+    }
+    let heads = bus
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.body["kind"] == "pull-request-closed")
+        .map(|m| m.env.about.unwrap().head.unwrap())
+        .collect::<Vec<_>>();
+    // The requested reread repeats A. Reopening permits a same-second
+    // closure at C, and a later closed_at also names a new closure.
+    assert_eq!(heads, [HEAD, HEAD, C, B]);
 }
 
 #[tokio::test(start_paused = true)]
