@@ -376,16 +376,22 @@ impl Trees {
             // A leftover ref, never adopted: what only it has is salvaged first (keyed by
             // its tip, so a retry writes nothing new), then `-B` sets it to `from` in the
             // step that makes the checkout. A held ref fails that step alone.
+            let advertised;
+            let origin = if seat.absent() {
+                advertised = self.pushed_heads(clone, &task.repo, "")?.1;
+                SalvageOrigin::Advertised(&advertised)
+            } else {
+                SalvageOrigin::Legacy(None)
+            };
             self.save(
                 clone,
                 seat,
                 task,
                 Saved {
-                    live_origin: seat.absent(),
+                    origin,
                     what: &format!("leftover branch {own}"),
                     checkout: None,
                     tips: &[own_ref],
-                    made: None,
                     diff: None,
                 },
             )?;
@@ -981,7 +987,8 @@ impl Trees {
             if checkout && self.git.checkout_git_dir(&src)?.is_some() {
                 clear_stale_index_lock(&src);
                 let made = file.as_ref().map(|f| f.start.as_str());
-                salvage = self.salvage_tree(&src, seat, task, &dir, &tips, made)?;
+                salvage =
+                    self.salvage_tree(&src, seat, task, &dir, &tips, SalvageOrigin::Legacy(made))?;
             } else if let Some(c) = &clone {
                 if checkout {
                     tracing::warn!(src = %src.display(), "worktree metadata unavailable; its uncommitted changes are not salvaged");
@@ -989,11 +996,10 @@ impl Trees {
                 let made = file.as_ref().map(|f| f.start.as_str());
                 let what = "a tree with no checkout";
                 let s = Saved {
-                    live_origin: false,
+                    origin: SalvageOrigin::Legacy(made),
                     what,
                     checkout: None,
                     tips: &tips,
-                    made,
                     diff: None,
                 };
                 salvage = self.save(c, seat, task, s)?;
@@ -1072,7 +1078,7 @@ impl Trees {
         task: &TaskKey,
         dir: &Path,
         tips: &[String],
-        made: Option<&str>,
+        origin: SalvageOrigin<'_>,
     ) -> Result<Option<PathBuf>> {
         let checkout = self.checkout_head(src)?;
         // Read-only on the tree's own index: no optional locks, and the untracked files are
@@ -1105,19 +1111,54 @@ impl Trees {
                 .git
                 .run_env(src, ["add", "--all", "--intent-to-add"], &env)
                 .and_then(|_| {
-                    self.git
-                        .run_bytes_env(src, ["diff", "--binary", base, "--"], &env)
+                    let mut args = vec!["diff", "--binary"];
+                    if matches!(origin, SalvageOrigin::Advertised(_)) {
+                        args.extend(["--no-ext-diff", "--no-textconv"]);
+                    }
+                    args.extend([base, "--"]);
+                    self.git.run_bytes_env(src, args, &env)
                 });
             let _ = std::fs::remove_file(&index);
-            Some(diffed?)
+            let mut diff = diffed?;
+            if matches!(origin, SalvageOrigin::Advertised(_)) {
+                // A worktree diff can omit a staged version that was then
+                // changed again, even when the file now matches HEAD.
+                let staged = self.git.run_bytes_env(
+                    src,
+                    [
+                        "diff",
+                        "--cached",
+                        "--binary",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        base,
+                        "--",
+                    ],
+                    &[],
+                )?;
+                if !staged.is_empty() && staged != diff {
+                    let now = crate::utc_now_stamp();
+                    let mut patch = format!("# hgl-ai salvage of {seat} {}#{} at {now}\n# staged changes against {base}\n", task.repo, task.issue).into_bytes();
+                    patch.extend(staged);
+                    let path = self.write_salvage(seat, task, &now, patch, None)?;
+                    let mut both = format!("# staged patch: {}\n", path.display()).into_bytes();
+                    both.extend(diff);
+                    diff = both;
+                }
+                if diff.is_empty() {
+                    return Err(TreeError::Invalid(
+                        "changes could not be captured in a patch".into(),
+                    ));
+                }
+            }
+            Some(diff)
         };
         let what = "a tree being removed";
         let s = Saved {
-            live_origin: made.is_none(),
+            origin,
             what,
             checkout: checkout.as_deref(),
             tips,
-            made,
             diff,
         };
         self.save(src, seat, task, s)
@@ -1140,19 +1181,23 @@ impl Trees {
             what,
             checkout,
             tips,
-            made,
             diff,
-            live_origin,
+            origin,
         } = saved;
         // Commits on origin, and those the tree was made at (a review tree's own merge).
         let mut not = vec!["--not".to_string()];
         // V3 overrides use live advertised tips. A tracking ref can outlive its
         // remote branch, which would silently omit private work from a bundle.
-        if live_origin {
-            not.extend(self.pushed_heads(cwd, &task.repo, "")?.1);
-        } else {
-            not.push("--remotes=origin".to_owned());
-        }
+        let made = match origin {
+            SalvageOrigin::Advertised(tips) => {
+                not.extend_from_slice(tips);
+                None
+            }
+            SalvageOrigin::Legacy(made) => {
+                not.push("--remotes=origin".to_owned());
+                made
+            }
+        };
         let origin = not.clone();
         if let Some(m) = made.filter(|m| !m.is_empty())
             && self.has_commit(cwd, m)?
@@ -1767,14 +1812,18 @@ impl Drop for CloneLock {
     }
 }
 
-/// What [`Trees::save`] salvages: the checkout commit, full refs, the commit the tree was
-/// made at, and the uncommitted changes.
+/// V2 uses tracking refs and the checkout's starting commit. V3 uses
+/// the same advertised tips for the whole preflight and every bundle.
+enum SalvageOrigin<'a> {
+    Legacy(Option<&'a str>),
+    Advertised(&'a [String]),
+}
+
 struct Saved<'a> {
-    live_origin: bool,
+    origin: SalvageOrigin<'a>,
     what: &'a str,
     checkout: Option<&'a str>,
     tips: &'a [String],
-    made: Option<&'a str>,
     diff: Option<Vec<u8>>,
 }
 

@@ -614,6 +614,18 @@ impl Trees {
         src: &Path,
         head: &str,
     ) -> std::result::Result<(), String> {
+        self.check_changes(src, head, false).map(|_| ())
+    }
+
+    /// For override salvage, permit only changes the patch can capture. Keep
+    /// checking later paths even after the first patchable edit.
+    pub(super) fn check_changes(
+        &self,
+        src: &Path,
+        head: &str,
+        salvage: bool,
+    ) -> std::result::Result<bool, String> {
+        let mut edits = false;
         // `S`: skip-worktree; a lower-case tag: assume-unchanged.
         for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
             let tag = line.chars().next().unwrap_or(' ');
@@ -635,6 +647,12 @@ impl Trees {
             match line.split_once(' ') {
                 Some(("!", path)) if is_build_output(src, path) => {}
                 Some(("!", path)) => return Err(format!("ignored {path} is not build output")),
+                Some(("?", path)) if salvage && !path.ends_with('/') => edits = true,
+                Some(("1" | "2", fields))
+                    if salvage && fields.split_whitespace().nth(1) == Some("N...") =>
+                {
+                    edits = true
+                }
                 Some(("?", path)) => return Err(format!("untracked {path}")),
                 _ if line.starts_with('#') => {}
                 _ => return Err("uncommitted changes".into()),
@@ -645,7 +663,7 @@ impl Trees {
         if !now.eq_ignore_ascii_case(head) {
             return Err("HEAD moved".into());
         }
-        Ok(())
+        Ok(edits)
     }
 }
 

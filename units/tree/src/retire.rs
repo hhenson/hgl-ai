@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 const JOURNAL: &str = ".removal.json";
 
 impl Trees {
-    pub(crate) fn retire(&self, key: &str) -> Result<Value> {
+    pub(crate) fn retire(&self, key: &str, salvage: bool) -> Result<Value> {
         let p = Place::parse(self, key)?;
         if p.suffix.is_some() {
             return Err(invalid("remove takes a whole place"));
@@ -15,7 +15,13 @@ impl Trees {
         let _held = self.inspect_lock(&p.root)?;
         if real_dir(&p.retired())? {
             let _guard = self.lock_clone(&p.repo)?;
-            return self.finish_place(&p);
+            let receipt = self.finish_place(&p)?;
+            // A plain request may finish an earlier salvage's cleanup, but
+            // only the salvage command can return that saved work's path.
+            if !salvage && !receipt["salvage"].is_null() {
+                return Err(TreeError::Refused("gone", format!("{key} is gone")));
+            }
+            return Ok(receipt);
         }
         if !real_dir(&p.root)? {
             if p.task.is_some() && !p.removed()? {
@@ -35,6 +41,8 @@ impl Trees {
         let mut local = None;
         let mut old = None;
         let mut copies = Vec::new();
+        let mut unpublished = Vec::new();
+        let mut patches = BTreeMap::new();
         for tree in trees {
             if tree.suffix.is_some() {
                 copies.push(tree.key.clone())
@@ -66,14 +74,81 @@ impl Trees {
             if tips.is_none() {
                 tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1)
             }
-            self.safe_to_move(&tree.dir, &file, tips.as_ref().unwrap())?;
+            let tips = tips.as_ref().unwrap();
+            let src = tree.dir.join("src");
+            let head = self
+                .head_and_state(&src)
+                .map_err(TreeError::BranchBlocked)?;
+            let commits = !self.published(&tree.dir, &file, &head, tips)?;
+            if !salvage {
+                let edits = self.checkout_is_clean(&src, &head).is_err();
+                let what = match (commits, edits) {
+                    (false, false) => continue,
+                    (true, false) => "commit",
+                    (false, true) => "edit",
+                    (true, true) => "commit and edit",
+                };
+                unpublished.push(format!("{} ({what})", tree.key));
+                continue;
+            }
+            // A pristine replay merge needs no bundle. With edits, keep the
+            // merge too so the patch has a recoverable base.
+            let edits = self
+                .check_changes(&src, &head, true)
+                .map_err(TreeError::BranchBlocked)?;
+            if commits || edits {
+                let refs = file
+                    .local()
+                    .map(|b| format!("refs/heads/{b}"))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let who = Seat::new(tree.suffix.unwrap_or("task"))?;
+                let patch = self
+                    .salvage_tree(
+                        &src,
+                        &who,
+                        task,
+                        &tree.dir,
+                        &refs,
+                        SalvageOrigin::Advertised(tips),
+                    )?
+                    .ok_or_else(|| invalid("could not save unpublished work"))?;
+                patches.insert(tree.key, patch);
+            }
         }
+        if !unpublished.is_empty() {
+            return Err(TreeError::Refused(
+                "not-on-forge",
+                format!("work not on forge in {}", unpublished.join(", ")),
+            ));
+        }
+        let saved = self.salvage_path(patches)?;
         let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
-            "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":null,
+            "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
         publish(&p.root.join(JOURNAL), &json!({"result":receipt,"old":old}))?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)
+    }
+
+    /// Keep v2's patch path for a single tree. For multiple trees return
+    /// one index of all the patches, each beside its optional Git bundle.
+    fn salvage_path(&self, mut patches: BTreeMap<String, PathBuf>) -> Result<Option<PathBuf>> {
+        if patches.len() <= 1 {
+            return Ok(patches.pop_first().map(|(_, path)| path));
+        }
+        let dir = self.layout.salvage_dir();
+        let mut index = tempfile::Builder::new()
+            .prefix("trees-")
+            .suffix(".json")
+            .tempfile_in(&dir)
+            .map_err(|e| TreeError::io(&dir, e))?;
+        serde_json::to_writer_pretty(&mut index, &patches).map_err(|source| TreeError::Json {
+            path: index.path().to_owned(),
+            source,
+        })?;
+        let (_, path) = index.keep().map_err(|e| TreeError::io(&dir, e.error))?;
+        Ok(Some(path))
     }
 
     fn finish_place(&self, p: &Place) -> Result<Value> {

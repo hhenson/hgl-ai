@@ -86,10 +86,12 @@ impl Ask {
                 Some("gate") if self.merge.is_some() && user.build() => {}
                 Some("test" | "debug") => {
                     if self.merge.is_some() {
-                        // An id alone cannot establish the two commits of a finished gate.
-                        return Err(invalid("cannot verify the finished gate result"));
-                    }
-                    if self.at.is_none() && self.create.is_none() {
+                        // Roles checks the pair against the gate result. Tree
+                        // checks the build id and the evidence available in Git.
+                        if self.from_build.is_none() {
+                            return Err(invalid("gate replay requires from_build"));
+                        }
+                    } else if self.at.is_none() && self.create.is_none() {
                         return Err(invalid("missing at"));
                     }
                 }
@@ -348,6 +350,21 @@ impl Trees {
         tips: &[String],
     ) -> Result<String> {
         let head = self.clean_head(dir, &file.repo)?;
+        if !self.published(dir, file, &head, tips)? {
+            return Err(TreeError::BranchBlocked(
+                "unpushed commit in checkout or local branch".into(),
+            ));
+        }
+        Ok(head)
+    }
+
+    pub(crate) fn published(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        head: &str,
+        tips: &[String],
+    ) -> Result<bool> {
         let src = dir.join("src");
         // A detached merge made here can be reproduced from its two pushed parents.
         if file.review
@@ -356,24 +373,29 @@ impl Trees {
             && base != topic
             && self
                 .git
-                .run(&src, ["show", "-s", "--format=%P", &head])?
+                .run(
+                    &src,
+                    ["--no-replace-objects", "show", "-s", "--format=%P", head],
+                )?
                 .trim()
                 == format!("{base} {topic}")
         {
             for oid in [base, topic] {
-                self.prove_pushed(&src, oid, tips, "merge parent is not pushed")?;
+                if !self.is_pushed(&src, oid, tips)? {
+                    return Ok(false);
+                }
             }
-        } else {
-            self.prove_pushed(&src, &head, tips, "unpushed HEAD")?;
+        } else if !self.is_pushed(&src, head, tips)? {
+            return Ok(false);
         }
         if let Some(local) = file.local() {
             check_branch(local)?;
             let name = format!("refs/heads/{local}");
             if self.has_ref(&src, &name)? {
-                self.prove_pushed(&src, &self.rev(&src, &name)?, tips, "unpushed local branch")?;
+                return self.is_pushed(&src, &self.rev(&src, &name)?, tips);
             }
         }
-        Ok(head)
+        Ok(true)
     }
 
     fn checkout(&self, p: &Place, task: &TaskKey, ask: &Ask, reused: bool) -> Result<TaskFile> {
@@ -392,9 +414,13 @@ impl Trees {
                 .ok_or_else(|| invalid("missing head"))?;
             (at, at)
         };
-        let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
+        let replay = ask.merge.is_some() && matches!(p.suffix, Some("test" | "debug"));
+        let (main, tips) =
+            self.pushed_heads(&clone, &task.repo, if replay { "main" } else { "" })?;
         self.prove_pushed(&clone, head, &tips, "requested head is not pushed")?;
-        if base != head {
+        if replay {
+            self.prove_pushed(&clone, base, &[main], "gate replay base is not on main")?;
+        } else if base != head {
             self.prove_pushed(&clone, base, &tips, "requested base is not pushed")?;
         }
         let dir = &p.dir;

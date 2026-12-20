@@ -18,12 +18,19 @@ serves the repository. Legacy seat directories still list, rebind and remove.
 
 A stable lock serializes changes to the place. `make` and `copy` leave the
 tree's user in `user.json` until a matching `free`. A reviewer needs `at`.
-Test and debug copies require a pushed commit. Gate copies use two full
-commit hashes. Tree has no hub identity and stores no build records.
+Test and debug copies use a pushed commit or replay a gate with
+`from_build` and `merge`. Roles checks the gate result. Tree verifies both
+commits against Git and requires the replay base to be on the forge's
+`main`. It has no hub identity and stores no build records.
 
-`remove` checks every claim and refuses unpublished worker work.
-Renaming the whole place commits removal. A retry
-finishes Git cleanup and leaves a mark for the task.
+`remove KEY` checks every claim and reports unpublished commits and edits
+in each worker tree as `not-on-forge`. For an override, `remove KEY --salvage`
+saves the work outside the place first. The result's `salvage` is null,
+a patch path, or a JSON file mapping each affected key to its patch.
+A Git bundle beside a patch holds unpublished commits. A patch names a
+separate staged patch if the index has different edits. Gate copies are
+disposable. Renaming the whole place commits removal. A retry finishes
+Git cleanup and leaves a mark for the task.
 
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.

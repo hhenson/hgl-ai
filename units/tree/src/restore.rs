@@ -86,6 +86,14 @@ impl Trees {
         tips: &[String],
         why: &str,
     ) -> Result<()> {
+        if self.is_pushed(src, head, tips)? {
+            Ok(())
+        } else {
+            Err(blocked(why))
+        }
+    }
+
+    pub(crate) fn is_pushed(&self, src: &Path, head: &str, tips: &[String]) -> Result<bool> {
         let args = [
             "--no-replace-objects",
             "rev-list",
@@ -102,10 +110,10 @@ impl Trees {
                 )
                 .map_err(|_| blocked("could not verify pushed ancestry"))?;
             if private.is_empty() {
-                return Ok(());
+                return Ok(true);
             }
         }
-        Err(blocked(why))
+        Ok(false)
     }
 
     /// The caller observed a detached HEAD. A PR verdict also pins the already verified

@@ -145,7 +145,7 @@ fn one_place_across_turns_and_builds() {
     fs::write(&edit, "draft").unwrap();
     f.err(&["make"], review(&f.base), "not-clean");
     f.err(&["set-branch", KEY, "q12-fix"], Value::Null, "not-clean");
-    f.err(&["remove", KEY], Value::Null, "not-clean");
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
     fs::remove_file(edit).unwrap();
     assert_eq!(dir(&f.ok(&["make"], review(&f.base))), root);
     f.free(KEY, turn("review-final"));
@@ -264,7 +264,7 @@ fn copies_are_isolated_and_retired_together() {
             path.file_name().unwrap().to_str().unwrap(),
             "unpublished",
         );
-        f.err(&["remove", KEY], Value::Null, "not-clean");
+        f.err(&["remove", KEY], Value::Null, "not-on-forge");
         assert!(gate.exists() && scratch.exists());
         assert_eq!(f.head(path), private);
         f.git
@@ -283,6 +283,7 @@ fn copies_are_isolated_and_retired_together() {
     }
     let removed = f.ok(&["remove", KEY], Value::Null);
     assert_eq!(removed["marked"], true);
+    assert_eq!(removed["salvage"], Value::Null);
     assert_eq!(removed["trees"].as_array().unwrap().len(), 3);
     assert!(!worker.parent().unwrap().exists());
     assert_eq!(f.ok(&["list"], Value::Null), json!([]));
@@ -357,7 +358,7 @@ fn exact_review_and_main_build_only() {
 }
 
 #[test]
-fn merge_requires_full_commits_and_finished_gate_evidence() {
+fn make_and_gate_merge_only_full_commits_for_builds() {
     let f = Fixture::new();
     let mut req = make();
     req["merge"] = f.merge();
@@ -372,16 +373,143 @@ fn merge_requires_full_commits_and_finished_gate_evidence() {
     let mut gate = f.gate();
     gate["merge"]["base"] = "main".into();
     f.err(&["copy"], gate, "bad-request");
+    // Only a replay checks ancestry on main. A builder pinning a gate
+    // supplies the two commits itself.
+    let mut gate = f.gate();
+    gate["merge"] = json!({"head":f.base,"base":f.head});
+    f.ok(&["copy"], gate);
+    f.free(&format!("{KEY}=gate"), build());
+    f.ok(&["remove", KEY], Value::Null);
+}
+
+#[test]
+fn replay_requires_a_build_id_two_pushed_commits_and_a_base_on_main() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let private = commit(&f.git, &worker.join("src"), "private", "draft", "private");
+    // A later main must still reach the requested base. It is never merged instead.
+    commit(&f.git, &f.seed, "newer", "new", "advance");
+    f.git.run(&f.seed, ["push", "origin", "main"]).unwrap();
     for purpose in ["test", "debug"] {
         let mut req =
             json!({"purpose":purpose,"task":task(),"user":turn(purpose),"merge":f.merge()});
         f.err(&["copy"], req.clone(), "bad-request");
         req["from_build"] = ID.into();
-        f.err(&["copy"], req.clone(), "bad-request");
-        f.ok(&["copy"], copy(purpose, &f.head));
+        for field in ["head", "base"] {
+            let mut wrong = req.clone();
+            wrong["merge"][field] = json!(private);
+            f.err(&["copy"], wrong, "not-clean");
+        }
+        let mut wrong = req.clone();
+        wrong["merge"] = json!({"head":f.base,"base":f.head});
+        f.err(&["copy"], wrong, "not-clean");
+        let replay = f.ok(&["copy"], req);
+        let src = dir(&replay).join("src");
+        assert!(src.join("topic").exists() && src.join("base").exists());
+        assert!(!src.join("newer").exists());
+        let parents = f
+            .git
+            .run(&src, ["show", "-s", "--format=%P", "HEAD"])
+            .unwrap();
+        assert_eq!(parents.trim(), format!("{} {}", f.base, f.head));
         f.free(&format!("{KEY}={purpose}"), turn(purpose));
     }
-    f.ok(&["remove", KEY], Value::Null);
+    assert_eq!(f.head(&worker), private);
+}
+
+#[test]
+fn salvage_skips_clean_replays_and_disposable_gate_changes() {
+    let f = Fixture::new();
+    let replay = json!({"purpose":"debug","task":task(),"user":turn("debug"),"merge":f.merge(),"from_build":ID});
+    f.ok(&["copy"], replay);
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    let gate = dir(&f.ok(&["copy"], f.gate()));
+    fs::write(gate.join("src/leftover"), "failed gate").unwrap();
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "in-use");
+    f.free(&format!("{KEY}=gate"), build());
+    let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert_eq!(removed.get("salvage"), Some(&Value::Null));
+    assert!(!gate.parent().unwrap().exists());
+    assert!(!f.root.join("work/salvage").exists());
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "gone");
+}
+
+#[test]
+fn ordinary_removal_names_all_work_and_salvage_preserves_it_together() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.base)));
+    let test_key = format!("{KEY}=test");
+    let debug_key = format!("{KEY}=debug");
+    fs::write(worker.join("src/notes"), "worker draft").unwrap();
+    let probe = commit(&f.git, &test.join("src"), "probe", "mine", "test probe");
+    let private = commit(&f.git, &debug.join("src"), "changes", "local", "debug work");
+    fs::write(debug.join("src/changes"), "debug draft").unwrap();
+    f.free(KEY, turn("impl"));
+    f.free(&test_key, turn("test"));
+    f.free(&debug_key, turn("debug"));
+    let (code, error) = f.call(&["remove", KEY], Value::Null);
+    assert_eq!(code, 1);
+    assert_eq!(error["code"], "not-on-forge");
+    let why = error["error"].as_str().unwrap();
+    for (key, work) in [
+        (KEY, "edit"),
+        (&test_key, "commit"),
+        (&debug_key, "commit and edit"),
+    ] {
+        assert!(why.contains(&format!("{key} ({work})")), "{why}");
+    }
+    assert_eq!(f.head(&test), probe);
+    assert_eq!(f.head(&debug), private);
+    assert!(worker.join("src/notes").exists());
+    assert!(!f.root.join("work/salvage").exists());
+    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    // Failure to write salvage must leave all trees available to retry.
+    let blocked = f.root.join("work/salvage");
+    fs::write(&blocked, "blocked").unwrap();
+    assert_ne!(f.call(&["remove", KEY, "--salvage"], Value::Null).0, 0);
+    assert_eq!(f.head(&test), probe);
+    assert_eq!(f.head(&debug), private);
+    assert!(worker.join("src/notes").exists());
+    assert!(!f.root.join("work/.tasks/.removed-demo#12").exists());
+    fs::remove_file(blocked).unwrap();
+    let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(!worker.parent().unwrap().exists());
+    let index = fs::read(removed["salvage"].as_str().unwrap()).unwrap();
+    let patches: Value = serde_json::from_slice(&index).unwrap();
+    assert_eq!(patches.as_object().unwrap().len(), 3);
+    for (key, text) in [(KEY, "worker draft"), (&debug_key, "debug draft")] {
+        let patch = fs::read_to_string(patches[key].as_str().unwrap()).unwrap();
+        assert!(patch.contains(text));
+    }
+    for (key, oid) in [(&test_key, probe), (&debug_key, private)] {
+        let bundle = Path::new(patches[key].as_str().unwrap()).with_extension("bundle");
+        let heads = f
+            .git
+            .run(&f.seed, ["bundle", "list-heads", bundle.to_str().unwrap()])
+            .unwrap();
+        assert!(heads.contains(&oid));
+    }
+    f.err(&["make"], make(), "removed");
+}
+
+#[test]
+fn salvage_keeps_distinct_index_and_worktree_edits() {
+    let f = Fixture::new();
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    fs::write(src.join("base"), "staged only").unwrap();
+    f.git.run(&src, ["add", "base"]).unwrap();
+    fs::write(src.join("base"), "unstaged instead").unwrap();
+    f.free(KEY, turn("impl"));
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = fs::read_to_string(saved["salvage"].as_str().unwrap()).unwrap();
+    assert!(patch.contains("unstaged instead"));
+    let index = patch
+        .lines()
+        .find_map(|l| l.strip_prefix("# staged patch: "))
+        .unwrap();
+    assert!(fs::read_to_string(index).unwrap().contains("staged only"));
 }
 
 #[test]
@@ -421,12 +549,24 @@ fn unpushed_or_hidden_work_cannot_be_discarded() {
             ["update-ref", "refs/remotes/origin/deleted", &private],
         )
         .unwrap();
-    f.err(&["remove", KEY], Value::Null, "not-clean");
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
     fs::write(src.join(".gitignore"), "ignored\n").unwrap();
     fs::write(src.join("ignored"), "keep me").unwrap();
-    f.err(&["remove", KEY], Value::Null, "not-clean");
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
     assert_eq!(fs::read_to_string(src.join("ignored")).unwrap(), "keep me");
     assert_eq!(f.head(&path), private);
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "not-clean");
+    fs::remove_file(src.join("ignored")).unwrap();
+    let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let patch = Path::new(removed["salvage"].as_str().unwrap());
+    let bundle = patch.with_extension("bundle");
+    let heads = f
+        .git
+        .run(&f.seed, ["bundle", "list-heads", bundle.to_str().unwrap()])
+        .unwrap();
+    assert!(heads.contains(&private));
+    assert!(fs::read_to_string(patch).unwrap().contains(".gitignore"));
+    assert!(!path.exists());
 }
 
 // Roles' clean-report tests reduced to the local tree boundary.
