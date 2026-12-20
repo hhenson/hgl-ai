@@ -81,6 +81,45 @@ impl Bus {
         let matches: &(dyn Fn(&str) -> bool + Send + Sync) = &|l| l == line;
         append_decision(self, line, Some(matches)).await
     }
+
+    /// [`Bus::decision_once`] for a review policy write (hgl-ai#2526): each attempt is
+    /// fenced like the policy's own writes, on the review policy's marker (which only its
+    /// writer may publish) and the stream `identity` captured before the write, so a
+    /// refused writer appends nothing and a replaced bucket gets no stale line.
+    pub async fn review_policy_decision(&self, line: &str, identity: i128) -> Result<()> {
+        if line.len() > DECISION_LINE_MAX {
+            return Err(BusError::Nats(format!(
+                "a decision line is at most {DECISION_LINE_MAX} bytes; this one is {}",
+                line.len()
+            )));
+        }
+        let line = line.replace(['\n', '\r'], " ");
+        let line = line.trim();
+        for _ in 0..64 {
+            let (entry, rev) = self.state_last(KEY_DECISIONS).await?;
+            let text = entry.map(|e| e.value).unwrap_or_default();
+            if text.lines().any(|l| l == line) {
+                return Ok(());
+            }
+            let value = appended(&text, line);
+            match self
+                .fenced_cas(
+                    hgl_ai_proto::review_policy::FENCE,
+                    KEY_DECISIONS,
+                    &value,
+                    rev,
+                    identity,
+                )
+                .await
+            {
+                Err(BusError::Conflict { .. }) => continue,
+                other => return other,
+            }
+        }
+        Err(BusError::Nats(format!(
+            "{KEY_DECISIONS}: other writers keep changing it"
+        )))
+    }
 }
 
 #[cfg(test)]
