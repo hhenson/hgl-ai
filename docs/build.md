@@ -1954,8 +1954,9 @@ pass of the same tree must carry it too. A change that cannot be classified (no 
 a conflict) accepts no `pass`. A release cut is gated whatever `verdicts_skip_paths` says,
 at dispatch as at the gate. Other pull requests keep the reduced gate. A recipe with
 `[release]` needs builders of recipe schema 7: activation refuses it while an older
-reader is live. A recipe declares `[release]` only after a builder that reads it is
-deployed (a follow-up for the compiler). The merge gate, `build gate`, the ahead and
+reader is live, so a recipe declares `[release]` only after a builder that reads it is
+deployed; the compiler's recipe declares its release notes (`docs/releases`) and the
+nightly's steps of each platform. The merge gate, `build gate`, the ahead and
 Ready schedulers, the land check and the Land citations all classify the cut, and a cut
 precedes a `verdicts_skip_paths` exemption in each. Only a caller that gives the verdict
 read no landing trees (`InspectAhead`) does not.
