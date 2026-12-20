@@ -178,6 +178,15 @@ struct Reviews {
     conflict: Option<String>,
 }
 
+impl Rules {
+    fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
+        self.mix
+            .iter()
+            .filter(move |row| row.role == w.role && row.class == class)
+            .flat_map(|row| &row.models)
+    }
+}
+
 impl Pool<'_> {
     fn family(&self, model: &str) -> Result<&str, String> {
         self.families
@@ -186,30 +195,18 @@ impl Pool<'_> {
             .ok_or_else(|| format!("unknown family for {model}"))
     }
 
-    fn writers(
-        &self,
-        task: &Task,
-        replacement: Option<&Binding>,
-    ) -> Result<BTreeSet<String>, String> {
+    fn implementor_family(&self, binding: &Binding) -> Result<&str, String> {
+        self.family(
+            binding
+                .model
+                .as_deref()
+                .ok_or("missing implementor model")?,
+        )
+    }
+
+    fn actual_writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
         let work = self.snapshot.tasks.get(task);
         let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
-        // A new implementor replaces the prospective author. Actual writers stay.
-        for binding in self
-            .snapshot
-            .bindings(&task.worker("impl"))
-            .filter(|_| replacement.is_none())
-            .chain(replacement)
-        {
-            writers.insert(
-                self.family(
-                    binding
-                        .model
-                        .as_deref()
-                        .ok_or("missing implementor model")?,
-                )?
-                .into(),
-            );
-        }
         if let Some(name) = work.and_then(|w| w.control.as_ref()) {
             let model = self
                 .rules
@@ -219,6 +216,14 @@ impl Pool<'_> {
                 .and_then(|s| s.model.as_ref())
                 .ok_or("missing control model")?;
             writers.insert(self.family(model)?.into());
+        }
+        Ok(writers)
+    }
+
+    fn writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
+        let mut writers = self.actual_writers(task)?;
+        for binding in self.snapshot.bindings(&task.worker("impl")) {
+            writers.insert(self.implementor_family(binding)?.into());
         }
         Ok(writers)
     }
@@ -266,15 +271,9 @@ impl Pool<'_> {
                 model: None,
             }]);
         }
-        let offers = self
-            .rules
-            .mix
-            .iter()
-            .filter(|row| row.role == w.role && row.class == class)
-            .flat_map(|row| &row.models);
         let mut eligible = Vec::new();
         let mut skipped = BTreeSet::new();
-        for (order, offer) in offers.enumerate() {
+        for (order, offer) in self.rules.offers(w, class).enumerate() {
             let model = &offer.model;
             for login in &offer.accounts {
                 let candidate = || -> Result<Candidate, String> {
@@ -415,7 +414,7 @@ impl Pool<'_> {
         }
         let counts = self.counts(w, &BTreeSet::new());
         let writers = if review(&w.role) {
-            self.writers(&w.task, None)?
+            self.writers(&w.task)?
         } else {
             BTreeSet::new()
         };
@@ -484,8 +483,17 @@ impl Pool<'_> {
         replacement: Option<&Binding>,
     ) -> Result<Reviews, String> {
         let s = self.snapshot;
-        let author = replacement.filter(|_| task == &worker.task && worker.role == "impl");
-        let writers = self.writers(task, author)?;
+        let author = replacement
+            .filter(|_| task == &worker.task && worker.role == "impl")
+            .map(|b| self.implementor_family(b))
+            .transpose()?;
+        // Replace the prospective implementor. Actual writers survive a handover.
+        let mut writers = if author.is_some() {
+            self.actual_writers(task)?
+        } else {
+            self.writers(task)?
+        };
+        let new_family = author.is_some_and(|family| writers.insert(family.into()));
         // Independence includes pending handovers and reviewers that
         // are still bound even though the new mix dropped their role.
         let current = s
@@ -513,11 +521,12 @@ impl Pool<'_> {
             for b in s.bindings(&w) {
                 bound = true;
                 let model = b.model.as_deref().ok_or("missing review model")?;
-                if writers.contains(self.family(model)?) {
+                let family = self.family(model)?;
+                if writers.contains(family) {
                     let why = format!("{role}: {model} no longer independent");
                     // A new author may never invalidate a bound review. A
                     // pre-existing conflict can be repaired by a handover.
-                    if author.is_some() {
+                    if author == Some(family) {
                         return Err(why);
                     }
                     conflict = Some(why);
@@ -528,6 +537,26 @@ impl Pool<'_> {
             }
         }
         stages.sort_by_key(Worker::priority);
+        // Workflow 12 requires an independent account for every unbound
+        // stage even when temporary limits leave the landing count unchanged.
+        if new_family {
+            for stage in &stages {
+                let independent = self.rules.offers(stage, class).any(|offer| {
+                    self.family(&offer.model)
+                        .is_ok_and(|family| !writers.contains(family))
+                        && offer
+                            .accounts
+                            .iter()
+                            .any(|a| self.rules.accounts.contains_key(a))
+                });
+                if !independent {
+                    return Err(format!(
+                        "{}#{} {} needs an independent family outside {:?} with an account",
+                        task.repo, task.issue, stage.role, writers
+                    ));
+                }
+            }
+        }
         Ok(Reviews {
             class,
             writers,

@@ -15,8 +15,10 @@ worker. Admission requires room for all reviews at once. For work in
 hand, the picker counts how many tasks can land by fitting each task's
 remaining reviews together and releasing its slots on landing. It takes
 the first candidate in preference order that maximizes this count and
-waits if every choice would lower it. A pending handover keeps both
-bindings in force for independence checks.
+waits if every choice would lower it. A new writing family must leave
+an independent family with a configured account for each unbound review,
+even during a hold. A pending handover keeps both bindings in force for
+independence checks.
 
 An issue label change supplies the class. If the queue has folded later
 events, the coordinator checks the task timeline and reads intervening

@@ -707,13 +707,106 @@ fn an_outgoing_author_only_excludes_its_family_if_it_wrote() {
         .unwrap();
     assert!(f.select(1, "review").is_err());
     f.snapshot.workers.get_mut(&w).unwrap().cleared = false;
-    // Rule 4 permits a tie at zero. With frontier also offered for
-    // review, waiting can land and switching would lose both families.
-    assert!(pick(&f).is_ok());
+    assert!(pick(&f).unwrap_err().contains("independent"));
     f.rules.mix[1]
         .models
         .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
     assert!(pick(&f).unwrap_err().contains("independent"));
+}
+
+#[test]
+fn a_held_reviewer_still_needs_an_independent_family_after_failover() {
+    let mut f = fixtures();
+    let w = task(1).worker("impl");
+    f.bound(1, "impl", "a", "balanced");
+    f.snapshot
+        .record_turn(&json!({"seat":w.parts(),"can_write":true,"family":"one"}))
+        .unwrap();
+    f.rules.dispatch_hold.holds = vec![json!({"covers":{"kind":"account","account":"c"}})];
+    f.rules.mix[1].models = serde_json::from_value(json!([
+        offer("frontier", &["c"]),
+        offer("balanced", &["c"]),
+        offer("final", &["missing"])
+    ]))
+    .unwrap();
+    let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Failover, None);
+    // Neither a writer nor an offer without a configured account suffices.
+    assert!(pick(&f).unwrap_err().contains("independent"));
+    // The hold affects today's landing count, but c can review after release.
+    f.rules.mix[1].models[2].accounts.push("c".into());
+    assert_eq!(pick(&f).unwrap().binding.host, "b");
+}
+
+#[test]
+fn a_held_final_cannot_hide_loss_of_the_first_review_on_rebind() {
+    let mut f = fixtures();
+    f.bound(1, "impl", "a", "balanced");
+    f.rules.dispatch_hold.holds = vec![json!({"covers":{"kind":"role","role":"review-final"}})];
+    for row in &mut f.rules.mix[..3] {
+        row.class = Complexity::Complex;
+    }
+    f.rules.mix[0].models.reverse();
+    // Another class's independent offer cannot rescue the upgrade.
+    f.rules
+        .mix
+        .push(serde_json::from_value(row("review", json!([offer("final", &["c"])]))).unwrap());
+    let pick = f
+        .pool()
+        .recommend(
+            &task(1).worker("impl"),
+            Complexity::Complex,
+            Request::Rebind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pick.binding.model.as_deref(), Some("balanced"));
+}
+
+#[test]
+fn an_existing_writer_can_move_even_if_the_review_mix_is_already_blocked() {
+    for control in [false, true] {
+        let mut f = fixtures();
+        let worker = task(1).worker("impl");
+        f.bound(1, "impl", "a", "balanced");
+        if control {
+            f.rules.seat.push(Control {
+                name: "ctl".into(),
+                account: Some("c".into()),
+                model: Some("frontier".into()),
+            });
+            f.snapshot.tasks.get_mut(&task(1)).unwrap().control = Some("ctl".into());
+        } else {
+            f.snapshot
+                .record_turn(&json!({"seat":worker.parts(),"can_write":true,"family":"two"}))
+                .unwrap();
+        }
+        // The sole review family already wrote. Moving to it adds no writer.
+        let next = f
+            .pool()
+            .recommend(&worker, CLASS, Request::Failover, None)
+            .unwrap();
+        assert_eq!(next.binding.model.as_deref(), Some("frontier"));
+    }
+}
+
+#[test]
+fn an_existing_review_conflict_allows_an_unrelated_replacement_author() {
+    let w = task(1).worker("impl");
+    for request in [Request::Failover, Request::Rebind] {
+        let mut f = fixtures();
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, "review", "c", "frontier");
+        f.snapshot
+            .record_turn(&json!({"seat":w.parts(),"can_write":true,"family":"two"}))
+            .unwrap();
+        f.rules.mix[0].models.remove(0);
+        let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, request, None);
+        assert!(pick(&f).unwrap_err().contains("independent"));
+        f.rules.mix[0]
+            .models
+            .push(serde_json::from_value(offer("balanced", &["c"])).unwrap());
+        assert_eq!(pick(&f).unwrap().binding.host, "c");
+    }
 }
 
 #[test]
