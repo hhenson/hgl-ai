@@ -499,8 +499,12 @@ const INNER: &str = r#"r=$HGL_AI_CAP_REPORT
 unset HGL_AI_CAP_REPORT
 echo started > "$r"
 trap : INT TERM HUP
-"$@"
+# Keep the shell's signal diagnostics off the result stream. Restore the
+# original stderr in the child before exec, including for exec failures.
+exec 3>&2 2>/dev/null
+(exec 2>&3 3>&-; exec "$@")
 rc=$?
+exec 2>&3 3>&-
 cg=
 while IFS= read -r line; do
   case $line in 0::*) cg=/sys/fs/cgroup${line#0::} ;; esac
@@ -1957,6 +1961,25 @@ fn run_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the scope reporter even when the test host has no user bus.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn scope_keeps_child_stderr_without_shell_signal_diagnostics() {
+        for (signal, code) in [("TERM", STATUS_TERM), ("KILL", STATUS_KILL)] {
+            let report = tempfile::NamedTempFile::new().unwrap();
+            let out = Command::new("/bin/sh")
+                .args(["-c", INNER, PREFIX, "/bin/sh", "-c"])
+                .arg(format!("echo child >&2; kill -{signal} $$"))
+                .env(REPORT_ENV, report.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(code));
+            assert_eq!(out.stderr, b"child\n");
+            let text = std::fs::read_to_string(report.path()).unwrap();
+            assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
+        }
+    }
 
     #[cfg(feature = "integration")]
     #[test]
