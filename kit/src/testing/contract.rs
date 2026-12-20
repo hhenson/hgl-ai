@@ -325,12 +325,21 @@ async fn ask_examples(
                 }
             };
             // By its place: a bad example may share its id with another.
-            let Some(status) = wait(running, answering, |s| s.settled.contains(&given.place)).await
+            // A pass settles the shared delivery without answering. The player
+            // also takes the addressed copy as that host. Judge its answer.
+            let destination = |s: &Status| {
+                s.passed
+                    .iter()
+                    .find(|(from, _)| *from == given.place)
+                    .map_or_else(|| given.place.clone(), |(_, to)| to.clone())
+            };
+            let Some(status) =
+                wait(running, answering, |s| s.settled.contains(&destination(s))).await
             else {
                 return;
             };
             r.played.push(ex.file.display().to_string());
-            if status.unread.contains(&given.place) {
+            if status.unread.contains(&destination(&status)) {
                 if good {
                     r.findings.push(format!("{file}: the kit cannot read it"));
                 }
