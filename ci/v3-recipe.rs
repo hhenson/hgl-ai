@@ -85,12 +85,23 @@ fn execute(recipe: &Recipe, step: &Step, script: &str, passed: &BTreeSet<&str>) 
         cmd.arg("-c").current_dir(&cwd).envs(&vars);
         cmd
     };
+    let path = vars
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| env::var_os("PATH"))
+        .unwrap_or_default();
     for need in step.needs() {
         match need {
             Need::Step(name) => ensure!(passed.contains(name.as_str()), "unavailable step {name}"),
             Need::Tool(name) => ensure!(
+                // Test executable files from the step cwd, including relative
+                // and empty PATH entries. Shell keywords and builtins don't count.
                 shell()
-                    .args([r#"command -v -- "$1" >/dev/null"#, "sh", &name])
+                    .args([
+                        r#"for f do [ -f "$f" ] && [ -x "$f" ] && exit 0; done; exit 1"#,
+                        "sh"
+                    ])
+                    .args(env::split_paths(&path).map(|dir| dir.join(&name)))
                     .status()?
                     .success(),
                 "missing tool {name}"
@@ -119,12 +130,8 @@ fn main() -> Result<()> {
         "aarch64" => Arch::Aarch64,
         _ => bail!("unsupported architecture"),
     };
-    let path = Path::new("recipe.toml");
-    ensure!(
-        fs::symlink_metadata(path).context("recipe.toml")?.is_file(),
-        "expected regular recipe.toml"
-    );
-    let recipe = Recipe::parse(&fs::read_to_string(path)?)?;
+    let snapshot = env::args_os().nth(2).context("missing recipe snapshot")?;
+    let recipe = Recipe::parse(&fs::read_to_string(snapshot)?)?;
     ensure!(
         recipe.repo == "hgl-ai" && recipe.unit.as_deref() == Some(&unit),
         "wrong repo or unit"

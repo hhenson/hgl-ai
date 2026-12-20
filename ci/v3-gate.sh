@@ -279,6 +279,40 @@ for tool in $tools; do
 done
 stop_on_failure
 
+# The original integration fixtures copy only this script and the list,
+# with stub Cargo and no root manifest. Only the pre-recipe suite (HGL_AI_CI)
+# expects the kit's fixed commands. CHECKS exercises the file checks alone.
+stub_unit() {
+  [ ! -f Cargo.toml ] && [ ! -f ci/v3-recipe.rs ] && [ ! -f units/checks/src/recipe.rs ] &&
+    [ "$(cat "units/$1/Cargo.toml")" = "[package]
+[workspace]" ] &&
+    { [ -n "${HGL_AI_CI:-}" ] || { [ -n "${CHECKS:-}" ] && [ -f "units/$1/recipe.toml" ]; }; }
+}
+
+# Pin the gated tree before checks, kit or any unit can edit the checkout.
+# A named local run takes the working copy, including uncommitted edits.
+recipe_tree=
+recipes=
+verify_recipe() {
+  path=units/$1/recipe.toml
+  if [ -n "$recipe_tree" ]; then
+    git cat-file blob "$recipe_tree:$path" >"$scratch/$1.toml" || die "$path: cannot snapshot"
+  fi
+  [ -f "$path" ] && [ ! -L "$path" ] && cmp -s "$scratch/$1.toml" "$path" ||
+    die "$path: recipe changed"
+}
+for unit in $gated; do
+  if stub_unit "$unit"; then continue; fi
+  recipes="$recipes $unit"
+  if [ -n "$name" ]; then
+    path=units/$unit/recipe.toml
+    [ -f "$path" ] && [ ! -L "$path" ] && cp "$path" "$scratch/$unit.toml" || die "$path: cannot snapshot"
+  else
+    [ -n "$recipe_tree" ] || recipe_tree=$(git rev-parse --verify 'HEAD^{tree}') || die "cannot pin recipe tree"
+  fi
+  verify_recipe "$unit"
+done
+
 # One command of the units/checks program, run from the repository root: its findings
 # name the rule and the file, and its exit 0 passes.
 checks() {
@@ -328,31 +362,31 @@ gate() {
   tests "$1"
 }
 
-# Add a temporary binary to a scratch copy of checks' locked manifest. Keep
-# the same relative path to the kit and use this checkout's parser unchanged.
+# Give Cargo one package identity per checkout. The locked manifest is the
+# only generated input. Publish changes atomically for concurrent gate lanes.
 prepare_runner() {
-  runner=$scratch/runner/checks
+  runner=$root/target/v3-gate
   mkdir -p "$runner" &&
-    ln -s "$root/kit" "$scratch/kit" &&
-    ln -s "$root/units/checks/src" "$runner/src" &&
-    cp units/checks/Cargo.toml units/checks/Cargo.lock ci/v3-recipe.rs "$runner/" &&
-    printf '\n[[bin]]\nname = "v3-recipe"\npath = "v3-recipe.rs"\n' >>"$runner/Cargo.toml" ||
+    link_input ../../units/checks/src "$runner/src" &&
+    link_input ../../units/checks/Cargo.lock "$runner/Cargo.lock" &&
+    manifest=$(mktemp "$runner/manifest.XXXXXX") &&
+    cat units/checks/Cargo.toml >"$manifest" &&
+    printf '\n[[bin]]\nname = "v3-recipe"\npath = "../../ci/v3-recipe.rs"\n' >>"$manifest" &&
+    mv "$manifest" "$runner/Cargo.toml" ||
     die "cannot prepare the recipe runner"
+}
+link_input() {
+  [ "$(readlink "$2")" = "$1" ] || ln -sfn "$1" "$2"
 }
 
 gate_unit() {
-  # The original integration fixtures copy only this script and the list,
-  # with stub Cargo and no root manifest. Only the pre-recipe suite (HGL_AI_CI)
-  # expects the kit's fixed commands. CHECKS exercises the file checks alone.
-  if [ ! -f Cargo.toml ] && [ ! -f ci/v3-recipe.rs ] && [ ! -f units/checks/src/recipe.rs ] &&
-    [ "$(cat "units/$1/Cargo.toml")" = "[package]
-[workspace]" ]; then
-    if [ -n "${HGL_AI_CI:-}" ]; then gate "units/$1"; return; fi
-    if [ -n "${CHECKS:-}" ] && [ -f "units/$1/recipe.toml" ]; then tests "units/$1"; return; fi
-  fi
+  case " $recipes " in
+    *" $1 "*) verify_recipe "$1" ;;
+    *) if [ -n "${HGL_AI_CI:-}" ]; then gate "units/$1"; else tests "units/$1"; fi; return ;;
+  esac
   [ -n "${runner:-}" ] || prepare_runner
   say "units/$1: recipe.toml"
-  if cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- "$1" &&
+  if cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- "$1" "$scratch/$1.toml" &&
     [ -d "$HGL_AI_BUILD_DIR" ]; then
     tests "units/$1"
   else
@@ -375,6 +409,7 @@ runner=
 for unit in $gated; do
   HGL_AI_BUILD_DIR="$scratch/build-$unit" CARGO_NET_OFFLINE=true gate_unit "$unit"
 done
+for unit in $recipes; do verify_recipe "$unit"; done
 
 stop_on_failure
 say "pass:${targets:- nothing to gate}"
