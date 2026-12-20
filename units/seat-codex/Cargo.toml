@@ -1,0 +1,37 @@
+[package]
+name = "hgl-ai-seat-codex"
+description = "The v3 seat adaptor for Codex (design/v3/3-contracts.md, seat adaptors)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+# A package of its own: the root workspace is crates/* and does not see it.
+[workspace]
+
+[[bin]]
+name = "seat-codex"
+path = "src/main.rs"
+
+[features]
+# The integration tier: the built program with a stand-in for the `codex` CLI.
+integration = []
+
+[dependencies]
+hgl-ai-kit = { path = "../../kit" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "process", "io-util", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+large_futures = "deny"

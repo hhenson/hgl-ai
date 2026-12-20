@@ -1,0 +1,970 @@
+//! The integration tier: the built `seat-codex`, with the stand-in of the `codex`
+//! CLI (`tests/stand-in/codex`). No test starts the real CLI, signs in or reads a
+//! login of the fleet. Each waits on the program's exit, never on time.
+#![cfg(feature = "integration")]
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use hgl_ai_kit::testing::player::Contracts;
+use serde_json::{Value, json};
+
+mod examples;
+
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/seat-codex");
+    }
+    env!("CARGO_BIN_EXE_seat-codex").into()
+}
+
+const MODEL: &str = "gpt-5";
+const OTHER: &str = "gpt-5-mini";
+
+struct Host {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    host_file: PathBuf,
+    cwd: PathBuf,
+}
+
+/// What one call of the program gave.
+struct Out {
+    code: i32,
+    lines: Vec<Value>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    fn result(&self) -> &Value {
+        self.lines.last().expect("a line")
+    }
+}
+
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let stand_in = examples::data("codex");
+        let host_file = root.join("host.toml");
+        std::fs::write(
+            &host_file,
+            format!(
+                "[seat-codex]\nlogins = \"{}\"\nprogram = \"{}\"\nhost = \"test-host\"\n",
+                root.join("logins").display(),
+                stand_in.display()
+            ),
+        )
+        .unwrap();
+        let cwd = root.join("work/src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        Host {
+            _dir: dir,
+            root,
+            host_file,
+            cwd,
+        }
+    }
+
+    /// The host file, with `program` in place of the stand-in.
+    fn set_program(&self, program: &Path) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        let text: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("program") {
+                    format!("program = \"{}\"\n", program.display())
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&self.host_file, text).unwrap();
+    }
+
+    /// Run the program with `args`, `input` on stdin, and wait for its exit.
+    fn call(&self, args: &[&str], input: &[u8]) -> Out {
+        let mut child = Command::new(binary())
+            .args(args)
+            .arg("--host-file")
+            .arg(&self.host_file)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("CODEX_HOME", self.root.join("wrong-login"))
+            .env("OPENAI_API_KEY", "fixture")
+            .env("CODEX_API_KEY", "fixture")
+            .env("HGL_AI_HUB_CREDENTIAL", "fixture")
+            .envs(ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))
+            .collect();
+        let out = Out {
+            code: out.status.code().unwrap_or(-1),
+            lines,
+            stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        check_contract(args, input, &out);
+        out
+    }
+
+    /// A command that takes a request file.
+    fn request(&self, verb: &str, req: Value) -> Out {
+        let file = self.root.join(format!("{verb}-req.json"));
+        std::fs::write(&file, req.to_string()).unwrap();
+        self.call(&[verb, "--request", file.to_str().unwrap(), "--json"], b"")
+    }
+
+    /// The login of `account`, signed in as `login` leaves it (written directly: the
+    /// sign-in itself has its own test).
+    fn signed_in(&self, account: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = self.root.join("logins").join(account);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            include_bytes!("../fixtures/codex-auth.synthetic.json"),
+        )
+        .unwrap();
+        let day = dir.join("sessions/2026/11/27");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(
+            day.join("rollout-example.jsonl"),
+            include_bytes!("../fixtures/codex-rollout.jsonl"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn binding_file(&self, number: u64) -> PathBuf {
+        let file = self.root.join(format!("binding-{number}.json"));
+        std::fs::write(&file, binding(number).to_string()).unwrap();
+        file
+    }
+
+    fn run(
+        &self,
+        account: &str,
+        number: u64,
+        model: &str,
+        resume: Option<&str>,
+        prompt: &str,
+    ) -> Out {
+        let binding = self.binding_file(number);
+        let mut args = vec![
+            "run",
+            "--account",
+            account,
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding.to_str().unwrap(),
+            "--cwd",
+            self.cwd.to_str().unwrap(),
+            "--model",
+            model,
+        ];
+        if let Some(r) = resume {
+            args.extend(["--resume", r]);
+        }
+        let out = self.call(&args, prompt.as_bytes());
+        // Reader check of cmd.seat.run.v1: exactly one result line, and it is the last.
+        let results = out.lines.iter().filter(|l| l["line"] == "result").count();
+        assert_eq!(results, 1, "{}", out.stdout);
+        assert_eq!(out.result()["line"], "result", "{}", out.stdout);
+        let ok = out.result()["result_ok"] == true && out.result()["ended"]["status"] == 0;
+        assert_eq!(out.code, if ok { 0 } else { 1 }, "{}", out.stdout);
+        out
+    }
+
+    fn where_(&self, account: &str, number: u64) -> PathBuf {
+        let out = self.request(
+            "where",
+            json!({"account": account, "binding": binding(number)}),
+        );
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        PathBuf::from(out.result()["dir"].as_str().unwrap())
+    }
+}
+
+fn binding(number: u64) -> Value {
+    json!({"seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}, "number": number})
+}
+
+/// The environment that roles gives a run (cmd.seat.run.v1 `env`), given to every call.
+const ENV: [(&str, &str); 3] = [
+    ("HGL_AI_SEAT", "impl-demo#12"),
+    ("HGL_AI_ROLE", "implementor"),
+    ("HGL_AI_TASK_DIR", "work/demo-12"),
+];
+
+/// The contract tier (#2484, Done when), on what the program wrote: each call of a
+/// seat command, as its contract's record (`args`, what the run was given, its `lines`,
+/// its `result`, its `exit`), passes the schema by the kit's `Contracts::check`.
+fn check_contract(args: &[&str], input: &[u8], out: &Out) {
+    let verb = args[0];
+    let commands = [
+        "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
+    ];
+    let id = if commands.contains(&verb) {
+        format!("cmd.seat.{verb}.v1")
+    } else if verb == "health" {
+        "health.v1".to_string()
+    } else {
+        return;
+    };
+    let mut record = json!({ "args": &args[1..], "exit": out.code });
+    let mut lines = out.lines.clone();
+    let result = if out.code == 2 {
+        Value::Null
+    } else {
+        lines.pop().unwrap_or(Value::Null)
+    };
+    if verb == "health" {
+        record = result;
+    } else {
+        if out.code == 2 {
+            assert!(out.stdout.is_empty() && out.stderr.contains("usage"));
+        } else {
+            record["result"] = result;
+        }
+        if verb == "run" || verb == "login" {
+            record["lines"] = lines.into();
+        }
+        if verb == "run" {
+            record["env"] = ENV.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            if let Some(i) = args.iter().position(|a| *a == "--binding")
+                && let Ok(text) = std::fs::read_to_string(args[i + 1])
+                && let Ok(b) = serde_json::from_str::<Value>(&text)
+            {
+                record["binding"] = b;
+            }
+        }
+        if verb == "login" && !input.is_empty() {
+            record["input"] = String::from_utf8_lossy(input).trim().into();
+        }
+        if let Some(i) = args.iter().position(|a| *a == "--request") {
+            let file = args[i + 1];
+            if let Ok(text) = std::fs::read_to_string(file) {
+                record["request"] = serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+    let mut contracts = Contracts::open(&examples::roots()).unwrap();
+    let errors = contracts.check(&id, &record);
+    assert!(errors.is_empty(), "{id}: {record}: {errors:?}");
+}
+
+fn file(dir: &Path, id: &str) -> PathBuf {
+    dir.join("sessions/2026/11/27")
+        .join(format!("rollout-2026-11-27T17-00-36-{id}.jsonl"))
+}
+fn session_text(dir: &Path, id: &str) -> String {
+    std::fs::read_to_string(file(dir, id)).unwrap()
+}
+fn kinds(out: &Out) -> Vec<&str> {
+    out.lines
+        .iter()
+        .map(|l| l["line"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let out = h.run("codex-a", 1, MODEL, None, "do the task");
+    assert_eq!(
+        kinds(&out),
+        ["started", "usage", "result"],
+        "{}",
+        out.stdout
+    );
+    let r = out.result();
+    let id = r["session_id"].as_str().unwrap();
+    assert_eq!(out.lines[0]["session_id"], id);
+    assert_eq!(out.lines[1]["input_tokens"], 15954);
+    assert_eq!(r["result_ok"], true);
+    assert_eq!(r["ended"], json!({"kind": "exited", "status": 0}));
+    assert_eq!(r["activity"], true);
+    assert_eq!(r["output_tokens"], 5);
+    let dir = h.where_("codex-a", 1);
+    assert!(file(&dir, id).is_file());
+    let tag: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("hgl-session.json")).unwrap()).unwrap();
+    assert_eq!(tag["name"], "gpt-5-[impl-demo#12]");
+
+    // The session's name continues it.
+    let again = h.run("codex-a", 1, MODEL, Some("gpt-5-[impl-demo#12]"), "go on");
+    assert_eq!(again.result()["session_id"], id);
+    assert!(session_text(&dir, id).contains(&format!("turn 2 of {id}")));
+}
+
+#[test]
+fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+
+    let quota = h.run("codex-a", 1, MODEL, None, "quota");
+    assert_eq!(
+        kinds(&quota),
+        ["started", "limit", "result"],
+        "{}",
+        quota.stdout
+    );
+    let r = quota.result();
+    assert_eq!(
+        (r["quota"].clone(), r["result_ok"].clone()),
+        (json!(true), json!(false))
+    );
+    assert!(r.get("refused").is_none());
+
+    let refused = h.run("codex-a", 1, MODEL, None, "refuse");
+    let r = refused.result();
+    assert_eq!(r["refused"], true, "{}", refused.stdout);
+    assert_eq!(r["quota"], false);
+    assert_eq!(r["ended"], json!({"kind": "exited", "status": 1}));
+
+    let crash = h.run("codex-a", 1, MODEL, None, "crash");
+    let r = crash.result();
+    assert_eq!(r["result_ok"], Value::Null, "{}", crash.stdout);
+    assert_eq!(r["ended"], json!({"kind": "exited", "status": 139}));
+    assert!(r.get("refused").is_none() && r["quota"] == false);
+}
+
+#[test]
+fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let one = h.run("codex-a", 1, MODEL, None, "first");
+    let two = h.run("codex-a", 2, MODEL, None, "second");
+    let (id1, id2) = (
+        one.result()["session_id"].as_str().unwrap().to_string(),
+        two.result()["session_id"].as_str().unwrap().to_string(),
+    );
+    let (d1, d2) = (h.where_("codex-a", 1), h.where_("codex-a", 2));
+    assert_ne!(d1, d2);
+    assert_eq!(
+        h.run("codex-a", 1, MODEL, Some(&id2), "other").result()["ended"]["kind"],
+        "cannot-start"
+    );
+    assert_eq!(
+        h.run("codex-a", 1, OTHER, Some(&id1), "model").result()["ended"]["kind"],
+        "cannot-start"
+    );
+    assert!(file(&d1, &id1).is_file() && !file(&d1, &id2).exists());
+    assert!(file(&d2, &id2).is_file() && !file(&d2, &id1).exists());
+
+    let forgot = h.request(
+        "forget",
+        json!({"account": "codex-a", "binding": binding(1)}),
+    );
+    assert_eq!(
+        (forgot.code, forgot.result().clone()),
+        (0, json!({"forgotten": true}))
+    );
+    assert!(!file(&d1, &id1).exists());
+    assert!(file(&d2, &id2).is_file(), "the other binding's copy stays");
+    let again = h.request(
+        "forget",
+        json!({"account": "codex-a", "binding": binding(1)}),
+    );
+    assert_eq!(again.result(), &json!({"forgotten": false}));
+
+    // A forgotten session is not continued; the other one is.
+    let gone = h.run("codex-a", 1, MODEL, Some(&id1), "go on");
+    assert_eq!(
+        gone.result()["ended"]["kind"],
+        "cannot-start",
+        "{}",
+        gone.stdout
+    );
+    assert!(
+        gone.result()["ended"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("forgotten")
+    );
+    let export = h.request(
+        "export",
+        json!({"account": "codex-a", "binding": binding(1), "session": id1,
+               "out": h.root.join("b.jsonl").to_string_lossy()}),
+    );
+    assert_eq!(
+        (export.code, &export.result()["code"]),
+        (1, &json!("forgotten"))
+    );
+    let kept = h.run("codex-a", 2, MODEL, Some(&id2), "go on");
+    assert_eq!(kept.result()["session_id"], id2.as_str());
+    assert_eq!(kept.code, 0);
+}
+
+/// Item 12 of the #2416 ruling: a session replayed to another model of the same
+/// runtime, two models on one account.
+#[test]
+fn a_session_is_replayed_to_another_model_on_one_account() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let first = h.run("codex-a", 1, MODEL, None, "do the task");
+    let id = first.result()["session_id"].as_str().unwrap().to_string();
+
+    let bundle = h.root.join("bundle.jsonl");
+    let export = h.request(
+        "export",
+        json!({"account": "codex-a", "binding": binding(1),
+               "session": "gpt-5-[impl-demo#12]", "out": bundle.to_string_lossy()}),
+    );
+    assert_eq!(export.code, 0, "{}{}", export.stdout, export.stderr);
+    let tags = export.result()["tags"].clone();
+    assert_eq!(
+        tags,
+        json!({"runtime": "codex", "runtime_version": "0.172.0", "model": MODEL, "account": "codex-a"})
+    );
+    let bytes = std::fs::read(&bundle).unwrap();
+    assert_eq!(export.result()["bytes"], bytes.len());
+    assert_eq!(export.result()["sha256"].as_str().unwrap().len(), 64);
+
+    let accepts = h.request(
+        "accepts",
+        json!({"tags": tags, "account": "codex-a", "model": OTHER}),
+    );
+    assert_eq!(accepts.result(), &json!({"levels": ["task-only"]}));
+
+    let import = h.request(
+        "import",
+        json!({"account": "codex-a", "binding": binding(2), "level": "replay",
+               "in": bundle.to_string_lossy(), "tags": tags, "model": OTHER}),
+    );
+    assert_eq!(import.code, 0, "{}{}", import.stdout, import.stderr);
+    let name = "gpt-5-mini-[impl-demo#12]";
+    assert_eq!(
+        import.result(),
+        &json!({"session": name, "level": "replay"})
+    );
+    // At full the model is the tags'; another model is refused.
+    let full = h.request(
+        "import",
+        json!({"account": "codex-a", "binding": binding(3), "level": "full",
+               "in": bundle.to_string_lossy(), "tags": tags, "model": OTHER}),
+    );
+    assert_eq!(
+        (full.code, &full.result()["code"]),
+        (1, &json!("not-accepted"))
+    );
+
+    let next = h.run("codex-a", 2, OTHER, Some(name), "go on");
+    assert_eq!(next.code, 0, "{}", next.stdout);
+    let new = next.result()["session_id"].as_str().unwrap();
+    assert_ne!(new, id, "a replay is a new session");
+    // The stand-in saw the first session's turn as history.
+    let dir = h.where_("codex-a", 2);
+    let text = session_text(&dir, new);
+    assert!(text.contains(&format!("turn 2 of {new}")), "{text}");
+    // The replayed history, before this turn's: the text alone, for the new model.
+    let replayed: Vec<Value> = text
+        .lines()
+        .take(3)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replayed[0]["payload"]["id"], new);
+    assert_eq!(replayed[0]["payload"]["model"], OTHER);
+    assert_eq!(replayed[1]["payload"]["content"][0]["text"], "prompt 1");
+    assert_eq!(
+        replayed[2]["payload"]["content"],
+        json!([{"type":"output_text","text":format!("turn 1 of {id}")}])
+    );
+    assert!(!replayed.iter().any(|v| v.to_string().contains("discard")));
+    assert_eq!(
+        std::fs::read(file(&h.where_("codex-a", 1), &id)).unwrap(),
+        bytes
+    );
+    // The first binding's copy is as it was.
+    assert_eq!(std::fs::read(&bundle).unwrap(), bytes);
+}
+
+#[test]
+fn a_run_without_its_account_serves_or_binding_writes_a_result_that_cannot_start() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let binding = h.binding_file(1);
+    let out = h.call(
+        &[
+            "run",
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding.to_str().unwrap(),
+            "--cwd",
+            h.cwd.to_str().unwrap(),
+            "--model",
+            MODEL,
+        ],
+        b"hello",
+    );
+    assert_eq!(out.code, 1);
+    assert_eq!(out.lines.len(), 1, "{}", out.stdout);
+    assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    assert!(
+        out.result()["ended"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("--account")
+    );
+}
+
+#[test]
+fn usage_errors_exit_2_with_no_result() {
+    let h = Host::new();
+    for args in [
+        &["forget", "--bogus"][..],
+        &["nope"],
+        &["describe", "extra"],
+        &["where", "--request", "/nonexistent/req.json", "--json"],
+    ] {
+        let out = h.call(args, b"");
+        assert_eq!(out.code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout);
+        assert!(out.stderr.contains("usage"), "{args:?}: {}", out.stderr);
+    }
+    // `usage` has none either: it fails with the reason.
+    let out = h.call(&["usage"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.result()["error"]
+            .as_str()
+            .unwrap()
+            .contains("--account")
+    );
+    // A run has no usage error: it writes a result that cannot start.
+    let long = "x".repeat(600);
+    let out = h.call(&["run", &long], b"");
+    assert_eq!(out.code, 1);
+    assert!(
+        out.result()["ended"]["why"]
+            .as_str()
+            .unwrap()
+            .contains(&long)
+    );
+    let out = h.call(&["run", "--bogus"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert_eq!(out.lines.len(), 1);
+    assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    assert!(out.stderr.contains("usage"), "{}", out.stderr);
+}
+
+#[test]
+fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+    let h = Host::new();
+    let req = json!({"account": "codex-z", "binding": binding(1)});
+    for verb in ["where", "forget"] {
+        let out = h.request(verb, req.clone());
+        assert_eq!(
+            (out.code, &out.result()["code"]),
+            (1, &json!("no-login")),
+            "{verb}"
+        );
+    }
+    h.signed_in("codex-a");
+    let control = json!({"account": "codex-a",
+                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
+    for verb in ["where", "forget"] {
+        let out = h.request(verb, control.clone());
+        assert_eq!(out.code, 1, "{verb}");
+        assert!(
+            out.result()["error"]
+                .as_str()
+                .unwrap()
+                .contains("control seat alone")
+        );
+    }
+}
+
+#[test]
+fn usage_is_the_logins_record_or_why_there_is_none() {
+    let h = Host::new();
+    let missing = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+    assert_eq!(
+        (missing.code, &missing.result()["code"]),
+        (1, &json!("no-login"))
+    );
+    let login = h.signed_in("codex-a");
+    let out = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let r = out.result();
+    assert_eq!(r["runtime"], "codex");
+    assert_eq!(r["login"], "codex-a");
+    assert_eq!(r["host"], "test-host");
+    assert_eq!(r["plan"], "promax");
+    assert_eq!(r["account"].as_str().unwrap().len(), 12);
+    assert_eq!(r["buckets"].as_array().unwrap().len(), 1, "{r}");
+    assert!(
+        !out.stdout.contains("acct-fixture-0001"),
+        "no account id is kept"
+    );
+    std::fs::remove_file(login.join("auth.json")).unwrap();
+    let out = h.call(&["usage", "--account", "codex-a", "--json"], b"");
+    assert_eq!(
+        (out.code, &out.result()["code"]),
+        (1, &json!("not-signed-in"))
+    );
+}
+
+#[test]
+fn describe_and_health_read_the_cli() {
+    let h = Host::new();
+    let out = h.call(&["describe", "--json"], b"");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let r = out.result();
+    assert_eq!(r["runtime"], "codex");
+    assert_eq!(r["version"], "0.172.0");
+    assert_eq!(r["proven"], json!([]));
+    assert_eq!(
+        r["login_dir"],
+        json!({"available":true,"how":"env","name":"CODEX_HOME"})
+    );
+    assert_eq!(r["fork"], false);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    assert_eq!(health.result()["unit"], "seat-codex");
+}
+
+#[test]
+fn device_sign_in_uses_the_selected_login() {
+    let h = Host::new();
+    let req = json!({"account":"codex-b","by":"device"});
+    let out = h.request("login", req.clone());
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(
+        out.lines[0],
+        json!({"line":"code","address":"https://login.example/device","code":"ABCD-EFGH"})
+    );
+    assert_eq!(
+        out.result(),
+        &json!({"account":"codex-b","signed_in":true,"code":"ABCD-EFGH"})
+    );
+    assert_eq!(h.run("codex-b", 1, MODEL, None, "test").code, 0);
+    std::fs::write(h.root.join("logins/codex-b/refuse"), "").unwrap();
+    assert_eq!(h.request("login", req).result()["code"], "refused");
+}
+
+/// #2395: the capture is no line of `run`; a file holds it, and the result names it.
+#[test]
+fn a_capture_is_a_file_that_the_result_names() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let binding = h.binding_file(1);
+    let args = [
+        "run",
+        "--account",
+        "codex-a",
+        "--serves",
+        "impl-demo#12",
+        "--binding",
+        binding.to_str().unwrap(),
+        "--cwd",
+        h.cwd.to_str().unwrap(),
+        "--model",
+        MODEL,
+        "--capture",
+    ];
+    let out = h.call(&args, b"use a tool");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(kinds(&out), ["started", "usage", "result"]);
+    let file = PathBuf::from(out.result()["capture"].as_str().unwrap());
+    assert!(file.starts_with(h.where_("codex-a", 1)));
+    let captured: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(captured["actions"][0]["kind"], "command");
+    assert_eq!(captured["actions"][0]["argv"], "cargo test");
+    assert!(
+        captured["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("turn 1 of")
+    );
+    assert_eq!(captured["thinking"], Value::Null, "{captured}");
+    // Without --capture there is none.
+    let plain = h.run("codex-a", 1, MODEL, None, "use a tool");
+    assert!(plain.result().get("capture").is_none());
+}
+
+/// Each command, in each arm of its contract that this adaptor can reach, through
+/// `check_contract`: 0 done, 1 failed with each code it gives, 2 a usage error where the
+/// contract has one. A request of another vendor's session is task-only and
+/// not-accepted.
+#[test]
+fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() {
+    let h = Host::new();
+    let exits = |out: &Out| (out.code, out.result().get("code").cloned());
+    let code = |c: &str| Some(json!(c));
+    let bad = |verb: &str| {
+        let out = h.call(&[verb, "--bogus"], b"");
+        assert_eq!(out.code, 2, "{verb}: {}", out.stdout);
+    };
+
+    // describe: 0; 2; 1 not-installed.
+    assert_eq!(h.call(&["describe", "--json"], b"").code, 0);
+    bad("describe");
+
+    // usage: 1 no-login, 1 not-signed-in, 0, 1 for its usage error.
+    let usage = ["usage", "--account", "codex-a", "--json"];
+    assert_eq!(exits(&h.call(&usage, b"")), (1, code("no-login")));
+    let login = h.signed_in("codex-a");
+    assert_eq!(h.call(&usage, b"").code, 0);
+    std::fs::rename(login.join("auth.json"), h.root.join("saved")).unwrap();
+    assert_eq!(exits(&h.call(&usage, b"")), (1, code("not-signed-in")));
+    std::fs::rename(h.root.join("saved"), login.join("auth.json")).unwrap();
+    assert_eq!(h.call(&["usage", "--json"], b"").code, 1);
+
+    // login: pasted sign-in is unavailable.
+    let pasted = h.request("login", json!({"account":"codex-b","by":"pasted"}));
+    assert_eq!(exits(&pasted), (1, code("not-available")));
+    bad("login");
+
+    // run: 0 and 1.
+    let ok = h.run("codex-a", 1, MODEL, None, "do the task");
+    assert_eq!(ok.code, 0);
+    assert_eq!(h.run("codex-a", 1, MODEL, None, "quota").code, 1);
+
+    // where, forget: 0, 1 no-login, 1 without a code (a control seat alone), 2.
+    let control = json!({"seat": {"kind": "control", "name": "controller"}, "number": 1});
+    for verb in ["where", "forget"] {
+        let b = if verb == "forget" { 9 } else { 1 };
+        assert_eq!(
+            h.request(verb, json!({"account": "codex-a", "binding": binding(b)}))
+                .code,
+            0
+        );
+        let none = h.request(verb, json!({"account": "codex-z", "binding": binding(1)}));
+        assert_eq!(exits(&none), (1, code("no-login")));
+        let out = h.request(verb, json!({"account": "codex-a", "binding": control}));
+        assert_eq!(exits(&out), (1, None));
+        bad(verb);
+    }
+
+    // export: 0, 1 no-session, 1 forgotten, 2.
+    let bundle = h.root.join("arm-bundle.jsonl");
+    let export = |session: &str, b: u64| {
+        h.request(
+            "export",
+            json!({"account": "codex-a", "binding": binding(b), "session": session,
+                   "out": bundle.to_string_lossy()}),
+        )
+    };
+    // The binding's session is its last run's, by its name.
+    let done = export("gpt-5-[impl-demo#12]", 1);
+    assert_eq!(done.code, 0);
+    let tags = done.result()["tags"].clone();
+    assert_eq!(
+        exits(&export("no-such-session", 1)),
+        (1, code("no-session"))
+    );
+    let forget2 = json!({"account": "codex-a", "binding": binding(2)});
+    let two = h.run("codex-a", 2, MODEL, None, "second");
+    h.request("forget", forget2);
+    let gone = two.result()["session_id"].as_str().unwrap().to_string();
+    assert_eq!(exits(&export(&gone, 2)), (1, code("forgotten")));
+    bad("export");
+
+    // accepts: 0 for its own runtime and for another vendor's (task-only), 2.
+    let accepts = |tags: &Value| {
+        h.request(
+            "accepts",
+            json!({"tags": tags, "account": "codex-a", "model": OTHER}),
+        )
+    };
+    assert_eq!(accepts(&tags).result(), &json!({"levels": ["task-only"]}));
+    let other = json!({"runtime": "claude", "runtime_version": "0.9", "model": "gpt-5",
+                       "account": "codex-a"});
+    assert_eq!(accepts(&other).result(), &json!({"levels": ["task-only"]}));
+    // `bad-tags` is reached by tags that the schema refuses, so no record of it passes;
+    // the unit tier has it (`accepts_names_task_only_alone_until_a_level_is_proven`).
+    bad("accepts");
+
+    // import: 0 full and replay, 1 not-accepted (another vendor; another model at full),
+    // 1 bad-bundle, 2.
+    let import = |level: &str, tags: &Value, model: &str, b: u64, file: &Path| {
+        h.request(
+            "import",
+            json!({"account": "codex-a", "binding": binding(b), "level": level,
+                   "in": file.to_string_lossy(), "tags": tags, "model": model}),
+        )
+    };
+    assert_eq!(import("full", &tags, MODEL, 3, &bundle).code, 0);
+    assert_eq!(import("replay", &tags, OTHER, 4, &bundle).code, 0);
+    assert_eq!(
+        exits(&import("replay", &other, OTHER, 5, &bundle)),
+        (1, code("not-accepted"))
+    );
+    assert_eq!(
+        exits(&import("full", &tags, OTHER, 5, &bundle)),
+        (1, code("not-accepted"))
+    );
+    let junk = h.root.join("junk");
+    std::fs::write(&junk, "not a session").unwrap();
+    assert_eq!(
+        exits(&import("full", &tags, MODEL, 5, &junk)),
+        (1, code("bad-bundle"))
+    );
+    bad("import");
+
+    // describe 1: no CLI.
+    h.set_program(&h.root.join("no-such-codex"));
+    assert_eq!(
+        exits(&h.call(&["describe", "--json"], b"")),
+        (1, code("not-installed"))
+    );
+}
+
+/// Give up on the code event while the CLI is blocked reading a FIFO.
+#[tokio::test]
+async fn a_cancelled_login_reaps_the_cli() {
+    use hgl_ai_seat_codex::codex::{Config, login};
+    use std::os::unix::ffi::OsStrExt;
+    let h = Host::new();
+    let cfg = Config::load(&h.host_file, &Default::default()).unwrap();
+    let dir = cfg.logins.create("codex-b").unwrap();
+    let path = std::ffi::CString::new(dir.join("block").as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a live NUL-terminated filename inside the disposable login.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    let err = login::login(
+        &cfg,
+        "codex-b",
+        "device",
+        async { rx.await.unwrap() },
+        |_| tx.take().unwrap().send(()).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, Some("timed-out"));
+    let pid = std::fs::read_to_string(dir.join("login.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!hgl_ai_kit::adaptor::proc::alive(pid));
+    assert!(!dir.join("auth.json").exists());
+}
+
+/// Review r26 4: `usage` has no exit 2, also for what the kit's parse refuses, and takes
+/// `--account=NAME` as the other commands take their flags.
+#[test]
+fn usage_fails_with_its_reason_and_reads_flag_equals_value() {
+    let h = Host::new();
+    let out = h.call(
+        &["usage", "--json", "--request", "/nonexistent/req.json"],
+        b"",
+    );
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.result()["error"].is_string());
+    let out = h.call(&["usage", "--account=codex-a", "--json"], b"");
+    assert_eq!((out.code, &out.result()["code"]), (1, &json!("no-login")));
+    h.signed_in("codex-a");
+    let out = h.call(&["usage", "--account=codex-a", "--json"], b"");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+/// Review r28 3: the session's tag is written before `started` goes out, so a run that is
+/// ended from outside after it (cap's hard limit) leaves its session named: it exports by
+/// its name, and forgetting it marks it. The test acts on the `started` line, not on time.
+#[test]
+fn a_run_ended_from_outside_after_started_leaves_its_session_named() {
+    use std::io::BufRead as _;
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let binding_file = h.binding_file(1);
+    let mut child = Command::new(binary())
+        .args([
+            "run",
+            "--account",
+            "codex-a",
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding_file.to_str().unwrap(),
+            "--cwd",
+            h.cwd.to_str().unwrap(),
+            "--model",
+            MODEL,
+            "--host-file",
+            h.host_file.to_str().unwrap(),
+        ])
+        .current_dir(&h.root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &h.root)
+        .envs(ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hang").unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    stdout.read_line(&mut first).unwrap();
+    let started: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(started["line"], "started", "{first}");
+    let id = started["session_id"].as_str().unwrap().to_string();
+
+    // Ended from outside: the adaptor, and the CLI's group, killed.
+    let dir = h.where_("codex-a", 1);
+    let cli: i32 = std::fs::read_to_string(dir.join("run.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // SAFETY: the stand-in leads its own process group (setsid); nothing else is in it.
+    unsafe { libc::killpg(cli, libc::SIGKILL) };
+
+    let name = "gpt-5-[impl-demo#12]";
+    let tag: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("hgl-session.json")).unwrap()).unwrap();
+    assert_eq!(
+        (tag["name"].as_str(), tag["id"].as_str()),
+        (Some(name), Some(id.as_str()))
+    );
+    let bundle = h.root.join("killed.jsonl");
+    let export = |session: &str| {
+        h.request(
+            "export",
+            json!({"account": "codex-a", "binding": binding(1), "session": session,
+                   "out": bundle.to_string_lossy()}),
+        )
+    };
+    assert_eq!(export(name).code, 0);
+    assert_eq!(
+        h.request(
+            "forget",
+            json!({"account": "codex-a", "binding": binding(1)})
+        )
+        .code,
+        0
+    );
+    assert_eq!(export(name).result()["code"], "forgotten");
+    assert_eq!(export(&id).result()["code"], "forgotten");
+}
