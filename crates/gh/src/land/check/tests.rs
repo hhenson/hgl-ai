@@ -7,6 +7,7 @@ use crate::forge::ChangedPath;
 use hgl_ai_proto::Kind;
 use serde::Deserialize;
 
+mod facts;
 mod neon;
 
 const FIXTURE: &str = include_str!("fixtures/recorded.json");
@@ -146,6 +147,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         simple: false,
         verified: None,
         receipts: Vec::new(),
+        carried: Vec::new(),
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),

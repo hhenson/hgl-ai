@@ -132,7 +132,7 @@ impl std::fmt::Display for Refusal {
             Self::Authority(seat, why) => write!(f, "no publisher authority for {seat} ({why})"),
             Self::Assigner(seat) => write!(
                 f,
-                "the review request's signature does not match {seat}'s registry key"
+                "the review request signature does not match the registry key of {seat}"
             ),
             Self::Unbound(why) => f.write_str(why),
         }
@@ -435,7 +435,12 @@ struct Verification {
 struct Seen {
     receipt: ReviewReceipt,
     effort: Option<String>,
+    /// The runtime of the live seat that serves the original's family and model.
     runtime: Option<hgl_ai_proto::Runtime>,
+    /// The bridge stamped the original's role, family and model.
+    stamped: bool,
+    /// Every live record of the seat is a reviewer of that family and model.
+    live: bool,
 }
 
 /// One fact record for each original receipt at the head, for every author
@@ -448,24 +453,44 @@ pub(crate) struct Checked {
 }
 
 impl Checked {
-    /// Each candidate as `stamp`, when the stronger proofs could not be read.
-    pub(crate) fn unread(candidates: &[crate::land::check::Review], e: &crate::Error) -> Self {
+    /// Each original refused, when the proofs could not be read.
+    pub(crate) fn unread(originals: &[crate::land::check::Review], e: &crate::Error) -> Self {
         let why = hgl_ai_proto::redact::single_line(
             &format!("not verified: {}", crate::precheck::redact(&e.to_string())),
             200,
         );
+        let mut receipts: Vec<_> = originals
+            .iter()
+            .map(|c| unread_fact(c, ProofFact::Refused(why.clone())))
+            .collect();
+        receipts.dedup_by_key(|r| r.seq);
         Self {
             verified: None,
-            receipts: candidates
-                .iter()
-                .map(|c| stamp_fact(c, why.clone()))
-                .collect(),
+            receipts,
         }
     }
 }
 
-/// A candidate's record from the evidence fold alone.
-fn stamp_fact(c: &crate::land::check::Review, note: String) -> review_facts::Receipt {
+fn verdict_of(clean: bool) -> &'static str {
+    if clean {
+        Verdict::Clean
+    } else {
+        Verdict::Findings
+    }
+    .as_str()
+}
+
+fn carry_of(review_base: Option<&str>) -> Carry {
+    if review_base.is_some() {
+        Carry::Delta
+    } else {
+        Carry::Exact
+    }
+}
+
+/// An original whose retained source was not read: its record from the
+/// evidence fold alone.
+fn unread_fact(c: &crate::land::check::Review, proof: ProofFact) -> review_facts::Receipt {
     review_facts::Receipt {
         seq: c.seq,
         seat: c.reviewer.clone(),
@@ -473,47 +498,51 @@ fn stamp_fact(c: &crate::land::check::Review, note: String) -> review_facts::Rec
         model: c.model.clone(),
         effort: Fact::Unknown("not read".into()),
         runtime: Fact::Unknown("not read".into()),
-        verdict: if c.clean {
-            Verdict::Clean
-        } else {
-            Verdict::Findings
-        }
-        .as_str()
-        .to_owned(),
-        proof: ProofFact::Proven {
-            kind: Proof::Stamp,
-            note: Some(note),
-        },
+        verdict: verdict_of(c.clean).to_owned(),
+        proof,
         main: MainFact::NotCarried("the original was not read".into()),
-        carry: if c.review_base.is_some() {
-            Carry::Delta
-        } else {
-            Carry::Exact
-        },
+        carry: carry_of(c.review_base.as_deref()),
     }
+}
+
+/// Whether the evidence fold's copy says what its retained source says.
+fn copy_matches(c: &crate::land::check::Review, r: &ReviewReceipt) -> bool {
+    c.reviewer == r.reviewer.as_str()
+        && c.family == r.family
+        && c.model == r.model
+        && c.head.eq_ignore_ascii_case(&r.head)
+        && c.clean == (r.verdict == Verdict::Clean)
+        && c.review_base.as_deref().map(str::to_ascii_lowercase)
+            == r.review_base.as_deref().map(str::to_ascii_lowercase)
 }
 
 /// Whether the GPT-only rule takes the original: an authenticated sender,
 /// pinned key or registered bridge, of the current main or a delta whose
 /// base the caller checks against main. The rule is unchanged (hgl-ai#2588).
 pub(crate) fn verified_fact(fact: &review_facts::Receipt) -> bool {
-    matches!(
-        fact.proof,
-        ProofFact::Proven {
-            kind: Proof::Sender | Proof::Key | Proof::Bridge,
-            ..
-        }
-    ) && (fact.main == MainFact::Current || fact.carry == Carry::Delta)
+    fact.verdict == Verdict::Clean.as_str()
+        && matches!(
+            fact.proof,
+            ProofFact::Proven {
+                kind: Proof::Sender | Proof::Key | Proof::Bridge,
+                ..
+            }
+        )
+        && (fact.main == MainFact::Current || fact.carry == Carry::Delta)
 }
 
 /// Why the rule takes no credit from the original, or `None` when it does.
-/// `verified`: the GPT-only rule; otherwise any proof counts.
+/// `verified`: the GPT-only rule; otherwise the evidence fold decides and the
+/// proof is reported only. A finding is never refused: it blocks.
 pub(crate) fn refusal(fact: &review_facts::Receipt, verified: bool) -> Option<String> {
+    if fact.verdict != Verdict::Clean.as_str() || !verified {
+        return None;
+    }
     let (kind, note) = match &fact.proof {
         ProofFact::Refused(why) => return Some(why.clone()),
         ProofFact::Proven { kind, note } => (*kind, note),
     };
-    if !verified || verified_fact(fact) {
+    if verified_fact(fact) {
         return None;
     }
     let proof = match note {
@@ -587,14 +616,17 @@ impl VerifiedReviews {
             Purpose::Gate(main),
         ))
         .await?
-        .current
-        .filter(|proof| !proof.reviews.is_empty()))
+        .current)
     }
 
-    /// The verification of [`Self::read`] for each candidate, for every
-    /// author: one fact record each. Each candidate passed the stamp and
-    /// live seat check of the evidence fold ([`Seats::accepts_review`]), so a
-    /// candidate the stronger proofs refuse is `stamp`, with the cause.
+    /// The verification of [`Self::read`] for each original at the head, for
+    /// every author: one fact record per retained source, every field taken
+    /// from that source. `contributors`: the change's author seats, whose
+    /// clean originals are reported and never verified for credit.
+    ///
+    /// `verified` is exactly what [`Self::read`] gives for the clean
+    /// originals of other seats, so the unchanged rule and its dispatch
+    /// digests see the same input.
     pub async fn check(
         bus: &Bus,
         s: &Settings,
@@ -602,11 +634,20 @@ impl VerifiedReviews {
         repo: &str,
         pr: u64,
         (head, main): (&str, &str),
-        candidates: &[crate::land::check::Review],
+        (originals, contributors): (&[crate::land::check::Review], &BTreeSet<String>),
     ) -> Result<Checked> {
-        let pairs: Vec<(u64, &str)> = candidates
+        let authored =
+            |c: &crate::land::check::Review| c.clean && contributors.contains(&c.reviewer);
+        let mut by_seq = BTreeMap::<u64, Vec<&crate::land::check::Review>>::new();
+        for c in originals {
+            by_seq.entry(c.seq).or_default().push(c);
+        }
+        // Clean originals as `read` takes them; findings are read for their
+        // record only and refused at the verdict, before any pin is kept.
+        let pairs: Vec<(u64, &str)> = by_seq
             .iter()
-            .map(|r| (r.seq, r.reviewer.as_str()))
+            .filter(|(_, copies)| !copies.iter().copied().any(authored))
+            .map(|(seq, copies)| (*seq, copies[0].reviewer.as_str()))
             .collect();
         let found = Box::pin(Self::verify(
             bus,
@@ -621,95 +662,89 @@ impl VerifiedReviews {
         let global = &s.gate_rules(repo).global_paths;
         let mut proven = BTreeMap::<String, std::result::Result<(), String>>::new();
         let mut receipts = Vec::new();
-        for c in candidates {
-            let reviewed = found.seen.get(&c.seq).map(|s| s.receipt.main.clone());
-            let main_fact = match reviewed {
-                None => MainFact::NotCarried("the original was not read".into()),
-                Some(reviewed) if reviewed == main => MainFact::Current,
-                Some(reviewed) => {
-                    if !proven.contains_key(&reviewed) {
-                        let carry =
-                            Box::pin(main_carries(forge, repo, head, &reviewed, main, global))
-                                .await?;
-                        proven.insert(reviewed.clone(), carry);
-                    }
-                    match &proven[&reviewed] {
-                        Ok(()) => MainFact::Disjoint,
-                        Err(why) => MainFact::NotCarried(format!(
-                            "reviewed main {} and main has moved; not carried: {why}",
-                            short(&reviewed)
-                        )),
-                    }
+        for (seq, copies) in &by_seq {
+            let first = copies[0];
+            if copies.iter().copied().any(authored) {
+                receipts.push(unread_fact(
+                    first,
+                    ProofFact::Refused("the reviewer is an author seat of this change".into()),
+                ));
+                continue;
+            }
+            let why = || match found.refused.0.get(seq) {
+                Some((seat, why)) => stamp_note(seat, why),
+                None => "not verified".to_owned(),
+            };
+            let Some(seen) = found.seen.get(seq) else {
+                receipts.push(unread_fact(first, ProofFact::Refused(why())));
+                continue;
+            };
+            let reviewed = seen.receipt.main.clone();
+            let main_fact = if reviewed == main {
+                MainFact::Current
+            } else {
+                if !proven.contains_key(&reviewed) {
+                    let carry =
+                        Box::pin(main_carries(forge, repo, head, &reviewed, main, global)).await?;
+                    proven.insert(reviewed.clone(), carry);
+                }
+                match &proven[&reviewed] {
+                    Ok(()) => MainFact::Disjoint,
+                    Err(why) => MainFact::NotCarried(format!(
+                        "reviewed main {} and main has moved; not carried: {why}",
+                        short(&reviewed)
+                    )),
                 }
             };
+            let r = &seen.receipt;
             let original = found
                 .current
                 .as_ref()
-                .and_then(|p| p.reviews.get(&c.seq))
-                .or_else(|| found.earlier.get(&c.seq));
-            let seen = found.seen.get(&c.seq);
-            let proof = match original {
-                Some(o) => ProofFact::Proven {
+                .and_then(|p| p.reviews.get(seq))
+                .or_else(|| found.earlier.get(seq));
+            // `stamp` needs the bridge's stamp and the live seat record to
+            // agree; anything less is refused with its cause.
+            let proof = if !copies.iter().all(|c| copy_matches(c, r)) {
+                ProofFact::Refused("a copy of this original does not match it".into())
+            } else if let Some(o) = original {
+                ProofFact::Proven {
                     kind: o.proof,
                     note: None,
-                },
-                None => {
-                    let seat = Seat::new(&c.reviewer).ok();
-                    let note = match (found.refused.0.get(&c.seq), &seat) {
-                        (Some((_, why)), Some(seat)) => stamp_note(seat, why),
-                        (Some((_, why)), None) => why.to_string(),
-                        (None, _) => "not verified".to_owned(),
-                    };
-                    ProofFact::Proven {
-                        kind: Proof::Stamp,
-                        note: Some(note),
-                    }
+                }
+            } else if !seen.stamped {
+                ProofFact::Refused(format!("no stamp (a legacy receipt); {}", why()))
+            } else if !seen.live {
+                ProofFact::Refused(format!(
+                    "the live seat record does not match the stamp; {}",
+                    why()
+                ))
+            } else {
+                ProofFact::Proven {
+                    kind: Proof::Stamp,
+                    note: Some(why()),
                 }
             };
-            let (family, model, verdict) = match seen.map(|s| &s.receipt) {
-                Some(r) => (r.family, r.model.clone(), r.verdict),
-                None => (
-                    c.family,
-                    c.model.clone(),
-                    if c.clean {
-                        Verdict::Clean
-                    } else {
-                        Verdict::Findings
-                    },
-                ),
-            };
             receipts.push(review_facts::Receipt {
-                seq: c.seq,
-                seat: c.reviewer.clone(),
-                family: family.as_str().to_owned(),
-                model,
-                effort: match seen.and_then(|s| s.effort.clone()) {
-                    Some(effort) => Fact::Known(effort),
+                seq: *seq,
+                seat: r.reviewer.to_string(),
+                family: r.family.as_str().to_owned(),
+                model: r.model.clone(),
+                effort: match &seen.effort {
+                    Some(effort) => Fact::Known(effort.clone()),
                     None => Fact::Unknown("not recorded".into()),
                 },
-                runtime: match seen.and_then(|s| s.runtime) {
+                runtime: match seen.runtime {
                     Some(runtime) => Fact::Known(runtime.as_str().to_owned()),
-                    None => Fact::Unknown("no live seat record".into()),
+                    None => Fact::Unknown("no live seat serves its family and model".into()),
                 },
-                verdict: verdict.as_str().to_owned(),
+                verdict: r.verdict.as_str().to_owned(),
                 proof,
                 main: main_fact,
-                carry: if c.review_base.is_some() {
-                    Carry::Delta
-                } else {
-                    Carry::Exact
-                },
+                carry: carry_of(r.review_base.as_deref()),
             });
         }
-        // The unchanged GPT-only rule takes exactly the originals whose
-        // fact record it accepts.
-        let verified = found.current.map(|mut p| {
-            p.reviews
-                .retain(|seq, _| receipts.iter().any(|f| f.seq == *seq && verified_fact(f)));
-            p
-        });
         Ok(Checked {
-            verified: verified.filter(|p| !p.reviews.is_empty()),
+            verified: found.current,
             receipts,
         })
     }
@@ -771,7 +806,9 @@ impl VerifiedReviews {
                     Seen {
                         receipt: r.clone(),
                         effort: note.receipt_effort.clone(),
-                        runtime: self::reviewer(&hosts, &r.reviewer).map(|(_, s)| s.runtime),
+                        runtime: binding(&hosts, &r).map(|(runtime, _, _)| runtime),
+                        stamped: note.receipt_identity.is_some(),
+                        live: seats.live_reviewer(&r),
                     },
                 );
             }
@@ -791,7 +828,7 @@ impl VerifiedReviews {
             });
             if live.is_none() && !matches!(purpose, Purpose::History { .. }) {
                 refuse!(Refusal::Unbound(
-                    "the reviewer's live seat does not serve this family, model and effort"
+                    "the live seat of the reviewer does not serve this family, model and effort"
                 ));
             }
             // A full review of an earlier main is verified at the main it
@@ -846,7 +883,9 @@ impl VerifiedReviews {
                         .as_ref()
                         != Some(note)
                     {
-                        refuse!(Refusal::Unbound("not signed by the reviewer's pinned key"));
+                        refuse!(Refusal::Unbound(
+                            "not signed by the pinned key of the reviewer"
+                        ));
                     }
                 } else {
                     // Shared intake only accepts a retained, assigned original.
@@ -863,7 +902,7 @@ impl VerifiedReviews {
                     }
                     if !authenticated(bus, &publishers, item).await? {
                         refuse!(Refusal::Unbound(
-                            "the publisher's signature does not match its registry key"
+                            "the publisher signature does not match its registry key"
                         ));
                     }
                     // Registry and signature establish historical origin.
@@ -1029,9 +1068,9 @@ impl VerifiedReviews {
         }
         Ok(Verification {
             completed,
-            // Keep the publisher pins when every original is of an earlier main:
-            // its fact must still meet a later registry revocation.
-            current: (!proof.reviews.is_empty() || !earlier.is_empty()).then_some(proof),
+            // An earlier-main original gives no credit under the unchanged
+            // rule, so its pins guard nothing until a rule takes `disjoint`.
+            current: (!proof.reviews.is_empty()).then_some(proof),
             earlier,
             refused,
             seen,
@@ -1235,15 +1274,66 @@ mod tests {
             assert_eq!(refusal(&f, true).as_deref(), gpt, "{f:?}");
             assert_eq!(refusal(&f, false).as_deref(), other, "{f:?}");
         }
+        // A refused proof is named under the GPT-only rule. Every other
+        // author's rule is the evidence fold's, and reports the proof only.
         let mut refused = fact(Proof::Sender, None, MainFact::Current, Carry::Exact);
-        refused.proof = ProofFact::Refused("the live seat record is not a reviewer".into());
-        for rule in [true, false] {
-            assert!(!verified_fact(&refused) || !rule);
-            assert_eq!(
-                refusal(&refused, rule).as_deref(),
-                Some("the live seat record is not a reviewer")
-            );
+        refused.proof = ProofFact::Refused("no stamp (a legacy receipt)".into());
+        assert!(!verified_fact(&refused));
+        assert_eq!(
+            refusal(&refused, true).as_deref(),
+            Some("no stamp (a legacy receipt)")
+        );
+        assert_eq!(refusal(&refused, false), None);
+        // A finding is never refused and never taken: it blocks.
+        let mut finding = fact(Proof::Sender, None, MainFact::Current, Carry::Exact);
+        finding.verdict = "findings".into();
+        assert!(!verified_fact(&finding));
+        assert_eq!(refusal(&finding, true), None);
+    }
+
+    fn copy(r: &ReviewReceipt) -> crate::land::check::Review {
+        crate::land::check::Review {
+            seq: 5,
+            reviewer: r.reviewer.to_string(),
+            family: r.family,
+            head: r.head.to_ascii_uppercase(),
+            clean: r.verdict == Verdict::Clean,
+            model: r.model.clone(),
+            waiver_reason: None,
+            review_base: r.review_base.clone(),
         }
+    }
+
+    // A copy in the other review inbox yields no second record; one that
+    // differs from its retained source in any field is refused.
+    #[test]
+    fn a_copy_must_say_what_its_retained_source_says() {
+        let r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        assert!(copy_matches(&copy(&r), &r));
+        for change in 0..5 {
+            let mut c = copy(&r);
+            match change {
+                0 => c.reviewer = "r9".into(),
+                1 => c.family = Family::Kimi,
+                2 => c.model = "other".into(),
+                3 => c.clean = !c.clean,
+                _ => c.review_base = Some(r.main.clone()),
+            }
+            assert!(!copy_matches(&c, &r), "{change}");
+        }
+        let e = crate::Error::Invalid("/home/someone/hub.creds unreadable".into());
+        let unread = Checked::unread(&[copy(&r), copy(&r)], &e);
+        assert!(unread.verified.is_none());
+        let [fact] = unread.receipts.as_slice() else {
+            panic!("{:?}", unread.receipts)
+        };
+        let ProofFact::Refused(why) = &fact.proof else {
+            panic!("{fact:?}")
+        };
+        assert!(
+            why.starts_with("not verified: ") && !why.contains("/home/someone"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -1266,7 +1356,7 @@ mod tests {
         );
         assert_eq!(
             stamp_note(&r3, &Refusal::Assigner(bridge)),
-            "the review request's signature does not match dispatch's registry key"
+            "the review request signature does not match the registry key of dispatch"
         );
         assert_eq!(
             stamp_note(&r3, &Refusal::Unbound("not the retained original")),
