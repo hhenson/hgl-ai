@@ -343,6 +343,9 @@ async fn execute(
     // No early return from launch can bypass the writer's round end.
     let (end, committed) = ck.round_end(&start, Until::Push);
     draft.round_end(&end, committed);
+    // A commit or an owed commit links this writer even on a start failure.
+    // Only a completed round with no commits needs the launch evidence.
+    let can_write = !committed || end["commits"].get(0).is_some() || run.can_write();
     let head = end["head"].as_str().unwrap();
     if end["pushed"] == true && result.get("owed_end").is_some() {
         // work_turn_end requires the pushed commit to hold the earlier debt.
@@ -357,7 +360,6 @@ async fn execute(
     if run.launched {
         events.messages.push(record::usage(j, &run));
     }
-    let can_write = run.can_write();
     if let Some(why) = &run.error {
         fail(j, &mut result, why, run.ending.take());
     } else if run.quota {
