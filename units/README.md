@@ -24,10 +24,13 @@ and files.
 ## The rules while v3 is built
 
 1. **One change, one unit:** one directory under `units/`, or the kit, or the
-   contracts, or the rest of the repository. The gate refuses anything else, and
-   `checks` takes that over. One exception: a change to the kit's dependencies
-   (`kit/Cargo.toml` or `kit/Cargo.lock`) also refreshes each unit's lock file, and
-   touches nothing else.
+   contracts, or the rest of the repository. `checks change` allows two exceptions.
+   - A change to `kit/Cargo.toml` or `kit/Cargo.lock` may also refresh unit lock
+     files and touch nothing else.
+   - A change under `recipes/` may also update `crates/build/tests/recipes.rs` and
+     examples under `contracts/builder/file.builder.recipe.v1.examples/`. Every
+     changed path must match the recipe row in `units/checks/one-area.tsv`.
+     Contract compatibility rules still apply.
 2. **A unit builds against the kit and the contracts of its own tree,** by path. A
    change to the kit is gated on the kit and on every unit. After its first task the
    kit's interface only grows, as a contract does.
