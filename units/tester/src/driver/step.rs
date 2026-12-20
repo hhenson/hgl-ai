@@ -601,6 +601,10 @@ fn retry_needs_fresh_xml_after_a_reported_failure() {
                 StepStatus::NotRun,
             ),
             ("echo \"$pass\" >fresh.xml", StepStatus::Pass),
+            (
+                r#"echo "$pass" >report.xml; echo "$pass" >fresh.xml"#,
+                StepStatus::NotRun,
+            ),
             ("echo \"$pass\"; echo 'elapsed < 1s' >&2", StepStatus::Pass),
             (
                 "echo \"$pass\"; echo 'elapsed < 1s' >&2; echo '<testsuite><testcase'",
@@ -733,30 +737,20 @@ fi
 
 #[cfg(all(test, feature = "integration"))]
 #[test]
-fn colliding_xml_cases_need_a_fresh_pass_in_the_failed_report() {
+fn colliding_xml_failures_cannot_be_cleared_by_report_paths() {
     use crate::exec::launch::PIPED_LOG_BYTES;
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!(
             "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
         )).unwrap();
-        for (retry, expected, fresh) in [
-            (
-                r#"echo "$pass" >a.xml; echo "$pass" >copy.xml"#,
-                StepStatus::NotRun,
-                2,
-            ),
-            (
-                r#"echo "$pass" >a.xml; echo "$pass" >b.xml"#,
-                StepStatus::Pass,
-                2,
-            ),
-            ("mv -f a.xml b.xml", StepStatus::NotRun, 0),
-            ("ln -f a.xml b.xml", StepStatus::NotRun, 0),
-            (
-                r#"mv -f a.xml b.xml; echo "$pass" >a.xml"#,
-                StepStatus::NotRun,
-                1,
-            ),
+        for (retry, fresh) in [
+            ("cp a.xml copied.tmp; mv -f copied.tmp b.xml", 1),
+            (r#"echo "$pass" >b.xml"#, 1),
+            (r#"echo "$pass" >a.xml; echo "$pass" >copy.xml"#, 2),
+            (r#"echo "$pass" >a.xml; echo "$pass" >b.xml"#, 2),
+            ("mv -f a.xml b.xml", 0),
+            ("ln -f a.xml b.xml", 0),
+            (r#"mv -f a.xml b.xml; echo "$pass" >a.xml"#, 1),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let script = format!(
@@ -781,8 +775,8 @@ fi
             assert_eq!(got.exit, Some(0), "{got:?}");
             assert!(got.first_attempt.is_some());
             assert_eq!(got.artifacts.len(), fresh, "{retry}: {got:?}");
-            assert_eq!(got.status, expected, "{retry}: {got:?}");
-            assert_eq!(got.flaky, expected == StepStatus::Pass);
+            assert_eq!(got.status, StepStatus::NotRun, "{retry}: {got:?}");
+            assert!(!got.flaky);
         }
     }
 }

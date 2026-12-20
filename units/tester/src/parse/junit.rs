@@ -28,19 +28,17 @@ impl Parsed {
         if self.incomplete_xml || retry.incomplete_xml {
             return false;
         }
-        // Index both the logical case and its occurrence in a named report.
-        // A repeated key is ambiguous, even if all copies happen to pass.
-        type Key<'a> = (&'a [u8; 32], Option<&'a str>);
-        fn index(p: &Parsed) -> HashMap<Key<'_>, Option<Outcome>> {
+        // XML supplies no independent occurrence ID. A path can be reused
+        // for a copy of another report, so a repeated identity in either
+        // attempt cannot establish which occurrence passed.
+        fn index(p: &Parsed) -> HashMap<&[u8; 32], Option<Outcome>> {
             let mut cases = HashMap::new();
             for t in &p.tests {
                 let Some(id) = &t.xml_id else { continue };
-                for source in std::iter::once(None).chain(t.source.as_deref().map(Some)) {
-                    cases
-                        .entry((id, source))
-                        .and_modify(|entry| *entry = None)
-                        .or_insert(Some(t.outcome));
-                }
+                cases
+                    .entry(id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(t.outcome));
             }
             cases
         }
@@ -51,13 +49,8 @@ impl Parsed {
             .filter(|t| t.outcome == Outcome::Fail)
             .all(|t| {
                 let Some(id) = &t.xml_id else { return false };
-                // Unique cases may move between reports. For a collision only
-                // the original report can identify the failed occurrence.
-                let covered = |source| {
-                    first.get(&(id, source)) == Some(&Some(Outcome::Fail))
-                        && fresh.get(&(id, source)) == Some(&Some(Outcome::Pass))
-                };
-                covered(None) || t.source.as_deref().is_some_and(|path| covered(Some(path)))
+                first.get(id) == Some(&Some(Outcome::Fail))
+                    && fresh.get(id) == Some(&Some(Outcome::Pass))
             })
     }
 }
