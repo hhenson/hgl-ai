@@ -108,7 +108,7 @@ impl PolicyDoc {
     }
 
     /// Parse a value stored at `key`: a history key's document must carry the revision
-    /// the key names (an `r2` holding a revision 3 envelope is unreadable).
+    /// the key names (an archive `r<N>` holding any other revision is unreadable).
     pub fn parse_at(value: &str, key: &str) -> Result<Self, String> {
         let d = Self::parse(value)?;
         if let Some(n) = key_revision(key)
