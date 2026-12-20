@@ -151,17 +151,15 @@ impl ForgejoForge {
         let mut items = Vec::new();
         let mut ids = BTreeSet::new();
         let mut total: Option<usize> = None;
-        let mut pages = http::Pages::new(
-            first,
-            http::Paging {
-                what,
-                links: http::Links::Scoped(&self.api_base),
-                max_pages: http::MAX_PAGES,
-                max_total: MAX_LIST,
-                over_cap: None,
-            },
-        );
-        while let Some(url) = pages.next_url()? {
+        // Forgejo builds Link URLs from the public web base, which can
+        // differ from this private API endpoint. Never follow those URLs.
+        let mut bytes = 0usize;
+        for page_number in 1..=http::MAX_PAGES {
+            let url = if page_number == 1 {
+                first.clone()
+            } else {
+                format!("{first}&page={page_number}")
+            };
             let reply = self
                 .transport
                 .send(Request::get(
@@ -172,10 +170,15 @@ impl ForgejoForge {
                 ))
                 .await?;
             if !read_status(what, &reply)? {
-                pages.absent()?;
+                if page_number != 1 {
+                    return Err(not_found(what));
+                }
                 return Ok(None);
             }
-            pages.receive(&reply)?;
+            bytes = bytes.saturating_add(reply.body.len());
+            if bytes > MAX_LIST {
+                return Err(Error::ResponseTooLarge);
+            }
             let count = reply
                 .header("x-total-count")
                 .and_then(|t| t.trim().parse::<usize>().ok())
@@ -203,7 +206,9 @@ impl ForgejoForge {
             if items.len() > count {
                 return Err(resp(what, "more items than X-Total-Count"));
             }
-            pages.advance(&reply, http::Flow::Follow)?;
+            if items.len() == count {
+                break;
+            }
         }
         if Some(items.len()) != total {
             return Err(resp(

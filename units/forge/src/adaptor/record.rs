@@ -1,7 +1,7 @@
 //! Map provider facts into contract bodies before acknowledging the delivery.
 use crate::fact::{Event, ForgeFact, digest, timestamp};
 use axum::http::StatusCode;
-use hgl_ai_kit::{About, Draft, Hub, Revision};
+use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -68,6 +68,8 @@ fn labels(body: &mut Value, item: &Value, issue: bool) -> Result<(), StatusCode>
 
 #[derive(Serialize, Deserialize)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<State>,
     kind: String,
     id: String,
     about: About,
@@ -127,85 +129,271 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
         about.issue = body["number"].as_u64();
     }
     let kind = event.forge.kind();
-    // A read requested by the operator is a distinct publication. Replays
-    // of that request, webhooks and startup snapshots use stable ids.
-    let revision = match event.forge {
-        IssueOpened { .. } => issue.get("updated_at"),
-        PullRequestOpened => payload["pull_request"].get("updated_at"),
-        IssueLabelled { .. } | PullRequestLabelled { .. } => body.get("names"),
+    // A replay matches the last observation of a mutable field. A later
+    // return to that value, even within the same second, is a new fact.
+    let field = match event.forge {
+        IssueLabelled { .. } | PullRequestLabelled { .. } => Some("labels".to_owned()),
+        IssueOpened { .. }
+        | IssueClosed { .. }
+        | PullRequestOpened
+        | PullRequestClosed { .. }
+        | PullRequestMerged { .. } => Some("open".to_owned()),
+        IssueEdited { .. } | PullRequestEdited { .. } => Some("edit".to_owned()),
+        CommentEdited { comment, .. } => Some(format!("edit-{comment}")),
         _ => None,
     };
-    let id = format!("forge-{}", digest(&(event.id, &about, revision, read)));
+    let updated = match event.forge {
+        IssueOpened { .. } => issue.get("updated_at"),
+        PullRequestOpened => payload["pull_request"].get("updated_at"),
+        _ => None,
+    }
+    .and_then(Value::as_str)
+    .and_then(timestamp);
+    let state = field.map(|field| State {
+        key: format!(
+            "doc.forge.last.{}",
+            digest(&(&about.repo, about.issue, about.pr, field))
+        ),
+        value: digest(&(&body, &about, updated)),
+    });
+    let id = format!("forge-{}", digest(&(event.id, &about, read)));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
         body,
         about,
         id,
+        state,
     })
 }
 
-// A singleton receiver serializes each issue's webhook and catch-up reads.
-// Persist before publishing. A restart or the next delivery finishes a
-// pending record before accepting another one for the same issue.
-const PENDING: &str = "doc.forge.pending.";
+#[derive(Serialize, Deserialize)]
+struct State {
+    key: String,
+    value: String,
+}
+
+pub(super) const PENDING: &str = "doc.forge.pending.";
+type Outcome<T> = Result<T, StatusCode>;
+
+pub(super) fn key(repo: &str, number: u64) -> String {
+    format!("{PENDING}{}", digest(&(repo, number)))
+}
+
+fn read_key(id: &str) -> String {
+    format!("doc.forge.read.{}", digest(id))
+}
 
 impl Record {
     fn receipt(&self) -> String {
         format!("doc.forge.seen.{}", self.id)
     }
 
-    async fn finish(self, hub: &dyn Hub, recovering: bool) -> Result<(), StatusCode> {
-        let key = self.receipt();
-        if recovering && hub.doc_get(&key).await.map_err(|_| UNAVAILABLE)?.is_some() {
-            return Ok(());
+    fn message(&self) -> Draft {
+        Draft::new(&self.kind, self.body.clone())
+            .about(self.about.clone())
+            .id(&self.id)
+    }
+
+    fn validate(&self, hub: &dyn Hub) -> Outcome<()> {
+        if !matches!(
+            self.kind.as_str(),
+            "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment"
+        ) {
+            return Err(BAD);
         }
-        let previous = if recovering {
-            hub.fetch(&self.id).await.map_err(|_| UNAVAILABLE)?
-        } else {
-            None
+        let (env, body) = self.message().stamp(hub.identity(), hub.clock().as_ref());
+        env.check().map_err(|_| BAD)?;
+        let message = Message {
+            env,
+            body,
+            place: Place::new("", 0),
         };
-        let seq = if let Some(found) = previous {
-            if found.env.sender != "forge"
-                || found.env.kind != self.kind
-                || found.env.about.as_ref() != Some(&self.about)
-                || found.body != self.body
-            {
-                return Err(UNAVAILABLE);
+        if message.encode().len() > MAX_MESSAGE_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(())
+    }
+
+    async fn prepare(&mut self, hub: &dyn Hub, explicit: bool) -> Outcome<bool> {
+        if let Some(state) = &self.state {
+            let last = hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)?;
+            if let Some(last) = last {
+                if !explicit && last.value["value"] == state.value {
+                    return Ok(false);
+                }
+                self.id = format!(
+                    "forge-{}",
+                    digest(&(&self.id, &state.value, &last.value["id"]))
+                );
+            } else {
+                self.id = format!("forge-{}", digest(&(&self.id, &state.value)));
             }
-            found.place.seq
-        } else {
-            let draft = Draft::new(self.kind, self.body)
-                .about(self.about)
-                .id(self.id);
-            hub.publish(draft).await.map_err(|_| UNAVAILABLE)?.place.seq
-        };
-        hub.doc_create(&key, json!(seq))
+        } else if hub
+            .doc_get(&self.receipt())
             .await
+            .map_err(|_| UNAVAILABLE)?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        // Optional text has a decoded byte bound, but JSON escapes can
+        // expand that prefix beyond the wire budget. Preserve the fact,
+        // including the original edit fingerprint, without the optional text.
+        match self.validate(hub) {
+            Err(StatusCode::PAYLOAD_TOO_LARGE) if self.body.get("body").is_some() => {
+                let fields = self.body.as_object_mut().ok_or(BAD)?;
+                fields.remove("body");
+                fields.remove("cut");
+                tracing::warn!(kind=%self.kind,"omitted forge text exceeding the hub message limit");
+                self.validate(hub)?;
+            }
+            result => result?,
+        }
+        Ok(true)
+    }
+
+    async fn finish(&self, hub: &dyn Hub, recovering: bool) -> Outcome<()> {
+        let key = self.receipt();
+        let seen = recovering && hub.doc_get(&key).await.map_err(|_| UNAVAILABLE)?.is_some();
+        if !seen {
+            let previous = if recovering {
+                hub.fetch(&self.id).await.map_err(|_| UNAVAILABLE)?
+            } else {
+                None
+            };
+            let seq = if let Some(found) = previous {
+                if found.env.sender != "forge"
+                    || found.env.kind != self.kind
+                    || found.env.about.as_ref() != Some(&self.about)
+                    || found.body != self.body
+                {
+                    return Err(UNAVAILABLE);
+                }
+                found.place.seq
+            } else {
+                hub.publish(self.message())
+                    .await
+                    .map_err(|_| UNAVAILABLE)?
+                    .place
+                    .seq
+            };
+            hub.doc_create(&key, json!(seq))
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+        }
+        if let Some(state) = &self.state {
+            let value = json!({"value":state.value,"id":self.id});
+            match hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)? {
+                Some(doc) if doc.value == value => return Ok(()),
+                Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
+                None => hub.doc_create(&state.key, value).await,
+            }
             .map_err(|_| UNAVAILABLE)?;
+        }
         Ok(())
     }
 }
 
-async fn resume(hub: &dyn Hub, key: &str) -> Result<Option<Revision>, StatusCode> {
+// A batch can exceed a KV value. Stage its tail in reverse order,
+// pinning each link by revision. The one CAS of the first record commits
+// the entire chain. The same part slots are reused on the next delivery.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    #[serde(flatten)]
+    record: Record,
+    #[serde(default)]
+    next: Option<(String, Revision)>,
+    #[serde(default)]
+    request: Option<String>,
+}
+
+async fn put(
+    hub: &dyn Hub,
+    key: &str,
+    value: Value,
+    revision: Option<Revision>,
+) -> Outcome<Revision> {
+    match revision {
+        Some(r) => hub.doc_update(key, value, r).await,
+        None => hub.doc_create(key, value).await,
+    }
+    .map_err(|_| UNAVAILABLE)
+}
+
+async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
+    let rejected = format!("doc.forge.rejected.{}", digest(&value));
+    if hub
+        .doc_get(&rejected)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .is_none()
+    {
+        put(hub, &rejected, value, None).await?;
+    }
+    tracing::error!(%rejected,"set aside invalid pending forge record");
+    Ok(())
+}
+
+async fn drain(
+    hub: &dyn Hub,
+    key: &str,
+    mut value: Value,
+    mut revision: Revision,
+    recovering: bool,
+) -> Outcome<Revision> {
+    while !value.is_null() {
+        let Ok(pending) = serde_json::from_value::<Pending>(value.clone()) else {
+            reject(hub, value).await?;
+            return put(hub, key, Value::Null, Some(revision)).await;
+        };
+        if pending.record.validate(hub).is_err() {
+            // Pre-upgrade pending records can exceed the wire budget.
+            // Retain the original for inspection and allow catch-up to run.
+            reject(hub, value).await?;
+        } else {
+            pending.record.finish(hub, recovering).await?;
+        }
+        value = if let Some((name, at)) = pending.next {
+            hub.doc_get_at(&name, at)
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAVAILABLE)?
+                .value
+        } else {
+            if let Some(request) = pending.request {
+                let name = read_key(&request);
+                if hub.doc_get(&name).await.map_err(|_| UNAVAILABLE)?.is_none() {
+                    put(hub, &name, json!(key), None).await?;
+                }
+            }
+            Value::Null
+        };
+        revision = put(hub, key, value.clone(), Some(revision)).await?;
+    }
+    Ok(revision)
+}
+
+pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
-    if doc.value.is_null() {
-        return Ok(Some(doc.revision));
-    }
-    let record: Record = serde_json::from_value(doc.value).map_err(|_| UNAVAILABLE)?;
-    record.finish(hub, true).await?;
-    hub.doc_update(key, Value::Null, doc.revision)
+    drain(hub, key, doc.value, doc.revision, true)
         .await
         .map(Some)
-        .map_err(|_| UNAVAILABLE)
 }
 
-pub(super) async fn recover(hub: &dyn Hub) -> Result<(), StatusCode> {
-    for key in hub.doc_keys(PENDING).await.map_err(|_| UNAVAILABLE)? {
-        resume(hub, &key).await?;
+// Check this before the REST read. A retry of the same override must
+// finish the original snapshot even if the forge has since changed.
+pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+    resume(hub, key).await?;
+    match hub
+        .doc_get(&read_key(request))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    {
+        Some(doc) if doc.value != key => Err(BAD),
+        doc => Ok(doc.is_some()),
     }
-    Ok(())
 }
 
 pub(super) async fn publish(
@@ -213,41 +401,43 @@ pub(super) async fn publish(
     events: Vec<Event>,
     payload: &Value,
     read: Option<&str>,
-) -> Result<(), StatusCode> {
-    let drafts = events
-        .into_iter()
-        .map(|e| draft(e, payload, read))
-        .collect::<Result<Vec<_>, _>>()?;
-    let Some(first) = drafts.first() else {
+) -> Outcome<()> {
+    let Some(first) = events.first() else {
         return Ok(());
     };
-    let about = &first.about;
-    let key = format!(
-        "{PENDING}{}",
-        digest(&(&about.repo, about.pr.or(about.issue)))
-    );
-    let mut revision = resume(hub, &key).await?;
-    for draft in drafts {
-        if hub
-            .doc_get(&draft.receipt())
-            .await
-            .map_err(|_| UNAVAILABLE)?
-            .is_some()
-        {
-            continue;
+    let number = first
+        .pr
+        .or_else(|| payload["issue"]["number"].as_u64())
+        .ok_or(BAD)?;
+    let key = key(&first.repo, number);
+    let revision = resume(hub, &key).await?;
+    let mut batch = Vec::new();
+    for event in events {
+        let mut record = draft(event, payload, read)?;
+        if record.prepare(hub, read.is_some()).await? {
+            batch.push(record);
         }
-        let value = json!(draft);
-        let pending = match revision {
-            None => hub.doc_create(&key, value).await,
-            Some(r) => hub.doc_update(&key, value, r).await,
-        }
-        .map_err(|_| UNAVAILABLE)?;
-        draft.finish(hub, false).await?;
-        revision = Some(
-            hub.doc_update(&key, Value::Null, pending)
+    }
+    let mut next = None;
+    for (index, record) in batch.into_iter().enumerate().rev() {
+        let value = json!(Pending {
+            record,
+            next: next.take(),
+            request: read.map(str::to_owned)
+        });
+        if index == 0 {
+            let at = put(hub, &key, value.clone(), revision).await?;
+            drain(hub, &key, value, at, false).await?;
+        } else {
+            let name = format!("doc.forge.part.{}.{index}", digest(&key));
+            let previous = hub
+                .doc_get(&name)
                 .await
-                .map_err(|_| UNAVAILABLE)?,
-        );
+                .map_err(|_| UNAVAILABLE)?
+                .map(|doc| doc.revision);
+            let at = put(hub, &name, value, previous).await?;
+            next = Some((name, at));
+        }
     }
     Ok(())
 }

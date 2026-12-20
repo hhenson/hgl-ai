@@ -12,7 +12,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use hgl_ai_kit::{Hub, Running, Service, settings::HubSettings};
+use hgl_ai_kit::{Hub, Service, settings::HubSettings};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::Value;
@@ -167,15 +167,22 @@ impl Receiver {
         })
     }
 
-    pub async fn start(&self) -> hgl_ai_kit::hub::Result<Running> {
-        Service::new(ROLE, env!("CARGO_PKG_VERSION"), self.ingress.hub.clone())
-            .ways(&["read"])
-            .start(read::Reader(self.ingress.clone()))
-            .await
-    }
-
-    pub async fn reconcile(&self) -> Result<()> {
-        self.ingress.reconcile().await
+    pub async fn run(self) -> anyhow::Result<()> {
+        let ingress = self.ingress.clone();
+        let service = async move {
+            ingress.reconcile().await?;
+            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
+                .ways(&["read"])
+                .start(read::Reader(ingress))
+                .await?;
+            running.join().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result=self.serve(std::future::pending())=>result?,
+            result=service=>result?,
+        }
+        Ok(())
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -311,9 +318,9 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         return Ok(());
     }
     let number = delivery.number(&payload)?;
-    let _guard = ingress.order[number as usize % ingress.order.len()]
-        .lock()
-        .await;
+    let key = record::key(&repo.repo, number);
+    let _guard = ingress.lock(&key).await;
+    let (delivery, payload) = delivery.current(repo, number, payload).await?;
     let events = delivery
         .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
         .await?;

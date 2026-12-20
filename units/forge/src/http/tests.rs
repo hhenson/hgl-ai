@@ -784,3 +784,15 @@ fn a_guarded_read_takes_the_first_next_across_fields_and_returns_the_guards_erro
     let err = advance(&not_text).unwrap_err().to_string();
     assert!(err.contains("malformed Link header"), "{err}");
 }
+
+#[test]
+fn scoped_next_uses_the_path_the_client_will_send() {
+    assert!(!super::continuation_in_scope(
+        BASE,
+        &format!(r"{BASE}/..\..\outside")
+    ));
+    assert!(super::continuation_in_scope(
+        BASE,
+        &format!("{BASE}/pulls?page=2")
+    ));
+}

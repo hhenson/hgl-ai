@@ -222,7 +222,7 @@ pub fn continuation_in_scope(api_base: &str, next: &str) -> bool {
     if !base_origin.eq_ignore_ascii_case(next_origin) {
         return false;
     }
-    let base_path = &base[base_origin.len()..];
+
     let next_rest = &next[next_origin.len()..];
     let next_path = next_rest.split(['?', '#']).next().unwrap_or("");
     let lowered = next_path.to_ascii_lowercase();
@@ -232,14 +232,7 @@ pub fn continuation_in_scope(api_base: &str, next: &str) -> bool {
     if next_path.split('/').any(|seg| seg == "..") {
         return false;
     }
-    if base_path.is_empty() {
-        next_path.starts_with('/')
-    } else {
-        next_path == base_path
-            || next_path
-                .strip_prefix(base_path)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
+    check_same_api_base(api_base, next).is_ok()
 }
 
 /// Validate that a URL (a request's or a pagination continuation's) stays on the exact same

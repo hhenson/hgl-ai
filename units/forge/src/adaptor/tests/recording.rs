@@ -15,6 +15,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
             "issue_label",
             "pull_request",
             "pull_request_label",
+            "pull_request_sync",
             "issue_comment",
             "pull_request_review",
         ]
@@ -31,7 +32,9 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
 fn receiver(bus: &MemoryHub) -> Arc<Ingress> {
     fixture(
         Arc::new(bus.connect(ROLE)),
-        provider(Arc::new(Scripted::new("https://forge.example/api/v1"))),
+        provider(Arc::new(Scripted::new("https://forge.example/api/v1")
+        .ok("repos/Owner/alpha/issues/12",&issue(12).to_string())
+        .ok("repos/Owner/alpha/pulls/40",&json!({"number":40,"state":"open","head":{"sha":HEAD},"updated_at":DATE,"labels":[]}).to_string()))),
     )
 }
 
@@ -219,11 +222,21 @@ async fn foreign_or_ambiguous_facts_do_not_reach_the_hub() {
 #[tokio::test(start_paused = true)]
 async fn edit_hashes_whole_text_before_utf8_cut() {
     let (bus, _) = MemoryHub::scripted();
-    let ingress = receiver(&bus);
-    let mut data = issue(12);
-    for suffix in ["é", "ê"] {
+    let rows = ["é", "ê"].map(|suffix| {
+        let mut data = issue(12);
         data["title"] = json!(format!("{}{suffix}", "a".repeat(1023)));
         data["body"] = json!(format!("{}{suffix}", "a".repeat(262143)));
+        data
+    });
+    let ingress = fixture(
+        Arc::new(bus.connect(ROLE)),
+        provider(Arc::new(
+            Scripted::new("https://forge.example/api/v1")
+                .ok("repos/Owner/alpha/issues/12", &rows[0].to_string())
+                .ok("repos/Owner/alpha/issues/12", &rows[1].to_string()),
+        )),
+    );
+    for data in rows {
         delivery(
             &ingress,
             signed("issues", json!({"action":"edited","issue":data})),
@@ -237,3 +250,5 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
     assert_eq!(m.body["cut"], 262145);
     assert_eq!(m.body["title_cut"], 1025);
 }
+
+mod recovery;

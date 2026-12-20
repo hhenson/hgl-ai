@@ -36,7 +36,6 @@ impl Delivery {
                 | "pull_request_review_approved"
                 | "pull_request_review_rejected"
                 | "pull_request_review_comment"
-                | "push"
                 | "pull_request"
                 | "pull_request_sync"
         )
@@ -206,12 +205,14 @@ impl Delivery {
                     .collect();
             }
             Self::PullRequest => {
-                if action == "closed" && pull["merged"] != false {
-                    return repo
+                if action == "closed"
+                    && pull["merged"] != false
+                    && let Some(merged) = repo
                         .merge_from_delivery(main_branch, payload)
                         .await
-                        .map_err(|_| UPSTREAM)
-                        .map(|fact| fact.into_iter().collect());
+                        .map_err(|_| UPSTREAM)?
+                {
+                    return Ok(vec![merged]);
                 }
                 pr = Some(number(pull, payload)?);
                 commit = pull["head"]["sha"]

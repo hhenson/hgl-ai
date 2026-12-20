@@ -63,15 +63,40 @@ async fn signed_deliveries_after_catch_up_and_restart() {
     let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1", api.local_addr().unwrap());
     let item = issue.to_string();
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = reading.clone();
+    let initial = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reset = first_read.clone();
+    let proceed = release.clone();
     let router = Router::new()
         .route(
             "/api/v1/repos/owner/demo/issues",
-            get(|| async { ([("x-total-count", "1")], r#"[{"number":12}]"#) }),
+            get(move || async move {
+                reset.store(true, std::sync::atomic::Ordering::SeqCst);
+                ([("x-total-count", "1")], r#"[{"number":12}]"#)
+            }),
         )
         .route(
             "/api/v1/repos/owner/demo/issues/12",
-            get(move || async move { item }),
+            get(move || async move {
+                if first_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    started.notify_one();
+                    proceed.notified().await;
+                    if initial.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        let mut stale: Value = serde_json::from_str(&item).unwrap();
+                        stale["title"] = json!("before the concurrent change");
+                        return stale.to_string();
+                    }
+                }
+                item
+            }),
         );
+    let router = router.route(
+        "/api/v1/repos/owner/demo/issues/comments/4",
+        get(move || async move { json!({"id":4,"body":"two","updated_at":date}).to_string() }),
+    );
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
@@ -118,11 +143,20 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             .spawn()
             .unwrap();
         let story = async {
+            reading.notified().await;
+            // Hold the REST read for issue 12 while its comment arrives.
+            assert_eq!(
+                post(&client, &url, "issue_comment", comment.clone(), true).await,
+                204
+            );
             if first {
-                assert_eq!(
-                    next(&mut events, "issue").await.body["kind"],
-                    "issue-opened"
-                );
+                assert_eq!(next(&mut events, "comment").await.body["comment"], 4);
+            }
+            release.notify_one();
+            if first {
+                let opened = next(&mut events, "issue").await;
+                assert_eq!(opened.body["kind"], "issue-opened");
+                assert_eq!(opened.body["title"], "First");
                 assert_eq!(
                     next(&mut events, "issue").await.body["kind"],
                     "issue-labelled"
@@ -148,9 +182,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 post(&client, &url, "issue_comment", comment.clone(), true).await,
                 204
             );
-            if first {
-                assert_eq!(next(&mut events, "comment").await.body["comment"], 4);
-            } else {
+            if !first {
                 let changed = json!({"repository":repo,"action":"edited","issue":issue,"comment":{"id":4,"body":"two","updated_at":date}});
                 assert_eq!(
                     post(&client, &url, "issue_comment", changed, true).await,
