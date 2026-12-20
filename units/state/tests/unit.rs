@@ -2521,3 +2521,208 @@ async fn tester_progress_uses_work_until_the_matching_run_ends() {
         assert!(get(&c, key).await.get("progress").is_none());
     }
 }
+
+fn demo_landing() -> Value {
+    let mut landed = example("evt.lander.landed.v1", "by-rules");
+    landed["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40,"head":"b".repeat(40)});
+    landed
+}
+
+#[tokio::test]
+async fn landing_relinks_the_pr_but_releases_only_the_named_slot() {
+    let (bus, c) = context();
+    let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    let mut second = decision("assign", 115924);
+    second["env"]["about"]["issue"] = json!(17);
+    second["body"]["to"] = json!("seat-b");
+    let mut landed_place = 0;
+    for mut v in [
+        decision("assign", 115923),
+        second,
+        ready(40, &"b".repeat(40)),
+        demo_landing(),
+    ] {
+        v["env"]["id"] = json!(format!("event-{}", landed_place + 1));
+        let place = bus.inject(
+            v["env"]["kind"].as_str().unwrap(),
+            serde_json::to_vec(&v).unwrap(),
+        );
+        service
+            .wait(|s| s.handled.iter().any(|(p, _, _)| p == &place))
+            .await;
+        landed_place = place.seq;
+    }
+    let before = picture(&c).await;
+    service.stop().await.unwrap();
+    let next = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+    next.stop().await.unwrap();
+    for snapshot in [&picture(&c).await, &before] {
+        let named = &snapshot["doc.state.task.demo.12"];
+        assert_eq!(named["state"]["name"], "DONE");
+        assert_eq!(named["landed"]["place"], landed_place);
+        assert!(named.get("slot").is_none());
+        let previous = &snapshot["doc.state.task.demo.17"];
+        assert_eq!(previous["slot"]["seq"], 115924);
+        assert!(previous.get("landed").is_none() && previous.get("pr").is_none());
+        assert_ne!(previous["state"]["name"], "DONE");
+        assert_eq!(snapshot["doc.state.pr.demo.40"]["task"]["issue"], 12);
+    }
+    for key in [
+        "task.demo.12",
+        "task.demo.17",
+        "timeline.demo.12",
+        "timeline.demo.17",
+        "pr.demo.40",
+    ] {
+        assert_eq!(
+            get(&c, key).await,
+            before[&format!("doc.state.{key}")],
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn conflicting_note_decision_and_turn_are_refused_in_either_order() {
+    for cold in [false, true] {
+        for decision_first in [false, true] {
+            for (action, id, seq) in [
+                ("closed", "note-0007-7c1e", 115923),
+                ("assign", "other", 115923),
+                ("assign", "note-0007-7c1e", 115924),
+            ] {
+                let (_, c) = context();
+                let p = Projector::default();
+                let mut d = decision(action, seq);
+                d["body"]["note"]["id"] = json!(id);
+                let turn = example("evt.bridge.turn.v2", "started");
+                let (first, conflict) = if decision_first { (d, turn) } else { (turn, d) };
+                apply(&p, &c, first, 1).await;
+                let prior = picture(&c).await;
+                let fresh = Projector::default();
+                let handler = if cold { &fresh } else { &p };
+                assert!(
+                    matches!(
+                        handler.handle(&c, &msg(conflict, 2)).await,
+                        Handled::Refused(_)
+                    ),
+                    "{action} {id} {seq} cold={cold} decision_first={decision_first}"
+                );
+                assert!(
+                    c.hub
+                        .doc_get("doc.state.event.00000000000000000002")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(picture(&c).await, prior);
+                if !decision_first {
+                    apply(handler, &c, example("evt.bridge.turn.v2", "ended"), 3).await;
+                    assert_eq!(get(&c, "task.demo.12").await["slot"]["seq"], 115923);
+                    assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "idle");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn earlier_admission_supersedes_an_already_indexed_contradiction() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut close = decision("closed", 115923);
+    close["body"]["note"]["id"] = json!("note-0007-7c1e");
+    apply(&p, &c, close, 2).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "DONE");
+    apply(&p, &c, example("evt.bridge.turn.v2", "started"), 1).await;
+    assert_eq!(get(&c, "task.demo.12").await["slot"]["seq"], 115923);
+    apply(
+        &Projector::default(),
+        &c,
+        example("evt.bridge.turn.v2", "ended"),
+        3,
+    )
+    .await;
+    assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "idle");
+    assert_eq!(get(&c, "task.demo.12").await["slot"]["seq"], 115923);
+    assert_eq!(
+        get(&c, "timeline.demo.12").await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn structured_sender_extensions_are_ignored_at_every_match() {
+    for cold in [false, true] {
+        for extended in ["note", "notes", "trigger", "both"] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let mut start = example("evt.bridge.turn.v2", "started");
+            let mut end = example("evt.bridge.turn.v2", "ended-notes-from-a-worker");
+            start["body"]["id"] = end["body"]["id"].clone();
+            start["body"]["notes"] = end["body"]["notes"].clone();
+            start["body"].as_object_mut().unwrap().remove("note");
+            if extended == "note" {
+                let mut cause = end["body"]["notes"][0].clone();
+                cause.as_object_mut().unwrap().remove("id");
+                cause["from"]["extra"] = json!(42);
+                start["body"]["note"] = cause;
+            }
+            apply(&p, &c, start, 1).await;
+            for source in ["trigger", "notes"] {
+                if extended == source || extended == "both" {
+                    end["body"][source][0]["from"]["extra"] = json!(42);
+                }
+            }
+            let fresh = Projector::default();
+            let handler = if cold { &fresh } else { &p };
+            let mut changed = end.clone();
+            for source in ["trigger", "notes"] {
+                changed["body"][source][0]["from"]["role"] = json!("review");
+            }
+            assert!(matches!(
+                handler.handle(&c, &msg(changed, 2)).await,
+                Handled::Refused(_)
+            ));
+            apply(handler, &c, end.clone(), 2).await;
+            assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "idle");
+            let before = picture(&c).await;
+            apply(&Projector::default(), &c, end, 2).await;
+            assert_eq!(picture(&c).await, before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_comparison_cannot_reopen_a_landed_pr() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let landing = demo_landing();
+    let pr_event = |name| {
+        let mut v = example("evt.forge.pr.v1", name);
+        v["env"]["about"] = landing["env"]["about"].clone();
+        v
+    };
+    apply(&p, &c, pr_event("opened"), 1).await;
+    apply(&p, &c, landing.clone(), 2).await;
+    let landed = get(&c, "pr.demo.40").await["landed"].clone();
+    assert!(landed.is_object());
+    let mut merged = pr_event("merged");
+    merged["body"]["merge"] = landing["body"]["merge"].clone();
+    for (seq, v) in [
+        (3, pr_event("opened-with-files")),
+        (4, merged),
+        (5, pr_event("opened-with-files")),
+    ] {
+        for projector in [&p, &Projector::default()] {
+            apply(projector, &c, v.clone(), seq).await;
+            let pr = get(&c, "pr.demo.40").await;
+            assert_eq!(pr["closed"], true);
+            assert_eq!(pr["landed"], landed);
+            assert!(get(&c, "task.demo.12").await.get("pr").is_none());
+        }
+    }
+}

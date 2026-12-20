@@ -286,6 +286,21 @@ fn valid_turn(b: &Value) -> bool {
     !b["override"].is_string() && b["phase"] != "round-end-done"
 }
 
+fn has_note_evidence(msg: &Message) -> bool {
+    msg.env.kind == "evt.bridge.turn"
+        || (msg.env.kind == "evt.coordinator.decision"
+            && msg.body["state"] == "applied"
+            && msg.body["note"].is_object())
+}
+
+fn same_note_field(key: &str, a: &Value, b: &Value) -> bool {
+    a == b
+        || (key == "from"
+            && a.is_object()
+            && b.is_object()
+            && fleet::address(a) == fleet::address(b))
+}
+
 // An admission names the note by id. The cause and trigger can supply
 // missing NOTE evidence, but must agree on both identity and task.
 fn admitted_notes(
@@ -349,7 +364,7 @@ fn admitted_notes(
                 place_matches
                     && ["kind", "from"]
                         .iter()
-                        .all(|&k| n[k].is_null() || n[k] == source[k])
+                        .all(|&k| n[k].is_null() || same_note_field(k, &n[k], &source[k]))
             });
             let note = candidates.next()?;
             if candidates.next().is_some() {
@@ -369,8 +384,13 @@ fn admitted_notes(
         }
         sources = deferred;
     }
+    Some(notes)
+}
+
+// A NOTE place identifies one ID, whether first seen in a turn or a decision.
+fn check_places(notes: &[Value], prior: Option<&tasks::Admissions>) -> Option<()> {
     let mut places = BTreeMap::new();
-    for note in &notes {
+    for note in notes {
         if let Some(seq) = note["seq"].as_u64()
             && places.insert(seq, text(&note["id"])).is_some()
         {
@@ -386,7 +406,7 @@ fn admitted_notes(
             }
         }
     }
-    Some(notes)
+    Some(())
 }
 
 #[derive(Default)]
@@ -414,7 +434,18 @@ impl Picture {
             .task()
             .and_then(|task| self.work.get(&task))
             .map(|work| &work.evidence);
-        admitted_notes(e, prior, self.turn_starts.get(&turn_key(e)))
+        let notes = if e.kind == "evt.coordinator.decision" {
+            let mut note = pick(&e.b["note"], &["id", "seq"]);
+            note["kind"] = e.b["action"].clone();
+            if let Some(known) = prior.and_then(|p| p.get(text(&note["id"]))) {
+                known.complete(&mut note)?;
+            }
+            vec![note]
+        } else {
+            admitted_notes(e, prior, self.turn_starts.get(&turn_key(e)))?
+        };
+        check_places(&notes, prior)?;
+        Some(notes)
     }
 
     // Retain the start for this seat and turn, including taskless inboxes.
@@ -475,14 +506,16 @@ impl Picture {
                 self.fleet.skip(e, aside.place.seq, aside.message);
             }
         }
-        if e.kind == "evt.bridge.turn" {
+        if has_note_evidence(e.msg) {
             // Earlier evidence may become visible on out-of-order replay.
-            // Never fold a contradictory end into either the seat or task.
+            // Reject contradictions before changing either the seat or task.
             let Some(notes) = self.admissions(e) else {
                 return Ok(());
             };
-            e.admitted = notes;
-            self.track_turn(e);
+            if e.kind == "evt.bridge.turn" {
+                e.admitted = notes;
+                self.track_turn(e);
+            }
         }
         let mut tasks = self.fleet.fold(e, &mut changes);
         if let Some(t) = e.task() {
@@ -612,8 +645,8 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
     Ok(picture)
 }
 
-// A cold validation of an ambiguous turn uses only the earlier fold.
-// It must not claim the writer, index the turn or repair any documents.
+// Cold NOTE validation uses only the earlier fold. It must not claim
+// the writer, index the event or repair any documents.
 async fn replay(
     hub: &dyn Hub,
     picture: &mut Picture,
@@ -796,7 +829,7 @@ pub struct Projector(Mutex<Option<Picture>>);
 impl Projector {
     async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {
         let mut slot = self.0.lock().await;
-        if msg.env.kind == "evt.bridge.turn" {
+        if has_note_evidence(msg) {
             let e = Event::new(msg, String::new());
             let mut prefix = Picture::default();
             let prior = match slot.as_ref() {
@@ -808,7 +841,7 @@ impl Projector {
             };
             if prior.admissions(&e).is_none() {
                 return Ok(Handled::Refused(
-                    "inconsistent or ambiguous turn notes".into(),
+                    "inconsistent or ambiguous NOTE evidence".into(),
                 ));
             }
         }

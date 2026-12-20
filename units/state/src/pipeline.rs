@@ -19,6 +19,7 @@ struct Row {
     doc: Value,
     opened: u64,
     authoritative: bool,
+    merged: bool,
     items: Vec<Value>,
     active: Option<Value>,
     wait: Option<Value>,
@@ -101,16 +102,18 @@ impl Table {
     // Historical reviews still belong to the task. Only the current PR
     // and head can change its review and landing state.
     pub fn current(&self, t: &Task, e: &Event) -> bool {
+        if e.kind == "evt.lander.landed" {
+            return e.task().as_ref() == Some(t);
+        }
         let Some(key) = e.pr() else { return true };
-        if self.closed.contains(&key) && e.kind != "evt.lander.landed" {
+        if self.closed.contains(&key) {
             return false;
         }
         let Some(row) = self.rows.get(&key) else {
             return true;
         };
         e.head().is_none_or(|h| row.doc["head"] == h)
-            && (e.kind == "evt.lander.landed"
-                || self.task_prs(t).is_some_and(|pr| pr["number"] == key.1))
+            && self.task_prs(t).is_some_and(|pr| pr["number"] == key.1)
     }
     pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
@@ -121,7 +124,15 @@ impl Table {
             return None;
         }
         let pr = e.pr();
-        let historical = pr.as_ref().and_then(|key| self.historical_task(key, e));
+        let historical = pr.as_ref().and_then(|key| {
+            if e.kind == "evt.lander.landed" {
+                // Picture folds the named task. Reconcile the displaced
+                // task's current PR from the actual row, even without discovery.
+                Task::read(&self.rows.get(key)?.doc["task"])
+            } else {
+                self.historical_task(key, e)
+            }
+        });
         let replaced = self.replaced.entry(repo.into()).or_default();
         if matches!(
             e.kind,
@@ -146,7 +157,9 @@ impl Table {
         let pr = key.1;
         let head = e.head();
         let action = forge_action(e);
-        let opens = action == "pull-request-opened";
+        // A second opened event can supply comparison files after merge.
+        let opens =
+            action == "pull-request-opened" && !self.rows.get(&key).is_some_and(|row| row.merged);
         let closes = matches!(action, "pull-request-closed" | "pull-request-merged")
             || e.kind == "evt.lander.landed";
         let authoritative = names_head(e);
@@ -171,6 +184,9 @@ impl Table {
             self.closed.insert(key.clone());
         }
         if let Some(t) = e.task().filter(|t| t.repo == repo) {
+            if let Some(h) = head {
+                self.history.insert((key.clone(), h.into()), t.clone());
+            }
             self.links.insert(key.clone(), t);
         }
         let task = self.links.get(&key).cloned();
@@ -203,6 +219,7 @@ impl Table {
             remove(&mut row.doc, &["closed", "landed"]);
         }
         if closes {
+            row.merged |= action == "pull-request-merged" || e.kind == "evt.lander.landed";
             row.doc["closed"] = json!(true);
             row.items.clear();
             row.wait = None;

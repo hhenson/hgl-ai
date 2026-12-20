@@ -82,7 +82,7 @@ impl NoteEvidence {
             if known.is_null() {
                 continue;
             }
-            if !note[key].is_null() && note[key] != known {
+            if !note[key].is_null() && !same_note_field(key, &note[key], &known) {
                 return None;
             }
             note[key] = known;
@@ -718,7 +718,9 @@ impl Work {
             row["note"] = pick(e.b, &["kind", "sender", "seat", "state", "end"]);
             row["note"]["id"] = e.b["note"].clone();
         }
-        if let Some(summary) = summary(e) {
+        if (current || e.kind != "evt.lander.landed")
+            && let Some(summary) = summary(e)
+        {
             row["summary"] = json!(single_line(&summary, 200));
         }
         if prev["name"] != name || text(&prev["for"]) != on || text(&prev["detail"]) != detail {
