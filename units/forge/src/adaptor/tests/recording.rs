@@ -7,6 +7,7 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
     Arc::new(Ingress {
+        ready: vec![],
         path: "/hook".into(),
         key: Hmac::new_from_slice(b"fixture").unwrap(),
         main_branch: "main".into(),
@@ -84,6 +85,7 @@ async fn contracts_for_signed_facts_and_read() {
         let ingress = fixture(hub.clone(), repo);
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
+            .consume(&[ready::SUBJECT])
             .ways(&["read"])
             .start(read::Reader(ingress))
             .await
@@ -264,4 +266,5 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
     assert_eq!(m.body["title_cut"], 1025);
 }
 
+mod binding;
 mod recovery;

@@ -246,6 +246,13 @@ async fn draft(
             _ => digest(&(&body, &about, updated)),
         },
     });
+    // The association supplements a current read. Keep the same PR cursor
+    // and comparison value as an ordinary webhook so its replay is a no-op.
+    if let Some(binding) = event.binding {
+        about.issue = Some(binding.issue);
+        body["files"] = json!(binding.files);
+        body["whole"] = json!(true);
+    }
     let id = format!("forge-{}", digest(&(event.id, &about, read)));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),

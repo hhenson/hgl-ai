@@ -17,6 +17,14 @@ pub(crate) struct Event {
     pub review: Option<serde_json::Value>,
     /// Provider evidence for a closed PR, kept out of the v1 body.
     pub close_id: Option<u64>,
+    /// Only a checked Ready snapshot carries the task and its comparison.
+    pub binding: Option<Binding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Binding {
+    pub issue: u64,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +160,7 @@ impl ForgeFact {
             forge: self,
             review: None,
             close_id: None,
+            binding: None,
         };
         event.forge.check_event(&event)?;
         Ok(event)

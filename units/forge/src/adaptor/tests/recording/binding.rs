@@ -1,0 +1,364 @@
+use super::*;
+use crate::http::{Method, Reply};
+use hgl_ai_kit::{About, Draft, Handled, Message, Place};
+use std::sync::Mutex as StdMutex;
+
+const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NEXT: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const BRANCH: &str = "tasks/demo-12";
+const API: &str = "https://forge.example/api/v1";
+const REPO: &str = "Owner/demo";
+
+fn assignment() -> Assignment {
+    serde_json::from_value(json!({"repo":"demo","issue":12,"bridge":"bridge.host-a",
+        "branch":BRANCH,"paths":["units/demo/"],"label":"unit:demo","writer_id":7}))
+    .unwrap()
+}
+
+fn ready_note(ingress: &Ingress) -> Message {
+    let (env, body) = Draft::new(
+        ready::SUBJECT,
+        json!({"text":"Ready for a different task #999", "branch":BRANCH}),
+    )
+    .about(About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    })
+    .from_seat("seat-a", "implementor")
+    .stamp("bridge.host-a", ingress.hub.clock().as_ref());
+    Message {
+        env,
+        body,
+        place: Place::new("EVT", 1),
+    }
+}
+
+fn pull(number: u64, branch: &str) -> Value {
+    json!({"number":number,"state":"open","merged":false,"user":{"id":7},"updated_at":DATE,
+        "base":{"repo":{"full_name":REPO},"ref":"main","sha":BASE},
+        "head":{"repo":{"full_name":REPO},"ref":branch,"sha":HEAD},"labels":[]})
+}
+
+struct Forge {
+    pulls: Vec<Value>,
+    posts: usize,
+    lose_reply: bool,
+    omit: Option<&'static str>,
+    head: &'static str,
+    move_during_compare: bool,
+    path: &'static str,
+    issue: Value,
+    actor: u64,
+}
+
+impl Default for Forge {
+    fn default() -> Self {
+        Self {
+            pulls: vec![pull(39, "another")],
+            posts: 0,
+            lose_reply: false,
+            omit: None,
+            head: HEAD,
+            move_during_compare: false,
+            path: "units/demo/src/lib.rs",
+            issue: json!({"number":12,"state":"open","labels":[{"name":"unit:demo"}]}),
+            actor: 7,
+        }
+    }
+}
+
+fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
+    let shared = state.clone();
+    let script = Scripted::handler(API, move |req| {
+        let mut f = shared.lock().unwrap();
+        assert!(req.authorization.is_some());
+        let path = req.url.strip_prefix(API).unwrap();
+        if path == "/user" {
+            return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
+        }
+        let path = path.strip_prefix("/repos/Owner/demo/").unwrap();
+        let head = f.head;
+        if req.method == Method::Post {
+            assert_eq!(path, "pulls");
+            let input = req.body.unwrap();
+            assert_eq!(input["head"], BRANCH);
+            assert_eq!(input["base"], "main");
+            assert_eq!(input["title"], "Task #12");
+            assert!(!input["body"].as_str().unwrap().contains("#999"));
+            let mut made = pull(40, BRANCH);
+            made["body"] = input["body"].clone();
+            f.posts += 1;
+            f.pulls.push(made.clone());
+            if f.lose_reply {
+                return Err("lost reply".into());
+            }
+            if let Some(field) = f.omit {
+                made.as_object_mut().unwrap().remove(field);
+            }
+            return Ok(Reply::new(201, made.to_string()));
+        }
+        assert_eq!(req.method, Method::Get);
+        let value = match path {
+            "issues/12" => f.issue.clone(),
+            "pulls?state=all&limit=50" => json!(f.pulls),
+            "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
+            "git/refs/heads/main" | "git/refs/heads/tasks/demo-12" => {
+                let sha = if path.ends_with("/main") { BASE } else { head };
+                json!([{"ref":&path[4..],"object":{"type":"commit","sha":sha}}])
+            }
+            _ if path.starts_with("commits?") => {
+                assert!(path.starts_with(&format!("commits?sha={head}&not={BASE}&")));
+                json!([{"sha":head,"parents":[{"sha":BASE}]}])
+            }
+            _ if path.starts_with("git/trees/") => {
+                let sha = path.split('/').nth(2).unwrap().split('?').next().unwrap();
+                let entries = if sha == BASE {
+                    json!([])
+                } else {
+                    assert_eq!(sha, head);
+                    if f.move_during_compare {
+                        f.head = NEXT;
+                    }
+                    json!([{"mode":"100644","path":f.path,"type":"blob","sha":HEAD}])
+                };
+                json!({"sha":sha,"page":1,"total_count":entries.as_array().unwrap().len(),"tree":entries})
+            }
+            _ => panic!("unexpected request {path}"),
+        };
+        let mut reply = Reply::new(200, value.to_string());
+        if let Some(list) = value.as_array() {
+            reply = reply.with_header("x-total-count", list.len().to_string());
+        }
+        Ok(reply)
+    });
+    let mut repo = provider(Arc::new(script));
+    repo.repo = "demo".into();
+    let mut ingress = fixture(Arc::new(bus.connect(ROLE)), repo);
+    Arc::get_mut(&mut ingress).unwrap().ready.push(assignment());
+    ingress
+}
+
+async fn apply(ingress: &Ingress, msg: &Message) -> Handled {
+    ready::handle(ingress, ingress.hub.as_ref(), msg).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(bus.stored().is_empty());
+    let hook = || {
+        signed(
+            "pull_request",
+            json!({"repository":{"full_name":REPO},"action":"opened","pull_request":{"number":40}}),
+        )
+    };
+    delivery(&service, hook()).await.unwrap();
+    assert_eq!(
+        bus.stored()[0].decode().unwrap().env.about.unwrap().issue,
+        None
+    );
+    drop(service);
+    bus.cut("evt.forge.pr", 1);
+    assert!(matches!(
+        apply(&start(&bus, &state), &msg).await,
+        Handled::Stuck(_)
+    ));
+    let service = start(&bus, &state);
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    delivery(&service, hook()).await.unwrap();
+    let messages = bus
+        .stored()
+        .iter()
+        .map(|s| s.decode().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(bus.sent_calls().len(), 4);
+    let bound = &messages[2];
+    assert_ne!(messages[0].env.id, bound.env.id);
+    let about = bound.env.about.as_ref().unwrap();
+    assert_eq!(
+        (
+            about.repo.as_deref(),
+            about.issue,
+            about.pr,
+            about.head.as_deref()
+        ),
+        (Some("demo"), Some(12), Some(40), Some(HEAD))
+    );
+    assert_eq!(bound.body["files"], json!(["units/demo/src/lib.rs"]));
+    assert_eq!(bound.body["whole"], true);
+    let dir = contracts();
+    assert!(
+        contract::check(
+            &[dir.path().to_owned()],
+            "evt.forge.pr.v1",
+            &bound.to_json()
+        )
+        .is_empty()
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let service = start(&bus, &state);
+    let old = ready_note(&service);
+    assert_eq!(apply(&service, &old).await, Handled::Done);
+    let mut msg = ready_note(&service);
+    msg.body = json!({"text":"older role without branch"});
+    let about = msg.env.about.as_mut().unwrap();
+    about.head = Some(NEXT.into());
+    about.pr = Some(40);
+    {
+        let mut f = state.lock().unwrap();
+        f.head = NEXT;
+        f.pulls[1]["head"]["sha"] = json!(NEXT);
+    }
+    let restarted = start(&bus, &state);
+    assert_eq!(apply(&restarted, &msg).await, Handled::Done);
+    assert_eq!(apply(&restarted, &old).await, Handled::Done);
+    let latest = bus.stored()[2].decode().unwrap().env.about.unwrap();
+    assert_eq!(latest.head.as_deref(), Some(NEXT));
+    assert_eq!(latest.issue, Some(12));
+    for change in ["stamp", "closed", "foreign", "retarget", "paths"] {
+        let mut invalid = msg.clone();
+        invalid.env.id = change.into();
+        {
+            let mut f = state.lock().unwrap();
+            let mut row = pull(40, BRANCH);
+            row["head"]["sha"] = json!(NEXT);
+            match change {
+                "stamp" => invalid.env.about.as_mut().unwrap().pr = Some(39),
+                "closed" => row["state"] = json!("closed"),
+                "foreign" => row["user"]["id"] = json!(8),
+                "retarget" => row["base"]["ref"] = json!("other"),
+                _ => f.path = "units/other/src/main.rs",
+            }
+            f.pulls[1] = row;
+        }
+        assert!(
+            matches!(apply(&restarted, &invalid).await, Handled::Refused(_)),
+            "{change}"
+        );
+    }
+    assert_eq!(bus.stored().len(), 4);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_create_for_stale_foreign_or_ambiguous_ready() {
+    for case in [
+        "missing",
+        "role",
+        "sender",
+        "branch",
+        "stamped",
+        "closed",
+        "label",
+        "paths",
+        "escape",
+        "moved",
+        "stale",
+        "foreign",
+        "ambiguous",
+        "actor",
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let service = start(&bus, &state);
+        let mut msg = ready_note(&service);
+        {
+            let mut f = state.lock().unwrap();
+            match case {
+                "missing" => msg.body = json!({"text":"no branch"}),
+                "role" => msg.env.role = Some("reviewer".into()),
+                "sender" => msg.env.sender = "bridge.other".into(),
+                "branch" => msg.body["branch"] = json!("another"),
+                "stamped" => msg.env.about.as_mut().unwrap().pr = Some(39),
+                "closed" => f.issue["state"] = json!("closed"),
+                "label" => f.issue["labels"] = json!([]),
+                "paths" => f.path = "units/demo2/lib.rs",
+                "escape" => f.path = "units/demo/../foreign",
+                "stale" => f.head = NEXT,
+                "moved" => f.move_during_compare = true,
+                "foreign" => f.pulls.push(pull(40, BRANCH)),
+                "ambiguous" => {
+                    f.pulls.push(pull(40, BRANCH));
+                    f.pulls.push(pull(41, BRANCH));
+                }
+                _ => f.actor = 8,
+            }
+        }
+        assert!(
+            matches!(apply(&service, &msg).await, Handled::Refused(_)),
+            "{case}"
+        );
+        assert_eq!(state.lock().unwrap().posts, 0, "{case}");
+        assert!(bus.stored().is_empty());
+    }
+}
+
+// The create cases of v2 forge/write/conformance.rs::pull_requests.
+// A malformed 201 cannot supply a binding. The next attempt reconciles
+// the real PR before considering a write.
+#[tokio::test(start_paused = true)]
+async fn incomplete_create_reply_requires_independent_recovery() {
+    for field in ["head", "number"] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            omit: Some(field),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        assert!(bus.stored().is_empty());
+        assert_eq!(apply(&start(&bus, &state), &msg).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 1);
+        assert_eq!(
+            bus.stored()[0].decode().unwrap().env.about.unwrap().pr,
+            Some(40)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_post_never_adopts_another_writers_pr() {
+    for change in ["marker", "author", "fork", "conflict"] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            lose_reply: true,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        {
+            let mut f = state.lock().unwrap();
+            match change {
+                "marker" => f.pulls[1]["body"] = json!("Refs #12"),
+                "author" => f.pulls[1]["user"]["id"] = json!(8),
+                "fork" => f.pulls[1]["base"]["repo"]["full_name"] = json!("other/demo"),
+                _ => f.pulls.push(pull(41, BRANCH)),
+            }
+        }
+        assert!(matches!(
+            apply(&start(&bus, &state), &msg).await,
+            Handled::Refused(_)
+        ));
+        assert!(bus.stored().is_empty());
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}

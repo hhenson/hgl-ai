@@ -1,6 +1,8 @@
 //! The adaptor program with the kit's JetStream layout and a loopback API.
 #[path = "integration/http.rs"]
 mod http;
+#[path = "integration/ready.rs"]
+mod ready;
 
 use axum::{Router, routing::get};
 use futures::StreamExt;
@@ -55,7 +57,8 @@ async fn post(
 #[tokio::test]
 async fn signed_deliveries_after_catch_up_and_restart() {
     let layout = Layout::from_files(include!(concat!(env!("OUT_DIR"), "/layout.rs"))).unwrap();
-    let hub = LaidOut::start(&layout, &["forge", "state"]).await;
+    let hub = LaidOut::start(&layout, &["forge", "state", "bridge.host-a", "operator"]).await;
+    let operator = hub.connect("operator", Arc::new(UtcClock)).await.unwrap();
     let reader = hub.connect("state", Arc::new(UtcClock)).await.unwrap();
     let mut events = reader
         .consume("observe", &["evt.forge.>".into()])
@@ -134,6 +137,11 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                     .to_string()
             }),
         );
+    let router = ready::routes(router);
+    let bridge = hub
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
@@ -160,6 +168,8 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
         "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
         "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label"],
+        "ready":[{"repo":"demo","issue":99,"branch":"work/99","bridge":"bridge.host-a",
+            "label":"ready","paths":["units/demo/"],"writer_id":7}],
         "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
     }});
     let config = private("host.toml", &toml::to_string(&settings).unwrap());
@@ -236,6 +246,17 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 post(&client, &url, "issue_comment", comment.clone(), true).await,
                 204
             );
+            ready::observe(&bridge, &mut events).await;
+            // The publication precedes the kit's ack of Ready. Wait for
+            // the same service loop to accept another request before kill.
+            let reply = operator
+                .request(
+                    hgl_ai_kit::Draft::new("req.forge.health", json!({})),
+                    operator.clock().now() + chrono::Duration::minutes(1),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(reply, hgl_ai_kit::Answer::Reply(_)));
             if !first {
                 let changed = json!({"repository":repo,"action":"edited","issue":issue,"comment":{"id":4,"body":"two","updated_at":date}});
                 assert_eq!(

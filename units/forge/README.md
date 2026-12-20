@@ -1,10 +1,14 @@
 # Forge adaptor
 
-First part of #2392. Copied from v2 at
+Webhook and Ready slices of #2392. Copied from v2 at
 `96f595fd1f04a002f9e6fa3b825232375ef8ba10`:
 
 - `crates/forge/src/forge/forgejo/adaptor`, `merge_event`, their tests
   and the repository reads in `forgejo.rs`
+- `forgejo.rs` commit ranges, merge base and tree comparisons,
+  `forgejo/reads.rs` branch lookup and `forgejo/write.rs` PR creation,
+  with cases from `crates/gh/src/forge/tests/forgejo.rs` and
+  `crates/forge/src/forge/write/conformance.rs`
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -14,7 +18,47 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `url` (HTTP loopback), `events` (subscriptions), `secret_file`, `api_base`,
 `token_file`, `owner`, `repositories` (bare names), `main_branch` and
 `review_bot`. Use a separate v3 hook, private signing key and private API
-token. This slice only reads the forge.
+token. By default no Ready can write to the forge.
+
+## Ready
+
+For a task owned by this stack, supply one `[[forge.ready]]` row in
+the host file before dispatch. The example values are illustrative.
+
+```toml
+[[forge.ready]]
+repo = "demo"
+issue = 12
+branch = "tasks/demo-12"
+bridge = "bridge.host-a"
+label = "unit:demo"
+paths = ["units/demo/"]
+writer_id = 7
+```
+
+The branch and issue must each be unique within the repository. A path
+ending in `/` allows a directory tree. Any other path names one file.
+Use the numeric ID of the dedicated forge writer. Its token needs to read
+its own identity, repository data and Git objects, and create pull
+requests. The adaptor makes no Git pushes.
+
+An implementor Ready from that bridge must name the task and exact live
+head. First creation also needs the checked branch (#2664, #2666). The
+adaptor checks the open issue, required label, branch, main and complete
+changed paths from the unique merge base. It saves a random marker in
+`doc.forge.binding.*` before opening the PR. A lost reply is reconciled
+by branch, writer, marker and current PR fields. Keep the marker until
+the binding is confirmed. Never reuse a task branch. A push updates
+the PR on the forge. Each subsequent Ready rechecks the association
+and comparison. A stamped PR must agree. Branchless Ready can refresh
+an established association only.
+
+A fresh PR snapshot carries the issue, PR and head together, with
+`files` and `whole`. A prior webhook stays in the stream. The snapshot
+uses the same ordered batch and recovery as an explicit read. Only
+this verified snapshot supplies the association.
+
+## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.
 The scan uses numbered pages at the configured API base and restarts
@@ -49,9 +93,8 @@ encoded limits and `cut` records the original byte length. For bodies of
 data gets HTTP 413.
 Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 
-Thread counts remain unknown until the thread reader lands. No association
-between a PR and an issue is inferred. Ready binding, outbound records and
-writes remain on #2392.
+Thread counts remain unknown until the thread reader lands. Other outbound
+records, reviews, status and closure remain on #2392.
 
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport

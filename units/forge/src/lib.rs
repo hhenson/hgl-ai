@@ -4,6 +4,7 @@ use http::{Reply, Request, Transport};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 pub mod adaptor;
+mod comparison;
 mod fact;
 pub mod http;
 mod merge_event;
