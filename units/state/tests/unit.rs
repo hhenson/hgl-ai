@@ -2726,3 +2726,193 @@ async fn delayed_comparison_cannot_reopen_a_landed_pr() {
         }
     }
 }
+
+#[tokio::test]
+async fn pr_decisions_apply_to_the_named_task_only() {
+    for action in ["sendback", "closed"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, decision("assign", 115923), 1).await;
+        let mut other = decision("assign", 115924);
+        other["env"]["about"]["issue"] = json!(17);
+        other["body"]["to"] = json!("seat-b");
+        apply(&p, &c, other, 2).await;
+        apply(&p, &c, ready(40, &"b".repeat(40)), 3).await;
+        apply(&p, &c, demo_landing(), 4).await;
+        if action == "closed" {
+            apply(&p, &c, decision("sendback", 115925), 5).await;
+        }
+        let original = get(&c, "task.demo.12").await;
+        let mut change = decision(action, 115926);
+        change["body"]["to"] = json!("seat-b");
+        change["env"]["about"] = json!({"repo":"demo","issue":17,"pr":40,"head":"b".repeat(40)});
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, change.clone(), 6).await;
+            let task = get(&c, "task.demo.17").await;
+            assert_eq!(task["last"]["seq"], 115926);
+            assert_eq!(task.get("slot").is_some(), action == "sendback");
+            assert_eq!(get(&c, "task.demo.12").await, original, "{action}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_files_preserve_the_newer_push_and_gate_wait() {
+    for (first, files) in [
+        ("opened", "opened-with-files"),
+        ("synchronized", "synchronized-with-files"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut push = example("evt.forge.pr.v1", "synchronized");
+        let mut first = example("evt.forge.pr.v1", first);
+        let mut files = example("evt.forge.pr.v1", files);
+        first["env"]["about"]["head"] = json!("a".repeat(40));
+        files["env"]["about"] = first["env"]["about"].clone();
+        push["body"]["push"] = json!(78);
+        let mut wait = example("evt.lander.status.v1", "missing-gate");
+        wait["env"]["about"] = push["env"]["about"].clone();
+        wait["body"]["head"] = push["env"]["about"]["head"].clone();
+        apply(&p, &c, first, 1).await;
+        apply(&p, &c, push, 2).await;
+        apply(&p, &c, wait, 3).await;
+        let row = get(&c, "pr.hgl-ai.2410").await;
+        assert_eq!(row["waits"]["on"], "gate");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, files.clone(), 4).await;
+            assert_eq!(get(&c, "pr.hgl-ai.2410").await, row);
+        }
+        // A distinct push back to the earlier head is authoritative even
+        // when its first delivery already includes the comparison.
+        let mut next = example("evt.forge.pr.v1", "synchronized-with-files");
+        next["env"]["about"] = files["env"]["about"].clone();
+        next["body"]["push"] = json!(79);
+        apply(&p, &c, next, 5).await;
+        let moved = get(&c, "pr.hgl-ai.2410").await;
+        assert_eq!(moved["head"], "a".repeat(40));
+        assert!(moved.get("waits").is_none());
+    }
+}
+
+#[tokio::test]
+async fn invalidated_turn_withdraws_its_fleet_and_pr_link_on_replay() {
+    for with_pr in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut start = example("evt.bridge.turn.v2", "started");
+        if with_pr {
+            start["env"]["about"]["pr"] = json!(18);
+            start["env"]["about"]["head"] = json!("a".repeat(40));
+        }
+        apply(&p, &c, start, 2).await;
+        assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
+        if with_pr {
+            apply(
+                &p,
+                &c,
+                example("evt.forge.review.v1", "changes-with-text"),
+                3,
+            )
+            .await;
+            assert_eq!(get(&c, "thread.demo.12").await["reviews"][0]["id"], 45);
+        }
+        let mut close = decision("closed", 115923);
+        close["body"]["note"]["id"] = json!("note-0007-7c1e");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, close.clone(), 1).await;
+            let status = command::run(c.hub.as_ref(), &["status".into()])
+                .await
+                .unwrap()
+                .value;
+            assert_eq!(status["seats"], json!([]));
+            assert_eq!(status["hosts"], json!([]));
+            assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "DONE");
+            if with_pr {
+                assert_eq!(get(&c, "thread.demo.12").await["withdrawn"], true);
+                assert!(get(&c, "pr.demo.18").await.get("task").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn finding_owner_survives_a_new_task_landing_the_same_head() {
+    for late_finding in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let head = "a".repeat(40);
+        apply(&p, &c, ready(18, &head), 1).await;
+        apply(
+            &p,
+            &c,
+            example("evt.forge.review.v1", "changes-with-text"),
+            2,
+        )
+        .await;
+        let finding = example("evt.forge.comment.v1", "finding");
+        let mut landing = demo_landing();
+        landing["env"]["about"]["head"] = json!(head);
+        landing["env"]["about"]["pr"] = json!(18);
+        let (third, fourth) = if late_finding {
+            (landing, finding)
+        } else {
+            (finding, landing)
+        };
+        apply(&p, &c, third, 3).await;
+        apply(&p, &c, fourth, 4).await;
+        assert_eq!(
+            get(&c, "thread.demo.17").await["reviews"][0]["findings"][0]["id"],
+            502
+        );
+        let mut edit = example("evt.forge.comment.v1", "edited-reply");
+        edit["body"]["comment"] = json!(502);
+        apply(&p, &c, edit.clone(), 5).await;
+        assert_eq!(
+            get(&c, "thread.demo.17").await["reviews"][0]["findings"][0]["body"],
+            edit["body"]["body"]
+        );
+        let mut deleted = example("evt.forge.comment.v1", "deleted");
+        deleted["env"]["about"] = json!({"repo":"demo","pr":18});
+        deleted["body"]["number"] = json!(18);
+        deleted["body"]["comment"] = json!(502);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, deleted.clone(), 6).await;
+            assert!(
+                get(&c, "thread.demo.17").await["reviews"][0]
+                    .get("findings")
+                    .is_none()
+            );
+            assert!(
+                c.hub
+                    .doc_get("doc.state.thread.demo.12")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(get(&c, "pr.demo.18").await["task"]["issue"], 12);
+        }
+    }
+}
+
+#[tokio::test]
+async fn displaced_turn_cannot_supply_evidence_for_the_current_binding() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let bound = example("evt.bridge.seat.v1", "bound");
+    let mut start = example("evt.bridge.turn.v2", "started");
+    start["body"]["host"] = bound["body"]["host"].clone();
+    start["body"]["binding"] = bound["body"]["binding"]["number"].clone();
+    apply(&p, &c, bound, 1).await;
+    apply(
+        &p,
+        &c,
+        example("evt.bridge.turn.v2", "ended-notes-from-a-worker"),
+        2,
+    )
+    .await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, start.clone(), 3).await;
+        assert_eq!(get(&c, "task.demo.12").await["slot"]["seq"], 115923);
+        assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
+    }
+}

@@ -475,10 +475,11 @@ impl Picture {
             self.docs.insert(key, v);
         }
     }
-    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<()> {
+    // False means earlier evidence invalidated an indexed NOTE event.
+    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<bool> {
         self.through = e.msg.place.seq;
         if self.ids.contains_key(&e.msg.env.id) {
-            return Ok(());
+            return Ok(true);
         }
         self.ids.insert(e.msg.env.id.clone(), self.through);
         let mut changes = BTreeMap::new();
@@ -510,7 +511,7 @@ impl Picture {
             // Earlier evidence may become visible on out-of-order replay.
             // Reject contradictions before changing either the seat or task.
             let Some(notes) = self.admissions(e) else {
-                return Ok(());
+                return Ok(false);
             };
             if e.kind == "evt.bridge.turn" {
                 e.admitted = notes;
@@ -521,7 +522,14 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
-        if let Some(t) = self.table.fold(e, &mut changes) {
+        // PR history can identify an earlier owner. A NOTE belongs only
+        // to the task named by its decision, delivery or turn.
+        if let Some(t) = self.table.fold(e, &mut changes)
+            && !matches!(
+                e.kind,
+                "evt.coordinator.decision" | "evt.bridge.note" | "evt.bridge.turn"
+            )
+        {
             tasks.insert(t);
         }
         // A completion need only name the work. The earlier progress
@@ -580,7 +588,7 @@ impl Picture {
             );
             self.publish(key, doc)
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -694,8 +702,7 @@ async fn replay(
     }
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
-    let mut heads = BTreeMap::new();
-    for (at, msg, applied, retried) in &mut history {
+    for (_, msg, applied, retried) in &mut history {
         if let Some((take, skip, id)) = decisions.get(&msg.env.id) {
             // The kit gives the original to handle before recording unskip.
             // A successful retry must also survive a restart in that gap.
@@ -711,20 +718,43 @@ async fn replay(
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
             }
         }
-        if !*applied {
-            continue;
-        }
-        let event = Event::new(msg, at.clone());
-        picture.table.discover(&event, &mut heads);
     }
-    for (at, msg, applied, _) in history {
-        if applied {
-            picture.fold(hub, &mut Event::new(&msg, at)).await?;
-        } else {
-            // Keep the original wire available for the unit's aside.
-            picture.through = msg.place.seq;
-            picture.ids.insert(msg.env.id.clone(), msg.place.seq);
+    // Only the ordered fold knows which admissions survived binding changes.
+    // If it rejects a discovered link, discard the provisional picture and
+    // discover again. Each such pass removes at least one event permanently
+    // from this replay. No rows are published until the links agree.
+    loop {
+        let mut heads = pipeline::Heads::default();
+        for (at, msg, applied, _) in &history {
+            if *applied {
+                picture
+                    .table
+                    .discover(&Event::new(msg, at.clone()), &mut heads);
+            }
         }
+        let mut rediscover = false;
+        for (at, msg, applied, _) in &mut history {
+            if *applied {
+                let mut event = Event::new(msg, at.clone());
+                if !picture.fold(hub, &mut event).await? {
+                    *applied = false;
+                    rediscover |= event.pr().is_some() && event.task().is_some();
+                    excluded.insert(msg.env.id.clone(), event.folded);
+                }
+            } else {
+                // Keep the original wire available for the unit's aside.
+                picture.through = msg.place.seq;
+                picture.ids.insert(msg.env.id.clone(), msg.place.seq);
+            }
+        }
+        if !rediscover {
+            break;
+        }
+        *picture = Picture {
+            writer: picture.writer,
+            retry_after: picture.retry_after,
+            ..Default::default()
+        };
     }
     if before.is_none() {
         repair_partial(hub, picture, &excluded).await?;
@@ -741,7 +771,7 @@ async fn repair_partial(
     picture: &mut Picture,
     excluded: &BTreeMap<String, Value>,
 ) -> Result<()> {
-    let Some(last_skip) = excluded.values().max_by_key(|v| v["place"].as_u64()) else {
+    let Some(last_excluded) = excluded.values().max_by_key(|v| v["place"].as_u64()) else {
         return Ok(());
     };
     for kind in ["thread", "timeline", "task", "pr", "seat", "host", "unit"] {
@@ -752,7 +782,7 @@ async fn repair_partial(
             let Some(old) = hub.doc_get(&key).await? else {
                 continue;
             };
-            // A skipped link can orphan a review with a different
+            // An excluded link can orphan a review with a different
             // folded id. Only withdraw rows covered by this replay.
             let previous = &old.value["folded"];
             let id = text(&previous["id"]);
@@ -764,7 +794,7 @@ async fn repair_partial(
             {
                 continue;
             }
-            let folded = excluded.get(id).unwrap_or(last_skip);
+            let folded = excluded.get(id).unwrap_or(last_excluded);
             let mut v = pick(
                 &old.value,
                 match kind {
@@ -879,7 +909,10 @@ impl Projector {
                     && !(e.task().is_some()
                         && e.pr().is_some_and(|k| p.table.orphans.contains(&k))) =>
             {
-                p.fold(hub, &mut e).await?;
+                ensure!(
+                    p.fold(hub, &mut e).await?,
+                    "NOTE evidence changed after validation"
+                );
                 p
             }
             _ => restore(hub, Some(msg.place.seq)).await?,

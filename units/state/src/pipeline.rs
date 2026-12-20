@@ -9,8 +9,9 @@ pub struct Table {
     replaced: BTreeMap<String, Vec<Value>>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
-    review_heads: BTreeMap<((String, u64), u64), String>,
-    comment_reviews: BTreeMap<((String, u64), u64), u64>,
+    review_tasks: BTreeMap<((String, u64), u64), Task>,
+    comment_tasks: BTreeMap<((String, u64), u64), Task>,
+    heads: Heads,
     closed: BTreeSet<(String, u64)>,
     pub orphans: BTreeSet<(String, u64)>,
 }
@@ -42,19 +43,47 @@ fn names_head(e: &Event) -> bool {
                 | "pull-request-merged"
         )
 }
+
+// Forge can send the comparison separately for an opening or a push.
+// Follow the same head transitions during discovery and publication.
+#[derive(Default)]
+pub struct Heads {
+    current: BTreeMap<(String, u64), String>,
+    pushes: BTreeSet<((String, u64), u64)>,
+}
+impl Heads {
+    fn observe(&mut self, key: &(String, u64), e: &Event) -> bool {
+        let Some(h) = e.head() else { return true };
+        if !names_head(e) {
+            return true;
+        }
+        let repeated = match forge_action(e) {
+            "pull-request-opened" => self.current.contains_key(key),
+            "pull-request-synchronized" => e.b["push"]
+                .as_u64()
+                .is_some_and(|id| !self.pushes.insert((key.clone(), id))),
+            _ => false,
+        };
+        if repeated && e.b["files"].is_array() {
+            return false;
+        }
+        self.current.insert(key.clone(), h.into());
+        true
+    }
+}
 impl Table {
     // A link can arrive after comments or reviews. Discover it before
     // replay, subject to the same forge head that was known at its place.
-    pub fn discover(&mut self, e: &Event, heads: &mut BTreeMap<(String, u64), String>) {
+    pub fn discover(&mut self, e: &Event, heads: &mut Heads) {
         let Some(key) = e.pr() else { return };
+        if !heads.observe(&key, e) {
+            return;
+        }
         if let Some(h) = e.head() {
-            if names_head(e) {
-                heads.insert(key.clone(), h.to_owned());
-            }
             if let Some(t) = e.task().filter(|t| t.repo == key.0) {
                 self.history.entry((key.clone(), h.into())).or_insert(t);
             }
-            if heads.get(&key).is_some_and(|current| current != h) {
+            if heads.current.get(&key).is_some_and(|current| current != h) {
                 return;
             }
         }
@@ -62,32 +91,38 @@ impl Table {
             self.links.entry(key).or_insert(t);
         }
     }
-    // Inline comments name a review without a head. Edits and deletions
-    // name only the comment. Follow those identities for history alone.
+    // A landing can relink even the same head. Resolve the owner once for
+    // each review and comment so later findings, edits and deletions follow it.
     fn historical_task(&mut self, key: &(String, u64), e: &Event) -> Option<Task> {
-        let mut head = e.head();
+        let history = e
+            .head()
+            .and_then(|h| self.history.get(&(key.clone(), h.into())))
+            .cloned();
+        let owner = || {
+            e.task()
+                .or_else(|| history.clone())
+                .or_else(|| self.links.get(key).cloned())
+        };
         match e.kind {
             "evt.forge.review" => {
-                if let (Some(review), Some(h)) = (e.field("review").as_u64(), head) {
-                    self.review_heads.insert((key.clone(), review), h.into());
-                }
+                let review = (key.clone(), e.field("review").as_u64()?);
+                Some(self.review_tasks.entry(review).or_insert(owner()?).clone())
             }
             "evt.forge.comment" => {
                 let comment = (key.clone(), e.b["comment"].as_u64()?);
-                if let Some(review) = e.field("review").as_u64() {
-                    self.comment_reviews.insert(comment.clone(), review);
+                if let Some(task) = self.comment_tasks.get(&comment) {
+                    return Some(task.clone());
                 }
-                if let Some(review) = self.comment_reviews.get(&comment) {
-                    head = self
-                        .review_heads
-                        .get(&(key.clone(), *review))
-                        .map(String::as_str)
-                        .or(head);
-                }
+                let task = e
+                    .field("review")
+                    .as_u64()
+                    .and_then(|id| self.review_tasks.get(&(key.clone(), id)).cloned())
+                    .or_else(owner)?;
+                self.comment_tasks.insert(comment, task.clone());
+                Some(task)
             }
-            _ => {}
+            _ => history,
         }
-        self.history.get(&(key.clone(), head?.into())).cloned()
     }
     pub fn task_prs(&self, t: &Task) -> Option<Value> {
         self.rows
@@ -124,6 +159,11 @@ impl Table {
             return None;
         }
         let pr = e.pr();
+        if let Some(key) = &pr
+            && !self.heads.observe(key, e)
+        {
+            return None;
+        }
         let historical = pr.as_ref().and_then(|key| {
             if e.kind == "evt.lander.landed" {
                 // Picture folds the named task. Reconcile the displaced
