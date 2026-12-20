@@ -274,6 +274,25 @@ fn is_blocked(found: Result<Option<IssueSummary>>, labels: &hgl_ai_config::WorkL
     })
 }
 
+/// Whether the forge's answer for a task's issue says it is closed. An unread or missing
+/// issue is not closed: its task keeps holding the seat.
+fn is_closed(found: Result<Option<IssueSummary>>, issue: u64) -> bool {
+    found
+        .ok()
+        .flatten()
+        .is_some_and(|item| item.number == issue && item.state == "closed")
+}
+
+/// Drop assignments that have no tree and whose issue is closed (hgl-ai#2597): a stale
+/// snapshot or registration can outlive the issue. A tree's task stays, as `round_limit`
+/// counts it even when its issue is closed with the pull request open.
+fn without_closed(held: &mut BTreeMap<Seat, Vec<Held>>, closed: &BTreeSet<TaskKey>) {
+    for list in held.values_mut() {
+        list.retain(|h| !(h.assigned_only && closed.contains(&h.task)));
+    }
+    held.retain(|_, list| !list.is_empty());
+}
+
 /// The trees and assignments the held-task rule reads, each as the observation of its own
 /// repository reconciled them (ended trees, displaced handoffs, closed tasks).
 #[derive(Default)]
@@ -340,7 +359,23 @@ pub async fn read<F: Forge>(
             !snapshot.feature_intake,
         ));
     }
-    let held = held_tasks(&observed.trees, &observed.pending);
+    let mut held = held_tasks(&observed.trees, &observed.pending);
+    // The snapshot is only as fresh as its last round, so read the forge for each
+    // assignment that has no tree before it can hold a seat.
+    let mut closed = BTreeSet::new();
+    for h in held.values().flatten().filter(|h| h.assigned_only) {
+        if closed.contains(&h.task) {
+            continue;
+        }
+        let found = match forge_for(&h.task.repo) {
+            Ok(forge) => forge.issue(&h.task.repo, h.task.issue).await,
+            Err(e) => Err(e),
+        };
+        if is_closed(found, h.task.issue) {
+            closed.insert(h.task.clone());
+        }
+    }
+    without_closed(&mut held, &closed);
     // Labels only, and only where they could park a seat: one issue read for each task
     // of a seat whose limit is reached by tree tasks alone.
     let mut blocked = BTreeSet::new();

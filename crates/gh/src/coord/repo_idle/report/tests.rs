@@ -399,6 +399,42 @@ fn only_an_open_issue_with_the_blocked_label_is_blocked() {
 }
 
 #[test]
+fn only_a_closed_issue_is_closed() {
+    let found = |r, n| is_closed(r, n);
+    assert!(found(Ok(Some(issue("closed", &[]))), 1));
+    assert!(!found(Ok(Some(issue("closed", &[]))), 2));
+    assert!(!found(Ok(Some(issue("open", &[]))), 1));
+    assert!(!found(Ok(None), 1));
+    assert!(!found(Err(crate::invalid("down")), 1));
+}
+
+#[test]
+fn closed_assignments_never_hold_a_seat_but_trees_do() {
+    let s = settings(&["w1", "w2"], &[("hgl-ai", 4)]);
+    let assigned = |seat: &str, issue: u64| -> Assignment {
+        serde_json::from_value(json!({
+            "task": {"repo": "hgl-ai", "issue": issue}, "seat": seat, "seq": issue, "class": null,
+        }))
+        .unwrap()
+    };
+    // w1 holds a stale assignment of a closed issue; w2 has a tree of a closed issue.
+    let mut held = held_tasks(
+        &[tree("linux1", "w2", "hgl-ai", 8, false)],
+        &[assigned("w1", 7), assigned("w2", 9)],
+    );
+    let closed = BTreeSet::from([key("hgl-ai", 7), key("hgl-ai", 8), key("hgl-ai", 9)]);
+    without_closed(&mut held, &closed);
+    assert!(!held.contains_key(&seat("w1")));
+    let w2: Vec<_> = held[&seat("w2")].iter().map(Held::name).collect();
+    assert_eq!(w2, ["hgl-ai#8"]);
+
+    let f = fleet(&["w1", "w2"], &[], Vec::new(), Holds::default());
+    let r = run(&s, &f, &held, &[], vec![]);
+    assert_eq!(names(&r), ["w1"]);
+    assert!(!r.to_string().contains("(assigned)"));
+}
+
+#[test]
 fn a_repository_keeps_the_tasks_its_own_observation_reconciled() {
     let s = settings(&["w1", "w2"], &[("a", 4), ("b", 4)]);
     let assigned = |seat: &str, repo: &str, issue: u64| -> Assignment {
