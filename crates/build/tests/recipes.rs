@@ -2098,6 +2098,11 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             }
         }
         for (name, target, expected) in [
+            (
+                "process-fixtures-integration",
+                "hgl_compiler_layer_check",
+                "default",
+            ),
             ("build_cli", "--test build_cli", "checkout-target"),
             ("hgl-ai-cli-integration", "--test build_cli", "default"),
             ("install-lock-integration", "--test install_lock", "default"),
