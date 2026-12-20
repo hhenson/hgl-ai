@@ -108,6 +108,7 @@ fn refusals_stay_bounded_and_recorded_text_is_redacted() {
             head: head.clone(),
             clean: true,
             review_base: None,
+            forwarded: false,
             why: "no live seat record of a reviewer of the receipt family and model",
         });
     }

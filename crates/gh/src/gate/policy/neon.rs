@@ -467,6 +467,9 @@ struct Seen {
 pub(crate) struct Checked {
     pub verified: Option<VerifiedReviews>,
     pub receipts: Vec<review_facts::Receipt>,
+    /// Each copy that does not say what its retained source says. It is
+    /// rejected on its own; the source's record and credit stand.
+    pub copies: Vec<crate::land::check::Review>,
 }
 
 impl Checked {
@@ -486,6 +489,7 @@ impl Checked {
         Self {
             verified: None,
             receipts: by_seq.into_values().collect(),
+            copies: Vec::new(),
         }
     }
 }
@@ -643,10 +647,10 @@ impl VerifiedReviews {
     /// from that source. Eligibility, such as an author seat, is the
     /// caller's and never changes a proof.
     ///
-    /// `rule`: the sources [`Self::read`] is given for the unchanged rule.
-    /// `verified` is what it gives for them, less any source a copy of which
-    /// does not match it, so the rule, its dispatch digest and the refusal
-    /// list agree.
+    /// `rule`: the (source, reviewer) pairs [`Self::read`] is given for the
+    /// unchanged rule. `verified` is what it gives for them, so the rule, its
+    /// dispatch digest and the gate decide the same source. A copy that does
+    /// not match its source is rejected on its own (`Checked::copies`).
     pub async fn check(
         bus: &Bus,
         s: &Settings,
@@ -654,7 +658,7 @@ impl VerifiedReviews {
         repo: &str,
         pr: u64,
         (head, main): (&str, &str),
-        (originals, rule): (&[crate::land::check::Review], &BTreeSet<u64>),
+        (originals, rule): (&[crate::land::check::Review], &BTreeSet<(u64, String)>),
     ) -> Result<Checked> {
         let mut by_seq = BTreeMap::<u64, Vec<&crate::land::check::Review>>::new();
         for c in originals {
@@ -680,7 +684,7 @@ impl VerifiedReviews {
         let global = &s.gate_rules(repo).global_paths;
         let mut proven = BTreeMap::<String, std::result::Result<(), String>>::new();
         let mut receipts = Vec::new();
-        let mut conflicting = BTreeSet::new();
+        let mut conflicting = Vec::new();
         for (seq, copies) in &by_seq {
             let first = copies[0];
             let why = || match found.refused.0.get(seq) {
@@ -716,10 +720,13 @@ impl VerifiedReviews {
                 .or_else(|| found.uncredited.get(seq));
             // `stamp` needs the bridge's stamp and the live seat record to
             // agree; anything less is refused with its cause.
-            let proof = if !copies.iter().all(|c| copy_matches(c, r)) {
-                conflicting.insert(*seq);
-                ProofFact::Refused("a copy of this original does not match it".into())
-            } else if let Some(o) = original {
+            conflicting.extend(
+                copies
+                    .iter()
+                    .filter(|c| !copy_matches(c, r))
+                    .map(|c| (*c).clone()),
+            );
+            let proof = if let Some(o) = original {
                 ProofFact::Proven {
                     kind: o.proof,
                     note: None,
@@ -764,10 +771,14 @@ impl VerifiedReviews {
         let verified = found.current.and_then(|mut proof| {
             proof
                 .reviews
-                .retain(|seq, _| rule.contains(seq) && !conflicting.contains(seq));
+                .retain(|seq, o| rule.contains(&(*seq, o.receipt.reviewer.to_string())));
             (!proof.reviews.is_empty()).then_some(proof)
         });
-        Ok(Checked { verified, receipts })
+        Ok(Checked {
+            verified,
+            receipts,
+            copies: conflicting,
+        })
     }
 
     // Historical verification checks the original checkout at its own main.

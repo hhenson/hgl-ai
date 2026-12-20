@@ -190,6 +190,8 @@ pub struct Refused {
     pub head: String,
     pub clean: bool,
     pub review_base: Option<String>,
+    /// A routing copy, not the original delivery.
+    pub forwarded: bool,
     pub why: &'static str,
 }
 
@@ -493,6 +495,7 @@ fn scoped_evidence(
                         head,
                         clean: r.verdict == Verdict::Clean,
                         review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
+                        forwarded: crate::state::forwarded_from(item.msg_id.as_deref()).is_some(),
                         why,
                     });
                 }
@@ -700,6 +703,8 @@ pub struct Facts {
     pub(crate) carried: Vec<hgl_ai_proto::review_facts::Receipt>,
     /// The change's author seats, whose clean originals item 2 refuses.
     pub(crate) contributors: BTreeSet<String>,
+    /// The copies at the head that do not match their originals.
+    pub(crate) copies: Vec<Review>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -923,24 +928,30 @@ fn snapshot<'a>(
 }
 
 /// One clean original at the head that item 2 takes no credit from, and each
-/// condition it failed (hgl-ai#2588).
+/// condition it failed (hgl-ai#2588). `copy`: a copy of that original,
+/// rejected on its own; the original's record and credit stand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RefusedOriginal {
     pub seq: u64,
     pub seat: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copy: bool,
     pub why: Vec<String>,
 }
 
 /// Each clean original at the head that item 2 takes no credit from: its fact
 /// record under the unchanged GPT-only rule, the stamp and live seat check,
-/// the author seats, the excluded families and the delta base.
+/// the author seats, the excluded families and the delta base. A copy that
+/// fails is named apart from its original.
 fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<RefusedOriginal> {
     let verified = policy::gpt(f.authors.as_deref().unwrap_or_default());
-    let mut out = BTreeMap::<u64, RefusedOriginal>::new();
-    let mut add = |seq: u64, seat: &str, why: String| {
-        let entry = out.entry(seq).or_insert_with(|| RefusedOriginal {
+    let mut out = BTreeMap::<(u64, bool, String), RefusedOriginal>::new();
+    let mut add = |seq: u64, copy: bool, seat: &str, why: String| {
+        let key = (seq, copy, seat.to_owned());
+        let entry = out.entry(key).or_insert_with(|| RefusedOriginal {
             seq,
             seat: seat.to_owned(),
+            copy,
             why: Vec::new(),
         });
         let why = super::status_line(&why);
@@ -954,31 +965,42 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
         if r.verdict == Verdict::Clean.as_str() && f.contributors.contains(&r.seat) {
             add(
                 r.seq,
+                false,
                 &r.seat,
                 "the reviewer is an author seat of this change".into(),
             );
         }
         if let Some(why) = policy::refusal(r, verified) {
-            add(r.seq, &r.seat, why);
+            add(r.seq, false, &r.seat, why);
         }
     }
+    for c in f.copies.iter().filter(|c| c.clean) {
+        add(
+            c.seq,
+            true,
+            &c.reviewer,
+            "it does not match its original".into(),
+        );
+    }
+    // The stamp check, by delivery: a copy's error is the copy's alone.
     for r in f
         .evidence
         .refused
         .iter()
         .filter(|r| r.clean && r.head == head)
     {
-        add(r.seq, &r.reviewer, r.why.to_owned());
+        add(r.seq, r.forwarded, &r.reviewer, r.why.to_owned());
     }
     for r in f
         .evidence
         .reviews
         .iter()
-        .filter(|r| r.clean && r.head == head)
+        .filter(|r| r.clean && r.head == head && !f.copies.contains(r))
     {
         if excluded.contains(&r.family) {
             add(
                 r.seq,
+                false,
                 &r.reviewer,
                 format!(
                     "family {} is excluded (an author or signer family)",
@@ -993,6 +1015,7 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
         {
             add(
                 r.seq,
+                false,
                 &r.reviewer,
                 format!(
                     "delta base {} is not on main",
@@ -1104,8 +1127,9 @@ fn receipt_line<'a>(
     let mut shown = 0;
     for r in &refused {
         let entry = format!(
-            "{}seq {} ({}): {}",
+            "{}{}seq {} ({}): {}",
             if shown == 0 { "; refused: " } else { "; " },
+            if r.copy { "copy of " } else { "" },
             r.seq,
             r.seat,
             r.why.join(", ")
@@ -2221,6 +2245,7 @@ impl<F: Forge> Gather<'_, F> {
         let mut verified = None;
         let mut receipts = Vec::new();
         let mut contributors = BTreeSet::new();
+        let mut copies = Vec::new();
         // Every bound original at the head, before the stamp check and the
         // author seats decide its eligibility (hgl-ai#2588).
         let originals: Vec<Review> = head
@@ -2266,7 +2291,10 @@ impl<F: Forge> Gather<'_, F> {
         {
             let gpt = authors.as_deref().is_ok_and(policy::gpt);
             // The sources the unchanged rule reads, as the dispatch reads them.
-            let rule = evidence.clean_at_head(head).map(|(seq, _)| seq).collect();
+            let rule = evidence
+                .clean_at_head(head)
+                .map(|(seq, seat)| (seq, seat.to_owned()))
+                .collect();
             let checked = match &self.main {
                 Ok(main) => {
                     let checked = Box::pin(self.phases.time(
@@ -2294,6 +2322,7 @@ impl<F: Forge> Gather<'_, F> {
                 Err(e) => policy::Checked::unread(&originals, &format!("main not read: {e}")),
             };
             receipts = checked.receipts;
+            copies = checked.copies;
             if gpt {
                 verified = checked.verified;
             }
@@ -2540,6 +2569,7 @@ impl<F: Forge> Gather<'_, F> {
             receipts,
             carried,
             contributors,
+            copies,
             evidence,
             carry,
             review_chain,

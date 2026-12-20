@@ -306,8 +306,9 @@ async fn original(r: &Rig, seq: u64) -> Note {
 // copy that differs from its retained source is refused.
 #[tokio::test]
 async fn a_routing_copy_gives_one_record_and_a_conflicting_copy_is_refused() {
-    // No conflict, a delta copy, a copy naming an author seat of the change.
-    for conflict in 0..3 {
+    // No conflict, a delta copy, a copy naming an author seat of the change,
+    // and a copy whose body is unchanged but whose stamp names another model.
+    for conflict in 0..4 {
         let mut r = Box::pin(Rig::new()).await;
         Box::pin(shared(&mut r)).await;
         let seq = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
@@ -317,7 +318,7 @@ async fn a_routing_copy_gives_one_record_and_a_conflicting_copy_is_refused() {
         match conflict {
             0 => {}
             1 => body.review_base = Some(r.fx.repos.base.clone()),
-            _ => {
+            2 => {
                 // A bound copy: its sender is the reviewer it names.
                 body.reviewer = Seat::new("r9").unwrap();
                 copy.sender = body.reviewer.clone();
@@ -328,6 +329,10 @@ async fn a_routing_copy_gives_one_record_and_a_conflicting_copy_is_refused() {
                     .await
                     .unwrap();
             }
+            _ => {
+                copy.receipt_identity =
+                    Some((SeatRole::Reviewer, "gemini".into(), "other-model".into()));
+            }
         }
         copy.body = serde_json::to_string(&body).unwrap();
         r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
@@ -337,22 +342,45 @@ async fn a_routing_copy_gives_one_record_and_a_conflicting_copy_is_refused() {
         let [fact] = read.receipts.as_slice() else {
             panic!("{conflict}: {:?}", read.receipts);
         };
-        // Every field and the authorship are the retained source's.
+        // Every field, the authorship and the proof are the retained source's.
         assert_eq!((fact.seq, fact.seat.as_str()), (seq, "r3"));
         assert_eq!(fact.carry, Carry::Exact, "taken from the source");
+        assert_eq!(fact.proof, BRIDGE, "{conflict}");
+        // The gate keeps the first eligible delivery of the source and
+        // credits it; item 2 decides the same source.
+        let seen = crate::gate::receipts(&r.lander, &r.s, "alpha", 7)
+            .await
+            .unwrap();
+        let gate = crate::gate::policy::VerifiedReviews::read(
+            &r.lander,
+            &r.s,
+            "alpha",
+            7,
+            (&r.head, &r.fx.repos.base),
+            crate::gate::clean_at_head(&seen, &r.head),
+        )
+        .await
+        .unwrap();
+        let credited: Vec<_> = gate.iter().flat_map(|v| v.originals()).collect();
+        assert_eq!(credited.len(), 1, "{conflict}");
+        assert_eq!(credited[0].reviewer.as_str(), "r3");
         let item = &read.lines[1];
+        assert_eq!(item.status, Status::Holds, "{conflict}: {}", read.text());
+        assert!(
+            !item.record.contains(&format!(": seq {seq} (r3)"))
+                && !item.record.contains(&format!("; seq {seq} (r3)")),
+            "the credited source is not refused: {}",
+            read.text()
+        );
         if conflict == 0 {
-            assert_eq!(fact.proof, BRIDGE);
-            assert_eq!(item.status, Status::Holds, "{}", read.text());
+            assert!(!item.record.contains("refused"), "{}", read.text());
             continue;
         }
-        // The rule takes no credit, and item 2 says why.
-        let why = "a copy of this original does not match it";
-        assert_eq!(fact.proof, ProofFact::Refused(why.into()), "{conflict}");
-        assert_eq!(item.status, Status::Missing, "{conflict}: {}", read.text());
+        // The copy is rejected on its own, by its own delivery.
+        let seat = if conflict == 2 { "r9" } else { "r3" };
         assert!(
             item.record
-                .contains(&format!("; refused: seq {seq} (r3): {why}")),
+                .contains(&format!("copy of seq {seq} ({seat}): ")),
             "{conflict}: {}",
             read.text()
         );
