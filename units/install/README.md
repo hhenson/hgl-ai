@@ -94,8 +94,11 @@ the command line.
    reviewed installer binary as its only argument. It verifies the digest,
    publishes the helper and sudo rule on their respective filesystems and
    provisions `/opt/hgl-v3/places`. Only the bridge can add registry entries.
-   Tree creates group-writable task directories there. Login and doctor
-   require a disposable write by the further user. Keep both homes private.
+   Shared tree and role launchers and the further user's confined turn
+   use umask 007 for new checkout files. Bridge, login and transfer commands
+   retain umask 077. Keep both homes and login directories private. Login
+   and doctor verify that each user can reopen the other's disposable
+   source for editing, including a new subdirectory from the further user.
 
    The helper resolves the target's passwd home, checks ownership and runs
    with a clean environment. Prepare that user's 0700 home, `logins` and
@@ -119,8 +122,9 @@ the command line.
 
 `doctor [--json]` reports local checks and aggregates health for staged
 units. Run it on the hub for service health. Missing or malformed reports
-fail. CLI and cap lack health reports. Doctor checks CLI group discovery
-and a capped command, warning on success and failing a broken command.
+fail. CLI and cap lack health reports. Doctor compares each CLI group and
+owner with the pinned unit manifests and checks a capped command. It warns
+on success and fails a broken command.
 The worker checks run inside the cap step profiles, test direct
 checks access for the builder and refuse readable service settings or
 credentials. The bridge checks verify CLI discovery, skill access and
@@ -150,10 +154,11 @@ It requires a matching journal and the revoked generation already running.
 It can discard the reconciled deliveries without restoring the old grant.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
-Doctor checks each staged singleton independently. It skips persistent health
-asks without a waiting pull on the route or with an inactive singleton
-service. During a per-host switch
-it requires the complete reader set for both workers before sending asks.
+Doctor checks each staged singleton independently. A persistent worker
+health ask requires both a waiting pull on that route and an active local
+service. Doctor reports remote worker liveness as unverified and skips
+those asks. During a per-host switch it requires the complete reader set
+for both workers before sending asks.
 A staged singleton pins its credential in the private service file. Changing
 its scope needs a separate reviewed migration. This installer refuses the
 change before withdrawing grants or retiring readers.

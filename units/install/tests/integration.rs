@@ -621,7 +621,10 @@ fn staged_bridge_roles_and_command_front() {
         r#"#!/bin/sh
 set -eu
 case "$1" in
---json) [ "$2" = help ]; echo '{"groups":[],"conflicts":[]}' ;;
+--json) [ "$2" = help ]
+    if [ -f "$HOME/empty" ]; then echo '{"groups":[],"conflicts":[]}'
+    else echo '{"groups":[{"group":"cap","unit":"cap"},{"group":"tree","unit":"tree"},{"group":"install","unit":"install"},{"group":"doctor","unit":"install"}]}'
+    fi ;;
 tree) exec "$(dirname "$0")/../units/tree/bin/hgl-ai-tree" "$@" ;;
 install|doctor) exec "$(dirname "$0")/../units/install/bin/hgl-ai-install" "$@" ;;
 *) exit 1 ;;
@@ -739,4 +742,12 @@ seat-claude describe --json
             "{checks}"
         );
     }
+    write(&f.home.join("empty"), "omit groups");
+    let out = front(&["doctor", "--json"]);
+    let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|row| row["name"] == "cli" && row["level"] == "fail")
+    );
 }

@@ -52,7 +52,7 @@ fn passwd_home(uid: u32) -> Result<PathBuf> {
     Ok(home)
 }
 
-fn target(home: &Path, runtime: &str, turn: bool) -> Result<Command> {
+pub(crate) fn target(home: &Path, runtime: &str, turn: bool) -> Result<Command> {
     ensure!(
         matches!(runtime, "claude" | "agy" | "kimi" | "codex"),
         "unsupported runtime"
@@ -80,6 +80,15 @@ fn target(home: &Path, runtime: &str, turn: bool) -> Result<Command> {
         .env("HOME", home)
         .env("PATH", service_path(home))
         .env("HGL_AI_HOST_FILE", home.join("host.toml"));
+    // The helper, login, handover files and usage stay private. Only
+    // confined-turn needs group write for the shared worktree.
+    // SAFETY: umask is async-signal-safe and runs only in the exec child.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::umask(if turn { 0o007 } else { 0o077 });
+            Ok(())
+        });
+    }
     if turn {
         cmd.arg(runtime);
     }
@@ -108,6 +117,10 @@ pub fn run() -> Result<ExitCode> {
     match words {
         ["places", name] => {
             target(&home, runtime, true)?;
+            // Same creation mask as the turn. No other work follows this probe.
+            unsafe {
+                libc::umask(0o007);
+            }
             crate::places::probe(name)?;
             return Ok(ExitCode::SUCCESS);
         }

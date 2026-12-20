@@ -10,7 +10,9 @@ use hgl_ai_kit::{
     Answer, Check, Draft, Hub, UtcClock, hub::nats::NatsHub, testing::schema::Schemas,
 };
 use serde_json::Value;
-use std::{fs, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration,
+};
 
 pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     ensure!(
@@ -174,7 +176,7 @@ pub(crate) async fn service_checks(
     layout: &hgl_ai_kit::testing::layout::Layout,
     hosts: &[String],
     s: &Settings,
-    singleton_active: impl Fn(&str) -> bool,
+    local_active: impl Fn(&str) -> bool,
 ) -> Result<Vec<Check>> {
     let switching = plan::per_host_workers(layout);
     let mut checks = vec![];
@@ -233,10 +235,19 @@ pub(crate) async fn service_checks(
                     reader.push('~');
                     reader.push_str(target);
                 }
-                if !u.per_host && !singleton_active(&u.unit) {
+                // Local systemd cannot attest to the process on another host.
+                if u.per_host && target != &s.host {
                     checks.push(Check::fail(
                         reader,
-                        "singleton inactive or manager unavailable, health skipped",
+                        "remote worker liveness unverified, health skipped",
+                        "verify the service on its host",
+                    ));
+                    continue;
+                }
+                if !local_active(&u.unit) {
+                    checks.push(Check::fail(
+                        reader,
+                        "worker inactive or manager unavailable, health skipped",
                         "verify the local worker service",
                     ));
                     continue;
@@ -268,9 +279,25 @@ pub(crate) async fn service_checks(
     Ok(checks)
 }
 
+fn check_help(value: &Value, mut expected: BTreeMap<String, String>) -> bool {
+    crate::reader::success("cmd.cli.help.v1", value)
+        && value
+            .get("conflicts")
+            .is_none_or(|c| c.as_array().is_some_and(Vec::is_empty))
+        && value["groups"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| {
+                let (Some(group), Some(unit)) = (row["group"].as_str(), row["unit"].as_str())
+                else {
+                    return false;
+                };
+                expected.remove(group).as_deref() == Some(unit)
+            }) && expected.is_empty()
+        })
+}
+
 // CLI and cap currently have no health command. Exercise their supported
 // interfaces and identify the limited probe separately from health.v1.
-fn tool_check(unit: &str, cmd: &Cmd) -> Check {
+fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
     let (name, args) = if unit == "cap" {
         (
             "cap",
@@ -288,8 +315,8 @@ fn tool_check(unit: &str, cmd: &Cmd) -> Check {
                 && !o.stdout_invalid
                 && (name == "cap"
                     || serde_json::from_str::<Value>(&o.stdout).is_ok_and(|v| {
-                        v["groups"].is_array()
-                            && v["conflicts"].as_array().is_some_and(Vec::is_empty)
+                        s.command_groups(host)
+                            .is_ok_and(|expected| check_help(&v, expected))
                     }))
         });
     if passed {
@@ -390,7 +417,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             continue;
         };
         if matches!(unit.as_str(), "hgl-ai" | "cap") {
-            checks.push(tool_check(unit, &cmd));
+            checks.push(tool_check(host, &s, unit, &cmd));
             continue;
         }
         if unit.contains('.')
@@ -433,6 +460,38 @@ pub(super) fn parse_nofile_limits(text: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn help_requires_exact_groups_and_owners_but_conflicts_can_be_absent() {
+        let example: Value = serde_json::from_str(include_str!(
+            "../../../contracts/cli/cmd.cli.help.v1.examples/ok/help.json"
+        ))
+        .unwrap();
+        let expected = [
+            ("thread", "owner"),
+            ("deploy", "deploy"),
+            ("restart", "deploy"),
+            ("release", "release"),
+        ]
+        .map(|(g, u)| (g.to_owned(), u.to_owned()))
+        .into();
+        let mut help = example["result"].clone();
+        let valid = |v: &Value| check_help(v, BTreeMap::clone(&expected));
+        assert!(valid(&help));
+        help["conflicts"] = serde_json::json!([]);
+        assert!(valid(&help));
+        help["conflicts"] = serde_json::json!([{"group":"thread","units":["owner","other"]}]);
+        assert!(!valid(&help));
+        for row in [
+            serde_json::json!({"group":"thread","unit":"other"}),
+            serde_json::json!({"group":"thread"}),
+            help["groups"][1].clone(),
+        ] {
+            let mut bad = example["result"].clone();
+            bad["groups"][0] = row;
+            assert!(!valid(&bad));
+        }
+        assert!(!valid(&serde_json::json!({"groups":[]})));
+    }
     #[test]
     fn health_requires_expected_sender_and_successful_exit() {
         assert!(check_sender("bridge.one", "bridge", Some("one")).is_ok());

@@ -16,6 +16,7 @@ fn installed_contracts() {
         let embedded = matches!(
             id.as_str(),
             "file.unit.v1"
+                | "cmd.cli.help.v1"
                 | "cmd.seat.describe.v1"
                 | "cmd.seat.usage.v1"
                 | "cmd.seat.login.v1"
@@ -31,8 +32,10 @@ fn installed_contracts() {
             if embedded {
                 assert!(reader::accepts(id, &example.value), "{:?}", example.file);
                 assert!(reader::accepts(id, &future), "{:?}", example.file);
-                if matches!(id.as_str(), "cmd.seat.describe.v1" | "cmd.seat.usage.v1")
-                    && example.value["exit"] == 0
+                if matches!(
+                    id.as_str(),
+                    "cmd.cli.help.v1" | "cmd.seat.describe.v1" | "cmd.seat.usage.v1"
+                ) && example.value["exit"] == 0
                 {
                     assert!(reader::success(id, &example.value["result"]));
                 }

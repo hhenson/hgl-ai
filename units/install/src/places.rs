@@ -5,8 +5,10 @@ use crate::{
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Result, ensure};
+use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
 use std::{
-    fs,
+    fs::{self, File},
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
 };
@@ -88,7 +90,36 @@ fn registry(root: &Path, gid: u32, create: bool) -> Result<()> {
     Ok(())
 }
 
-// Verify an actual write by the selected user, not just group membership.
+const DIR: OFlags = OFlags::DIRECTORY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+// The other login controls entries below the probe. Pin the directory,
+// refuse links and special files, and never write to an existing file.
+pub(crate) fn check_source(dir: &File, gid: u32, content: &[u8]) -> Result<()> {
+    let m = dir.metadata()?;
+    ensure!(
+        m.gid() == gid && m.mode() & 0o7777 == TASK_MODE,
+        "unshared directory"
+    );
+    let file = File::from(openat(
+        dir,
+        "source",
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let m = file.metadata()?;
+    ensure!(
+        m.is_file() && m.nlink() == 1 && m.gid() == gid && m.mode() & 0o7777 == 0o660,
+        "unshared source"
+    );
+    let mut bytes = Vec::new();
+    file.take(64).read_to_end(&mut bytes)?;
+    ensure!(bytes == content, "handoff mismatch");
+    Ok(())
+}
+
+// Both logins must be able to reopen the other's work for editing.
 pub fn check(host: &Host, cmd: &Cmd) -> Result<()> {
     ensure!(
         shared(host),
@@ -100,13 +131,18 @@ pub fn check(host: &Host, cmd: &Cmd) -> Result<()> {
     let path = root.join(&name);
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     let result = (|| -> Result<()> {
-        fs::set_permissions(&path, fs::Permissions::from_mode(TASK_MODE))?;
+        let dir = File::from(open(&path, DIR, Mode::empty())?);
+        let mut source = File::create_new(path.join("source"))?;
+        source.write_all(b"bridge")?;
+        source.set_permissions(fs::Permissions::from_mode(0o660))?;
+        dir.set_permissions(fs::Permissions::from_mode(TASK_MODE))?;
         let out = RealSystem.run(&cmd.clone().args(["places", &name]))?;
         ensure!(
             out.ok() && out.stdout == "shared\n",
             "further user cannot share task places"
         );
-        Ok(())
+        let nested = File::from(openat(&dir, "nested", DIR, Mode::empty())?);
+        check_source(&nested, group()?, b"turn")
     })();
     fs::remove_dir_all(path)?;
     result
@@ -119,14 +155,17 @@ pub fn probe(name: &str) -> Result<()> {
         "invalid probe"
     );
     let path = Path::new(ROOT).join(".tasks").join(name);
-    let m = path.symlink_metadata()?;
-    ensure!(
-        m.is_dir() && m.gid() == group()? && m.mode() & 0o7777 == TASK_MODE,
-        "invalid probe directory"
-    );
-    let marker = path.join(hgl_ai_kit::hub::new_id());
-    fs::File::create_new(&marker)?;
-    fs::remove_file(marker)?;
+    let dir = File::from(open(&path, DIR, Mode::empty())?);
+    check_source(&dir, group()?, b"bridge")?;
+    mkdirat(&dir, "nested", Mode::RWXU | Mode::RWXG)?;
+    let nested = openat(&dir, "nested", DIR, Mode::empty())?;
+    let mut file = File::from(openat(
+        &nested,
+        "source",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP,
+    )?);
+    file.write_all(b"turn")?;
     println!("shared");
     Ok(())
 }

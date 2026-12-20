@@ -319,6 +319,28 @@ mod tests {
     use hgl_ai_kit::{Draft, Hub, HubError, UtcClock, testing::layout::LaidOut};
     use std::sync::Arc;
 
+    // The consumer can process a pull after an immediately following INFO.
+    // Wait for the first delivery and its ack before observing the second slot.
+    async fn waiting_pull(
+        js: &async_nats::jetstream::Context,
+        req: &Stream,
+        name: &str,
+        subject: String,
+    ) -> Result<pull::Batch> {
+        let consumer = req.get_consumer::<pull::Config>(name).await.unwrap();
+        let mut batch = consumer.batch().max_messages(2).messages().await?;
+        js.publish(subject, "prime".into()).await?.await?;
+        let first = batch
+            .try_next()
+            .await
+            .unwrap()
+            .context("missing first delivery")?;
+        assert_eq!(&first.payload[..], b"prime");
+        first.double_ack().await.unwrap();
+        assert_eq!(req.consumer_info(name).await?.num_waiting, 1);
+        Ok(batch)
+    }
+
     #[tokio::test]
     async fn singleton_health_keeps_builder_results_with_absent_or_unready_tester() -> Result<()> {
         let layout = crate::hub::contracts()?;
@@ -329,12 +351,14 @@ mod tests {
         let req = hub.admin().get_stream(REQUESTS).await?;
         let hosts = ["one".into()];
         let mut settings = crate::client::Settings::default();
-        let shared = req
-            .get_consumer::<pull::Config>("req_builder")
-            .await
-            .unwrap();
         for unit in WORKERS {
-            let mut stream = shared.batch().max_messages(1).messages().await?;
+            let mut stream = waiting_pull(
+                hub.admin(),
+                &req,
+                "req_builder",
+                "req.builder.health".into(),
+            )
+            .await?;
             settings.program.insert(unit.into(), String::new());
             let inactive =
                 crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, |_| {
@@ -344,7 +368,7 @@ mod tests {
             assert!(
                 inactive
                     .iter()
-                    .any(|c| c.detail.contains("singleton inactive"))
+                    .any(|c| c.detail.contains("worker inactive"))
             );
             assert_eq!(
                 hub.admin()
@@ -575,6 +599,32 @@ mod tests {
                     .all(|c| c.level == hgl_ai_kit::Level::Ok)
             );
         }
+        // Even a complete reader set with outstanding pulls cannot prove
+        // that a stopped local service or an unverified remote one is live.
+        let mut pulls = Vec::new();
+        for host in &hosts {
+            let name = format!("req_builder~{host}");
+            pulls.push(waiting_pull(js, &req, &name, format!("_req.builder.{host}.health")).await?);
+        }
+        let checks =
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| false)
+                .await?;
+        for (name, reason) in [
+            ("req_builder~one", "worker inactive"),
+            ("req_builder~two", "remote worker liveness unverified"),
+        ] {
+            assert!(
+                checks.iter().any(|c| c.name == name
+                    && c.level == hgl_ai_kit::Level::Fail
+                    && c.detail.contains(reason)),
+                "{checks:?}"
+            );
+        }
+        assert_eq!(
+            js.get_stream(REQUESTS).await?.cached_info().state.messages,
+            0
+        );
+        drop(pulls);
         assert_eq!(kv.get("keep").await?, Some("work".into()));
         Ok(())
     }

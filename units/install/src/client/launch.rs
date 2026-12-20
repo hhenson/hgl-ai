@@ -87,8 +87,14 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
         } else {
             format!("export PATH={}", shell_quote(&service_path(&host.home)))
         };
+        // Bridge state stays private even when its roles share checkouts.
+        let mask = if unit == "roles" && crate::places::shared(host) {
+            "007"
+        } else {
+            "077"
+        };
         let script = format!(
-            "#!/bin/sh\nset -eu\n{args}\numask 077\nexport HGL_AI_HOST_FILE={}\n{path}\nexec {} \"$@\"\n",
+            "#!/bin/sh\nset -eu\n{args}\numask {mask}\nexport HGL_AI_HOST_FILE={}\n{path}\nexec {} \"$@\"\n",
             arg(&host.file)?,
             arg(&exe)?
         );
@@ -387,9 +393,7 @@ pub(crate) mod fixtures {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::process::Command;
-    #[test]
-    fn shared_tree_launchers_create_group_writable_places() -> Result<()> {
-        let dir = OwnedDir::new("shared-tree")?;
+    fn shared_host(dir: &OwnedDir) -> Result<Host> {
         let home = dir.path().canonicalize()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         for sub in ["bin", "logins", "queue-bridge"] {
@@ -397,6 +401,112 @@ pub(crate) mod fixtures {
         }
         let mut host = Host::open_at(home.clone(), true)?;
         host.tables = toml::from_str(&format!("[tree]\nwork_root='{}'", crate::places::ROOT))?;
+        Ok(host)
+    }
+
+    #[test]
+    fn shared_turns_exchange_nested_sources_and_keep_private_commands_private() -> Result<()> {
+        let dir = OwnedDir::new("handoff")?;
+        let host = shared_host(&dir)?;
+        let mut bundle = Bundle::default();
+        for (name, script) in [
+            (
+                "roles",
+                "#!/bin/sh\nset -eu\nmkdir \"$1\"\nprintf bridge > \"$1/source\"\n",
+            ),
+            (
+                "bridge",
+                "#!/bin/sh\nset -eu\n[ \"$(cat nested/source)\" = turn ]\nprintf resumed >> nested/source\n: > \"$PRIVATE\"\n",
+            ),
+        ] {
+            let path = host.home.join(name);
+            fs::write(&path, script)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            bundle.role(
+                &host,
+                name,
+                name,
+                &Program {
+                    path,
+                    manifest: "unit.toml".into(),
+                    sha256: digest(script.as_bytes()),
+                    settings: toml::Table::new(),
+                },
+            )?;
+        }
+        bundle.install(&host, &mut Settings::default())?;
+        // Keep the checkout outside both homes. With one test UID, check
+        // inherited group and modes independently of owner access.
+        let places = OwnedDir::new("places")?;
+        let root = places.path().canonicalize()?;
+        let gid = unsafe { libc::getegid() };
+        std::os::unix::fs::chown(&root, None, Some(gid))?;
+        fs::set_permissions(
+            &root,
+            fs::Permissions::from_mode(crate::places::REGISTRY_MODE),
+        )?;
+        let checkout = root.join("checkout");
+        assert!(
+            Command::new(host.base.join("bin/roles"))
+                .arg(&checkout)
+                .status()?
+                .success()
+        );
+        let further = OwnedDir::new("further")?;
+        let peer = further.path().canonicalize()?;
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o700))?;
+        files::directory(&peer.join("bin"), true)?;
+        for (name, data, mode) in [
+            ("host.toml", "fixture", 0o600),
+            ("bin/seat-claude", "#!/bin/sh\n: > private\n", 0o700),
+            (
+                "bin/confined-turn",
+                "#!/bin/sh\nset -eu\ncd \"$3\"\n[ \"$(cat source)\" = bridge ]\nprintf changed >> source\nmkdir nested\nprintf turn > nested/source\n",
+                0o700,
+            ),
+        ] {
+            fs::write(peer.join(name), data)?;
+            fs::set_permissions(peer.join(name), fs::Permissions::from_mode(mode))?;
+        }
+        assert!(
+            crate::further::target(&peer, "claude", true)?
+                .arg("run")
+                .arg(&checkout)
+                .status()?
+                .success()
+        );
+        assert!(
+            crate::further::target(&peer, "claude", false)?
+                .arg("usage")
+                .status()?
+                .success()
+        );
+        assert!(
+            Command::new(host.base.join("bin/bridge"))
+                .current_dir(&checkout)
+                .env("PRIVATE", host.home.join("private"))
+                .status()?
+                .success()
+        );
+        for home in [&host.home, &peer] {
+            assert_eq!(home.join("private").metadata()?.mode() & 0o777, 0o600);
+        }
+        let nested = File::open(checkout.join("nested"))?;
+        crate::places::check_source(&File::open(&checkout)?, gid, b"bridgechanged")?;
+        crate::places::check_source(&nested, gid, b"turnresumed")?;
+        fs::set_permissions(
+            checkout.join("nested/source"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+        assert!(crate::places::check_source(&nested, gid, b"turnresumed").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_tree_launchers_create_group_writable_places() -> Result<()> {
+        let dir = OwnedDir::new("shared-tree")?;
+        let host = shared_host(&dir)?;
+        let home = &host.home;
         let code = "#!/bin/sh\nset -eu\n[ \"$1\" = tree ]\nmkdir \"$2\"\n: > \"$2/file\"\n";
         let path = home.join("played-tree");
         fs::write(&path, code)?;

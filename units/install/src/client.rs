@@ -74,6 +74,34 @@ pub struct Settings {
 }
 
 impl Settings {
+    // Only pinned manifests define installed groups. Directory discovery
+    // is the CLI's job and can also see unstaged files.
+    pub fn command_groups(&self, host: &Host) -> Result<BTreeMap<String, String>> {
+        let root = host.commands().join("units");
+        let mut owners = BTreeMap::new();
+        for key in self.files.keys() {
+            let path = host.home.join(key);
+            if !path.starts_with(&root) || !path.ends_with("unit.toml") {
+                continue;
+            }
+            let manifest = host
+                .managed
+                .read(&path)?
+                .context("missing staged manifest")?;
+            let unit: UnitToml = toml::from_str(&manifest)?;
+            ensure!(
+                path == root.join(&unit.name).join("unit.toml"),
+                "wrong command owner"
+            );
+            for group in unit.commands {
+                if let Some(old) = owners.insert(group, unit.name.clone()) {
+                    ensure!(old == unit.name, "conflicting staged groups");
+                }
+            }
+        }
+        Ok(owners)
+    }
+
     pub fn skill_paths(&self, home: &Path) -> Vec<String> {
         self.files
             .keys()
