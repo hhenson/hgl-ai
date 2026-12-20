@@ -52,9 +52,11 @@ and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 
 At task end the builder runs `tree remove KEY --json`. If tree reports
-`not-on-forge`, cleanup stays pending and the task's logs and artifacts
-remain available. Only the operator's `tree-remove` override passes
-`--salvage`. Its record includes the path tree returns for saved work.
+`not-on-forge`, the builder acknowledges the event and saves the pending
+cleanup. The task's logs and artifacts remain available across restarts.
+Only the operator's `tree-remove` override passes `--salvage`. It records
+the path tree returns for saved work and finishes pending cleanup, keeping
+any artifacts still used by a successful build of main.
 
 Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
 the builder host as the service user with the same host file as `serve`.

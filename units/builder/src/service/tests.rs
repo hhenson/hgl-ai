@@ -541,7 +541,26 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
 
 #[cfg(feature = "integration")]
 #[tokio::test]
-async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
+async fn live_task_end_acknowledges_unpushed_work_and_salvage_completes_cleanup() {
+    let examples = crate::integration::examples::Examples::new();
+    for (action, decision_first, restart) in [
+        ("closed", true, false),
+        ("closed", true, true),
+        ("landed", true, false),
+        ("landed", false, false),
+    ] {
+        check_salvage(
+            Contracts::open(&examples.roots()).unwrap(),
+            action,
+            decision_first,
+            restart,
+        )
+        .await;
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool, restart: bool) {
     use std::{fs, path::Path};
     let (_, h) = hub();
     let place = tempfile::tempdir().unwrap();
@@ -555,7 +574,14 @@ async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
     let cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a","root":root,
         "contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"}))
     .unwrap();
-    let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
+    let ctx = Ctx {
+        unit: "builder".into(),
+        hub: h.clone(),
+    };
+    let mut builder = Builder::new(
+        contracts,
+        Worker::new(Lane::new(cfg.clone()).await.unwrap()),
+    );
     let mut gate = record(FIRST, "pass");
     gate["purpose"] = "gate".into();
     gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":34});
@@ -564,7 +590,7 @@ async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
     let artifacts = root.join("artifacts").join(FIRST);
     fs::create_dir_all(&artifacts).unwrap();
     let logs = root.join("logs").join(FIRST);
-    worker.lane.remember_log(FIRST, &logs).unwrap();
+    builder.jobs.lane.remember_log(FIRST, &logs).unwrap();
 
     let play = |example: &str| {
         let ex: Value = serde_json::from_str(example).unwrap();
@@ -572,21 +598,51 @@ async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
         fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
         ex["result"].clone()
     };
-    let refusal = play(include_str!(
+    play(include_str!(
         "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/not-on-forge.json"
     ));
-    let err = worker
-        .record_landing(h.as_ref(), "demo", 12, json!({"ended":true,"builds":[]}))
-        .await
-        .unwrap_err();
-    assert_eq!(err.to_string(), refusal["error"]);
-    let restarted = Worker::new(Lane::new(cfg).await.unwrap());
-    let ownership = restarted.start(h.clone()).await.unwrap();
+    let decision = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
+        "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12}},
+        "body":{"action":action,"state":"applied","trigger":0,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
+    let mut events = vec![decision];
+    if action == "landed" {
+        let mut landed: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
+        ))
+        .unwrap();
+        landed["env"]["about"]["repo"] = "demo".into();
+        landed["env"]["about"]["issue"] = 12.into();
+        landed["env"]["about"]["pr"] = 34.into();
+        landed["body"]["units"] = json!([]);
+        events.push(landed);
+        if !decision_first {
+            events.reverse();
+        }
+    }
+    for (i, event) in events.iter().enumerate() {
+        let message = Message::decode(
+            &serde_json::to_vec(event).unwrap(),
+            hgl_ai_kit::Place::new("EVT", i as u64 + 1),
+        )
+        .unwrap();
+        assert_eq!(builder.handle(&ctx, &message).await, Handled::Done);
+        assert_eq!(builder.handle(&ctx, &message).await, Handled::Done);
+    }
+    let landing = "doc.builder.landing.demo.12";
+    assert_eq!(
+        h.doc_get(landing).await.unwrap().unwrap().value["waiting_for_salvage"],
+        true
+    );
+    if restart {
+        builder.jobs = Worker::new(Lane::new(cfg).await.unwrap());
+        let ownership = builder.jobs.start(h.clone()).await.unwrap();
+        ownership.abort();
+    }
     assert_eq!(
         fs::read_to_string(root.join("removed")).unwrap(),
-        "host-a=demo=12\nhost-a=demo=12\n"
+        "host-a=demo=12\n"
     );
-    assert_eq!(restarted.lane.log_dir(FIRST).unwrap(), logs);
+    assert_eq!(builder.jobs.lane.log_dir(FIRST).unwrap(), logs);
     assert!(artifacts.exists());
     let doc = get(h.as_ref(), FIRST).await.unwrap();
     assert_ne!(doc.value["gone"], true);
@@ -605,14 +661,10 @@ async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
         hgl_ai_kit::hub::Place::new("REQ", 1),
     )
     .unwrap();
-    let change = restarted
-        .way(
-            h.clone(),
-            &message,
-            &serde_json::from_value(message.body.clone()).unwrap(),
-        )
-        .await
-        .unwrap();
+    let ov = serde_json::from_value(message.body.clone()).unwrap();
+    let WayOutcome::Done(change) = builder.way(&ctx, &message, &ov).await else {
+        panic!("salvage refused")
+    };
     assert_eq!(change.after, Some(saved));
     assert!(
         fs::read_to_string(root.join("removed"))
@@ -621,12 +673,12 @@ async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
     );
     assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
 
-    play(include_str!(
-        "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"
-    ));
-    restarted.resume_landings(h.as_ref()).await.unwrap();
+    assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["removed"], true);
+    assert_eq!(
+        h.doc_get(landing).await.unwrap().unwrap().value["done"],
+        true
+    );
     assert!(!artifacts.exists());
-    ownership.abort();
 }
 
 #[cfg(feature = "integration")]

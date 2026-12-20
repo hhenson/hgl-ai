@@ -1,5 +1,6 @@
 //! The decision can follow the landing before its artifact builds end.
-//! Join both halves by the task. The hub keeps them across a restart.
+//! Join both halves by the task. A closed task has no builds to wait for.
+//! The same row remembers a place held for unpushed work across a restart.
 use super::*;
 
 const PREFIX: &str = "doc.builder.landing.";
@@ -15,6 +16,7 @@ impl Worker {
         issue: u64,
         part: Value,
     ) -> Result<()> {
+        let _lock = self.cleanup.lock().await;
         let name = landing(repo, issue);
         loop {
             let old = h.doc_get(&name).await?;
@@ -22,7 +24,7 @@ impl Worker {
                 .as_ref()
                 .map(|r| r.value.clone())
                 .unwrap_or_else(|| json!({"repo":repo,"issue":issue}));
-            if row["done"] == true {
+            if row["done"] == true || row["waiting_for_salvage"] == true {
                 return Ok(());
             }
             row.as_object_mut()
@@ -42,32 +44,44 @@ impl Worker {
 
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
         for name in h.doc_keys(PREFIX).await? {
-            // Leave the landing pending and let the service start so the
-            // operator can save the work with a tree-remove override.
-            match self.try_remove(h, &name).await {
-                Err(e) if e.is::<crate::lane::NotOnForge>() => {
-                    tracing::warn!(%name, %e, "task cleanup awaits work on the forge or a tree-remove override");
-                }
-                result => result?,
-            }
+            let _lock = self.cleanup.lock().await;
+            self.try_remove(h, &name).await?;
         }
         Ok(())
     }
     pub(super) async fn artifact_ended(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let build = get(h, id).await?;
         if let Some(issue) = build.value["landing"].as_u64() {
+            let _lock = self.cleanup.lock().await;
             self.try_remove(h, &landing(field(&build.value, "repo")?, issue))
                 .await?;
         }
         Ok(())
     }
 
+    // The override holds cleanup and tree has already removed this place.
+    // Journal that fact before deleting files so recovery needs no second removal.
+    pub(super) async fn finish_salvage(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<bool> {
+        let name = landing(repo, issue);
+        let Some(mut row) = h.doc_get(&name).await? else {
+            return Ok(false);
+        };
+        if row.value["waiting_for_salvage"] != true {
+            return Ok(false);
+        }
+        row.value["waiting_for_salvage"] = false.into();
+        row.value["salvaged"] = true.into();
+        h.doc_update(&name, row.value, row.revision).await?;
+        self.try_remove(h, &name).await?;
+        Ok(true)
+    }
+
+    // Every caller holds cleanup, including delivery of either event.
     async fn try_remove(&self, h: &dyn Hub, name: &str) -> Result<()> {
-        let _lock = self.cleanup.lock().await;
         let Some(mut row) = h.doc_get(name).await? else {
             return Ok(());
         };
-        if row.value["done"] == true {
+        if row.value["done"] == true || row.value["waiting_for_salvage"] == true {
             return Ok(());
         }
         let Some(builds) = row.value["builds"].as_array() else {
@@ -89,7 +103,17 @@ impl Worker {
                 return Ok(());
             }
         }
-        self.remove(h, repo, issue).await?;
+        if row.value["salvaged"] == true {
+            self.drop_task_outputs(h, repo, issue).await?;
+        } else if let Err(e) = self.remove(h, repo, issue).await {
+            if !e.is::<crate::lane::NotOnForge>() {
+                return Err(e);
+            }
+            tracing::warn!(%name, %e, "task cleanup awaits a tree-remove override");
+            row.value["waiting_for_salvage"] = true.into();
+            h.doc_update(name, row.value, row.revision).await?;
+            return Ok(());
+        }
         row.value["done"] = true.into();
         h.doc_update(name, row.value, row.revision).await?;
         Ok(())

@@ -509,7 +509,7 @@ async fn wait_result(p: &Player, id: &Value) {
         .await;
 }
 #[path = "../../tests/support/examples.rs"]
-mod examples;
+pub(crate) mod examples;
 
 #[tokio::test]
 async fn unit_version_follows_the_first_parent_of_a_landing() {

@@ -1022,8 +1022,13 @@ impl Worker {
         }
         let place = format!("{}={repo}={issue}", self.lane.cfg.host);
         self.lane.remove_ended_place(&place)?;
+        self.drop_task_outputs(h, repo, issue).await
+    }
+    async fn drop_task_outputs(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<()> {
         let rows = records(h).await?;
-        for r in rows.iter().filter(own) {
+        for r in rows.iter().filter(|r| {
+            r["repo"] == repo && task_issue(r) == Some(issue) && r["host"] == self.lane.cfg.host
+        }) {
             let id = field(r, "id")?;
             let retained = rows
                 .iter()
@@ -1115,13 +1120,12 @@ impl Worker {
             let task = m.env.about.as_ref().context("no task")?;
             let repo = task.repo.as_deref().context("missing repo")?;
             let issue = task.issue.context("no issue")?;
-            if b["action"] == "landed" {
-                self.record_landing(h.as_ref(), repo, issue, json!({"ended":true}))
-                    .await?;
+            let end = if b["action"] == "closed" {
+                json!({"ended":true,"builds":[]})
             } else {
-                let _lock = self.cleanup.lock().await;
-                self.remove(h.as_ref(), repo, issue).await?;
-            }
+                json!({"ended":true})
+            };
+            self.record_landing(h.as_ref(), repo, issue, end).await?;
         }
         Ok(())
     }
@@ -1137,6 +1141,9 @@ impl Worker {
                     field(item, "id")?.split('=').collect::<Vec<_>>().as_slice()
                 {
                     let issue = number.parse::<u64>()?;
+                    if self.finish_salvage(h.as_ref(), repo, issue).await? {
+                        return Ok(changed);
+                    }
                     for row in rows.iter().filter(|r| {
                         r["repo"] == *repo
                             && task_issue(r) == Some(issue)
