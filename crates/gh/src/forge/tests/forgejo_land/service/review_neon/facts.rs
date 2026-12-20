@@ -637,3 +637,30 @@ async fn a_conflicting_copy_never_replaces_its_source_in_the_decision() {
         );
     }
 }
+
+// A source claims its sequence across every pull request, as in the gate: a
+// copy of another pull request's original, renamed to this one, is no
+// receipt here.
+#[tokio::test]
+async fn a_copy_renamed_to_another_pull_request_is_no_receipt_there() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let mut other = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "on #8");
+    let mut body = crate::state::parse_receipt(&other.body).unwrap();
+    body.pr = 8;
+    other.body = serde_json::to_string(&body).unwrap();
+    other.issue = 8;
+    let seq = r.seat.send(&other).await.unwrap().seq;
+    copy_of(&r, seq, |copy, body| {
+        copy.issue = 7;
+        body.pr = 7;
+    })
+    .await;
+    authored_by(&r, Family::Claude).await;
+    let seen = crate::gate::receipts(&r.lander, &r.s, "alpha", 7)
+        .await
+        .unwrap();
+    assert!(seen.iter().all(|s| s.source_seq != seq), "{seen:?}");
+    let read = report(&r).await;
+    assert_ne!(read.lines[1].status, Status::Holds, "{}", read.text());
+}

@@ -468,11 +468,17 @@ fn scoped_evidence(
     exact: Option<&super::owner::Target>,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
+    // As the gate (hgl-ai#2588): the first eligible delivery of a source,
+    // whatever pull request it names, decides; a later one is a copy.
+    let mut sources = BTreeSet::new();
     for item in notes {
         let item = std::borrow::Borrow::borrow(&item);
         let seq = item.seq;
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
+            let first = r.kind != ReceiptKind::Review
+                || !seats.accepts_review(item, &r)
+                || sources.insert(crate::state::review_sequence(seq, item.msg_id.as_deref()));
             // We read both review inboxes. Only the original clean review
             // can establish the exact pair for an owner request. A forwarded
             // copy cannot replace an expired or differently based original.
@@ -515,9 +521,8 @@ fn scoped_evidence(
                         clean: r.verdict == Verdict::Clean,
                         review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
                     };
-                    // As the gate: the first eligible delivery of a source
-                    // decides. A later copy is kept for its record only.
-                    if entry.reviews.iter().any(|kept| kept.seq == review.seq) {
+                    // A later delivery is kept for its record only.
+                    if !first {
                         entry.copies.push(review);
                     } else {
                         entry.reviews.push(review);
