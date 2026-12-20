@@ -246,6 +246,36 @@ impl Dispatch {
         mut revision: Revision,
         retry: bool,
     ) -> Result<Handled> {
+        let step = journal.row.pending.as_ref().context("missing step")?;
+        let replay = step.delivery();
+        let completed = step.completed;
+        let mut outcome = self.resolve(hub, journal, &mut revision, retry).await?;
+        if matches!(outcome, Handled::Refused(_))
+            && let Some(trigger) = completed
+        {
+            // The void is proven. Replace the old reservation and consume
+            // the acknowledged turn together, before asking for a fresh bind.
+            let class = journal.row.work.class;
+            self.admit(hub, journal, trigger, class).await?;
+            outcome = if let Some(next) = &mut journal.row.pending {
+                next.replay = Some(replay);
+                revision = journal.save(hub, Some(revision)).await?;
+                self.resolve(hub, journal, &mut revision, false).await?
+            } else {
+                Handled::Done
+            };
+        }
+        journal.save(hub, Some(revision)).await?;
+        Ok(outcome)
+    }
+
+    async fn resolve(
+        &self,
+        hub: &dyn Hub,
+        journal: &mut Journal,
+        revision: &mut Revision,
+        retry: bool,
+    ) -> Result<Handled> {
         // Commit the removal only on a definite outcome. A timeout can
         // still mean the bridge wrote the binding.
         let step = journal.row.pending.as_ref().context("missing step")?;
@@ -280,7 +310,7 @@ impl Dispatch {
                         // A void can outlive the running turn. Save its wait
                         // alongside the pending step before asking the bridge.
                         if journal.row.deferred.is_some() {
-                            revision = journal.save(hub, Some(revision)).await?;
+                            *revision = journal.save(hub, Some(*revision)).await?;
                         }
                         // The earlier write can still win the race. Only a
                         // durable void fences its number. A done reply can
@@ -298,7 +328,6 @@ impl Dispatch {
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
                         journal.row.pending = None;
-                        journal.save(hub, Some(revision)).await?;
                         return Ok(Handled::Refused(reason));
                     }
                 }
@@ -326,7 +355,6 @@ impl Dispatch {
         }
         journal.row.pending = None;
         journal.row.deferred = None;
-        journal.save(hub, Some(revision)).await?;
         Ok(Handled::Done)
     }
 
@@ -399,10 +427,9 @@ impl Dispatch {
         &self,
         hub: &dyn Hub,
         row: &mut Row,
-        m: &Message,
+        trigger: u64,
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
-        let trigger = m.place.seq;
         let mut queued = None;
         for doc in documents(hub, "doc.state.task.").await? {
             let task: Task = serde_json::from_value(doc.clone())?;
@@ -461,10 +488,42 @@ impl Dispatch {
         }
         Ok(Some(Step {
             trigger,
+            completed: None,
+            replay: None,
             worker,
             class,
             choice,
         }))
+    }
+
+    async fn admit(
+        &self,
+        hub: &dyn Hub,
+        journal: &mut Journal,
+        trigger: u64,
+        previous_class: Option<Complexity>,
+    ) -> Result<()> {
+        let row = &mut journal.row;
+        let mut snapshot = Snapshot {
+            pending: std::mem::take(&mut journal.reservations)
+                .into_iter()
+                .collect(),
+            ..Snapshot::default()
+        };
+        Self::bindings(hub, &mut snapshot).await?;
+        if let Some(history) = snapshot.tasks.remove(&row.task) {
+            row.work.writers.extend(history.writers);
+        }
+        // Label edits can arrive in pieces while the queue still shows
+        // ready. A held task keeps its last complete class and its slot.
+        if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
+            row.work.class = row.work.class.or(previous_class);
+        } else if row.pending.is_none() && row.work.class.is_some() {
+            row.pending = self.ready(hub, row, trigger, &mut snapshot).await?;
+        }
+        row.deferred = None;
+        journal.reservations = snapshot.pending.into_iter().collect();
+        Ok(())
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
@@ -479,7 +538,7 @@ impl Dispatch {
             .row
             .pending
             .as_ref()
-            .is_some_and(|p| p.trigger == trigger)
+            .is_some_and(|p| p.delivery() == trigger)
         {
             // Fence a concurrent first refusal before another request can
             // be in flight. On replay the previous outcome is unknown.
@@ -490,21 +549,25 @@ impl Dispatch {
         if row.work.ended {
             return Ok(Handled::Done);
         }
-        let mut snapshot = Snapshot {
-            pending: journal.reservations.into_iter().collect(),
-            ..Snapshot::default()
-        };
         let previous_class = row.work.class;
         let attempt = match fact {
             Fact::Turn(task) => {
+                let mut snapshot = Snapshot::default();
                 snapshot.record_turn(&m.body)?;
                 if let Some(history) = snapshot.tasks.remove(&task) {
                     row.work.writers.extend(history.writers);
                 }
-                row.deferred.as_ref().is_some_and(|wait| wait.completed(m))
+                let completed = row.deferred.as_ref().is_some_and(|wait| wait.completed(m));
+                if completed && let Some(step) = &mut row.pending {
+                    step.completed.get_or_insert(trigger);
+                    row.deferred = None;
+                    false
+                } else {
+                    completed
+                }
             }
             Fact::Closed(task) => {
-                snapshot.pending.retain(|w, _| w.task != task);
+                journal.reservations.retain(|(w, _)| w.task != task);
                 row.pending = None;
                 row.deferred = None;
                 row.work = Work {
@@ -532,26 +595,15 @@ impl Dispatch {
             Fact::Other => return Ok(Handled::Done),
         };
         if attempt {
-            Self::bindings(hub, &mut snapshot).await?;
-            if let Some(history) = snapshot.tasks.remove(&row.task) {
-                row.work.writers.extend(history.writers);
-            }
-            // Label edits can arrive in pieces while the queue still shows
-            // ready. A held task keeps its last complete class and its slot.
-            if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
-                row.work.class = row.work.class.or(previous_class);
-            } else if row.pending.is_none() && row.work.class.is_some() {
-                row.pending = self.ready(hub, row, m, &mut snapshot).await?;
-            }
-            row.deferred = None;
+            self.admit(hub, &mut journal, trigger, previous_class)
+                .await?;
         }
-        journal.reservations = snapshot.pending.into_iter().collect();
         let revision = journal.save(hub, revision).await?;
         if journal
             .row
             .pending
             .as_ref()
-            .is_some_and(|p| p.trigger == trigger)
+            .is_some_and(|p| p.delivery() == trigger)
         {
             return self.finish(hub, &mut journal, revision, false).await;
         }

@@ -905,11 +905,13 @@ async fn a_fenced_binding_ends_the_retry_without_another_void() {
     }
 }
 
-#[tokio::test]
-async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
-    let (p, unit, ctx, m) = setup().await;
+async fn unanswered_bind_with_running_turn(
+    p: &Player,
+    ctx: &Ctx,
+    m: &Message,
+) -> (Message, Message) {
     let d = dispatch();
-    let (outcome, request) = tokio::join!(d.handle(&ctx, &m), async {
+    let (outcome, request) = tokio::join!(d.handle(ctx, m), async {
         p.hub.until(|h| !h.stored().is_empty()).await;
         let req = p.hub.stored()[0].decode().unwrap();
         p.clock.set(req.env.until.unwrap());
@@ -931,20 +933,46 @@ async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
     p.connect("bridge.host-a").doc_create(key, json!({
         "seat":worker,"repo":worker["repo"],"issue":worker["issue"],"turn":running,"bindings":[]
     })).await.unwrap();
-    let (retry, ()) = tokio::join!(d.handle(&ctx, &m), async {
-        answer_bind(&p, 1, Reply::refused("turn running")).await;
-        p.hub.until(|h| h.stored().len() >= 3).await;
-        let fence = p.hub.stored()[2].decode().unwrap();
-        assert_eq!(fence.body["void"], true);
-        revise(&p, "bridge.host-a", key, |doc| {
-            doc.as_object_mut().unwrap().remove("turn");
-            doc["turns"] = json!([{"id":finish.env.id,"body":finish.body}]);
+    (request, finish)
+}
+
+async fn cut_after_void_request(p: &Player, index: usize, finish: &Message, written: bool) {
+    answer_bind(p, index, Reply::refused("turn running")).await;
+    p.hub.until(|h| h.stored().len() > index + 1).await;
+    let fence = p.hub.stored()[index + 1].decode().unwrap();
+    assert_eq!(fence.body["void"], true);
+    revise(p, "bridge.host-a", "doc.bridge.seat.busy", |doc| {
+        doc.as_object_mut().unwrap().remove("turn");
+        doc["turns"] = json!([{"id":finish.env.id,"body":finish.body}]);
+        if written {
+            let mut binding = p.hub.stored()[0].decode().unwrap().body;
+            binding.as_object_mut().unwrap().remove("worker");
+            doc["bindings"] = json!([binding]);
+        } else {
             doc["voided"] = json!([fence.body["number"]]);
-        })
-        .await;
-        p.hub.cut("doc.coordinator.pool", 0);
-        answer_bind(&p, 2, Reply::done()).await;
-    });
+        }
+    })
+    .await;
+    p.hub.cut(
+        if written {
+            "evt.coordinator.decision"
+        } else {
+            "doc.coordinator.pool"
+        },
+        0,
+    );
+    answer_bind(p, index + 1, Reply::done()).await;
+}
+
+#[tokio::test]
+async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
+    let (p, unit, ctx, m) = setup().await;
+    let (request, finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
+    let d = dispatch();
+    let (retry, ()) = tokio::join!(
+        d.handle(&ctx, &m),
+        cut_after_void_request(&p, 1, &finish, false)
+    );
     assert!(matches!(retry, Handled::Stuck(_)));
 
     let restarted = dispatch();
@@ -965,6 +993,116 @@ async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
     assert_eq!(log[5].decode().unwrap().body["trigger"], finish.place.seq);
     assert_eq!(log[6].decode().unwrap().env.kind, "note.assign");
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
+    for (written, cut_after_assignment) in [(false, false), (true, false), (false, true)] {
+        let (mut p, _, ctx, mut m) = setup().await;
+        let (request, mut finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
+        inject(&p, &mut m);
+        let now = ctx.hub.clock().now();
+        let mut running = dispatch()
+            .start(
+                Service::new("coordinator", "v1", ctx.hub.clone())
+                    .boot(now, None)
+                    .started(now),
+            )
+            .await
+            .unwrap();
+        // The original request, the label and service up precede the retry.
+        cut_after_void_request(&p, 3, &finish, written).await;
+        running.wait(|s| s.stuck.is_some()).await;
+        let override_body =
+            |way| json!({"way":way, "item":{"id":m.env.id}, "reason":"bind recovery"});
+        let skip = p
+            .ask("coordinator", "override", override_body("skip"))
+            .unwrap();
+        running.wait(|s| s.answered.contains(&skip)).await;
+        assert_eq!(
+            Reply::of(&p.reply(&skip).unwrap().body).unwrap().1,
+            Reply::done()
+        );
+
+        inject(&p, &mut finish);
+        let status = running
+            .wait(|s| s.handled.iter().any(|(_, id, _)| *id == finish.env.id) || s.stuck.is_some())
+            .await;
+        assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+        fold(&p, &finish).await;
+        timeline(&p, &[&m, &finish]).await;
+        let next = p.hub.stored().len();
+        let mut unskip = p
+            .ask("coordinator", "override", override_body("unskip"))
+            .unwrap();
+        answer_bind(&p, next + 1, Reply::refused("number consumed")).await;
+        p.hub.until(|h| h.stored().len() > next + 2).await;
+        if p.hub.stored()[next + 2].subject == "req.bridge.bind" {
+            if cut_after_assignment {
+                p.hub.cut("doc.coordinator.pool", 0);
+            }
+            answer_bind(&p, next + 2, Reply::done()).await;
+        }
+        running.wait(|s| s.answered.contains(&unskip)).await;
+        if cut_after_assignment {
+            // Only the original delivery is still owed. It must resume
+            // the new step without sending its assignment twice.
+            assert_eq!(
+                Reply::of(&p.reply(&unskip).unwrap().body).unwrap().1.state,
+                hgl_ai_kit::State::Refused
+            );
+            unskip = p
+                .ask("coordinator", "override", override_body("unskip"))
+                .unwrap();
+            running.wait(|s| s.answered.contains(&unskip)).await;
+        }
+        assert_eq!(
+            Reply::of(&p.reply(&unskip).unwrap().body).unwrap().1,
+            Reply::done()
+        );
+        running.stop().await.unwrap();
+        let pool = ctx
+            .hub
+            .doc_get("doc.coordinator.pool")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pool.value["row"]["pending"].is_null());
+        assert!(pool.value["row"]["deferred"].is_null());
+        assert_eq!(dispatch().handle(&ctx, &finish).await, Handled::Done);
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        let log = p.hub.stored();
+        let binds: Vec<_> = log
+            .iter()
+            .filter(|s| s.subject == "req.bridge.bind")
+            .map(|s| s.decode().unwrap())
+            .collect();
+        assert_eq!(binds.len(), if written { 4 } else { 5 });
+        assert_eq!(binds[3].body, request.body);
+        if !written {
+            assert_eq!(binds[4].body["number"], 2);
+            assert_ne!(binds[4].body["step"], request.body["step"]);
+        }
+        let trigger = if written {
+            m.place.seq
+        } else {
+            finish.place.seq
+        };
+        for (subject, id) in [
+            (
+                "evt.coordinator.decision".to_owned(),
+                format!("route-{trigger}"),
+            ),
+            (format!("note.{PLAYED_SEAT}"), format!("assign-{trigger}")),
+        ] {
+            let ids: Vec<_> = log
+                .iter()
+                .filter(|s| s.subject == subject)
+                .map(|s| s.decode().unwrap().env.id)
+                .collect();
+            assert_eq!(ids, [id]);
+        }
+    }
 }
 
 #[tokio::test]
