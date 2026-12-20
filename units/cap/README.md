@@ -20,7 +20,9 @@ With neither a profile nor a writable directory the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
 `build`, `test` and `fetch`. Writable directories alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
-second. A reviewer gets the test tree and its session. The adaptor's
+second. A reviewer can omit the test tree and grant only its session.
+The seat adaptor can read the login's regular `.credentials.json` file
+when the binding under `sessions/` links directly to it. The adaptor's
 `--cwd` and `--binding` add read access only, in either split or `=VALUE`
 form. A sandboxed child gets a private directory for `TMPDIR` and
 `CLAUDE_CODE_TMPDIR`. For fetch, the first named directory is the read-only

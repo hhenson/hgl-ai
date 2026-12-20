@@ -446,7 +446,7 @@ fn reviewer_can_write_only_the_test_tree_and_its_session() {
 }
 
 #[test]
-fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
+fn reviewer_reads_the_login_and_checkout_with_or_without_a_test_tree() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -463,11 +463,12 @@ fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
         "binding.json",
         ".config/hgl-ai/host.toml",
         "task/source",
-        "login/.credentials.json",
         "login/sessions/other/private",
     ] {
         std::fs::write(root.join(name), "fixture").unwrap();
     }
+    let credential = r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#;
+    std::fs::write(root.join("login/.credentials.json"), credential).unwrap();
     symlink(
         root.join("login/.credentials.json"),
         root.join("login/sessions/mine/.credentials.json"),
@@ -478,41 +479,45 @@ fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
         &seat,
         r#"#!/bin/sh
 set -e
-cat binding.json task/source login/sessions/mine/.credentials.json "${HGL_AI_HOST_FILE:-$HOME/.config/hgl-ai/host.toml}"
+cat binding.json task/source "${HGL_AI_HOST_FILE:-$HOME/.config/hgl-ai/host.toml}"
+cat login/.credentials.json
+cmp login/.credentials.json login/sessions/mine/.credentials.json
+echo ok > login/sessions/mine/state
 if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
 if (echo forbidden > binding.json) 2>/dev/null; then exit 12; fi
 if cat login/sessions/other/private 2>/dev/null; then exit 13; fi
 if (echo forbidden > login/.credentials.json) 2>/dev/null; then exit 14; fi
+if (echo forbidden > login/sessions/other/out) 2>/dev/null; then exit 15; fi
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&seat, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let base = [
-        "1G",
-        "--profile",
-        "reviewer",
-        "--writable",
-        "task-test",
+    let session = [
         "--writable",
         "login/sessions/mine",
         "--",
         "./seat-example",
         "run",
     ];
-    for flags in [
-        &["--binding", "binding.json", "--cwd", "task"][..],
-        &["--binding=binding.json", "--cwd=task"],
-    ] {
-        let args = [base.as_slice(), flags].concat();
-        let out = cap(&args)
-            .current_dir(&root)
-            .env("HOME", &root)
-            .env_remove("HGL_AI_HOST_FILE")
-            .env_remove("XDG_CONFIG_HOME")
-            .output()
-            .unwrap();
-        if checked_sandbox_run(&args, &out) {
-            assert_eq!(out.stdout, b"fixturefixturefixturefixture");
+    for tree in [&[][..], &["--writable", "task-test"]] {
+        for flags in [
+            &["--binding", "binding.json", "--cwd", "task"][..],
+            &["--binding=binding.json", "--cwd=task"],
+        ] {
+            let args = [&["1G", "--profile", "reviewer"], tree, &session, flags].concat();
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                assert_eq!(
+                    out.stdout,
+                    format!("fixturefixturefixture{credential}").as_bytes()
+                );
+            }
         }
     }
 }
