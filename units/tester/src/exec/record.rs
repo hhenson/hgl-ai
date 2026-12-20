@@ -19,6 +19,8 @@ use crate::lock::FileLock;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Container {
+    /// Permit delivery is uncertain. Wait for the gate or cap to close stderr.
+    Gate,
     /// The cap supervisor owns the inner session, subreaper or profile.
     /// Its private result stream survives loss of the tester.
     Cap { pid: u32, leader: u64 },

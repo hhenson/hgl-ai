@@ -22,9 +22,15 @@ The kit owns delivery. The hub run document holds the frozen ask and
 result. The admission document points at the run that did the work.
 Fresh marks that run replaced before dispatching its successor.
 Each run saves its outcome before tree release. Failed sends retry on
-the hub clock. Restart finishes pending sends and ends interrupted work
-as not run. It waits for cap's private result before releasing a claim.
-An absent or invalid result keeps the recovery record and blocks startup.
+the hub clock. Restart restores a saved final summary, finishes pending
+sends and ends interrupted work as not run. Recovery waits for cap's
+private result or the gate's proof that it never received permission
+to start. Missing or ambiguous evidence keeps the claim and blocks startup.
+
+Inside cap, the tester starts each packed program and records its exit
+separately from launch errors. A suite shares 64 MiB of log space across
+attempts. The host keeps the full report inventory. Shared diagnostics
+identify individual reports by attempt, artifact pattern and filename.
 
 ## Running
 

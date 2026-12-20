@@ -10,8 +10,9 @@ make)
   ;;
 free)
   flag="$(dirname "$4")/fail-free"
-  if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"busy"}'; exit 1; fi
+  if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"in-use"}'; exit 1; fi
   grep -q '"kind":"run"' "$4"
+  touch "$(dirname "$4")/free-succeeded"
   echo '{"key":"test-a=demo=12","freed":true}'
   ;;
 remove)

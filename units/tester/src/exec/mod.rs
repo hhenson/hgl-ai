@@ -134,6 +134,8 @@ pub(crate) fn step_tmp(root: &str, index: usize) -> String {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Remaining bytes in this suite’s retained output.
+    pub log_budget: u64,
     /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
     /// Verify and drain the per-step macOS profile before releasing the permit.

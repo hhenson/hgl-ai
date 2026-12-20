@@ -57,7 +57,11 @@ impl Worker {
                 &mut progress,
             );
             ensure!(!d.unreachable, "test supervision failed");
-            crate::store::write_final(&job.opts.log_dir, &d.summary)?;
+            if let Err(e) = crate::store::write_final(&job.opts.log_dir, &d.summary) {
+                // A local storage failure must not replace a completed outcome
+                // while the hub can still accept it.
+                tracing::warn!(%e, id = %d.summary.id, "could not persist local test result");
+            }
             Ok(d.summary)
         })
         .await?

@@ -32,14 +32,12 @@ pub fn bounded(s: &Summary) -> Summary {
     for step in &mut b.steps {
         optional(&mut step.reason);
         clean(&mut step.name);
-        for path in &mut step.artifacts {
-            clean(path)
-        }
+        // Byte-range requests use diagnostic sources and the local inventory.
+        // The inventory itself can contain thousands of names per suite.
+        step.artifacts.clear();
         if let Some(first) = &mut step.first_attempt {
             optional(&mut first.reason);
-            for path in &mut first.artifacts {
-                clean(path)
-            }
+            first.artifacts.clear();
         }
     }
     for e in &mut b.errors {

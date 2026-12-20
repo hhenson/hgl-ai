@@ -297,6 +297,11 @@ run="tests/check repeat"
 parser="junit"
 artifacts=["repeat.xml"]
 [[step]]
+name="collision"
+run="tests/check collision"
+parser="junit"
+artifacts=["left/out.xml","right/out.xml"]
+[[step]]
 name="changed"
 run="tests/check change"
 "#;
@@ -309,6 +314,10 @@ retry)
     if test -e retry1.xml; then echo "$good" >retry2.xml; else echo "$bad" >retry1.xml; fi ;;
 repeat)
     if test -e repeat.xml && test ! -e retry1.xml; then echo "$good" >repeat.xml; else echo "$bad" >repeat.xml; exit 127; fi ;;
+collision)
+    mkdir -p left right
+    echo "$bad" >left/out.xml
+    echo "$good" >right/out.xml ;;
 change)
     chmod 600 tests.toml
     exit 126 ;;
@@ -339,6 +348,7 @@ esac
     assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
     w.drained().await;
     assert!(!dir.path().join("fail-free").exists());
+    assert!(dir.path().join("free-succeeded").exists());
     let verdicts = events(&p, "evt.tester.verdict");
     assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
     let verdict = &verdicts[0].body;
@@ -350,9 +360,11 @@ esac
         assert_eq!(shared["status"], "fail", "{shared}");
         assert_eq!(shared["steps"][0]["flaky"], true, "{shared}");
         assert_eq!(shared["steps"][1]["exit"], 127);
-        assert_eq!(shared["steps"][2]["exit"], 126);
+        assert_eq!(shared["steps"][2]["exit"], 0);
+        assert_eq!(shared["steps"][2]["status"], "fail");
+        assert_eq!(shared["steps"][3]["exit"], 126);
         assert!(
-            shared["steps"][2]["reason"]
+            shared["steps"][3]["reason"]
                 .as_str()
                 .unwrap()
                 .contains("retry refused")
@@ -381,17 +393,27 @@ esac
     let answer = &notes[1].body;
     assert_eq!(answer["tests"]["failed"], 1, "{answer}");
     assert_eq!(answer["tests"]["passed"], 1);
-    let failure = &answer["tests"]["failures"][0];
-    let mut log = fixture(&p, "req.tester.log.v1", "step.json");
-    log["body"] = json!({"id":answer["id"],"step":failure["source"],"bytes":format!("{}-{}",failure["start"],failure["end"])});
-    let log = tester.request(&ctx, &message(&log)).await;
-    assert_eq!(log.state, State::Done, "{log:?}");
-    let bytes = STANDARD
-        .decode(log.value.unwrap()["data"].as_str().unwrap())
+    let collision = verdict["tests"]["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["step"] == "collision")
         .unwrap();
-    let excerpt = String::from_utf8(bytes).unwrap();
-    assert!(excerpt.contains("first occurrence"), "{excerpt}");
-    assert!(!excerpt.contains("hidden"));
+    for (result, failure) in [
+        (verdict, collision),
+        (answer, &answer["tests"]["failures"][0]),
+    ] {
+        let mut log = fixture(&p, "req.tester.log.v1", "step.json");
+        log["body"] = json!({"id":result["id"],"step":failure["source"],"bytes":format!("{}-{}",failure["start"],failure["end"])});
+        let log = tester.request(&ctx, &message(&log)).await;
+        assert_eq!(log.state, State::Done, "{log:?}");
+        let bytes = STANDARD
+            .decode(log.value.unwrap()["data"].as_str().unwrap())
+            .unwrap();
+        let excerpt = String::from_utf8(bytes).unwrap();
+        assert!(excerpt.contains("first occurrence"), "{excerpt}");
+        assert!(!excerpt.contains("hidden"));
+    }
     let mut renewed = req.clone();
     renewed["env"]["reply"] = "_INBOX.new.1".into();
     renewed["env"]["id"] = "renewed-request".into();

@@ -72,7 +72,7 @@ pub struct Local {
 
 // Run packed entry points with literal arguments. Some packs first unpack a
 // declared tar file and change directory before running several suites.
-fn packed_command(script: &str) -> std::io::Result<String> {
+pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
     let invalid = || std::io::Error::other("expected a packed test program");
     let words = shlex::split(script).ok_or_else(invalid)?;
     let relative = |s: &str| {
@@ -100,12 +100,12 @@ fn packed_command(script: &str) -> std::io::Result<String> {
             [path, ..] if relative(path) => true,
             _ => return Err(invalid()),
         };
-        commands.push(shlex::try_join(args.iter().map(String::as_str)).map_err(|_| invalid())?);
+        commands.push(args.to_vec());
     }
     if !program {
         return Err(invalid());
     }
-    Ok(commands.join(" && "))
+    Ok(commands)
 }
 impl Local {
     fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
@@ -128,6 +128,8 @@ impl Local {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let mut launch = self.launcher.start("step", &roots)?;
         launch.registration = step.slice.clone();
+        launch.log_budget = step.log_budget;
+        launch.packed = true;
         let cmd = cmd(&mut launch)?;
         Ok(launch.run_piped(&cmd, spec, log, cancel))
     }
@@ -223,35 +225,7 @@ impl Executor for Local {
                     std::env::var("PATH").unwrap_or_default(),
                 )]);
                 env.extend(step.env.iter().cloned());
-                let mut cmd = Command::new("/usr/bin/env");
-                // Check initial program availability before launch. An actual
-                // command_status of 126 or 127 is still the test's result.
-                let script = packed_command(&step.script)?;
-                let words = shlex::split(&script).unwrap();
-                let mut base = cwd.clone();
-                for args in words.split(|s| s == "&&") {
-                    match args {
-                        [cd, path] if cd == "cd" => base.push(path),
-                        [tar, ..] if tar == "tar" => break, // unpacked by this step
-                        [path, ..] => {
-                            use std::os::unix::fs::PermissionsExt;
-                            let m = base.join(path).metadata()?;
-                            if !m.is_file() || m.permissions().mode() & 0o111 == 0 {
-                                return Err(std::io::Error::other("packed test is not executable"));
-                            }
-                        }
-                        _ => return Err(std::io::Error::other("missing test")),
-                    }
-                }
-                cmd.current_dir(cwd).arg("-i");
-                for (k, v) in env {
-                    if k.starts_with('-') || k.contains('=') || k.is_empty() {
-                        return Err(std::io::Error::other("invalid test variable"));
-                    }
-                    cmd.arg(format!("{k}={v}"));
-                }
-                cmd.args(["/bin/sh", "-c", &script]);
-                Ok(cmd)
+                super::launch::packed::command(&cwd, &step.script, &env)
             },
             spec,
             log,
@@ -272,11 +246,13 @@ impl Executor for Local {
         cancel: &Cancel,
     ) -> Vec<PathBuf> {
         use std::os::unix::fs::MetadataExt;
-        let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = Vec::new();
         let mut total = 0u64;
-        for p in patterns {
+        // A glob matches files in a single directory. Use its ordinal
+        // instead of copying absolute or child-controlled parent paths.
+        for (index, p) in patterns.iter().enumerate() {
+            let dest = target.dir.join(index.to_string());
             let p = expand_vars(p, env);
             let full = if Path::new(&p).is_absolute() {
                 PathBuf::from(&p)
@@ -333,12 +309,11 @@ impl Executor for Local {
                 if out.len() >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
                     continue;
                 }
-                if std::fs::create_dir_all(dest).is_err() {
+                if std::fs::create_dir_all(&dest).is_err() {
                     continue;
                 }
-                // Publish only a complete regular file. Replacing a destination name
-                // atomically also avoids following a pre-existing destination symlink.
-                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dest) else {
+                // Publish only a complete regular file. Never replace another report.
+                let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dest) else {
                     continue;
                 };
                 let Ok(bytes) = std::io::copy(&mut file.take(budget + 1), &mut tmp) else {
@@ -350,7 +325,7 @@ impl Executor for Local {
                     std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
                 if bytes <= budget
                     && tmp.as_file().set_permissions(permissions).is_ok()
-                    && tmp.persist(&to).is_ok()
+                    && tmp.persist_noclobber(&to).is_ok()
                 {
                     total += bytes;
                     out.push(to);

@@ -242,10 +242,46 @@ impl Lane {
         fs::write(index.join(id), serde_json::to_vec(&dir)?)?;
         Ok(dir)
     }
-    pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
+    fn indexed(&self, id: &str) -> Result<Option<PathBuf>> {
         check_build_id(id)?;
-        let dir: PathBuf =
-            serde_json::from_slice(&fs::read(self.cfg.root.join("index").join(id))?)?;
+        let bytes = match fs::read(self.cfg.root.join("index").join(id)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let dir: PathBuf = serde_json::from_slice(&bytes)?;
+        ensure!(
+            dir.file_name() == Some(id.as_ref()),
+            "invalid run directory"
+        );
+        Ok(Some(dir))
+    }
+    pub fn saved_result(&self, r: &Value) -> Result<Option<crate::build::Summary>> {
+        if r["taking"] != true || r["status"] != "running" {
+            return Ok(None);
+        }
+        let id = field(r, "id")?;
+        let Some(dir) = self.indexed(id)? else {
+            return Ok(None);
+        };
+        let bytes = match fs::read(dir.join(crate::store::SUMMARY_FILE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let s: crate::build::Summary = serde_json::from_slice(&bytes)?;
+        ensure!(
+            s.id == id
+                && s.status.is_final()
+                && s.host == self.cfg.host
+                && s.repo == field(r, "repo")?
+                && s.head.as_deref() == r["head"].as_str()
+                && s.base_sha.as_deref() == r["base_sha"].as_str()
+                && s.recipe_rev == r["recipe_rev"].as_u64(),
+            "saved result does not match run"
+        );
+        Ok(Some(s))
+    }
+    pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
+        let dir = self.indexed(id)?.context("missing run directory")?;
         crate::log::saved_redacted(
             &dir,
             id,
@@ -263,7 +299,7 @@ impl Lane {
             Some(json!({"key":key,"user":{"kind":"run","run":id}})),
         )?;
         ensure!(
-            exit == Some(0) || matches!(v["code"].as_str(), Some("gone" | "not-owner" | "in-use")),
+            exit == Some(0) || matches!(v["code"].as_str(), Some("gone" | "not-owner")),
             "could not release task place"
         );
         Ok(())

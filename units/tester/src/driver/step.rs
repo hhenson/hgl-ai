@@ -112,6 +112,7 @@ impl StepContext<'_> {
             .expect("planned steps run here")
             .to_owned();
         Ok(StepSpec {
+            log_budget: crate::exec::launch::PIPED_LOG_BYTES,
             slice: Default::default(),
             limit_slice: self
                 .opts
@@ -173,13 +174,16 @@ impl StepContext<'_> {
                         {
                             break;
                         }
-                        let run = self.exec.run_step(self.ws, &spec, &logs, cancel);
+                        let mut repeat_spec = spec.clone();
+                        repeat_spec.log_budget =
+                            spec.log_budget.saturating_sub(first.summary.log_bytes);
+                        let run = self.exec.run_step(self.ws, &repeat_spec, &logs, cancel);
                         // Each repetition owns its reports. Preserve relative
                         // offsets into every earlier file, even on name reuse.
                         let mut attempt = st.clone();
                         attempt.artifacts = vec![];
                         let mut next =
-                            self.finish(step, &spec, attempt, cancel, &mut versions, run, n);
+                            self.finish(step, &repeat_spec, attempt, cancel, &mut versions, run, n);
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -261,6 +265,7 @@ impl StepContext<'_> {
             }
         };
         let mut retry_spec = spec.clone();
+        retry_spec.log_budget = spec.log_budget.saturating_sub(first.summary.log_bytes);
         retry_spec.time = spec.time.saturating_sub(started.elapsed());
         let run = if retry_spec.time.is_zero() {
             StepRun {

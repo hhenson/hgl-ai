@@ -13,6 +13,42 @@ use std::{
 };
 type Bus = Arc<dyn Hub>;
 const PREFIX: &str = "doc.tester.run.";
+// Reserve room for the event envelope, the verdict word and publication flags.
+// The run includes the original ask and about, which publication strips.
+const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+
+fn fit_result(run: &mut Value) -> Result<()> {
+    if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
+        return Ok(());
+    }
+    // Preserve every suite's identity and outcome even for verbose recipes.
+    if let Some(rows) = run["steps"].as_array_mut() {
+        for row in rows {
+            if let Some(row) = row.as_object_mut() {
+                row.retain(|k, _| matches!(k.as_str(), "name" | "status" | "flaky"));
+            }
+        }
+    }
+    if serde_json::to_vec(run)?.len() > RUN_LIMIT {
+        // A partial list cannot substantiate a verdict. Keep the evidence
+        // local and report why the result could not be delivered.
+        run["steps"] = json!([]);
+        run["status"] = "not-run".into();
+        run["reason"] = "test result exceeds the hub message limit".into();
+        if let Some(tests) = run["tests"].as_object_mut() {
+            tests.remove("failures");
+        }
+        for field in ["errors", "warnings", "reused"] {
+            run.as_object_mut().unwrap().remove(field);
+        }
+    }
+    ensure!(
+        serde_json::to_vec(run)?.len() <= RUN_LIMIT,
+        "oversized run metadata"
+    );
+    Ok(())
+}
+
 fn key(id: &str) -> String {
     format!("{PREFIX}{id}")
 }
@@ -207,7 +243,7 @@ impl Worker {
                 && let Err(e) = self.recover(h.as_ref(), id).await
             {
                 tracing::warn!(%id,%e,"run needs recovery");
-                self.retry(h.clone(), id.into());
+                self.retry(h.clone(), id.into(), None);
             }
             if r["replacement"].is_object()
                 && let Err(e) = self.submit(h.clone(), r["replacement"].clone()).await
@@ -227,8 +263,11 @@ impl Worker {
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let r = get(h, id).await?.value;
         if pending(&r) {
-            self.finish(h, id, Err(anyhow::anyhow!("tester restarted")))
-                .await
+            let lane = self.lane.clone();
+            let result = tokio::task::spawn_blocking(move || lane.saved_result(&r))
+                .await??
+                .context("tester restarted");
+            self.finish(h, id, &result).await
         } else {
             self.complete(h, &r).await
         }
@@ -236,7 +275,7 @@ impl Worker {
 
     // One failed delivery must not hold a slot or block other runs. Retry
     // from the durable flags, using the hub clock even in the scripted tier.
-    fn retry(&self, h: Bus, id: String) {
+    fn retry(&self, h: Bus, id: String, result: Option<Result<Summary>>) {
         let worker = self.clone();
         let mut stop = self.stop.subscribe();
         let mut delay = chrono::Duration::seconds(1);
@@ -249,7 +288,11 @@ impl Worker {
                     _=stop.wait_for(|s|*s)=>return,
                     _=clock.until(next)=>{}
                 }
-                match worker.recover(h.as_ref(), &id).await {
+                let attempt = match &result {
+                    Some(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                    None => worker.recover(h.as_ref(), &id).await,
+                };
+                match attempt {
                     Ok(()) => return,
                     Err(e) => tracing::warn!(%id,%e,"still recovering run"),
                 }
@@ -279,6 +322,10 @@ impl Worker {
         let _lock = self.intake.lock().await;
         let id = field(&r, "id")?;
         crate::build::check_build_id(id)?;
+        ensure!(
+            serde_json::to_vec(&r)?.len() <= RUN_LIMIT - (64 << 10),
+            "test request leaves no space for results"
+        );
         let mut reply = Reply {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
@@ -314,10 +361,7 @@ impl Worker {
         tokio::spawn(async move {
             if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
                 tracing::warn!(%id,%e,"test run needs recovery");
-                if let Err(e) = worker.finish(h.as_ref(), &id, Err(e)).await {
-                    tracing::error!(%id,%e,"publication needs recovery");
-                    worker.retry(h.clone(), id.clone());
-                }
+                worker.finish_job(h, &id, Err(e)).await;
             }
             worker.active.lock().unwrap().remove(&id);
             tx.send_replace(true);
@@ -374,7 +418,8 @@ impl Worker {
             {
                 let own: Summary = serde_json::from_value(d.value)?;
                 let answer = crate::admit::answer(own, &leader, how, h.clock().now());
-                return self.finish(h.as_ref(), id, Ok(answer)).await;
+                self.finish_job(h, id, Ok(answer)).await;
+                return Ok(());
             }
         }
         let r = &d.value;
@@ -409,7 +454,19 @@ impl Worker {
             self.execute(h.clone(), r, job, cancel.clone()).await
         }
         .await;
-        self.finish(h.as_ref(), id, result).await
+        self.finish_job(h, id, result).await;
+        Ok(())
+    }
+
+    // A failed write or release is not a new test outcome. Retry the same
+    // result until the final record has committed and publication succeeds.
+    async fn finish_job(&self, h: Bus, id: &str, result: Result<Summary>) {
+        if self.finish(h.as_ref(), id, &result).await.is_err()
+            && let Err(e) = self.finish(h.as_ref(), id, &result).await
+        {
+            tracing::warn!(%id,%e,"publication needs recovery");
+            self.retry(h, id.into(), Some(result));
+        }
     }
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
         if let Some(t) = task(r) {
@@ -420,7 +477,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn finish(&self, h: &dyn Hub, id: &str, result: Result<Summary>) -> Result<()> {
+    async fn finish(&self, h: &dyn Hub, id: &str, result: &Result<Summary>) -> Result<()> {
         let d = get(h, id).await?;
         let mut r = d.value;
         if !pending(&r) {
@@ -432,17 +489,18 @@ impl Worker {
             .unwrap()
             .get(id)
             .is_some_and(|(c, _)| c.is_cancelled());
+        let ended = anyhow::anyhow!("ended");
         let result = if cancelled {
-            if let Ok(summary) = &result {
+            if let Ok(summary) = result {
                 r["tests"] = json!(crate::summary::bounded(summary).tests);
             }
-            Err(anyhow::anyhow!("ended"))
+            Err(&ended)
         } else {
-            result
+            result.as_ref()
         };
         match result {
             Ok(s) => {
-                let bounded = crate::summary::bounded(&s);
+                let bounded = crate::summary::bounded(s);
                 let mut summary = serde_json::to_value(&bounded)?;
                 summary["tests"] = json!(bounded.tests);
                 for k in [
@@ -490,6 +548,7 @@ impl Worker {
             }
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();
+        fit_result(&mut r)?;
         h.doc_update(&d.name, r.clone(), d.revision).await?;
         self.complete(h, &r).await
     }
@@ -540,7 +599,7 @@ impl Worker {
             "only the owner can end a run"
         );
         if pending(&d.value) {
-            self.finish(h, id, Err(anyhow::anyhow!("ended"))).await?;
+            self.finish(h, id, &Err(anyhow::anyhow!("ended"))).await?;
             return get(h, id).await;
         }
         Ok(d)
@@ -562,6 +621,11 @@ impl Worker {
                 );
                 leader.value["replaced"] = json!({"by":id,"override":m.env.id});
                 leader.value["replacement"] = r.clone();
+                ensure!(
+                    serde_json::to_vec(&leader.value)?.len()
+                        <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
+                    "replacement exceeds hub document limit"
+                );
                 h.doc_update(&leader.name, leader.value, leader.revision)
                     .await?;
             } else {
@@ -732,6 +796,105 @@ mod tests {
     use super::*;
     use crate::examples::Examples;
     use hgl_ai_kit::testing::player::{Player, UnitToml};
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_outcome_write_retains_the_result_in_memory_and_across_restart() {
+        use hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES;
+        let examples = Examples::new();
+        let manifest = UnitToml::load(&examples.manifest()).unwrap();
+        for restart in [false, true] {
+            let mut p = Player::new(&examples.roots()).unwrap();
+            let hub = p.connect("tester");
+            let ready = p
+                .contracts
+                .examples("doc.tester.run.v1")
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|e| e.file.ends_with("ready-from-built.json"))
+                .unwrap()
+                .value;
+            let id = field(&ready, "id").unwrap();
+            let mut run = plan::repeat(hub.as_ref(), id, &ready);
+            run["status"] = "running".into();
+            run["recipe_rev"] = ready["recipe_rev"].clone();
+            run["taking"] = true.into();
+            let dir = tempfile::tempdir().unwrap();
+            let worker = || {
+                let cfg = serde_json::from_value(
+                    json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
+                )
+                .unwrap();
+                Worker::new(Lane::new(cfg).unwrap())
+            };
+            let w = worker();
+            let logs = w.lane.take(&run).unwrap();
+            let mut summary: Summary = serde_json::from_value(ready.clone()).unwrap();
+            if restart {
+                summary.status = BuildStatus::Fail;
+                summary.steps[0].status = StepStatus::Fail;
+            }
+            summary.steps[0].artifacts = (1..=1000)
+                .flat_map(|n| {
+                    (0..39).map(move |i| format!("artifacts/unit/{n}/0/suite-report-{i}.xml"))
+                })
+                .collect();
+            assert!(serde_json::to_vec(&summary).unwrap().len() > MAX_MESSAGE_BYTES);
+            crate::store::write_final(&logs, &summary).unwrap();
+            hub.doc_create(&key(id), run).await.unwrap();
+            p.hub.cut(&key(id), 0);
+            if restart {
+                assert!(w.finish(hub.as_ref(), id, &Ok(summary)).await.is_err());
+                assert_eq!(
+                    get(hub.as_ref(), id).await.unwrap().value["status"],
+                    "running"
+                );
+                drop(w);
+                worker().start(hub.clone()).await.unwrap();
+            } else {
+                w.finish_job(hub.clone(), id, Ok(summary)).await;
+            }
+            let expected = if restart { "fail" } else { "pass" };
+            let record = get(hub.as_ref(), id).await.unwrap().value;
+            assert_eq!(record["status"], expected);
+            assert_eq!(record["published"], true);
+            assert!(serde_json::to_vec(&record).unwrap().len() < MAX_MESSAGE_BYTES);
+            assert_eq!(
+                crate::store::read_status(&logs).unwrap().steps[0]
+                    .artifacts
+                    .len(),
+                39_000
+            );
+            let mut sent = Vec::new();
+            for event in p.hub.stored() {
+                assert!(event.bytes.len() <= MAX_MESSAGE_BYTES);
+                let m = event.decode().unwrap();
+                if m.env.kind != "evt.tester.run" {
+                    assert_eq!(m.body["status"], expected);
+                    sent.push(m.env.kind);
+                }
+            }
+            assert_eq!(sent, ["evt.tester.verdict", "note.test"]);
+            let errors = p.check_published(&manifest);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn encoded_size_limit_keeps_all_suite_outcomes() {
+        let rows = (0..4000)
+            .map(|i| json!({"name":format!("suite-{i}"),"status":"fail","reason":"x".repeat(300)}))
+            .collect::<Vec<_>>();
+        let mut run = json!({"steps":rows,"status":"fail"});
+        assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
+        fit_result(&mut run).unwrap();
+        assert!(serde_json::to_vec(&run).unwrap().len() <= RUN_LIMIT);
+        assert_eq!(run["steps"].as_array().unwrap().len(), 4000);
+        assert_eq!(
+            run["steps"][3999],
+            json!({"name":"suite-3999","status":"fail"})
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn takeover_keeps_tree_claim_and_queued_work_until_cap_is_proven() {

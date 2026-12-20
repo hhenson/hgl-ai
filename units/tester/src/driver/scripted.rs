@@ -129,6 +129,37 @@ impl Build {
 }
 
 #[test]
+fn repeated_logs_share_one_suite_budget_and_contiguous_offsets() {
+    let mut build = Build::from_recipe(
+        Recipe::parse("repo='fixture'\n[[step]]\nname='suite'\nrun='suite'\nparser='cargo'")
+            .unwrap(),
+    );
+    build.opts.times = 3;
+    let writes = [
+        b"test a ... ok\n".as_slice(),
+        b"test b ... FAILED\n",
+        b"test c ... ok\n",
+    ];
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let exec = Script(|spec: &StepSpec, log: &Path, _: &Cancel| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let used = writes[..n].iter().map(|w| w.len() as u64).sum::<u64>();
+        assert_eq!(spec.log_budget, crate::exec::launch::PIPED_LOG_BYTES - used);
+        std::fs::write(log, writes[n]).unwrap();
+        pass()
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    let joined = std::fs::read(build.opts.log_dir.join("suite.log")).unwrap();
+    assert_eq!(joined, writes.concat());
+    assert_eq!(s.steps[0].log_bytes, joined.len() as u64);
+    let failure = &s.tests.failures[0];
+    assert_eq!(
+        &joined[failure.start as usize..failure.end as usize].trim_ascii(),
+        &writes[1].trim_ascii()
+    );
+}
+
+#[test]
 fn unpinned_progress_carries_the_invocation_timeout() {
     let mut build = Build::new(&[("test", &[])]);
     build.recipe.steps[0].time = Some("2h".into());

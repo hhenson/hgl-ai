@@ -1,3 +1,4 @@
+pub mod packed;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,7 +55,7 @@ impl Method {
 const GRACE: Duration = Duration::from_secs(5);
 
 /// The most bytes of a piped child's output kept in its log.
-const PIPED_LOG_BYTES: u64 = 64 << 20;
+pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
 
 /// Starts a lane's children; see the module documentation.
 #[derive(Clone, Default)]
@@ -70,6 +71,8 @@ struct Recorder {
 
 /// One command about to start, recorded or not.
 pub struct Launch {
+    pub(super) log_budget: u64,
+    pub(super) packed: bool,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
@@ -145,6 +148,8 @@ impl Launcher {
             None
         };
         Ok(Launch {
+            log_budget: PIPED_LOG_BYTES,
+            packed: false,
             fenced: self.fenced.clone(),
             recorded,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
@@ -172,11 +177,12 @@ impl Launcher {
                 continue;
             };
             match &record.container {
-                Container::Cap { pid, leader } => {
+                Container::Gate | Container::Cap { .. } => {
                     let path = r.records.dir().join(format!("{}.cap", record.nonce));
                     let proven = (|| -> io::Result<bool> {
                         let file = std::fs::File::open(path)?;
-                        if let Ok(process) = crate::procs::Process::open(*pid)
+                        if let Container::Cap { pid, leader } = &record.container
+                            && let Ok(process) = crate::procs::Process::open(*pid)
                             && process.start_token().ok() == Some(*leader)
                             && process.signal(libc::SIGTERM).is_ok()
                         {
@@ -184,6 +190,14 @@ impl Launcher {
                         }
                         // stderr holds this flock from before exec until cap exits.
                         file.lock()?;
+                        if record.container == Container::Gate
+                            && file.metadata()?.len() == NO_START.len() as u64
+                        {
+                            use std::io::Read;
+                            let mut bytes = [0; NO_START.len()];
+                            (&file).read_exact(&mut bytes)?;
+                            return Ok(bytes == *NO_START);
+                        }
                         Ok(matches!(
                             cap_output(file, Box::new(io::sink()))?,
                             CapReply::Result(_)
@@ -319,6 +333,7 @@ impl Launch {
             }
         };
         let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let budget = self.log_budget;
         let copier = {
             let finish = finish.clone();
             std::thread::spawn(move || {
@@ -327,14 +342,13 @@ impl Launch {
                 loop {
                     // Once the child has ended, a descendant flooding the pipe cannot
                     // keep the copier alive after the log's byte cap is reached.
-                    if finish.load(std::sync::atomic::Ordering::Acquire) && kept >= PIPED_LOG_BYTES
-                    {
+                    if finish.load(std::sync::atomic::Ordering::Acquire) && kept >= budget {
                         break;
                     }
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
+                            let room = budget.saturating_sub(kept) as usize;
                             if room > 0 {
                                 let _ = file.write_all(&buf[..n.min(room)]);
                                 kept += n.min(room) as u64;
@@ -405,34 +419,43 @@ impl Launch {
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
-        // Only cap writes its result stream. Redirect in a trusted shell
-        // before exec, so even a detached child cannot inherit this pipe.
-        command.args(["--", "/bin/sh", "-c"]);
-        if let Some(path) = &self.diagnostics {
+        if self.packed {
+            // Grant the tester executable itself. Recipe variables are data
+            // until the helper spawns the actual packed program.
             command
-                .arg(r#"file=$1; shift; exec "$@" 2>"$file""#)
-                .arg("capture")
-                .arg(path);
+                .arg("--")
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
         } else {
-            command.arg(r#"exec "$@" 2>&1"#).arg("step");
-        }
-        let tagged = self.tag(cmd);
-        let cmd = &tagged;
-        // Environment from a checkout only reaches the child, never cap's loader.
-        command.arg("/usr/bin/env");
-        for (k, v) in cmd.get_envs().filter(|(_, v)| v.is_none()) {
-            let _ = v;
-            command.arg("-u").arg(k);
-        }
-        for (k, v) in cmd.get_envs() {
-            if let Some(v) = v {
-                let mut pair = k.to_owned();
-                pair.push("=");
-                pair.push(v);
-                command.arg(pair);
+            // Redirect diagnostics in a trusted shell
+            // before exec, so even a detached child cannot inherit this pipe.
+            command.args(["--", "/bin/sh", "-c"]);
+            if let Some(path) = &self.diagnostics {
+                command
+                    .arg(r#"file=$1; shift; exec "$@" 2>"$file""#)
+                    .arg("capture")
+                    .arg(path);
+            } else {
+                command.arg(r#"exec "$@" 2>&1"#).arg("step");
             }
+            let tagged = self.tag(cmd);
+            let cmd = &tagged;
+            // Environment from a checkout only reaches the child, never cap's loader.
+            command.arg("/usr/bin/env");
+            for (k, v) in cmd.get_envs().filter(|(_, v)| v.is_none()) {
+                let _ = v;
+                command.arg("-u").arg(k);
+            }
+            for (k, v) in cmd.get_envs() {
+                if let Some(v) = v {
+                    let mut pair = k.to_owned();
+                    pair.push("=");
+                    pair.push(v);
+                    command.arg(pair);
+                }
+            }
+            command.arg(cmd.get_program()).args(cmd.get_args());
         }
-        command.arg(cmd.get_program()).args(cmd.get_args());
         if let Some(dir) = cmd.get_current_dir() {
             command.current_dir(dir);
         }
@@ -479,16 +502,29 @@ impl Launch {
             };
             drop(gated);
             let permit = (|| -> io::Result<()> {
-                if let Some((held, _)) = &mut self.recorded {
-                    held.set_container(Container::Cap {
+                let cap = if let Some((held, _)) = &mut self.recorded {
+                    let leader = leader_token(child.id())?;
+                    held.set_container(Container::Gate)?;
+                    Some(Container::Cap {
                         pid: child.id(),
-                        leader: leader_token(child.id())?,
-                    })?;
-                }
+                        leader,
+                    })
+                } else {
+                    None
+                };
                 if let Some(registration) = &self.registration {
                     registration.started(self.nonce().map(str::to_owned));
                 }
-                child.stdin.take().unwrap().write_all(b"go\n")
+                child.stdin.take().unwrap().write_all(b"go\n")?;
+                // Before the write, takeover must let the gate observe EOF.
+                // After it, a lost record update still leaves Gate waiting
+                // for the private cap result. Never abandon a permitted child.
+                if let (Some((held, _)), Some(cap)) = (&mut self.recorded, cap)
+                    && let Err(e) = held.set_container(cap)
+                {
+                    tracing::warn!(%e, "retaining gate record until cap exits");
+                }
+                Ok(())
             })();
             if let Err(e) = permit {
                 *pid.lock().unwrap() = None;
@@ -508,8 +544,16 @@ impl Launch {
             let mut evidence = evidence;
             evidence.rewind()?;
             let reply = cap_output(evidence, stderr)?;
+            let missing_launch = self.packed
+                && matches!(&reply, CapReply::Result(out)
+                if !out.stopped && !out.memory_limit && !out.time_limit && out.packed_exit != Some(out.command_status));
             let complete = matches!(reply, CapReply::Result(_)) || matches!(status, 2 | 126 | 127);
             apply_reply(&mut r, status, reply)?;
+            if missing_launch {
+                r.launched = None;
+                r.exit = None;
+                r.error = Some("packed command could not start or report its exit".into());
+            }
             if complete && let Some((held, _)) = self.recorded.take() {
                 held.remove()?;
             }
@@ -530,7 +574,7 @@ impl Launch {
             return;
         };
         let record = held.record();
-        if matches!(record.container, Container::Cap { .. }) {
+        if matches!(record.container, Container::Cap { .. } | Container::Gate) {
             self.fenced
                 .store(true, std::sync::atomic::Ordering::Release);
             return;
@@ -584,6 +628,8 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
+    #[serde(skip)]
+    packed_exit: Option<i32>,
     started: Option<bool>,
     method: Option<String>,
     local_oom: Option<bool>,
@@ -646,7 +692,8 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
     use std::io::Write;
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
-    let mut result = None;
+    let mut result: Option<Outcome> = None;
+    let mut packed_exit = None;
     let mut invalid = false;
     let mut diagnostic = None;
     let mut long_line = false;
@@ -660,11 +707,16 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
                 invalid = true;
             }
             if b == b'\n' {
-                if !long_line
+                if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
+                    packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
+                } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"
                 {
                     result = serde_json::from_value(value).ok();
+                    if let Some(out) = &mut result {
+                        out.packed_exit = packed_exit;
+                    }
                     invalid |= result.is_none();
                 } else {
                     if !line.is_empty() {
@@ -714,10 +766,11 @@ fn leader_token(pid: u32) -> io::Result<u64> {
     }
 }
 
+const NO_START: &[u8; 21] = b"tester-gate:no-start\n";
+
 /// What a session's leader runs first: it waits for its owner's word on stdin, then
 /// becomes the command; on end of file (the owner gone) it runs nothing.
-const GATE: &str =
-    r#"IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; exec "$@" </dev/null"#;
+const GATE: &str = r#"if ! IFS= read -r go || [ "$go" != go ]; then echo tester-gate:no-start >&2; exit 125; fi; exec "$@" </dev/null"#;
 
 /// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
 fn gate(cmd: &Command) -> Command {
@@ -757,6 +810,29 @@ fn children_cpu() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn gate_proves_owner_loss_before_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+        let (mut held, _) = launch.recorded.take().unwrap();
+        let proof = std::fs::File::create_new(held.evidence()).unwrap();
+        proof.lock().unwrap();
+        let mut child = gate(&Command::new("/bin/false"))
+            .stdin(Stdio::piped())
+            .stderr(proof)
+            .spawn()
+            .unwrap();
+        held.set_container(Container::Gate).unwrap();
+        drop(held);
+        drop(child.stdin.take());
+        let survey = launcher.take_over().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(125));
+        assert_eq!(survey.proven, 1, "{survey:?}");
+        assert!(!launcher.fenced());
+    }
 
     #[test]
     fn unproven_takeover_keeps_the_record_and_blocks_new_launches() {
@@ -847,24 +923,91 @@ mod tests {
 
     #[cfg(feature = "integration")]
     #[test]
+    fn packed_entry_points_distinguish_spawn_errors_after_unpack_from_child_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        std::fs::create_dir_all(root.join("units/demo/tests")).unwrap();
+        std::fs::create_dir(root.join("artifacts")).unwrap();
+        for (name, text) in [
+            ("broken", "#!/no/such/interpreter\n"),
+            ("exit", "#!/bin/sh\nexit \"$1\"\n"),
+        ] {
+            let path = root.join("units/demo/tests").join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let run = |script: &str| {
+            let cmd = packed::command(root, script, &Default::default()).unwrap();
+            let mut launch = launcher.start("step", &[root]).unwrap();
+            launch.packed = true;
+            launch.run_piped(
+                &cmd,
+                CapSpec::new(1 << 30),
+                &root.join("log"),
+                &Cancel::default(),
+            )
+        };
+        for code in [125, 126, 127] {
+            let result = run(&format!("units/demo/tests/exit {code}"));
+            assert_eq!(result.exit, Some(code), "{result:?}");
+            assert!(result.launched.is_some());
+        }
+        let broken = run("units/demo/tests/broken");
+        assert!(
+            broken.launched.is_none() && broken.error.is_some(),
+            "{broken:?}"
+        );
+        assert!(
+            Command::new("/usr/bin/tar")
+                .current_dir(root)
+                .args(["-cf", "artifacts/tests.tar", "units"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::rename(root.join("units"), root.join("original")).unwrap();
+        let result =
+            run("tar -xf artifacts/tests.tar && cd units/demo && tests/exit 0 && tests/broken");
+        assert!(root.join("units/demo/tests/broken").is_file());
+        assert!(
+            result.launched.is_none() && result.exit.is_none() && result.error.is_some(),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
     fn test_output_is_a_bounded_pipe_even_for_stderr() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args([
-            "-c",
-            r#"test -p /dev/fd/1 && test -p /dev/fd/2 || exit 12
-            dd if=/dev/zero bs=1048576 count=65 >&2"#,
-        ]);
-        let run = launcher.start("step", &[dir.path()]).unwrap().run_piped(
-            &cmd,
-            CapSpec::new(1 << 30),
-            &log,
-            &Cancel::default(),
-        );
-        assert_eq!(run.exit, Some(0), "{run:?}");
-        assert_eq!(log.metadata().unwrap().len(), PIPED_LOG_BYTES);
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.path().join("verbose");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+test -p /dev/fd/1 && test -p /dev/fd/2 || exit 12
+dd if=/dev/zero bs=1048576 count="$1" >&2
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (remaining, count) in [(PIPED_LOG_BYTES, 65), (12345, 1), (0, 1)] {
+            let mut launch = launcher.start("step", &[dir.path()]).unwrap();
+            launch.packed = true;
+            launch.log_budget = remaining;
+            let cmd = packed::command(
+                dir.path(),
+                &format!("./verbose {count}"),
+                &Default::default(),
+            )
+            .unwrap();
+            let run = launch.run_piped(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+            assert_eq!(run.exit, Some(0), "{run:?}");
+            assert_eq!(log.metadata().unwrap().len(), remaining);
+        }
     }
 
     #[test]
