@@ -1569,6 +1569,94 @@ async fn role_asks_recover_on_either_side_of_publication() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
+    let mut h = H::new(json!([])).await;
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
+        "sender":"bridge.first","turn":"20261219T120000Z-first-desk-1",
+        "about":{"repo":"demo","issue":12,"ask":"pending"},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    let ask = json!({"id":"pending","kind":"debug","event_id":"pending",
+        "task":{"repo":"demo","issue":12}});
+    let holder = h.p.connect(&h.p.identity("bridge"));
+    holder
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+        "serving":PLAYED_HOST,"asks":[ask],"events":[event]}),
+        )
+        .await
+        .unwrap();
+
+    // The middle host retires the seat while its original sender is down.
+    h.change(json!({})).await;
+    let mut middle = h.start().await;
+    let mailbox = "doc.bridge.replay.first";
+    h.p.hub
+        .until(|hub| hub.writes().iter().any(|w| w.name == mailbox))
+        .await;
+    let lease = holder.doc_get(SEAT).await.unwrap().unwrap().revision;
+    h.p.clock.advance(chrono::Duration::minutes(1));
+    h.check_loop(&mut middle).await;
+
+    // Retry after a failed exchange, now with a successor in the rules.
+    let mut config = rules(json!([]));
+    config["accounts"]["login"]["host"] = json!("third");
+    h.change(config).await;
+    h.check_loop(&mut middle).await;
+    h.p.clock.advance(chrono::Duration::seconds(30));
+    h.p.hub
+        .until(|hub| hub.writes().iter().filter(|w| w.name == mailbox).count() >= 2)
+        .await;
+    assert_eq!(holder.doc_get(SEAT).await.unwrap().unwrap().revision, lease);
+    h.p.clock.advance(chrono::Duration::minutes(1));
+
+    let start = |host: &str| {
+        let mut opts = h.opts.clone();
+        opts.host = host.into();
+        opts.data_dir.push(host);
+        Bridge::start(
+            h.p.connect(&format!("bridge.{host}")),
+            opts,
+            h.p.clock.now(),
+        )
+    };
+    let third = start("third").await.unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes().iter().any(|w| {
+                w.name == mailbox
+                    && w.value
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .any(|entry| entry["request"]["owner"] == "third")
+            })
+        })
+        .await;
+    assert_eq!(h.record().await["serving"], "third");
+    assert_eq!(h.record().await["events"], json!([event]));
+    let work = h.send("after-move").await;
+    h.ack(&work).await;
+    let first = start("first").await.unwrap();
+    h.p.hub
+        .until(|hub| {
+            hub.writes().iter().any(|w| {
+                w.name == SEAT && w.value["serving"] == "third" && w.value.get("events").is_none()
+            })
+        })
+        .await;
+    assert_eq!(h.record().await["asks"], json!([ask]));
+    let events = h.events("evt.roles.asked");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.id, "pending");
+    assert_eq!(events[0].env.sender, "bridge.first");
+    first.stop().await.unwrap();
+    middle.stop().await.unwrap();
+    third.stop().await.unwrap();
+    h.check();
+}
+
 async fn retire_with_a_pending_withdrawal(restart: bool) {
     let mut h = H::new(json!([])).await;
     let other = json!({"kind":"question","id":"q-fedcba98"});

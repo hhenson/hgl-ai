@@ -43,6 +43,25 @@ impl Bridge {
                 revision: Some(old.revision),
                 value: Value::Null,
             };
+            // Rewriting an unchanged outbox renews the lease even when
+            // its sender is offline. A retry with only events left can
+            // use this revision directly. Replay and release are guarded.
+            let only_events = old.value.get("turn").is_none()
+                && !old.value["turns"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|end| end["published"] == false)
+                && old.value["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty());
+            if only_events {
+                self.bus.check("doc.bridge.seat.v2", &old.value)?;
+                doc.value = old.value;
+                self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
+                    .await?;
+                continue;
+            }
             if !doc.claim(&self.bus, old.value).await? {
                 self.state.retiring_docs.push(key);
                 continue;
@@ -62,8 +81,8 @@ impl Bridge {
     }
 
     // A retired seat has no inbox and may never have another holder.
-    // Keep the lease and lock through replay without making other seats
-    // wait for a remote sender. Failed attempts are reclaimed on a beat.
+    // Keep the lock through replay without making other seats wait for
+    // a remote sender. A successor can take over when the lease expires.
     pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
         let mut doc = record.lock().await;
         let events = events::pending(&doc.value)?;

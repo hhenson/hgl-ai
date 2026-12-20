@@ -280,8 +280,12 @@ impl Event {
                     serde_json::from_value::<Self>(row.clone())? == *self,
                     "event changed"
                 );
-                row["publishing"] = json!(true);
-                doc.save(bus, next).await?;
+                // Reuse durable authorization. A retry must not refresh
+                // a retired seat's lease just to repeat the same mark.
+                if row["publishing"] != true {
+                    row["publishing"] = json!(true);
+                    doc.save(bus, next).await?;
+                }
             }
             self.contact(bus, seat, false).await?;
             ensure!(self.visible(bus, seat).await?, "unconfirmed publication");
