@@ -262,6 +262,19 @@ async fn of_two_review_policy_sets_at_one_revision_one_wins() {
         "{}",
         err(&o)
     );
+    // A pinned writer with the same text and another reason did not write revision 4:
+    // it is refused by revision, and nothing moves.
+    let o = set(&hub, &files[0], "pinned", &["--if-revision", "3"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3), "{}", err(&o));
+    assert!(
+        err(&o).contains("review.policy revision 4 is archived by another set"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(current(&bus).await.unwrap().revision, 3);
+    assert_eq!(decisions(&bus, 4).await, 0);
     let o = set(&hub, &files[0], "resume", &[]).output().unwrap();
     assert_eq!(ok(&o).trim(), "finished revision 4");
     assert_eq!(current(&bus).await.unwrap(), next);
@@ -305,4 +318,26 @@ async fn of_two_review_policy_sets_at_one_revision_one_wins() {
     let o = set(&hub, &one, "on a bad base", &[]).output().unwrap();
     assert_eq!(o.status.code(), Some(3));
     assert!(err(&o).contains("differs from its archive"), "{}", err(&o));
+
+    // A history key holding another revision's document is unreadable to every read.
+    bus.review_policy_cas(&revision_key(6), &next.to_json(), 0, identity)
+        .await
+        .unwrap();
+    let o = hub.run(&["review", "policy", "show", "--revision", "6"]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(
+        err(&o).contains("review.policy.r6 holds revision 4, not 6"),
+        "{}",
+        err(&o)
+    );
+    let log = ok(&hub.run(&["review", "policy", "log"]));
+    assert!(
+        log.starts_with("r6 unreadable: review.policy.r6 holds revision 4, not 6"),
+        "{log}"
+    );
+    let o = hub.run(&[
+        "review", "policy", "revert", "6", "--reason", "back", "--author", "owner",
+    ]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(err(&o).contains("holds revision 4, not 6"), "{}", err(&o));
 }

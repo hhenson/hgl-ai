@@ -686,3 +686,93 @@ fn the_judge_source_names_no_family_model_or_runtime() {
         );
     }
 }
+
+/// r18 P1-1: `family_not_in = ["contributors"]` needs the contributors fact itself.
+#[test]
+fn a_family_exclusion_on_contributors_needs_the_contributors_fact() {
+    let text = "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"s\"\n\
+                proof = [\"bridge\"]\nmain = \"any\"\nfamily_not_in = [\"contributors\"]\n";
+    let unseated = Change {
+        contributors: Fact::Unknown("no bound ledger seats".into()),
+        ..gpt_change()
+    };
+    assert_eq!(
+        line(text, 1, &unseated, &[neon(5, "r7")]),
+        "missing (policy r1, rule r, path p: s missing; \
+         r7 seq 5: contributors not known (no bound ledger seats))"
+    );
+    let unauthored = Change {
+        authors: Fact::Unknown("ledger unread".into()),
+        ..gpt_change()
+    };
+    assert_eq!(
+        line(text, 1, &unauthored, &[neon(5, "r7")]),
+        "missing (policy r1, rule r, path p: s missing; r7 seq 5: authors not known (ledger unread))"
+    );
+    assert!(judge(Ok(&doc(text, 1)), &gpt_change(), &[neon(5, "r7")]).holds());
+    let gpt = rc(5, "r3", "gpt", "gpt-6.2-sol", Proof::Bridge);
+    assert!(line(text, 1, &gpt_change(), &[gpt]).contains("family gpt is among contributors"));
+}
+
+/// r18 P2-2: copies of one original take one stage.
+#[test]
+fn copies_of_one_original_take_one_stage() {
+    let text = "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"two\"\n\
+                [[rule.path.stage]]\nid = \"a\"\nproof = [\"bridge\"]\nmain = \"any\"\n\
+                [[rule.path.stage]]\nid = \"b\"\nproof = [\"bridge\"]\nmain = \"any\"\n";
+    let copy = neon(5, "r7");
+    assert_eq!(
+        line(text, 1, &gpt_change(), &[copy.clone(), copy.clone()]),
+        "missing (policy r1, rule r, path two: b missing; no receipt left)"
+    );
+    let j = judge(
+        Ok(&doc(text, 1)),
+        &gpt_change(),
+        &[copy.clone(), copy, neon(6, "r8"), neon(7, "r9")],
+    );
+    let Outcome::Holds { stages, .. } = &j.outcome else {
+        panic!("{j}");
+    };
+    assert_eq!(stages.iter().map(|t| t.seq).collect::<Vec<_>>(), [7, 6]);
+}
+
+/// r18 P2-8: a stage that only one receipt can take is not starved by earlier stages
+/// (pruned, not 151,200 dead ends), and a search cut short is not a proven miss.
+#[test]
+fn search_prunes_starved_stages_and_names_a_cut_search() {
+    let mut text = String::from("[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"eight\"\n");
+    for i in 1..=7 {
+        text.push_str(&format!(
+            "[[rule.path.stage]]\nid = \"s{i}\"\nproof = [\"bridge\"]\nmain = \"any\"\n"
+        ));
+    }
+    text.push_str(
+        "[[rule.path.stage]]\nid = \"s8\"\nreviewer = { seat = [\"newest\"] }\nproof = [\"bridge\"]\nmain = \"any\"\n",
+    );
+    let mut receipts: Vec<Receipt> = (1..=10).map(|n| neon(n, &format!("r{n}"))).collect();
+    receipts.push(neon(11, "newest"));
+    // Seven unrestricted stages and the newest receipt kept for the eighth: each stage
+    // tries the newest, is pruned at once, and takes the next (15 tries, not 151,200).
+    let j = judge_with(Ok(&doc(&text, 1)), &gpt_change(), &receipts, 15);
+    let Outcome::Holds { stages, .. } = &j.outcome else {
+        panic!("{j}");
+    };
+    assert_eq!(stages[7].seat, "newest");
+    assert_eq!(stages[0].seq, 10);
+    // Without the newest receipt the eighth stage is a proven miss, named.
+    let j = line(&text, 1, &gpt_change(), &receipts[..10]);
+    assert!(
+        j.starts_with("missing (policy r1, rule r, path eight: s8 missing;"),
+        "{j}"
+    );
+    // A satisfiable path whose search is cut short is not reported as a missing stage.
+    let order = [neon(10, "r1"), neon(30, "r2"), carbon(20, "r9")];
+    let full = judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order);
+    assert!(full.holds(), "{full}");
+    let cut = judge_with(Ok(&doc(DEC19, 1)), &gpt_change(), &order, 1);
+    assert_eq!(
+        cut.to_string(),
+        "missing (policy r1, rule gpt-only, path first-then-carbon: search limit of 1 \
+         assignments reached before every choice was tried)"
+    );
+}

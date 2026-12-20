@@ -107,6 +107,18 @@ impl PolicyDoc {
         Ok(d)
     }
 
+    /// Parse a value stored at `key`: a history key's document must carry the revision
+    /// the key names (an `r2` holding a revision 3 envelope is unreadable).
+    pub fn parse_at(value: &str, key: &str) -> Result<Self, String> {
+        let d = Self::parse(value)?;
+        if let Some(n) = key_revision(key)
+            && d.revision != n
+        {
+            return Err(format!("{key} holds revision {}, not {n}", d.revision));
+        }
+        Ok(d)
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("a review policy serializes")
     }
@@ -124,7 +136,7 @@ pub fn served(
     let Some(kept) = archive(&key) else {
         return Err(format!("{KEY} revision {} has no archive", doc.revision));
     };
-    if PolicyDoc::parse(&kept)? != doc {
+    if PolicyDoc::parse_at(&kept, &key)? != doc {
         return Err(format!(
             "{KEY} revision {} differs from {key}",
             doc.revision
@@ -385,12 +397,12 @@ impl Policy {
         {
             return Err("review policy: text has control characters".into());
         }
-        let p: Self = toml::from_str(text).map_err(|e| {
-            format!(
-                "review policy: {}",
-                crate::redact::single_line(&e.to_string(), 512)
-            )
-        })?;
+        let bad = |e: String| format!("review policy: {}", crate::redact::single_line(&e, 512));
+        let table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
+        // Serde would read an array in a table's place positionally (`reviewer = []` as a
+        // reviewer accepting anyone, `when = []` as no condition): refuse it first.
+        check_shape(&table).map_err(|e| format!("review policy: {e}"))?;
+        let p = Self::deserialize(toml::Value::Table(table)).map_err(|e| bad(e.to_string()))?;
         p.validate().map_err(|e| format!("review policy: {e}"))?;
         Ok(p)
     }
@@ -500,6 +512,60 @@ impl Policy {
             ReviewerRef::Inline(r) => Some(r),
         }
     }
+}
+
+/// Every place the schema has a table holds a table: `reviewers` and each group, each
+/// `rule`, `when`, `path` and `stage`, and an inline `reviewer`.
+fn check_shape(top: &toml::Table) -> Result<(), String> {
+    use toml::Value;
+    fn tables<'a>(v: &'a Value, at: &str) -> Result<Vec<&'a toml::Table>, String> {
+        match v {
+            Value::Array(items) => items
+                .iter()
+                .map(|i| {
+                    i.as_table()
+                        .ok_or_else(|| format!("{at} holds an entry that is not a table"))
+                })
+                .collect(),
+            _ => Err(format!("{at} is not an array of tables")),
+        }
+    }
+    if let Some(r) = top.get("reviewers") {
+        let groups = r.as_table().ok_or("reviewers is not a table")?;
+        for (name, g) in groups {
+            if !g.is_table() {
+                return Err(format!(
+                    "reviewers.{} is not a table",
+                    crate::redact::single_line(name, 80)
+                ));
+            }
+        }
+    }
+    let Some(rules) = top.get("rule") else {
+        return Ok(());
+    };
+    for rule in tables(rules, "rule")? {
+        if rule.get("when").is_some_and(|w| !w.is_table()) {
+            return Err("a rule's when is not a table".into());
+        }
+        let Some(paths) = rule.get("path") else {
+            continue;
+        };
+        for path in tables(paths, "rule.path")? {
+            let Some(stages) = path.get("stage") else {
+                continue;
+            };
+            for stage in tables(stages, "rule.path.stage")? {
+                if stage
+                    .get("reviewer")
+                    .is_some_and(|r| !r.is_table() && !r.is_str())
+                {
+                    return Err("a stage's reviewer is neither a group name nor a table".into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `*` (any run) and `?` (any one character) over the whole of `text`.
@@ -640,7 +706,10 @@ mod tests {
                 stage("reviewer = { model = [\"x\"], tier = [\"y\"] }"),
                 "review policy:",
             ),
-            (stage("main = \"anywhere\""), "review policy:"),
+            (
+                stage("").replace("main = \"any\"", "main = \"anywhere\""),
+                "unknown variant `anywhere`",
+            ),
             (
                 stage("proof = [\"trust\"]").replace("proof = [\"sender\"]\n", ""),
                 "review policy:",
@@ -726,6 +795,20 @@ mod tests {
                 ),
                 "unknown field",
             ),
+            // An array where a table belongs is refused, not read positionally.
+            (stage("reviewer = []"), "neither a group name nor a table"),
+            (
+                stage("").replace("[[rule]]\nid = \"r\"", "[[rule]]\nid = \"r\"\nwhen = []"),
+                "when is not a table",
+            ),
+            (format!("reviewers = []\n{}", stage("")), "reviewers is not a table"),
+            (format!("[reviewers]\ng = [\"m\"]\n{}", stage("")), "reviewers.g is not a table"),
+            ("rule = [[\"r\"]]\n".into(), "not a table"),
+            ("[[rule]]\nid = \"r\"\npath = [[\"p\"]]\n".into(), "not a table"),
+            (
+                "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\nstage = [[\"a\", [\"key\"], \"any\"]]\n".into(),
+                "not a table",
+            ),
             // Two paths of one rule with one id.
             (
                 stage(
@@ -761,6 +844,18 @@ mod tests {
         assert!(e.contains("differs"), "{e}");
         assert!(served(Some("{}"), at("review.policy.r2", &v)).is_err());
         assert!(served(Some(&v), at("review.policy.r2", "junk")).is_err());
+    }
+
+    /// r18 P2-4: an archive key holding another revision's envelope is unreadable.
+    #[test]
+    fn a_history_key_must_hold_its_own_revision() {
+        let mut d = doc(DEC19);
+        d.revision = 3;
+        let v = d.to_json();
+        assert_eq!(PolicyDoc::parse_at(&v, "review.policy.r3").unwrap(), d);
+        assert_eq!(PolicyDoc::parse_at(&v, KEY).unwrap(), d);
+        let e = PolicyDoc::parse_at(&v, "review.policy.r2").unwrap_err();
+        assert_eq!(e, "review.policy.r2 holds revision 3, not 2");
     }
 
     #[test]

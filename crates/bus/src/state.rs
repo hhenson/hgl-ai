@@ -128,7 +128,7 @@ impl Bus {
             .await
     }
 
-    async fn fenced_cas(
+    pub(crate) async fn fenced_cas(
         &self,
         fence: &str,
         key: &str,

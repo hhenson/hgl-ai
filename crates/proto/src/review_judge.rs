@@ -53,6 +53,13 @@ pub enum Outcome {
     Unreadable(String),
     /// No rule's `when` matches; each rule with the condition it missed on.
     NoRule(Vec<(String, String)>),
+    /// A path's search reached the assignment limit before every choice was tried: the
+    /// miss is not proven, so nothing is to be asked for on its account.
+    SearchLimit {
+        rule: String,
+        path: String,
+        limit: usize,
+    },
     /// The first rule with no false condition names a fact that is not known.
     Unknown {
         rule: String,
@@ -120,6 +127,11 @@ impl fmt::Display for Judgement {
                 "missing: {fact} not known ({}) (policy r{rev}, rule {rule})",
                 single_line(why, 256)
             ),
+            Outcome::SearchLimit { rule, path, limit } => write!(
+                f,
+                "missing (policy r{rev}, rule {rule}, path {path}: search limit of \
+                 {limit} assignments reached before every choice was tried)"
+            ),
             Outcome::NoRule(misses) => {
                 write!(f, "missing (policy r{rev}: no rule matches")?;
                 for (rule, why) in misses {
@@ -158,6 +170,16 @@ impl fmt::Display for Judgement {
 /// Judge `receipts` for `change` under `policy`, the document in force (`Err`: none, with
 /// the reason; see [`crate::review_policy::served`]).
 pub fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Receipt]) -> Judgement {
+    judge_with(policy, change, receipts, SEARCH_LIMIT)
+}
+
+/// [`judge`] with `limit` assignments per path.
+pub(crate) fn judge_with(
+    policy: Result<&PolicyDoc, &str>,
+    change: &Change,
+    receipts: &[Receipt],
+    limit: usize,
+) -> Judgement {
     let doc = match policy {
         Ok(d) => d,
         Err(why) => {
@@ -190,7 +212,7 @@ pub fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Rece
                 fact,
                 why,
             },
-            When3::True => judge_rule(&parsed, rule, &change, receipts),
+            When3::True => judge_rule(&parsed, rule, &change, receipts, limit),
         };
         return Judgement { revision, outcome };
     }
@@ -352,58 +374,72 @@ struct Attempt {
     refused: Vec<Refusal>,
 }
 
-fn judge_rule(policy: &Policy, rule: &Rule, c: &Normal<'_>, receipts: &[Receipt]) -> Outcome {
+/// One path's search: the stages it filled, the nearest miss, or the limit reached.
+enum Found {
+    Holds(Vec<usize>),
+    Miss(Attempt),
+    Limit,
+}
+
+fn judge_rule(
+    policy: &Policy,
+    rule: &Rule,
+    c: &Normal<'_>,
+    receipts: &[Receipt],
+    limit: usize,
+) -> Outcome {
     // Paths in order of preference; when none holds, report the one that got furthest
-    // (the earlier on a tie).
+    // (the earlier on a tie), unless a search was cut short: then the miss is not proven.
     let mut nearest: Option<(&Path, Attempt)> = None;
+    let mut cut: Option<&Path> = None;
     for path in &rule.path {
-        let mut search = Search {
-            policy,
-            path,
-            change: c,
-            receipts,
-            budget: SEARCH_LIMIT,
-            best: None,
+        let mut search = Search::new(policy, path, c, receipts, limit);
+        match search.run() {
+            Found::Holds(taken) => {
+                return Outcome::Holds {
+                    rule: rule.id.clone(),
+                    path: path.id.clone(),
+                    stages: path
+                        .stage
+                        .iter()
+                        .zip(&taken)
+                        .filter_map(|(s, &i)| {
+                            let r = &receipts[i];
+                            let ProofFact::Proven { kind, .. } = r.proof else {
+                                return None;
+                            };
+                            Some(Taken {
+                                stage: s.id.clone(),
+                                seq: r.seq,
+                                seat: r.seat.clone(),
+                                family: r.family.clone(),
+                                model: r.model.clone(),
+                                proof: kind,
+                                carry: r.carry,
+                            })
+                        })
+                        .collect(),
+                };
+            }
+            Found::Limit => {
+                cut.get_or_insert(path);
+            }
+            Found::Miss(attempt) => {
+                if nearest
+                    .as_ref()
+                    .is_none_or(|(_, a)| attempt.taken.len() > a.taken.len())
+                {
+                    nearest = Some((path, attempt));
+                }
+            }
+        }
+    }
+    if let Some(path) = cut {
+        return Outcome::SearchLimit {
+            rule: rule.id.clone(),
+            path: path.id.clone(),
+            limit,
         };
-        let mut taken = Vec::new();
-        if search.assign(&mut taken) {
-            return Outcome::Holds {
-                rule: rule.id.clone(),
-                path: path.id.clone(),
-                stages: path
-                    .stage
-                    .iter()
-                    .zip(&taken)
-                    .map(|(s, &i)| {
-                        let r = &receipts[i];
-                        Taken {
-                            stage: s.id.clone(),
-                            seq: r.seq,
-                            seat: r.seat.clone(),
-                            family: r.family.clone(),
-                            model: r.model.clone(),
-                            proof: match r.proof {
-                                ProofFact::Proven { kind, .. } => kind,
-                                ProofFact::Refused(_) => {
-                                    unreachable!("a refused proof takes no stage")
-                                }
-                            },
-                            carry: r.carry,
-                        }
-                    })
-                    .collect(),
-            };
-        }
-        let attempt = search.best.unwrap_or(Attempt {
-            taken: Vec::new(),
-            refused: Vec::new(),
-        });
-        if nearest
-            .as_ref()
-            .is_none_or(|(_, a)| attempt.taken.len() > a.taken.len())
-        {
-            nearest = Some((path, attempt));
-        }
     }
     let (path, attempt) = nearest.expect("a validated rule has a path");
     Outcome::Stage {
@@ -419,24 +455,78 @@ struct Search<'a> {
     path: &'a Path,
     change: &'a Normal<'a>,
     receipts: &'a [Receipt],
+    /// Per stage, the receipts that meet its conditions on no earlier stage: a superset
+    /// of those that can take it, so a stage left with none of them cannot be filled.
+    candidates: Vec<Vec<usize>>,
     budget: usize,
+    cut: bool,
     best: Option<Attempt>,
 }
 
-impl Search<'_> {
-    /// Fill the stages from `taken.len()` on, each with the latest receipt that fits
-    /// and leaves the later stages satisfiable. A receipt takes one stage.
-    fn assign(&mut self, taken: &mut Vec<usize>) -> bool {
-        let Some(stage) = self.path.stage.get(taken.len()) else {
-            return true;
+impl<'a> Search<'a> {
+    fn new(
+        policy: &'a Policy,
+        path: &'a Path,
+        change: &'a Normal<'a>,
+        receipts: &'a [Receipt],
+        limit: usize,
+    ) -> Self {
+        let mut s = Search {
+            policy,
+            path,
+            change,
+            receipts,
+            candidates: Vec::new(),
+            budget: limit,
+            cut: false,
+            best: None,
         };
+        s.candidates = path
+            .stage
+            .iter()
+            .map(|st| {
+                (0..receipts.len())
+                    .filter(|&i| s.refuses(st, &receipts[i], None).is_none())
+                    .collect()
+            })
+            .collect();
+        s
+    }
+
+    fn run(&mut self) -> Found {
+        let mut taken = Vec::new();
+        if self.assign(&mut taken) {
+            return Found::Holds(taken);
+        }
+        if self.cut {
+            return Found::Limit;
+        }
+        match self.best.take() {
+            Some(a) => Found::Miss(a),
+            // Every choice was pruned before a stage ran out: descend once, latest
+            // first, to name the stage and the receipts left there.
+            None => self.greedy().map_or(Found::Limit, Found::Miss),
+        }
+    }
+
+    /// Whether `seq` is already taken: copies of one original take one stage.
+    fn used(&self, taken: &[usize], seq: u64) -> bool {
+        taken.iter().any(|&t| self.receipts[t].seq == seq)
+    }
+
+    /// The receipts that can take the next stage, latest first, and the others with
+    /// the fact each failed on.
+    fn fits(&self, taken: &[usize]) -> (Vec<usize>, Vec<Refusal>) {
+        let stage = &self.path.stage[taken.len()];
         let mut fits = Vec::new();
         let mut refused = Vec::new();
         for (i, r) in self.receipts.iter().enumerate() {
-            if taken.contains(&i) {
+            if self.used(taken, r.seq)
+                || fits.iter().any(|&f: &usize| self.receipts[f].seq == r.seq)
+            {
                 continue;
             }
-            match self.refuses(stage, r, taken) {
+            match self.refuses(stage, r, Some(taken)) {
                 None => fits.push(i),
                 Some(why) => refused.push(Refusal {
                     seq: r.seq,
@@ -452,6 +542,57 @@ impl Search<'_> {
                 .cmp(&self.receipts[a].seq)
                 .then(a.cmp(&b))
         });
+        (fits, refused)
+    }
+
+    /// Whether the stages after `taken` can still each take a distinct unused original
+    /// among their candidates (a bipartite matching; a necessary condition).
+    fn feasible(&self, taken: &[usize]) -> bool {
+        let stages: Vec<Vec<u64>> = self.candidates[taken.len()..]
+            .iter()
+            .map(|c| {
+                let mut seqs: Vec<u64> = c
+                    .iter()
+                    .map(|&i| self.receipts[i].seq)
+                    .filter(|&q| !self.used(taken, q))
+                    .collect();
+                seqs.sort_unstable();
+                seqs.dedup();
+                seqs
+            })
+            .collect();
+        fn augment(
+            s: usize,
+            stages: &[Vec<u64>],
+            owner: &mut std::collections::BTreeMap<u64, usize>,
+            seen: &mut std::collections::BTreeSet<u64>,
+        ) -> bool {
+            for &q in &stages[s] {
+                if !seen.insert(q) {
+                    continue;
+                }
+                let free = match owner.get(&q) {
+                    None => true,
+                    Some(&o) => augment(o, stages, owner, seen),
+                };
+                if free {
+                    owner.insert(q, s);
+                    return true;
+                }
+            }
+            false
+        }
+        let mut owner = std::collections::BTreeMap::new();
+        (0..stages.len()).all(|s| augment(s, &stages, &mut owner, &mut Default::default()))
+    }
+
+    /// Fill the stages from `taken.len()` on, each with the latest receipt that fits
+    /// and leaves the later stages satisfiable. One original takes one stage.
+    fn assign(&mut self, taken: &mut Vec<usize>) -> bool {
+        if taken.len() == self.path.stage.len() {
+            return true;
+        }
+        let (fits, refused) = self.fits(taken);
         if fits.is_empty()
             && self
                 .best
@@ -465,20 +606,38 @@ impl Search<'_> {
         }
         for i in fits {
             if self.budget == 0 {
+                self.cut = true;
                 return false;
             }
             self.budget -= 1;
             taken.push(i);
-            if self.assign(taken) {
+            if self.feasible(taken) && self.assign(taken) {
                 return true;
             }
             taken.pop();
+            if self.cut {
+                return false;
+            }
         }
         false
     }
 
-    /// The first fact on which `r` fails `stage`, with `taken` the earlier stages.
-    fn refuses(&self, stage: &Stage, r: &Receipt, taken: &[usize]) -> Option<String> {
+    /// One descent, latest receipt first, to the first stage left with none.
+    fn greedy(&self) -> Option<Attempt> {
+        let mut taken = Vec::new();
+        while taken.len() < self.path.stage.len() {
+            let (fits, refused) = self.fits(&taken);
+            match fits.first() {
+                Some(&i) => taken.push(i),
+                None => return Some(Attempt { taken, refused }),
+            }
+        }
+        None
+    }
+
+    /// The first fact on which `r` fails `stage`, with `taken` the earlier stages. With
+    /// `None` only the conditions that do not depend on earlier stages are checked.
+    fn refuses(&self, stage: &Stage, r: &Receipt, taken: Option<&[usize]>) -> Option<String> {
         if r.verdict != "clean" {
             return Some(format!(
                 "verdict {}, needs clean",
@@ -565,22 +724,31 @@ impl Search<'_> {
                 .stage
                 .iter()
                 .position(|s| s.id == id)
-                .and_then(|n| taken.get(n))
+                .and_then(|n| taken?.get(n))
                 .map(|&i| &self.receipts[i])
         };
         for e in &stage.family_not_in {
             let family = r.family.as_str();
             let hit = match e {
-                Exclusion::Authors | Exclusion::Contributors => self
+                Exclusion::Authors => self
                     .change
                     .authors
                     .known()
                     .map(|a| a.iter().any(|f| f == family)),
+                // The contributors' families are the authors': both facts must be known.
+                Exclusion::Contributors => match self.change.contributors.known() {
+                    Err(why) => Err(why),
+                    Ok(_) => match self.change.authors.known() {
+                        Ok(a) => Ok(a.iter().any(|f| f == family)),
+                        Err(why) => return Some(unknown("authors", why)),
+                    },
+                },
                 Exclusion::Signers => self
                     .change
                     .signers
                     .known()
                     .map(|a| a.iter().any(|f| f == family)),
+                Exclusion::Stage(_) if taken.is_none() => Ok(false),
                 Exclusion::Stage(id) => Ok(earlier(id).is_some_and(|o| o.family == family)),
             };
             match hit {
@@ -602,6 +770,7 @@ impl Search<'_> {
                     .contributors
                     .known()
                     .map(|a| a.iter().any(|s| s == seat)),
+                Exclusion::Stage(_) if taken.is_none() => Ok(false),
                 Exclusion::Stage(id) => Ok(earlier(id).is_some_and(|o| o.seat == seat)),
                 // Validation refuses these; never let one pass.
                 Exclusion::Authors | Exclusion::Signers => Err("names no seats"),
@@ -612,7 +781,7 @@ impl Search<'_> {
                 Err(why) => return Some(unknown(&e.to_string(), why)),
             }
         }
-        for id in &stage.after {
+        for id in stage.after.iter().filter(|_| taken.is_some()) {
             match earlier(id) {
                 Some(o) if r.seq > o.seq => {}
                 Some(o) => {

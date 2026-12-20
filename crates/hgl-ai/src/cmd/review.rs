@@ -147,25 +147,44 @@ fn plan(hub: &Hub, r: &Request<'_>) -> Result<Plan, String> {
             Some(_) => {}
         }
     }
-    if hub.max_archived > at + 1 {
+    let next = next_revision(at)?;
+    if hub.max_archived > next {
         return Err(format!(
             "the history holds revision {} beyond {KEY} revision {at}; resolve it first",
             hub.max_archived
         ));
     }
-    if hub.max_archived == at + 1 {
+    if hub.max_archived == next {
         return match &hub.next_archive {
+            // A pinned writer finishes only its own stopped write: the same text,
+            // author, reason and thread. Another writer's archive at the pinned revision
+            // took it first.
+            Some(p) if r.if_revision.is_some() && !same_request(p, r) => Err(format!(
+                "{KEY} revision {next} is archived by another set: {KEY} moved past revision {at}; read it and set again"
+            )),
             Some(p) if p.text == r.text => Ok(Plan::Finish(p.clone())),
             _ => Err(format!(
-                "{KEY} revision {} is archived but not current: set its text again to finish it first",
-                at + 1
+                "{KEY} revision {next} is archived but not current: set its text again to finish it first"
             )),
         };
     }
     match &hub.current {
         Some(c) if c.text == r.text => Ok(Plan::Unchanged(at)),
-        _ => Ok(Plan::Write(r.document(at + 1))),
+        _ => Ok(Plan::Write(r.document(next))),
     }
+}
+
+/// The revision after `at`; a history at the last revision takes no more.
+fn next_revision(at: u64) -> Result<u64, String> {
+    at.checked_add(1)
+        .ok_or_else(|| format!("{KEY} is at revision {at}, the last; its history takes no more"))
+}
+
+/// Whether `d` is what `r` writes, whatever its date and revision.
+fn same_request(d: &PolicyDoc, r: &Request<'_>) -> bool {
+    let want = r.document(d.revision);
+    (&d.text, &d.author, &d.reason, &d.thread)
+        == (&want.text, &want.author, &want.reason, &want.thread)
 }
 
 /// One line for a revision: `r<N> <date> by <author>: <reason>`, with its thread.
@@ -189,9 +208,10 @@ fn decision_line(d: &PolicyDoc) -> String {
     format!("{KEY} {}", summary(d))
 }
 
+/// Read a history key; its document must hold the key's own revision.
 async fn read_doc(bus: &Bus, key: &str) -> anyhow::Result<Option<PolicyDoc>> {
     match bus.state_get(key).await? {
-        Some(e) => Ok(Some(PolicyDoc::parse(&e.value).map_err(|e| {
+        Some(e) => Ok(Some(PolicyDoc::parse_at(&e.value, key).map_err(|e| {
             anyhow::anyhow!("hub {key}: {}", single_line(&e, 256))
         })?)),
         None => Ok(None),
@@ -224,7 +244,8 @@ async fn hub_state(bus: &Bus) -> anyhow::Result<(Hub, u64)> {
         Some(_) => read_doc(bus, &review_policy::revision_key(at)).await?,
         None => None,
     };
-    let next_archive = read_doc(bus, &review_policy::revision_key(at + 1)).await?;
+    let next = next_revision(at).map_err(|e| anyhow::Error::from(NotReady(e)))?;
+    let next_archive = read_doc(bus, &review_policy::revision_key(next)).await?;
     let max_archived = archived(bus).await?.first().copied().unwrap_or(0);
     Ok((
         Hub {
@@ -305,9 +326,16 @@ async fn make_current(bus: &Bus, doc: &PolicyDoc, rev: u64, identity: i128) -> a
 }
 
 /// Publish `text` as the current revision plus one: archive it, record the decision,
-/// then make it current. A write stopped before its current key is finished by the same
-/// text set again; the decision line is written once.
-async fn publish(ctx: &Ctx, bus: &Bus, text: &str, w: &Write) -> anyhow::Result<i32> {
+/// then make it current, each write fenced on the stream `identity` the caller captured
+/// before it read anything the write depends on. A write stopped before its current key
+/// is finished by the same text set again; the decision line is written once.
+async fn publish(
+    ctx: &Ctx,
+    bus: &Bus,
+    identity: i128,
+    text: &str,
+    w: &Write,
+) -> anyhow::Result<i32> {
     let request = Request {
         text,
         author: &w.author,
@@ -322,8 +350,8 @@ async fn publish(ctx: &Ctx, bus: &Bus, text: &str, w: &Write) -> anyhow::Result<
         .document(1)
         .validate()
         .map_err(|e| anyhow::anyhow!(e))?;
-    let identity = bus.state_identity().await?;
     let (hub, rev) = hub_state(bus).await?;
+    same_stream(bus, identity).await?;
     let plan = plan(&hub, &request).map_err(|e| anyhow::Error::from(NotReady(e)))?;
     let (doc, note) = match plan {
         Plan::Unchanged(n) => {
@@ -351,14 +379,12 @@ async fn publish(ctx: &Ctx, bus: &Bus, text: &str, w: &Write) -> anyhow::Result<
         }
         return Ok(EXIT_OK);
     }
-    if note == "published" {
-        archive(bus, &doc, identity).await?;
-    }
-    anyhow::ensure!(
-        bus.state_identity().await? == identity,
-        "the hub's state changed during the write; reconcile the history"
-    );
-    bus.decision_once(&decision_line(&doc)).await?;
+    // A finished write's archive is there already: the create-only write checks it is
+    // this document, on this stream.
+    archive(bus, &doc, identity).await?;
+    same_stream(bus, identity).await?;
+    bus.review_policy_decision(&decision_line(&doc), identity)
+        .await?;
     make_current(bus, &doc, rev, identity).await?;
     if ctx.json {
         println!(
@@ -369,6 +395,15 @@ async fn publish(ctx: &Ctx, bus: &Bus, text: &str, w: &Write) -> anyhow::Result<
         println!("{note} revision {}", doc.revision);
     }
     Ok(EXIT_OK)
+}
+
+/// Refuse a write whose hub state stream is no longer the one it read.
+async fn same_stream(bus: &Bus, identity: i128) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        bus.state_identity().await? == identity,
+        "the hub's state changed during the write; reconcile the history"
+    );
+    Ok(())
 }
 
 fn print_doc(ctx: &Ctx, d: &PolicyDoc, in_force: Option<Result<(), String>>) {
@@ -408,14 +443,17 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let f = std::fs::File::open(&file)
                 .map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
             let text = read_bounded(f, &file.display().to_string(), review_policy::MAX_TEXT)?;
-            publish(ctx, &bus, &text, &write).await
+            let identity = bus.state_identity().await?;
+            publish(ctx, &bus, identity, &text, &write).await
         }
         Cmd::Revert { revision, write } => {
+            // The source is read on the stream the write is fenced on.
+            let identity = bus.state_identity().await?;
             let key = review_policy::revision_key(revision);
             let Some(old) = read_doc(&bus, &key).await? else {
                 return Err(NotReady(format!("no {key}")).into());
             };
-            publish(ctx, &bus, &old.text, &write).await
+            publish(ctx, &bus, identity, &old.text, &write).await
         }
         Cmd::Show { revision: Some(n) } => {
             let key = review_policy::revision_key(n);
@@ -447,7 +485,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 let Some(e) = bus.state_get(&key).await? else {
                     continue;
                 };
-                match PolicyDoc::parse(&e.value) {
+                match PolicyDoc::parse_at(&e.value, &key) {
                     Ok(d) if ctx.json => println!(
                         "{}",
                         serde_json::json!({"revision": d.revision, "author": d.author,
@@ -589,6 +627,57 @@ mod tests {
             ..hub(Some(&first), true, None)
         };
         assert!(plan(&beyond, &req(TWO)).unwrap_err().contains("beyond"));
+    }
+
+    /// PC-11: of two pinned writers at one revision, one archived the next revision and
+    /// stopped. Its own retry finishes it; the other, with the same text and another
+    /// reason, is refused by revision rather than reported as its own write.
+    #[test]
+    fn a_pinned_set_finishes_only_its_own_stopped_write() {
+        let first = written(plan(&hub(None, false, None), &req(ONE)));
+        let h = hub(Some(&first), true, None);
+        let pinned = |reason| Request {
+            reason,
+            if_revision: Some(1),
+            date: "20261220T130000Z".into(),
+            ..req(TWO)
+        };
+        let a = written(plan(&h, &pinned("a")));
+        let stopped = hub(Some(&first), true, Some(&a));
+        assert_eq!(plan(&stopped, &pinned("a")), Ok(Plan::Finish(a.clone())));
+        assert_eq!(
+            plan(&stopped, &pinned("b")),
+            Err(
+                "review.policy revision 2 is archived by another set: review.policy moved \
+                 past revision 1; read it and set again"
+                    .into()
+            )
+        );
+        let other_author = Request {
+            author: "w1",
+            ..pinned("a")
+        };
+        assert!(
+            plan(&stopped, &other_author)
+                .unwrap_err()
+                .contains("by another set")
+        );
+        // Unpinned, the same text finishes it under its own record.
+        assert_eq!(plan(&stopped, &req(TWO)), Ok(Plan::Finish(a)));
+    }
+
+    #[test]
+    fn a_history_at_the_last_revision_takes_no_more() {
+        let mut last = written(plan(&hub(None, false, None), &req(ONE)));
+        last.revision = u64::MAX;
+        let h = hub(Some(&last), true, None);
+        assert_eq!(
+            plan(&h, &req(TWO)),
+            Err(format!(
+                "review.policy is at revision {}, the last; its history takes no more",
+                u64::MAX
+            ))
+        );
     }
 
     #[test]
