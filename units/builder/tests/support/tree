@@ -16,8 +16,13 @@ case "$1" in
     cat "$root/free.json"
     if [ -f "$root/free.exit" ]; then exit "$(cat "$root/free.exit")"; fi ;;
   remove)
-    [ "$#" = 3 ] && [ "$3" = --json ] || exit 2
-    printf '%s\n' "$2" >> "$root/removed"
+    if [ "$#" = 3 ] && [ "$3" = --json ]; then
+      printf '%s\n' "$2" >> "$root/removed"
+    elif [ "$#" = 4 ] && [ "$3" = --salvage ] && [ "$4" = --json ]; then
+      printf '%s %s\n' "$2" "$3" >> "$root/removed"
+    else
+      exit 2
+    fi
     if [ -f "$root/remove.json" ]; then
       cat "$root/remove.json"
       exit "$(cat "$root/remove.exit")"

@@ -9,7 +9,7 @@ pub trait Admin: Send + Sync + 'static {
 
 impl Admin for Lane {
     fn remove_place(&self, key: &str) -> Result<Value> {
-        self.tree("remove", &[key], None)
+        self.tree("remove", &[key, "--salvage"], None)
     }
     fn refresh(&self, unit: &str) -> Result<()> {
         self.refresh_recipe(unit)
@@ -104,10 +104,15 @@ mod tests {
         let worker = worker(&root).await;
         let item = json!({"host":"host-a","id":"host-a=demo=12"});
         for example in [
-            include_str!("../../../../contracts/tree/cmd.tree.remove.v1.examples/ok/removed.json"),
-            include_str!("../../../../contracts/tree/cmd.tree.remove.v1.examples/ok/in-use.json"),
             include_str!(
-                "../../../../contracts/tree/cmd.tree.remove.v1.examples/ok/already-gone.json"
+                "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-with-salvage.json"
+            ),
+            include_str!(
+                "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-with-nothing-to-salvage.json"
+            ),
+            include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/in-use.json"),
+            include_str!(
+                "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"
             ),
         ] {
             let ex: Value = serde_json::from_str(example).unwrap();
@@ -116,7 +121,7 @@ mod tests {
             let outcome = worker.remove_override(&item).await;
             assert_eq!(
                 fs::read_to_string(root.join("removed")).unwrap(),
-                "host-a=demo=12\n"
+                "host-a=demo=12 --salvage\n"
             );
             fs::remove_file(root.join("removed")).unwrap();
             if ex["exit"] == 0 {
@@ -125,8 +130,28 @@ mod tests {
                 assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
             }
         }
-        // The bridge removing first still counts as successful cleanup
-        // when this is the normal end of a task.
-        worker.lane.remove_ended_place("host-a=demo=12").unwrap();
+        for example in [
+            include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed.json"),
+            include_str!(
+                "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"
+            ),
+            include_str!("../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/in-use.json"),
+        ] {
+            let ex: Value = serde_json::from_str(example).unwrap();
+            fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
+            fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
+            let outcome = worker.lane.remove_ended_place("host-a=demo=12");
+            assert_eq!(
+                fs::read_to_string(root.join("removed")).unwrap(),
+                "host-a=demo=12\n"
+            );
+            fs::remove_file(root.join("removed")).unwrap();
+            if ex["result"]["code"] == "in-use" {
+                assert_eq!(outcome.unwrap_err().to_string(), ex["result"]["error"]);
+            } else {
+                // A bridge that removed the place first also completed cleanup.
+                outcome.unwrap();
+            }
+        }
     }
 }

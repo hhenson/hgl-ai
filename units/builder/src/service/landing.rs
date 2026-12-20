@@ -42,7 +42,14 @@ impl Worker {
 
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
         for name in h.doc_keys(PREFIX).await? {
-            self.try_remove(h, &name).await?;
+            // Leave the landing pending and let the service start so the
+            // operator can save the work with a tree-remove override.
+            match self.try_remove(h, &name).await {
+                Err(e) if e.is::<crate::lane::NotOnForge>() => {
+                    tracing::warn!(%name, %e, "task cleanup awaits work on the forge or a tree-remove override");
+                }
+                result => result?,
+            }
         }
         Ok(())
     }

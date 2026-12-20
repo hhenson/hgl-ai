@@ -74,6 +74,10 @@ impl Drop for Lane {
         }
     }
 }
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct NotOnForge(String);
+
 pub struct Lane {
     pub cfg: Settings,
     pub exec: Arc<dyn Executor>,
@@ -288,6 +292,9 @@ impl Lane {
     // At task end another service can have removed the place already.
     pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
         let (exit, result) = self.tree_command("remove", &[place], None)?;
+        if exit == Some(1) && result["code"] == "not-on-forge" {
+            return Err(NotOnForge(field(&result, "error")?.into()).into());
+        }
         if exit != Some(0) && !(exit == Some(1) && result["code"] == "gone") {
             bail!("{}", field(&result, "error")?);
         }

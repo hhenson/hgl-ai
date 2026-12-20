@@ -541,6 +541,96 @@ async fn publication_fills_missing_change_metadata_from_the_build() {
 
 #[cfg(feature = "integration")]
 #[tokio::test]
+async fn unpushed_work_keeps_cleanup_pending_across_restart_until_salvaged() {
+    use std::{fs, path::Path};
+    let (_, h) = hub();
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a","root":root,
+        "contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"}))
+    .unwrap();
+    let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
+    let mut gate = record(FIRST, "pass");
+    gate["purpose"] = "gate".into();
+    gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":34});
+    gate["published"] = true.into();
+    h.doc_create(&key(FIRST), gate).await.unwrap();
+    let artifacts = root.join("artifacts").join(FIRST);
+    fs::create_dir_all(&artifacts).unwrap();
+    let logs = root.join("logs").join(FIRST);
+    worker.lane.remember_log(FIRST, &logs).unwrap();
+
+    let play = |example: &str| {
+        let ex: Value = serde_json::from_str(example).unwrap();
+        fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
+        fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
+        ex["result"].clone()
+    };
+    let refusal = play(include_str!(
+        "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/not-on-forge.json"
+    ));
+    let err = worker
+        .record_landing(h.as_ref(), "demo", 12, json!({"ended":true,"builds":[]}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), refusal["error"]);
+    let restarted = Worker::new(Lane::new(cfg).await.unwrap());
+    let ownership = restarted.start(h.clone()).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("removed")).unwrap(),
+        "host-a=demo=12\nhost-a=demo=12\n"
+    );
+    assert_eq!(restarted.lane.log_dir(FIRST).unwrap(), logs);
+    assert!(artifacts.exists());
+    let doc = get(h.as_ref(), FIRST).await.unwrap();
+    assert_ne!(doc.value["gone"], true);
+    assert_ne!(doc.value["removed"], true);
+
+    let saved = play(include_str!(
+        "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-with-salvage.json"
+    ));
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/override.builder.v2.examples/ok/tree-remove.json"
+    ))
+    .unwrap();
+    request["body"]["item"]["id"] = "host-a=demo=12".into();
+    let message = Message::decode(
+        &serde_json::to_vec(&request).unwrap(),
+        hgl_ai_kit::hub::Place::new("REQ", 1),
+    )
+    .unwrap();
+    let change = restarted
+        .way(
+            h.clone(),
+            &message,
+            &serde_json::from_value(message.body.clone()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(change.after, Some(saved));
+    assert!(
+        fs::read_to_string(root.join("removed"))
+            .unwrap()
+            .ends_with("host-a=demo=12 --salvage\n")
+    );
+    assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
+
+    play(include_str!(
+        "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/already-gone.json"
+    ));
+    restarted.resume_landings(h.as_ref()).await.unwrap();
+    assert!(!artifacts.exists());
+    ownership.abort();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
 async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellation() {
     use std::{fs, path::Path};
     for (action, status) in [("closed", "pass"), ("landed", "fail")] {
