@@ -225,8 +225,7 @@ impl Bridge {
         for name in retiring {
             let mut s = self.seats.remove(&name).unwrap();
             s.beat(&self.bus, &self.state).await?;
-            s.replays.shutdown().await;
-            self.retire(s.doc, s._lock).await?;
+            self.finish_retirement(s).await?;
         }
         // Advertise the held seats before answering stopped.
         if self
@@ -250,6 +249,25 @@ impl Bridge {
             seat.beat(&self.bus, &self.state).await?;
         }
         Ok(())
+    }
+
+    async fn finish_retirement(&mut self, mut seat: SeatRt) -> Result<()> {
+        seat.replays.shutdown().await;
+        // Cancellation can drop a save between the commit and its reply.
+        // Keep the local lock and use the hub's matching value and revision.
+        let mut doc = seat.doc.lock().await;
+        let Some(live) = self.bus.hub.doc_get(&doc.name).await? else {
+            return Ok(());
+        };
+        if live.value["serving"] != self.opts.host {
+            return Ok(());
+        }
+        self.bus.check("doc.bridge.seat.v2", &live.value)?;
+        ensure!(live.value["seat"] == seat.cfg.seat(), "wrong retired seat");
+        doc.value = live.value;
+        doc.revision = Some(live.revision);
+        drop(doc);
+        self.retire(seat.doc, seat._lock).await
     }
 
     pub(super) async fn answer_soft_limit(&mut self, msg: &Message) -> Result<Reply> {
@@ -352,6 +370,100 @@ impl RunningTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_releases_after_a_test_replay_commits_but_loses_its_reply() {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            host: PLAYED_HOST.into(),
+            roles: "roles".into(),
+            data_dir: dir.path().into(),
+            contracts: "../../contracts".into(),
+            models: Default::default(),
+        };
+        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let hub = p.connect(&p.identity("bridge"));
+        let tester = p.connect(&p.identity("tester"));
+        let coordinator = p.connect("coordinator");
+        let mut tests = tester.requests("tester").await.unwrap();
+        let bus = Bus {
+            hub: hub.clone(),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+        };
+        let mut bridge = Bridge {
+            drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            opts,
+            bus,
+            boot: utc_stamp(hub.clock().now()),
+            seats: BTreeMap::new(),
+            state: RunState::default(),
+            turns: Turns::new(),
+        };
+        let key = "doc.bridge.seat.control.desk";
+        let id = "20261218-170500-9c2e41";
+        let mut ask =
+            json!({"id":"test-y","kind":"test","ref":id,"task":{"repo":"demo","issue":12}});
+        ask["request"] = json!({"sender":hub.identity(),"role":"designer",
+            "about":{"repo":"demo","issue":12,"ask":"test-y"},
+            "body":{"repo":"demo","id":id,"kind":"custom","build":"20261127-083000-3fa9c1",
+                "steps":["unit"],"notify":"desk"}});
+        hub.doc_create(
+            key,
+            json!({"seat":{"kind":"control","name":"desk"},"asks":[ask]}),
+        )
+        .await
+        .unwrap();
+        let cfg = |name: &str| SeatConfig {
+            name: name.into(),
+            role: "designer".into(),
+            binding: json!({"host":PLAYED_HOST,"account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+            text: String::new(),
+        };
+        bridge
+            .take_seats(vec![cfg("desk"), cfg("other")])
+            .await
+            .unwrap();
+        let delivery = tests.next().await.unwrap().unwrap();
+        let msg = delivery.message.as_ref().unwrap();
+        let mut seat = bridge.seats.remove("desk").unwrap();
+        seat.retiring = true;
+        seat.beat(&bridge.bus, &bridge.state).await.unwrap();
+
+        // The off beat has dropped the record lock. Abort the writer after
+        // the hub has committed acceptance but before save sees the revision.
+        let committed = p.hub.gate(&format!("wrote:{key}"));
+        tester
+            .answer(
+                msg,
+                json!({"id":msg.env.id,"state":"accepted","value":{"id":id}}),
+            )
+            .await
+            .unwrap();
+        delivery.ack().await.unwrap();
+        committed.reached().await;
+        bridge.finish_retirement(seat).await.unwrap();
+        let released = hub.doc_get(key).await.unwrap().unwrap().value;
+        assert!(released.get("serving").is_none());
+        ask.as_object_mut().unwrap().remove("request");
+        assert_eq!(released["asks"], json!([ask]));
+
+        coordinator
+            .send_note(
+                "other",
+                Draft::new("note.assign", json!({"text":"work"})).id("more"),
+            )
+            .await
+            .unwrap();
+        let (name, next) = next_delivery(&mut bridge.seats).await;
+        let other = bridge.seats.get_mut(&name).unwrap();
+        other
+            .on_delivery(&bridge.bus, next.unwrap().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(other.pending.len(), 1);
+        bridge.reconcile().await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn go_on_applies_to_the_live_warning_and_rejects_stale_and_duplicate_answers() {

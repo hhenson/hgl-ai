@@ -62,7 +62,7 @@ impl Bridge {
                     .await?;
                 continue;
             }
-            if !doc.claim(&self.bus, old.value).await? {
+            if !doc.save_if_current(&self.bus, old.value).await? {
                 self.state.retiring_docs.push(key);
                 continue;
             }
@@ -87,7 +87,12 @@ impl Bridge {
         let mut doc = record.lock().await;
         let events = events::pending(&doc.value)?;
         if events.is_empty() {
-            return doc.release(&self.bus).await;
+            // An in-flight write may still commit after the retirement
+            // read. Recheck ownership on the next beat if it won the CAS.
+            if !doc.release(&self.bus).await? {
+                self.state.retiring_docs.push(doc.name.clone());
+            }
+            return Ok(());
         }
         let key = doc.name.clone();
         let seat = doc.value["seat"]["name"]
@@ -105,7 +110,8 @@ impl Bridge {
                 for result in futures::future::join_all(attempts).await {
                     result?;
                 }
-                record.lock().await.release(&bus).await
+                ensure!(record.lock().await.release(&bus).await?, "seat changed");
+                Ok(())
             }
             .await;
             (key, result)
@@ -115,14 +121,14 @@ impl Bridge {
 }
 
 impl Record {
-    async fn release(&mut self, bus: &Bus) -> Result<()> {
+    async fn release(&mut self, bus: &Bus) -> Result<bool> {
         ensure!(events::pending(&self.value)?.is_empty(), "unsettled events");
         let mut released = self.value.clone();
         released.as_object_mut().unwrap().remove("serving");
-        self.save(bus, released).await
+        self.save_if_current(bus, released).await
     }
 
-    async fn claim(&mut self, bus: &Bus, value: Value) -> Result<bool> {
+    async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),
             Err(e)
@@ -277,7 +283,7 @@ impl SeatRt {
             revision: old.map(|d| d.revision),
             value: Value::Null,
         };
-        if !record.claim(bus, value).await? {
+        if !record.save_if_current(bus, value).await? {
             return Ok(None);
         }
         let mut activity = Activity::load(
