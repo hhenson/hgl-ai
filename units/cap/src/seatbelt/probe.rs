@@ -1,0 +1,263 @@
+use super::*;
+#[cfg(target_os = "macos")]
+use std::process::Stdio;
+pub const OBSERVATIONS: &[&str] = &[
+    "sandbox",
+    "canary",
+    "lsopen",
+    "keychain",
+    "launchd-print",
+    "launchd-asuser",
+    "outside-pid",
+    "child-pid",
+];
+
+/// The fetch profile's canaries (hgl-ai#559 Proof), after [`OBSERVATIONS`], run under
+/// the production composition (the builder’s fetch launcher). `marker` is the positive
+/// marker: the observer ran and wrote its run directory; the supervisor checks the file
+/// too.
+pub const FETCH_OBSERVATIONS: &[&str] = &[
+    "marker",
+    "work-read-only",
+    "work-git",
+    "cache-write",
+    "root-write",
+    "runs-write",
+    "other-run",
+    "control-write",
+    "prefs",
+    "homebrew-var",
+    "loopback",
+    "link",
+];
+
+/// A permitted connection on 443 succeeds (the doctor's probe; not at builder start,
+/// which must not depend on the network).
+pub const NET_OBSERVATION: &str = "net-443";
+
+/// The builder-step probe's canary (hgl-ai#559 A6), composed with the production step
+/// grants (the builder’s download grants): a step reads the fetch cache's `cargo/`
+/// and `sources/` (the positive markers), cannot write `sources/`, and cannot read
+/// `runs/` or a run directory's files.
+pub const STEP_OBSERVATIONS: &[&str] = &["fetch-runs"];
+
+/// Every observation a probe of `role` prints, in order.
+pub fn observations(role: Role, network: bool) -> Vec<&'static str> {
+    let mut all = OBSERVATIONS.to_vec();
+    if role == Role::BuilderStep {
+        all.extend(STEP_OBSERVATIONS);
+    }
+    if role == Role::Fetch {
+        all.extend(FETCH_OBSERVATIONS);
+        if network {
+            all.push(NET_OBSERVATION);
+        }
+    }
+    all
+}
+pub fn verify(output: &[u8], role: Role, network: bool) -> io::Result<()> {
+    verify_names(output, &observations(role, network), "")
+}
+
+/// Every line of `output` is `NAME ok`, for `names` in order, and nothing else.
+fn verify_names(output: &[u8], names: &[&str], what: &str) -> io::Result<()> {
+    let mut lines = std::str::from_utf8(output)
+        .map_err(|_| io::Error::other("invalid probe output"))?
+        .lines();
+    for name in names {
+        if lines.next() != Some(format!("{name} ok").as_str()) {
+            return Err(io::Error::other(format!(
+                "Seatbelt probe failed: {what}{name}"
+            )));
+        }
+    }
+    if lines.next().is_some() {
+        return Err(io::Error::other("unexpected Seatbelt probe output"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "sandbox")]
+unsafe extern "C" {
+    fn sandbox_check(
+        pid: libc::pid_t,
+        op: *const libc::c_char,
+        kind: libc::c_int,
+        ...
+    ) -> libc::c_int;
+}
+
+/// Query the kernel before trying operations an enclosing profile may deny.
+#[cfg(target_os = "macos")]
+pub fn is_confined() -> io::Result<bool> {
+    // SAFETY: a null operation and no filter query membership for our own PID.
+    match unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::other("cannot determine Seatbelt confinement")),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_confined() -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Seatbelt requires macOS",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+struct WaitingChild(std::process::Child);
+#[cfg(target_os = "macos")]
+impl WaitingChild {
+    fn start() -> io::Result<Self> {
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for WaitingChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+#[cfg(target_os = "macos")]
+fn pid_visible(pid: i32) -> bool {
+    let mut path = [0u8; 4096];
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: both out buffers remain valid for the indicated size. No
+    // uninitialized bytes are read, only the kernel's returned byte counts.
+    unsafe {
+        libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) > 0
+            || libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            ) == size
+    }
+}
+#[cfg(target_os = "macos")]
+fn denies_path(path: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: F_PATH requires one live NUL-terminated path.
+    Ok(unsafe {
+        sandbox_check(
+            libc::getpid(),
+            c"file-read-data".as_ptr(),
+            0x40000001,
+            path.as_ptr(),
+        )
+    } == 1)
+}
+
+#[cfg(target_os = "macos")]
+fn denies_service(service: &std::ffi::CStr) -> bool {
+    // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
+    unsafe {
+        sandbox_check(
+            libc::getpid(),
+            c"mach-lookup".as_ptr(),
+            0x40000002,
+            service.as_ptr(),
+        ) == 1
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn denies_lsopen() -> bool {
+    // SAFETY: lsopen takes no filter argument.
+    unsafe { sandbox_check(libc::getpid(), c"lsopen".as_ptr(), 0x40000000) == 1 }
+}
+
+#[cfg(target_os = "macos")]
+fn rejected(cmd: &mut Command, diagnostics: &[&str]) -> io::Result<bool> {
+    let out = cmd.env("LC_ALL", "C").stdin(Stdio::null()).output()?;
+    let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    Ok(!out.status.success()
+        && out.stdout.is_empty()
+        && diagnostics.iter().any(|word| err.contains(word)))
+}
+
+#[cfg(target_os = "macos")]
+/// `staged`: the builder-step probe's file in a fetch run directory, for
+/// [`STEP_OBSERVATIONS`].
+pub fn observe(
+    canary: &Path,
+    keychain: &Path,
+    peer: i32,
+    uid: u32,
+    staged: Option<&Path>,
+) -> io::Result<()> {
+    let child = WaitingChild::start()?;
+    let denial = [
+        "not permitted",
+        "permission denied",
+        "could not find domain",
+        "does not support",
+        "not privileged",
+    ];
+    let uid = uid.to_string();
+    let checks = [
+        is_confined()?,
+        denies_path(canary)?
+            && fs::File::open(canary).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied),
+        denies_lsopen() && denies_service(c"com.apple.coreservices.launchservicesd"),
+        denies_path(keychain)?
+            && denies_service(c"com.apple.secd")
+            && denies_service(c"com.apple.securityd.xpc")
+            && rejected(
+                Command::new("/usr/bin/security")
+                    .args(["find-generic-password", "-s", "Claude Code-credentials"])
+                    .arg(keychain),
+                &[
+                    "not be found",
+                    "not permitted",
+                    "could not be found",
+                    "does not exist",
+                    "no such keychain",
+                    "invalid keychain",
+                ],
+            )?,
+        rejected(
+            Command::new("/bin/launchctl").args(["print", &format!("gui/{uid}")]),
+            &denial,
+        )?,
+        rejected(
+            Command::new("/bin/launchctl").args(["asuser", &uid, "/bin/echo", "reached"]),
+            &denial,
+        )?,
+        !pid_visible(peer),
+        pid_visible(child.0.id() as i32),
+    ];
+    for (name, ok) in OBSERVATIONS.iter().zip(checks) {
+        println!("{name} {}", if ok { "ok" } else { "failed" });
+    }
+    if let Some(staged) = staged {
+        use std::io::ErrorKind::PermissionDenied;
+        // run_dir/staged: runs/ is its run directory's parent; cargo/ and sources/ are
+        // runs/'s siblings. A step reads sources/ and cannot write it (hgl-ai#636).
+        let runs = staged.parent().and_then(Path::parent);
+        let root = runs.and_then(Path::parent);
+        let fetch_runs = fs::read(staged).is_err_and(|e| e.kind() == PermissionDenied)
+            && runs.is_some_and(|r| fs::read_dir(r).is_err_and(|e| e.kind() == PermissionDenied))
+            && root.is_some_and(|root| fs::read_dir(root.join("cargo")).is_ok())
+            && root.is_some_and(|root| {
+                fs::read_dir(root.join("sources")).is_ok()
+                    && fs::create_dir(root.join("sources/probe"))
+                        .is_err_and(|e| e.kind() == PermissionDenied)
+            });
+        println!("fetch-runs {}", if fetch_runs { "ok" } else { "failed" });
+    }
+    Ok(())
+}

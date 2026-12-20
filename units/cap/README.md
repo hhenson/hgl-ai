@@ -1,0 +1,30 @@
+# cap
+
+Moved from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10` (#2404).
+The supervisor, process table, container and file limits come from `crates/cap`.
+The CLI comes from `crates/hgl-ai`, size formatting from `crates/output`, and
+macOS profile assembly from `crates/seatbelt` and `crates/seats/src/seatbelt.rs`.
+The builder keeps the remote helper, fetch and cache layout. There is no hub client.
+
+```
+hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
+    [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]... -- CMD...
+```
+
+`cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
+A run ends with one JSON result including the command status, limit flags
+and measured peak when available. A launch or usage error ends with an error
+line instead. The child inherits stdin, stdout and stderr.
+
+With neither a profile nor a writable directory the run is unsandboxed.
+Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
+`build`, `test` and `fetch`. Writable directories alone select `seat`.
+The caller supplies the writable tree first and the binding's directory
+second. A reviewer gets the test tree and its session. The adaptor's
+`--cwd` and `--binding` add read access only. Linux requires Landlock ABI 3
+for filesystem grants. macOS uses Seatbelt and a per-run process marker.
+
+Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
+checks actual stderr against the schema, releases a blocked child after its
+warnings, checks tree shutdown and tries forbidden writes. Scope tests require
+user systemd. Set `HGL_AI_OOM_TESTS=1` for v2's optional over-limit cases.

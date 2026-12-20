@@ -1,0 +1,132 @@
+//! `hgl-ai cap`: run a command tree under a memory and time cap (docs/roles.md ROLE-17).
+
+use clap::Parser;
+use hgl_ai_cap::{
+    CapSpec, Method, PREFIX, SoftLimits,
+    sandbox::{self, Profile},
+};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+#[derive(Parser)]
+enum Cli {
+    /// Run one command tree under memory and time limits.
+    Cap(Args),
+}
+
+#[derive(clap::Args)]
+#[command(trailing_var_arg = true)]
+pub struct Args {
+    /// Memory limit of the whole command tree, such as 16G or 512M.
+    #[arg(value_name = "SIZE", value_parser = size)]
+    size: u64,
+    /// Time limit (240, 90m, 2h): TERM to the tree, then KILL after --kill-after.
+    #[arg(long, value_name = "DUR", value_parser = duration)]
+    time: Option<Duration>,
+    /// Grace between TERM and KILL.
+    #[arg(long, value_name = "DUR", value_parser = duration, default_value = "10s")]
+    kill_after: Duration,
+    /// Without systemd: limit the tree by its sampled resident memory only, with no
+    /// per-process address-space limit. For sanitizer builds (ASan, TSan), which reserve
+    /// far more address space than they use.
+    #[arg(long)]
+    no_address_limit: bool,
+    /// Warn once when resident memory reaches SIZE.
+    #[arg(long, value_name = "SIZE", value_parser = soft_size)]
+    soft: Option<(u64, String)>,
+    /// Warn once after DUR.
+    #[arg(long, value_name = "DUR", value_parser = soft_duration)]
+    soft_time: Option<(Duration, String)>,
+    /// Apply a sandbox, with no writable trees unless named.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<Profile>,
+    /// A writable directory. Repeat for the binding's own session.
+    #[arg(long, value_name = "DIR")]
+    writable: Vec<PathBuf>,
+    /// The command and its arguments.
+    #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
+    command: Vec<OsString>,
+}
+
+fn size(s: &str) -> Result<u64, String> {
+    hgl_ai_cap::parse_size(s).map_err(|e| e.to_string())
+}
+
+fn duration(s: &str) -> Result<Duration, String> {
+    hgl_ai_kit::settings::parse_duration(s)
+        .ok_or_else(|| format!("invalid duration {s:?}: use 30s, 5m, 2h or 3d"))
+}
+
+fn soft_size(s: &str) -> Result<(u64, String), String> {
+    Ok((size(s)?, s.into()))
+}
+
+fn soft_duration(s: &str) -> Result<(Duration, String), String> {
+    Ok((duration(s)?, s.into()))
+}
+
+fn run(args: Args) -> std::io::Result<i32> {
+    let spec = CapSpec {
+        mem_bytes: args.size,
+        time: args.time,
+        kill_after: args.kill_after,
+        address_limit: !args.no_address_limit,
+    };
+    let soft = SoftLimits {
+        memory: args.soft,
+        time: args.soft_time,
+    };
+    let program = &args.command[0];
+    // Check before systemd-run or sandbox-exec turns an exec error into
+    // an ordinary command exit. A real command can itself exit 126 or 127.
+    let executable = match sandbox::executable(program) {
+        Ok(path) => path,
+        Err(e) => {
+            let (code, message) = if e.kind() == std::io::ErrorKind::NotFound {
+                (127, "command not found")
+            } else {
+                (126, "permission denied")
+            };
+            eprintln!(
+                "{PREFIX}: {}: {message}",
+                program.to_string_lossy().escape_debug()
+            );
+            return Ok(code);
+        }
+    };
+    let launch = sandbox::Launch::prepare(
+        args.profile,
+        &args.writable,
+        &executable,
+        &args.command[1..],
+    )?;
+    let mut cmd = match &launch {
+        Some(l) => l.command(&executable)?,
+        None => Command::new(program),
+    };
+    cmd.args(&args.command[1..]);
+    hgl_ai_cap::run_command(&spec, Method::detect(), &cmd, soft, launch.as_ref())
+}
+
+fn main() -> ExitCode {
+    let Cli::Cap(args) = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if !e.use_stderr() => e.exit(),
+        Err(e) => {
+            eprintln!(
+                "{PREFIX}: {}",
+                e.to_string().lines().next().unwrap_or("invalid arguments")
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match run(args) {
+        Ok(status) => ExitCode::from(status as u8),
+        Err(e) => {
+            eprintln!("{PREFIX}: {}", e.to_string().escape_debug());
+            ExitCode::FAILURE
+        }
+    }
+}

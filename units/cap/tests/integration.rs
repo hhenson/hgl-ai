@@ -1,0 +1,379 @@
+#![cfg(feature = "integration")]
+
+use hgl_ai_kit::testing::player::{Contracts, UnitToml};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+fn err(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+fn cap(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    cmd.arg("cap").args(args);
+    cmd
+}
+
+/// Build a record from what the executable actually wrote. A result is
+/// always last, and may never be followed by another result or error.
+fn check(args: &[&str], out: &Output) -> Value {
+    let code = out.status.code().unwrap();
+    let mut record = json!({"args":args,"exit":code,"lines":[]});
+    let stderr = err(out);
+    let mut lines = stderr.lines().collect::<Vec<_>>();
+    let last = lines.pop().expect("no result or error");
+    for line in lines {
+        let soft: Value = serde_json::from_str(line).unwrap_or_else(|_| panic!("{stderr}"));
+        assert_eq!(soft["cap"], "soft");
+        record["lines"].as_array_mut().unwrap().push(soft);
+    }
+    if last.starts_with("hgl-ai cap: ") {
+        record["error"] = json!(last);
+    } else {
+        let result: Value = serde_json::from_str(last).unwrap_or_else(|_| panic!("{stderr}"));
+        assert_eq!(result["status"], code);
+        if result["memory_limit"] == false
+            && result["time_limit"] == false
+            && result["stopped"] == false
+        {
+            assert_eq!(result["command_status"], code);
+        }
+        record["result"] = result;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let unit = UnitToml::load(&root.join("unit.toml")).unwrap();
+    assert_eq!(unit.provides, ["cmd.cap.run.v1"]);
+    assert!(unit.consumes.is_empty());
+    let mut schemas = Contracts::open(&[root.join("../../contracts")]).unwrap();
+    let errors = schemas.check(&unit.provides[0], &record);
+    assert!(errors.is_empty(), "{errors:?} {record}");
+    record
+}
+
+#[test]
+fn a_cap_child_argument_that_is_not_utf8_still_runs() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let arg = std::ffi::OsStr::from_bytes(b"a\xffb");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        .args(["cap", "1G", "--time", "20s", "--", "/bin/echo"])
+        .arg(arg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"a\xffb\n");
+}
+#[test]
+fn cap_passes_status_and_reports_limits() {
+    let cap = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .arg("cap")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        cap(&["64M", "--", "sh", "-c", "exit 7"]).status.code(),
+        Some(7)
+    );
+    assert_eq!(
+        cap(&["64M", "sh", "-c", "echo $0 -x", "arg0"])
+            .status
+            .code(),
+        Some(0),
+        "no -- needed"
+    );
+    let echoed = cap(&[
+        "64M",
+        "--",
+        "sh",
+        "-c",
+        "echo \"$$\" >/dev/null; printf '%s' \"$1\"",
+        "sh",
+        "a$b",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&echoed.stdout),
+        "a$b",
+        "arguments reach the command unchanged"
+    );
+    let args = ["512M", "--time", "1", "--kill-after", "1", "--", "cat"];
+    let timed = blocked(&args);
+    assert_eq!(check(&args, &timed)["result"]["time_limit"], true);
+    assert_eq!(timed.status.code(), Some(143), "{}", err(&timed));
+    assert!(
+        err(&timed).contains("the 1s time limit was reached"),
+        "{}",
+        err(&timed)
+    );
+
+    let usage = cap(&["lots", "--", "true"]);
+    assert_eq!(usage.status.code(), Some(2));
+    assert!(err(&usage).contains("invalid size"), "{}", err(&usage));
+    let missing = cap(&["64M", "--", "hgl-ai-no-such-command"]);
+    assert_eq!(missing.status.code(), Some(127));
+}
+
+fn blocked(args: &[&str]) -> Output {
+    let mut child = cap(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _input = child.stdin.take().unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn command_exits_and_errors_are_distinct() {
+    for (args, status, ran) in [
+        (vec!["1G", "--", "true"], 0, true),
+        (vec!["1G", "--", "sh", "-c", "exit 101"], 101, true),
+        (vec!["1G", "--", "sh", "-c", "exit 127"], 127, true),
+        (vec!["1G", "--", "sh", "-c", "exit 137"], 137, true),
+        (vec!["1G", "--", "hgl-ai-no-such-command"], 127, false),
+        (vec!["1G", "--", "."], 126, false),
+        (vec!["1G", "--soft", "0G", "--", "true"], 2, false),
+        (vec!["1G", "--soft-time", "2x", "--", "true"], 2, false),
+        (vec!["1G", "--profile", "unknown", "--", "true"], 2, false),
+    ] {
+        let record = check(&args, &cap(&args).output().unwrap());
+        assert_eq!(record["exit"], status, "{record}");
+        assert_eq!(record["result"].is_object(), ran, "{record}");
+    }
+}
+
+#[test]
+fn both_soft_warnings_arrive_before_the_command_is_released() {
+    let args = ["1G", "--soft-time", "0s", "--soft", "1B", "--", "cat"];
+    let mut child = cap(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut lines = String::new();
+    for _ in 0..2 {
+        assert_ne!(stderr.read_line(&mut lines).unwrap(), 0, "{lines}");
+        let line: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(line["cap"], "soft");
+    }
+    child.stdin.take().unwrap().write_all(b"continued").unwrap();
+    let mut out = child.wait_with_output().unwrap();
+    assert_eq!(out.stdout, b"continued");
+    assert_ne!(stderr.read_line(&mut lines).unwrap(), 0);
+    assert_eq!(stderr.read_line(&mut lines).unwrap(), 0);
+    out.stderr = lines.into_bytes();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 0);
+    assert_eq!(record["lines"][0]["soft"], "0s");
+    assert_eq!(record["lines"][1]["soft"], "1B");
+    assert!(record["result"]["peak_bytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn hard_time_limit_stops_a_term_resistant_tree() {
+    let args = [
+        "1G",
+        "--time",
+        "1",
+        "--kill-after",
+        "0",
+        "--",
+        "sh",
+        "-c",
+        "trap '' TERM; exec 3<&0; cat <&3 & echo $$ $!; wait",
+    ];
+    let out = blocked(&args);
+    let record = check(&args, &out);
+    assert_eq!(record["result"]["time_limit"], true, "{record}");
+    assert_eq!(record["result"]["killed"], true);
+    assert_eq!(record["exit"], 137);
+    let ids = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(ids.split_whitespace().count(), 2);
+    for pid in ids.split_whitespace() {
+        assert!(
+            hgl_ai_cap::procs::get(pid.parse().unwrap()).is_none_or(|p| p.zombie),
+            "{pid} survived"
+        );
+    }
+}
+
+#[test]
+fn resident_helper() {
+    if std::env::var_os("CAP_RESIDENT_HELPER").is_some() {
+        let v = vec![42u8; 32 << 20];
+        std::hint::black_box(&v);
+        std::thread::park();
+        std::hint::black_box(v);
+    }
+}
+
+#[test]
+fn hard_memory_limit_reports_the_sampled_peak() {
+    // Select the sampled method even on a host with a user bus. This proof
+    // runs on both platforms without requesting a kernel OOM.
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "16M",
+        "--no-address-limit",
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "resident_helper",
+    ];
+    let out = cap(&args)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("CAP_RESIDENT_HELPER", "1")
+        .output()
+        .unwrap();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 137, "{record}");
+    assert_eq!(record["result"]["memory_limit"], true);
+    assert!(record["result"]["peak_bytes"].as_u64().unwrap() > 16 << 20);
+}
+
+#[test]
+fn reviewer_can_write_only_the_test_tree_and_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["task", "task-test", "sessions/mine", "sessions/other"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("sessions/other/private"), "other").unwrap();
+    std::os::unix::fs::symlink(root.join("task"), root.join("task-test/link")).unwrap();
+    for profile in [vec!["--profile", "reviewer"], vec![]] {
+        let mut args = vec!["1G"];
+        args.extend(profile);
+        args.extend([
+            "--writable",
+            "task-test",
+            "--writable",
+            "sessions/mine",
+            "--",
+            "sh",
+            "-c",
+            r#"set -e
+            echo yes > task-test/ok
+            echo yes > sessions/mine/ok
+            if (echo forbidden > task/out) 2>/dev/null; then exit 11; fi
+            if (echo forbidden > task-test/link/out) 2>/dev/null; then exit 12; fi
+            if (echo forbidden > sessions/other/out) 2>/dev/null; then exit 13; fi
+            if cat sessions/other/private 2>/dev/null; then exit 14; fi"#,
+        ]);
+        let out = cap(&args).current_dir(root).output().unwrap();
+        assert!(out.status.success(), "{}", err(&out));
+        assert_eq!(check(&args, &out)["exit"], 0);
+        assert!(root.join("task-test/ok").exists() && root.join("sessions/mine/ok").exists());
+        assert!(!root.join("task/out").exists() && !root.join("sessions/other/out").exists());
+    }
+    let args = [
+        "1G",
+        "--writable",
+        "task-test/link",
+        "--",
+        "touch",
+        "task/out",
+    ];
+    let out = cap(&args).current_dir(root).output().unwrap();
+    assert_eq!(check(&args, &out)["exit"], 1);
+    assert!(!root.join("task/out").exists());
+}
+
+#[test]
+fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [
+        "task",
+        "task-test",
+        "login/sessions/mine",
+        "login/sessions/other",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    for name in [
+        "binding.json",
+        "task/source",
+        "login/.credentials.json",
+        "login/sessions/other/private",
+    ] {
+        std::fs::write(root.join(name), "fixture").unwrap();
+    }
+    symlink(
+        root.join("login/.credentials.json"),
+        root.join("login/sessions/mine/.credentials.json"),
+    )
+    .unwrap();
+    let seat = root.join("seat-example");
+    std::fs::write(
+        &seat,
+        r#"#!/bin/sh
+set -e
+cat binding.json task/source login/sessions/mine/.credentials.json
+if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
+if (echo forbidden > binding.json) 2>/dev/null; then exit 12; fi
+if cat login/sessions/other/private 2>/dev/null; then exit 13; fi
+if (echo forbidden > login/.credentials.json) 2>/dev/null; then exit 14; fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&seat, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "reviewer",
+        "--writable",
+        "task-test",
+        "--writable",
+        "login/sessions/mine",
+        "--",
+        "./seat-example",
+        "run",
+        "--binding",
+        "binding.json",
+        "--cwd",
+        "task",
+    ];
+    let out = cap(&args)
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("HGL_AI_HOST_FILE", root.join("absent"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", err(&out));
+    assert_eq!(out.stdout, b"fixturefixturefixture");
+    assert_eq!(check(&args, &out)["exit"], 0);
+}
+
+#[test]
+fn stop_is_forwarded_and_reported_once() {
+    let args = ["1G", "--", "sh", "-c", "echo ready; exec cat"];
+    let mut child = cap(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _input = child.stdin.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    // SAFETY: the cap process is our unreaped child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let record = check(&args, &child.wait_with_output().unwrap());
+    assert_eq!(record["exit"], 143, "{record}");
+    assert_eq!(record["result"]["forwarded"], true);
+    assert_eq!(record["result"]["stopped"], true);
+}

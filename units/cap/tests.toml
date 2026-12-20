@@ -1,0 +1,20 @@
+# The release tests of cap (file.tester.tests.v1, design/v3/5-build-and-change.md),
+# run whole on a build's artifacts. Until v3's tester reads it, `sh ci/v3-gate.sh
+# cap` runs these tiers.
+repo = "hgl-ai"
+unit = "cap"
+
+# No real time, no process, no hub.
+[[step]]
+name = "unit"
+run = "tests/unit --format=json"
+parser = "cargo"
+time = "10m"
+
+# The built command, its stderr contract, real trees and sandbox grants.
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["step:unit"]
+time = "20m"
