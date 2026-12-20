@@ -20,7 +20,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout};
-use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, State};
+use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, Seat, State};
 use serde_json::json;
 
 const COMMON: &str = "operator = \"operator\"\n\
@@ -148,6 +148,229 @@ impl Fixture for Nats {
 #[tokio::test]
 async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
+}
+
+// The old bridge interpolated the raw control name in both subjects.
+// Changing a durable's filters carries over its pending notes and cursor.
+async fn incompatible_control_inbox(name: &str, pending: bool) {
+    let f = Nats::start().await;
+    let reader = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::Control { name: name.into() };
+    let durable = format!("control-{name}");
+    let filters = [format!("note.{name}"), format!("note.control.{name}")];
+    let mut old = reader.consume(&durable, &filters).await.unwrap();
+    let note = || Draft::new("note.note", json!({}));
+    let sent = if pending {
+        // The raw spelling a_5fb is the encoded key of a different seat, a_b.
+        let other = Seat::from_key("control.a_5fb").unwrap();
+        assert_ne!(seat, other);
+        sender.send_note_to(&other, note()).await.unwrap()
+    } else {
+        // The cursor passes an encoded note that the old filters missed.
+        let missed = sender.send_note_to(&seat, note()).await.unwrap();
+        let legacy = sender.send_note(name, note()).await.unwrap();
+        assert!(missed.place.seq < legacy.place.seq);
+        legacy
+    };
+    let got = old.next().await.unwrap().unwrap();
+    assert_eq!(got.place(), &sent.place);
+    if pending {
+        got.nak(std::time::Duration::ZERO).await.unwrap();
+    } else {
+        got.ack().await.unwrap();
+    }
+    drop(old);
+    let stream = f.hub.admin().get_stream("NOTE").await.unwrap();
+    let consumer = format!("seat-host~{durable}");
+    let before = stream.consumer_info(&consumer).await.unwrap();
+    assert_eq!(before.num_ack_pending, usize::from(pending));
+    assert_eq!(before.delivered.stream_sequence, sent.place.seq);
+    let result = reader.note_inbox(&durable, &seat).await.map(drop);
+    assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
+    let after = stream.consumer_info(&consumer).await.unwrap();
+    assert_eq!(after.config, before.config);
+    assert_eq!(after.delivered, before.delivered);
+    assert_eq!(after.ack_floor, before.ack_floor);
+    assert_eq!(after.num_ack_pending, before.num_ack_pending);
+}
+
+#[tokio::test]
+async fn inbox_refuses_a_foreign_pending_control_note() {
+    incompatible_control_inbox("a_5fb", true).await;
+}
+
+#[tokio::test]
+async fn inbox_refuses_a_control_cursor_past_an_unread_note() {
+    incompatible_control_inbox("c_d", false).await;
+}
+
+#[tokio::test]
+async fn inbox_stops_on_a_foreign_redelivery_inherited_through_a_serial_reader() {
+    let f = Nats::start().await;
+    let sender = f.connect("noter").await;
+    let other = Seat::from_key("control.a_5fb").unwrap();
+    let seat = Seat::from_key("control.a_5f5fb").unwrap();
+    let durable = "control-a_5fb";
+    let note = || Draft::new("note.note", json!({}));
+    let foreign = sender.send_note_to(&other, note()).await.unwrap();
+    {
+        let reader = f.connect("seat-host").await;
+        let raw = ["note.a_5fb".into(), "note.control.a_5fb".into()];
+        let mut old = reader.consume(durable, &raw).await.unwrap();
+        let got = old.next().await.unwrap().unwrap();
+        assert_eq!(got.place(), &foreign.place);
+        got.nak(std::time::Duration::ZERO).await.unwrap();
+    }
+    // A serial reader updates the subjects without pulling the pending note.
+    {
+        let reader = f.connect("seat-host").await;
+        drop(
+            reader
+                .consume(durable, &seat.note_filters().unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    sender.send_note_to(&seat, note()).await.unwrap();
+    let reader = f.connect("seat-host").await;
+    let mut inbox = reader.note_inbox(durable, &seat).await.unwrap();
+    assert_eq!(inbox.opened_pending, 1);
+    let result = inbox.deliveries.next().await.unwrap();
+    assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
+    assert!(inbox.deliveries.next().await.is_none());
+    let stream = f.hub.admin().get_stream("NOTE").await.unwrap();
+    let info = stream
+        .consumer_info("seat-host~control-a_5fb")
+        .await
+        .unwrap();
+    assert_eq!(info.delivered.consumer_sequence, 2);
+    assert_eq!((info.num_ack_pending, info.num_pending), (1, 1));
+    assert!(info.ack_floor.stream_sequence < foreign.place.seq);
+}
+
+#[tokio::test]
+async fn inbox_stops_on_a_foreign_subject_after_replacement_between_pulls() {
+    let f = Nats::start().await;
+    let reader = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::from_key("worker.impl.x.1").unwrap();
+    let other = Seat::from_key("worker.impl.x.2").unwrap();
+    let mut notes = reader.note_inbox("work", &seat).await.unwrap().deliveries;
+    let note = || Draft::new("note.note", json!({}));
+    sender.send_note_to(&seat, note()).await.unwrap();
+    notes.next().await.unwrap().unwrap().ack().await.unwrap();
+
+    // The next pull succeeds by name without going through Reader::reopen.
+    let stream = f.hub.admin().get_stream("NOTE").await.unwrap();
+    let name = "seat-host~work";
+    stream.delete_consumer(name).await.unwrap();
+    drop(reader.note_inbox("work", &other).await.unwrap());
+    let foreign = sender.send_note_to(&other, note()).await.unwrap();
+    let result = notes.next().await.unwrap();
+    assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
+    assert!(notes.next().await.is_none());
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!(info.delivered.stream_sequence, foreign.place.seq);
+    assert_eq!(info.delivered.consumer_sequence, 1);
+    assert_eq!(info.num_ack_pending, 1);
+    assert!(info.ack_floor.stream_sequence < foreign.place.seq);
+}
+
+#[tokio::test]
+async fn inbox_accepts_the_same_control_subjects_in_reverse_order() {
+    let f = Nats::start().await;
+    let reader = f.connect("seat-host").await;
+    let seat = Seat::from_key("control.desk").unwrap();
+    let mut filters = seat.note_filters().unwrap();
+    filters.reverse();
+    let mut old = reader.consume("control-desk", &filters).await.unwrap();
+    let sent = f
+        .connect("noter")
+        .await
+        .send_note("desk", Draft::new("note.note", json!({})))
+        .await
+        .unwrap();
+    let held = old.next().await.unwrap().unwrap();
+    drop(old);
+    // Both the cap upgrade and a subsequent strict-create conflict
+    // preserve the existing order and pending delivery.
+    drop(reader.note_inbox("control-desk", &seat).await.unwrap());
+    let mut inbox = reader.note_inbox("control-desk", &seat).await.unwrap();
+    let stream = f.hub.admin().get_stream("NOTE").await.unwrap();
+    let info = stream
+        .consumer_info("seat-host~control-desk")
+        .await
+        .unwrap();
+    assert_eq!(info.config.filter_subjects, filters);
+    assert_eq!(info.config.max_ack_pending, -1);
+    assert_eq!(inbox.opened_pending, 1);
+    held.nak(std::time::Duration::ZERO).await.unwrap();
+    let replay = inbox.deliveries.next().await.unwrap().unwrap();
+    assert_eq!((replay.place(), replay.delivered), (&sent.place, 2));
+    replay.ack().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_seat_inbox_can_read_ahead_and_its_floor_stops_at_a_gap() {
+    let f = Nats::start().await;
+    let hub = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::from_key("control.desk_5fa").unwrap();
+    let filters = seat.note_filters().unwrap();
+    let mut general = filters.clone();
+    general.push("evt.docs.>".into());
+    let _serial = hub.consume("service", &general).await.unwrap();
+    let _events = hub.consume("desk", &["evt.docs.>".into()]).await.unwrap();
+    let mut notes = hub.note_inbox("desk", &seat).await.unwrap().deliveries;
+    let admin = f.hub.admin();
+    let stream = admin.get_stream("NOTE").await.unwrap();
+    let events = admin.get_stream("EVT").await.unwrap();
+    for (s, name) in [
+        (&stream, "seat-host~service"),
+        (&events, "seat-host~service"),
+        (&events, "seat-host~desk"),
+    ] {
+        assert_eq!(
+            s.consumer_info(name).await.unwrap().config.max_ack_pending,
+            1
+        );
+    }
+    let name = "seat-host~desk";
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!(info.config.max_ack_pending, -1);
+    assert_eq!(info.config.filter_subjects, filters);
+    let first = sender
+        .send_note("desk_a", Draft::new("note.note", json!({})))
+        .await
+        .unwrap();
+    let answer = sender
+        .send_note_to(&seat, Draft::new("note.test", json!({})))
+        .await
+        .unwrap();
+    let held = notes.next().await.unwrap().unwrap();
+    assert_eq!(held.place(), &first.place);
+    let held = held.into_acker();
+    held.in_progress().await.unwrap();
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!((info.num_ack_pending, info.num_pending), (1, 1));
+    let got = notes.next().await.unwrap().unwrap();
+    assert_eq!(got.place(), &answer.place);
+    got.ack().await.unwrap();
+    let info = stream.consumer_info(name).await.unwrap();
+    assert_eq!((info.num_ack_pending, info.num_pending), (1, 0));
+    assert!(info.ack_floor.stream_sequence < first.place.seq);
+    assert!(
+        !hub.settled("seat-host", "desk", &answer.place)
+            .await
+            .unwrap()
+    );
+    held.term().await.unwrap();
+    assert!(
+        hub.settled("seat-host", "desk", &answer.place)
+            .await
+            .unwrap()
+    );
 }
 
 /// What the hub in memory's own tests hold of it, on NATS: a delivery dropped unsettled

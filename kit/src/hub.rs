@@ -34,6 +34,30 @@ pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 pub const EVENTS: &str = "EVT";
 pub const NOTES: &str = "NOTE";
 
+fn is_token(t: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !t.is_empty() && t.chars().all(ok)
+}
+
+fn check_durable(durable: &str) -> Result<()> {
+    if !is_token(durable) {
+        return Err(HubError::Invalid(format!(
+            "{durable:?} is not a durable name"
+        )));
+    }
+    Ok(())
+}
+
+fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
+    // Seat::note_filters gives one or two distinct subjects.
+    if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
+        return Err(HubError::Invalid(format!(
+            "note durable {durable} has different recipient filters"
+        )));
+    }
+    Ok(())
+}
+
 /// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
 pub(crate) fn some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
 where
@@ -789,6 +813,14 @@ impl Delivery {
         }
     }
 
+    /// Keep only the settlement handle, releasing the payload. A bridge can
+    /// index it by place and note id, renew it while held, and return it once
+    /// for redelivery when ready to read the body again. Dropping it unsettled
+    /// has the same effect as dropping this delivery.
+    pub fn into_acker(self) -> Box<dyn Acker> {
+        self.acker
+    }
+
     /// Done with: it is not given again.
     pub async fn ack(&self) -> Result<()> {
         self.acker.ack().await
@@ -817,6 +849,10 @@ pub trait Acker: Send + Sync {
     async fn nak(&self, delay: Duration) -> Result<()>;
     async fn term(&self) -> Result<()>;
     async fn in_progress(&self) -> Result<()>;
+    /// Retire an older handle when a redelivery of the same place on the
+    /// same durable replaces it. Returning the old delivery on drop here
+    /// could immediately displace its replacement, over and over.
+    fn superseded(self: Box<Self>) {}
 }
 
 struct Inert;
@@ -839,6 +875,17 @@ impl Acker for Inert {
 
 /// The messages of a consumer, in the order of their places, at least once each.
 pub type Deliveries = BoxStream<'static, Result<Delivery>>;
+
+/// One seat's durable inbox. The opening snapshot includes earlier deliveries
+/// still awaiting acknowledgement, even those awaiting delayed redelivery.
+/// A prior holder may still settle them. Never wait for this count to arrive
+/// before reading new notes.
+pub struct NoteInbox {
+    pub opened_pending: usize,
+    /// Stream sequence delivered through at open, not an acknowledgement floor.
+    pub opened_through: u64,
+    pub deliveries: Deliveries,
+}
 
 /// The revisions of one document as they are written, the current one first.
 pub type Revisions = BoxStream<'static, Result<Doc>>;
@@ -915,13 +962,22 @@ pub trait Hub: Send + Sync {
     /// acknowledged is not given again to that name.
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries>;
 
+    /// Open the bridge's durable on exactly this seat's note subjects. Later
+    /// notes can arrive with earlier deliveries still outstanding. Use one
+    /// reader per durable and [Delivery::into_acker] for held notes. An
+    /// existing note durable must already have the same set of subjects.
+    async fn note_inbox(&self, _durable: &str, _seat: &Seat) -> Result<NoteInbox> {
+        Err(HubError::Invalid("note inboxes are unsupported".into()))
+    }
+
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
-    /// settlement whose settler stopped before it could write it down. On JetStream: the
-    /// message is not pending for that consumer.
+    /// settlement whose settler stopped before it could write it down. Both hubs
+    /// confirm notes only through the acknowledgement floor. A later note can be
+    /// acknowledged and still read as false while an earlier one is outstanding.
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool>;
 
     /// `doc.<unit>.<key>` as it is now (`state_get`).

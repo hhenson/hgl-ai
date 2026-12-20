@@ -34,6 +34,30 @@ or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
 `Draft::from_parts` stamps a worker or topic and its role, `Draft::binding` the
 account and model. `Envelope::recipient` and `Envelope::from_seat` read either form.
 
+For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
+with the same durable and one reader per seat. JetStream uses strict creation
+on open and reopen. Only removing a pre-existing cap requires an update.
+Keep the durable in place during this upgrade. Both hubs refuse a durable
+with different note subjects. Order is immaterial.
+Changing filters in place would retain old pending deliveries and could skip
+newly matched notes behind the cursor.
+JetStream can still return an older pending note or pull from a replacement
+durable. A subject outside the seat's filters ends the inbox with an error
+and leaves the note unsettled.
+`opened_pending` counts all unacknowledged notes, including those inherited
+from earlier filters, and `opened_through`
+gives the delivered stream sequence. Earlier deliveries can still be renewed,
+settled or redelivered. Keep reading even while some are outstanding.
+
+JetStream pulls one note on demand with no cap on outstanding acknowledgements.
+Index held notes by place and id. Keep `Delivery::into_acker()` to release the
+body and renew with `in_progress`. To read the body again, `nak` once when
+ready. If a redelivery replaces a live handle, retire the old handle with
+`superseded()` to avoid returning the replacement on drop. Acknowledge after
+the recorded end, including at the destination of a move. Both hubs confirm
+note settlement only through the acknowledgement floor. General JetStream
+consumers still take one outstanding delivery per stream.
+
 `Draft::host` addresses a request to one fleet host. `Hub::host` gives the host of
 a per-host identity. A single identity takes every request. For a shared request,
 a per-host service can implement `Unit::request_host` to read who owns the work
@@ -127,6 +151,14 @@ contents of a named file or carrying other fields such as `control`.
   and actual input. Use synthetic input in these tests.
 
 ## Sources
+
+The note inbox (#2683) adapts v2 at `bbd69a26a`, `crates/bus/src/notes.rs`
+(opening snapshot and single pull), `configure_inbox` in
+`crates/bus/src/lib.rs` (durable update) and `crates/bus/tests/live/{notes,priority}.rs`
+(pending delivery and replay). V2 preserves an existing cap by default.
+The kit seat inbox explicitly removes it after checking the subjects.
+It omits v2 broadcasts, screen provisioning,
+timed startup barrier and batch drain. Bridge dispatch belongs to #2538.
 
 The usage exit and its closed-stderr test follow v2's `crates/hgl-ai/src/main.rs`
 and `tests/closed_stdout.rs`. The caller supplies the environment as in
