@@ -7,6 +7,7 @@ use std::{fs, path::Path};
 mod election;
 #[path = "../../../tests/support/examples.rs"]
 mod examples;
+mod placement;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";
 const LINUX: &str = "host-a";
@@ -653,7 +654,7 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
 mod execution {
     use super::*;
     use crate::integration::git;
-    fn origin(root: &Path) -> String {
+    pub(super) fn origin(root: &Path) -> String {
         let unit = root.join("units/demo");
         fs::create_dir_all(&unit).unwrap();
         fs::write(
@@ -670,7 +671,7 @@ mod execution {
     }
 
     impl Site {
-        fn checkout(&self, origin: &Path, task: bool) {
+        pub(super) fn checkout(&self, origin: &Path, task: bool) {
             let root = self.root.path().canonicalize().unwrap();
             git(&root, &["clone", "-q", origin.to_str().unwrap(), "src"]);
             let key = format!(
@@ -792,9 +793,11 @@ mod execution {
             Some(LINUX)
         );
         let h = linux.h.as_ref();
-        pair.refresh_presence(other.h.as_ref(), THIRD)
-            .await
-            .unwrap();
+        assert!(
+            pair.validate_local(other.h.as_ref(), &json!({"request":{"body":b}}), None)
+                .await
+                .is_err()
+        );
         assert_eq!(get(h, THIRD).await.unwrap().value["package_present"], false);
         let r = linux
             .worker

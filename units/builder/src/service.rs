@@ -931,6 +931,7 @@ impl Worker {
             .lane
             .git(&job.ws.src, &["show", "HEAD:units/release/release.toml"])?;
         let list: Value = toml::from_str(&list)?;
+        self.refresh_inputs(h, r).await?;
         let rows = records(h).await?;
         let mut packed = Vec::new();
         let mut builds = BTreeSet::new();
@@ -1153,12 +1154,20 @@ impl Worker {
                     if m.env.host.is_some() {
                         self.validate_local(h.as_ref(), &r["asked"], None).await?;
                     } else {
-                        match self.route(h.as_ref(), m).await? {
-                            Some(host) => ensure!(host == here, "placement changed"),
-                            None => {
-                                unsupported(h.as_ref(), &mut r);
-                                return self.submit(h, r).await;
-                            }
+                        // The kit has already pinned this delivery here. Recheck
+                        // eligibility, never make load a second admission test.
+                        self.refresh_inputs(h.as_ref(), &m.body).await?;
+                        if self
+                            .select(h.as_ref(), &m.body, Some(&m.env.sender), Some(here))
+                            .await?
+                            .is_none()
+                        {
+                            ensure!(
+                                self.route(h.as_ref(), m).await?.is_none(),
+                                "builder no longer eligible"
+                            );
+                            unsupported(h.as_ref(), &mut r);
+                            return self.submit(h, r).await;
                         }
                     }
                 }

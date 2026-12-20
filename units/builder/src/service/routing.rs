@@ -55,7 +55,8 @@ impl Worker {
         sender: Option<&str>,
         destination: Option<&str>,
     ) -> Result<Option<String>> {
-        self.select_plan(h, b, sender, destination, None).await
+        self.select_plan(h, b, sender, destination, None, None)
+            .await
     }
 
     async fn select_plan(
@@ -65,6 +66,7 @@ impl Worker {
         sender: Option<&str>,
         destination: Option<&str>,
         without: Option<&str>,
+        task: Option<u64>,
     ) -> Result<Option<String>> {
         self.check_identity(h)?;
         let mut pin = b["host"].as_str().map(String::from);
@@ -92,9 +94,6 @@ impl Worker {
             );
             require(field(&source.value, "host")?)?;
         }
-        if let Some(host) = destination {
-            require(host)?;
-        }
         if pin.is_none()
             && b["platform"].is_null()
             && b["arch"].is_null()
@@ -105,7 +104,8 @@ impl Worker {
         }
         let mut rows = self.inventory(h).await?;
         rows.retain(|r| {
-            pin.as_ref().is_none_or(|p| *p == r.label)
+            destination.is_none_or(|host| r.label == host)
+                && pin.as_ref().is_none_or(|p| *p == r.label)
                 && b["platform"]
                     .as_str()
                     .is_none_or(|p| p == r.platform.as_str())
@@ -116,15 +116,34 @@ impl Worker {
         if rows.is_empty() {
             return Ok(None);
         }
-        let (recipe, packages) = self.placement_data(h, b).await?;
+        let (mut recipe, packages) = self.placement_data(h, b).await?;
         let trigger = request::trigger(b);
+        let mut steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
+        let generated_checks = b["repo"] == "hgl-ai";
+        if let Some(recipe) = &mut recipe {
+            // Like Lane::prepare, the unit runs without path filtering.
+            for step in &mut recipe.steps {
+                step.paths = None;
+            }
+            if generated_checks {
+                crate::lane::add_checks(recipe, field(b, "purpose")?, "HEAD", "checks")?;
+                if let Some(only) = &mut steps
+                    && trigger != crate::build::Trigger::Manual
+                {
+                    only.extend(
+                        recipe
+                            .steps
+                            .iter()
+                            .filter(|s| s.name.starts_with("checks-"))
+                            .map(|s| s.name.clone()),
+                    );
+                }
+            }
+        }
         let mut plan = sdk::Plan {
-            generated_checks: b["repo"] == "hgl-ai"
-                && trigger != crate::build::Trigger::Manual
-                && crate::lane::generated_checks(field(b, "purpose")?)
-                    .any(|check| without != Some(format!("checks-{check}").as_str())),
+            generated_checks,
             trigger,
-            steps: serde_json::from_value(b["steps"].clone())?,
+            steps,
             measurement: b["measurement"] == true,
             arch: b["arch"].as_str().map(String::from),
             without: without.map(String::from),
@@ -153,11 +172,8 @@ impl Worker {
                     && (pending(&r) || judged(&r))
                     && let (Some(repo), Some(head)) = (r["repo"].as_str(), r["head"].as_str())
                 {
-                    row.change_slots.push(ChangeSlot::of(
-                        repo,
-                        r["issue"].as_u64().unwrap_or(0),
-                        head,
-                    ));
+                    row.change_slots
+                        .push(ChangeSlot::of(repo, task_issue(&r).unwrap_or(0), head));
                 }
             }
         }
@@ -166,7 +182,7 @@ impl Worker {
         };
         let change = ChangeSlot::of(
             field(b, "repo")?,
-            b["issue"].as_u64().unwrap_or(0),
+            task.or_else(|| b["issue"].as_u64()).unwrap_or(0),
             field(b, "head")?,
         );
         if rows
@@ -221,7 +237,8 @@ impl Worker {
                 if unit == "release" || required.is_some_and(|m| !m.contains_key(unit)) {
                     continue;
                 }
-                if required.is_none_or(|m| m.get(unit) == Some(&v["version"]))
+                if required
+                    .is_none_or(|m| v["version"].is_string() && m.get(unit) == Some(&v["version"]))
                     && package_available(saved, v, b, &row.label, os, arch)
                     && (if row.label == self.lane.cfg.host {
                         self.has_package(work(v))
@@ -271,7 +288,14 @@ impl Worker {
             if let Some(existing) = h.doc_get(&key(id)).await? {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
-            return self.select(h, &m.body, Some(&m.env.sender), None).await;
+            let task = m
+                .env
+                .about
+                .as_ref()
+                .and_then(|about| about.issue.or(about.pr));
+            return self
+                .select_plan(h, &m.body, Some(&m.env.sender), None, None, task)
+                .await;
         }
         Ok(Some(saved_host(h, id, true).await?))
     }
@@ -283,8 +307,9 @@ impl Worker {
         without: Option<&str>,
     ) -> Result<()> {
         if let Some(here) = h.host() {
+            self.refresh_inputs(h, asked_body(asked)).await?;
             let selected = self
-                .select_plan(h, asked_body(asked), None, Some(here), without)
+                .select_plan(h, asked_body(asked), None, Some(here), without, None)
                 .await?;
             ensure!(selected.is_some(), "builder no longer eligible");
         }

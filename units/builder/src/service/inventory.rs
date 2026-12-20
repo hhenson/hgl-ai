@@ -40,6 +40,25 @@ impl Worker {
         }
     }
 
+    // Admission and preparation can repair a stale directory report.
+    // The shared placement hook itself must stay read-only.
+    pub(super) async fn refresh_inputs(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+        if h.host().is_some() && b["unit"] == "release" {
+            for row in records(h).await? {
+                if row["host"] == self.lane.cfg.host
+                    && row["repo"] == b["repo"]
+                    && row["purpose"] == "artifact"
+                    && row["status"] == "pass"
+                    && row["removed"] != true
+                    && row["package_present"] != self.has_package(work(&row))
+                {
+                    self.refresh_presence(h, field(&row, "id")?).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn share_placements(&self, h: &dyn Hub, only: Option<&str>) -> Result<()> {
         let root = self.lane.cfg.root.join("placement");
         if !root.is_dir() {
@@ -81,6 +100,37 @@ impl Worker {
         Ok(())
     }
 
+    async fn exact_recipe(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        unit: &str,
+        head: &str,
+    ) -> Result<Option<crate::Recipe>> {
+        crate::check_head(head)?;
+        let path = self.lane.cfg.root.join("placement").join(head).join(unit);
+        let text = if let Some(text) = optional(&path)? {
+            Some(text)
+        } else if let Some(d) = h.doc_get(&name(head, unit)).await? {
+            Some(field(&d.value, "recipe")?.to_owned())
+        } else if let Some(src) = self.lane.cfg.placement_sources.get(repo) {
+            let lane = self.lane.clone();
+            let src = src.clone();
+            let path = format!("{head}:units/{unit}/recipe.toml");
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let out = lane
+                    .exec
+                    .git(&src, &["show", &path])
+                    .map_err(|e| anyhow::anyhow!("reading placement recipe: {e:?}"))?;
+                Ok(out.ok.then_some(out.stdout))
+            })
+            .await??
+        } else {
+            None
+        };
+        Ok(text.as_deref().map(crate::Recipe::parse).transpose()?)
+    }
+
     pub(super) async fn placement_data(
         &self,
         h: &dyn Hub,
@@ -89,66 +139,93 @@ impl Worker {
         let unit = field(b, "unit")?;
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let repo = field(b, "repo")?;
+        let head = field(b, "head")?;
+        crate::check_head(head)?;
+        let purpose = field(b, "purpose")?;
         let root = self.lane.cfg.root.join("placement");
-        let rev = match b["purpose"].as_str() {
-            Some("gate") => b["base"].as_str(),
-            Some("iterate" | "custom" | "artifact" | "release") => b["head"].as_str(),
-            _ => None,
+        let main = || -> Result<Option<crate::Recipe>> {
+            Ok(optional(&root.join(unit))?
+                .as_deref()
+                .map(crate::Recipe::parse)
+                .transpose()?)
         };
-        let text = if let Some(head) = rev {
-            crate::check_head(head)?;
-            if let Some(text) = optional(&root.join(head).join(unit))? {
-                Some(text)
-            } else if let Some(d) = h.doc_get(&name(head, unit)).await? {
-                Some(field(&d.value, "recipe")?.to_owned())
-            } else if let Some(src) = self.lane.cfg.placement_sources.get(repo) {
-                let lane = self.lane.clone();
-                let src = src.clone();
-                let path = format!("{head}:units/{unit}/recipe.toml");
-                // An optional object store can lag a pushed candidate.
-                // A missing object cannot rule out this platform or SDK.
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let out = lane
-                        .exec
-                        .git(&src, &["show", &path])
-                        .map_err(|e| anyhow::anyhow!("reading placement recipe: {e:?}"))?;
-                    Ok(out.ok.then_some(out.stdout))
-                })
-                .await??
-            } else {
-                None
+        let base = b["base"].as_str().filter(|_| purpose == "gate");
+        let mut recipe = match purpose {
+            "gate" => {
+                self.exact_recipe(h, repo, unit, base.context("missing gate base")?)
+                    .await?
             }
-        } else {
-            Some(
-                fs::read_to_string(root.join(unit))
-                    .context("missing installed placement recipe")?,
-            )
+            "iterate" | "custom" | "artifact" | "release" => {
+                self.exact_recipe(h, repo, unit, head).await?
+            }
+            _ => Some(main()?.context("missing installed placement recipe")?),
         };
-        let recipe = text.as_deref().map(crate::Recipe::parse).transpose()?;
-        if let Some(recipe) = &recipe {
+        let source = self.lane.cfg.placement_sources.get(repo);
+        let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());
+        let mut packages = Value::Null;
+        let mut merged = None;
+        if let Some(base) = base.filter(|base| *base != head)
+            && (unit == "release" || check_omissions)
+            && let Some(src) = source
+        {
+            let lane = self.lane.clone();
+            let (src, base, head, unit) = (
+                src.clone(),
+                base.to_owned(),
+                head.to_owned(),
+                unit.to_owned(),
+            );
+            let (candidate, versions) =
+                tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &unit))
+                    .await??;
+            merged = Some(candidate);
+            packages = versions;
+        }
+
+        if let Some(r) = &mut recipe {
             ensure!(
-                recipe.unit.as_deref() == Some(unit) && recipe.repo == repo,
+                r.unit.as_deref() == Some(unit) && r.repo == repo,
                 "wrong placement recipe"
             );
+            // The lane requires the same approval on main and the
+            // candidate. An unavailable second copy cannot confirm one.
+            if check_omissions && !matches!(purpose, "artifact" | "release") {
+                let other = match purpose {
+                    "iterate" | "custom" => main()?,
+                    "gate" if merged.is_some() => merged,
+                    _ => self.exact_recipe(h, repo, unit, head).await?,
+                };
+                r.left_out.retain(|o| {
+                    other.as_ref().is_some_and(|other| {
+                        other.unit == r.unit && other.repo == r.repo && other.left_out.contains(o)
+                    })
+                });
+            }
         }
-        // The package list follows the requested source, independent of
-        // which revision supplies the execution recipe.
-        let mut packages = Value::Null;
-        if unit == "release" || b["purpose"] == "artifact" {
-            let head = field(b, "head")?;
-            crate::check_head(head)?;
+        if (unit == "release" || purpose == "artifact") && !base.is_some_and(|base| base != head) {
             if let Some(index) = optional(&root.join(head).join("packages.json"))? {
                 packages = serde_json::from_str(&index)?;
             } else if let Some(d) = h.doc_get(&name(head, "release")).await? {
                 packages = d.value["packages"].clone();
-            } else if unit == "release"
-                && let Some(src) = self.lane.cfg.placement_sources.get(repo)
-            {
+            } else if let Some(src) = source {
                 let lane = self.lane.clone();
                 let src = src.clone();
                 let head = head.to_owned();
-                packages = tokio::task::spawn_blocking(move || lane.package_versions(&src, &head))
-                    .await??;
+                let required = unit == "release";
+                packages = tokio::task::spawn_blocking(move || -> Result<_> {
+                    if !required {
+                        let manifest = format!("{head}:units/release/release.toml");
+                        let out = lane
+                            .exec
+                            .git(&src, &["cat-file", "-e", &manifest])
+                            .map_err(|e| anyhow::anyhow!("checking release manifest: {e:?}"))?;
+                        if !out.ok {
+                            return Ok(Value::Null);
+                        }
+                    }
+                    lane.package_versions(&src, &head)
+                })
+                .await??;
             }
         }
         Ok((recipe, packages))

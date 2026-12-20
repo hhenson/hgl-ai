@@ -46,7 +46,11 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     };
     let steps: Vec<_> = steps
         .into_iter()
-        .filter(|s| s.on_arch(job.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .filter(|s| {
+            s.on_arch(job.arch.as_deref())
+                && job.without.as_ref() != Some(&s.name)
+                && !crate::lane::omitted(&recipe.left_out, s, platform, job.arch.as_deref())
+        })
         .collect();
     let trigger = job.trigger.clone();
     let keys =
@@ -94,7 +98,18 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         return false;
     };
     let trigger = job.trigger.clone();
-    let mut any = job.generated_checks && steps.iter().any(|s| s.on_arch(b.arch.as_deref()));
+    if job.steps.is_some() && steps.iter().any(|s| !s.on_arch(b.arch.as_deref())) {
+        return false;
+    }
+    // The lane requires an applicable unit step before adding checks.
+    if job.generated_checks
+        && !recipe.steps.iter().any(|s| {
+            !s.name.starts_with("checks-") && s.applies(b.platform) && s.on_arch(b.arch.as_deref())
+        })
+    {
+        return false;
+    }
+    let mut any = false;
     let steps = steps
         .into_iter()
         .filter(|s| s.on_arch(b.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
@@ -105,6 +120,9 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
             continue;
         }
         any = true;
+        if crate::lane::omitted(&recipe.left_out, step, b.platform, b.arch.as_deref()) {
+            continue;
+        }
         if step
             .needs()
             .iter()

@@ -1,5 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
+mod placement;
 mod site;
 use crate::{
     Recipe,
@@ -120,6 +121,51 @@ pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static s
     ["change", "contracts", "units", "literals"]
         .into_iter()
         .filter(move |check| !main || *check != "change")
+}
+
+pub(crate) fn add_checks(
+    recipe: &mut Recipe,
+    purpose: &str,
+    main: &str,
+    checks: &str,
+) -> Result<()> {
+    let mut steps = Vec::new();
+    for check in generated_checks(purpose) {
+        let base = if matches!(check, "change" | "contracts") {
+            format!(" --base {main}")
+        } else {
+            String::new()
+        };
+        let run = format!("{checks} {check}{base}");
+        steps.push(serde_json::from_value(
+            json!({"name":format!("checks-{check}"),"run":run}),
+        )?);
+    }
+    ensure!(
+        !recipe.steps.iter().any(|s| s.name.starts_with("checks-")),
+        "reserved check name"
+    );
+    steps.append(&mut recipe.steps);
+    recipe.steps = steps;
+    Ok(())
+}
+
+// The caller has intersected the decisions on main and in the candidate.
+pub(crate) fn omitted(
+    decisions: &[Value],
+    step: &crate::recipe::Step,
+    platform: Platform,
+    arch: Option<&str>,
+) -> bool {
+    decisions.iter().any(|o| {
+        (o["platform"].is_null() || o["platform"] == platform.as_str())
+            && (o["arch"].is_null() || o["arch"].as_str() == arch)
+            && match o["what"].as_str() {
+                Some("target") => step.target.as_deref().is_some_and(|v| o["target"] == v),
+                Some("package") => step.package.as_deref().is_some_and(|v| o["package"] == v),
+                _ => false,
+            }
+    })
 }
 
 pub fn digest(input: &[u8]) -> u64 {
@@ -630,15 +676,11 @@ impl Lane {
         }
         let omissions = self.read_recipe(&ws, unit, "HEAD")?.left_out;
         let platform = self.exec.platform();
-        let left_out: Vec<_> = recipe
+        let decisions: Vec<_> = recipe
             .left_out
             .iter()
-            .filter(|o| {
-                landed.left_out.contains(o)
-                    && omissions.contains(o)
-                    && (o["platform"].is_null() || o["platform"] == platform.as_str())
-                    && (o["arch"].is_null() || o["arch"] == self.arch)
-            })
+            .filter(|o| landed.left_out.contains(o) && omissions.contains(o))
+            .cloned()
             .collect();
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
@@ -648,13 +690,7 @@ impl Lane {
         let left_out: std::collections::BTreeSet<_> = recipe
             .steps
             .iter()
-            .filter(|s| {
-                left_out.iter().any(|o| match o["what"].as_str() {
-                    Some("target") => s.target.as_deref().is_some_and(|v| o["target"] == v),
-                    Some("package") => s.package.as_deref().is_some_and(|v| o["package"] == v),
-                    _ => false,
-                })
-            })
+            .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
         let without = record["without"].as_str();
@@ -731,24 +767,7 @@ impl Lane {
         }
         if repo == "hgl-ai" {
             let checks = self.exec.step_dialect().quote(self.checks()?);
-            let mut steps = Vec::new();
-            for check in generated_checks(purpose) {
-                let base = if matches!(check, "change" | "contracts") {
-                    format!(" --base {main}")
-                } else {
-                    String::new()
-                };
-                let run = format!("{checks} {check}{base}");
-                steps.push(serde_json::from_value(
-                    json!({"name":format!("checks-{check}"),"run":run}),
-                )?);
-            }
-            ensure!(
-                !recipe.steps.iter().any(|s| s.name.starts_with("checks-")),
-                "reserved check name"
-            );
-            steps.append(&mut recipe.steps);
-            recipe.steps = steps;
+            add_checks(&mut recipe, purpose, main, &checks)?;
         }
         let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         if let Some(mut only) = only {
@@ -928,24 +947,6 @@ impl Lane {
         self.free_owned(&id)?;
         build
     }
-    pub(crate) fn package_versions(&self, src: &str, rev: &str) -> Result<Value> {
-        crate::check_head(rev)?;
-        let list: Value = toml::from_str(
-            &self.git(src, &["show", &format!("{rev}:units/release/release.toml")])?,
-        )?;
-        let mut versions = json!({});
-        for os in ["linux", "macos"] {
-            for arch in ["x86_64", "aarch64"] {
-                let mut inputs = json!({});
-                for unit in crate::service::release_units(&list, os, arch)? {
-                    inputs[unit] = self.version_at(src, &format!("units/{unit}"), rev)?.into();
-                }
-                versions[format!("{os}-{arch}")] = inputs;
-            }
-        }
-        Ok(versions)
-    }
-
     fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
         let object = self.git(

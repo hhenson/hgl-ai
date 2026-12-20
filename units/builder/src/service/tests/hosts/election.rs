@@ -178,3 +178,77 @@ async fn omitting_the_sole_step_keeps_the_generated_artifact_checks() {
     site.worker.quiesce();
     site.worker.drained().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn peer_cannot_submit_for_a_returning_owner() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let mut event = landed(&"a".repeat(40));
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    let id = next_id(&event, "demo-linux-x86_64");
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    linux.control("handover").await;
+    let read = memory.gate("get:doc.builder.control.host-a");
+    let (replayed, ()) = tokio::join!(mac.worker.handle(mac.h.clone(), &event), async {
+        read.reached().await;
+        linux.control("draining").await;
+        read.open();
+    });
+    replayed.unwrap();
+    let name = format!("doc.builder.artifact-owner.{id}");
+    let claim = mac.h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(claim["host"], LINUX);
+    assert!(claim["submission"].is_null());
+    assert!(mac.h.doc_get(&key(&id)).await.unwrap().is_none());
+    linux.worker.handle(linux.h.clone(), &event).await.unwrap();
+    assert_eq!(
+        get(linux.h.as_ref(), &id).await.unwrap().value["host"],
+        LINUX
+    );
+    linux.worker.quiesce();
+    linux.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_checks_the_submission_and_dispatches_a_lost_create_reply_once() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let mut event = landed(&"a".repeat(40));
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    let id = next_id(&event, "demo-linux-x86_64");
+    let name = format!("doc.builder.artifact-owner.{id}");
+    memory.cut(&key(&id), 0);
+    assert!(site.worker.handle(site.h.clone(), &event).await.is_err());
+    let h = site.h.as_ref();
+    let good = h.doc_get(&name).await.unwrap().unwrap().value;
+    let mut bad = good.clone();
+    bad["submission"]["host"] = MAC.into();
+    owner::replace(h, &name, bad).await.unwrap();
+    assert!(site.worker.handle(site.h.clone(), &event).await.is_err());
+    assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+    owner::replace(h, &name, good.clone()).await.unwrap();
+    // Reproduce a write accepted by the hub but never acknowledged.
+    h.doc_create(&key(&id), good["submission"].clone())
+        .await
+        .unwrap();
+    assert!(site.worker.active.lock().unwrap().is_empty());
+    site.worker
+        .resume_artifacts(site.h.clone(), false)
+        .await
+        .unwrap();
+    assert!(site.worker.active.lock().unwrap().contains_key(&id));
+    site.worker.handle(site.h.clone(), &event).await.unwrap();
+    assert_eq!(site.worker.active.lock().unwrap().len(), 1);
+    assert_eq!(
+        memory
+            .writes()
+            .iter()
+            .filter(|d| d.name == key(&id))
+            .count(),
+        1
+    );
+    site.worker.quiesce();
+    site.worker.drained().await;
+}

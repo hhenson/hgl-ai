@@ -61,6 +61,27 @@ impl Worker {
                 claim.value["asked"] == *asked && claim.value["landing"] == issue,
                 "artifact id collision"
             );
+            let owner = field(&claim.value, "host")?;
+            if let Some(row) = claim.value.get("submission") {
+                ensure!(
+                    row["host"] == owner
+                        && row["asked"] == *asked
+                        && row["id"] == id
+                        && row["landing"] == issue
+                        && row["purpose"] == "artifact"
+                        && row["repo"] == body["repo"]
+                        && row["unit"] == body["unit"]
+                        && row["head"] == body["head"]
+                        && row["platform"] == body["platform"]
+                        && row["arch"] == body["arch"]
+                        && if claim.value["unsupported"] == true {
+                            row["status"] == "not-run" && row["not_run_cause"] == "no-builder"
+                        } else {
+                            row["status"] == "queued"
+                        },
+                    "invalid artifact submission"
+                );
+            }
             if let Some(d) = h.doc_get(&key(id)).await? {
                 ensure!(
                     d.value["asked"] == *asked && d.value["landing"] == issue,
@@ -77,7 +98,10 @@ impl Worker {
                     d.value["host"] == claim.value["host"],
                     "wrong artifact owner"
                 );
-                if d.value["host"] == *here
+                if owner == here && d.value["status"] == "queued" {
+                    // The create may have succeeded just before a lost reply.
+                    self.dispatch(h, id.into());
+                } else if owner == here
                     && d.value["not_run_cause"] == "no-builder"
                     && d.value["published"] != true
                 {
@@ -86,7 +110,6 @@ impl Worker {
                 }
                 return Ok(());
             }
-            let owner = field(&claim.value, "host")?;
             if let Some(submission) = claim.value.get("submission") {
                 if owner != here {
                     return Ok(());
@@ -105,18 +128,12 @@ impl Worker {
                 }
                 return Ok(());
             }
-            if claim.value["unsupported"] != true
-                && self
+            if claim.value["unsupported"] == true
+                || self
                     .select(h.as_ref(), body, None, Some(owner))
                     .await?
-                    .is_some()
+                    .is_none()
             {
-                if owner != here {
-                    // Revisit if the owner retires before receiving the event.
-                    self.retry_claim(name);
-                    return Ok(());
-                }
-            } else {
                 let selected = self.select(h.as_ref(), body, None, None).await?;
                 let next = selected.as_ref().unwrap_or(here);
                 if next != owner || claim.value["unsupported"] != selected.is_none() {
@@ -131,6 +148,11 @@ impl Worker {
                 }
             }
 
+            // Reselection may have found the same peer eligible again.
+            if owner != here {
+                self.retry_claim(name);
+                return Ok(());
+            }
             let mut r = self.initial(h.as_ref(), id, asked.clone());
             r["landing"] = issue.into();
             let unavailable = claim.value["unsupported"] == true;
