@@ -49,8 +49,8 @@ use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name,
-    is_host, is_kind, is_seat, is_sender, reply_kind, unit_of,
+    Message, NOTES, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
+    check_kv_key, check_name, is_host, is_sender, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -361,6 +361,12 @@ impl NatsHub {
         pulled(reader)
             .map(move |m| m.and_then(|m| delivery(m, conn.clone())))
             .boxed()
+    }
+
+    async fn note(&self, target: NoteTarget<'_>, note: Draft) -> Result<SendReceipt> {
+        let mut msg = self.message(note);
+        let subject = msg.address_note(target)?;
+        self.put_once(&subject, &msg.env.id, &msg).await
     }
 
     /// Stamp `draft` as this identity.
@@ -1038,15 +1044,11 @@ impl Hub for NatsHub {
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        // `envelope.v1`: a kind `note.<word>`, to a seat.
-        if !is_kind(&note.kind) || !note.kind.starts_with("note.") || !is_seat(seat) {
-            let why = format!("a note of kind {:?} to seat {seat:?}", note.kind);
-            return Err(HubError::Invalid(why));
-        }
-        let subject = format!("note.{seat}");
-        let mut msg = self.message(note);
-        msg.env.to = Some(seat.to_owned());
-        self.put_once(&subject, &msg.env.id, &msg).await
+        self.note(NoteTarget::Legacy(seat), note).await
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.note(NoteTarget::Seat(seat), note).await
     }
 
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
