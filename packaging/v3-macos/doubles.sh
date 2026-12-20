@@ -4,6 +4,19 @@ set -eu
 fixture=${0%/commands/*}
 library=$fixture/Library
 state=$fixture/state
+# Owners belong to fixture paths, independent of the identity reading them.
+owner_path() {
+    case "$1" in
+        /*) path=$1 ;;
+        *) path=$PWD/$1 ;;
+    esac
+    owner=$state/owners$path.uid
+}
+record_owner() {
+    owner_path "$1"
+    /bin/mkdir -p "${owner%/*}"
+    echo "$2" > "$owner"
+}
 case "${0##*/}" in
     scutil) cat "$state/host" ;;
     id)
@@ -26,12 +39,18 @@ case "${0##*/}" in
     sysadminctl|dseditgroup) touch "$state/forbidden"; exit 1 ;;
     stat)
         if [ "$2" != %u ]; then exec /usr/bin/stat "$@"; fi
-        case "$3" in
-            /dev/console) echo 501 ;;
-            "$library/fixture-v3/a") echo 471 ;;
-            "$library/fixture-v3/b") cat "$state/build-owner" ;;
-            *) echo "${ROLE:-0}" ;;
-        esac ;;
+        if [ "$3" = /dev/console ]; then echo 501; exit 0; fi
+        owner_path "$3"
+        if [ -f "$owner" ]; then cat "$owner"; else echo 0; fi ;;
+    access)
+        [ "$1" = '!' ] && [ "$2" = -w ] || exit 1
+        # Neither role is in the package manager group.
+        bits=$(/usr/bin/stat -L -f %Lp "$3")
+        [ "$((0$bits & 002))" = 0 ] ;;
+    mkdir)
+        [ "$1" = -m ] && [ "$2" = 700 ] || exit 1
+        /bin/mkdir "$@"
+        record_owner "$3" "$ROLE" ;;
     df) printf 'Filesystem blocks Used Available\nfixture 1000 100 900\n' ;;
     sudo)
         if [ "$(cat "$state/root")" != 0 ]; then
@@ -41,6 +60,11 @@ case "${0##*/}" in
                 *) touch "$state/forbidden"; exit 1 ;;
             esac
             shift 4
+            if [ "$1" = /usr/bin/install ]; then
+                "$@"
+                record_owner "$5" "$uid"
+                exit 0
+            fi
             exec /usr/bin/env -i ROLE="$uid" "$@"
         fi
         case "$*" in
@@ -52,6 +76,16 @@ case "${0##*/}" in
         exec /usr/bin/env -i ROLE="$uid" "$@" ;;
     launchctl)
         [ "$(cat "$state/root")" = 0 ] || { touch "$state/forbidden"; exit 1; }
+        if [ "$1" = print-disabled ]; then
+            [ "$2" = system ] && [ ! -e "$state/override-error" ] || exit 5
+            echo 'disabled services = {'
+            for file in "$state"/disabled.*; do
+                [ -f "$file" ] || continue
+                printf '  "%s" => disabled\n' "${file##*/disabled.}"
+            done
+            echo '}'
+            exit 0
+        fi
         key=${2##*/}
         if [ "$1" = bootstrap ]; then key=${3##*/}; key=${key%.plist}; fi
         case "$key" in org.hgl-ai.v3.*) ;; *) touch "$state/forbidden"; exit 1 ;; esac
@@ -64,7 +98,8 @@ case "${0##*/}" in
         echo "$1 $key" >> "$state/writes"
         case "$1" in
             enable)
-                [ ! -e "$state/interrupt.$key" ] || exit 1 ;;
+                [ ! -e "$state/interrupt.$key" ] || exit 1
+                rm -f "$state/disabled.$key" ;;
             bootstrap)
                 [ "$2" = system ] && [ ! -e "$state/disabled.$key" ] || exit 1
                 [ ! -e "$state/refuse.$key" ] || exit 5

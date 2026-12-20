@@ -102,10 +102,8 @@ printf '%s\n' "$endpoint" | awk -F: '
     END { exit !ok }'
 step='expected host'
 [ "$(scutil --get LocalHostName)" = "$host" ] || exit 1
-step='staged tools'
+step='Git directory path'
 absolute "$git_dir"
-protected_dir "$git_dir"
-protected_file "$git_dir/git" 755
 step='trusted home parent'
 absolute "$seat_home"
 parent=${seat_home%/*}
@@ -118,7 +116,7 @@ case "$minimum" in ''|0*|*[!0-9]*) exit 1 ;; esac
 space=$(df -Pk "$parent")
 free=$(printf '%s\n' "$space" | awk 'NR==2 && $4 ~ /^[0-9]+$/ { print $4 }')
 [ "$free" -ge "$minimum" ] || exit 1
-echo 'unchanged target, authority, profile, tools and space'
+echo 'unchanged target, authority, profile and space'
 
 step='distinct role accounts'
 [ "$seat" != "$build" ] && [ "$seat_uid" != "$build_uid" ] &&
@@ -165,7 +163,18 @@ directories() {
         umask 077
         [ "$(id -u)" = "$2" ] || exit 1
         cd -P "$3"
-        [ "$(pwd -P)" = "$3" ] && [ -x "$5/git" ] || exit 1
+        [ "$(pwd -P)" = "$3" ] || exit 1
+        # Git is only on the service PATH. Permit package manager symlinks
+        # and system hardlinks, but neither role may replace the shared tool.
+        [ -f "$5/git" ] && [ -r "$5/git" ] && [ -x "$5/git" ] || exit 1
+        resolved=$(realpath "$5/git")
+        for entry in "$5" "$resolved"; do
+            while [ -n "$entry" ]; do
+                /bin/test ! -w "$entry"
+                [ "$(stat -f %u "$entry")" != "$2" ] || exit 1
+                entry=${entry%/*}
+            done
+        done
         dirs="work logs cache credentials bin"
         if [ "$1" = seat ]; then
             dirs="$dirs logins queue-bridge queue-deploy"
@@ -297,6 +306,24 @@ loaded() {
     case "$status" in 3|113|125) return 1 ;; *) exit 1 ;; esac
 }
 
+# A loaded service can still be disabled for the next boot.
+boot_override() {
+    step="$job launchd boot override"
+    overrides=$(launchctl print-disabled system)
+    disabled=$(printf '%s\n' "$overrides" | awk -v label="$label" '
+        $1=="disabled" && $2=="services" && $3=="=" && $4=="{" { header=1 }
+        $1=="}" { end=1 }
+        $1=="\"" label "\"" {
+            if (seen++ || $2!="=>") exit 1
+            if ($3=="disabled" || $3=="true") off=1
+            else if ($3!="enabled" && $3!="false") exit 1
+        }
+        END {
+            if (!(header && end)) exit 1
+            print (off ? "yes" : "no")
+        }')
+}
+
 job_state() {
     step="$job program"
     label=org.hgl-ai.v3.$job
@@ -329,6 +356,8 @@ job_state() {
         [ "$available" = yes ] || exit 1
         active=yes
     fi
+    boot_override
+    if [ "$mode" = verify ] && [ "$disabled" = yes ]; then exit 1; fi
 }
 
 install_job() {
@@ -359,11 +388,19 @@ install_job() {
     else
         echo "pending $job definition"
     fi
+    if [ "$mode" = apply ] && { [ "$disabled" = yes ] || [ "$active" = no ]; }; then
+        step="$job enable"
+        launchctl enable "system/$label"
+        boot_override
+        [ "$disabled" = no ] || exit 1
+        echo "changed $job enabled"
+    elif [ "$disabled" = yes ]; then
+        echo "pending $job enable"
+    fi
     if [ "$active" = yes ]; then
         echo "unchanged $job registered"
     elif [ "$mode" = apply ]; then
         step="$job register"
-        launchctl enable "system/$label"
         # A lost bootstrap reply can still leave the intended daemon loaded.
         launchctl bootstrap system "$plist" || :
         loaded || exit 1

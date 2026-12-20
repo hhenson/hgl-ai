@@ -5,8 +5,10 @@ role grants. No GUI, broker, vendor login or grant changes required.
 
 1. Verify the reviewed script and profile offline. Stage them in a private
    owner directory as `bootstrap.sh` and `profile`. Record both SHA-256 values
-   independently. Supply a root-owned 0755 Git under a trusted directory
-   accessible to both roles. Use real files and directories without ACLs.
+   independently. Select an existing complete Git installation accessible
+   to both roles, including its HTTPS helpers. Homebrew symlinks and Apple
+   hardlinks are supported. Neither role may write the Git path. Only the
+   service PATH includes it. Keep protected inputs free of symlinks and ACLs.
 2. As the build user stage the complete native Rust distribution offline in
    `$HOME/toolchain`, including libraries and real executable `bin/cargo` and
    `bin/rustc` (no download shims). Set the toolchain and bin directories to
@@ -46,6 +48,7 @@ sudo -n /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh -efu -c '
     d=$(mktemp -d "$library/.v3-install.XXXXXXXX")
     cleanup() { rm -rf "$d"; }
     trap cleanup EXIT
+    trap "exit 130" INT TERM HUP
     cat ./bootstrap.sh > "$d/bootstrap.sh"
     cat ./profile > "$d/profile"
     cd "$d"

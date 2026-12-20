@@ -15,13 +15,15 @@ runner=$stage/bootstrap.sh
 state=$fixture/state
 mkdir -p "$daemons" "$stage/tools" "$parent/a" "$parent/b/toolchain/bin" "$state" "$fixture/commands"
 chmod 755 "$library" "$daemons" "$parent" "$stage" "$stage/tools"
-for cmd in scutil id dscl sysadminctl dseditgroup stat df sudo launchctl; do
+for cmd in scutil id dscl sysadminctl dseditgroup stat df sudo launchctl mkdir access; do
     install -m 755 doubles.sh "$fixture/commands/$cmd"
 done
 # Redirect the reviewed script like client/macos.rs tests. No root/test switch
 # in the actual installer. Include the whole mock Library in ancestor checks.
 sed -e "s|^library=/Library$|library=$library|" \
     -e "s|^export PATH=|export PATH=$fixture/commands:|" \
+    -e "s|/bin/test ! -w|$fixture/commands/access ! -w|" \
+    -e "s|while \[ -n \"\$entry\" \]|while [ \"\$entry\" != \"$fixture\" ]|" \
     -e "s|while \[ -n \"\$dir\" \]|while [ \"\$dir\" != \"$fixture\" ]|" \
     bootstrap.sh > "$runner"
 chmod 755 "$runner"
@@ -33,7 +35,14 @@ printf '%s\n' host=fixture seat=_v3seat seat_uid=471 seat_gid=77 seat_home="$par
     min_free_kib=500 endpoint=nats://private.invalid:1234 > "$stage/profile"
 cp "$stage/profile" "$state/profile"
 echo 0 > "$state/root"
-echo 472 > "$state/build-owner"
+owner() {
+    mkdir -p "$state/owners${1%/*}"
+    echo "$2" > "$state/owners$1.uid"
+}
+owner "$parent/a" 471
+owner "$parent/b" 472
+owner "$parent/b/toolchain" 472
+owner "$parent/b/toolchain/bin" 472
 echo fixture > "$state/host"
 echo staff > "$state/groups"
 printf '%s\n' '_v3seat 471' '_v3build 472' '_old 470' > "$state/users"
@@ -47,10 +56,19 @@ account() {
 }
 account _v3seat 471 a
 account _v3build 472 b
-for file in "$stage/tools/git" "$parent/b/toolchain/bin/cargo" "$parent/b/toolchain/bin/rustc"; do
+for file in "$parent/b/toolchain/bin/cargo" "$parent/b/toolchain/bin/rustc"; do
     echo 'exit 99' > "$file"
     chmod 755 "$file"
+    owner "$file" 472
 done
+# An admin-managed Git symlink to a hardlinked executable. Never run it.
+mkdir "$library/package"
+printf '#!/bin/sh\ntouch "%s/forbidden"\n' "$state" > "$library/package/git"
+chmod 755 "$library/package/git"
+ln "$library/package/git" "$library/package/git-link"
+ln -s "$library/package/git" "$stage/tools/git"
+chmod 775 "$stage/tools" "$library/package"
+for path in "$stage/tools" "$library/package" "$library/package/git"; do owner "$path" 501; done
 old=$library/retired
 mkdir "$old"
 echo preserve > "$old/data"
@@ -96,7 +114,7 @@ done
 cp "$state/profile" "$stage/profile"
 chmod 775 "$parent"; before_writes parent; chmod 755 "$parent"
 chmod 755 "$parent/b"; before_writes home-mode; chmod 700 "$parent/b"
-echo 470 > "$state/build-owner"; before_writes home-owner; echo 472 > "$state/build-owner"
+owner "$parent/b" 470; before_writes home-owner; owner "$parent/b" 472
 echo 'staff admin' > "$state/groups"; before_writes admin; echo staff > "$state/groups"
 cp "$state/users" "$state/saved"
 echo 'alias 471' >> "$state/users"; before_writes duplicate
@@ -113,18 +131,31 @@ ln -s "$parent/moved" "$parent/b"; before_writes home-link
 rm "$parent/b"; mv "$parent/moved" "$parent/b"
 ln -s "$old" "$parent/b/cache"; before_writes role-link; rm "$parent/b/cache"
 chmod 600 "$parent/b/toolchain/bin/cargo"; before_writes tool; chmod 755 "$parent/b/toolchain/bin/cargo"
+owner "$parent/b/toolchain/bin/cargo" 471; before_writes tool-owner; owner "$parent/b/toolchain/bin/cargo" 472
+owner "$parent/b/toolchain" 0; before_writes toolchain-owner; owner "$parent/b/toolchain" 472
+chmod 777 "$library/package"; before_writes writable-git; chmod 775 "$library/package"
+chmod 600 "$library/package/git"; before_writes non-executable-git; chmod 755 "$library/package/git"
+rm "$stage/tools/git"
+ln "$library/package/git" "$stage/tools/git"
+pass plan
+rm "$stage/tools/git"
+ln -s "$library/package/git" "$stage/tools/git"
 ln -s "$old/data" "$parent/launch-deploy"; before_writes executable; rm "$parent/launch-deploy"
 echo other > "$daemons/$label.deploy.plist"; before_writes occupied; rm "$daemons/$label.deploy.plist"
 touch "$state/unreadable"; before_writes inspection; rm "$state/unreadable"
+touch "$state/override-error"; before_writes overrides; rm "$state/override-error"
 touch "$state/loaded.$label.deploy"; before_writes collision; rm "$state/loaded.$label.deploy"
 
 mkdir "$parent/a/queue-bridge"
+before_writes queue-owner
+owner "$parent/a/queue-bridge" 471
 touch "$parent/a/queue-bridge/ready"
 before_writes stale-trigger
 rm "$parent/a/queue-bridge/ready"
 
-touch "$state/refuse.$label.builder"
+touch "$state/disabled.$label.bridge" "$state/refuse.$label.builder"
 reject refused apply
+[ ! -e "$state/disabled.$label.bridge" ] || fail
 [ ! -e "$state/loaded.$label.builder" ] && [ -z "$(ls -A "$parent/b/queue-builder")" ] || fail
 rm "$state/refuse.$label.builder"
 touch "$state/interrupt.$label.tester"
@@ -147,6 +178,20 @@ cp "$state/loaded.$label.builder" "$state/ours"
 echo other > "$state/loaded.$label.builder"
 reject foreign verify
 mv "$state/ours" "$state/loaded.$label.builder"
+
+# A disabled override survives loading. Repair just that override on apply.
+touch "$state/disabled.$label.builder" "$state/disabled.$label.builder-other"
+cp "$state/loaded.$label.builder" "$state/ours"
+reject disabled verify
+pass plan
+grep -q '^pending builder enable' "$out" || fail
+[ -f "$state/disabled.$label.builder" ] || fail
+pass apply
+grep -q '^changed builder enabled' "$out" || fail
+[ ! -e "$state/disabled.$label.builder" ] && [ -f "$state/disabled.$label.builder-other" ] || fail
+cmp "$state/ours" "$state/loaded.$label.builder" || fail
+pass verify
+[ "$(grep -c '^bootstrap ' "$state/writes")" -eq 5 ] || fail
 
 # A removed request cannot hide a live process. Refuse the mismatch
 # without unloading it, even if launchd still reports only its PID.
@@ -189,6 +234,13 @@ script_sha=$(shasum -a 256 "$runner" | cut -d ' ' -f 1)
 profile_sha=$(shasum -a 256 "$stage/profile" | cut -d ' ' -f 1)
 export script_sha profile_sha
 if (cd "$stage" && script_sha=wrong /bin/sh "$fixture/owner" <&- >"$out" 2>&1); then fail; fi
+sed '/^    cd "\$d"$/a\
+    kill -HUP $$
+' "$fixture/owner" > "$fixture/disconnect"
+rc=0
+(cd "$stage" && /bin/sh "$fixture/disconnect" <&- >"$out" 2>&1) || rc=$?
+[ "$rc" = 130 ] || fail
+if ls -A "$library" | grep -q '^\.v3-install\.'; then fail; fi
 [ ! -e "$state/writes" ] || fail
 (cd "$stage" && /bin/sh "$fixture/owner" <&- >"$out" 2>&1) || fail
 [ "$(grep -c '^unchanged .* registered$' "$out")" -eq 4 ] || fail
@@ -206,6 +258,7 @@ for job in bridge builder tester deploy; do
     [ "$(stat -f %Lp "$plist")" = 600 ] || fail
     [ "$(plutil -extract UserName raw -o - "$plist")" = "$role" ] || fail
     if plutil -extract RunAtLoad raw -o - "$plist" >/dev/null 2>&1; then fail; fi
+    if plutil -extract KeepAlive xml1 -o - "$plist" >/dev/null 2>&1; then fail; fi
     queue=$(plutil -extract QueueDirectories.0 raw -o - "$plist")
     launcher=$(plutil -extract ProgramArguments.0 raw -o - "$plist")
     action=$(plutil -extract ProgramArguments.1 raw -o - "$plist")
@@ -215,8 +268,17 @@ for job in bridge builder tester deploy; do
     as_role() { "$sudo" -n -H -u "$role" "$@" <&- >"$out" 2>&1; }
     if as_role "$launcher" "$verb"; then fail; fi
     as_role /usr/bin/install -m 700 "$fixture/reviewed" "$home/bin/$job" || fail
+    owner "$home/bin/$job" 0
+    if as_role "$launcher" "$verb"; then fail; fi
+    owner "$home/bin/$job" "$uid"
     if as_role "$launcher" run; then fail; fi
     if [ "$verb" != start ] && as_role "$launcher" start; then fail; fi
+    # Simulate launchd reloading a queue-only job with its program staged.
+    reload_job() {
+        [ ! -e "$state/disabled.$label.$job" ] || fail
+        if [ -n "$(ls -A "$queue")" ]; then as_role "$launcher" "$action" || fail; fi
+    }
+    reload_job
     [ ! -e "$queue/ready" ] && [ ! -e "$home/ran.$job" ] || fail
     as_role "$launcher" "$verb" || fail
     grep -q "changed $job requested" "$out" || fail
@@ -224,7 +286,7 @@ for job in bridge builder tester deploy; do
     [ -f "$queue/ready" ] || fail
     if ROLE=0 "$launcher" "$action" <&-; then fail; fi
     if ROLE=473 "$launcher" "$action" <&-; then fail; fi
-    as_role "$launcher" "$action" || fail
+    reload_job
     as_role "$launcher" "$verb" || fail
     grep -q "^unchanged $job requested" "$out" || fail
     [ "$(cat "$home/ran.$job")" = "$uid" ] || fail
