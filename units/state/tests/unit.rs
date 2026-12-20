@@ -2004,10 +2004,9 @@ async fn failure_to_prepare_a_rebuild_leaves_the_target_untouched() {
     let req = msg(example("override.state.v1", "rebuild"), 2);
     let ov = serde_json::from_value(req.body.clone()).unwrap();
     bus.cut("doc.state.rebuild.event-2", 0);
-    assert!(matches!(
-        p.way(&c, &req, &ov).await,
-        hgl_ai_kit::WayOutcome::Refused(_)
-    ));
+    let refusal = p.way(&c, &req, &ov).await;
+    assert!(matches!(refusal, hgl_ai_kit::WayOutcome::Refused(_)));
+    assert_eq!(Projector::default().way(&c, &req, &ov).await, refusal);
     assert_eq!(
         c.hub.doc_get(key).await.unwrap().unwrap().revision,
         revision
@@ -2037,13 +2036,17 @@ async fn check_repair(bus: &MemoryHub, c: &Ctx, id: &str, original: &Value, revi
     assert!(saved["before"] == json!({"damaged":true}));
     assert!(saved["after"] == *original);
     assert_eq!(saved["revision"], revision);
+    check_override_event(bus, &saved);
+}
+
+fn check_override_event(bus: &MemoryHub, saved: &Value) {
     let events: Vec<_> = bus
         .stored()
         .into_iter()
         .filter(|s| s.subject == "evt.state.override")
         .collect();
     assert_eq!(events.len(), 1);
-    assert!(events[0].decode().unwrap().body == saved);
+    assert!(events[0].decode().unwrap().body == *saved);
 }
 
 #[tokio::test]
@@ -2146,4 +2149,125 @@ async fn takeover_during_repair(original_writes_first: bool) {
         c.hub.doc_get(LANDER).await.unwrap().unwrap().revision,
         latest.revision
     );
+}
+
+#[tokio::test]
+async fn rebuild_decision_fences_an_older_replay_before_refusing() {
+    for cut_refusal in [false, true] {
+        late_commit_during_rebuild(cut_refusal).await;
+    }
+}
+
+async fn late_commit_during_rebuild(cut_refusal: bool) {
+    let (bus, c) = context();
+    let services = [
+        hgl_ai_state::start(c.hub.clone()).await.unwrap(),
+        hgl_ai_state::start(c.hub.clone()).await.unwrap(),
+        hgl_ai_state::start(c.hub.clone()).await.unwrap(),
+    ];
+    let mut merge = example("override-record.v1", "merge-done");
+    let first = bus.inject("evt.lander.override", serde_json::to_vec(&merge).unwrap());
+    bus.until(|h| !h.events(&first).is_empty()).await;
+    merge["env"]["id"] = json!("next-merge");
+    merge["body"]["request"] = json!("next-request");
+    let index = format!("doc.state.event.{:020}", first.seq + 1);
+    let committing = bus.gate(&format!("put:{index}"));
+    let committed = bus.gate(&format!("wrote:{index}"));
+    let second = bus.inject("evt.lander.override", serde_json::to_vec(&merge).unwrap());
+    committing.reached().await;
+    let both = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    let mut req = example("override.state.v1", "rebuild");
+    req["body"]["item"]["id"] = json!(LANDER);
+    let id = req["env"]["id"].as_str().unwrap();
+    let read = bus.gate(&format!("get:{LANDER}"));
+    let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+    read.reached().await;
+    let install = bus.gate("put:doc.state.event.writer");
+    read.open();
+    install.reached().await;
+    committing.open();
+    committed.reached().await;
+    // B sees the new fold while A can still install the old one.
+    let joined = bus.gate(&format!("get:doc.state.rebuild.{id}"));
+    bus.redeliver(&request);
+    joined.reached().await;
+    if cut_refusal {
+        // Recovery must retain the writer's refusal even if it has not
+        // reached the journal yet.
+        bus.cut(&format!("doc.state.rebuild.{id}"), 0);
+    }
+    let recording = bus.gate(&format!("get:doc.state.override-claim.{id}"));
+    joined.open();
+    recording.reached().await;
+    install.open();
+    bus.until(|h| !h.events(&request).is_empty()).await;
+    let after = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+    recording.open();
+    committed.open();
+    bus.until(|h| !h.events(&second).is_empty()).await;
+    for service in services {
+        service.stop().await.unwrap();
+    }
+    assert_eq!(after.revision, both.revision);
+    let journal = get(&c, &format!("rebuild.{id}")).await;
+    let record = get(&c, &format!("override.{id}")).await;
+    assert_eq!(record["outcome"], "refused");
+    assert_eq!(record["refusal"], "rebuild target moved on");
+    assert_eq!(journal["refusal"], record["refusal"]);
+    assert!(journal["change"]["revision"].is_null());
+    check_override_event(&bus, &record);
+}
+
+#[tokio::test]
+async fn rebuild_decision_after_failed_create_joins_a_concurrent_repair() {
+    for size in [100, 600_000] {
+        let (bus, c) = context();
+        let a = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let b = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let (req, original) = damage_lander(&bus, &c, size).await;
+        let id = req["env"]["id"].as_str().unwrap();
+        let name = format!("doc.state.rebuild.{id}");
+        let target = bus.gate(&format!("get:{LANDER}"));
+        bus.cut(&name, 0);
+        let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+        target.reached().await;
+        let empty = bus.gate(&format!("get:{name}"));
+        target.open();
+        empty.reached().await;
+        let completed = bus.gate(&format!("wrote:{name}"));
+        bus.redeliver(&request);
+        completed.reached().await;
+        let written = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+        empty.open();
+        bus.until(|h| !h.events(&request).is_empty()).await;
+        completed.open();
+        a.stop().await.unwrap();
+        b.stop().await.unwrap();
+        check_repair(&bus, &c, id, &original, written.revision.0).await;
+    }
+}
+
+#[tokio::test]
+async fn rebuild_decision_survives_repeated_target_failures() {
+    for (size, cuts) in [(100, 2), (600_000, 2), (100, 5)] {
+        let (bus, c) = context();
+        let mut service = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        let (req, original) = damage_lander(&bus, &c, size).await;
+        let id = req["env"]["id"].as_str().unwrap();
+        for _ in 0..cuts {
+            bus.cut(LANDER, 0);
+        }
+        if cuts > 2 {
+            bus.cut(&format!("doc.state.rebuild.{id}"), 1);
+        }
+        let request = bus.inject("req.state.override", serde_json::to_vec(&req).unwrap());
+        service.wait(|s| s.settled.contains(&request)).await;
+        service.stop().await.unwrap();
+        let next = hgl_ai_state::start(c.hub.clone()).await.unwrap();
+        next.stop().await.unwrap();
+        let written = c.hub.doc_get(LANDER).await.unwrap().unwrap();
+        check_repair(&bus, &c, id, &original, written.revision.0).await;
+        let journal = get(&c, &format!("rebuild.{id}")).await;
+        assert_eq!(journal["change"]["revision"], written.revision.0);
+    }
 }

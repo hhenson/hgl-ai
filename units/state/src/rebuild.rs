@@ -65,6 +65,15 @@ fn journal(id: &str) -> String {
 }
 
 impl Repair {
+    fn refused(key: &str, why: &anyhow::Error) -> Self {
+        Self {
+            key: key.into(),
+            expected: None,
+            change: Changed::default(),
+            refusal: Some(why.to_string()),
+        }
+    }
+
     async fn prepare(
         hub: &dyn Hub,
         req: &Message,
@@ -121,16 +130,7 @@ impl Repair {
     // The owner and a successor may both finish the same pending write.
     // Only one target CAS can win. A later projection can replace it only
     // once its exact revision is durable in the journal.
-    async fn finish(
-        mut self,
-        hub: &dyn Hub,
-        name: &str,
-        at: Revision,
-        takeover: bool,
-    ) -> Result<Self> {
-        if !self.pending() {
-            return Ok(self);
-        }
+    async fn write_target(&mut self, hub: &dyn Hub) -> Result<()> {
         let after = self
             .change
             .after
@@ -155,6 +155,26 @@ impl Repair {
                 }
             }
         }
+        Ok(())
+    }
+
+    // The writer CAS chose whether to apply or reject. Every successor
+    // must finish that choice before dropping the recovery pointer.
+    async fn finish(
+        mut self,
+        hub: &dyn Hub,
+        name: &str,
+        at: Revision,
+        reject: bool,
+    ) -> Result<Self> {
+        if !self.pending() {
+            return Ok(self);
+        }
+        if reject {
+            self.refusal = Some("rebuild target moved on".into());
+        } else {
+            self.write_target(hub).await?;
+        }
         match hub.doc_update(name, serde_json::to_value(&self)?, at).await {
             Ok(_) => Ok(self),
             Err(HubError::Conflict { .. }) => {
@@ -164,9 +184,6 @@ impl Repair {
                     .context("missing rebuild journal")?;
                 Ok(serde_json::from_value(winner.value)?)
             }
-            // The caller can report a completed mutation even if stamping
-            // failed. A takeover must leave the pointer until it is durable.
-            Err(_) if !takeover && self.change.revision.is_some() => Ok(self),
             Err(err) => Err(err.into()),
         }
     }
@@ -193,6 +210,7 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
         return Ok(hub.doc_update(WRITER, next, writer.revision).await?);
     };
     let name = journal(id);
+    let reject = writer.value["reject"] == true;
     let claimed = hub
         .doc_update(WRITER, writer.value, writer.revision)
         .await?;
@@ -201,20 +219,28 @@ pub(super) async fn claim_writer(hub: &dyn Hub, preparing: bool) -> Result<Revis
         .await?
         .context("missing rebuild journal")?;
     let repair: Repair = serde_json::from_value(saved.value)?;
-    repair.finish(hub, &name, saved.revision, true).await?;
+    repair.finish(hub, &name, saved.revision, reject).await?;
     Ok(hub.doc_update(WRITER, next, claimed).await?)
 }
 
 pub(super) async fn run(hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
     let key = ov.item.id.as_deref().context("missing rebuild key")?;
     let name = journal(&req.env.id);
-    let result = attempt(hub, req, ov, key, &name).await;
-    // A transport error can leave a prepared or completed change behind.
-    // Re-enter through the journal before the kit records a refusal.
-    if result.as_ref().is_err_and(|e| e.is::<HubError>()) && hub.doc_get(&name).await?.is_some() {
-        return attempt(hub, req, ov, key, &name).await;
+    // The kit treats every returned refusal as permanent. A failed write
+    // can only propose a refusal. It must win the journal create, or help
+    // the request that did. An installed write stays pending until its
+    // conditional target write or its refusal has been recorded.
+    let mut failure = None;
+    loop {
+        match attempt(hub, req, ov, key, &name, failure.as_ref()).await {
+            Ok(repair) => return repair.answer(),
+            Err(err) => match err.downcast_ref::<HubError>() {
+                Some(HubError::Conflict { .. }) => continue,
+                Some(HubError::Unreachable { .. }) => failure = Some(err),
+                _ => return Err(err),
+            },
+        }
     }
-    result
 }
 
 async fn attempt(
@@ -223,74 +249,59 @@ async fn attempt(
     ov: &Override,
     key: &str,
     name: &str,
-) -> Result<Changed> {
+    failure: Option<&anyhow::Error>,
+) -> Result<Repair> {
     // The kit binds this id to the full request. Only a terminal answer
     // is safe to use without first taking over any in-flight target CAS.
-    loop {
-        if let Some(saved) = hub.doc_get(name).await? {
-            let repair: Repair = serde_json::from_value(saved.value)?;
-            ensure!(repair.key == key, "rebuild key changed");
-            if !repair.pending() {
-                return repair.answer();
-            }
-        }
-        let writer = match claim_writer(hub, true).await {
-            Err(e) if writer_conflict(&e) => continue,
-            result => result?,
-        };
-        let mut picture = Picture::default();
-        replay(hub, &mut picture, None, None).await?;
-        // A competing delivery could have finished after our first read.
-        // Even preflight refusals must win the same create as repairs.
-        let (repair, at) = match hub.doc_get(name).await? {
-            Some(saved) => (
-                serde_json::from_value::<Repair>(saved.value)?,
-                saved.revision,
-            ),
-            None => {
-                let candidate = Repair::prepare(hub, req, ov, key, &picture)
-                    .await
-                    .unwrap_or_else(|e| Repair {
-                        key: key.into(),
-                        expected: None,
-                        change: Changed::default(),
-                        refusal: Some(e.to_string()),
-                    });
-                if !owns(hub, writer.0).await? {
-                    continue;
-                }
-                match hub
-                    .doc_create(name, serde_json::to_value(&candidate)?)
-                    .await
-                {
-                    Ok(at) => (candidate, at),
-                    Err(HubError::Conflict { .. }) => continue,
-                    Err(err) => return Err(err.into()),
-                }
-            }
-        };
+    if let Some(saved) = hub.doc_get(name).await? {
+        let repair: Repair = serde_json::from_value(saved.value)?;
         ensure!(repair.key == key, "rebuild key changed");
         if !repair.pending() {
-            return repair.answer();
+            return Ok(repair);
         }
-        if !owns(hub, writer.0).await? {
-            continue;
-        }
-        ensure!(
-            picture.docs.get(key) == repair.change.after.as_ref(),
-            "rebuild target moved on"
-        );
-        match hub
-            .doc_update(WRITER, json!({"rebuild":req.env.id}), writer)
-            .await
-        {
-            Ok(_) => return repair.finish(hub, name, at, false).await?.answer(),
-            Err(HubError::Conflict { .. }) => continue,
-            Err(err) => return Err(err.into()),
-        }
+    } else if let Some(why) = failure {
+        let refusal = Repair::refused(key, why);
+        hub.doc_create(name, serde_json::to_value(&refusal)?)
+            .await?;
+        return Ok(refusal);
     }
-}
 
-fn writer_conflict(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref::<HubError>(), Some(HubError::Conflict { key, .. }) if key == WRITER)
+    let writer = claim_writer(hub, true).await?;
+    let mut picture = Picture::default();
+    replay(hub, &mut picture, None, None).await?;
+    // A competing delivery could have finished after our first read.
+    // Even preflight refusals must win the same create as repairs.
+    let (repair, at) = match hub.doc_get(name).await? {
+        Some(saved) => (
+            serde_json::from_value::<Repair>(saved.value)?,
+            saved.revision,
+        ),
+        None => {
+            let candidate = Repair::prepare(hub, req, ov, key, &picture)
+                .await
+                .unwrap_or_else(|e| Repair::refused(key, &e));
+            if !owns(hub, writer.0).await? {
+                return Err(HubError::Conflict {
+                    key: WRITER.into(),
+                    expected: writer.0,
+                }
+                .into());
+            }
+            let at = hub
+                .doc_create(name, serde_json::to_value(&candidate)?)
+                .await?;
+            (candidate, at)
+        }
+    };
+    ensure!(repair.key == key, "rebuild key changed");
+    if !repair.pending() {
+        return Ok(repair);
+    }
+    // A late event-index commit can give two readers of one generation
+    // different pictures. A mismatch must exclude an older install, just
+    // as a successful install must exclude a competing refusal.
+    let reject = picture.docs.get(key) != repair.change.after.as_ref();
+    let decision = json!({"rebuild": req.env.id, "reject": reject});
+    hub.doc_update(WRITER, decision, writer).await?;
+    repair.finish(hub, name, at, reject).await
 }

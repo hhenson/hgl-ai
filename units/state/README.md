@@ -61,10 +61,11 @@ current PR selection. The rebuild override restores
 one task, PR, seat, host or unit. It saves the original values in
 `doc.state.rebuild.<request>` before replacing the target, then records
 the resulting revision. Concurrent attempts use the same journal entry,
-including for size refusals. A successor retains the pending request,
-finishes the conditional write and saves its revision before publishing
-newer rows. A redelivered override returns the saved change even when
-the target has moved on.
+including for refusals. If two replays disagree after an event commits,
+one conditional writer update chooses whether to repair or refuse. A
+successor completes that decision before publishing newer rows. A
+transport failure leaves the decision pending until it can be saved.
+Redelivery returns the saved outcome even when the target has moved on.
 
 Rebuild refuses before replacing the target
 if the complete before/after record or its event envelope would exceed
