@@ -468,9 +468,10 @@ fn scoped_evidence(
     exact: Option<&super::owner::Target>,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
-    // As the gate (hgl-ai#2588): the first bound delivery of a source,
-    // whatever pull request it names and eligible or not, claims it; a
-    // later one is a copy and never replaces a refused original.
+    // As the gate (hgl-ai#2588): the first bound original delivery of a
+    // source, whatever pull request it names and eligible or not, claims
+    // it. A routing copy, or a later delivery, is a copy: it never replaces
+    // a refused original and decides nothing.
     let mut sources = BTreeSet::new();
     for item in notes {
         let item = std::borrow::Borrow::borrow(&item);
@@ -478,7 +479,8 @@ fn scoped_evidence(
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
             let first = r.kind != ReceiptKind::Review
-                || sources.insert(crate::state::review_sequence(seq, item.msg_id.as_deref()));
+                || (crate::state::forwarded_from(item.msg_id.as_deref()).is_none()
+                    && sources.insert(seq));
             // We read both review inboxes. Only the original clean review
             // can establish the exact pair for an owner request. A forwarded
             // copy cannot replace an expired or differently based original.
@@ -1037,6 +1039,37 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
         }
     }
     out.into_values().collect()
+}
+
+/// The bound review deliveries at `head`: the original deliveries, then
+/// every delivery with the copies after them, which the facts check names
+/// on their own entries. An unread proof gives a record from the original
+/// deliveries alone, never from a copy (hgl-ai#2588).
+fn deliveries_at(evidence: &Evidence, head: &str) -> (Vec<Review>, Vec<Review>) {
+    let refused = |forwarded: bool| {
+        evidence
+            .refused
+            .iter()
+            .filter(move |r| r.forwarded == forwarded)
+            .map(Refused::review)
+    };
+    let sources: Vec<Review> = evidence
+        .reviews
+        .iter()
+        .cloned()
+        .chain(refused(false))
+        .filter(|r| r.head == head)
+        .collect();
+    let mut all = sources.clone();
+    all.extend(
+        evidence
+            .copies
+            .iter()
+            .cloned()
+            .chain(refused(true))
+            .filter(|r| r.head == head),
+    );
+    (sources, all)
 }
 
 /// The author families, and the families of the sign-offs that apply.
@@ -2258,22 +2291,11 @@ impl<F: Forge> Gather<'_, F> {
         let mut receipts = Vec::new();
         let mut contributors = BTreeSet::new();
         let mut copies = Vec::new();
-        // Every bound original at the head, before the stamp check and the
+        // Every bound delivery at the head, before the stamp check and the
         // author seats decide its eligibility (hgl-ai#2588).
-        let originals: Vec<Review> = head
+        let (sources, originals) = head
             .as_deref()
-            .map(|head| {
-                let refused = evidence.refused.iter().map(Refused::review);
-                let mut all: Vec<Review> = evidence
-                    .reviews
-                    .iter()
-                    .chain(&evidence.copies)
-                    .cloned()
-                    .chain(refused)
-                    .collect();
-                all.retain(|r| r.head == head);
-                all
-            })
+            .map(|head| deliveries_at(&evidence, head))
             .unwrap_or_default();
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
@@ -2331,12 +2353,12 @@ impl<F: Forge> Gather<'_, F> {
                     // an unread proof only goes unreported.
                     match checked {
                         Err(e) if !gpt && !policy::stop_round(&e) => {
-                            policy::Checked::unread(&originals, &e.to_string())
+                            policy::Checked::unread(&sources, &e.to_string())
                         }
                         checked => checked?,
                     }
                 }
-                Err(e) => policy::Checked::unread(&originals, &format!("main not read: {e}")),
+                Err(e) => policy::Checked::unread(&sources, &format!("main not read: {e}")),
             };
             receipts = checked.receipts;
             copies = checked.copies;

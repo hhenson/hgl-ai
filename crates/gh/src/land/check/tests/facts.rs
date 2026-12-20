@@ -137,3 +137,43 @@ fn refusals_stay_bounded_and_recorded_text_is_redacted() {
         shown.effort
     );
 }
+
+// An unread proof gives a record from the original deliveries alone: a
+// routing copy, kept or refused by the fold, never supplies or overrides
+// one (r29 review 11732 item 4).
+#[test]
+fn an_unread_proof_records_the_original_delivery_never_a_copy() {
+    let r = merge_cases();
+    let c = case(&r, "hgl_core", 430);
+    let f = merge_only(&r, c);
+    let head = f.head().unwrap().to_owned();
+    let refused = |seq: u64, reviewer: &str, forwarded: bool| Refused {
+        seq,
+        reviewer: reviewer.into(),
+        family: Family::Gemini,
+        model: "m".into(),
+        head: head.clone(),
+        clean: true,
+        review_base: None,
+        forwarded,
+        why: "no live seat record of a reviewer of the receipt family and model",
+    };
+    let mut evidence = Evidence::default();
+    // Seq 10: a refused original and an altered copy kept by the fold.
+    evidence.refused.push(refused(10, "r3", false));
+    let mut altered = refused(10, "r9", true).review();
+    altered.clean = false;
+    evidence.copies.push(altered);
+    // Seq 11: an unbacked copy the fold refused.
+    evidence.refused.push(refused(11, "r9", true));
+    let (sources, all) = deliveries_at(&evidence, &head);
+    assert_eq!(all.len(), 3);
+    let unread = policy::Checked::unread(&sources, "main not read");
+    let [fact] = unread.receipts.as_slice() else {
+        panic!("{:?}", unread.receipts);
+    };
+    assert_eq!(
+        (fact.seq, fact.seat.as_str(), fact.verdict.as_str()),
+        (10, "r3", "clean")
+    );
+}

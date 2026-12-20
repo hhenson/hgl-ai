@@ -415,8 +415,15 @@ fn binding(hosts: &[HostRecord], r: &ReviewReceipt) -> Option<Binding> {
 }
 
 enum Purpose<'a> {
-    Gate(&'a str),
-    History { finding: u64 },
+    /// `own`: verify each source as its own reviewer's, whatever seat a
+    /// candidate names (the facts check, hgl-ai#2588).
+    Gate {
+        main: &'a str,
+        own: bool,
+    },
+    History {
+        finding: u64,
+    },
     PriorScope,
 }
 
@@ -641,7 +648,7 @@ impl VerifiedReviews {
             pr,
             head,
             candidates,
-            Purpose::Gate(main),
+            Purpose::Gate { main, own: false },
         ))
         .await?
         .current)
@@ -669,13 +676,12 @@ impl VerifiedReviews {
         for c in originals {
             by_seq.entry(c.seq).or_default().push(c);
         }
-        // Each copy's reviewer, as `read` takes them: only the source's own
-        // reviewer can verify it, so a conflicting copy proves nothing.
-        let mut pairs: Vec<(u64, &str)> = by_seq
+        // One candidate per source, verified as its own reviewer's: no copy's
+        // seat changes what the source records (hgl-ai#2588).
+        let pairs: Vec<(u64, &str)> = by_seq
             .iter()
-            .flat_map(|(seq, copies)| copies.iter().map(|c| (*seq, c.reviewer.as_str())))
+            .map(|(seq, copies)| (*seq, copies[0].reviewer.as_str()))
             .collect();
-        pairs.dedup();
         let found = Box::pin(Self::verify(
             bus,
             s,
@@ -683,7 +689,7 @@ impl VerifiedReviews {
             pr,
             head,
             pairs.into_iter(),
-            Purpose::Gate(main),
+            Purpose::Gate { main, own: true },
         ))
         .await?;
         let global = &s.gate_rules(repo).global_paths;
@@ -808,7 +814,7 @@ impl VerifiedReviews {
     ) -> Result<Verification> {
         let mut candidates = candidates.peekable();
         if check_head(head).is_err()
-            || matches!(purpose, Purpose::Gate(m) if check_head(m).is_err())
+            || matches!(purpose, Purpose::Gate { main: m, .. } if check_head(m).is_err())
             || candidates.peek().is_none()
         {
             return Ok(Verification::default());
@@ -823,7 +829,8 @@ impl VerifiedReviews {
         let mut uncredited = BTreeMap::new();
         let mut refused = Refusals::default();
         let mut seen = BTreeMap::new();
-        let gate = matches!(purpose, Purpose::Gate(_));
+        let gate = matches!(purpose, Purpose::Gate { .. });
+        let own = matches!(purpose, Purpose::Gate { own: true, .. });
         for (seq, reviewer) in candidates {
             if seq == 0 || proof.reviews.contains_key(&seq) || uncredited.contains_key(&seq) {
                 continue;
@@ -837,20 +844,21 @@ impl VerifiedReviews {
                 continue;
             };
             let note = &item.note;
-            let pin = keys.and_then(|k| k.get(reviewer));
-            let shared = !item.signed_sender() && pin.is_none();
-            let optional = !shared && note.recipient == s.controller;
-            let Some(r) = crate::state::bound_receipt(s.owner_for(repo), note, optional) else {
+            // Bound as the evidence fold and the gate bind it; shared intake
+            // still needs its task envelope below, after its record.
+            let owner = s.owner_for(repo);
+            let Some(r) = crate::state::bound_receipt(owner, note, note.recipient == s.controller)
+            else {
                 if let (true, Some(seat)) = (gate, seat()) {
                     refused.unbound(seq, &seat, "the original is not a bound review receipt");
                 }
                 continue;
             };
-            // A candidate naming another seat is a copy's claim: it never
-            // replaces what the source's own reviewer recorded (hgl-ai#2588).
-            if gate && r.reviewer.as_str() != reviewer && seen.contains_key(&seq) {
-                continue;
-            }
+            // The facts check takes each source as its own reviewer's: a
+            // candidate naming another seat is a copy's claim (hgl-ai#2588).
+            let reviewer = if own { r.reviewer.as_str() } else { reviewer };
+            let pin = keys.and_then(|k| k.get(r.reviewer.as_str()));
+            let shared = !item.signed_sender() && pin.is_none();
             if gate {
                 seen.insert(
                     seq,
@@ -870,7 +878,6 @@ impl VerifiedReviews {
                             && r.repo == repo
                             && r.pr == pr
                             && r.head == head
-                            && r.reviewer.as_str() == reviewer
                             && item.msg_id.as_ref() == Some(&note.msg_id())
                             && crate::state::forwarded_from(item.msg_id.as_deref()).is_none(),
                         live: seats.live_reviewer(&r),
@@ -886,6 +893,15 @@ impl VerifiedReviews {
                     continue;
                 }};
             }
+            // Shared intake binds only by its task envelope (hgl-ai#2335).
+            if shared
+                && note.recipient == s.controller
+                && crate::state::bound_receipt(owner, note, false).is_none()
+            {
+                refuse!(Refusal::Unbound(
+                    "shared intake without the task envelope of its pull request"
+                ));
+            }
             let mut live = binding(&hosts, &r).filter(|live| {
                 seats.accepts_review(item, &r)
                     && ((note.receipt_checkout.is_none() && note.receipt_effort.is_none())
@@ -898,11 +914,10 @@ impl VerifiedReviews {
             }
             // A full review of an earlier main is verified at the main it
             // reviewed. Its `main` fact is proved apart (hgl-ai#2526).
-            let stale =
-                matches!(purpose, Purpose::Gate(m) if r.review_base.is_none() && r.main != m);
+            let stale = matches!(purpose, Purpose::Gate { main: m, .. } if r.review_base.is_none() && r.main != m);
             let main = match purpose {
-                Purpose::Gate(main) if !stale => main,
-                Purpose::Gate(_) | Purpose::History { .. } | Purpose::PriorScope => &r.main,
+                Purpose::Gate { main, .. } if !stale => main,
+                Purpose::Gate { .. } | Purpose::History { .. } | Purpose::PriorScope => &r.main,
             };
             // The caller checks delta ancestry against actual main. A full
             // review must name that main directly. The gate authenticates a

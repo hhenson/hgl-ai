@@ -2150,12 +2150,15 @@ async fn read_receipts_for_owner(
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
-            // The first bound delivery of a review claims its source, eligible
-            // or not: a later copy never replaces a refused original
-            // (hgl-ai#2588). `land check`'s fold claims the same way.
+            // The first bound original delivery of a review claims its source,
+            // eligible or not: a later copy never replaces a refused original,
+            // and a routing copy is never a receipt (hgl-ai#2588). We read
+            // both review inboxes, so every original is read. `land check`'s
+            // fold claims the same way.
             let claimed = receipt.as_ref().is_some_and(|r| {
                 r.kind == ReceiptKind::Review
-                    && !sources.insert(state::review_sequence(sn.seq, sn.msg_id.as_deref()))
+                    && (state::forwarded_from(sn.msg_id.as_deref()).is_some()
+                        || !sources.insert(sn.seq))
             });
             if let Some(r) = receipt.filter(|r| eligible(&sn, r)) {
                 let seq = if r.kind == ReceiptKind::Review {

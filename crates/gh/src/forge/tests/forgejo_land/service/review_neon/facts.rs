@@ -711,26 +711,127 @@ async fn a_copy_naming_another_seat_keeps_the_stamp_of_its_source() {
     );
 }
 
-// A routing copy of a sequence that holds no review of this pull request
-// gives no record, of a finding or a clean (r3 review 11696 item 2).
+// A routing copy is never a receipt: of a sequence that holds no review, it
+// gives no record and decides nothing, as a finding or as a clean, in the
+// land check and in the gate (r3 review 11696 item 2; r29 review 11732
+// item 1).
 #[tokio::test]
 async fn a_copy_of_a_sequence_without_a_review_gives_no_record() {
-    let mut r = Box::pin(Rig::new()).await;
-    Box::pin(shared(&mut r)).await;
-    let clean = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
-    let ask = request(&r).await;
-    let bare = r.controller.send(&ask).await.unwrap().seq;
-    let mut copy = original(&r, clean).await;
-    copy.recipient = r.s.coord_seat.clone();
-    let mut body = crate::state::parse_receipt(&copy.body).unwrap();
-    body.verdict = Verdict::Findings;
-    copy.body = serde_json::to_string(&body).unwrap();
-    r.b.send_with_id(&copy, &format!("coord-routing-{bare}"))
-        .await
-        .unwrap();
-    let read = report(&r).await;
-    let seqs: Vec<_> = read.receipts.iter().map(|f| f.seq).collect();
-    assert_eq!(seqs, [clean], "{}", read.text());
+    for verdict in [Verdict::Findings, Verdict::Clean] {
+        let mut r = Box::pin(Rig::new()).await;
+        Box::pin(shared(&mut r)).await;
+        let finding = verdict == Verdict::Findings;
+        // A finding copy beside a clean original; a clean copy alone.
+        let clean = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+        // A sequence that holds a plain note, not a review.
+        let plain = Note::new(
+            Seat::new("w1").unwrap(),
+            r.s.controller.clone(),
+            NoteKind::Note,
+            "a plain note",
+        );
+        let bare = r.b.send(&plain).await.unwrap().seq;
+        let mut copy = original(&r, clean).await;
+        copy.recipient = r.s.coord_seat.clone();
+        let mut body = crate::state::parse_receipt(&copy.body).unwrap();
+        body.verdict = verdict;
+        copy.body = serde_json::to_string(&body).unwrap();
+        r.b.send_with_id(&copy, &format!("coord-routing-{bare}"))
+            .await
+            .unwrap();
+        if !finding {
+            // Claude-authored, with the clean original out of the change.
+            authored_by(&r, Family::Claude).await;
+            let key = crate::authors::key("alpha", 7);
+            let entry = r.b.state_get(&key).await.unwrap().unwrap();
+            r.b.state_update(&key, &format!("{}seat r3\n", entry.value), entry.revision)
+                .await
+                .unwrap();
+        }
+        let seen = crate::gate::receipts(&r.lander, &r.s, "alpha", 7)
+            .await
+            .unwrap();
+        assert!(seen.iter().all(|s| s.source_seq != bare), "{seen:?}");
+        let read = report(&r).await;
+        let text = read.text();
+        assert!(read.receipts.iter().all(|f| f.seq != bare), "{text}");
+        if finding {
+            // GPT-only work: the clean original holds; the copy blocks nothing.
+            assert_eq!(read.lines[1].status, Status::Holds, "{text}");
+            assert_eq!(read.lines[3].status, Status::Holds, "{text}");
+        } else {
+            // The copy gives no credit: item 2 has no receipt.
+            assert_ne!(read.lines[1].status, Status::Holds, "{text}");
+            let record = &read.lines[1].record;
+            assert!(!record.contains("clean receipt from"), "{text}");
+            assert!(
+                record.contains(&format!(
+                    "copy of seq {bare} (r3): no bound original review backs it"
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+// A review sent straight to the controller on shared intake, bound by its
+// body alone, keeps its own record: the bridge proof is refused for want of
+// the task envelope, and no copy's seat, pinned or not, rewrites it (r29
+// review 11732 items 2 and 3).
+#[tokio::test]
+async fn a_shared_inbox_original_keeps_its_record_whatever_its_copies_name() {
+    for pinned_copy in [false, true] {
+        let mut r = Box::pin(Rig::new()).await;
+        Box::pin(shared(&mut r)).await;
+        r.s.review_publishers = Default::default();
+        if pinned_copy {
+            let key = r.seat.nkey_public().unwrap();
+            r.s.gates
+                .get_mut("alpha")
+                .unwrap()
+                .reviewer_keys
+                .insert("r9".into(), key);
+        }
+        let routed = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+        let mut inbox = original(&r, routed).await;
+        inbox.recipient = r.s.controller.clone();
+        inbox.repo = None;
+        inbox.issue = 0;
+        let seq = r.seat.send(&inbox).await.unwrap().seq;
+        if pinned_copy {
+            copy_of(&r, seq, |copy, body| {
+                body.reviewer = Seat::new("r9").unwrap();
+                copy.sender = body.reviewer.clone();
+            })
+            .await;
+        }
+        authored_by(&r, Family::Claude).await;
+        let read = report(&r).await;
+        let text = read.text();
+        let fact = read
+            .receipts
+            .iter()
+            .find(|f| f.seq == seq)
+            .unwrap_or_else(|| panic!("{pinned_copy}: {text}"));
+        assert_eq!(fact.seat, "r3");
+        let ProofFact::Proven {
+            kind: Proof::Stamp,
+            note: Some(note),
+        } = &fact.proof
+        else {
+            panic!("{pinned_copy}: {:?}", fact.proof);
+        };
+        assert!(
+            note.contains("shared intake without the task envelope"),
+            "{note}"
+        );
+        assert!(
+            !read.lines[1]
+                .record
+                .contains(&format!("copy of seq {seq} (r3)")),
+            "{text}"
+        );
+    }
 }
 
 // An original the stamp check refuses still claims its sequence: a copy
