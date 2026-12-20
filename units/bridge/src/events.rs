@@ -100,6 +100,12 @@ impl Event {
         {
             return Ok(json!({"id":row["event_id"]}));
         }
+        if self.kind == "evt.roles.question"
+            && let Some(thread) = self.about.ask.as_deref()
+            && let Some(id) = doc.value["turn"]["question_receipts"][thread][&operation].as_str()
+        {
+            return Ok(json!({"id":id}));
+        }
         let draft = self.draft(seat);
         let (env, body) = draft.clone().stamp(&self.sender, bus.hub.clock().as_ref());
         let message = Message {
@@ -173,6 +179,22 @@ impl Event {
             && let Some(asks) = next.get_mut("asks").and_then(Value::as_array_mut)
         {
             asks.retain(|a| a["kind"] != kind || a["id"].as_str() != self.about.ask.as_deref());
+        }
+        // Messages and withdrawals have no open ask to carry a receipt.
+        // Save it with settlement, only while the sending turn can retry.
+        // A confirmed new ask starts a fresh cycle on just this thread.
+        if !refused && self.kind == "evt.roles.question" && next["turn"]["id"] == self.turn {
+            let thread = self.about.ask.as_deref().context("missing thread")?;
+            if self.body["type"] == "ask" {
+                if let Some(receipts) = next["turn"]
+                    .get_mut("question_receipts")
+                    .and_then(Value::as_object_mut)
+                {
+                    receipts.remove(thread);
+                }
+            } else {
+                next["turn"]["question_receipts"][thread][self.operation()] = json!(self.id);
+            }
         }
         doc.save(bus, next).await
     }

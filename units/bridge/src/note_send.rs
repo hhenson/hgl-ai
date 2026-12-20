@@ -1054,6 +1054,53 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn settled_messages_and_withdrawals_keep_their_ids_after_lost_replies() {
+        for body in [
+            json!({"type":"message","text":"Update"}),
+            json!({"type":"withdraw"}),
+        ] {
+            let (p, handler) = relay("designer");
+            let mut message = question();
+            handler.send(&message).await.unwrap();
+            message["body"] = body;
+            let point = format!("wrote:{}", handler.doc.lock().await.name);
+            p.hub.gate(&point).open(); // Let staging complete.
+            let settled = p.hub.gate(&point);
+            tokio::select! {
+                result = handler.send(&message) => panic!("missed settlement: {result:?}"),
+                () = settled.reached() => {}
+            }
+            let id = p.hub.stored()[1].decode().unwrap().env.id;
+            assert_eq!(handler.send(&message).await.unwrap()["id"], id);
+            assert_eq!(p.hub.sent_calls().len(), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopening_a_question_resets_only_that_threads_retry_ids() {
+        let (p, handler) = relay("designer");
+        let ask = question();
+        let mut message = ask.clone();
+        message["body"] = json!({"type":"message","text":"Update"});
+        let mut withdraw = ask.clone();
+        withdraw["body"] = json!({"type":"withdraw"});
+        let mut other = message.clone();
+        other["about"]["ask"] = json!("q-12345678");
+        let other_id = handler.send(&other).await.unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            for send in [&ask, &message, &withdraw] {
+                let receipt = handler.send(send).await.unwrap();
+                assert!(ids.insert(receipt["id"].as_str().unwrap().to_owned()));
+                assert_eq!(handler.send(send).await.unwrap(), receipt);
+            }
+            assert_eq!(handler.send(&other).await.unwrap(), other_id);
+            assert_eq!(handler.doc.lock().await.value["asks"], json!([]));
+        }
+        assert_eq!(p.hub.sent_calls().len(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_late_withdrawal_replay_cannot_remove_a_reopened_question() {
         let (p, handler) = relay("designer");
         let ask = question();

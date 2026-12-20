@@ -382,6 +382,10 @@ impl SeatRt {
         }
         let status = if self.running.is_some() {
             body["turn"] = record.value["turn"].clone();
+            // Retry receipts are private to the relay.
+            if let Some(turn) = body["turn"].as_object_mut() {
+                turn.remove("question_receipts");
+            }
             "busy"
         } else if self.retiring {
             "off"
