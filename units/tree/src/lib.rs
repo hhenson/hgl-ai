@@ -1124,7 +1124,8 @@ impl Trees {
             let base = checkout.as_deref().ok_or_else(|| {
                 TreeError::Invalid("cannot salvage uncommitted changes on an unborn branch".into())
             })?;
-            let scratch = tempfile::tempdir_in(dir).map_err(|e| TreeError::io(dir, e))?;
+            let tmp = clean::scratch_dir(dir)?;
+            let scratch = tempfile::tempdir_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
             let index = scratch.path().join("salvage.index");
             if let Some(own) = git_dir(src)
                 .map(|g| g.join("index"))

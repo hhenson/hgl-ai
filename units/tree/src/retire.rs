@@ -137,7 +137,15 @@ impl Trees {
         let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
             "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
             "deregistered":false,"marked":p.task.is_some()});
-        publish(&p.root.join(JOURNAL), &json!({"result":receipt,"old":old}))?;
+        // A task's journal moves with the whole place so its permanent mark
+        // cannot precede the rename. Main has no tombstone and its root is
+        // the checkout itself, which must stay retryable until the rename.
+        let journal = if p.task.is_some() {
+            p.root.join(JOURNAL)
+        } else {
+            p.mark()
+        };
+        publish(&journal, &json!({"result":receipt,"old":old}))?;
         std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
         self.finish_place(&p)
     }
@@ -162,7 +170,8 @@ impl Trees {
         Ok(Some(path))
     }
 
-    fn finish_place(&self, p: &Place) -> Result<Value> {
+    /// Requires both the place and clone locks.
+    pub(crate) fn finish_place(&self, p: &Place) -> Result<Value> {
         let retired = p.retired();
         let marker = p.mark();
         let path = if marker.exists() {
@@ -177,8 +186,10 @@ impl Trees {
         if receipt["key"] != p.key {
             return Err(invalid("removal journal names another place"));
         }
-        // Publish before clearing the directory, including its copy of the journal.
-        publish(&marker, &journal)?;
+        // Keep the journal outside the directory before clearing it.
+        if path != marker {
+            publish(&marker, &journal)?;
+        }
         let clone = self.layout.clone_dir(&p.repo)?;
         if real_dir(&clone)? {
             self.git

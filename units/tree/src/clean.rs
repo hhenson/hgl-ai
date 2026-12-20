@@ -667,6 +667,20 @@ impl Trees {
     }
 }
 
+/// Keep interrupted writes and salvage indexes inside a known bridge directory.
+pub(super) fn scratch_dir(dir: &Path) -> Result<std::path::PathBuf> {
+    let tmp = dir.join("tmp");
+    if absent(&tmp) {
+        std::fs::create_dir(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
+    } else if !is_dir(&tmp) {
+        return Err(TreeError::Invalid(format!(
+            "{} is not the bridge's directory",
+            tmp.display()
+        )));
+    }
+    Ok(tmp)
+}
+
 /// Write `value` as JSON to `dir/name`, atomically, through a temporary file made fresh in
 /// the bridge's `tmp/` (created exclusively: never an existing name opened, nothing of
 /// anyone's truncated) and renamed into place.
@@ -677,15 +691,7 @@ pub(super) fn write_fresh<T: serde::Serialize>(dir: &Path, name: &str, value: &T
         path: p.clone(),
         source,
     })?;
-    let tmp = dir.join("tmp");
-    if absent(&tmp) {
-        std::fs::create_dir(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
-    } else if !is_dir(&tmp) {
-        return Err(TreeError::Invalid(format!(
-            "{} is not the bridge's directory",
-            tmp.display()
-        )));
-    }
+    let tmp = scratch_dir(dir)?;
     let mut fresh = tempfile::NamedTempFile::new_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
     writeln!(fresh, "{text}")
         .and_then(|()| fresh.as_file().sync_all())

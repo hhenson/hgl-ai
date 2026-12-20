@@ -188,6 +188,10 @@ impl Trees {
         }
         let p = Place::parse(self, &key)?;
         let _held = self.inspect_lock(&p.root)?;
+        if p.task.is_none() && real_dir(&p.retired())? {
+            let _guard = self.lock_clone(&p.repo)?;
+            self.finish_place(&p)?;
+        }
         if p.removed()? {
             return Err(TreeError::Refused(
                 "removed",
@@ -262,10 +266,14 @@ impl Trees {
     }
 
     /// No record means a create may have stopped at any point, including
-    /// during seeding. Only discard known scaffolding and reproducible Git data.
+    /// during seeding. Only gate checkouts are disposable builder scratch.
     fn recover_partial(&self, place: &Place) -> Result<()> {
         let _guard = self.lock_clone(&place.repo)?;
         if place.partial_has_source()? {
+            if place.suffix == Some("gate") {
+                self.verify_checkout(&place.dir, &place.repo)?;
+                return self.remove_dir(&place.dir);
+            }
             let head = self.clean_head(&place.dir, &place.repo)?;
             let src = place.dir.join("src");
             let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;

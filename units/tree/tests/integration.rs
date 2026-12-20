@@ -875,6 +875,139 @@ fn plain_remove_of_an_unrecorded_clean_tree_still_marks_the_place() {
 }
 
 #[test]
+fn interrupted_main_removal_keeps_the_journal_outside_the_partial_tree() {
+    let f = Fixture::new();
+    let main = f.root.join("work/.main/demo");
+    let retired = main.with_file_name(".retired-demo");
+    let marker = main.with_file_name(".removed-demo");
+    fs::create_dir_all(main.join("tmp")).unwrap();
+    // An invalid clone stops prune, preserving the directory as renamed.
+    let clone = f.root.join("work/clones/demo");
+    fs::create_dir_all(&clone).unwrap();
+    f.git.run(&clone, ["init", "--bare"]).unwrap();
+    let config = fs::read(clone.join("config")).unwrap();
+    fs::write(clone.join("config"), "[invalid").unwrap();
+    f.err(&["remove", "host-a=demo"], Value::Null, "tree");
+    assert!(marker.is_file());
+    // Restore the exact contents from just before the rename.
+    fs::rename(&retired, &main).unwrap();
+    fs::write(clone.join("config"), config).unwrap();
+    let result = f.ok(&["remove", "host-a=demo", "--salvage"], Value::Null);
+    assert_eq!(result["marked"], false);
+    assert!(!main.exists() && !retired.exists() && !marker.exists());
+}
+
+#[test]
+fn interrupted_main_removal_finishes_on_make_after_rename() {
+    let f = Fixture::new();
+    let ask = json!({"kind":"main","repo":"demo","user":build()});
+    let main = dir(&f.ok(&["make"], ask.clone()));
+    f.free("host-a=demo", build());
+    let retired = main.with_file_name(".retired-demo");
+    let marker = main.with_file_name(".removed-demo");
+    let journal = json!({"result":{"key":"host-a=demo","marked":false}});
+    fs::write(&marker, journal.to_string()).unwrap();
+    fs::rename(&main, &retired).unwrap();
+    let made = f.ok(&["make"], ask);
+    assert_eq!(made["reused"], false);
+    assert_eq!(f.head(&main), f.base);
+    assert!(!retired.exists() && !marker.exists());
+}
+
+#[test]
+fn interrupted_salvage_leaves_scratch_that_partial_removal_accepts() {
+    let f = Fixture::new();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    f.free(&format!("{KEY}=test"), turn("test"));
+    fs::remove_file(test.join("task.json")).unwrap();
+    fs::remove_dir(test.join("tmp")).unwrap();
+    fs::write(test.join("src/draft"), "save the draft").unwrap();
+    // Stop removal on the next tree. Record where Git saw the private index
+    // so we can restore the scratch left by a stop during the first salvage.
+    let debug = test.with_file_name("demo#12-debug");
+    fs::create_dir(&debug).unwrap();
+    fs::write(debug.join("foreign"), "keep").unwrap();
+    let trace = f.root.join("trace");
+    fs::write(
+        f.root.join("gitconfig"),
+        format!(
+            "[trace2]\neventTarget = \"{}\"\nenvVars = GIT_INDEX_FILE\n",
+            trace.display()
+        ),
+    )
+    .unwrap();
+    f.err(&["remove", KEY, "--salvage"], Value::Null, "bad-request");
+    let index = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|e| {
+            e["param"] == "GIT_INDEX_FILE"
+                && e["value"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("salvage.index"))
+        })
+        .unwrap();
+    let index = Path::new(index["value"].as_str().unwrap());
+    assert!(index.starts_with(&test));
+    fs::create_dir(index.parent().unwrap()).unwrap();
+    fs::write(index, "partial").unwrap();
+    fs::remove_file(debug.join("foreign")).unwrap();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    let result = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(
+        fs::read_to_string(result["salvage"].as_str().unwrap())
+            .unwrap()
+            .contains("save the draft")
+    );
+    assert!(!test.exists());
+}
+
+#[test]
+fn interrupted_gate_merge_retries_only_in_a_registered_checkout() {
+    let f = Fixture::new();
+    f.git.run(&f.seed, ["checkout", "topic"]).unwrap();
+    let other = commit(&f.git, &f.seed, "base", "conflict", "conflict");
+    f.git.run(&f.seed, ["push", "origin", "topic"]).unwrap();
+    let gate = dir(&f.ok(&["copy"], f.gate()));
+    f.free(&format!("{KEY}=gate"), build());
+    fs::remove_file(gate.join("task.json")).unwrap();
+    let src = gate.join("src");
+    f.git.run(&src, ["reset", "--hard", &f.base]).unwrap();
+    let merge = f
+        .git
+        .output(
+            &src,
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "merge",
+                "--no-commit",
+                &other,
+            ],
+        )
+        .unwrap();
+    assert!(!merge.ok);
+    assert!(
+        !f.git
+            .run(&src, ["ls-files", "--unmerged"])
+            .unwrap()
+            .is_empty()
+    );
+    let link = src.join(".git");
+    let saved = gate.join("tmp/link");
+    fs::rename(&link, &saved).unwrap();
+    assert_ne!(f.call(&["copy"], f.gate()).0, 0);
+    fs::rename(&saved, &link).unwrap();
+    let made = f.ok(&["copy"], f.gate());
+    assert_eq!(made["reused"], false);
+    assert_eq!(fs::read_to_string(src.join("base")).unwrap(), "there");
+    assert!(src.join("topic").exists());
+}
+
+#[test]
 fn main_can_be_recreated_after_a_stop_before_marker_cleanup() {
     let f = Fixture::new();
     let main = json!({"kind":"main","repo":"demo","user":build()});

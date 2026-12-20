@@ -261,8 +261,8 @@ impl Place {
             self.root.file_name().unwrap().to_string_lossy()
         ))
     }
-    /// Under the place lock, finish an interrupted final unlink for main.
-    /// Its marker is a cleanup journal only while the retired directory exists.
+    /// Main's journal is only binding while the retired directory exists.
+    /// A stop before rename or after cleanup leaves a stale journal.
     pub fn removed(&self) -> Result<bool> {
         if real_dir(&self.retired())? {
             return Ok(true);
