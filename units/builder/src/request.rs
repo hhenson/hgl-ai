@@ -1,0 +1,277 @@
+/// What a step says when its builder has no `[builder.sdk]` key `name`; [`missing_sdk`]
+/// reads it back.
+pub fn missing_sdk_reason(name: &str) -> String {
+    format!("needs sdk:{name}: set its prefix in [builder.sdk] of this host")
+}
+
+/// What a step says when a local run (not a builder job) has no SDK key `name`;
+/// [`missing_sdk`] does not read it back.
+pub fn missing_sdk_local_reason(name: &str) -> String {
+    format!(
+        "needs sdk:{name}: send the build to a builder (`--platform PLATFORM` or `hgl-ai build gate`)"
+    )
+}
+
+/// Check the numeric release tag used by both checkout and retry selection.
+pub fn hgraph_release(tag: &str) -> bool {
+    tag.len() <= 64
+        && tag.split('.').count() == 3
+        && tag
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+const MISSING_TAG: &str = "read-only SDK cache lacks tag ";
+
+/// The cache miss reason the builder includes in its SDK refusal.
+pub fn missing_tag_reason(tag: &str) -> String {
+    format!("{MISSING_TAG}{tag}")
+}
+
+/// The driver reports selection failures before any step runs. The same
+/// build-level reason also reaches gate clients through the verdict alone.
+pub fn missing_hgraph_tag(reason: &str) -> Option<&str> {
+    let tag = reason
+        .strip_prefix("sdk:hgraph-sdks: ")?
+        .strip_prefix(MISSING_TAG)?;
+    hgraph_release(tag).then_some(tag)
+}
+
+use crate::Need;
+pub fn missing_sdk(reason: &str) -> Option<&str> {
+    if missing_hgraph_tag(reason).is_some() {
+        return Some("hgraph-sdks");
+    }
+    let rest = reason.strip_prefix("needs sdk:")?;
+    let (name, hint) = rest.split_once(':')?;
+    (hint
+        .trim_start()
+        .starts_with("set its prefix in [builder.sdk]")
+        && Need::parse(&format!("sdk:{name}")).is_ok())
+    .then_some(name)
+}
+
+use anyhow::{Result, bail, ensure};
+use hgl_ai_kit::{Message, hub};
+use serde_json::{Value, json};
+
+/// req.builder.run keeps the body as received, including fields a newer
+/// bridge may have added. This is the immutable input for again and fresh.
+pub fn check(m: &Message) -> Result<()> {
+    let b = &m.body;
+    let env = &m.env;
+    let about = env.about.as_ref();
+    let same_repo = about.is_some_and(|a| a.repo.as_deref() == b["repo"].as_str());
+    let same_head = about.is_some_and(|a| a.head.as_deref() == b["head"].as_str());
+    if matches!(b["purpose"].as_str(), Some("gate" | "release" | "artifact")) {
+        ensure!(
+            b["notify"].is_null() && env.seat.is_none(),
+            "only role builds notify a seat"
+        );
+    }
+    match b["purpose"].as_str() {
+        Some("gate") => ensure!(
+            env.sender == "lander"
+                && same_repo
+                && same_head
+                && about.and_then(|a| a.pr) == b["issue"].as_u64(),
+            "gate does not match the lander's PR"
+        ),
+        Some("release" | "artifact") => {
+            let sender = if b["purpose"] == "release" {
+                "release"
+            } else {
+                "operator"
+            };
+            ensure!(
+                env.sender == sender && (about.is_none() || same_repo && same_head),
+                "wrong sender or commit"
+            );
+        }
+        Some("ready" | "custom" | "iterate") => {
+            let seat = env
+                .seat
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("no asking seat"))?;
+            ensure!(
+                env.sender.starts_with("bridge.")
+                    && env.role.is_some()
+                    && same_repo
+                    && about.and_then(|a| a.issue) == b["issue"].as_u64(),
+                "role does not match task"
+            );
+            ensure!(
+                b["notify"].is_null() || b["notify"] == seat,
+                "foreign notification seat"
+            );
+            ensure!(
+                b["purpose"] == "custom" || about.is_none_or(|a| a.head.is_none()) || same_head,
+                "wrong pushed head"
+            );
+            if let Some(key) = b["tree"].as_str() {
+                let prefix = format!(
+                    "{}={}={}=",
+                    &env.sender[7..],
+                    b["repo"].as_str().unwrap(),
+                    b["issue"]
+                );
+                ensure!(key.starts_with(&prefix), "wrong task tree");
+            }
+        }
+        _ => bail!("unknown purpose"),
+    }
+    if let Some(base) = b["base"].as_str() {
+        crate::build::check_base(base)?;
+    }
+    for steps in [&b["steps"], &b["test"]["steps"]] {
+        if let Some(steps) = steps.as_array() {
+            ensure!(!steps.is_empty(), "no steps requested");
+        }
+    }
+    ensure!(
+        b["worktree_trigger"] != "manual" || b["steps"].is_array(),
+        "manual requires steps"
+    );
+    ensure!(
+        hub::is_repo(b["repo"].as_str().unwrap_or_default()),
+        "invalid repository"
+    );
+    Ok(())
+}
+
+pub fn asked_body(asked: &Value) -> &Value {
+    if asked["request"].is_object() {
+        &asked["request"]["body"]
+    } else {
+        &asked["event"]["body"]
+    }
+}
+
+pub fn trigger(body: &Value) -> crate::build::Trigger {
+    use crate::build::Trigger;
+    if let Ok(trigger) = serde_json::from_value(body["worktree_trigger"].clone()) {
+        trigger
+    } else if body["purpose"] == "release" {
+        Trigger::ReleaseTag
+    } else if body["purpose"] == "artifact" {
+        Trigger::Full
+    } else {
+        Trigger::PullRequest {
+            base: None,
+            full: body["full"] == true
+                || (matches!(body["purpose"].as_str(), Some("iterate" | "custom"))
+                    && body["steps"].is_array()),
+        }
+    }
+}
+
+pub fn handoff(body: &Value) -> Option<Value> {
+    match body["purpose"].as_str()? {
+        "iterate" | "custom" => body.get("test").cloned(),
+        _ => Some(json!({"release":true})),
+    }
+}
+
+/// Delivery ids, deadlines and reply subjects may change on retry. Keep
+/// the first ask for publication. A seat cannot take over another's id.
+pub(crate) fn same_ask(a: &Value, b: &Value) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (&a["request"], &b["request"]);
+    a.is_object()
+        && b.is_object()
+        && ["kind", "v", "sender", "role", "seat", "about"]
+            .iter()
+            .all(|k| a["env"][k] == b["env"][k])
+        && [
+            "measurement",
+            "id",
+            "repo",
+            "head",
+            "base",
+            "issue",
+            "steps",
+            "recipe_rev",
+            "keep_going",
+            "cold",
+            "tree",
+            "worktree_trigger",
+            "full",
+            "notify",
+            "requester",
+            "purpose",
+            "unit",
+            "platform",
+            "arch",
+            "host",
+            "for",
+            "test",
+        ]
+        .iter()
+        .all(|k| a["body"][k] == b["body"][k])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_triggers_and_named_steps_follow_the_builders_plan() {
+        use crate::build::Trigger;
+        for t in [
+            Trigger::Manual,
+            Trigger::Nightly,
+            Trigger::ReleaseTag,
+            Trigger::Full,
+            Trigger::WorkflowDispatch,
+            Trigger::PullRequest {
+                base: None,
+                full: false,
+            },
+        ] {
+            assert_eq!(
+                trigger(&json!({"purpose":"iterate","steps":["compile"],"worktree_trigger":t})),
+                t
+            );
+        }
+        assert_eq!(
+            trigger(&json!({"purpose":"iterate","steps":["compile"]})),
+            Trigger::PullRequest {
+                base: None,
+                full: true
+            }
+        );
+        assert_eq!(
+            trigger(&json!({"purpose":"gate","full":false})),
+            Trigger::PullRequest {
+                base: None,
+                full: false
+            }
+        );
+        assert_eq!(trigger(&json!({"purpose":"artifact"})), Trigger::Full);
+        assert_eq!(trigger(&json!({"purpose":"release"})), Trigger::ReleaseTag);
+    }
+
+    #[test]
+    fn a_retry_changes_delivery_but_not_the_ask() {
+        let first = json!({"request":{"env":{"sender":"bridge.host-a","seat":"seat-a","reply":"first"},"body":{"purpose":"ready","unit":"builder"}}});
+        let mut next = first.clone();
+        next["request"]["env"]["reply"] = "another".into();
+        next["request"]["body"]["future"] = "ignored".into();
+        assert!(same_ask(&first, &next));
+        for (part, key) in [
+            ("env", "seat"),
+            ("env", "role"),
+            ("env", "sender"),
+            ("env", "about"),
+            ("body", "unit"),
+            ("body", "test"),
+            ("body", "head"),
+            ("body", "tree"),
+        ] {
+            let mut changed = next.clone();
+            changed["request"][part][key] = "other".into();
+            assert!(!same_ask(&first, &changed));
+        }
+    }
+}

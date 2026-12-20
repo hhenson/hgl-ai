@@ -1,0 +1,84 @@
+#!/bin/sh
+if [ "$1" = health ]; then
+  printf '%s\n' '{"unit":"cap","version":"1","checks":[]}'
+  exit 0
+fi
+# Exercise actual children in the integration tier. The cap boundary supplies
+# the command result as cmd.cap.run would.
+common=
+op=
+index=
+objects=
+optional=on
+if [ -f .git ]; then
+  common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+  gitdir=$(git rev-parse --absolute-git-dir) || exit 1
+  for arg do
+    case "$arg" in
+      +refs/heads/main:refs/remotes/origin/main) op=fetch ;;
+      write-tree|merge-tree|status) op=$arg ;;
+      --no-optional-locks) optional=off ;;
+      GIT_INDEX_FILE=*) index=${arg#GIT_INDEX_FILE=} ;;
+      GIT_OBJECT_DIRECTORY=*) objects=${arg#GIT_OBJECT_DIRECTORY=} ;;
+    esac
+  done
+fi
+profile=
+grant=
+scratch=
+while [ "$1" != -- ]; do
+  case "$1" in
+    --profile) profile=$2 ;;
+    --writable)
+      if [ -n "$common" ]; then
+        if [ "$op" != fetch ]; then
+          # Neither the clone, its ancestors nor a registration may be writable.
+          case "$common/" in "$2/"*) exit 1 ;; esac
+          case "$2/" in "$common/"*) exit 1 ;; esac
+        fi
+        if [ "$2" = "$common" ]; then grant=$2; fi
+        if [ "$objects" = "$2/objects" ]; then scratch=$2; fi
+      fi ;;
+  esac
+  shift
+done
+shift
+if [ "$op" = fetch ]; then
+  # The worktree registration and the shared refs must both be writable.
+  [ "$profile" = fetch ] && [ "$grant" = "$common" ] || exit 1
+  case "$gitdir" in "$grant"/worktrees/*) ;; *) exit 1 ;; esac
+  mkdir "$common/fetch-active" || exit 1
+  trap 'rmdir "$common/fetch-active"' EXIT
+  pwd -P >> "$common/fetches"
+elif [ "$op" = write-tree ] || [ "$op" = merge-tree ]; then
+  [ "$profile" = build ] && [ -n "$scratch" ] && [ "$scratch" != "$(pwd -P)" ] || exit 1
+  [ "$(cd "$scratch" && pwd -P)" = "$scratch" ] || exit 1
+  [ "$(cd "$objects" && pwd -P)" = "$objects" ] || exit 1
+  [ "$(cat "$objects/info/alternates")" = "$common/objects" ] || exit 1
+  if [ "$op" = write-tree ]; then
+    [ "$index" = "$scratch/index" ] || exit 1
+    if [ -f "$gitdir/index" ]; then
+      cmp "$gitdir/index" "$index" || exit 1
+    else
+      [ ! -e "$index" ] || exit 1
+    fi
+  fi
+  # Change permissions only on the disposable clone marked by LinkedFixture.
+  # Root bypasses permission bits, so require the private store even there.
+  [ "$(cat "$common/protect-objects")" = "$common" ] || exit 1
+  if [ "$(id -u)" != 0 ]; then
+    trap 'find "$common" -type d -exec chmod u+w {} +' EXIT
+    find "$common" -type d -exec chmod a-w {} + || exit 1
+    [ ! -w "$common/objects" ] || exit 1
+  fi
+  printf '%s %s\n' "$op" "$scratch" >> ../proofs
+elif [ "$op" = status ]; then
+  [ "$optional" = off ] || exit 1
+fi
+trap 'kill "$child" 2>/dev/null; wait "$child"; exit 143' TERM
+"$@" &
+child=$!
+wait "$child"
+status=$?
+printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":false}\n' "$status" "$status" >&2
+exit "$status"

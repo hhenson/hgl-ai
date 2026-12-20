@@ -1,0 +1,38 @@
+#!/bin/sh
+if [ "$1" = health ]; then
+  printf '%s\n' '{"unit":"tree","version":"1","checks":[]}'
+  exit 0
+fi
+set -eu
+root=${0%/*}
+case "$1" in
+  make|copy)
+    cat "$4" > "$root/$1.json"
+    if [ -f "$root/$1-response.json" ]; then
+      cat "$root/$1-response.json"
+    else
+      cat "$root/response.json"
+    fi ;;
+  free)
+    [ "$#" = 4 ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2
+    cat "$4" >> "$root/freed"
+    printf '\n' >> "$root/freed"
+    cat "$root/free.json"
+    if [ -f "$root/free.exit" ]; then exit "$(cat "$root/free.exit")"; fi ;;
+  remove)
+    if [ "$#" = 3 ] && [ "$3" = --json ]; then
+      printf '%s\n' "$2" >> "$root/removed"
+    elif [ "$#" = 4 ] && [ "$3" = --salvage ] && [ "$4" = --json ]; then
+      printf '%s %s\n' "$2" "$3" >> "$root/removed"
+    else
+      exit 2
+    fi
+    if [ -f "$root/remove.json" ]; then
+      cat "$root/remove.json"
+      exit "$(cat "$root/remove.exit")"
+    fi
+    printf '{"key":"%s","marked":true}\n' "$2" ;;
+  list)
+    cat "$root/list.json" ;;
+  *) exit 2 ;;
+esac

@@ -1,0 +1,505 @@
+use super::*;
+use std::os::unix::fs::symlink;
+
+fn workspace(root: &Path) -> Workspace {
+    let job = root.join("job");
+    fs::create_dir_all(job.join("build/ccache")).unwrap();
+    Workspace {
+        src: job.join("src").display().to_string(),
+        build: job.join("build").display().to_string(),
+        tmp: job.join("tmp").display().to_string(),
+        job: Some(job.display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: true,
+    }
+}
+
+#[test]
+fn disabled_and_foreground_runs_leave_the_store_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local = Local::new(
+        tmp.path().join("lane"),
+        Default::default(),
+        Default::default(),
+    )
+    .recorded_with(crate::cap::Method::Rlimit)
+    .unwrap();
+    let mut ws = workspace(tmp.path());
+    assert!(
+        local
+            .open_store(&ws, "demo", "", &Cancel::default())
+            .is_none()
+    );
+    ws.job = None;
+    assert!(
+        local
+            .cxx_cache_gib(1)
+            .open_store(&ws, "demo", "", &Cancel::default())
+            .is_none()
+    );
+    assert!(!tmp.path().join("lane/cxx-store").exists());
+    assert!(!tmp.path().join("lane/fetch.1").exists());
+}
+
+#[test]
+fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 3 * 4096 * 2);
+    let add = |tree: &str| {
+        let ws = workspace(root);
+        let cache = Path::new(&ws.build).join("ccache");
+        fs::create_dir(cache.join("objects")).unwrap();
+        fs::write(cache.join("objects/value"), tree).unwrap();
+        let inode = fs::metadata(cache.join("objects/value")).unwrap().ino();
+        open().publish(&ws, tree, true).unwrap();
+        assert!(!cache.exists());
+        inode
+    };
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    let older = format!("{} {a}", "1".repeat(40));
+    let newer = format!("{} {b}\n{older}", "2".repeat(40));
+    // A crash after a move but before the index write leaves no candidate.
+    fs::create_dir_all(open().entry("1").join("cache")).unwrap();
+    assert!(open().select(&older).unwrap().is_none());
+    assert!(!open().entry("1").exists());
+    let inode = add(&a);
+    assert!(
+        CxxStore::new(root, "other", 1 << 20)
+            .select(&older)
+            .unwrap()
+            .is_none()
+    );
+    let reader = open().select(&older).unwrap().unwrap();
+    // A drained profile takes the move-only path.
+    assert_eq!(
+        fs::metadata(reader.path.join("objects/value"))
+            .unwrap()
+            .ino(),
+        inode
+    );
+    for p in [
+        reader.path.clone(),
+        reader.path.join("objects"),
+        reader.path.join("objects/value"),
+    ] {
+        assert_eq!(fs::metadata(p).unwrap().mode() & 0o222, 0);
+    }
+    add(&b);
+    assert_eq!(
+        open().select(&older).unwrap().unwrap().commit,
+        "1".repeat(40)
+    );
+    assert_eq!(
+        open().select(&newer).unwrap().unwrap().commit,
+        "2".repeat(40)
+    );
+    assert!(open().select(&older).unwrap().is_none());
+    add(&c);
+    assert_eq!(
+        fs::read_to_string(reader.path.join("objects/value")).unwrap(),
+        a
+    );
+    let trees = || {
+        open()
+            .index()
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|r| r.tree)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(trees(), [a.as_str(), b.as_str()]);
+    let first = reader.path.clone();
+    drop(reader);
+    add(&c);
+    assert!(!first.exists());
+    assert_eq!(trees(), [b.as_str(), c.as_str()]);
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn incompatible_index_defers_collection_until_the_last_reader_leaves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 8192);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let publish = |value: &str| {
+        let ws = workspace(root);
+        fs::write(Path::new(&ws.build).join("ccache/object"), value).unwrap();
+        open().publish(&ws, &tree, false).unwrap();
+    };
+    publish("old");
+    let old = open().select(&history).unwrap().unwrap();
+    let index = open().root.join("index");
+    fs::write(&index, br#"{"version":2}"#).unwrap();
+    assert!(open().select(&history).unwrap().is_none());
+    fs::write(&index, "[").unwrap();
+    publish("new");
+    assert!(open().select(&history).unwrap().is_none());
+    assert!(root.join("job/build/ccache/object").exists());
+    assert_eq!(fs::read_to_string(old.path.join("object")).unwrap(), "old");
+    drop(old);
+    publish("new");
+    let new = open().select(&history).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(new.path.join("object")).unwrap(), "new");
+    drop(new);
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn a_path_granted_before_an_index_reset_never_reaches_a_new_candidate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    open().publish(&workspace(root), &tree, false).unwrap();
+    // A descendant may keep this grant after the reader lock is gone.
+    let granted = open().select(&history).unwrap().unwrap().path;
+    fs::remove_file(open().root.join("index")).unwrap();
+    open().publish(&workspace(root), &tree, false).unwrap();
+    assert!(!granted.exists());
+    let replacement = open().select(&history).unwrap().unwrap().path;
+    assert_ne!(replacement, granted);
+    discard(&open().root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn identity_and_access(path: &Path) -> (u64, u16, u32) {
+    let stat = rustix::fs::lstat(path).unwrap();
+    (stat.st_ino, stat.st_mode, stat.st_flags)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
+    use crate::exec::Executor;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let local = Local::new(root.into(), Default::default(), Default::default());
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let first = workspace(root);
+    fs::write(Path::new(&first.build).join("ccache/object"), "seed").unwrap();
+    open().publish(&first, &tree, true).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+
+    // An unindexed entry may still be held by an earlier supervisor.
+    let orphan = open().entry("1");
+    fs::create_dir_all(orphan.join("cache")).unwrap();
+    let reader = FileLock::shared(&orphan.join("reader")).unwrap();
+    for mode in [0o700, 0o000, 0o700] {
+        let ws = workspace(root);
+        let cache = Path::new(&ws.build).join("ccache");
+        let hidden = cache.join("hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("data"), "rejected").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(mode)).unwrap();
+        let before = [&cache, &hidden].map(|path| identity_and_access(path));
+        open().publish(&ws, &tree, false).unwrap();
+        assert_eq!(
+            [&cache, &hidden].map(|path| identity_and_access(path)),
+            before
+        );
+        if mode == 0 {
+            // The fixture restores its own permissions for teardown.
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+            discard(&cache).unwrap();
+        } else {
+            local.cleanup(&ws).unwrap();
+            assert!(!Path::new(&ws.build).exists());
+        }
+        let selected = open().select(&history).unwrap().unwrap();
+        assert_eq!(selected.path, seed.path);
+        assert_eq!(fs::read(selected.path.join("object")).unwrap(), b"seed");
+        let index = open().index().unwrap();
+        assert!(index.collection_blocked);
+        assert_eq!(index.records.len(), 1);
+    }
+    drop(reader);
+    let next = workspace(root);
+    open().publish(&next, &tree, true).unwrap();
+    assert!(!Path::new(&next.build).join("ccache").exists());
+    assert!(!orphan.exists());
+    let index = open().index().unwrap();
+    assert!(!index.collection_blocked);
+    assert_eq!(index.records.len(), 2);
+    drop(index);
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_immutable_unindexed_entry_blocks_collection_until_removal_succeeds() {
+    use crate::exec::Executor;
+    use std::os::fd::AsRawFd;
+
+    struct Immutable(File, u32);
+    impl Drop for Immutable {
+        fn drop(&mut self) {
+            // SAFETY: restore the fixture's original flags even on panic.
+            unsafe { libc::fchflags(self.0.as_raw_fd(), self.1) };
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let local = Local::new(root.into(), Default::default(), Default::default());
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let first = workspace(root);
+    fs::write(Path::new(&first.build).join("ccache/object"), "seed").unwrap();
+    open().publish(&first, &tree, true).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+
+    // No reader holds this entry. Each sweep attempts to remove it.
+    let orphan = open().entry("1");
+    let outer = orphan.join("cache");
+    let inner = outer.join("objects");
+    let unreadable = inner.join("unreadable");
+    let readable = unreadable.join("readable");
+    fs::create_dir_all(&readable).unwrap();
+    let object = readable.join("object");
+    let file = File::create_new(&object).unwrap();
+    let flags = rustix::fs::fstat(&file).unwrap().st_flags;
+    // SAFETY: the fixture created and holds this file through flag restoration.
+    assert_eq!(
+        unsafe { libc::fchflags(file.as_raw_fd(), flags | libc::UF_IMMUTABLE) },
+        0
+    );
+    let immutable = Immutable(file, flags);
+    // Force the initial discard to stop at the outer directory. Exercise
+    // both repair paths with group, other and sticky bits to preserve.
+    let modes = [
+        (&readable, 0o1555),
+        (&unreadable, 0o1055),
+        (&inner, 0o0555),
+        (&outer, 0o0000),
+    ];
+    for (dir, mode) in modes {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    for _ in 0..3 {
+        let ws = workspace(root);
+        let incoming = Path::new(&ws.build).join("ccache/object");
+        fs::write(&incoming, "incoming").unwrap();
+        open().publish(&ws, &tree, false).unwrap();
+        assert_eq!(fs::read(&incoming).unwrap(), b"incoming");
+        local.cleanup(&ws).unwrap();
+        assert!(!Path::new(&ws.build).exists());
+        let selected = open().select(&history).unwrap().unwrap();
+        assert_eq!(selected.path, seed.path);
+        assert_eq!(fs::read(selected.path.join("object")).unwrap(), b"seed");
+        let index = open().index().unwrap();
+        assert!(index.collection_blocked);
+        assert_eq!(index.records.len(), 1);
+        assert!(orphan.is_dir());
+        for (dir, mode) in modes {
+            assert_eq!(
+                fs::metadata(dir).unwrap().mode() & 0o7777,
+                mode | 0o700,
+                "{dir:?}"
+            );
+        }
+        assert_eq!(identity_and_access(&object).2, flags | libc::UF_IMMUTABLE);
+    }
+    drop(immutable);
+    assert_eq!(identity_and_access(&object).2, flags);
+    let next = workspace(root);
+    open().publish(&next, &tree, false).unwrap();
+    assert!(!Path::new(&next.build).join("ccache").exists());
+    assert!(!orphan.exists());
+    assert_eq!(open().index().unwrap().records.len(), 2);
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retained_writer_cannot_change_a_published_session_cache() {
+    use std::io::Write as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let ws = workspace(root);
+    let object = Path::new(&ws.build).join("ccache/object");
+    fs::write(&object, b"original").unwrap();
+    let mut writer = File::options().write(true).open(&object).unwrap();
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    open().publish(&ws, &tree, false).unwrap();
+    writer.write_all(b"modified").unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+    assert_eq!(fs::read(seed.path.join("object")).unwrap(), b"original");
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn unreadable_rejections_allow_slot_cleanup_and_the_next_seed() {
+    use crate::exec::Executor;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let local = Local::new(root.into(), Default::default(), Default::default());
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let ws = workspace(root);
+    fs::create_dir_all(&ws.tmp).unwrap();
+    fs::create_dir_all(&ws.src).unwrap();
+    let hidden = Path::new(&ws.build).join("ccache/hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::write(hidden.join("data"), "rejected").unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged process can still open mode-000 directories.
+    if File::open(&hidden).is_ok() {
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    assert!(open().publish(&ws, &tree, false).is_err());
+    assert!(!hidden.parent().unwrap().exists());
+    // Slot release depends on this cleanup succeeding on the first try.
+    local.cleanup(&ws).unwrap();
+    assert!(!Path::new(&ws.build).exists());
+    assert!(!Path::new(&ws.tmp).exists());
+    assert!(Path::new(&ws.src).is_dir());
+    assert!(open().select(&history).unwrap().is_none());
+    // Also cover a crash after moving a legacy entry but before indexing it.
+    let orphan = open().entry("1").join("cache/hidden");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o000)).unwrap();
+    let fresh = workspace(root);
+    fs::write(Path::new(&fresh.build).join("ccache/object"), "ok").unwrap();
+    open().publish(&fresh, &tree, false).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(seed.path.join("object")).unwrap(), "ok");
+    for reject_root in [false, false, true] {
+        let ws = workspace(root);
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("data"), "rejected").unwrap();
+        let rejected = if reject_root {
+            hidden.parent().unwrap()
+        } else {
+            &hidden
+        };
+        fs::set_permissions(rejected, fs::Permissions::from_mode(0o000)).unwrap();
+        #[cfg(target_os = "macos")]
+        let before = identity_and_access(rejected);
+        assert!(open().publish(&ws, &tree, false).is_err());
+        let entries = fs::read_dir(open().root)
+            .unwrap()
+            .filter(|item| item.as_ref().unwrap().file_type().unwrap().is_dir())
+            .count();
+        assert_eq!(entries, 1, "only the seed remains");
+        #[cfg(target_os = "macos")]
+        if reject_root {
+            // Darwin refused the move. Only undo the fixture's chmod.
+            assert_eq!(identity_and_access(rejected), before);
+            fs::set_permissions(rejected, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fs::read(hidden.join("data")).unwrap(), b"rejected");
+            continue;
+        }
+        local.cleanup(&ws).unwrap();
+        assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
+    }
+    drop(seed);
+    discard(&root.join("job")).unwrap();
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn links_special_files_and_redirected_build_roots_never_enter_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let store = || CxxStore::new(root, "demo", 1 << 20);
+    let external = root.join("external");
+    fs::write(&external, "unchanged").unwrap();
+    for kind in ["link", "hard", "fifo", "root", "parent"] {
+        let ws = workspace(root);
+        let build = Path::new(&ws.build);
+        let cache = build.join("ccache");
+        let entry = cache.join("entry");
+        match kind {
+            "link" => symlink(&external, entry).unwrap(),
+            "hard" => fs::hard_link(&external, entry).unwrap(),
+            "fifo" => {
+                let path = std::ffi::CString::new(entry.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: path is NUL-terminated and live through the call.
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            }
+            "root" => {
+                fs::remove_dir(&cache).unwrap();
+                symlink(root, cache).unwrap();
+            }
+            _ => {
+                fs::rename(build, root.join("outside")).unwrap();
+                symlink(root.join("outside"), build).unwrap();
+            }
+        }
+        assert!(store().publish(&ws, &"a".repeat(40), false).is_err());
+        assert!(store().index().unwrap().records.is_empty());
+        assert!(!fs::metadata(&external).unwrap().permissions().readonly());
+        assert_eq!(fs::read_to_string(&external).unwrap(), "unchanged");
+    }
+    assert!(root.join("outside/ccache").exists());
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn private_fetch_ignores_side_parents_and_does_not_use_stale_refs_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let forge = root.join("forge");
+    fs::create_dir(&forge).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&forge)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "main", "--template="]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    git(&["checkout", "-b", "side"]);
+    fs::write(forge.join("side"), "side").unwrap();
+    git(&["add", "side"]);
+    git(&["commit", "-m", "side"]);
+    let side = git(&["rev-parse", "HEAD^{tree}"]);
+    git(&["checkout", "main"]);
+    fs::write(forge.join("main"), "main").unwrap();
+    git(&["add", "main"]);
+    git(&["commit", "-m", "main"]);
+    git(&["merge", "--no-edit", "side"]);
+    let main = git(&["rev-parse", "HEAD^{tree}"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let local = Local::new(root.join("lane"), Default::default(), Default::default());
+    let mirror = root.join("mirror");
+    let read = || local.main_history(&mirror, forge.to_str().unwrap(), &Cancel::default());
+    let history = read().unwrap();
+    assert!(!history.contains(&side));
+    assert!(history.starts_with(&format!("{commit} {main}")));
+    git(&["branch", "-m", "gone"]);
+    assert!(read().is_err());
+}
