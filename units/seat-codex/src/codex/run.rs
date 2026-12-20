@@ -223,34 +223,36 @@ pub async fn run(
 
     // The tag names the session that this binding continues next. It is written before
     // `started` goes out, so that a run ended from outside (cap) after it still leaves
-    // its session named for export, --resume and forget; again at the end if it changed.
+    // its session named for export, --resume and forget. Update it if the id changes.
     let tag_of = |id: &str| Tag {
         name: r.binding.session_name(&r.model),
         id: id.to_string(),
         model: r.model.clone(),
         runtime_version: None,
     };
-    let write = |tag: &Tag| {
-        if let Err(e) = session::write_tag(&dir, tag) {
-            tracing::warn!("writing the session's tag: {e}");
-        }
-    };
-    let mut written: Option<Tag> = None;
+    let mut written = None;
+    let mut tag_error = None;
 
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
-    let mut started = false;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
     let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
         parser.line(line);
         super::capture::line(&mut capture, line);
-        if !started && let Some(id) = parser.session_id() {
-            started = true;
-            let tag = tag_of(id);
-            write(&tag);
-            written = Some(tag);
-            out(&json!({"line": "started", "session_id": id}));
+        if tag_error.is_none()
+            && let Some(id) = parser.session_id()
+            && written.as_deref() != Some(id)
+        {
+            match session::write_tag(&dir, &tag_of(id)) {
+                Ok(()) => {
+                    if written.is_none() {
+                        out(&json!({"line": "started", "session_id": id}));
+                    }
+                    written = Some(id.to_owned());
+                }
+                Err(e) => tag_error = Some(e),
+            }
         }
         let now = parser.limit();
         if now.is_some() && now != limit {
@@ -272,12 +274,12 @@ pub async fn run(
     })
     .await;
 
-    let parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
-    if let Some(id) = &parsed.session_id {
-        let tag = tag_of(id);
-        if written.as_ref() != Some(&tag) {
-            write(&tag);
-        }
+    let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    if let Some(e) = tag_error {
+        // The CLI ran. Preserve its exit status but give roles no session proof.
+        parsed.session_id = None;
+        parsed.result_ok = Some(false);
+        parsed.error = Some(format!("writing the session's tag: {e}"));
     }
     let success = parsed.success(ran.ended.success());
     let mut result = parsed.fields();
@@ -299,11 +301,35 @@ pub async fn run(
 
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
 fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let captures = dir.join("captures");
     private_dir(&captures)?;
-    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&file, serde_json::to_vec(c)?)?;
-    Ok(file)
+    // The CLI could have replaced captures since prepare(). Pin it before creating a file.
+    let parent = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&captures)?;
+    let name = format!("{}.json", uuid::Uuid::new_v4());
+    let leaf = std::ffi::CString::new(name.as_str()).expect("UUID filename");
+    // SAFETY: parent and the single NUL-terminated component live through openat.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor owned by this call.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(&serde_json::to_vec(c)?)?;
+    Ok(captures.join(name))
 }
 
 #[cfg(test)]

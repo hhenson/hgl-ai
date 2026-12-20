@@ -176,6 +176,14 @@ fn reproduces_the_adaptors_examples() {
         let mut got = play(&host, verb, &expected);
         let errors = contracts.check(&id, &got);
         assert!(errors.is_empty(), "{id}/{name}: {got}: {errors:?}");
+        if verb == "login" {
+            // The example uses a generic device path.
+            assert_eq!(
+                got["lines"][0]["address"],
+                "https://login.example/codex/device"
+            );
+            got["lines"][0]["address"] = "https://login.example/device".into();
+        }
         if verb == "where" {
             // The example uses a login-relative display name. Check the actual
             // private directory before spelling it in the example's notation.

@@ -15,7 +15,9 @@ In the host file, `[seat-codex]` accepts `program` (default `codex`),
 `logins` (default `.config/hgl-ai/seat-codex/logins` under the home directory), `host` (default
 host name), `max_line` (16 MiB) and `usage_timeout` (2m for the version probe).
 
-Device sign-in uses `CODEX_HOME=<logins>/<account>`. For a run, `CODEX_HOME`
+Device sign-in uses a fresh private `CODEX_HOME` under the selected account.
+Only a successful challenge with a new valid file replaces the account's
+`auth.json`. Login, exec and resume select file storage. For a run, `CODEX_HOME`
 is the binding directory returned by `where`, under that login's `sessions/`.
 Its `auth.json` links to the selected login's regular file. Confined runs
 need cap's checked read of that file (#2724). No wider grant or fallback.
@@ -39,6 +41,22 @@ New for v3 are the device challenge stream, binding-local rollout lookup,
 handover and capability reporting. Full import preserves the file. Replay
 keeps user and assistant text under a new id and model. Only `task-only`
 is advertised pending real CLI proof (#2450).
+
+### v2 test coverage
+
+- `codex_arguments` covers fresh and resumed commands. v3 deliberately
+  drops the v2 outer-policy bypass branch because cap owns confinement.
+  Both paths always select the named profile. `codex_profile_live` needs
+  the real CLI and remains with #2450.
+- `a_codex_api_key_alone_is_a_native_login` and
+  `native_codex_seat_keeps_a_key_only_login` cover native environment
+  fallback, which v3 lacks. The saved-file test covers a key in the
+  selected file. The stand-in checks inherited keys are absent and
+  `CODEX_HOME` selects the account, carrying the login case of
+  `codex_login_turn_drops_inherited_keys_and_sets_its_home`.
+- The kit covers shared process, masking, capture bounds and directory
+  checks. Publication redaction, live tails, v2 seat configuration and
+  the usage display (#2398) belong outside these commands.
 
 Run `sh ci/v3-gate.sh seat-codex`. Integration uses a disposable stand-in.
 The release tests embed the stand-in, manifest and examples via the builder's

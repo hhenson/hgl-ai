@@ -73,11 +73,15 @@ const UNATTENDED: &[(&str, &str)] = &[
 /// Codex places its file login under CODEX_HOME on both targets.
 pub const LOGIN_DIR: bool = true;
 
+/// Login and binding homes must both use the selected file, regardless of platform defaults.
+const FILE_STORE: &str = r#"cli_auth_credentials_store="file""#;
+
 /// The commands that sign `quoted_dir` in from a remote terminal, and that show the
 /// result (v2 `login::sign_in`, the codex arm).
 pub fn sign_in(quoted_dir: &str) -> (String, String) {
-    let prefix =
-        format!("env -u OPENAI_API_KEY -u CODEX_API_KEY {VARIABLE}={quoted_dir} codex login");
+    let prefix = format!(
+        "env -u OPENAI_API_KEY -u CODEX_API_KEY {VARIABLE}={quoted_dir} codex login -c '{FILE_STORE}'"
+    );
     (
         format!("{prefix} --device-auth"),
         format!("{prefix} status"),
@@ -249,14 +253,16 @@ pub fn version_of(text: &str) -> Option<String> {
         .strip_prefix("codex-cli ")?
         .split_whitespace()
         .next()
-        .filter(|w| {
-            w.starts_with(|c: char| c.is_ascii_digit())
-                && w.contains('.')
-                && w.len() <= 64
-                && w.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
-        })
+        .filter(|w| version_ok(w))
         .map(str::to_string)
+}
+
+fn version_ok(w: &str) -> bool {
+    w.starts_with(|c: char| c.is_ascii_digit())
+        && w.contains('.')
+        && w.len() <= 64
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
 }
 
 fn host_name() -> String {
@@ -281,11 +287,11 @@ mod tests {
         let (login, status) = sign_in("'/state/codex-b'");
         assert_eq!(
             login,
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME='/state/codex-b' codex login --device-auth"
+            r#"env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME='/state/codex-b' codex login -c 'cli_auth_credentials_store="file"' --device-auth"#
         );
         assert_eq!(
             status,
-            "env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME='/state/codex-b' codex login status"
+            r#"env -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME='/state/codex-b' codex login -c 'cli_auth_credentials_store="file"' status"#
         );
         for key in OVERRIDING_CREDENTIALS {
             assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");

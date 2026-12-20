@@ -107,8 +107,11 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&tmp)?;
-    file.write_all(bytes)?;
-    fs::rename(tmp, path)
+    let saved = file.write_all(bytes).and_then(|()| fs::rename(&tmp, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    saved
 }
 
 pub fn read_tag(dir: &Path) -> Option<Tag> {
@@ -142,7 +145,6 @@ fn find(dir: &Path, id: &str) -> Option<PathBuf> {
             .map(|e| e.path())
             .collect();
     }
-    let suffix = format!("-{id}.jsonl");
     dirs.into_iter()
         .filter_map(|d| fs::read_dir(d).ok())
         .flatten()
@@ -151,9 +153,47 @@ fn find(dir: &Path, id: &str) -> Option<PathBuf> {
             e.file_type().is_ok_and(|t| t.is_file())
                 && e.file_name()
                     .to_str()
-                    .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix))
+                    .and_then(|n| n.strip_prefix("rollout-")?.strip_suffix(".jsonl"))
+                    .and_then(|n| n.split_at_checked(19))
+                    .is_some_and(|(stamp, rest)| {
+                        rest.strip_prefix('-') == Some(id)
+                            && chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S")
+                                .is_ok()
+                    })
         })
         .map(|e| e.path())
+}
+
+pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    Ok(file)
+}
+
+/// Read the complete session header or fail closed, even when the tail is readable.
+pub(super) fn header(file: &mut fs::File, limit: u64) -> io::Result<Value> {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let mut head = Vec::new();
+    BufReader::new(file.take(limit + 1)).read_until(b'\n', &mut head)?;
+    if head.len() as u64 > limit {
+        return Err(io::Error::other("rollout header too large"));
+    }
+    let mut meta: Value = serde_json::from_slice(&head)?;
+    if meta["type"] != "session_meta" || !meta["payload"].is_object() {
+        return Err(io::Error::other("invalid rollout header"));
+    }
+    Ok(meta["payload"].take())
+}
+
+fn matches_id(path: &Path, id: &str) -> bool {
+    open_regular(path)
+        .and_then(|mut f| header(&mut f, MAX_BUNDLE))
+        .is_ok_and(|meta| meta["id"] == id)
 }
 
 pub fn resume(
@@ -169,7 +209,7 @@ pub fn resume(
         && tag.model == model
         && tag.name == b.session_name(model)
         && (tag.name == session || tag.id == session)
-        && find(dir, &tag.id).is_some()
+        && find(dir, &tag.id).is_some_and(|path| matches_id(&path, &tag.id))
     {
         return Ok(tag.id);
     }
@@ -207,7 +247,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
     let file = find(&dir, &tag.id).ok_or_else(none)?;
     let bytes = read_bounded(&file).map_err(|e| Refusal::io("reading the session", e))?;
 
-    let (lines, id) = entries(&bytes)?;
+    let (lines, id) = entries(&bytes).map_err(|_| none())?;
     if id != tag.id {
         return Err(none());
     }
@@ -222,10 +262,18 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
     let parent = std::path::absolute(out)
         .and_then(|p| p.parent().unwrap_or(&p).canonicalize())
         .map_err(|e| Refusal::io("bundle directory", e))?;
-    if parent.starts_with(login) {
-        return Err(Refusal::io("bundle", "output overlaps the login"));
+    // Login placement returns the canonical account directory. Protect all
+    // accounts, including siblings reached through an alias.
+    let root = login
+        .parent()
+        .ok_or_else(|| Refusal::io("bundle", "missing logins root"))?;
+    if parent.starts_with(root) || out.is_symlink() {
+        return Err(Refusal::io("bundle", "unsafe output path"));
     }
-    save(out, &bytes).map_err(|e| Refusal::io("writing the bundle", e))?;
+    let name = out
+        .file_name()
+        .ok_or_else(|| Refusal::io("bundle", "missing file name"))?;
+    save(&parent.join(name), &bytes).map_err(|e| Refusal::io("writing the bundle", e))?;
     Ok(Exported {
         runtime_version,
         bytes: bytes.len() as u64,
@@ -234,9 +282,9 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
     })
 }
 
-fn read_bounded(p: &Path) -> Result<Vec<u8>, String> {
+pub fn read_bounded(p: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let f = open_regular(p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut buf = Vec::new();
     f.take(MAX_BUNDLE + 1)
         .read_to_end(&mut buf)
@@ -251,7 +299,10 @@ fn entries(bytes: &[u8]) -> Result<(Vec<Value>, String), Refusal> {
     let bad = || Refusal::new("bad-bundle", "expected one Codex rollout");
     let text = std::str::from_utf8(bytes).map_err(|_| bad())?;
     let mut lines = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for line in text.lines() {
+        if !lines.is_empty() && line.trim().is_empty() {
+            continue;
+        }
         let v: Value = serde_json::from_str(line).map_err(|_| bad())?;
         if !v["type"].is_string()
             || !v["payload"].is_object()
@@ -294,7 +345,9 @@ pub fn import(
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .ok_or_else(|| Refusal::new("bad-bundle", "missing rollout timestamp"))?;
-    if level == Level::Full && model != tags_model {
+    if level == Level::Full
+        && (model != tags_model || lines[0]["payload"].get("model").is_some_and(|m| m != model))
+    {
         return Err(Refusal::new(
             "not-accepted",
             "full keeps the session's model; another model is a replay",
@@ -312,7 +365,7 @@ pub fn import(
         }
         Level::Replay => {
             let new = uuid::Uuid::new_v4().to_string();
-            let text = replay(&lines, &new, model);
+            let text = replay(&lines, &new, model)?;
             if text.is_empty() {
                 return Err(Refusal::new(
                     "bad-bundle",
@@ -338,13 +391,15 @@ pub fn import(
         }
         private_dir(&day).map_err(|e| Refusal::io("rollout directory", e))?;
     }
-    let path = find(&dir, &tag.id).unwrap_or_else(|| {
-        day.join(format!(
+    let path = match find(&dir, &tag.id) {
+        Some(path) if matches_id(&path, &tag.id) => path,
+        Some(_) => return Err(Refusal::new("bad-bundle", "conflicting rollout id")),
+        None => day.join(format!(
             "rollout-{}-{}.jsonl",
             time.format("%Y-%m-%dT%H-%M-%S"),
             tag.id
-        ))
-    });
+        )),
+    };
     save(&path, text.as_bytes()).map_err(|e| Refusal::io("writing the session", e))?;
     write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
@@ -362,10 +417,14 @@ pub fn import(
 
 /// Rebuild only user and assistant message text. No source account,
 /// tool output, reasoning, instructions or opaque model state travels.
-fn replay(lines: &[Value], id: &str, model: &str) -> String {
+fn replay(lines: &[Value], id: &str, model: &str) -> Result<String, Refusal> {
     let timestamp = &lines[0]["timestamp"];
+    let version = lines[0]["payload"]["cli_version"]
+        .as_str()
+        .filter(|s| super::version_ok(s))
+        .ok_or_else(|| Refusal::new("bad-bundle", "invalid CLI version"))?;
     let meta = json!({"timestamp":timestamp,"type":"session_meta","payload":{
-        "id":id,"timestamp":timestamp,"cli_version":lines[0]["payload"]["cli_version"],
+        "id":id,"timestamp":timestamp,"cli_version":version,
         "source":"exec","originator":"codex_exec","model":model}});
     let mut out = String::new();
     for v in lines {
@@ -393,11 +452,15 @@ fn replay(lines: &[Value], id: &str, model: &str) -> String {
         if out.is_empty() {
             out.push_str(&format!("{meta}\n"));
         }
-        let entry = json!({"timestamp":v["timestamp"],"type":"response_item","payload":{
+        let sent = v["timestamp"]
+            .as_str()
+            .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
+            .ok_or_else(|| Refusal::new("bad-bundle", "invalid message timestamp"))?;
+        let entry = json!({"timestamp":sent,"type":"response_item","payload":{
             "type":"message","role":p["role"],"content":content}});
         out.push_str(&format!("{entry}\n"));
     }
-    out
+    Ok(out)
 }
 
 /// Remove the binding's copy: its directory, and nothing of another binding. The names
@@ -441,7 +504,7 @@ mod tests {
     #[test]
     fn full_round_trip_preserves_the_rollout_and_forget_removes_only_the_copy() {
         let root = tempfile::tempdir().unwrap();
-        let login = root.path().join("login");
+        let login = root.path().join("logins/login");
         private_dir(&login).unwrap();
         let login = login.canonicalize().unwrap();
         let b = binding();
@@ -482,6 +545,62 @@ mod tests {
             tag
         );
         assert_eq!(resume(&login, &b, &dir, &tag.id, "gpt-5").unwrap(), tag.id);
+    }
+
+    #[test]
+    fn full_import_and_resume_require_the_exact_rollout_id() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let dir = binding_dir(login, &b);
+        let bundle = |id: &str| {
+            std::str::from_utf8(BUNDLE)
+                .unwrap()
+                .replace("00000000-0000-4000-8000-000000000002", id)
+        };
+        let load = |id: &str| import(login, &b, bundle(id).as_bytes(), Level::Full, "m", "1", "m");
+        load("x-y").unwrap();
+        assert!(find(&dir, "y").is_none());
+        let tag = load("y").unwrap();
+        assert_eq!(
+            fs::read_to_string(find(&dir, "x-y").unwrap()).unwrap(),
+            bundle("x-y")
+        );
+        assert_eq!(resume(login, &b, &dir, &tag.name, "m").unwrap(), "y");
+        let path = find(&dir, "y").unwrap();
+        fs::write(&path, bundle("other")).unwrap();
+        assert!(resume(login, &b, &dir, &tag.name, "m").is_err());
+        assert!(load("y").is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), bundle("other"));
+    }
+
+    #[test]
+    fn contradictory_models_and_opaque_replay_fields_leave_no_binding() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let text = std::str::from_utf8(BUNDLE).unwrap();
+        let wrong = text.replace(r#""source":"exec""#, r#""model":"other""#);
+        assert_eq!(
+            import(login, &b, wrong.as_bytes(), Level::Full, "m", "1", "m")
+                .unwrap_err()
+                .code,
+            Some("not-accepted")
+        );
+        for bad in [
+            text.replace(r#""0.172.0""#, r#"{"state":true}"#),
+            text.replace("0.172.0", "opaque"),
+            text.replace(r#""2026-11-27T17:10:00.000Z""#, r#"{"state":true}"#),
+            text.replace("2026-11-27T17:10:00.000Z", "invalid"),
+        ] {
+            assert_eq!(
+                import(login, &b, bad.as_bytes(), Level::Replay, "m", "1", "n")
+                    .unwrap_err()
+                    .code,
+                Some("bad-bundle")
+            );
+        }
+        assert!(!binding_dir(login, &b).exists());
     }
 
     #[test]

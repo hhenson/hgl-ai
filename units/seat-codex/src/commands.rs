@@ -487,25 +487,12 @@ fn import(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     }
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("not-accepted"))?;
-    let bytes =
-        read_bundle(Path::new(str_of(req, "in"))).map_err(|e| refuse(Some("bad-bundle"), e))?;
+    let bytes = session::read_bounded(Path::new(str_of(req, "in")))
+        .map_err(|e| refuse(Some("bad-bundle"), e))?;
     let version = tags["runtime_version"].as_str().unwrap_or("unknown");
     let tag = session::import(&login, &b, &bytes, level, from, version, model)
         .map_err(|r| refuse(r.code, r.error))?;
     Ok(json!({ "session": tag.name, "level": str_of(req, "level") }))
-}
-
-fn read_bundle(p: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
-    let f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let mut buf = Vec::new();
-    f.take(session::MAX_BUNDLE + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    if buf.len() as u64 > session::MAX_BUNDLE {
-        return Err(format!("{} is too large for a bundle", p.display()));
-    }
-    Ok(buf)
 }
 
 /// The binding's directory, made ready: cap is given it before the run.

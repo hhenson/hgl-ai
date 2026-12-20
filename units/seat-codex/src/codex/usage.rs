@@ -137,12 +137,15 @@ fn codex_limits_in(sessions: &Path, id: &str, tail: u64) -> Result<CodexLimits, 
 /// A rollout's account (its first line) and last rate limits (its tail, read further back
 /// while it holds none): a long session is never read from the front only.
 fn read_rollout(p: &Path, tail: u64) -> std::io::Result<Rollout> {
-    use std::io::{BufRead as _, Read as _, Seek as _, SeekFrom};
-    let mut f = std::fs::File::open(p)?;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = super::session::open_regular(p)?;
     let len = f.metadata()?.len();
-    let mut head = Vec::new();
-    std::io::BufReader::new((&mut f).take(ROLLOUT_HEAD_BYTES)).read_until(b'\n', &mut head)?;
-    let account_id = codex_rollout(&String::from_utf8_lossy(&head)).account_id;
+    let meta = super::session::header(&mut f, ROLLOUT_HEAD_BYTES)?;
+    let account_id = match meta.get("creator_account_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+        _ => return Err(std::io::Error::other("invalid rollout account")),
+    };
     let mut want = tail.max(1);
     loop {
         let start = len.saturating_sub(want);
@@ -449,6 +452,30 @@ mod tests {
         let l = codex_limits(s, "acct-1").unwrap();
         assert_eq!(utc_stamp(l.observed_at), "20261127T181400Z");
         assert_eq!(l.parsed.buckets[0].used_pct, 88.0);
+    }
+
+    #[test]
+    fn unreadable_headers_cannot_claim_limits_from_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = |head: String| {
+            rollout(
+                dir.path(),
+                "rollout-header.jsonl",
+                &[
+                    head,
+                    " ".repeat(8192),
+                    rate_line("2026-11-27T18:30:00Z", 92.0),
+                ],
+                "2026-11-27T18:31:00Z",
+            );
+            codex_limits_in(dir.path(), "acct-1", 4096)
+        };
+        let foreign =
+            meta_line("acct-2").replace("acct-2", &"x".repeat(ROLLOUT_HEAD_BYTES as usize));
+        assert!(check(foreign).is_err());
+        assert!(check("truncated".into()).is_err());
+        assert!(check(meta_line("acct-2").replace(r#""acct-2""#, "{}")).is_err());
+        assert!(check(r#"{"type":"session_meta","payload":{}}"#.into()).is_ok());
     }
 
     /// r1 finding 3b: a rollout longer than the bytes read gives its tail's rate limits, and its

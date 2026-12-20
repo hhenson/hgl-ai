@@ -18,9 +18,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_LINES: usize = 200;
 const MAX_OUTPUT: u64 = 1 << 20;
 
-static ADDRESS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https://[^\s<>\x22']+").expect("the address pattern"));
-
 /// A refused login, with the contract's code where one says it; a failure of this
 /// host's settings or files has none.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +55,34 @@ pub fn request(v: &Value) -> Result<(&str, &str), String> {
 
 // The CLI prints a styled URL and a one-time code, in either order.
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap());
+static HOST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]+$").unwrap());
 static DEVICE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[A-Z0-9]{4,6}-[A-Z0-9]{4,6}\b").unwrap());
+    LazyLock::new(|| Regex::new(r"^[A-Z0-9]{4,6}-[A-Z0-9]{4,6}$").unwrap());
+
+#[derive(Default)]
+struct Challenge {
+    address: Option<String>,
+    code: Option<String>,
+}
+
+impl Challenge {
+    fn line(&mut self, text: &str) -> Option<(&str, &str)> {
+        let text = ANSI.replace_all(text, "");
+        let line = text.trim();
+        if let Some((host, path)) = line
+            .strip_prefix("https://")
+            .and_then(|s| s.split_once('/'))
+            && HOST.is_match(host)
+            && matches!(path, "codex/device" | "codex/device/")
+        {
+            self.address = Some(line.to_owned());
+        } else if DEVICE.is_match(line) {
+            self.code = Some(line.to_owned());
+        }
+        self.address.as_deref().zip(self.code.as_deref())
+    }
+}
 
 pub async fn login(
     cfg: &Config,
@@ -85,11 +108,18 @@ pub async fn login(
     if dir.join("auth.json").is_symlink() {
         return Err(local("unexpected login link"));
     }
+    // A previous file must neither satisfy this challenge nor be lost on refusal.
+    let fresh = tempfile::Builder::new()
+        .prefix(".device-")
+        .tempdir_in(&dir)
+        .map_err(|e| local(format!("preparing sign-in: {e}")))?;
     let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
-    cmd.env(VARIABLE, &dir)
-        .args(["login", "--device-auth"])
+    let marker = format!("seat-codex-login-{}", uuid::Uuid::new_v4());
+    cmd.env(VARIABLE, fresh.path())
+        .env(proc::MARKER, &marker)
+        .args(["login", "-c", super::FILE_STORE, "--device-auth"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -109,17 +139,19 @@ pub async fn login(
     let flow = async {
         let mut stdout = BufReader::new(child.stdout.take().unwrap().take(MAX_OUTPUT)).lines();
         let mut stderr = BufReader::new(child.stderr.take().unwrap().take(MAX_OUTPUT)).lines();
-        let (mut address, mut device_code) = (None, None);
+        // Never pair a diagnostic on one stream with a challenge on the other.
+        let mut on_stdout = Challenge::default();
+        let mut on_stderr = Challenge::default();
         let (mut end_out, mut end_err) = (false, false);
         let mut shown = None;
         for _ in 0..MAX_LINES {
-            let line = tokio::select! {
+            let (stream, line) = tokio::select! {
                 line = stdout.next_line(), if !end_out => match line {
-                    Ok(Some(l)) => l,
+                    Ok(Some(l)) => (&mut on_stdout, l),
                     _ => { end_out = true; continue; }
                 },
                 line = stderr.next_line(), if !end_err => match line {
-                    Ok(Some(l)) => l,
+                    Ok(Some(l)) => (&mut on_stderr, l),
                     _ => { end_err = true; continue; }
                 },
                 else => break,
@@ -127,16 +159,9 @@ pub async fn login(
             if shown.is_some() {
                 continue;
             }
-            let line = ANSI.replace_all(&line, "");
-            if let Some(m) = ADDRESS.find(&line) {
-                address = Some(m.as_str().to_owned());
-            }
-            if let Some(m) = DEVICE.find(&line) {
-                device_code = Some(m.as_str().to_owned());
-            }
-            if let (Some(address), Some(code)) = (&address, &device_code) {
+            if let Some((address, code)) = stream.line(&line) {
                 out(&json!({"line":"code","address":address,"code":code}));
-                shown = Some(code.clone());
+                shown = Some(code.to_owned());
             }
         }
         if !end_out || !end_err {
@@ -163,23 +188,22 @@ pub async fn login(
         }
         let _ = child.start_kill();
         let _ = child.wait().await;
-        // And what is left of its group is gone before the login answers (v2's reap).
-        if group.is_some() {
-            let tree = proc::TreeId {
-                marker: None,
-                pgid: group,
-            };
-            let grace = cfg.limits.kill_grace;
-            proc::reap(&tree, Duration::ZERO, grace).await;
-        }
     }
+    // Even a normally exited CLI can leave a helper with its pipes closed.
+    let tree = proc::TreeId {
+        marker: Some(marker),
+        pgid: group,
+    };
+    proc::reap(&tree, Duration::ZERO, cfg.limits.kill_grace).await;
     let (ok, shown) = match done {
         Some(r) => r?,
         None => return Err(failed("timed-out", "the sign-in was not done in time")),
     };
-    if !ok || !auth::present(&dir).map_err(|e| local(format!("reading auth.json: {e}")))? {
+    if !ok || !auth::present(fresh.path()).map_err(|e| local(format!("reading auth.json: {e}")))? {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
+    std::fs::rename(fresh.path().join("auth.json"), dir.join("auth.json"))
+        .map_err(|e| local(format!("installing auth.json: {e}")))?;
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
 }
 

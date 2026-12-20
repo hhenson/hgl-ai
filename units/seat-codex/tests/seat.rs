@@ -420,6 +420,43 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     assert_eq!(kept.code, 0);
 }
 
+#[test]
+fn export_protects_sibling_logins_and_refuses_a_truncated_rollout() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let sibling = h.signed_in("codex-b");
+    let alias = h.root.join("alias");
+    std::os::unix::fs::symlink(&sibling, &alias).unwrap();
+    let first = h.run("codex-a", 1, MODEL, None, "first");
+    let id = first.result()["session_id"].as_str().unwrap();
+    let export = |out: &Path| {
+        h.request(
+            "export",
+            json!({
+                "account":"codex-a","binding":binding(1),"session":id,"out":out
+            }),
+        )
+    };
+    for path in ["auth.json", "sessions/2026/11/27/rollout-example.jsonl"] {
+        let dest = sibling.join(path);
+        let before = std::fs::read(&dest).unwrap();
+        for out in [&dest, &alias.join(path)] {
+            assert_eq!(export(out).code, 1);
+            assert_eq!(std::fs::read(&dest).unwrap(), before);
+        }
+    }
+    let mut rollout = std::fs::OpenOptions::new()
+        .append(true)
+        .open(file(&h.where_("codex-a", 1), id))
+        .unwrap();
+    rollout.write_all(b"{").unwrap();
+    let bundle = h.root.join("bundle");
+    let failed = export(&bundle);
+    assert_eq!(failed.code, 1);
+    assert_eq!(failed.result()["code"], "no-session");
+    assert!(!bundle.exists());
+}
+
 /// Item 12 of the #2416 ruling: a session replayed to another model of the same
 /// runtime, two models on one account.
 #[test]
@@ -657,15 +694,62 @@ fn device_sign_in_uses_the_selected_login() {
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert_eq!(
         out.lines[0],
-        json!({"line":"code","address":"https://login.example/device","code":"ABCD-EFGH"})
+        json!({"line":"code","address":"https://login.example/codex/device","code":"ABCD-EFGH"})
     );
     assert_eq!(
         out.result(),
         &json!({"account":"codex-b","signed_in":true,"code":"ABCD-EFGH"})
     );
     assert_eq!(h.run("codex-b", 1, MODEL, None, "test").code, 0);
+    let dir = h.root.join("logins/codex-b");
+    std::fs::write(dir.join("code-first"), "").unwrap();
+    let reversed = h.request("login", req.clone());
+    assert_eq!(reversed.code, 0);
+    assert_eq!(reversed.lines, out.lines);
     std::fs::write(h.root.join("logins/codex-b/refuse"), "").unwrap();
     assert_eq!(h.request("login", req).result()["code"], "refused");
+}
+
+#[test]
+fn successful_cli_without_a_new_file_cannot_reuse_a_stale_login() {
+    let h = Host::new();
+    let dir = h.signed_in("codex-b");
+    let old = std::fs::read(dir.join("auth.json")).unwrap();
+    std::fs::write(dir.join("no-write"), "").unwrap();
+    let out = h.request("login", json!({"account":"codex-b","by":"device"}));
+    assert_eq!(out.code, 1);
+    assert_eq!(out.result()["code"], "refused");
+    assert_eq!(std::fs::read(dir.join("auth.json")).unwrap(), old);
+}
+
+#[test]
+fn a_refused_login_reaps_a_helper_with_closed_pipes() {
+    let h = Host::new();
+    let dir = h.signed_in("codex-b");
+    fifo(&dir.join("helper"));
+    let out = h.request("login", json!({"account":"codex-b","by":"device"}));
+    assert_eq!(out.result()["code"], "refused");
+    let pid = std::fs::read_to_string(dir.join("helper.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!hgl_ai_kit::adaptor::proc::alive(pid));
+}
+
+#[test]
+fn a_failed_tag_rename_gives_no_session_evidence() {
+    let h = Host::new();
+    h.signed_in("codex-a");
+    let dir = h.where_("codex-a", 1);
+    std::fs::create_dir(dir.join("hgl-session.json")).unwrap();
+    let out = h.run("codex-a", 1, MODEL, None, "first");
+    assert_eq!(out.code, 1);
+    assert_eq!(out.result()["ended"]["status"], 0);
+    assert_eq!(out.result()["result_ok"], false);
+    assert!(out.result()["error"].as_str().unwrap().contains("tag"));
+    assert!(!kinds(&out).contains(&"started"));
+    assert!(out.result().get("session_id").is_none());
 }
 
 /// #2395: the capture is no line of `run`; a file holds it, and the result names it.
@@ -692,6 +776,8 @@ fn a_capture_is_a_file_that_the_result_names() {
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert_eq!(kinds(&out), ["started", "usage", "result"]);
     let file = PathBuf::from(out.result()["capture"].as_str().unwrap());
+    use std::os::unix::fs::PermissionsExt as _;
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     assert!(file.starts_with(h.where_("codex-a", 1)));
     let captured: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(captured["actions"][0]["kind"], "command");
@@ -706,6 +792,10 @@ fn a_capture_is_a_file_that_the_result_names() {
     // Without --capture there is none.
     let plain = h.run("codex-a", 1, MODEL, None, "use a tool");
     assert!(plain.result().get("capture").is_none());
+    let swapped = h.call(&args, b"swap-captures");
+    assert!(file.parent().unwrap().is_symlink());
+    assert!(swapped.result().get("capture").is_none());
+    assert_eq!(h.cwd.read_dir().unwrap().count(), 0);
 }
 
 /// Each command, in each arm of its contract that this adaptor can reach, through
@@ -811,6 +901,12 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
         )
     };
     assert_eq!(import("full", &tags, MODEL, 3, &bundle).code, 0);
+    let pipe = h.root.join("pipe");
+    fifo(&pipe);
+    assert_eq!(
+        exits(&import("full", &tags, MODEL, 5, &pipe)),
+        (1, code("bad-bundle"))
+    );
     assert_eq!(import("replay", &tags, OTHER, 4, &bundle).code, 0);
     assert_eq!(
         exits(&import("replay", &other, OTHER, 5, &bundle)),
@@ -836,17 +932,21 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
     );
 }
 
+fn fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a live NUL-terminated filename inside the disposable host.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
 /// Give up on the code event while the CLI is blocked reading a FIFO.
 #[tokio::test]
 async fn a_cancelled_login_reaps_the_cli() {
     use hgl_ai_seat_codex::codex::{Config, login};
-    use std::os::unix::ffi::OsStrExt;
     let h = Host::new();
     let cfg = Config::load(&h.host_file, &Default::default()).unwrap();
     let dir = cfg.logins.create("codex-b").unwrap();
-    let path = std::ffi::CString::new(dir.join("block").as_os_str().as_bytes()).unwrap();
-    // SAFETY: path is a live NUL-terminated filename inside the disposable login.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    fifo(&dir.join("block"));
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut tx = Some(tx);
     let err = login::login(

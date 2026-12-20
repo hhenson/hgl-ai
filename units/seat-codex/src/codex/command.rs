@@ -35,6 +35,7 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     // running read-only, without network (hgl-ai#59). `doctor` probes both.
     s(&mut a, &["--json", "--strict-config"]);
     s(&mut a, &["-m", t.model]);
+    s(&mut a, &["-c", super::FILE_STORE]);
     if let Some(e) = t.effort {
         s(&mut a, &["-c", &format!("model_reasoning_effort={e}")]);
     }
@@ -192,6 +193,8 @@ mod tests {
             "-m",
             "gpt-6.1-sol",
             "-c",
+            r#"cli_auth_credentials_store="file""#,
+            "-c",
             "model_reasoning_effort=high",
             "-c",
             "model_reasoning_summary=concise",
@@ -213,6 +216,8 @@ mod tests {
             "--strict-config",
             "-m",
             "gpt-6.1-sol",
+            "-c",
+            r#"cli_auth_credentials_store="file""#,
             "-c",
             "model_reasoning_summary=concise",
         ]
