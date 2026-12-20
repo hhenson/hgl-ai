@@ -23,6 +23,7 @@ pub mod land;
 pub mod note;
 pub mod owner;
 pub mod precheck;
+pub mod review;
 pub mod route;
 pub mod runbook;
 pub mod schedule;

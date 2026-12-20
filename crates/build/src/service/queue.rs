@@ -553,6 +553,7 @@ impl Queue {
                             &budget,
                             d.seq,
                             replay,
+                            required_delivery.is_some(),
                             &run,
                             &at,
                             &renew,

@@ -211,6 +211,8 @@ enum Command {
     Screen(cmd::screen::Args),
     /// Inspect coordinator routing decisions.
     Route(cmd::route::Args),
+    /// The review policy: which review receipts let a change land (hgl-ai#2526).
+    Review(cmd::review::Args),
     /// The controller's versioned runbook and fleet policy in hub state.
     Runbook(cmd::runbook::Args),
     /// The owner's web console.
@@ -525,6 +527,7 @@ fn dispatch(
         Command::Decision(a) => Box::pin(cmd::owner::decision(ctx, a)),
         Command::Screen(a) => Box::pin(cmd::screen::run(ctx, a)),
         Command::Route(a) => Box::pin(cmd::route::run(ctx, a)),
+        Command::Review(a) => Box::pin(cmd::review::run(ctx, a)),
         Command::Runbook(a) => Box::pin(cmd::runbook::run(ctx, a)),
         Command::Console(a) => Box::pin(cmd::console::run(ctx, a)),
         Command::Slack(a) => Box::pin(cmd::slack::run(ctx, a)),

@@ -33,9 +33,9 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
-    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, covers,
-    is_seat, matches, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
+    Message, NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name,
+    covers, is_host, is_seat, matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -51,7 +51,7 @@ fn stream_of(subject: &str) -> Option<&'static str> {
     match subject.split('.').next()? {
         "evt" => Some(EVENTS),
         "note" => Some(NOTES),
-        "req" => Some(REQUESTS),
+        "req" | HOST_PREFIX => Some(REQUESTS),
         _ => None,
     }
 }
@@ -79,11 +79,13 @@ pub struct Stored {
 
 impl Stored {
     pub fn decode(&self) -> std::result::Result<Message, Malformed> {
-        Message::decode(&self.bytes, self.place.clone()).map_err(|reason| Malformed {
-            subject: self.subject.clone(),
-            place: self.place.clone(),
-            bytes: self.bytes.clone(),
-            reason,
+        Message::decode_on(&self.subject, &self.bytes, self.place.clone()).map_err(|reason| {
+            Malformed {
+                subject: self.subject.clone(),
+                place: self.place.clone(),
+                bytes: self.bytes.clone(),
+                reason,
+            }
         })
     }
 }
@@ -189,12 +191,12 @@ impl State {
     /// unit is its own unit.
     fn unit(&self, identity: &str) -> Option<String> {
         let of = |id: &str, per_host: bool| {
-            identity == id
+            (!per_host && identity == id)
                 || (per_host
                     && identity
                         .strip_prefix(id)
                         .and_then(|h| h.strip_prefix('.'))
-                        .is_some_and(|h| !h.is_empty() && !h.contains('.')))
+                        .is_some_and(is_host))
         };
         match self
             .units
@@ -294,9 +296,15 @@ impl MemoryHub {
 
     /// Connect as `identity`.
     pub fn connect(&self, identity: &str) -> MemoryClient {
+        let host = self.lock().units.iter().find_map(|(_, id, per_host)| {
+            let h = identity.strip_prefix(id)?.strip_prefix('.')?;
+            (*per_host && is_host(h)).then(|| h.to_owned())
+        });
         MemoryClient {
             hub: self.clone(),
             identity: identity.to_owned(),
+            host,
+            playing: false,
         }
     }
 
@@ -339,8 +347,8 @@ impl MemoryHub {
         self.lock().units.push(row);
     }
 
-    /// The write of the document, subject or reply kind `name` after `after` more of them
-    /// fails, as
+    /// The write of the document, subject, reply kind or `ack:<place>` after `after`
+    /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
@@ -637,6 +645,7 @@ impl MemoryAck {
 #[async_trait]
 impl Acker for MemoryAck {
     async fn ack(&self) -> Result<()> {
+        self.hub.take_cut(&format!("ack:{}", self.place))?;
         self.hub.record(&self.place, Ev::Ack);
         if self.first() {
             self.hub.settle(&self.consumer, self.order, true);
@@ -694,9 +703,16 @@ impl Drop for MemoryAck {
 pub struct MemoryClient {
     hub: MemoryHub,
     identity: String,
+    host: Option<String>,
+    playing: bool,
 }
 
 impl MemoryClient {
+    pub(crate) fn playing(mut self) -> Self {
+        self.playing = true;
+        self
+    }
+
     pub fn hub(&self) -> &MemoryHub {
         &self.hub
     }
@@ -715,7 +731,7 @@ impl MemoryClient {
     }
 
     /// Store a stamped message once for its id in its stream; a request once for its
-    /// id at its subject while it waits, asked again only as it was first asked, and
+    /// id and kind, asked again only as it was first asked, and
     /// given the inbox of the request stored: a bounded token of this identity's.
     fn put_once(
         &self,
@@ -736,18 +752,24 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             state.sent_calls.push((subject.to_owned(), id.clone()));
             let key = match stream {
-                REQUESTS => (stream, format!("{subject}\0{id}")),
+                REQUESTS if msg.env.passed => (stream, format!("pass\0{}\0{id}", msg.env.kind)),
+                REQUESTS => (stream, format!("{}\0{id}", msg.env.kind)),
                 _ => (stream, id.clone()),
             };
             let live = state.ids.get(&key).cloned().filter(|(_, order)| {
-                // A request is once for its id only while it waits to be taken.
+                // Per-host requests keep the same inbox across settlement, even
+                // when the first delivery is settled before the pass is taken.
                 stream != REQUESTS
+                    || state
+                        .units
+                        .iter()
+                        .any(|(u, _, per)| *per && Some(u.as_str()) == unit_of(subject))
                     || !state
                         .consumers
                         .get(&request_consumer(subject))
                         .is_some_and(|c| c.acked.contains(order))
             });
-            if stream == REQUESTS {
+            if stream == REQUESTS && !msg.env.passed {
                 // The id is bound to what its sender first fixed, also once it is taken.
                 let first = state.ids.get(&key).and_then(|(_, order)| {
                     let first = state.messages.iter().find(|m| m.order == *order)?;
@@ -881,6 +903,10 @@ impl Hub for MemoryClient {
         &self.identity
     }
 
+    fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
     fn clock(&self) -> Arc<dyn Clock> {
         self.hub.clock.clone()
     }
@@ -944,7 +970,7 @@ impl Hub for MemoryClient {
         // Subscribed before it asks: a reply already sent to the request that it joins
         // is seen, as is one sent later. Each asker leaves the reply for the others.
         let mut rx = self.hub.changed.subscribe();
-        self.put_once(&subject, REQUESTS, &mut msg)?;
+        self.put_once(&msg.env.request_subject(), REQUESTS, &mut msg)?;
         let reply = msg.env.reply.clone().unwrap_or_default();
         let late = self.hub.clock.until(until);
         tokio::pin!(late);
@@ -973,7 +999,35 @@ impl Hub for MemoryClient {
             return Err(State::denied(&self.identity, &filter));
         }
         let consumer = request_consumer(&filter);
-        Ok(self.hub.deliveries(consumer, vec![REQUESTS], vec![filter]))
+        let play = self.playing && self.host.is_some();
+        let host = self.host().filter(|_| !play).unwrap_or("*");
+        let filters = vec![filter, format!("{HOST_PREFIX}.{unit}.{host}.>")];
+        let requests = self.hub.deliveries(consumer, vec![REQUESTS], filters);
+        if !play {
+            return Ok(requests);
+        }
+        let hub = self.hub.clone();
+        let unit = unit.to_owned();
+        Ok(requests
+            .map(move |item| {
+                let mut d = item?;
+                if let Ok(m) = &d.message
+                    && let Some(host) = &m.env.host
+                {
+                    d.instance = Some(Arc::new(hub.connect(&hub.identity_of(&unit, host))));
+                }
+                Ok(d)
+            })
+            .boxed())
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        let mut msg = request.to_host(host)?;
+        let subject = msg.env.request_subject();
+        if self.host.is_none() || unit_of(&subject) != self.hub.unit_of(&self.identity).as_deref() {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.put_once(&subject, REQUESTS, &mut msg)
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
@@ -1004,7 +1058,15 @@ impl Hub for MemoryClient {
         if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, &subject));
         }
-        let kind = reply_kind(&routed);
+        let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
+            Some(rest) => {
+                let mut parts = rest.splitn(4, '.');
+                let unit = parts.next().unwrap_or_default();
+                let name = parts.nth(2).unwrap_or_default();
+                format!("reply.{unit}.{name}")
+            }
+            None => reply_kind(&routed),
+        };
         self.hub.take_cut(&kind)?;
         let mut draft = Draft::new(kind, body);
         draft.about = request.env.about.clone();

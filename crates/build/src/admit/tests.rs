@@ -300,6 +300,8 @@ pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime
         reoffered_from: None,
         queued_ms: None,
         queue_position: None,
+        attempt: None,
+        previous_attempts: Vec::new(),
         status,
         reason: None,
         not_run_cause: None,

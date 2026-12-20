@@ -104,16 +104,45 @@ impl Bus {
         identity: i128,
     ) -> Result<()> {
         use hgl_ai_proto::runbook;
-        use jetstream::context::PublishErrorKind;
         if (key != runbook::KEY && runbook::key_revision(key).is_none()) || value.is_empty() {
             return Err(BusError::Nats("invalid runbook write".into()));
         }
+        self.fenced_cas("controller.runbook.fence", key, value, revision, identity)
+            .await
+    }
+
+    /// [`Bus::runbook_cas`] for the review policy and its history (hgl-ai#2526), fenced
+    /// on its own marker under `review.policy.>`, which only the runbook's writer writes.
+    pub async fn review_policy_cas(
+        &self,
+        key: &str,
+        value: &str,
+        revision: u64,
+        identity: i128,
+    ) -> Result<()> {
+        use hgl_ai_proto::review_policy;
+        if !review_policy::is_write_key(key) || value.is_empty() {
+            return Err(BusError::Nats("invalid review policy write".into()));
+        }
+        self.fenced_cas(review_policy::FENCE, key, value, revision, identity)
+            .await
+    }
+
+    pub(crate) async fn fenced_cas(
+        &self,
+        fence: &str,
+        key: &str,
+        value: &str,
+        revision: u64,
+        identity: i128,
+    ) -> Result<()> {
+        use jetstream::context::PublishErrorKind;
         check_state_key(key)?;
         check_value_size(key, value.len())?;
         if self.state_identity().await? != identity {
             return Err(BusError::Nats("state stream changed before marker".into()));
         }
-        let marker = self.kv_subject(KV_STATE, "controller.runbook.fence");
+        let marker = self.kv_subject(KV_STATE, fence);
         let id = lease_token();
         let stamp = Publish::build().message_id(&id).payload("fence".into());
         let ack = self

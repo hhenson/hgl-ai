@@ -12,8 +12,8 @@
 //! exports to it, under [`API_PREFIX`]: the hub, not the kit, holds a unit to its names.
 //!
 //! A request is kept in the stream [`REQUESTS`] (work-queue retention, no age) until the
-//! unit's one durable consumer, `req_<unit>`, has taken it and acknowledged it. Its
-//! `Nats-Msg-Id` is its subject and id, so an ask again under the id stores nothing new
+//! shared or host consumer has taken it and acknowledged it. Its
+//! `Nats-Msg-Id` is its kind and id, so an ask again under the id stores nothing new
 //! within the duplicate window. Its reply goes to the stream [`REPLIES`] on the subject
 //! that the envelope's `reply` names, [`reply_subject`]: the same for each ask under the
 //! id by one key, published only by the unit, a reader of it made only by an identity of
@@ -48,9 +48,9 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
-    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, is_kind,
-    is_seat, is_sender, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
+    Message, NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name,
+    is_host, is_kind, is_seat, is_sender, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -74,6 +74,8 @@ pub const MAX_DOC_BYTES: usize = MAX_MESSAGE_BYTES + (64 << 10);
 /// `_identity.<identity>`: a mark that grants nothing, by which the hub says which
 /// identity a key is.
 pub const IDENTITY_MARK: &str = "_identity";
+/// The layout marks per-host keys separately. A fixed identity may also contain dots.
+pub(crate) const HOST_MARK: &str = "_host";
 /// Where an identity asks the hub what it knows of its own key: account and rights.
 pub const USER_INFO: &str = "$SYS.REQ.USER.INFO";
 /// The header of a reply that binds it to what its request fixed: the hex SHA-256 of
@@ -104,9 +106,19 @@ pub fn bucket(unit: &str) -> String {
     format!("doc_{unit}")
 }
 
-/// The one durable consumer that takes a unit's requests.
+/// The shared durable consumer of a unit's unaddressed requests.
 pub fn request_consumer(unit: &str) -> String {
     format!("req_{unit}")
+}
+
+/// The other durable and its disjoint filter. One identity takes every host.
+pub(crate) fn host_consumer(unit: &str, host: Option<&str>) -> (String, String) {
+    let name = format!("req_{unit}~{}", host.unwrap_or_default());
+    let filter = match host {
+        Some(h) => format!("{HOST_PREFIX}.{unit}.{h}.>"),
+        None => format!("{HOST_PREFIX}.{unit}.>"),
+    };
+    (name, filter)
 }
 
 /// The durable consumer of `identity` under the name `durable`: `.` of the identity is
@@ -125,6 +137,7 @@ pub fn reply_subject(unit: &str, nkey: &str, kind: &str, id: &str) -> String {
 
 /// A connection to the hub on NATS, as one identity.
 pub struct NatsHub {
+    host: Option<String>,
     conn: Arc<Conn>,
     nkey: String,
     clock: Arc<dyn Clock>,
@@ -306,7 +319,7 @@ impl NatsHub {
                 reason: e.to_string(),
             })?;
         // The sender is the identity the hub knows the key as, not the file's word for it.
-        let known = attested(&client, url).await?;
+        let (known, host) = attested(&client, url).await?;
         if known != cred.identity {
             let why = format!(
                 "the hub knows this key as {known}, not as {}: the credential's `user` is wrong",
@@ -322,6 +335,7 @@ impl NatsHub {
             denials,
         };
         Ok(Self {
+            host,
             conn: Arc::new(conn),
             nkey: cred.public_key(),
             clock,
@@ -374,7 +388,9 @@ impl NatsHub {
             .check()
             .map_err(|why| HubError::Invalid(format!("{subject}: {why}")))?;
         let bytes = msg.encode();
-        if bytes.len() > MAX_MESSAGE_BYTES {
+        // A pass can add one bounded host field to a full-sized ask. The stream
+        // already has room for this and the headers.
+        if bytes.len() > MAX_MESSAGE_BYTES + if msg.env.passed { 64 } else { 0 } {
             let n = bytes.len();
             let why = format!("{subject}: {n} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
             return Err(HubError::Invalid(why));
@@ -658,7 +674,14 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
 /// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
 /// again under its id is the same request only where this is the same.
 fn binding(msg: &Message) -> String {
-    let fixed = serde_json::json!({ "env": msg.env.fixed(), "body": msg.body });
+    let mut env = msg.env.fixed();
+    if msg.env.passed
+        && let Some(fields) = env.as_object_mut()
+    {
+        // Only the unit's private pass subject can attest that the asker named no host.
+        fields.remove("host");
+    }
+    let fixed = serde_json::json!({ "env": env, "body": msg.body });
     let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -691,12 +714,13 @@ fn check_reply(
 fn delivery(msg: jetstream::Message, conn: Arc<Conn>) -> Result<Delivery> {
     let subject = msg.subject.to_string();
     let (place, delivered) = place_of(&msg)?;
-    let message = Message::decode(&msg.payload, place.clone()).map_err(|reason| Malformed {
-        subject: subject.clone(),
-        place,
-        bytes: msg.payload.to_vec(),
-        reason,
-    });
+    let message =
+        Message::decode_on(&subject, &msg.payload, place.clone()).map_err(|reason| Malformed {
+            subject: subject.clone(),
+            place,
+            bytes: msg.payload.to_vec(),
+            reason,
+        });
     let acker = NatsAck {
         msg: Some(msg),
         conn,
@@ -807,7 +831,7 @@ impl Drop for NatsAck {
 
 /// The identity that the hub knows this connection's key as: the mark that the layout
 /// denies it, `_identity.<identity>`, in the rights that the hub answers it has.
-async fn attested(client: &async_nats::Client, url: &str) -> Result<String> {
+async fn attested(client: &async_nats::Client, url: &str) -> Result<(String, Option<String>)> {
     let away = |reason: String| HubError::Unreachable {
         url: url.to_owned(),
         reason,
@@ -821,7 +845,7 @@ async fn attested(client: &async_nats::Client, url: &str) -> Result<String> {
 }
 
 /// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
-fn identity_of(answer: &[u8]) -> Result<String> {
+fn identity_of(answer: &[u8]) -> Result<(String, Option<String>)> {
     let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
     let v: Value = serde_json::from_slice(answer).map_err(|_| invalid("not JSON"))?;
     if let Some(e) = v.get("error") {
@@ -837,12 +861,25 @@ fn identity_of(answer: &[u8]) -> Result<String> {
         .iter()
         .filter_map(Value::as_str)
         .filter_map(|s| s.strip_prefix(&prefix));
-    match (marks.next(), marks.next()) {
-        (Some(id), None) if is_sender(id) => Ok(id.to_owned()),
-        _ => Err(invalid(
-            "no one identity names it; the hub's layout is not the kit's",
-        )),
-    }
+    let id = match (marks.next(), marks.next()) {
+        (Some(id), None) if is_sender(id) => id,
+        _ => {
+            return Err(invalid(
+                "no one identity names it; the hub's layout is not the kit's",
+            ));
+        }
+    };
+    let prefix = format!("{HOST_MARK}.");
+    let mut hosts = denied
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|s| s.strip_prefix(&prefix));
+    let host = match (hosts.next(), hosts.next()) {
+        (None, None) => None,
+        (Some(h), None) if is_host(h) && id.ends_with(&format!(".{h}")) => Some(h.to_owned()),
+        _ => return Err(invalid("invalid host of this identity")),
+    };
+    Ok((id.to_owned(), host))
 }
 
 /// A stream or bucket that the hub does not have (JetStream 10059) says what makes it
@@ -985,6 +1022,10 @@ impl Hub for NatsHub {
         &self.conn.identity
     }
 
+    fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
     fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
     }
@@ -1021,7 +1062,7 @@ impl Hub for NatsHub {
         msg.env.until = Some(until);
         msg.env.reply = Some(reply.clone());
         let bound = binding(&msg);
-        self.put_once(&subject, &format!("{subject}:{id}"), &msg)
+        self.put_once(&msg.env.request_subject(), &format!("{subject}:{id}"), &msg)
             .await?;
         // The reply, there already for an ask again, or to come; the reader is made
         // within the wait, so its making does not outlast `until`.
@@ -1061,7 +1102,21 @@ impl Hub for NatsHub {
             max_deliver: -1,
             ..Default::default()
         };
-        Ok(self.deliveries(self.reader(REQUESTS, config).await?))
+        let shared = self.deliveries(self.reader(REQUESTS, config.clone()).await?);
+        let (name, filter_subject) = host_consumer(unit, self.host());
+        let addressed = pull::Config {
+            durable_name: Some(name),
+            filter_subject,
+            ..config
+        };
+        let addressed = self.deliveries(self.reader(REQUESTS, addressed).await?);
+        Ok(futures::stream::select(shared, addressed).boxed())
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        let msg = request.to_host(host)?;
+        let key = format!("pass:{}:{}", msg.env.kind, msg.env.id);
+        self.put_once(&msg.env.request_subject(), &key, &msg).await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
@@ -1549,7 +1604,7 @@ mod tests {
         };
         assert_eq!(
             answer(serde_json::json!(["_identity.bridge.h"])).unwrap(),
-            "bridge.h"
+            ("bridge.h".into(), None)
         );
         for bad in [
             serde_json::json!([]),

@@ -485,6 +485,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   its change kept on that builder, `cold` when it started from scratch; the text says
   which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
+  A builder retry keeps its build ID. `attempt` numbers executions from 1.
+  While waiting to retry, the run stays `running` with the interrupted steps
+  and their attempt's `ended_at`. The next execution moves them into
+  `previous_attempts` (last two, up to 256 steps each on the hub). Only the
+  current steps count toward the result. Read an earlier log with
+  `hgl-ai build log ID attempt-N/STEP`. Plain `STEP` selects the current log.
+  On a move, the destination continues the numbering. Each earlier attempt
+  names the builder that serves its logs. The original builder keeps its
+  local index until the logs are pruned.
   A failed step gets one retry before dependency and fail-fast decisions, on
   the same builder in the same checkout under the same caps. Time or memory
   limits, stops and unavailable steps get no retry. Before a gate retry,

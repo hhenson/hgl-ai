@@ -160,7 +160,8 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// a role whose row does not write such a key has it denied on its publish permission
 /// (a deny wins over its bucket-wide allow): the per-PR author ledgers, which only the
 /// coordinator writes (hgl-ai#736), the controller's runbook and its history, which only
-/// the lander publishes (hgl-ai#721), the controller bridge's durable release decisions
+/// the lander publishes (hgl-ai#721), the review policy and its history, which only the
+/// lander writes too (hgl-ai#2526), the controller bridge's durable release decisions
 /// (hgl-ai#764), the forge providers' finding records, which builders only read
 /// (hgl-ai#833), and the forge doctor's change log (hgl-ai#1062).
 pub const WRITE_NARROWED: &[&str] = &[
@@ -176,6 +177,8 @@ pub const WRITE_NARROWED: &[&str] = &[
     "idle-intake-ack.>",
     "controller.runbook",
     "controller.runbook.>",
+    hgl_ai_proto::review_policy::KEY,
+    hgl_ai_proto::review_policy::KEYS,
     hgl_ai_proto::LANDER_KEYS,
     "forge.findings.>",
     hgl_ai_proto::KEY_FORGE_FIXES,

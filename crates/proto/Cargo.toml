@@ -20,3 +20,4 @@ nkeys = "0.4"
 chrono.workspace = true
 chrono-tz.workspace = true
 regex.workspace = true
+toml.workspace = true
