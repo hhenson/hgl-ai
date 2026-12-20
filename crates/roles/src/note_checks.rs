@@ -70,7 +70,18 @@ impl TurnContext {
     /// one until a turn boundary adopts another (hgl-ai#2598). Another branch must be
     /// named for the task; a detached checkout keeps the registered branch.
     pub(crate) async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
-        require_pushed(task, &self.branch_prefix, head, |args| self.git_run(args)).await
+        require_pushed(task, &self.branch_prefix, head, |args| self.git_bytes(args)).await
+    }
+
+    /// Git's stdout unchanged: the Ready check compares ref names byte for byte.
+    async fn git_bytes(&self, args: Vec<String>) -> Result<Vec<u8>, String> {
+        let git = self.git.clone();
+        let cwd = self.checkout.clone();
+        let joined = args.join(" ");
+        tokio::task::spawn_blocking(move || git.run_bytes_env(&cwd, args, &[]))
+            .await
+            .map_err(|e| refusal(format!("git {joined}: {e}")))?
+            .map_err(|e| refusal(format!("git {joined}: {e}")))
     }
 
     async fn git_run(&self, args: Vec<String>) -> Result<String, String> {
@@ -92,14 +103,28 @@ struct Position {
     branch: Option<String>,
 }
 
+/// One line of git's output: only the line ending is removed, and the text must be valid
+/// UTF-8, so a name is never trimmed or repaired into another ref's name (hgl-ai#2598).
+fn one_line(what: &str, out: Vec<u8>) -> Result<String, String> {
+    let mut out = out;
+    if out.last() == Some(&b'\n') {
+        out.pop();
+    }
+    String::from_utf8(out).map_err(|_| {
+        refusal(format!(
+            "Ready refused: the tree's {what} is not valid UTF-8"
+        ))
+    })
+}
+
 /// Read `HEAD` and the full ref it names, so a same-named tag cannot change the branch and
 /// only a detached `HEAD` is branchless; any other failure refuses (hgl-ai#2598).
-async fn position<F: Future<Output = Result<String, String>> + Send>(
+async fn position<F: Future<Output = Result<Vec<u8>, String>> + Send>(
     git: &impl Fn(Vec<String>) -> F,
 ) -> Result<Position, String> {
-    let read = |what: &'static str, out: Result<String, String>| {
-        out.map(|out| out.trim().to_string())
-            .map_err(|e| refusal(format!("Ready refused: cannot read the tree's {what}: {e}")))
+    let read = |what: &str, out: Result<Vec<u8>, String>| {
+        out.map_err(|e| refusal(format!("Ready refused: cannot read the tree's {what}: {e}")))
+            .and_then(|out| one_line(what, out))
     };
     let head = read("HEAD", git(vec!["rev-parse".into(), "HEAD".into()]).await)?;
     if !hgl_ai_proto::turns::is_head(&head) {
@@ -160,7 +185,7 @@ fn ready_target(
     )))
 }
 
-async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(
+async fn require_pushed<F: Future<Output = Result<Vec<u8>, String>> + Send>(
     task: &TaskFile,
     prefix: &str,
     head: &str,
@@ -176,7 +201,10 @@ async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(
     let status = git(vec!["status".into(), "--porcelain".into()])
         .await
         .map_err(|e| refusal(format!("Ready refused: cannot read the task tree: {e}")))?;
-    let changed = status.lines().filter(|line| !line.is_empty()).count();
+    let changed = status
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .count();
     if changed > 0 {
         return Err(refusal(format!(
             "Ready refused: the task tree has {changed} uncommitted change(s); commit and \
@@ -204,9 +232,10 @@ async fn require_pushed<F: Future<Output = Result<String, String>> + Send>(
             "Ready refused: the checkout changed branch or HEAD during the check; retry",
         ));
     }
-    let pushed = listed.lines().find_map(|line| {
-        let (sha, name) = line.split_once('\t')?;
-        (name == refname && hgl_ai_proto::turns::is_head(sha)).then(|| sha.to_string())
+    let pushed = listed.split(|byte| *byte == b'\n').find_map(|line| {
+        let tab = line.iter().position(|byte| *byte == b'\t')?;
+        let (sha, name) = (std::str::from_utf8(&line[..tab]).ok()?, &line[tab + 1..]);
+        (name == refname.as_bytes() && hgl_ai_proto::turns::is_head(sha)).then(|| sha.to_string())
     });
     match pushed {
         Some(pushed) if pushed == head => Ok(()),
@@ -242,9 +271,10 @@ mod tests {
     }
 
     /// Scripted `git`: each read answers its next scripted reply and repeats the last.
+    /// Replies are raw bytes with git's line ending, as the real command prints them.
     struct Script {
         heads: Vec<&'static str>,
-        names: Vec<Result<&'static str, &'static str>>,
+        names: Vec<Result<Vec<u8>, &'static str>>,
         remote: String,
         dirty: bool,
         reads: Mutex<(usize, usize)>,
@@ -255,7 +285,7 @@ mod tests {
         fn on(branch: &'static str, remote: String) -> Self {
             Script {
                 heads: vec![HEAD],
-                names: vec![Ok(branch)],
+                names: vec![Ok(branch.as_bytes().to_vec())],
                 remote,
                 dirty: false,
                 reads: Mutex::default(),
@@ -263,22 +293,40 @@ mod tests {
             }
         }
 
-        fn git(&self, args: Vec<String>) -> Ready<Result<String, String>> {
+        fn raw(branch: &[u8], remote: String) -> Self {
+            let mut script = Script::on("", remote);
+            script.names = vec![Ok(branch.to_vec())];
+            script
+        }
+
+        fn git(&self, args: Vec<String>) -> Ready<Result<Vec<u8>, String>> {
             self.asked.lock().unwrap().push(args.clone());
             let mut reads = self.reads.lock().unwrap();
             let out = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
                 ["rev-parse", "HEAD"] => {
                     let head = self.heads[reads.0.min(self.heads.len() - 1)];
                     reads.0 += 1;
-                    Ok(head.to_string())
+                    Ok(format!("{head}\n").into_bytes())
                 }
                 ["rev-parse", "--symbolic-full-name", "HEAD"] => {
-                    let name = self.names[reads.1.min(self.names.len() - 1)];
+                    let name = &self.names[reads.1.min(self.names.len() - 1)];
                     reads.1 += 1;
-                    name.map(String::from).map_err(String::from)
+                    name.clone()
+                        .map(|mut name| {
+                            name.push(b'\n');
+                            name
+                        })
+                        .map_err(String::from)
                 }
-                ["status", "--porcelain"] => Ok(if self.dirty { " M f" } else { "" }.into()),
-                ["ls-remote", "origin", _] => Ok(self.remote.clone()),
+                ["status", "--porcelain"] => Ok(if self.dirty { " M f\n" } else { "" }.into()),
+                // `ls-remote` lists only the ref asked for.
+                ["ls-remote", "origin", asked] => Ok(self
+                    .remote
+                    .lines()
+                    .filter(|line| line.split_once('\t').is_some_and(|(_, name)| name == asked))
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>()
+                    .into_bytes()),
                 _ => panic!("unexpected git {args:?}"),
             };
             ready(out)
@@ -294,6 +342,14 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|args| args == &["ls-remote", "origin", refname])
+        }
+
+        fn listed_any(&self) -> bool {
+            self.asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|args| args[0] == "ls-remote")
         }
     }
 
@@ -365,11 +421,11 @@ mod tests {
         assert!(detached.listed("refs/heads/q1-first"));
         for name in [
             Err("fatal: bad revision"),
-            Ok("refs/remotes/origin/q1-first"),
-            Ok(""),
+            Ok(b"refs/remotes/origin/q1-first".to_vec()),
+            Ok(Vec::new()),
         ] {
             let mut script = Script::on("HEAD", format!("{HEAD}\trefs/heads/q1-first"));
-            script.names = vec![name];
+            script.names = vec![name.clone()];
             let err = script.check(&registered, HEAD).await.unwrap_err();
             assert!(err.contains("Ready refused"), "{name:?}: {err}");
             assert!(!script.listed("refs/heads/q1-first"), "{name:?}");
@@ -393,7 +449,10 @@ mod tests {
         let remote = format!("{HEAD}\trefs/heads/q1-a");
         // The branch switches between the reads: origin/a is at HEAD, the tree ends on b.
         let mut switched = Script::on("refs/heads/q1-a", remote.clone());
-        switched.names = vec![Ok("refs/heads/q1-a"), Ok("refs/heads/q1-b")];
+        switched.names = vec![
+            Ok(b"refs/heads/q1-a".to_vec()),
+            Ok(b"refs/heads/q1-b".to_vec()),
+        ];
         let err = switched.check(&registered, HEAD).await.unwrap_err();
         assert!(err.contains("changed branch or HEAD"), "{err}");
         // HEAD moves between the reads.
@@ -405,5 +464,25 @@ mod tests {
         let stamped = Script::on("refs/heads/q1-a", remote);
         let err = stamped.check(&registered, OTHER).await.unwrap_err();
         assert!(err.contains("moved from"), "{err}");
+    }
+
+    /// A name is read byte for byte: trimming or lossy decoding must not turn an unpushed
+    /// branch into the name of a pushed sibling (hgl-ai#2598).
+    #[tokio::test]
+    async fn a_branch_name_is_never_trimmed_or_repaired_into_a_pushed_sibling() {
+        let registered = task("q1-first", None);
+        let pushed = format!("{HEAD}\trefs/heads/q1-second");
+        // A trailing no-break space is part of the name: it is no task branch, and the sibling's name is never looked up.
+        let nbsp = Script::raw("refs/heads/q1-second\u{a0}".as_bytes(), pushed.clone());
+        let err = nbsp.check(&registered, HEAD).await.unwrap_err();
+        assert!(err.contains("registered branch or named for task"), "{err}");
+        assert!(!nbsp.listed("refs/heads/q1-second"));
+        assert!(!nbsp.listed_any());
+        // A final 0xFF byte is no valid name, and no U+FFFD sibling is looked up.
+        let lossy = format!("{HEAD}\trefs/heads/q1-second\u{fffd}");
+        let invalid = Script::raw(b"refs/heads/q1-second\xff", lossy);
+        let err = invalid.check(&registered, HEAD).await.unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        assert!(!invalid.listed_any());
     }
 }

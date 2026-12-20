@@ -1906,6 +1906,47 @@ mod tests {
         assert!(f.bus.sent().is_empty());
     }
 
+    /// hgl-ai#2598: a branch that differs from a pushed sibling only by a trailing
+    /// no-break space, or (on Linux) by a final 0xFF byte, is no pushed branch.
+    #[tokio::test]
+    #[cfg(feature = "integration-tests")]
+    async fn ready_refuses_a_branch_whose_name_only_resembles_a_pushed_one() {
+        let f = fixture();
+        let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
+        f.git
+            .run(&f.seed, ["checkout", "--quiet", "-b", "q1-second"])
+            .unwrap();
+        let second = commit(&f.git, &f.seed, "second.txt", "second\n", "second");
+        f.git
+            .run(&f.seed, ["push", "--quiet", "origin", "q1-second"])
+            .unwrap();
+        ctx.send(&f.bus, ready_draft()).await.unwrap();
+        let sent = f.bus.sent().len();
+        let mut lookalikes = vec![std::ffi::OsString::from("q1-second\u{a0}")];
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            lookalikes.push(std::ffi::OsString::from_vec(b"q1-second\xff".to_vec()));
+        }
+        for name in lookalikes {
+            f.git
+                .run(
+                    &f.seed,
+                    [
+                        std::ffi::OsString::from("checkout"),
+                        "--quiet".into(),
+                        "-b".into(),
+                        name.clone(),
+                        second.clone().into(),
+                    ],
+                )
+                .unwrap();
+            let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
+            assert!(err.contains("Ready refused"), "{name:?}: {err}");
+            assert_eq!(f.bus.sent().len(), sent, "{name:?}");
+        }
+    }
+
     /// hgl-ai#2598: one task tree, two PR branches. A Ready is checked against the
     /// branch the tree is on, not the registered one, and stale or unpushed heads on
     /// either branch are still refused.
