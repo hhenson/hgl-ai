@@ -116,7 +116,9 @@ impl Installed {
         let mut text = super::Cli::command().render_help().to_string();
         text.push_str("\nInstalled groups:\n");
         for (group, owners) in &self.0 {
-            if let [unit] = owners.as_slice() {
+            if let [unit] = owners.as_slice()
+                && group != "help"
+            {
                 let mut row = json!({"group": group, "unit": unit.name, "job": unit.job});
                 if let Some(toml::Value::String(version)) = &unit.version {
                     row["version"] = json!(version);
@@ -124,7 +126,13 @@ impl Installed {
                 writeln!(text, "  {group} ({})  {}", unit.name, unit.job).unwrap();
                 groups.push(row);
             } else {
-                let units = names(owners);
+                let mut units = names(owners);
+                // The built-in owns help even without a CLI manifest.
+                if group == "help" {
+                    units.push("cli");
+                    units.sort_unstable();
+                    units.dedup();
+                }
                 writeln!(text, "  {group} (conflict: {})", units.join(", ")).unwrap();
                 conflicts.push(json!({"group": group, "units": units}));
             }

@@ -4,8 +4,10 @@
 the directory containing `hgl-ai`, overridable with `HGL_AI_ROOT`. Each
 `units/<unit>/unit.toml` supplies its groups. A unique match replaces the
 front with `units/<unit>/bin/hgl-ai-<unit>` and the original arguments.
-Unknown and contested groups exit 1. An unreadable or invalid manifest stops
-dispatch because it could hide a second owner.
+Unknown and contested groups exit 1. The CLI owns `help` and reports any
+unit that also claims it as a conflict. It passes `help <group> ...` intact
+to the group's owner. An unreadable or invalid manifest stops dispatch
+because it could hide a second owner.
 
 ## Source
 
@@ -22,4 +24,6 @@ Copied from v2 at `f1bda8ff330f6c1a0c6f23c702de3f5c74a38267` for #2396.
   `bus_cli.rs`'s unreachable status test from `crates/hgl-ai/tests`. Programs
   stand in for the units. The front has no hub identity.
 
-Run `sh ci/v3-gate.sh cli` at the repository root.
+Run `sh ci/v3-gate.sh cli` at the repository root. For the tester, the
+programs in `tests.toml` embed their contract data and use `bin/hgl-ai`
+from the same pack.

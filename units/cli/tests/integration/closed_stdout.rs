@@ -20,7 +20,7 @@ fn seat_list_exits_successfully_without_a_panic() {
     let seat = super::install(root.path(), "seat", &["seat"]);
     super::script(&seat, r#"exec "$TEST_CLI" help --json"#);
     let output = super::cli(root.path())
-        .env("TEST_CLI", super::CLI)
+        .env("TEST_CLI", super::binary())
         .args(["seat", "list"])
         .stdout(Stdio::from(closed_pipe()))
         .stderr(Stdio::piped())

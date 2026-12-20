@@ -70,8 +70,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List the installed command groups.
-    Help,
+    /// List installed groups or ask a unit for help on a command.
+    Help {
+        #[arg(trailing_var_arg = true, value_name = "COMMAND")]
+        words: Vec<OsString>,
+    },
     #[command(external_subcommand)]
     Group(Vec<OsString>),
 }
@@ -117,12 +120,17 @@ pub fn dispatch(
     // errors need to know if --json appeared there, before any child argv.
     let mut json = cli.json;
     let group = match &cli.command {
-        Some(Command::Group(words)) if !cli.help => {
+        Some(Command::Group(words) | Command::Help { words }) if !cli.help => {
             json |= words
                 .iter()
                 .take_while(|arg| *arg != "--")
                 .any(|arg| arg == "--json");
-            Some(words[0].to_string_lossy())
+            // Bare help and help on the built-in stay here. For nested help
+            // the owner receives the entire request, including the help word.
+            words
+                .first()
+                .filter(|word| *word != "help")
+                .map(|word| word.to_string_lossy())
         }
         None if !cli.help => {
             return Ok(failure(
@@ -137,10 +145,15 @@ pub fn dispatch(
     let installed = match Installed::read(root) {
         Ok(installed) => installed,
         Err(e) => {
+            let result = if group.is_none() {
+                json!({"groups":[]})
+            } else {
+                json!({"error":"no program"})
+            };
             return Ok(failure(
                 json,
                 EXIT_FAIL,
-                json!({"error":"no program"}),
+                result,
                 format!("cannot read installed units: {e}"),
             ));
         }

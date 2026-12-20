@@ -7,20 +7,17 @@ unit = "cli"
 # No real time, no process, no hub.
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
-parser = "cargo"
+run = "tests/hgl_ai_cli"
 time = "10m"
 
 [[step]]
 name = "contracts"
-run = "tests/contracts --format=json"
-parser = "cargo"
+run = "tests/contracts"
 needs = ["step:unit"]
 time = "10m"
 
 [[step]]
 name = "integration"
-run = "tests/integration --format=json"
-parser = "cargo"
+run = "tests/integration"
 needs = ["step:contracts"]
 time = "20m"

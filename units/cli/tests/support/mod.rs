@@ -1,13 +1,17 @@
 use std::path::{Path, PathBuf};
 
-use hgl_ai_kit::testing::contract;
 use serde_json::json;
 
-pub fn roots() -> [PathBuf; 2] {
-    [
-        contract::common(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/cli"),
-    ]
+// Materialize the embedded examples as in the builder's test programs.
+pub fn examples(root: &Path) -> [PathBuf; 1] {
+    let dir = root.join("contracts");
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+    for (name, data) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+    [dir]
 }
 
 pub fn install(root: &Path, name: &str, commands: &[&str]) -> PathBuf {

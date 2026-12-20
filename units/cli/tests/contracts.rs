@@ -9,15 +9,18 @@ use std::path::Path;
 use hgl_ai_cli::{Unit, dispatch};
 use hgl_ai_kit::testing::{contract, player::Contracts};
 use serde_json::{Value, json};
-use support::{install, roots};
+use support::{examples, install};
 
 const RUN: &str = "cmd.cli.run.v1";
 const HELP: &str = "cmd.cli.help.v1";
 
 #[test]
 fn installed_manifests() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("unit.toml");
-    contract::files(&roots(), &manifest, |id, value| {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = examples(dir.path());
+    let manifest = dir.path().join("unit.toml");
+    std::fs::write(&manifest, include_str!("../unit.toml")).unwrap();
+    contract::files(&roots, &manifest, |id, value| {
         assert_eq!(id, "file.unit.v1");
         Unit::parse(&toml::to_string(value).unwrap()).map(|_| ())
     })
@@ -26,10 +29,16 @@ fn installed_manifests() {
     let own: Value = toml::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
     assert_eq!(own["provides"], json!([RUN, HELP]));
     assert_eq!(own["consumes"], json!(["file.unit.v1"]));
-    assert!(contract::check(&roots(), "file.unit.v1", &own).is_empty());
+    assert!(contract::check(&roots, "file.unit.v1", &own).is_empty());
 }
 
-fn record(root: &Path, id: &str, args: &[&str], child: Option<i32>) -> Value {
+fn record(
+    contracts: &mut Contracts,
+    root: &Path,
+    id: &str,
+    args: &[&str],
+    child: Option<i32>,
+) -> Value {
     let mut run = json!({"args":args});
     let words: Vec<OsString> = args.iter().map(OsString::from).collect();
     let reply = dispatch(root, &words, |invocation| {
@@ -56,7 +65,7 @@ fn record(root: &Path, id: &str, args: &[&str], child: Option<i32>) -> Value {
         }
         run["result"] = result;
     }
-    let findings = Contracts::open(&roots()).unwrap().check(id, &run);
+    let findings = contracts.check(id, &run);
     assert!(findings.is_empty(), "{run}: {findings:?}");
     run
 }
@@ -67,7 +76,7 @@ fn programs_and_refusals_match_the_run_examples() {
     let root = root.path();
     install(root, "owner", &["thread"]);
     install(root, "deploy", &["deploy", "restart"]);
-    let mut contracts = Contracts::open(&roots()).unwrap();
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
     let (ok, bad) = contracts.examples(RUN).unwrap();
     for ex in ok {
         let mut expected = ex.value;
@@ -87,7 +96,7 @@ fn programs_and_refusals_match_the_run_examples() {
         let child = expected
             .get("unit")
             .map(|_| expected["exit"].as_i64().unwrap() as i32);
-        let actual = record(root, RUN, &args, child);
+        let actual = record(&mut contracts, root, RUN, &args, child);
         assert!(
             contract::within(&expected, &actual),
             "{expected} vs {actual}"
@@ -96,7 +105,7 @@ fn programs_and_refusals_match_the_run_examples() {
     for ex in bad {
         assert!(!contracts.check(RUN, &ex.value).is_empty());
     }
-    let usage = record(root, RUN, &["--json"], None);
+    let usage = record(&mut contracts, root, RUN, &["--json"], None);
     assert_eq!(usage["exit"], 2);
     assert_eq!(usage["result"]["error"], "no group");
 }
@@ -105,9 +114,10 @@ fn programs_and_refusals_match_the_run_examples() {
 fn help_and_dispatch_agree_on_owners_and_conflicts() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
     install(root, "owner", &["thread"]);
     install(root, "deploy", &["deploy", "restart"]);
-    let help = record(root, HELP, &["help", "--json"], None);
+    let help = record(&mut contracts, root, HELP, &["help", "--json"], None);
     assert_eq!(help["exit"], 0);
     assert_eq!(
         help["result"]["groups"],
@@ -119,20 +129,22 @@ fn help_and_dispatch_agree_on_owners_and_conflicts() {
     );
 
     install(root, "deploy", &["deploy", "thread"]);
-    let help = record(root, HELP, &["--json", "help"], None);
+    let help = record(&mut contracts, root, HELP, &["--json", "help"], None);
     assert_eq!(help["exit"], 1);
     assert_eq!(help["result"]["groups"].as_array().unwrap().len(), 1);
     assert_eq!(
         help["result"]["conflicts"],
         json!([{"group":"thread","units":["deploy","owner"]}])
     );
-    let conflict = record(root, RUN, &["thread", "--json"], None);
+    let conflict = record(&mut contracts, root, RUN, &["thread", "--json"], None);
     assert_eq!(conflict["exit"], 1);
     assert_eq!(conflict["result"]["error"], "group of two units");
     assert_eq!(conflict["result"]["units"], json!(["deploy", "owner"]));
-    assert_eq!(record(root, RUN, &["deploy"], Some(0))["unit"], "deploy");
+    assert_eq!(
+        record(&mut contracts, root, RUN, &["deploy"], Some(0))["unit"],
+        "deploy"
+    );
 
-    let mut contracts = Contracts::open(&roots()).unwrap();
     for ex in contracts.examples(HELP).unwrap().1 {
         assert!(!contracts.check(HELP, &ex.value).is_empty());
     }
@@ -142,13 +154,14 @@ fn help_and_dispatch_agree_on_owners_and_conflicts() {
 fn a_manifest_cannot_select_another_directory() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
     install(root, "owner", &["thread"]);
     install(root, "console", &["thread"]);
     let file = root.join("units/console/unit.toml");
     let text = std::fs::read_to_string(&file).unwrap();
     for name in ["owner", "../owner"] {
         std::fs::write(&file, text.replace("console", name)).unwrap();
-        let refused = record(root, RUN, &["thread", "--json"], None);
+        let refused = record(&mut contracts, root, RUN, &["thread", "--json"], None);
         assert_eq!(refused["exit"], 1);
         assert_eq!(refused["result"]["error"], "no program");
     }
@@ -162,4 +175,58 @@ fn a_child_json_flag_does_not_change_front_diagnostics() {
     assert_eq!(reply.code, 1);
     assert!(reply.stdout.is_empty());
     assert!(reply.stderr.contains("missing"));
+}
+
+#[test]
+fn malformed_manifest_returns_a_help_diagnostic_without_partial_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
+    install(root, "owner", &["thread"]);
+    install(root, "broken", &["deploy"]);
+    std::fs::write(root.join("units/broken/unit.toml"), "name = [").unwrap();
+    let help = record(&mut contracts, root, HELP, &["help", "--json"], None);
+    assert_eq!(help["exit"], 1);
+    assert_eq!(help["result"]["groups"], json!([]));
+    assert!(
+        help["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("broken/unit.toml")
+    );
+}
+
+#[test]
+fn help_is_owned_by_the_front() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
+    install(root, "owner", &["help", "thread"]);
+    let help = record(&mut contracts, root, HELP, &["help", "--json"], None);
+    assert_eq!(help["exit"], 1);
+    assert_eq!(help["result"]["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(help["result"]["groups"][0]["group"], "thread");
+    assert_eq!(
+        help["result"]["conflicts"],
+        json!([{"group":"help","units":["cli","owner"]}])
+    );
+}
+
+#[test]
+fn nested_help_goes_to_the_group_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut contracts = Contracts::open(&examples(root)).unwrap();
+    install(root, "tree", &["tree"]);
+    install(root, "owner", &["thread"]);
+    for args in [
+        &["help", "tree", "list"][..],
+        &["--config", "thread", "help", "tree", "--json"],
+        &["help", "--config", "thread", "tree", "list"],
+    ] {
+        let run = record(&mut contracts, root, RUN, args, Some(0));
+        assert_eq!(run["unit"], "tree");
+        assert_eq!(run["group"], "tree");
+        assert_eq!(run["argv"], json!(args));
+    }
 }

@@ -8,20 +8,28 @@ mod support;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use hgl_ai_kit::testing::{command_player::CommandPlayer, player::Contracts};
 use serde_json::{Value, json};
-use support::{install, roots};
+use support::{examples, install};
 
 hgl_ai_kit::command_player_test!();
 
-const CLI: &str = env!("CARGO_BIN_EXE_hgl-ai");
 const RUN: &str = "cmd.cli.run.v1";
 
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/hgl-ai");
+    }
+    env!("CARGO_BIN_EXE_hgl-ai").into()
+}
+
 fn cli(root: &Path) -> Command {
-    let mut command = Command::new(CLI);
+    let mut command = Command::new(binary());
     command.env("HGL_AI_ROOT", root).env_remove("HGL_AI_CONFIG");
     command
 }
@@ -35,15 +43,16 @@ fn script(path: &Path, body: &str) {
 fn installed_programs_answer_from_the_examples() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let roots = examples(root);
     let player = |unit, group| {
         let path = install(root, unit, &[group]);
-        let player = CommandPlayer::new(&roots(), RUN, path.parent().unwrap()).unwrap();
+        let player = CommandPlayer::new(&roots, RUN, path.parent().unwrap()).unwrap();
         fs::copy(player.program(), path).unwrap();
         player
     };
     let owner = player("owner", "thread");
     let deploy = player("deploy", "deploy");
-    for example in Contracts::open(&roots()).unwrap().examples(RUN).unwrap().0 {
+    for example in Contracts::open(&roots).unwrap().examples(RUN).unwrap().0 {
         let args: Vec<String> = serde_json::from_value(example.value["args"].clone()).unwrap();
         let output = cli(root).args(&args).output().unwrap();
         assert_eq!(
@@ -78,7 +87,7 @@ fn the_binary_discovers_a_new_unit_beside_its_bin_directory() {
     let root = dir.path();
     fs::create_dir(root.join("bin")).unwrap();
     let path = root.join("bin/hgl-ai");
-    fs::copy(CLI, &path).unwrap();
+    fs::copy(binary(), &path).unwrap();
     let help = || {
         let output = Command::new(&path)
             .env_remove("HGL_AI_ROOT")
@@ -144,6 +153,7 @@ exit 7"#,
         ],
         vec!["--config=a file", "thread", "--help", "--version", "--json"],
         vec!["thread", "list", "--config", "two words", "--json"],
+        vec!["help", "thread", "list"],
     ] {
         let mut child = cli(root)
             .env("HGL_AI_CONFIG", "inherited")
