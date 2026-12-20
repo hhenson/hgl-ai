@@ -776,3 +776,33 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
          assignments reached before every choice was tried)"
     );
 }
+
+/// A miss names the stage after the longest prefix some assignment fills: here the
+/// first stage takes the neon receipt so the carbon one fills the second, and the third
+/// is the missing stage (not the second, which would ask for another carbon review).
+#[test]
+fn a_miss_names_the_stage_after_the_longest_filled_prefix() {
+    let text = "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
+                [[rule.path.stage]]\nid = \"one\"\nproof = [\"bridge\"]\nmain = \"any\"\n\
+                [[rule.path.stage]]\nid = \"two\"\nreviewer = { model = [\"gemini-4-carbon\"] }\n\
+                proof = [\"bridge\"]\nmain = \"any\"\n\
+                [[rule.path.stage]]\nid = \"three\"\nreviewer = { model = [\"gpt-6.3-astra\"] }\n\
+                proof = [\"bridge\"]\nmain = \"any\"\n";
+    let receipts = [neon(1, "r1"), carbon(2, "r2")];
+    let j = judge(Ok(&doc(text, 1)), &gpt_change(), &receipts);
+    let Outcome::Stage { stage, refused, .. } = &j.outcome else {
+        panic!("{j}");
+    };
+    assert_eq!(stage, "three", "{j}");
+    let seqs: Vec<u64> = refused.iter().map(|r| r.seq).collect();
+    assert!(seqs.is_empty(), "{j}");
+    assert!(
+        j.to_string()
+            .starts_with("missing (policy r1, rule r, path p: three missing"),
+        "{j}"
+    );
+    // With the astra receipt the same receipts fill all three.
+    let mut all = receipts.to_vec();
+    all.push(astra(3, "r3", "high"));
+    assert!(judge(Ok(&doc(text, 1)), &gpt_change(), &all).holds());
+}

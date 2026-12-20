@@ -330,11 +330,50 @@ async fn of_two_review_policy_sets_at_one_revision_one_wins() {
         "{}",
         err(&o)
     );
-    let log = ok(&hub.run(&["review", "policy", "log"]));
+    let o = hub.run(&["review", "policy", "log"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let log = out(&o);
     assert!(
-        log.starts_with("r6 unreadable: review.policy.r6 holds revision 4, not 6"),
+        log.starts_with("r6 unreadable: review.policy.r6 holds revision 4, not 6\nr4 "),
         "{log}"
     );
+    // In JSON every line is a record; the unreadable one names its revision and why.
+    let o = hub.run(&["--json", "review", "policy", "log"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let records: Vec<serde_json::Value> = out(&o)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))
+        .collect();
+    assert_eq!(
+        records[0],
+        serde_json::json!({"revision": 6,
+            "unreadable": "review.policy.r6 holds revision 4, not 6"})
+    );
+    let revs: Vec<u64> = records
+        .iter()
+        .map(|r| r["revision"].as_u64().unwrap())
+        .collect();
+    assert_eq!(revs, [6, 4, 3, 2, 1]);
+    assert!(
+        records[1..].iter().all(|r| r["author"] == "owner"),
+        "{records:?}"
+    );
+    // Revision 0 names no history: a revision 1 document there is not read.
+    let mut zero = next.clone();
+    zero.revision = 1;
+    bus.state_put("review.policy.r0", &zero.to_json())
+        .await
+        .unwrap();
+    for args in [
+        &["review", "policy", "show", "--revision", "0"][..],
+        &[
+            "review", "policy", "revert", "0", "--reason", "back", "--author", "owner",
+        ],
+    ] {
+        let o = hub.run(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", err(&o));
+    }
+    assert_eq!(current(&bus).await.unwrap().revision, 4);
     let o = hub.run(&[
         "review", "policy", "revert", "6", "--reason", "back", "--author", "owner",
     ]);

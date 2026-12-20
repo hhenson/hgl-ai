@@ -58,13 +58,14 @@ enum Cmd {
     },
     /// Print the current revision and whether it is in force, or revision N.
     Show {
-        #[arg(long, value_name = "N")]
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         revision: Option<u64>,
     },
     /// List the revisions, newest first.
     Log,
     /// Publish revision N's text again as the next revision.
     Revert {
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
         revision: u64,
         #[command(flatten)]
         write: Write,
@@ -480,6 +481,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             Ok(EXIT_OK)
         }
         Cmd::Log => {
+            // Every revision is listed; an unreadable one is a record of its own and
+            // fails the command.
+            let mut code = EXIT_OK;
             for n in archived(&bus).await? {
                 let key = review_policy::revision_key(n);
                 let Some(e) = bus.state_get(&key).await? else {
@@ -492,10 +496,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                             "date": d.date, "reason": d.reason, "thread": d.thread})
                     ),
                     Ok(d) => println!("{}", summary(&d)),
-                    Err(err) => println!("r{n} unreadable: {}", single_line(&err, 256)),
+                    Err(err) => {
+                        code = EXIT_FAIL;
+                        let why = single_line(&err, 256);
+                        if ctx.json {
+                            println!("{}", serde_json::json!({"revision": n, "unreadable": why}));
+                        } else {
+                            println!("r{n} unreadable: {why}");
+                        }
+                    }
                 }
             }
-            Ok(EXIT_OK)
+            Ok(code)
         }
     }
 }

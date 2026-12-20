@@ -458,9 +458,10 @@ struct Search<'a> {
     /// Per stage, the receipts that meet its conditions on no earlier stage: a superset
     /// of those that can take it, so a stage left with none of them cannot be filled.
     candidates: Vec<Vec<usize>>,
+    /// How many stages, from the first, the search fills.
+    end: usize,
     budget: usize,
     cut: bool,
-    best: Option<Attempt>,
 }
 
 impl<'a> Search<'a> {
@@ -477,9 +478,9 @@ impl<'a> Search<'a> {
             change,
             receipts,
             candidates: Vec::new(),
+            end: path.stage.len(),
             budget: limit,
             cut: false,
-            best: None,
         };
         s.candidates = path
             .stage
@@ -498,15 +499,21 @@ impl<'a> Search<'a> {
         if self.assign(&mut taken) {
             return Found::Holds(taken);
         }
-        if self.cut {
-            return Found::Limit;
+        // No assignment fills the path. The missing stage is the one after the longest
+        // prefix some assignment fills (an earlier stage that took a receipt a later
+        // one needed is not the miss); that prefix leaves the stage no receipt.
+        for end in (0..self.path.stage.len()).rev() {
+            if self.cut {
+                return Found::Limit;
+            }
+            self.end = end;
+            let mut taken = Vec::new();
+            if self.assign(&mut taken) {
+                let (_, refused) = self.fits(&taken);
+                return Found::Miss(Attempt { taken, refused });
+            }
         }
-        match self.best.take() {
-            Some(a) => Found::Miss(a),
-            // Every choice was pruned before a stage ran out: descend once, latest
-            // first, to name the stage and the receipts left there.
-            None => self.greedy().map_or(Found::Limit, Found::Miss),
-        }
+        Found::Limit
     }
 
     /// Whether `seq` is already taken: copies of one original take one stage.
@@ -548,7 +555,7 @@ impl<'a> Search<'a> {
     /// Whether the stages after `taken` can still each take a distinct unused original
     /// among their candidates (a bipartite matching; a necessary condition).
     fn feasible(&self, taken: &[usize]) -> bool {
-        let stages: Vec<Vec<u64>> = self.candidates[taken.len()..]
+        let stages: Vec<Vec<u64>> = self.candidates[taken.len()..self.end]
             .iter()
             .map(|c| {
                 let mut seqs: Vec<u64> = c
@@ -586,24 +593,13 @@ impl<'a> Search<'a> {
         (0..stages.len()).all(|s| augment(s, &stages, &mut owner, &mut Default::default()))
     }
 
-    /// Fill the stages from `taken.len()` on, each with the latest receipt that fits
-    /// and leaves the later stages satisfiable. One original takes one stage.
+    /// Fill the stages from `taken.len()` to `end`, each with the latest receipt that
+    /// fits and leaves the later stages satisfiable. One original takes one stage.
     fn assign(&mut self, taken: &mut Vec<usize>) -> bool {
-        if taken.len() == self.path.stage.len() {
+        if taken.len() == self.end {
             return true;
         }
-        let (fits, refused) = self.fits(taken);
-        if fits.is_empty()
-            && self
-                .best
-                .as_ref()
-                .is_none_or(|b| taken.len() > b.taken.len())
-        {
-            self.best = Some(Attempt {
-                taken: taken.clone(),
-                refused,
-            });
-        }
+        let (fits, _) = self.fits(taken);
         for i in fits {
             if self.budget == 0 {
                 self.cut = true;
@@ -620,19 +616,6 @@ impl<'a> Search<'a> {
             }
         }
         false
-    }
-
-    /// One descent, latest receipt first, to the first stage left with none.
-    fn greedy(&self) -> Option<Attempt> {
-        let mut taken = Vec::new();
-        while taken.len() < self.path.stage.len() {
-            let (fits, refused) = self.fits(&taken);
-            match fits.first() {
-                Some(&i) => taken.push(i),
-                None => return Some(Attempt { taken, refused }),
-            }
-        }
-        None
     }
 
     /// The first fact on which `r` fails `stage`, with `taken` the earlier stages. With

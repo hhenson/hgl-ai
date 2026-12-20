@@ -111,9 +111,14 @@ impl PolicyDoc {
     /// the key names (an archive `r<N>` holding any other revision is unreadable).
     pub fn parse_at(value: &str, key: &str) -> Result<Self, String> {
         let d = Self::parse(value)?;
-        if let Some(n) = key_revision(key)
-            && d.revision != n
-        {
+        if key == KEY {
+            return Ok(d);
+        }
+        // Any other key is a history key naming a revision (1, 2, …), and holds it.
+        let Some(n) = key_revision(key) else {
+            return Err(format!("{key} is not a review policy history key"));
+        };
+        if d.revision != n {
             return Err(format!("{key} holds revision {}, not {n}", d.revision));
         }
         Ok(d)
@@ -856,6 +861,19 @@ mod tests {
         assert_eq!(PolicyDoc::parse_at(&v, KEY).unwrap(), d);
         let e = PolicyDoc::parse_at(&v, "review.policy.r2").unwrap_err();
         assert_eq!(e, "review.policy.r2 holds revision 3, not 2");
+        // No revision 0 or other key: a revision 1 envelope there is still unreadable.
+        d.revision = 1;
+        let v = d.to_json();
+        for key in [
+            "review.policy.r0",
+            "review.policy.r01",
+            "review.policy.fence",
+        ] {
+            assert_eq!(
+                PolicyDoc::parse_at(&v, key).unwrap_err(),
+                format!("{key} is not a review policy history key")
+            );
+        }
     }
 
     #[test]
