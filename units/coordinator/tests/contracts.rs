@@ -997,7 +997,20 @@ async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
 
 #[tokio::test]
 async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
-    for (written, cut_after_assignment) in [(false, false), (true, false), (false, true)] {
+    enum Case {
+        Voided,
+        Written,
+        CutAfterAssignment,
+        RelabelBeforeEnd,
+    }
+    for case in [
+        Case::Voided,
+        Case::Written,
+        Case::CutAfterAssignment,
+        Case::RelabelBeforeEnd,
+    ] {
+        let written = matches!(case, Case::Written);
+        let cut_after_assignment = matches!(case, Case::CutAfterAssignment);
         let (mut p, _, ctx, mut m) = setup().await;
         let (request, mut finish) = unanswered_bind_with_running_turn(&p, &ctx, &m).await;
         inject(&p, &mut m);
@@ -1024,13 +1037,31 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
             Reply::done()
         );
 
+        let mut events = vec![&m];
+        let mut relabel = m.clone();
+        if matches!(case, Case::RelabelBeforeEnd) {
+            relabel.env.id.push('x');
+            relabel.body["names"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("priority"));
+            inject(&p, &mut relabel);
+            let status = running
+                .wait(|s| {
+                    s.handled.iter().any(|(_, id, _)| *id == relabel.env.id) || s.stuck.is_some()
+                })
+                .await;
+            assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+            events.push(&relabel);
+        }
         inject(&p, &mut finish);
         let status = running
             .wait(|s| s.handled.iter().any(|(_, id, _)| *id == finish.env.id) || s.stuck.is_some())
             .await;
         assert_eq!(status.handled.last().unwrap().2, Handled::Done);
         fold(&p, &finish).await;
-        timeline(&p, &[&m, &finish]).await;
+        events.push(&finish);
+        timeline(&p, &events).await;
         let next = p.hub.stored().len();
         let mut unskip = p
             .ask("coordinator", "override", override_body("unskip"))

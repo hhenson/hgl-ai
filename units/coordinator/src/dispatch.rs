@@ -514,6 +514,11 @@ impl Dispatch {
         if let Some(history) = snapshot.tasks.remove(&row.task) {
             row.work.writers.extend(history.writers);
         }
+        // A relabel cannot replace a pending bind. Keep its turn wait
+        // until the matching completion or the bind's resolution.
+        if row.pending.is_none() {
+            row.deferred = None;
+        }
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
         if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
@@ -521,7 +526,6 @@ impl Dispatch {
         } else if row.pending.is_none() && row.work.class.is_some() {
             row.pending = self.ready(hub, row, trigger, &mut snapshot).await?;
         }
-        row.deferred = None;
         journal.reservations = snapshot.pending.into_iter().collect();
         Ok(())
     }
@@ -589,7 +593,6 @@ impl Dispatch {
                 row.work.labels_at = trigger;
                 row.work.class = class;
                 row.label_id = Some(m.env.id.clone());
-                row.deferred = None;
                 true
             }
             Fact::Other => return Ok(Handled::Done),
