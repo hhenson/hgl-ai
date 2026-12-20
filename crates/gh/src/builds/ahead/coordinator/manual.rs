@@ -69,6 +69,11 @@ impl Replacement<'_> {
             .positions
             .iter()
             .find(|p| p.pr == pos.pr && p.head == pos.head && p.tree == pos.tree)
+            .filter(|p| {
+                p.base == pos.base
+                    || !verdict_platform(name)
+                        .is_some_and(|platform| self.base_required.contains(&platform))
+            })
             .unwrap_or(pos);
         let scoped = self.builds.ahead(&held.parts);
         let status = Requests::RefillStatus(&scoped);

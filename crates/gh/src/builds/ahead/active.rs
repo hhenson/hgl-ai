@@ -17,6 +17,7 @@ struct Job {
     platform: Platform,
     tree: Option<String>,
     source: VerdictSource,
+    requires_base: bool,
     at_ready: bool,
     replayable: bool,
     id: String,
@@ -82,10 +83,10 @@ impl Active {
         bus: &Bus,
         forge: &impl Forge,
         retire: Option<(&LandLock, &BTreeSet<u64>)>,
-        repo: &str,
-        recipe: u64,
+        request: &Replacement<'_>,
         record: &Record,
     ) -> Result<Self> {
+        let (repo, recipe) = (request.repo, request.recipe);
         let mut pending = BTreeMap::new();
         let builders = live_builders(bus).await?;
         for builder in &builders {
@@ -236,6 +237,7 @@ impl Active {
                     }
                 }
                 active.jobs.push(Job {
+                    requires_base: request.base_required.contains(&job.run.platform),
                     source: VerdictSource {
                         head: want.head.to_owned(),
                         base: want.main.to_owned(),
@@ -299,6 +301,7 @@ impl Active {
                     && job.name == want.name
                     && job.platform == platform
                     && job.pair != pair
+                    && (!job.requires_base || job.source.base == want.main)
                     // A newer Ready cancels superseded Ready jobs. Manual
                     // jobs survive a head change and can still judge the tree.
                     && (!job.at_ready || job.source.head == want.head)
@@ -329,6 +332,7 @@ impl Active {
                     j.pr == want.pr
                         && j.name == want.name
                         && j.platform == platform
+                        && (!j.requires_base || j.source.base == want.main)
                         && j.tree.as_deref() == Some(tree)
                 })
             })

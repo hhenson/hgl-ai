@@ -727,6 +727,17 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
     Ok(reuse(&found, &tree))
 }
 
+/// A tree alone cannot identify the input to a comparison step.
+pub(crate) fn requires_base(
+    recipe: &hgl_ai_build_client::Recipe,
+    platform: Option<hgl_ai_proto::build::Platform>,
+) -> bool {
+    recipe
+        .steps
+        .iter()
+        .any(|step| step.requires_base() && platform.is_none_or(|p| step.applies(p)))
+}
+
 async fn tree_verdicts(
     bus: &Bus,
     w: &Want<'_>,
@@ -779,12 +790,7 @@ async fn tree_verdicts(
             .await
             .map_err(store_err)?;
         let platform = verdict_platform(w.name);
-        if stored.is_none_or(|r| {
-            r.recipe
-                .steps
-                .iter()
-                .any(|step| step.requires_base() && platform.is_none_or(|p| step.applies(p)))
-        }) {
+        if stored.is_none_or(|r| requires_base(&r.recipe, platform)) {
             found.retain(|(_, v)| !across_bases(v));
         }
     }
