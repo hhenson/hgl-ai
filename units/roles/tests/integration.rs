@@ -11,6 +11,7 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+mod review;
 
 fn roots() -> [PathBuf; 1] {
     [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")]
@@ -35,6 +36,7 @@ struct Fixture {
     forge: PathBuf,
     git: Git,
     tree: CommandPlayer,
+    free: CommandPlayer,
     cap: CommandPlayer,
     location: CommandPlayer,
     run: CommandPlayer,
@@ -66,6 +68,7 @@ impl Fixture {
             p
         };
         let tree = player("tree", "cmd.tree.make.v1", "implement.json");
+        let free = player("free", "cmd.tree.free.v1", "gate-builder.json");
         let location = player("location", "cmd.seat.where.v1", "where.json");
         let cap = player("cap", "cmd.cap.run.v1", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
@@ -76,7 +79,20 @@ impl Fixture {
             &root.join("bin/hgl-ai"),
             r#"
 case "$1" in
-tree) exec tree/program "$@" ;;
+tree)
+    if [ "$2" = free ]; then
+        free/program "$@" >released || { cat released; exit 1; }
+        sed 's/=gate"/"/' released
+    elif [ -f task-main ]; then
+        tree/program "$@" >made || { cat made; exit 1; }
+        if [ -f detached ]; then
+            cat detached
+        else
+            sed "s/a1b2c3d4e5f60718293a4b5c6d7e8f9011223344/$(cat task-main)/g" made
+        fi
+    else
+        exec tree/program "$@"
+    fi ;;
 note) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
@@ -122,6 +138,7 @@ esac"#,
             forge,
             git,
             tree,
+            free,
             cap,
             location,
             run,
@@ -187,8 +204,10 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
             let kind = msg["kind"].as_str().unwrap();
-            let version = if matches!(kind, "evt.roles.run" | "evt.roles.done" | "req.builder.run")
-            {
+            let version = if matches!(
+                kind,
+                "evt.roles.run" | "evt.roles.done" | "evt.roles.receipt" | "req.builder.run"
+            ) {
                 2
             } else {
                 1
@@ -1367,7 +1386,8 @@ fn the_kit_caller_supplies_the_live_turns_input() {
         r#"
 cd "$(dirname "$0")/.."
 case "$1" in
-tree) tree/program "$@" | sed "s|work/demo-12|$PWD/work/demo-12|" ;;
+tree) if [ "$2" = free ]; then free/program "$@" | sed 's/=gate"/"/'
+      else tree/program "$@" | sed "s|work/demo-12|$PWD/work/demo-12|"; fi ;;
 cap) exec cap/program "$@" </dev/null >&2 ;;
 esac"#,
     );

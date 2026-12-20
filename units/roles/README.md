@@ -1,13 +1,14 @@
 # roles
 
-`roles turn --request FILE --json` runs one implementor turn. The bridge
+`roles turn --request FILE --json` runs one implementor or reviewer turn. The bridge
 supplies the binding, deliveries and task context. It publishes the returned
 messages and merges the returned parts of the handoff. The role has no hub
 connection. Soft warnings go to stdout while the model runs. Decisions come
 from the bridge on stdin.
 
-The role takes the tree from `tree make` and the session directory from
-the adaptor's `where`. Only those directories are writable under cap.
+The role pairs each successful `tree make` with `tree free` for the same user.
+The implementor can write the checkout and the session directory from
+the adaptor's `where` under cap.
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
 interrupted round. A refused push leaves the local commit pending and the
@@ -25,6 +26,19 @@ repository name. A local acknowledgement has sequence zero. The role
 records the requested build ID in `asked` and checks the tester's `build`.
 The bridge assigns the envelope ID separately (#2565). Only a matching
 tester pass on a clean, pushed head yields Ready, without running a model.
+
+## Review
+
+A reviewer takes the task by issue at the head of one `note.review.v2`.
+The PR number comes from the note. Only the binding's session directory
+is writable. A later round can resume that worker's session. It checks
+the delta only when the earlier commit is available, the head changed
+and both main and the stack predecessor match the earlier scope.
+
+`note send --kind receipt --body-file -` takes one JSON review on stdin.
+The role checks the receipt against the request, binding and clean checkout.
+It returns the event only after a successful run and a final checkout check.
+The bridge publishes it and the forge posts it. No task round end runs.
 
 ## Source
 
@@ -44,6 +58,19 @@ optional `capture` file under the binding's `captures` directory (#2501).
 It also accepts inline `handoff` or `summary`. On failure or missing text
 it omits the model part. Usage fingerprints the binding account because
 the run result gives no vendor account identifier (#2566).
+
+For #2654 the review cases come from v2 at
+`564092aba6cbcb1e934fbae7079941e4eb86914e`. The review checkout, launch,
+completion, prompt and note checks in `crates/roles` use the same command
+boundaries as #2487. The task and recipient checks of `crates/hgl-ai`
+now use the binding and delivery. `ReviewReceipt` from `crates/proto` takes
+worker parts. The round, receipt, lock and real Git tests follow those changes.
+
+Excluded v2 tests for this slice include review sets and latest-of-many
+creation (one PR and delivery), detached merge creation and removal
+(tree and #2655), wide audit and controller routing (separate roles),
+publication and retry (bridge), and writer branch reuse (implementor).
+Invalid stamps fail before launch. A missing earlier commit widens the review.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

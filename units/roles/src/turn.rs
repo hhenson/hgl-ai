@@ -1,4 +1,4 @@
-//! The lock, checkout, launch and completion of one implementor turn.
+//! The lock, checkout, launch and completion of one task turn.
 use crate::{
     Env, Git, TaskFile, Trees, check_head,
     job::Job,
@@ -31,16 +31,15 @@ struct Checkout {
 }
 
 impl Checkout {
-    async fn lock_primary(env: &Env, j: &Job) -> Result<Self> {
-        let made = launch::request(env, "hgl-ai", &["tree", "make"], &j.make()).await?;
+    fn lock_primary(made: &Value, j: &Job) -> Result<Self> {
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
         ensure!(
             file.repo == j.repo()
                 && file.issue == j.issue()
-                && !file.review
+                && (j.review.is_some() || (!file.review && file.branch.is_some()))
                 && made["key"] == format!("{}={}={}", j.binding.host, j.repo(), j.issue())
-                && file.branch.as_deref().is_some_and(|s| !s.is_empty()),
+                && file.branch.as_deref() != Some(""),
             "wrong tree"
         );
         check_head(&file.start)?;
@@ -52,7 +51,7 @@ impl Checkout {
                 "wrong pull request branch"
             );
         }
-        let root = launch::task_dir(&made)?.canonicalize()?;
+        let root = launch::task_dir(made)?.canonicalize()?;
         let (src, dir) = if root.join(".git").exists() {
             // Some tree implementations return the checkout itself. Keep
             // the journal and turn lock outside both the checkout and Git.
@@ -71,7 +70,12 @@ impl Checkout {
             }
             (root, state)
         } else {
-            (root.join("src"), root)
+            let src = root.join("src");
+            ensure!(
+                src.symlink_metadata()?.is_dir(),
+                "invalid checkout directory"
+            );
+            (src, root)
         };
         let trees = Trees::new(src, Git::default());
         let lock = File::options()
@@ -82,7 +86,9 @@ impl Checkout {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("roles-turn.lock"))?;
         lock.try_lock().map_err(|_| anyhow::anyhow!("in-use"))?;
-        trees.reclaim_step_locks(&dir)?;
+        if j.review.is_none() {
+            trees.reclaim_step_locks(&dir)?;
+        }
         Ok(Self {
             _lock: lock,
             dir,
@@ -205,7 +211,51 @@ async fn execute(
     out: &mut dyn Write,
     replies: crate::soft_limit::Replies,
 ) -> Result<Value> {
-    let ck = Checkout::lock_primary(env, j).await?;
+    let make = j.make();
+    let made = launch::request(env, "hgl-ai", &["tree", "make"], &make).await?;
+    // Even a rejected task file or a busy local lock owes this user a free.
+    // Never trust a returned key to select a different tree for release.
+    let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
+    let free = json!({"key":key,"user":make["user"]});
+    let result = run_held(env, j, &made, out, replies).await;
+    let released = launch::request(env, "hgl-ai", &["tree", "free"], &free)
+        .await
+        .and_then(|v| {
+            ensure!(
+                v["key"] == key && v["freed"] == true,
+                "tree user was not held"
+            );
+            Ok(())
+        });
+    if let Err(e) = released {
+        let mut result = result?;
+        fail(j, &mut result, &format!("tree free failed: {e}"), None);
+        result["messages"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["kind"] == "evt.roles.run");
+        if let Some(record) = result.get_mut("record") {
+            record["phase"] = json!("failed");
+            record["outcome"] = json!("failed");
+            record["error"] = json!(single_line(&e.to_string(), 512));
+            record["ending"] = json!({"kind":"crashed","why":record["error"]});
+        }
+        return Ok(result);
+    }
+    result
+}
+
+async fn run_held(
+    env: &Env,
+    j: &Job,
+    made: &Value,
+    out: &mut dyn Write,
+    replies: crate::soft_limit::Replies,
+) -> Result<Value> {
+    let ck = Checkout::lock_primary(made, j)?;
+    if let Some(review) = &j.review {
+        return review_turn(env, j, review, &ck, out, replies).await;
+    }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
     let prior = work::read_work(&ck.dir)?;
@@ -325,6 +375,7 @@ async fn execute(
     let handler = TurnHandler {
         job: j,
         trees: &ck.trees,
+        scope: None,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -396,5 +447,68 @@ async fn execute(
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
     result["record"] = draft.finish(j, &result, &start, &ck.dir, can_write.then_some(&run));
+    Ok(result)
+}
+
+async fn review_turn(
+    env: &Env,
+    j: &Job,
+    review: &crate::review::Review,
+    ck: &Checkout,
+    out: &mut dyn Write,
+    replies: crate::soft_limit::Replies,
+) -> Result<Value> {
+    let prior = work::read_work(&ck.dir)?;
+    ensure!(
+        prior.active.is_none()
+            && prior.held.is_none()
+            && prior.pending.is_none()
+            && prior.committing.is_none(),
+        "unfinished task writer"
+    );
+    let scope = crate::review::Scope::checkout(&ck.trees, &ck.file, &ck.meta, review)?;
+    let draft = record::Draft::new(j);
+    let handler = TurnHandler {
+        job: j,
+        trees: &ck.trees,
+        scope: Some(&scope),
+        out: Default::default(),
+    };
+    let prompt = prompt::review(j, review, &scope);
+    let mut run = Run::default();
+    if let Err(e) = launch::launch(env, &handler, &ck.dir, prompt, out, replies, &mut run).await {
+        run.failed(e);
+    }
+    let mut result = json!({"outcome":"clean","messages":[]});
+    let mut messages = handler.out.into_inner().messages;
+    // An accepted draft is provisional until cap and the adaptor finish
+    // successfully and the checkout is still the one reviewed.
+    if let Some(why) = &run.error {
+        fail(j, &mut result, why, run.ending.take());
+    } else if run.quota {
+        result["outcome"] = json!("quota");
+        result["why"] = json!("allowance spent");
+    } else if let Err(e) = scope.check(&ck.trees, review) {
+        fail(j, &mut result, &e.to_string(), None);
+    } else if messages.is_empty() {
+        fail(j, &mut result, "missing review receipt", None);
+    }
+    if result["outcome"] != "clean" {
+        messages.clear();
+    }
+    if let Some(proof) = run.proof.take() {
+        result["run"] = proof;
+    }
+    if run.launched {
+        messages.push(record::usage(j, &run));
+    }
+    result["messages"] = json!(messages);
+    result["record"] = draft.finish(
+        j,
+        &result,
+        &review.head,
+        &ck.dir,
+        run.launched.then_some(&run),
+    );
     Ok(result)
 }

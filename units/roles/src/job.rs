@@ -35,7 +35,9 @@ pub struct Job {
     pub binding: Binding,
     pub seat: Value,
     pub target: Value,
-    role: String,
+    pub role: String,
+    #[serde(skip)]
+    pub review: Option<crate::review::Review>,
     pub create: Option<Value>,
     pub notes: Option<Vec<Item>>,
     pub owed: Option<Owed>,
@@ -64,15 +66,19 @@ pub fn build_id(s: &str) -> bool {
 
 impl Job {
     pub fn parse(v: &Value) -> Result<Self> {
-        let j: Self = serde_json::from_value(v.clone()).context("invalid implementor request")?;
+        let mut j: Self = serde_json::from_value(v.clone()).context("invalid worker request")?;
         let b = &j.binding;
+        let reviewer = j.role == "reviewer";
+        let worker = j.seat["role"].as_str().unwrap_or_default();
         ensure!(
-            j.role == "implementor"
+            ((j.role == "implementor" && worker == "impl")
+                || (reviewer && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$")))
                 && j.seat["kind"] == "worker"
-                && j.seat["role"] == "impl"
                 && j.seat.get("name").is_none()
                 && j.target["kind"] == "tree"
-                && j.target.get("review").is_none_or(|r| r == false)
+                && j.target
+                    .get("review")
+                    .is_none_or(|r| r == false || (reviewer && r == true))
                 && j.target.get("tree").is_none()
                 && j.target["repo"] == j.seat["repo"]
                 && j.target["issue"] == j.seat["issue"]
@@ -104,7 +110,7 @@ impl Job {
                 && v["override"].is_null()
                 && v["topic"].is_null()
                 && v["set_trees"].is_null(),
-            "expected an implementor turn"
+            "expected a task turn"
         );
         if let Some(owed) = &j.owed {
             ensure!(
@@ -147,6 +153,10 @@ impl Job {
                     .all(|n| n["env"].is_object() && n.get("body").is_some()),
                 "bad history"
             );
+        }
+        if reviewer {
+            j.review = Some(crate::review::Review::parse(&j)?);
+            return Ok(j);
         }
         if let Some(create) = &j.create {
             let d = &create["delivery"];
@@ -222,7 +232,15 @@ impl Job {
         self.seat["issue"].as_u64().unwrap_or_default()
     }
     pub fn serves(&self) -> String {
-        format!("impl-{}#{}", self.repo(), self.issue())
+        format!(
+            "{}-{}#{}",
+            self.seat["role"].as_str().unwrap(),
+            self.repo(),
+            self.issue()
+        )
+    }
+    pub fn session_name(&self) -> String {
+        hgl_ai_kit::adaptor::binding::session_name(&self.binding.model, &self.serves())
     }
     pub fn task(&self) -> Value {
         json!({"repo":self.repo(),"issue":self.issue()})
@@ -245,6 +263,10 @@ impl Job {
         })
     }
     pub fn make(&self) -> Value {
+        let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
+        if let Some(review) = &self.review {
+            return json!({"task":self.task(),"user":user,"at":review.head});
+        }
         // An implementor takes the existing tree, even with an unpaid push. "at"
         // would ask for a clean review checkout and make recovery impossible.
         let create = self.create.clone().unwrap_or_else(|| {
@@ -267,7 +289,7 @@ impl Job {
                 .unwrap_or_default();
             json!({"kind":"implement","title":title,"delivery":d})
         });
-        json!({"kind":"task","task":self.task(),"user":{"kind":"turn","seat":self.seat,"turn":self.turn_id},"create":create})
+        json!({"kind":"task","task":self.task(),"user":user,"create":create})
     }
 }
 

@@ -100,26 +100,27 @@ fn cap(env: &Env, j: &Job, cwd: &Path, session: &Path, binding: &Path) -> Result
         "--soft-time",
         "90m",
         "--profile",
-        "implementor",
-        "--writable",
-    ])
-    .arg(cwd)
-    .arg("--writable")
-    .arg(session)
-    .args([
-        "--",
-        &format!("seat-{}", b.runtime),
-        "run",
-        "--account",
-        &b.account,
-        "--serves",
-        &j.serves(),
-        "--binding",
-    ])
-    .arg(binding)
-    .arg("--cwd")
-    .arg(cwd)
-    .args(["--model", &b.model]);
+        &j.role,
+    ]);
+    if j.review.is_none() {
+        cmd.arg("--writable").arg(cwd);
+    }
+    cmd.arg("--writable")
+        .arg(session)
+        .args([
+            "--",
+            &format!("seat-{}", b.runtime),
+            "run",
+            "--account",
+            &b.account,
+            "--serves",
+            &j.serves(),
+            "--binding",
+        ])
+        .arg(binding)
+        .arg("--cwd")
+        .arg(cwd)
+        .args(["--model", &b.model]);
     if let Some(effort) = &b.effort {
         cmd.args(["--effort", effort]);
     }
@@ -415,13 +416,26 @@ pub async fn launch(
         &json!({"account":j.binding.account,"binding":copy}),
     )
     .await?;
-    let session = path(&where_)?;
+    let mut session = path(&where_)?;
     let binding = file(&copy)?;
     let cwd = &handler.trees.checkout;
+    if j.review.is_some() {
+        session = session
+            .canonicalize()
+            .context("missing binding directory")?;
+        ensure!(
+            session.is_dir()
+                && !session.starts_with(dir)
+                && !dir.starts_with(&session)
+                && !session.starts_with(cwd)
+                && !cwd.starts_with(&session),
+            "reviewer session overlaps the task tree"
+        );
+    }
     let mut cmd = cap(env, j, cwd, &session, binding.path())?;
     let endpoint = Endpoint::bind().await?;
     cmd.env("HGL_AI_SEAT", j.serves())
-        .env("HGL_AI_ROLE", "implementor")
+        .env("HGL_AI_ROLE", &j.role)
         .env("HGL_AI_TASK_DIR", dir)
         .env("HGL_AI_TURN", &j.turn_id)
         .env(
@@ -430,11 +444,13 @@ pub async fn launch(
         )
         .env(ENDPOINT_ENV, endpoint.address())
         .env(TOKEN_ENV, endpoint.token())
-        .env("HGL_AI_NOTE_ROUTES_READY", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if j.review.is_none() {
+        cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
+    }
     let mut child = cmd.spawn().context("launching capped adaptor")?;
     run.cap_spawned = true;
     let pid = child.id().unwrap() as i32;
@@ -493,10 +509,15 @@ pub async fn launch(
     }
     // Keep the validated session even if the model reported failure.
     // Only result_ok=true can prove a task-only binding.
-    run.proof = run
-        .session
-        .as_ref()
-        .map(|id| json!({"session":id,"result_ok":run.result["result_ok"]}));
+    run.proof = run.session.as_ref().map(|id| {
+        // The adaptor tags its vendor id under this binding's session name.
+        let session = if j.review.is_some() {
+            j.session_name()
+        } else {
+            id.clone()
+        };
+        json!({"session":session,"result_ok":run.result["result_ok"]})
+    });
     run.model_outcome(code)?;
     run.capture = crate::record::capture(&session, &run.result);
     Ok(())

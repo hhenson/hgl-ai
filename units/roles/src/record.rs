@@ -22,7 +22,7 @@ impl Draft {
         Self {
             started: Instant::now(),
             record: json!({"id":j.turn_id,"started_at":utc_now_stamp(),"notes":notes,
-            "host":b.host,"seat":j.seat,"role":"implementor","binding":b.number,
+            "host":b.host,"seat":j.seat,"role":j.role,"binding":b.number,
             "task":j.task(),"target":j.target,"can_write":false,"family":null}),
         }
     }
@@ -52,12 +52,16 @@ impl Draft {
         r["outcome"] = result["outcome"].clone();
         if let Some(run) = run {
             r["start_head"] = json!(start);
-            r["can_write"] = json!(true);
+            r["can_write"] = json!(j.review.is_none());
             r["family"] = json!(b.family);
             r["account"] = json!(b.account);
             r["runtime"] = json!(b.runtime);
             r["model"] = json!(b.model);
-            let mut audit = read_audit(dir);
+            let mut audit = if j.review.is_some() {
+                vec![]
+            } else {
+                read_audit(dir)
+            };
             if let Some(capture) = &run.capture {
                 r["files_changed"] = json!(capture.files_changed);
                 if let Some(summary) = &capture.summary {

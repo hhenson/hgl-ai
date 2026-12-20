@@ -12,6 +12,7 @@ mod note_send;
 mod prompt;
 mod record;
 mod redact;
+mod review;
 #[cfg(test)]
 mod scripted;
 mod soft_limit;
