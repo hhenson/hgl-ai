@@ -201,11 +201,19 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
                 node(o, n, &join(at, &format!("oneOf[{i}]")), out);
             }
             // A branch that is appended is an addition: what it declares needs an example.
-            for (i, branch) in n.iter().enumerate().skip(o.len()) {
-                added(branch, &join(at, &format!("oneOf[{i}]")), out);
+            added_branches(n, o.len(), at, out);
+        }
+        (None, Some(branches)) => {
+            let is_new = |name: &str| new_props.contains_key(name) && !old_props.contains_key(name);
+            // `required` does not exclude non-objects.
+            if old.get("type").and_then(Value::as_str) == Some("object")
+                && preserves_old_objects(branches, &is_new)
+            {
+                added_branches(branches, 0, at, out);
+            } else {
+                stricter(out, at, "oneOf", "oneOf is new".into());
             }
         }
-        (None, Some(_)) => stricter(out, at, "oneOf", "oneOf is new".into()),
         // The branches are what a reader accepted: taking them away, for inline words
         // or for none, is not a change that this comparison can call a growth.
         (Some(_), None) => stricter(out, at, "oneOf", "oneOf is gone".into()),
@@ -213,7 +221,52 @@ fn node(old: &Value, new: &Value, at: &str, out: &mut Comparison) {
     }
 }
 
-/// The properties that an appended `oneOf` branch declares, by their paths, as `out.added`
+/// With the new fields absent, exactly one branch must match every old object.
+fn preserves_old_objects(branches: &[Value], is_new: &impl Fn(&str) -> bool) -> bool {
+    let mut unconditional = 0;
+    for branch in branches {
+        let Some(map) = branch.as_object() else {
+            return false;
+        };
+        if map.keys().all(|key| key == "description") {
+            unconditional += 1;
+        } else if !requires_new_field(branch, is_new) {
+            return false;
+        }
+    }
+    unconditional == 1
+}
+
+fn requires_new_field(branch: &Value, is_new: &impl Fn(&str) -> bool) -> bool {
+    let Some(map) = branch.as_object() else {
+        return false;
+    };
+    // Property constraints may narrow a match, but cannot require presence.
+    if !map.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "description" | "required" | "properties" | "oneOf"
+        )
+    }) {
+        return false;
+    }
+    if let Some(nested) = map.get("oneOf") {
+        return nested.as_array().is_some_and(|branches| {
+            !branches.is_empty() && branches.iter().all(|b| requires_new_field(b, is_new))
+        });
+    }
+    map.get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|names| names.iter().any(|name| name.as_str().is_some_and(is_new)))
+}
+
+fn added_branches(branches: &[Value], skip: usize, at: &str, out: &mut Comparison) {
+    for (i, branch) in branches.iter().enumerate().skip(skip) {
+        added(branch, &join(at, &format!("oneOf[{i}]")), out);
+    }
+}
+
+/// The properties that a new `oneOf` branch declares, by their paths, as `out.added`
 /// (as for a property that is new: its own name, not what it holds).
 fn added(schema: &Value, at: &str, out: &mut Comparison) {
     let Some(map) = schema.as_object() else {
@@ -225,9 +278,7 @@ fn added(schema: &Value, at: &str, out: &mut Comparison) {
         }
     }
     if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
-        for (i, branch) in branches.iter().enumerate() {
-            added(branch, &join(at, &format!("oneOf[{i}]")), out);
-        }
+        added_branches(branches, 0, at, out);
     }
 }
 
@@ -375,6 +426,85 @@ mod tests {
                 "{old} -> {new}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn envelope_exclusions_only_match_with_new_fields() {
+        let old = props(json!({"to": {}, "seat": {}, "kind": {}, "role": {}}));
+        let mut new = old.clone();
+        for name in ["to_parts", "seat_parts", "account", "model"] {
+            new["properties"][name] = json!({});
+        }
+        new["oneOf"] = json!([
+            {"description": "Every envelope matches this branch."},
+            {"required": ["to", "to_parts"]},
+            {"required": ["to_parts"], "properties": {"kind": {"pattern": "^(evt|req|reply)\\."}}},
+            {"required": ["seat", "seat_parts"]},
+            {"required": ["seat_parts"], "properties": {"role": {"enum": []}}},
+            {"required": ["seat_parts", "account", "model"], "properties": {
+                "seat_parts": {"required": ["role"], "properties": {"role": {"const": "pin"}}}
+            }},
+            {"oneOf": [{"required": ["account"]}, {"required": ["model"]}]}
+        ]);
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(
+            found.added,
+            [
+                "properties.account",
+                "properties.model",
+                "properties.seat_parts",
+                "properties.to_parts",
+                "oneOf[2].properties.kind",
+                "oneOf[4].properties.role",
+                "oneOf[5].properties.seat_parts",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_one_of_must_match_old_objects_exactly_once() {
+        let old = props(json!({"a": {}}));
+        let mut new = props(json!({"a": {}, "b": {}}));
+        for branches in [
+            json!([{"required": ["b"]}]),
+            json!([{}, {"description": "also matches"}, {"required": ["b"]}]),
+            json!([{}, {"required": ["a"]}]),
+            json!([{}, {"required": ["undeclared"]}]),
+            json!([{}, {"properties": {"a": {"const": 1}}}]),
+            json!([{}, {"$ref": "other.json"}]),
+            json!([{}, {"required": ["b"], "not": {}}]),
+            json!([{}, {"oneOf": [{"required": ["b"]}, {"required": ["a"]}]}]),
+            json!([{}, {"oneOf": []}]),
+        ] {
+            new["oneOf"] = branches;
+            assert_eq!(
+                kinds(old.clone(), new.clone()),
+                [(Kind::Stricter, "oneOf".to_owned())],
+                "{new}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_branches_require_an_object_and_record_their_properties() {
+        let mut old = props(json!({"a": {}}));
+        let mut new = props(json!({"a": {}, "b": {}}));
+        new["oneOf"] = json!([
+            {"oneOf": [{"required": ["b"], "properties": {"a": {"const": 1}}}]},
+            {}
+        ]);
+        let found = compare(&old, &new);
+        assert!(found.refused.is_empty(), "{found:?}");
+        assert_eq!(
+            found.added,
+            ["properties.b", "oneOf[0].oneOf[0].properties.a"]
+        );
+
+        // Without the object type, a scalar would match both branches.
+        old.as_object_mut().unwrap().remove("type");
+        new.as_object_mut().unwrap().remove("type");
+        assert_eq!(kinds(old, new), [(Kind::Stricter, "oneOf".to_owned())]);
     }
 
     #[test]
