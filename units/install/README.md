@@ -113,20 +113,34 @@ still owns admission for each real binding (#2684).
 ## Host changes
 
 List other host labels in `other_hosts`. To revoke one, remove it from
-that list and include it in `remove_hosts`. Quiesce senders first. Apply
-revokes its access before purging only its addressed REQ subjects and
-removing drained addressed readers and the exact keys recorded at
-revocation. Repeat the same inputs after interruption.
+that list and include it in `remove_hosts`. Quiesce senders, drain the
+host's deliveries and stop its readers. Keep the hub running. Apply checks
+the host's readers before recording removal and again before restart.
+After revocation it purges only that host's addressed REQ subjects, then
+removes the drained readers and the exact keys recorded at revocation.
+
+Retry an interruption with the same profile. While the old grant is live,
+drain any outstanding deliveries with the original reader. If a late pull
+survived revocation, keep senders and readers stopped and reconcile all
+effects and replies for the pending removals. Only then run
+`install recover-removal --quiesced --effects-settled` with the same profile.
+It requires a matching journal and the revoked generation already running.
+It can discard the reconciled deliveries without restoring the old grant.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
+Doctor checks each staged singleton independently. During a per-host switch
+it requires the complete reader set for both workers before sending asks.
+A staged singleton pins its credential in the private service file. Changing
+its scope needs a separate reviewed migration. This installer refuses the
+change before withdrawing grants or retiring readers.
+
 Before a future switch, quiesce asks and automatic work, settle effects
 and replies, drain and disable both workers and prevent restarts. Apply
 the reviewed per-host layout and keys for both hosts first. Only then run
 `install switch --quiesced --effects-settled` with the profile. It refuses
 singleton contracts, ambiguous ownership, outstanding pulls or work.
 Run it again after interruption before starting any new reader. Preserve
-the shared consumers. Doctor skips worker asks during reader reconciliation.
-Verify addressed filters and grants and require the
+the shared consumers. Verify addressed filters and grants and require the
 worker replay proofs (#2677, #2678, #2680) before admission.
 
 ## Offline checks and validation
@@ -141,4 +155,5 @@ and cold image. These commands never provision, stop or import a server.
 
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including
-both 10100 conflicts and an interrupted retirement. No live host setup.
+both 10100 conflicts, interrupted retirement, a late pull across restart and
+connection loss during checks. No live host setup.

@@ -356,6 +356,37 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn stage_workers(layout: &hgl_ai_kit::testing::layout::Layout) -> Result<Settings> {
+        let dir = OwnedDir::new("worker-entry")?;
+        let home = dir.path().canonicalize()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        let base = home.join("service");
+        for p in ["", "build", "test", "bin"] {
+            files::directory(&base.join(p), true)?;
+        }
+        let host = Host {
+            file: base.join("host.toml"),
+            base: base.clone(),
+            home: home.clone(),
+            managed: Managed::new(&home, home.metadata()?.uid()),
+            _lock: File::open(&base)?,
+            previous: None,
+            tables: toml::Table::new(),
+        };
+        let settings = install_workers(host, layout)?;
+        let file = base.join("host.toml");
+        let seat = fs::read_to_string(file)?;
+        let managed = Managed::new(&home, home.metadata()?.uid());
+        fs::write(base.join("services/tester.toml"), "unexpected")?;
+        assert!(verify_host(&managed, &base, &home, Some(&seat)).is_err());
+        Ok(settings)
+    }
+
+    pub(crate) fn install_workers(
+        mut host: Host,
+        layout: &hgl_ai_kit::testing::layout::Layout,
+    ) -> Result<Settings> {
+        let home = host.home.clone();
+        let base = host.base.clone();
         let principal = |unit: &str| {
             if layout
                 .units
@@ -368,22 +399,6 @@ pub(crate) mod fixtures {
             } else {
                 unit.to_string()
             }
-        };
-        let dir = OwnedDir::new("worker-entry")?;
-        let home = dir.path().canonicalize()?;
-        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
-        let base = home.join("service");
-        for p in ["", "build", "test", "bin"] {
-            files::directory(&base.join(p), true)?;
-        }
-        let mut host = Host {
-            file: base.join("host.toml"),
-            base: base.clone(),
-            home: home.clone(),
-            managed: Managed::new(&home, home.metadata()?.uid()),
-            _lock: File::open(&base)?,
-            previous: None,
-            tables: toml::Table::new(),
         };
         let s: Stage = toml::from_str(
             "host='one'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n[program]\n[tree]\nclone_url='https://example.invalid/{repo}'\n",
@@ -417,7 +432,7 @@ pub(crate) mod fixtures {
                 r#"#!/bin/sh
 set -eu
 [ "$#" = 2 ] && [ "$1" = {group} ] && [ "$2" = serve ] || exit 1
-[ "$HGL_AI_HOST_FILE" = "$HOME/service/services/{unit}.toml" ]
+[ "$HGL_AI_HOST_FILE" = "$EXPECTED_FILE" ]
 "$HGL_AI_CAP" 2G -- true
 tree list --json
 if [ "$1" = builder ]; then checks change; fi
@@ -463,12 +478,12 @@ if [ "$1" = builder ]; then checks change; fi
             let launch = host.command(&settings, unit)?;
             assert_eq!(Path::new(&launch.program), base.join("bin").join(unit));
             let mut cmd = Command::new(launch.program);
-            cmd.env_clear().env("HOME", &home);
+            cmd.env_clear()
+                .env("HOME", &home)
+                .env("EXPECTED_FILE", &file);
             assert!(cmd.status()?.success());
             assert!(!cmd.arg("other").status()?.success());
         }
-        fs::write(base.join("services/tester.toml"), "unexpected")?;
-        assert!(verify_host(&host.managed, &base, &home, Some(&seat)).is_err());
         Ok(settings)
     }
 }

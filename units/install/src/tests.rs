@@ -149,11 +149,24 @@ fn interruption_collision_and_validation() -> Result<()> {
     assert!(plan().is_err());
     fs::remove_file(paths.unit(HUB))?;
     let first = plan()?;
-    let (marker, text) = &first.files[0];
-    write(marker, text)?;
+    let staged = |name: &str| {
+        first
+            .files
+            .iter()
+            .find(|(file, _)| *file == paths.root.join(name))
+            .context("missing staged file")
+    };
+    let (admin, text) = staged("admin.cred")?;
+    write(admin, text)?;
+    let (marker, intent) = staged("initializing")?;
+    assert!(plan()?.files.iter().any(|(file, _)| file == marker));
+    write(marker, "foreign")?;
+    assert!(plan().is_err());
+    write(marker, intent)?;
+    assert!(plan()?.initializing);
     let creds = paths.root.join("credentials");
     DirBuilder::new().mode(0o700).create(&creds)?;
-    let (key, data) = &first.files[1];
+    let (key, data) = staged("credentials/bridge.one.cred")?;
     write(key, data)?;
     let retry = plan()?;
     assert_eq!(retry.keys.admin, first.keys.admin);
@@ -165,7 +178,13 @@ fn interruption_collision_and_validation() -> Result<()> {
     let done = plan()?;
     assert!(done.files.is_empty() && !done.config_changed);
     fs::remove_file(key)?;
-    assert!(plan().is_err());
+    assert!(
+        plan()
+            .err()
+            .context("accepted lost key")?
+            .to_string()
+            .contains("missing issued key")
+    );
     Ok(())
 }
 
@@ -705,5 +724,180 @@ async fn connection_refusal_survives_context() -> Result<()> {
         .err()
         .context("unexpected hub")?;
     assert!(crate::offline(&error.context("health")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart() -> Result<()> {
+    use async_nats::jetstream::consumer::pull;
+    use futures::TryStreamExt;
+    let (dir, mut p, paths, server) = setup()?;
+    p.other_hosts.push("two".into());
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let active = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let key = paths.root.join("credentials/bridge.two.cred");
+    let intent = paths.root.join("retiring-two");
+    let bridge = NatsHub::connect_with(
+        &manager.url(),
+        &Credential::load("bridge.two", &key)?,
+        std::sync::Arc::new(hgl_ai_kit::UtcClock),
+    )
+    .await?;
+    drop(bridge.requests("bridge").await?);
+    drop(bridge);
+    let (_, js) = active.keys.admin(&manager.url()).await?;
+    let req = js.get_stream("REQ").await?;
+    let consumer = req
+        .get_consumer::<pull::Config>("req_bridge~two")
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let pull = || async {
+        js.publish("_req.bridge.two.ask.health", "health".into())
+            .await?
+            .await?;
+        consumer
+            .fetch()
+            .max_messages(1)
+            .messages()
+            .await?
+            .try_next()
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .context("missing delivery")
+    };
+    let message = pull().await?;
+    p.other_hosts.clear();
+    p.remove_hosts.push("two".into());
+    assert!(
+        run(&p, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsettled deliveries")
+    );
+    assert!(!intent.exists() && key.exists());
+    assert_eq!(
+        fs::read_to_string(paths.root.join("nats.conf"))?,
+        active.conf
+    );
+    assert_eq!(manager.starts.get(), 1);
+    message
+        .double_ack()
+        .await
+        .map_err(|_| anyhow::anyhow!("ack"))?;
+    crate::requests::check_removal(&req, "two").await?;
+    // Model a pull racing the last check, then a crash after activation.
+    let next = Plan::build(&p, &paths, manager.server(), &layout)?;
+    next.install(
+        &paths,
+        manager.server(),
+        Some(&hub::checked_name(&active.conf)?),
+    )?;
+    drop(pull().await?);
+    js.publish("_req.bridge.one.ask.health", "keep".into())
+        .await?
+        .await?;
+    assert!(run(&p, &manager, Mode::RecoverRemoval).await.is_err());
+    manager.launch(&next.conf);
+    let (_, js) = next.keys.admin(&manager.url()).await?;
+    let req = js.get_stream("REQ").await?;
+    let info = req.consumer_info("req_bridge~two").await?;
+    assert_eq!((info.num_ack_pending, info.num_waiting), (1, 0));
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(intent.exists() && key.exists());
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    run(&p, &manager, Mode::RecoverRemoval).await?;
+    assert!(!intent.exists() && !key.exists());
+    assert!(req.consumer_info("req_bridge~two").await.is_err());
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 1);
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.starts.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn installed_worker_pins_block_scope_change_before_grant_updates() -> Result<()> {
+    let (_dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, &server, &layout)?;
+    first.install(&paths, &server, None)?;
+    let host = crate::client::Host::open_at(p.home.clone(), false)?;
+    crate::client::install_workers(host, &layout)?;
+    let plan = Plan::build(&p, &paths, &server, &layout)?;
+    assert!(!plan.config_changed);
+    for change in ["tester", "builder", "both"] {
+        let mut next = layout.clone();
+        for u in &mut next.units {
+            if crate::requests::WORKERS.contains(&u.unit.as_str())
+                && (change == "both" || change == u.unit)
+            {
+                u.per_host = true;
+            }
+        }
+        let error = Plan::build(&p, &paths, &server, &next)
+            .err()
+            .context("accepted a pinned singleton")?;
+        assert!(
+            error.to_string().contains("credential incompatible"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.root.join("nats.conf"))?,
+            first.conf
+        );
+        for unit in crate::requests::WORKERS {
+            assert!(
+                !paths
+                    .root
+                    .join(format!("credentials/{unit}.one.cred"))
+                    .exists()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_hub_during_access_and_account_checks_exits_ten() -> Result<()> {
+    use async_nats::jetstream::context::{AccountError, AccountErrorKind};
+    use std::{process::ExitCode, sync::Arc};
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let plan = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let (_, js) = plan.keys.admin(&manager.url()).await?;
+    let connect = |name: &str| -> Result<Credential> {
+        Credential::load(name, &paths.root.join(format!("credentials/{name}.cred")))
+            .map_err(Into::into)
+    };
+    let clock = Arc::new(hgl_ai_kit::UtcClock);
+    let operator =
+        NatsHub::connect_with(&manager.url(), &connect("operator")?, clock.clone()).await?;
+    let builder = NatsHub::connect_with(&manager.url(), &connect("builder")?, clock).await?;
+    hub::check_access(&operator, &layout).await?;
+    hub::check_access(&builder, &layout).await?;
+    manager.hub.take().unwrap().stop_graceful();
+    let (denial, read, account) = tokio::join!(
+        hub::check_access(&operator, &layout),
+        hub::check_access(&builder, &layout),
+        js.query_account()
+    );
+    for e in [
+        denial.unwrap_err(),
+        read.unwrap_err(),
+        account.context("JetStream admin access").unwrap_err(),
+        anyhow::Error::new(AccountError::from(AccountErrorKind::TimedOut)),
+    ] {
+        assert_eq!(crate::error_exit(&e), ExitCode::from(10), "{e:?}");
+    }
+    assert_eq!(
+        crate::error_exit(&anyhow::Error::new(AccountError::from(
+            AccountErrorKind::Other
+        ))),
+        ExitCode::FAILURE
+    );
     Ok(())
 }

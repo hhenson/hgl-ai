@@ -172,23 +172,7 @@ jetstream {{
             let hub = NatsHub::connect_with(url, c, Arc::new(UtcClock))
                 .await
                 .context("identity attestation failed")?;
-            if c.identity == layout.operator {
-                // Read metadata for a consumer outside every operator grant. Even
-                // an unintended success cannot append an event or change a key.
-                let denied = hub
-                    .settled(&c.identity, "verify", &Place::new(REQUESTS, 1))
-                    .await;
-                ensure!(
-                    matches!(denied, Err(HubError::Denied { .. })),
-                    "operator denial missing"
-                );
-                report!("denied access confirmed");
-            } else {
-                let unit = layout.account_of(&c.identity).context("missing account")?;
-                hub.doc_get(&format!("doc.{unit}.install-check"))
-                    .await
-                    .map_err(|_| anyhow!("own bucket read failed"))?;
-            }
+            check_access(&hub, layout).await?;
         }
         report!(
             "authorized access confirmed for {} credentials",
@@ -196,6 +180,28 @@ jetstream {{
         );
         Ok(())
     }
+}
+
+pub(crate) async fn check_access(hub: &dyn Hub, layout: &Layout) -> Result<()> {
+    let identity = hub.identity();
+    if identity == layout.operator {
+        // A metadata probe outside all operator grants must be denied.
+        // Transport failure establishes neither permission nor denial.
+        match hub
+            .settled(identity, "verify", &Place::new(REQUESTS, 1))
+            .await
+        {
+            Err(HubError::Denied { .. }) => report!("denied access confirmed"),
+            Err(e) => return Err(e).context("checking operator denial"),
+            Ok(_) => anyhow::bail!("operator denial missing"),
+        }
+    } else {
+        let unit = layout.account_of(identity).context("missing account")?;
+        hub.doc_get(&format!("doc.{unit}.install-check"))
+            .await
+            .context("own bucket read failed")?;
+    }
+    Ok(())
 }
 
 // A crash between replacing the file and restarting leaves the old name on

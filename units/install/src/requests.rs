@@ -38,7 +38,7 @@ fn drained(c: &Info) -> bool {
         && !c.push_bound
 }
 
-async fn readers(req: &Stream) -> Result<Vec<Info>> {
+pub(crate) async fn readers(req: &Stream) -> Result<Vec<Info>> {
     Ok(req.consumers().try_collect().await?)
 }
 
@@ -61,73 +61,75 @@ fn overlaps(c: &Info, unit: &str) -> bool {
     }
 }
 
-pub async fn diagnose(req: &Stream, hosts: &[String], switching: bool) -> Result<Vec<Check>> {
-    let rows = readers(req).await?;
+pub fn diagnose(
+    rows: &[Info],
+    unit: &str,
+    hosts: &[String],
+    switching: bool,
+) -> Result<Vec<Check>> {
     let mut checks = vec![];
-    for unit in WORKERS {
-        let name = request_consumer(unit);
-        for c in &rows {
-            if c.name == format!("{name}~") {
-                let detail = format!(
-                    "10100: _req.{unit}.> blocks addressed consumers (pending {}, unacked {}, waiting {})",
-                    c.num_pending, c.num_ack_pending, c.num_waiting
-                );
-                let fix = "quiesce asks and automatic work, reconcile effects and replies, drain and disable both singletons before switching";
-                checks.push(
-                    if !owned(c, unit, "~", &format!("_req.{unit}.>")) || switching {
-                        Check::fail(&c.name, detail, fix)
-                    } else {
-                        Check::warn(&c.name, detail, fix)
-                    },
-                );
-            } else if c.name == name {
-                ensure!(
-                    owned(c, unit, "", &format!("req.{unit}.>")),
-                    "foreign shared reader"
-                );
-            } else if let Some(host) = c.name.strip_prefix(&format!("{name}~")) {
-                ensure!(
-                    switching
-                        && hosts.iter().any(|h| h == host)
-                        && owned(
-                            c,
-                            unit,
-                            &format!("~{host}"),
-                            &format!("_req.{unit}.{host}.>")
-                        ),
-                    "unexpected addressed reader"
-                );
-            } else {
-                ensure!(!overlaps(c, unit), "foreign reader overlaps worker traffic");
-            }
-        }
-        if !rows.iter().any(|c| c.name == name) {
-            checks.push(Check::fail(
-                &name,
-                "missing shared reader",
-                "restore the shared request consumer",
-            ));
-        }
-        if !switching && !rows.iter().any(|c| c.name == format!("{name}~")) {
-            checks.push(Check::fail(
-                format!("{name}~"),
-                "missing singleton reader",
-                "check the running service",
-            ));
-        }
-        if switching {
-            for host in hosts {
-                let id = format!("{name}~{host}");
-                checks.push(if rows.iter().any(|r| r.name == id) {
-                    Check::ok(id, "addressed filter verified")
+    let name = request_consumer(unit);
+    for c in rows {
+        if c.name == format!("{name}~") {
+            let detail = format!(
+                "10100: _req.{unit}.> blocks addressed consumers (pending {}, unacked {}, waiting {})",
+                c.num_pending, c.num_ack_pending, c.num_waiting
+            );
+            let fix = "quiesce asks and automatic work, reconcile effects and replies, drain and disable both singletons before switching";
+            checks.push(
+                if !owned(c, unit, "~", &format!("_req.{unit}.>")) || switching {
+                    Check::fail(&c.name, detail, fix)
                 } else {
-                    Check::fail(
-                        id,
-                        "missing addressed reader",
-                        "check reviewed host layout before admission",
-                    )
-                });
-            }
+                    Check::warn(&c.name, detail, fix)
+                },
+            );
+        } else if c.name == name {
+            ensure!(
+                owned(c, unit, "", &format!("req.{unit}.>")),
+                "foreign shared reader"
+            );
+        } else if let Some(host) = c.name.strip_prefix(&format!("{name}~")) {
+            ensure!(
+                switching
+                    && hosts.iter().any(|h| h == host)
+                    && owned(
+                        c,
+                        unit,
+                        &format!("~{host}"),
+                        &format!("_req.{unit}.{host}.>")
+                    ),
+                "unexpected addressed reader"
+            );
+        } else {
+            ensure!(!overlaps(c, unit), "foreign reader overlaps worker traffic");
+        }
+    }
+    if !rows.iter().any(|c| c.name == name) {
+        checks.push(Check::fail(
+            &name,
+            "missing shared reader",
+            "restore the shared request consumer",
+        ));
+    }
+    if !switching && !rows.iter().any(|c| c.name == format!("{name}~")) {
+        checks.push(Check::fail(
+            format!("{name}~"),
+            "missing singleton reader",
+            "check the running service",
+        ));
+    }
+    if switching {
+        for host in hosts {
+            let id = format!("{name}~{host}");
+            checks.push(if rows.iter().any(|r| r.name == id) {
+                Check::ok(id, "addressed filter verified")
+            } else {
+                Check::fail(
+                    id,
+                    "missing addressed reader",
+                    "check reviewed host layout before admission",
+                )
+            });
         }
     }
     Ok(checks)
@@ -197,10 +199,36 @@ pub async fn retire(req: &Stream) -> Result<()> {
     Ok(())
 }
 
-pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
+// Read-only, before the removal intent or any authorization changes. A
+// stopped host can still have delivered work that only it can finish.
+pub async fn check_removal(req: &Stream, host: &str) -> Result<()> {
+    removal_readers(req, host, false).await?;
+    Ok(())
+}
+
+// A singleton wildcard can also own addressed work. The pending count
+// does not identify its host. Never waive that check for a shared reader.
+fn covers_host(filter: &str, host: &str) -> bool {
+    let mut parts = filter.split('.');
+    for wanted in ["_req", "*", host] {
+        match parts.next() {
+            Some(">") | Some("") => return true,
+            Some("*") => (),
+            Some(part) if wanted == "*" || part == wanted => (),
+            _ => return false,
+        }
+    }
+    parts.next().is_some()
+}
+
+async fn removal_readers(
+    req: &Stream,
+    host: &str,
+    settled: bool,
+) -> Result<Vec<(Info, &'static str)>> {
     ensure!(is_host(host), "invalid host");
     let mut addressed = vec![];
-    for c in readers(req).await? {
+    'reader: for c in readers(req).await? {
         for unit in ["bridge", "builder", "tester"] {
             let filter = format!("_req.{unit}.{host}.>");
             let suffix = format!("~{host}");
@@ -209,17 +237,44 @@ pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
                 || c.config.filter_subjects.contains(&filter)
             {
                 ensure!(
-                    owned(&c, unit, &suffix, &filter)
-                        && c.num_waiting == 0
-                        && c.num_ack_pending == 0
-                        && !c.push_bound,
+                    owned(&c, unit, &suffix, &filter) && c.num_waiting == 0 && !c.push_bound,
                     "active or foreign removed-host reader"
                 );
-                addressed.push((c, unit, filter, suffix));
-                break;
+                ensure!(
+                    settled || (c.num_ack_pending == 0 && c.num_redelivered == 0),
+                    "unsettled deliveries on {}, drain before revocation or reconcile effects before recover-removal",
+                    c.name
+                );
+                addressed.push((c, unit));
+                continue 'reader;
             }
         }
+        let overlaps = if c.config.filter_subjects.is_empty() {
+            covers_host(&c.config.filter_subject, host)
+        } else {
+            c.config
+                .filter_subjects
+                .iter()
+                .any(|f| covers_host(f, host))
+        };
+        if overlaps {
+            ensure!(
+                c.num_waiting == 0
+                    && c.num_ack_pending == 0
+                    && c.num_redelivered == 0
+                    && !c.push_bound,
+                "drain overlapping reader {} before removing {host}",
+                c.name
+            );
+        }
     }
+    Ok(addressed)
+}
+
+// Only an explicit recovery of a verified, already revoked issuance can
+// attest that outstanding deliveries have been reconciled externally.
+pub async fn forget(req: &Stream, host: &str, settled: bool) -> Result<u64> {
+    let addressed = removal_readers(req, host, settled).await?;
     // Both direct asks and pass-ons, never the unaddressed original.
     let filter = format!("_req.*.{host}.>");
     let response = req.purge().filter(&filter).await?;
@@ -233,13 +288,20 @@ pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
                 .is_none(),
         "host still has addressed requests"
     );
-    for (old, unit, filter, suffix) in addressed {
+    for (old, unit) in addressed {
         let current = readers(req).await?;
         let Some(c) = current.iter().find(|c| c.name == old.name) else {
             continue;
         };
         ensure!(
-            c.created == old.created && owned(c, unit, &suffix, &filter) && drained(c),
+            c.created == old.created
+                && owned(
+                    c,
+                    unit,
+                    &format!("~{host}"),
+                    &format!("_req.{unit}.{host}.>")
+                )
+                && drained(c),
             "removed-host reader changed or not drained"
         );
         ensure!(
@@ -258,14 +320,23 @@ mod tests {
     use std::sync::Arc;
 
     #[tokio::test]
-    async fn service_health_keeps_failed_checks() -> Result<()> {
+    async fn singleton_health_keeps_builder_results_with_absent_or_unready_tester() -> Result<()> {
         let layout = crate::hub::contracts()?;
         let hub = LaidOut::start(&layout, &["operator", "builder"]).await;
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let builder = hub.connect("builder", Arc::new(UtcClock)).await?;
         let mut stream = builder.requests("builder").await?;
-        let reply = async {
-            let d = stream.try_next().await?.context("missing delivery")?;
+        let req = hub.admin().get_stream(REQUESTS).await?;
+        let hosts = ["one".into()];
+        let mut settings = crate::client::Settings::default();
+        for unit in WORKERS {
+            settings.program.insert(unit.into(), String::new());
+            let doctor = crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings);
+            tokio::pin!(doctor);
+            let d = tokio::select! {
+                out=&mut doctor => anyhow::bail!("skipped staged builder: {:?}",out?),
+                d=stream.try_next()=>d?.context("missing delivery")?,
+            };
             let m = d.message.as_ref().unwrap();
             assert_eq!(m.env.kind, "req.builder.health");
             let value: serde_json::Value = serde_json::from_str(include_str!(
@@ -278,15 +349,23 @@ mod tests {
                 )
                 .await?;
             d.ack().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let (checks, ()) =
-            tokio::try_join!(crate::doctor::service(&operator, "builder", None), reply)?;
-        assert!(
-            checks
-                .iter()
-                .any(|c| c.name == "builder forge" && c.level == hgl_ai_kit::Level::Fail)
-        );
+            let checks = doctor.await?;
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.name == "builder forge" && c.level == hgl_ai_kit::Level::Fail)
+            );
+            assert_eq!(
+                checks.iter().any(|c| c.name.contains("tester")),
+                unit == "tester"
+            );
+            assert_eq!(
+                checks
+                    .iter()
+                    .any(|c| c.name == "tester" && c.detail.contains("health skipped")),
+                unit == "tester"
+            );
+        }
         Ok(())
     }
 
@@ -339,8 +418,9 @@ mod tests {
                 .context("unexpected overlap")?;
             assert!(err.to_string().contains("10100"), "{err:?}");
         }
-        let report = diagnose(&req, &hosts, true).await?;
+        let rows = readers(&req).await?;
         for unit in WORKERS {
+            let report = diagnose(&rows, unit, &hosts, true)?;
             assert!(
                 report
                     .iter()
@@ -396,7 +476,7 @@ mod tests {
         let mut foreign = singleton(unit, true);
         foreign.durable_name = Some("unknown".into());
         req.create_consumer(foreign).await?;
-        assert!(diagnose(&req, &hosts, true).await.is_err());
+        assert!(diagnose(&readers(&req).await?, unit, &hosts, true).is_err());
         assert!(retire(&req).await.is_err());
         req.delete_consumer("unknown").await?;
         retire(&req).await?;
@@ -429,13 +509,15 @@ mod tests {
                     .await?;
             }
         }
-        assert_eq!(readers(&req).await?.len(), 6);
-        assert!(
-            diagnose(&req, &hosts, true)
-                .await?
-                .iter()
-                .all(|c| c.level == hgl_ai_kit::Level::Ok)
-        );
+        let rows = readers(&req).await?;
+        assert_eq!(rows.len(), 6);
+        for unit in WORKERS {
+            assert!(
+                diagnose(&rows, unit, &hosts, true)?
+                    .iter()
+                    .all(|c| c.level == hgl_ai_kit::Level::Ok)
+            );
+        }
         assert_eq!(kv.get("keep").await?, Some("work".into()));
         Ok(())
     }
@@ -459,10 +541,31 @@ mod tests {
         ] {
             js.publish(subject, "work".into()).await?.await?;
         }
-        assert!(forget(&req, "*").await.is_err());
-        assert_eq!(forget(&req, "one").await?, 2);
-        assert_eq!(forget(&req, "one").await?, 0);
-        assert!(readers(&req).await?.is_empty());
+        let wildcard = req.create_consumer(singleton("tester", true)).await?;
+        let message = wildcard
+            .fetch()
+            .max_messages(1)
+            .messages()
+            .await?
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(check_removal(&req, "one").await.is_err());
+        assert!(forget(&req, "one", true).await.is_err());
+        message
+            .double_ack()
+            .await
+            .map_err(|_| anyhow::anyhow!("ack"))?;
+        js.publish("_req.tester.one-two.ask.run", "other".into())
+            .await?
+            .await?;
+        assert!(forget(&req, "*", false).await.is_err());
+        assert_eq!(forget(&req, "one", false).await?, 2);
+        assert_eq!(forget(&req, "one", false).await?, 0);
+        let remaining = readers(&req).await?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "req_tester~");
         assert_eq!(
             js.get_stream(REQUESTS).await?.cached_info().state.messages,
             2

@@ -158,22 +158,36 @@ pub(crate) async fn service_checks(
     hosts: &[String],
     s: &Settings,
 ) -> Result<Vec<Check>> {
-    let workers = requests::WORKERS.iter().any(|u| s.program.contains_key(*u));
     let switching = plan::per_host_workers(layout);
-    let mut checks = if workers || switching {
-        requests::diagnose(req, hosts, switching)
-            .await
-            .unwrap_or_else(|_| {
-                vec![Check::fail(
-                    "REQ",
-                    "unexpected readers",
-                    "inspect consumer ownership and filters",
-                )]
-            })
-    } else {
+    let mut checks = vec![];
+    let mut blocked = vec![];
+    let workers = requests::WORKERS
+        .into_iter()
+        .filter(|worker| switching || s.program.contains_key(*worker))
+        .collect::<Vec<_>>();
+    let rows = if workers.is_empty() {
         vec![]
+    } else {
+        requests::readers(req).await?
     };
-    let blocked = hgl_ai_kit::way::any_fail(&checks);
+    for worker in workers {
+        let result = requests::diagnose(&rows, worker, hosts, switching).unwrap_or_else(|_| {
+            vec![Check::fail(
+                format!("{worker} REQ"),
+                "unexpected readers",
+                "inspect consumer ownership and filters",
+            )]
+        });
+        if hgl_ai_kit::way::any_fail(&result) {
+            blocked.push(worker);
+        }
+        checks.extend(result);
+    }
+    // During cutover neither worker may receive new asks until the whole
+    // reader set is ready. Independent singleton services can start in order.
+    if switching && !blocked.is_empty() {
+        blocked = requests::WORKERS.to_vec();
+    }
     checks.push(Check::warn(
         "hub reads",
         "shared reads remain broad (#2479)",
@@ -184,7 +198,7 @@ pub(crate) async fn service_checks(
         .iter()
         .filter(|u| u.identity.is_some() && s.program.contains_key(&u.unit))
     {
-        if blocked && requests::WORKERS.contains(&u.unit.as_str()) {
+        if blocked.contains(&u.unit.as_str()) {
             checks.push(Check::fail(
                 &u.unit,
                 "health skipped during reader reconciliation",

@@ -12,7 +12,7 @@ use hgl_ai_kit::{
     testing::player::UnitToml,
 };
 #[cfg(all(test, feature = "integration"))]
-pub(crate) use launch::fixtures::stage_workers;
+pub(crate) use launch::fixtures::{install_workers, stage_workers};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

@@ -175,6 +175,54 @@ fn bootstrap_settings(text: &str, bridge: &str) -> Result<bool> {
         .all(|(k, v)| actual.get("bridge").and_then(|b| b.get(k)) == Some(v)))
 }
 
+// A worker launcher's service file is pinned by stage. Changing the
+// grants cannot migrate those pins. Refuse even an interrupted stage
+// with an incompatible file, before writing a candidate or retiring REQ.
+fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()> {
+    let base = paths.root.parent().unwrap();
+    let services = base.join("services");
+    let has_services = present(&services)?;
+    if has_services {
+        paths.managed.dir(&services)?;
+    }
+    for unit in crate::requests::WORKERS {
+        let file = services.join(format!("{unit}.toml"));
+        if !has_services || !present(&file)? {
+            ensure!(
+                !present(&base.join("bin").join(unit))?,
+                "missing {unit} service settings"
+            );
+            continue;
+        }
+        let text = paths
+            .managed
+            .read(&file)?
+            .context("worker settings disappeared")?;
+        let worker = layout
+            .units
+            .iter()
+            .find(|u| u.unit == unit)
+            .context("worker contract")?;
+        let principal = if worker.per_host {
+            format!("{unit}.{host}")
+        } else {
+            unit.to_owned()
+        };
+        let credential = paths.root.join(format!("credentials/{principal}.cred"));
+        let config: toml::Table =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid worker settings"))?;
+        ensure!(
+            config
+                .get("hub")
+                .and_then(|hub| hub.get("credential"))
+                .and_then(|v| v.as_str())
+                == credential.to_str(),
+            "staged {unit} credential incompatible with requested grants, migrate worker pins before changing scope"
+        );
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Retirement {
@@ -528,6 +576,7 @@ impl Plan {
             );
             files.push((settings, bridge));
         }
+        check_worker_layout(paths, layout, &p.host)?;
         let wants = paths.units.join("default.target.wants");
         if present(&wants)? {
             managed.destination(&wants)?;
@@ -663,6 +712,16 @@ pub trait Manager {
     fn health(&self, paths: &Paths) -> Result<()>;
 }
 
+async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Result<()> {
+    if !plan.retiring.is_empty() {
+        let req = js.get_stream("REQ").await?;
+        for intent in &plan.retiring {
+            crate::requests::check_removal(&req, &intent.host).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     let layout = hub::contracts()?;
     let paths = Paths::open(p)?;
@@ -679,9 +738,16 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         if !plan.initializing {
             hub::provision(&js, &layout, false).await?;
         }
+        if running != name {
+            check_removals(&plan, &js).await?;
+        }
         let usage = js.query_account().await?;
         (Some(running), usage.memory, usage.storage)
     } else {
+        ensure!(
+            plan.retiring.is_empty() || !plan.config_changed,
+            "start the existing hub to check deliveries before removing a host"
+        );
         (None, 0, 0)
     };
     let current = before.as_ref() == Some(&name);
@@ -717,7 +783,8 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
             host.control(&["enable", SERVICE])?;
             if !current {
                 if let Some(before) = &before {
-                    let (running, _) = plan.keys.admin(&host.url()).await?;
+                    let (running, js) = plan.keys.admin(&host.url()).await?;
+                    check_removals(&plan, &js).await?;
                     ensure!(&running == before, "running generation changed");
                 }
                 ensure!(
@@ -727,15 +794,23 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
                 host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
             }
         }
-        Mode::Verify | Mode::Switch => ensure!(
-            plan.dirs.is_empty()
-                && plan.files.is_empty()
-                && !plan.config_changed
-                && current
-                && !plan.initializing
-                && plan.retiring.is_empty(),
-            "service drift"
-        ),
+        // Recovery can only finish cleanup on a matching running
+        // generation. It cannot write a new configuration or revoke access.
+        Mode::Verify | Mode::Switch | Mode::RecoverRemoval => {
+            ensure!(
+                plan.dirs.is_empty()
+                    && plan.files.is_empty()
+                    && !plan.config_changed
+                    && current
+                    && !plan.initializing,
+                "service drift"
+            );
+            if mode == Mode::RecoverRemoval {
+                ensure!(!plan.retiring.is_empty(), "no matching pending removal");
+            } else {
+                ensure!(plan.retiring.is_empty(), "pending host removal");
+            }
+        }
     }
     ensure!(
         host.control(&["is-enabled", SERVICE])? == "enabled"
@@ -755,7 +830,10 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         .read(&journal)?
         .context("lost generation record")?;
     if recorded != name {
-        ensure!(mode == Mode::Apply, "pending activation");
+        ensure!(
+            matches!(mode, Mode::Apply | Mode::RecoverRemoval),
+            "pending activation"
+        );
         let expected = if plan.config_changed {
             plan.intent(before.as_deref())?
         } else {
@@ -775,7 +853,7 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     }
     plan.keys.access(&host.url(), &layout).await?;
     let req = js.get_stream("REQ").await?;
-    if mode == Mode::Apply {
+    if matches!(mode, Mode::Apply | Mode::RecoverRemoval) {
         for intent in &plan.retiring {
             let removed = &intent.host;
             let record = paths.root.join(format!("retiring-{removed}"));
@@ -786,7 +864,7 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
             intent.validate(&paths, None)?;
             // Revoke first, including any running generation. Keep the key
             // until the purge succeeds so interruption can be retried.
-            let n = crate::requests::forget(&req, removed).await?;
+            let n = crate::requests::forget(&req, removed, mode == Mode::RecoverRemoval).await?;
             report!("removed {n} addressed requests for {removed}");
             for (id, key) in &intent.keys {
                 if let Some(found) = intent.read_key(&paths, id)? {

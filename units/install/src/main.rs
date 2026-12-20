@@ -132,15 +132,41 @@ enum Mode {
     Apply,
     Verify,
     Switch,
+    RecoverRemoval,
 }
 
 use std::process::ExitCode;
 
 fn offline(e: &anyhow::Error) -> bool {
-    matches!(
-        e.downcast_ref::<hgl_ai_kit::HubError>(),
-        Some(hgl_ai_kit::HubError::Unreachable { .. })
-    )
+    use async_nats::jetstream::context::{
+        AccountError, AccountErrorKind, RequestError, RequestErrorKind,
+    };
+    // JetStream can wrap a core request failure or replace a timeout
+    // with its own source-less account error. Server rejections stay failures.
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<hgl_ai_kit::HubError>(),
+            Some(hgl_ai_kit::HubError::Unreachable { .. })
+        ) || cause.downcast_ref::<AccountError>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                AccountErrorKind::TimedOut | AccountErrorKind::JetStreamUnavailable
+            )
+        }) || cause.downcast_ref::<RequestError>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                RequestErrorKind::TimedOut | RequestErrorKind::NoResponders
+            )
+        }) || cause.is::<async_nats::RequestError>()
+    })
+}
+
+fn error_exit(e: &anyhow::Error) -> ExitCode {
+    if offline(e) {
+        ExitCode::from(10)
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -160,11 +186,7 @@ async fn main() -> ExitCode {
             } else {
                 eprintln!("Error: {e}");
             }
-            if offline(&e) {
-                ExitCode::from(10)
-            } else {
-                ExitCode::FAILURE
-            }
+            error_exit(&e)
         }
     }
 }
@@ -209,6 +231,12 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "apply"] => Mode::Apply,
         ["install", "verify"] => Mode::Verify,
         ["install", "switch", "--quiesced", "--effects-settled"] => Mode::Switch,
+        [
+            "install",
+            "recover-removal",
+            "--quiesced",
+            "--effects-settled",
+        ] => Mode::RecoverRemoval,
         ["install", "stage"] => return client::Host::open()?.stage(input()?),
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
         [
@@ -237,7 +265,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall switch --quiesced --effects-settled < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]"
             );
             return Ok(());
         }
