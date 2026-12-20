@@ -1845,13 +1845,85 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     async fn ready_refuses_a_branch_with_no_pushed_head() {
         let f = fixture();
+        let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
+        f.git
+            .run(&f.seed, ["checkout", "--quiet", "-b", "q1-unpushed"])
+            .unwrap();
+        let local = commit(&f.git, &f.seed, "work.txt", "local\n", "local");
+        let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
+        assert!(
+            err.contains("has no pushed head")
+                && err.contains("q1-unpushed")
+                && err.contains(&local),
+            "{err}"
+        );
+        // A detached checkout is checked against the registered branch.
         let task = task_file(false, "q1-other", None, &f.head);
+        f.git
+            .run(&f.seed, ["checkout", "--quiet", "--detach", &f.head])
+            .unwrap();
         let ctx = context(&f, Some(task));
         let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
         assert!(
-            err.contains("has no pushed head") && err.contains(&f.head),
+            err.contains("has no pushed head") && err.contains("q1-other"),
             "{err}"
         );
+    }
+
+    /// hgl-ai#2598: one task tree, two PR branches. A Ready is checked against the
+    /// branch the tree is on, not the registered one, and stale or unpushed heads on
+    /// either branch are still refused.
+    #[tokio::test]
+    #[cfg(feature = "integration-tests")]
+    async fn ready_checks_the_checked_out_branch_of_a_second_pr() {
+        let f = fixture();
+        let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
+        f.git
+            .run(&f.seed, ["checkout", "--quiet", "-b", "q1-second"])
+            .unwrap();
+        let second = commit(&f.git, &f.seed, "second.txt", "second\n", "second");
+        // Unpushed: refused against the second branch, naming it.
+        let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
+        assert!(
+            err.contains("branch q1-second has no pushed head") && err.contains(&second),
+            "{err}"
+        );
+        f.git
+            .run(&f.seed, ["push", "--quiet", "origin", "q1-second"])
+            .unwrap();
+        let sent = ctx.send(&f.bus, ready_draft()).await.unwrap();
+        assert_eq!(sent.note.head, Some(second.clone()));
+        // Stale: origin moves the second branch ahead of the tree.
+        let other = f._tmp.path().join("other");
+        f.git
+            .run(
+                f._tmp.path(),
+                [
+                    "clone".into(),
+                    "--quiet".into(),
+                    f.bare.as_os_str().to_owned(),
+                    other.as_os_str().to_owned(),
+                ],
+            )
+            .unwrap();
+        f.git
+            .run(&other, ["checkout", "--quiet", "q1-second"])
+            .unwrap();
+        let pushed = commit(&f.git, &other, "second.txt", "theirs\n", "theirs");
+        f.git
+            .run(&other, ["push", "--quiet", "origin", "q1-second"])
+            .unwrap();
+        let err = ctx.send(&f.bus, ready_draft()).await.unwrap_err();
+        assert!(
+            err.contains("q1-second") && err.contains(&second) && err.contains(&pushed),
+            "{err}"
+        );
+        // Back on the registered branch, its own head is still accepted.
+        f.git
+            .run(&f.seed, ["checkout", "--quiet", &f.branch])
+            .unwrap();
+        let sent = ctx.send(&f.bus, ready_draft()).await.unwrap();
+        assert_eq!(sent.note.head, Some(f.head.clone()));
     }
 
     struct OwnedHandler {

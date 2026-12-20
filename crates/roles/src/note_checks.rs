@@ -64,8 +64,34 @@ impl TurnContext {
 
     /// A Ready is only sent from a clean tree at the branch's pushed head (hgl-ai#475):
     /// the bridge names both commits when they differ.
+    ///
+    /// The head is checked against the branch the tree is on: a task with several open
+    /// PRs switches branches in its one tree, and the registered branch stays the first
+    /// one until a turn boundary adopts another (hgl-ai#2598). A detached checkout keeps
+    /// the registered branch.
     pub(crate) async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
-        require_pushed(task.branch.as_deref(), head, |args| self.git_run(args)).await
+        let branch = self.ready_branch(task).await;
+        require_pushed(branch.as_deref(), head, |args| self.git_run(args)).await
+    }
+
+    /// The remote branch a Ready's head is checked against: the checked-out branch when it
+    /// is a valid branch other than the task's own local one, else the registered branch.
+    async fn ready_branch(&self, task: &TaskFile) -> Option<String> {
+        let checked_out = self
+            .git_run(vec![
+                "symbolic-ref".into(),
+                "--quiet".into(),
+                "--short".into(),
+                "HEAD".into(),
+            ])
+            .await
+            .ok()
+            .map(|out| out.trim().to_string())
+            .filter(|name| !name.is_empty() && hgl_ai_proto::check_branch(name).is_ok());
+        match checked_out {
+            Some(name) if task.local() != Some(name.as_str()) => Some(name),
+            _ => task.branch.clone(),
+        }
     }
 
     async fn git_run(&self, args: Vec<String>) -> Result<String, String> {
