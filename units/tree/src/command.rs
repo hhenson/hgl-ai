@@ -126,6 +126,7 @@ impl Trees {
         let _held = self.inspect_lock(&place.root)?;
         let freed = place.check_user(Some(&user))?;
         if freed {
+            place.remember_head(self);
             let name = place.dir.join("user.json");
             std::fs::remove_file(&name).map_err(|e| TreeError::io(&name, e))?;
         }

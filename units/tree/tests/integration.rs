@@ -104,6 +104,19 @@ impl Fixture {
     fn free(&self, key: &str, user: Value) -> Value {
         self.ok(&["free"], json!({"key":key,"user":user}))["freed"].clone()
     }
+    fn topic(&self) -> PathBuf {
+        let mut req = make();
+        req["create"]["branch"] = "topic".into();
+        dir(&self.ok(&["make"], req))
+    }
+    fn delete_topic(&self) {
+        self.git
+            .run(&self.seed, ["push", "origin", "--delete", "topic"])
+            .unwrap();
+    }
+    fn disconnect(&self) {
+        fs::rename(self.root.join("demo.git"), self.root.join("offline")).unwrap();
+    }
     fn merge(&self) -> Value {
         json!({"head":self.head,"base":self.base})
     }
@@ -542,6 +555,181 @@ fn replay_requires_a_build_id_two_pushed_commits_and_a_base_on_main() {
         f.free(&format!("{KEY}={purpose}"), turn(purpose));
     }
     assert_eq!(f.head(&worker), private);
+}
+
+#[test]
+fn debug_probe_deleted_after_free_does_not_hold_the_place() {
+    let f = Fixture::new();
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.base)));
+    let src = debug.join("src");
+    commit(&f.git, &src, "probe", "debug", "probe");
+    f.git
+        .run(&src, ["push", "origin", "HEAD:refs/heads/probe"])
+        .unwrap();
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    f.git
+        .run(&f.seed, ["push", "origin", "--delete", "probe"])
+        .unwrap();
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
+    assert!(!debug.exists());
+}
+
+#[test]
+fn closed_task_can_retire_after_branch_deletion() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["marked"], true);
+    assert!(!worker.exists());
+}
+
+#[test]
+fn gate_merge_and_replays_can_retire_after_branch_deletion() {
+    let f = Fixture::new();
+    let mut req = make();
+    req["user"] = build();
+    req["merge"] = f.merge();
+    let primary = dir(&f.ok(&["make"], req));
+    let parents = f
+        .git
+        .run(&primary.join("src"), ["show", "-s", "--format=%P", "HEAD"])
+        .unwrap();
+    assert_eq!(parents.trim(), format!("{} {}", f.base, f.head));
+    f.free(KEY, build());
+    for purpose in ["test", "debug"] {
+        let replay = json!({"purpose":purpose,"task":task(),"user":turn(purpose),
+            "merge":f.merge(),"from_build":ID});
+        f.ok(&["copy"], replay);
+        f.free(&format!("{KEY}={purpose}"), turn(purpose));
+    }
+    f.delete_topic();
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["salvage"], Value::Null);
+    assert!(!primary.parent().unwrap().exists());
+}
+
+#[test]
+fn unchanged_build_keeps_the_previous_proof_offline() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.ok(&["make"], json!({"task":task(),"at":f.head,"user":build()}));
+    f.disconnect();
+    assert_eq!(f.free(KEY, build()), true);
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["marked"], true);
+}
+
+#[test]
+fn private_commit_blocks_removal_before_and_after_branch_deletion() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    let private = commit(&f.git, &worker.join("src"), "draft", "keep", "private");
+    f.free(KEY, turn("impl"));
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    f.delete_topic();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    assert_eq!(f.head(&worker), private);
+}
+
+#[test]
+fn edit_after_free_blocks_removal_even_at_the_kept_head() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    let draft = worker.join("src/draft");
+    fs::write(&draft, "keep").unwrap();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    assert_eq!(fs::read_to_string(draft).unwrap(), "keep");
+}
+
+#[test]
+fn offline_free_releases_the_user_without_proving_a_head() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.disconnect();
+    assert_eq!(f.free(KEY, turn("impl")), true);
+    assert_eq!(f.free(KEY, turn("impl")), false);
+    f.err(&["remove", KEY], Value::Null, "not-clean");
+    fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
+    f.delete_topic();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    assert_eq!(f.head(&worker), f.head);
+}
+
+#[test]
+fn offline_free_at_a_different_commit_forgets_the_old_proof() {
+    let f = Fixture::new();
+    let test = dir(&f.ok(&["copy"], copy("test", &f.head)));
+    let key = format!("{KEY}=test");
+    f.free(&key, turn("test"));
+    f.ok(&["copy"], copy("test", &f.base));
+    f.delete_topic();
+    f.disconnect();
+    assert_eq!(f.free(&key, turn("test")), true);
+    f.git
+        .run(&test.join("src"), ["checkout", "--detach", &f.head])
+        .unwrap();
+    fs::rename(f.root.join("offline"), f.root.join("demo.git")).unwrap();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+}
+
+#[test]
+fn dirty_free_invalidates_the_previous_proof() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    f.topic();
+    let draft = worker.join("src/draft");
+    fs::write(&draft, "draft").unwrap();
+    f.free(KEY, turn("impl"));
+    fs::remove_file(draft).unwrap();
+    f.delete_topic();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+}
+
+#[test]
+fn detached_free_invalidates_proof_when_the_local_branch_advanced_privately() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    let proof = worker.join("pushed-head.json");
+    f.free(KEY, turn("impl"));
+    assert!(proof.is_file());
+    f.topic();
+    let src = worker.join("src");
+    commit(&f.git, &src, "draft", "keep", "private");
+    f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
+    f.free(KEY, turn("impl"));
+    assert!(!proof.exists());
+    f.delete_topic();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+}
+
+#[test]
+fn kept_detached_head_does_not_cover_a_private_local_branch() {
+    let f = Fixture::new();
+    let worker = f.topic();
+    f.free(KEY, turn("impl"));
+    let src = worker.join("src");
+    commit(&f.git, &src, "draft", "keep", "private");
+    f.git.run(&src, ["checkout", "--detach", &f.head]).unwrap();
+    f.delete_topic();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+}
+
+#[test]
+fn salvage_bundles_a_kept_head_after_branch_deletion() {
+    let f = Fixture::new();
+    f.topic();
+    f.free(KEY, turn("impl"));
+    f.delete_topic();
+    let removed = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let bundle = Path::new(removed["salvage"].as_str().unwrap()).with_extension("bundle");
+    let heads = f
+        .git
+        .run(&f.seed, ["bundle", "list-heads", bundle.to_str().unwrap()])
+        .unwrap();
+    assert!(heads.contains(&f.head));
 }
 
 #[test]
