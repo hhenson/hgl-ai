@@ -27,6 +27,10 @@ struct Snapshot {
     /// Manual gates must not borrow a projection from before an order edit.
     order_revision: u64,
     train_revision: u64,
+    /// Whether the coordinator read the train. Manual gates follow this, not
+    /// their own config, so a caller with a different `train` flag cannot
+    /// disagree with the projection (hgl-ai#2463).
+    train: bool,
     recipe: u64,
     targets: Vec<Target>,
     /// The buildable prefix, excluding path skips. A landing can change
@@ -259,6 +263,8 @@ impl Coordinator {
                 record.coordinator && (!record.targets.is_empty() || !record.running.is_empty());
             if !drift
                 && old.matches_order(&preference)
+                // A flipped train flag needs one save even with revision 0 on both sides.
+                && old.train == s.train_allowed(repo)
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
@@ -383,6 +389,7 @@ impl Replacement<'_> {
             main,
             order_revision: round.preference.revision,
             train_revision: round.preference.train_revision,
+            train: round.s.train_allowed(repo),
             recipe: self.recipe,
             names: self.names.clone(),
             skip_paths: round

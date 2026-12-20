@@ -2546,6 +2546,135 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
 }
 
 #[tokio::test]
+async fn manual_gate_follows_the_coordinators_train_flag_not_the_callers() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    assert!(!t.s.train_allowed("demo"));
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    // The coordinator runs without the train and saves its projection.
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["train_revision"], 0);
+    // The train's own state has a revision, which a caller reading it would
+    // compare against the snapshot's 0 (hgl-ai#2463).
+    bus.state_put("train.demo", r#"{"cars":[],"left":[]}"#)
+        .await
+        .unwrap();
+    let caller = {
+        let mut fx = t.queue_forge(false);
+        fx.s.gates.get_mut("demo").unwrap().train = true;
+        fx
+    };
+    assert!(caller.s.train_allowed("demo"));
+    let read = crate::gate::order::Preference::for_gate(bus, "demo", true)
+        .await
+        .unwrap();
+    assert_ne!(read.train_revision, 0);
+    let report = t.poll(&mut Queue::default(), &caller, "7 8").await.unwrap();
+    assert!(!report.awaiting_refill, "{report:?}");
+    assert!(
+        report
+            .messages
+            .iter()
+            .all(|m| !m.contains("Landing order changed")),
+        "{:?}",
+        report.messages
+    );
+    assert_eq!(report.stopped, None);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn an_idle_queue_saves_once_when_the_coordinators_train_flag_changes() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coordinator = Coordinator::default();
+    let plain = t.queue_forge(false);
+    let mut trained = t.queue_forge(false);
+    trained.s.gates.get_mut("demo").unwrap().train = true;
+    // Nothing is clean: the queue is idle and no snapshot exists yet.
+    t.look(&mut coordinator, &plain).await.unwrap();
+    assert!(bus.state_get("coord.ahead.demo").await.unwrap().is_none());
+    // Each flip below leaves the train revision at 0 on both sides, so only
+    // the flag can force the save.
+    t.look(&mut coordinator, &trained).await.unwrap();
+    assert_eq!(t.snapshot().await["train"], true);
+    assert_eq!(t.snapshot().await["train_revision"], 0);
+    t.look(&mut coordinator, &plain).await.unwrap();
+    assert_eq!(t.snapshot().await["train"], false);
+    t.look(&mut coordinator, &trained).await.unwrap();
+    assert_eq!(t.snapshot().await["train"], true);
+    // Now the train has state: the snapshot moves to its revision.
+    bus.state_put("train.demo", r#"{"cars":[],"left":[]}"#)
+        .await
+        .unwrap();
+    t.look(&mut coordinator, &trained).await.unwrap();
+    let current = t.snapshot().await;
+    assert_eq!(current["train"], true);
+    assert_ne!(current["train_revision"], 0);
+    // An older snapshot (no `train` field) at that same revision: only the
+    // flag differs, and the queue is idle.
+    let mut older = current.clone();
+    older.as_object_mut().unwrap().remove("train");
+    bus.state_put("coord.ahead.demo", &older.to_string())
+        .await
+        .unwrap();
+    t.look(&mut coordinator, &trained).await.unwrap();
+    assert_eq!(t.snapshot().await, current);
+    // A caller that does not read the train still proceeds.
+    let report = t.poll(&mut Queue::default(), &plain, "7").await.unwrap();
+    assert!(
+        report
+            .messages
+            .iter()
+            .all(|m| !m.contains("Landing order changed")),
+        "{:?}",
+        report.messages
+    );
+    assert!(!report.awaiting_refill, "{report:?}");
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn an_order_that_shrinks_to_empty_waits_naming_revisions_until_the_coordinator_saves() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    bus.state_put("train.order.demo", "8").await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let saved = t.snapshot().await["order_revision"].as_u64().unwrap();
+    // The prune empties the order (hgl-ai#2463).
+    let live = bus.state_put("train.order.demo", " ").await.unwrap();
+    let stale = t.ask("7 8").await;
+    assert!(stale.awaiting_refill, "{stale:?}");
+    let message = stale.messages.join("\n");
+    assert!(
+        message.contains(&format!("order revision {live} saved {saved}")),
+        "{message}"
+    );
+    assert!(message.contains("train revision 0 saved 0"), "{message}");
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let fresh = t.ask("7 8").await;
+    assert!(!fresh.awaiting_refill, "{fresh:?}");
+    assert!(
+        fresh
+            .messages
+            .iter()
+            .all(|m| !m.contains("Landing order changed")),
+        "{:?}",
+        fresh.messages
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_clean_reply_after_interrupted_eviction_still_needs_a_pass() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
