@@ -160,6 +160,23 @@ async fn setup() -> (Player, UnitToml, Ctx, Message) {
 }
 
 #[tokio::test]
+async fn issue_opened_checks_the_optional_title_in_utf8_bytes() {
+    let (p, _, ctx, mut m) = setup().await;
+    let d = dispatch();
+    m.body = json!({"kind":"issue-opened","number":m.body["number"]});
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+
+    let limit = "é".repeat(512);
+    m.body["title"] = json!(limit);
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    for title in [json!(format!("{limit}x")), json!(""), Value::Null] {
+        m.body["title"] = title;
+        assert!(matches!(d.handle(&ctx, &m).await, Handled::Refused(_)));
+    }
+    assert!(p.hub.sent_calls().is_empty());
+}
+
+#[tokio::test]
 async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
     for (point, after) in [
         ("evt.coordinator.decision", 0),

@@ -193,7 +193,17 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     ))
                 }
                 Some("issue-closed") if timestamp(&b["closed_at"]) => Ok(Fact::Closed(t)),
-                Some("issue-opened") => Ok(Fact::Other),
+                Some("issue-opened") => {
+                    if let Some(title) = b.get("title") {
+                        ensure!(
+                            title
+                                .as_str()
+                                .is_some_and(|s| (1..=1024).contains(&s.len())),
+                            "invalid issue title"
+                        );
+                    }
+                    Ok(Fact::Other)
+                }
                 Some("issue-edited")
                     if timestamp(&b["revision"]["updated_at"])
                         && b["revision"]["fingerprint"].as_str().is_some_and(|s| {
