@@ -207,6 +207,40 @@ fn hard_time_limit_stops_a_term_resistant_tree() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn leader_exit_sends_term_through_a_detached_session() {
+    // The leader exits only after the detached shell's child has its trap
+    // installed. Keep stdin open so the child cannot finish by reading EOF.
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "1G",
+        "--",
+        "sh",
+        "-ec",
+        r#"mkfifo ready
+        exec 3<&0
+        setsid sh -c 'sh -c "$1" <&3 & wait' sh "$1" &
+        read -r event <ready"#,
+        "sh",
+        r#"trap 'echo received; exit 0' TERM
+        echo ready >ready
+        read -r event"#,
+    ];
+    let mut child = cap(&args)
+        .current_dir(dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _input = child.stdin.take().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(check(&args, &out)["exit"], 0);
+    assert_eq!(out.stdout, b"received\n");
+}
+
+#[test]
 fn resident_helper() {
     if std::env::var_os("CAP_RESIDENT_HELPER").is_some() {
         let v = vec![42u8; 32 << 20];
@@ -320,6 +354,7 @@ fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
     for name in [
         "task",
         "task-test",
+        ".config/hgl-ai",
         "login/sessions/mine",
         "login/sessions/other",
     ] {
@@ -327,6 +362,7 @@ fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
     }
     for name in [
         "binding.json",
+        ".config/hgl-ai/host.toml",
         "task/source",
         "login/.credentials.json",
         "login/sessions/other/private",
@@ -343,7 +379,7 @@ fn seat_reads_the_binding_and_review_checkout_without_writing_them() {
         &seat,
         r#"#!/bin/sh
 set -e
-cat binding.json task/source login/sessions/mine/.credentials.json
+cat binding.json task/source login/sessions/mine/.credentials.json "${HGL_AI_HOST_FILE:-$HOME/.config/hgl-ai/host.toml}"
 if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
 if (echo forbidden > binding.json) 2>/dev/null; then exit 12; fi
 if cat login/sessions/other/private 2>/dev/null; then exit 13; fi
@@ -352,7 +388,7 @@ if (echo forbidden > login/.credentials.json) 2>/dev/null; then exit 14; fi
     )
     .unwrap();
     std::fs::set_permissions(&seat, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let args = [
+    let base = [
         "1G",
         "--profile",
         "reviewer",
@@ -363,19 +399,22 @@ if (echo forbidden > login/.credentials.json) 2>/dev/null; then exit 14; fi
         "--",
         "./seat-example",
         "run",
-        "--binding",
-        "binding.json",
-        "--cwd",
-        "task",
     ];
-    let out = cap(&args)
-        .current_dir(&root)
-        .env("HOME", &root)
-        .env("HGL_AI_HOST_FILE", root.join("absent"))
-        .output()
-        .unwrap();
-    if checked_sandbox_run(&args, &out) {
-        assert_eq!(out.stdout, b"fixturefixturefixture");
+    for flags in [
+        &["--binding", "binding.json", "--cwd", "task"][..],
+        &["--binding=binding.json", "--cwd=task"],
+    ] {
+        let args = [base.as_slice(), flags].concat();
+        let out = cap(&args)
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env_remove("HGL_AI_HOST_FILE")
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        if checked_sandbox_run(&args, &out) {
+            assert_eq!(out.stdout, b"fixturefixturefixturefixture");
+        }
     }
 }
 

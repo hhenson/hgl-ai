@@ -74,7 +74,7 @@ impl Rules {
                 }
             }
         }
-        for path in &opts.read {
+        for path in opts.read.iter().chain(&opts.host) {
             rules.grant(path, READ)?;
         }
         for path in &opts.writable {

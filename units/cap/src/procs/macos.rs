@@ -447,9 +447,11 @@ mod tests {
     }
 
     #[cfg(feature = "integration")]
-    fn child_with_missing_marker() -> (tempfile::TempDir, crate::CapChild) {
+    fn child_with_missing_marker(
+        cmd: &std::process::Command,
+    ) -> (tempfile::TempDir, crate::CapChild) {
         use crate::{CapCommand, CapSpec};
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -459,23 +461,59 @@ mod tests {
         std::fs::write(&control, []).unwrap();
         let tree = StepTree::new(&marker, &control).unwrap();
         std::fs::remove_file(&marker).unwrap();
-        let mut child = CapCommand::new(
-            CapSpec::new(1 << 30).with_address_limit(false),
-            &Command::new("cat"),
-        )
-        .container_session()
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+        let mut child = CapCommand::new(CapSpec::new(1 << 30).with_address_limit(false), cmd)
+            .container_session()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         child.track_step(tree);
         (dir, child)
     }
 
     #[cfg(feature = "integration")]
     #[test]
+    fn forwarded_int_and_hup_do_not_add_term_during_grace() {
+        use std::io::{BufRead, BufReader};
+        use std::sync::atomic::AtomicU32;
+
+        for sig in [libc::SIGINT, libc::SIGHUP] {
+            let (_dir, mut child) = child_with_missing_marker(
+                std::process::Command::new("sh")
+                    .args(["-c", "trap '' INT HUP; echo ready; exec cat"]),
+            );
+            let mut ready = String::new();
+            BufReader::new(child.take_stdout().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready, "ready\n");
+            let mut stdin = child.take_stdin();
+            let mut first = true;
+            let (out, _) = child
+                .supervise_profile(
+                    Some(&AtomicU32::new(1 << sig)),
+                    |_| false,
+                    |_, _| {
+                        // Release the reader on the sweep after signal delivery.
+                        if !std::mem::take(&mut first) {
+                            drop(stdin.take());
+                        }
+                        Sample::new()
+                    },
+                    None,
+                    || true,
+                )
+                .unwrap();
+            assert!(out.forwarded && out.stopped && !out.killed);
+            assert_eq!(out.command_status, 0);
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
     fn cleanup_gaps_preserve_established_memory_and_time_limits() {
         for timeout in [false, true] {
-            let (_dir, child) = child_with_missing_marker();
+            let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
             let mut first = true;
             let paused = std::cell::Cell::new(false);
             let mut removals = 0;
@@ -513,7 +551,7 @@ mod tests {
     #[cfg(feature = "integration")]
     #[test]
     fn lost_marker_keeps_the_waiter_until_reap_and_successful_retirement() {
-        let (_dir, child) = child_with_missing_marker();
+        let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
         let leader = child.id();
         let paused = std::cell::Cell::new(false);
         let mut attempts = 0;

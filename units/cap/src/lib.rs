@@ -1110,16 +1110,11 @@ impl CapChild {
             let tree = self.step_tree.as_ref().expect("profiled step");
             let exited = exited_unreaped(pid)?;
             let now = Instant::now();
-            if let Some(flags) = signals {
-                for sig in take_signals(flags) {
-                    out.forwarded = true;
-                    self.stop.store(true, Ordering::SeqCst);
-                    signal_tree(pid, None, sig, None, self.pgid, false);
-                }
-            }
+            let pending = signals.map(take_signals).unwrap_or_default();
             if !exited
                 && term.is_none()
                 && !kill.started()
+                && pending.is_empty()
                 && now < next
                 && !self.stop.load(Ordering::SeqCst)
                 && !expired(now)
@@ -1127,13 +1122,26 @@ impl CapChild {
                 continue;
             }
             let mut sample = sweep(tree, pid);
+            // Forward to the leader and the pinned profile members, including
+            // detached workers. The original signal starts the grace period.
+            for sig in pending {
+                out.forwarded = true;
+                self.stop.store(true, Ordering::SeqCst);
+                if !exited {
+                    send(pid, sig);
+                }
+                sample.signal(sig);
+                term.get_or_insert_with(Instant::now);
+            }
             if !exited {
                 sample.add_rss(procs::get(pid).map(|p| p.rss), procs::macos::Gap::LeaderRss);
             }
             if sample.rss > 0 {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
-            self.soft.observe(now - self.started, out.peak_bytes);
+            if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
+                self.soft.observe(now - self.started, out.peak_bytes);
+            }
             let overdue = kill.overdue(self.started.elapsed());
             let cleaning_up = lost.is_some();
             if let Some(gap) = census.observe(&sample, overdue, !exited)? {
@@ -1161,7 +1169,7 @@ impl CapChild {
             if !cleaning_up && !out.limit_reached() && !out.stopped {
                 if self.stop.load(Ordering::SeqCst) {
                     out.stopped = true;
-                } else if expired(now) {
+                } else if !exited && expired(now) {
                     out.time_limit = true;
                 } else if sample.rss > self.spec.mem_bytes {
                     out.memory_limit = true;
@@ -1184,6 +1192,9 @@ impl CapChild {
                     kill.record(self.started.elapsed(), !exited, sample.members.len());
                     out.killed = out.stopped || out.time_limit;
                     libc::SIGKILL
+                } else if out.forwarded {
+                    // Do not add TERM to a forwarded INT or HUP during grace.
+                    continue;
                 } else {
                     libc::SIGTERM
                 };
@@ -1321,6 +1332,12 @@ impl CapChild {
         let mut scope_cg: Option<PathBuf> = None;
         let mut running = self.method == Method::Rlimit;
         let status = loop {
+            if self.method == Method::Scope && scope_cg.is_none() {
+                scope_cg = scope_cgroup(me).map(|cg| match &self.slice {
+                    Some(s) => slice_of(&cg, s).unwrap_or(cg),
+                    None => cg,
+                });
+            }
             if self.session {
                 // A session's leader is reaped only here, once it has exited and its
                 // session is drained: unreaped, it holds its pid and so its session id,
@@ -1332,7 +1349,7 @@ impl CapChild {
                         Phase::Term(since) => self.spec.kill_after.saturating_sub(since.elapsed()),
                         Phase::Kill(_) => Duration::ZERO,
                     };
-                    if drain_session(me, remaining, self.subreaper) {
+                    if drain_session(me, remaining, self.subreaper, scope_cg.as_deref()) {
                         phase = Phase::Kill(Instant::now());
                     }
                     break self.child.wait()?;
@@ -1341,12 +1358,6 @@ impl CapChild {
                 break status;
             }
             let now = Instant::now();
-            if self.method == Method::Scope && scope_cg.is_none() {
-                scope_cg = scope_cgroup(me).map(|cg| match &self.slice {
-                    Some(s) => slice_of(&cg, s).unwrap_or(cg),
-                    None => cg,
-                });
-            }
             let signal = |sig, spare| {
                 signal_tree(
                     me,
@@ -1667,20 +1678,31 @@ fn exited_unreaped(pid: u32) -> io::Result<bool> {
     }
 }
 
-/// TERM to every live process in session `sid` but its leader, KILL to those left after
-/// `grace`. The caller holds the leader unreaped, so the session is its own.
-fn drain_session(sid: u32, grace: Duration, subreaper: bool) -> bool {
+/// Drain the session and detached members of the supervised tree. The
+/// unreaped leader reserves its session ID until cleanup finishes.
+fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path>) -> bool {
     let members = || -> Vec<procs::Process> {
-        procs::list()
-            .into_iter()
-            .filter(|p| p.pid != sid && !p.zombie)
-            .filter_map(|p| procs::Process::open(p.pid).ok())
-            .filter(|h| {
-                h.session().is_ok_and(|s| s == sid)
-                    || (subreaper
-                        && procs::get(h.pid()).is_some_and(|p| p.ppid == std::process::id()))
-            })
-            .collect()
+        let processes = procs::list();
+        let table = processes.iter().map(|p| (p.pid, (p.ppid, p.rss))).collect();
+        let tree = tree_pids(&table, sid, subreaper, scope);
+        let mut session = Vec::new();
+        let mut detached = Vec::new();
+        for p in processes.into_iter().filter(|p| p.pid != sid && !p.zombie) {
+            let Ok(handle) = procs::Process::open(p.pid) else {
+                continue;
+            };
+            if handle.session().is_ok_and(|s| s == sid) {
+                session.push(handle);
+            } else if tree.contains(&p.pid) {
+                detached.push(handle);
+            }
+        }
+        if !detached.is_empty() {
+            // Recheck membership after pinning, in case a PID was reused.
+            let current = tree_pids(&process_table(), sid, subreaper, scope);
+            session.extend(detached.into_iter().filter(|h| current.contains(&h.pid())));
+        }
+        session
     };
     let first = members();
     if first.is_empty() {
@@ -1729,12 +1751,7 @@ fn signal_tree(
     pgid: Option<u32>,
     subreaper: bool,
 ) {
-    let mut pids: HashSet<u32> = members_in(&process_table(), root, subreaper)
-        .into_iter()
-        .collect();
-    if let Some(dir) = cgroup {
-        pids.extend(cgroup_procs(dir));
-    }
+    let mut pids = tree_pids(&process_table(), root, subreaper, cgroup);
     // Signal the root before its children so a parent that traps SIGTERM receives it
     // before a child's death can race the trap (hgl-ai#1961).
     if Some(root) != spare && pids.remove(&root) {
@@ -1753,6 +1770,19 @@ fn signal_tree(
             libc::killpg(g, sig);
         }
     }
+}
+
+fn tree_pids(
+    table: &HashMap<u32, (u32, u64)>,
+    root: u32,
+    subreaper: bool,
+    cgroup: Option<&Path>,
+) -> HashSet<u32> {
+    let mut pids: HashSet<_> = members_in(table, root, subreaper).into_iter().collect();
+    if let Some(dir) = cgroup {
+        pids.extend(cgroup_procs(dir));
+    }
+    pids
 }
 
 /// `pid -> (ppid, resident bytes)` for every process visible here.
@@ -2338,6 +2368,30 @@ mod tests {
         let mut d = descendants_in(&t, 1);
         d.sort();
         assert_eq!(d, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn drain_includes_adopted_subtrees_and_nested_scope_members() {
+        let supervisor = std::process::id();
+        let leader = supervisor + 1;
+        let adopted = supervisor + 2;
+        let worker = supervisor + 3;
+        let scoped = supervisor + 4;
+        let table = HashMap::from([
+            (leader, (supervisor, 0)),
+            (adopted, (supervisor, 0)),
+            (worker, (adopted, 0)),
+            (scoped, (0, 0)),
+            (supervisor + 5, (0, 0)),
+        ]);
+        let scope = tempfile::tempdir().unwrap();
+        let nested = scope.path().join("child.scope");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("cgroup.procs"), format!("{scoped}\n")).unwrap();
+        assert_eq!(
+            tree_pids(&table, leader, true, Some(scope.path())),
+            HashSet::from([leader, adopted, worker, scoped])
+        );
     }
 
     #[cfg(feature = "integration")]

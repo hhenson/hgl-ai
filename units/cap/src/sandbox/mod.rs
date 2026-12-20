@@ -5,6 +5,7 @@ use crate::{
 };
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -66,6 +67,7 @@ struct LaunchOptions {
     role: Role,
     writable: Vec<PathBuf>,
     read: Vec<PathBuf>,
+    host: Option<PathBuf>,
 }
 
 impl LaunchOptions {
@@ -81,6 +83,7 @@ impl LaunchOptions {
             .collect::<io::Result<Vec<_>>>()?;
         let role = profile.role();
         let mut read = vec![program.canonicalize()?];
+        let mut host = None;
         // The seat adaptor needs its binding document and checkout. A reviewer's
         // checkout can differ from the writable test tree.
         if role == Role::Seat
@@ -88,9 +91,22 @@ impl LaunchOptions {
                 .file_name()
                 .is_some_and(|s| s.as_encoded_bytes().starts_with(b"seat-"))
         {
-            for pair in args.windows(2) {
-                if pair[0] == "--binding" || pair[0] == "--cwd" {
-                    read.push(Path::new(&pair[1]).canonicalize()?);
+            let mut args = args.iter();
+            while let Some(arg) = args.next() {
+                if arg == "--" {
+                    break;
+                }
+                let value = if arg == "--binding" || arg == "--cwd" {
+                    args.next().map(OsString::as_os_str)
+                } else {
+                    let bytes = arg.as_bytes();
+                    bytes
+                        .strip_prefix(b"--binding=")
+                        .or_else(|| bytes.strip_prefix(b"--cwd="))
+                        .map(OsStr::from_bytes)
+                };
+                if let Some(path) = value {
+                    read.push(Path::new(path).canonicalize()?);
                 }
             }
             // The adaptor links its binding to the login's credential.
@@ -107,16 +123,17 @@ impl LaunchOptions {
                     read.push(credential);
                 }
             }
-            if let Ok(host) = hgl_ai_kit::settings::default_path()
-                && host.is_file()
+            if let Ok(path) = hgl_ai_kit::settings::default_path()
+                && path.is_file()
             {
-                read.push(host.canonicalize()?);
+                host = Some(path.canonicalize()?);
             }
         }
         Ok(Self {
             role,
             writable,
             read,
+            host,
         })
     }
 }
@@ -190,12 +207,33 @@ impl Launch {
         std::fs::write(&marker, [])?;
         std::fs::write(&record, [])?;
         let tree = crate::procs::macos::StepTree::new(&marker, &record)?;
-        let scratch = root.join("private");
+        // A denied placeholder must never contain the child's HOME or TMPDIR.
+        let placeholder = root.join("work");
+        let scratch = root.join("scratch");
         std::fs::create_dir(&scratch)?;
-        let work = opts.writable.first().unwrap_or(&scratch);
+        if opts.writable.is_empty() {
+            std::fs::create_dir(&placeholder)?;
+        }
+        let work = opts.writable.first().unwrap_or(&placeholder);
+        // Fetch's WORK is read-only, including when composing later grants.
+        let cache = if opts.role == Role::Fetch {
+            if opts
+                .writable
+                .iter()
+                .skip(1)
+                .chain([&scratch])
+                .any(|dir| dir.starts_with(work) || work.starts_with(dir))
+            {
+                return Err(io::Error::other("fetch writes overlap the checkout"));
+            }
+            &scratch
+        } else {
+            work
+        };
         let network = match opts.role {
             Role::Seat => Network::LoopbackSeat(443),
-            Role::BuilderStep => Network::None,
+            // net-local excludes SSH and v2's default egress proxy port.
+            Role::BuilderStep => Network::Local(3128),
             Role::Fetch => Network::Fetch,
         };
         let mut run = seatbelt::Launch::prepare(
@@ -203,17 +241,17 @@ impl Launch {
             network,
             Mode::MultiUser,
             work,
-            work,
-            work,
+            cache,
+            &scratch,
             opts.writable.get(1).map(PathBuf::as_path),
-            work,
-            work,
+            &scratch,
+            &scratch,
         )?;
         if opts.role == Role::BuilderStep {
             run = run.builder_step(false);
         }
         if opts.writable.is_empty() {
-            run.deny_tree(&scratch)?;
+            run.deny_tree(&placeholder)?;
         }
         run.grant_program(program)?;
         if opts.role != Role::Fetch
@@ -223,6 +261,10 @@ impl Launch {
         }
         for path in &opts.read {
             run.grant(path, false)?;
+        }
+        if let Some(host) = &opts.host {
+            let granted = run.grant(host, false)?;
+            run.set_env(hgl_ai_kit::settings::HOST_FILE_ENV, granted);
         }
         for path in opts.writable.iter().skip(1) {
             run.grant_prepared_scratch(path)?;
@@ -254,22 +296,30 @@ fn reviewer_seatbelt_grants_the_checkout_read_only() {
     }
     let program = root.join("seat-example");
     std::fs::write(&program, []).unwrap();
-    let opts = LaunchOptions::new(
+    let mut opts = LaunchOptions::new(
         Profile::Reviewer,
         &[test.clone(), mine.clone()],
         &program,
         &["run".into(), "--cwd".into(), task.clone().into_os_string()],
     )
     .unwrap();
+    let host = root.join("host.toml");
+    std::fs::write(&host, []).unwrap();
+    opts.host = Some(host.clone());
     let launch = Launch::seat(&opts, &program).unwrap();
     let command = launch.command(&program).unwrap();
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == hgl_ai_kit::settings::HOST_FILE_ENV && v == Some(host.as_os_str()))
+    );
     let args: Vec<_> = command
         .get_args()
         .map(|arg| arg.to_str().unwrap())
         .collect();
     let (params, tail) = args.split_at(args.iter().position(|arg| *arg == "-p").unwrap());
     let profile = tail[1];
-    let mut checkout = false;
+    let mut readable = Vec::new();
     let (pairs, remainder) = params.as_chunks::<2>();
     assert!(remainder.is_empty());
     for &[flag, assignment] in pairs {
@@ -277,14 +327,67 @@ fn reviewer_seatbelt_grants_the_checkout_read_only() {
         let (key, value) = assignment.split_once('=').unwrap();
         let path = Path::new(value);
         assert!(path != root && path != sessions && path != other);
-        if path == task {
-            checkout = true;
+        if path == task || path == host {
+            readable.push(path);
             assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
         }
     }
-    assert!(checkout);
+    assert!(readable.contains(&task.as_path()) && readable.contains(&host.as_path()));
     for (key, path) in [("WORK", &test), ("CACHE", &test), ("CLI_STATE", &mine)] {
         let param = format!("{key}={}", path.display());
         assert!(params.contains(&param.as_str()));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().canonicalize().unwrap();
+    let program = Path::new("/bin/sh");
+    for profile in [Profile::Seat, Profile::Fetch, Profile::Build, Profile::Test] {
+        let dirs: &[PathBuf] = if matches!(profile, Profile::Seat) {
+            &[]
+        } else {
+            std::slice::from_ref(&checkout)
+        };
+        let opts = LaunchOptions::new(profile, dirs, program, &[]).unwrap();
+        let launch = Launch::seat(&opts, program).unwrap();
+        let command = launch.command(program).unwrap();
+        let mut args = command.get_args().map(|arg| arg.to_str().unwrap());
+        let mut params = std::collections::HashMap::new();
+        while args.next() == Some("-D") {
+            let (key, value) = args.next().unwrap().split_once('=').unwrap();
+            params.insert(key, value);
+        }
+        let rules = args.next().unwrap();
+        let work = Path::new(params["WORK"]);
+        let tmp = Path::new(params["TMP"]);
+        assert!(tmp.starts_with(launch._control.path().canonicalize().unwrap()));
+        assert!(!tmp.starts_with(work));
+        assert!(tmp.join("home").is_dir());
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "HOME" && value == Some(tmp.join("home").as_os_str()))
+        );
+        match opts.role {
+            Role::Seat => assert!(
+                params
+                    .iter()
+                    .any(|(key, value)| key.starts_with("DENY") && Path::new(value) == work)
+            ),
+            Role::Fetch => {
+                assert_eq!(work, checkout);
+                assert!(tmp.starts_with(params["CACHE"]));
+                assert!(!Path::new(params["CACHE"]).starts_with(work));
+                assert!(rules.contains(r#"(param "WORK_GIT_RE")"#));
+            }
+            Role::BuilderStep => {
+                assert!(rules.contains(r#"(allow network-bind (local ip "localhost:*"))"#));
+                assert!(rules.contains(r#"(allow network-outbound (remote ip "localhost:*"))"#));
+                assert_eq!(params["PROXY_PORT"], "3128");
+            }
+        }
     }
 }

@@ -21,8 +21,16 @@ Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
 `build`, `test` and `fetch`. Writable directories alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
 second. A reviewer gets the test tree and its session. The adaptor's
-`--cwd` and `--binding` add read access only. Linux requires Landlock ABI 3
-for filesystem grants. macOS uses Seatbelt and a per-run process marker.
+`--cwd` and `--binding` add read access only, in either split or `=VALUE`
+form. Linux requires Landlock ABI 3 for filesystem grants.
+
+macOS uses Seatbelt and a per-run process marker. The child gets a private
+temporary home and scratch directory. Seat adaptors receive the granted
+host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except
+outbound TCP to SSH and the default egress proxy port (3128). For fetch,
+the first named directory is the read-only checkout, with `.git` denied.
+Its writable cache is private and additional grants must be disjoint from
+the checkout.
 Seatbelt profiles cannot nest. When already confined, cap refuses a new
 profile or writable grant before starting the command.
 
