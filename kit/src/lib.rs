@@ -3,6 +3,7 @@
 //!
 //! It holds no message type but the envelope, the override and a message set aside.
 
+pub mod adaptor;
 pub mod clock;
 pub mod command;
 pub mod hub;
