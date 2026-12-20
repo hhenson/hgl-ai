@@ -4,9 +4,10 @@ use hgl_ai_proto::{
     KV_LOCKS, KV_STATE, KV_THREADS, KV_TREES, SEQUENCE_STATE_KEYS, SLACK_STATUS_FEED, STREAM_OWNER,
 };
 
+use hgl_ai_proto::review_policy;
 use hgl_ai_proto::runbook::KEY as RUNBOOK_KEY;
 
-// `RUNBOOK_KEY` and `INBOX_RELEASE_KEYS` rows are listed in `accounts::WRITE_NARROWED`,
+// `RUNBOOK_KEY`, `review_policy` and `INBOX_RELEASE_KEYS` rows are listed in `accounts::WRITE_NARROWED`,
 // which the accounts layout denies.
 
 use super::{Access, Row, Target, all, keys, kv, row};
@@ -106,6 +107,22 @@ pub(super) fn rows() -> Vec<Row> {
             lander: RW,
             ..row(
                 keys(KV_STATE, &format!("{RUNBOOK_KEY}.>")),
+                [R, R, R, R, No, R, No, No, No],
+            )
+        },
+        // The review policy and its history (hgl-ai#2526): which receipts let a change
+        // land, so only the runbook's writer, the lander, writes them.
+        Row {
+            lander: RW,
+            ..row(
+                keys(KV_STATE, review_policy::KEY),
+                [R, R, R, R, No, R, No, No, No],
+            )
+        },
+        Row {
+            lander: RW,
+            ..row(
+                keys(KV_STATE, review_policy::KEYS),
                 [R, R, R, R, No, R, No, No, No],
             )
         },
