@@ -77,7 +77,8 @@ impl Builder {
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {
             "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
-            "req.builder.override" => "override.builder.v1".into(),
+            "req.builder.run" | "req.builder.again" => format!("{}.v2", m.env.kind),
+            "req.builder.override" => "override.builder.v2".into(),
             kind => format!("{kind}.v1"),
         };
         let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());

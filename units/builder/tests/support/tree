@@ -6,9 +6,11 @@ case "$1" in
     cp "$4" "$root/$1.json"
     cat "$root/response.json" ;;
   free)
+    [ "$#" = 4 ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2
     cat "$4" >> "$root/freed"
     printf '\n' >> "$root/freed"
-    cat "$root/free.json" ;;
+    cat "$root/free.json"
+    if [ -f "$root/free.exit" ]; then exit "$(cat "$root/free.exit")"; fi ;;
   remove)
     [ "$#" = 3 ] && [ "$3" = --json ] || exit 2
     printf '%s\n' "$2" >> "$root/removed"

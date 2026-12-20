@@ -139,7 +139,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .await
         .unwrap();
     let mut req: Value = serde_json::from_str(include_str!(
-        "../../../../contracts/builder/req.builder.run.v1.examples/ok/ready.json"
+        "../../../../contracts/builder/req.builder.run.v2.examples/ok/ready.json"
     ))
     .unwrap();
     for key in ["repo", "head"] {
@@ -220,12 +220,12 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     assert_eq!(doc.value["reused"]["from"], id);
     assert!(
         p.contracts
-            .check("doc.builder.build.v1", &doc.value)
+            .check("doc.builder.build.v2", &doc.value)
             .is_empty()
     );
     let mut fresh = p
         .contracts
-        .examples("override.builder.v1")
+        .examples("override.builder.v2")
         .unwrap()
         .0
         .into_iter()
@@ -247,7 +247,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     wait_result(&p, new).await;
     let mut again = p
         .contracts
-        .examples("req.builder.again.v1")
+        .examples("req.builder.again.v2")
         .unwrap()
         .0
         .remove(0)
@@ -274,7 +274,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     );
     // The gate and main build state the same work under their own
     // commits. Neither may point to the intermediate statement.
-    let examples = p.contracts.examples("req.builder.run.v1").unwrap().0;
+    let examples = p.contracts.examples("req.builder.run.v2").unwrap().0;
     for (purpose, key) in [
         ("gate", "host-a=hgl-ai=12=gate"),
         ("artifact", "host-a=hgl-ai"),
@@ -415,4 +415,46 @@ async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
     );
     let free: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
     assert_eq!(free, json!({"key":key,"user":user}));
+}
+
+#[tokio::test]
+async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let fixtures = examples::Examples::new();
+    let mut contracts = Contracts::open(&fixtures.roots()).unwrap();
+    let (examples, _) = contracts.examples("cmd.tree.free.v1").unwrap();
+    for ex in examples {
+        let mut case = ex.value;
+        let request = &mut case["request"];
+        let key = request["key"].as_str().unwrap().to_owned();
+        let host = key.split_once('=').unwrap().0;
+        let cfg=serde_json::from_value(json!({"host":host,"root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let lane = Lane::new(cfg).await.unwrap();
+        // The already-free and in-use examples use other kinds of
+        // caller. This unit only releases a build's claim.
+        let id = request["user"]["build"]
+            .as_str()
+            .unwrap_or("20261219-090500-ab12cd")
+            .to_owned();
+        request["user"] = json!({"kind":"build","build":id});
+        assert!(contracts.check("cmd.tree.free.v1", &case).is_empty());
+        fs::write(root.join("free.json"), case["result"].to_string()).unwrap();
+        fs::write(root.join("free.exit"), case["exit"].to_string()).unwrap();
+        let result = lane.free(&key, &id);
+        let actual: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
+        fs::remove_file(root.join("freed")).unwrap();
+        assert_eq!(actual, case["request"]);
+        if case["exit"] == 0 || case["result"]["code"] == "in-use" {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), case["result"]["error"]);
+        }
+    }
 }

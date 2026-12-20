@@ -174,17 +174,17 @@ impl Lane {
         )
     }
     pub fn tree(&self, cmd: &str, args: &[&str], input: Option<Value>) -> Result<Value> {
-        let (ok, result) = self.tree_command(cmd, args, input)?;
-        if !ok && cmd == "remove" {
+        let (exit, result) = self.tree_command(cmd, args, input)?;
+        if exit != Some(0) && cmd == "remove" {
             bail!("{}", field(&result, "error")?);
         }
-        ensure!(ok, "tree {cmd}: {}", result["code"]);
+        ensure!(exit == Some(0), "tree {cmd}: {}", result["code"]);
         Ok(result)
     }
     // At task end another service can have removed the place already.
     pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
-        let (ok, result) = self.tree_command("remove", &[place], None)?;
-        if !ok && result["code"] != "gone" {
+        let (exit, result) = self.tree_command("remove", &[place], None)?;
+        if exit != Some(0) && !(exit == Some(1) && result["code"] == "gone") {
             bail!("{}", field(&result, "error")?);
         }
         Ok(())
@@ -194,7 +194,7 @@ impl Lane {
         cmd: &str,
         args: &[&str],
         input: Option<Value>,
-    ) -> Result<(bool, Value)> {
+    ) -> Result<(Option<i32>, Value)> {
         let mut c = Command::new(&self.cfg.tree);
         c.arg(cmd).args(args).arg("--json");
         let request = input
@@ -208,7 +208,7 @@ impl Lane {
         let out = c.stdin(Stdio::null()).output()?;
         drop(request);
         let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
-        Ok((out.status.success(), result))
+        Ok((out.status.code(), result))
     }
     pub(crate) fn git(&self, src: &str, args: &[&str]) -> Result<String> {
         let out = self
@@ -219,11 +219,19 @@ impl Lane {
         Ok(out.stdout.trim_end().into())
     }
     pub fn free(&self, key: &str, id: &str) -> Result<()> {
-        let result = self.tree(
+        let (exit, result) = self.tree_command(
             "free",
             &[],
             Some(json!({"key":key,"user":{"kind":"build","build":id}})),
         )?;
+        // On replay another user may have taken the tree already.
+        // Our build owes no further release in that case.
+        if exit == Some(1) && result["code"] == "in-use" {
+            return Ok(());
+        }
+        if exit != Some(0) {
+            bail!("{}", field(&result, "error")?);
+        }
         ensure!(
             result["key"] == key && result["freed"].is_boolean(),
             "invalid tree free result"

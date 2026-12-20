@@ -18,7 +18,7 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     hub.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
         .await
         .unwrap();
-    let (examples, _) = c.examples("req.builder.run.v1").unwrap();
+    let (examples, _) = c.examples("req.builder.run.v2").unwrap();
     let request = |id: &str| {
         examples
             .iter()
@@ -27,7 +27,7 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             .value
             .clone()
     };
-    let (docs, _) = c.examples("doc.builder.build.v1").unwrap();
+    let (docs, _) = c.examples("doc.builder.build.v2").unwrap();
     let gate = docs
         .iter()
         .find(|e| e.file.ends_with("gate-pass-replaced.json"))

@@ -213,7 +213,8 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 b["id"] = new_build_id().into();
             }
             check_build_id(b["id"].as_str().context("build id")?)?;
-            let draft = Draft::new(format!("req.builder.{cmd}"), b);
+            let version = if matches!(cmd, "run" | "again") { 2 } else { 1 };
+            let draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
             let reply = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?

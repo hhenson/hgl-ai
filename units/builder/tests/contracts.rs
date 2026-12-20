@@ -71,3 +71,61 @@ fn installed_program_reads_a_unit_recipe() {
     assert_eq!(recipe["unit"], "builder");
     assert_eq!(recipe["step"][2]["name"], "compile");
 }
+
+// The service player checks the reply. Check the evidence each of
+// the builder's own ways supplies for the kit's override record too.
+#[tokio::test(start_paused = true)]
+async fn override_records_describe_the_effect() {
+    use hgl_ai_kit::{Ctx, Message, Override, Place, Unit, WayOutcome, testing::player::Player};
+    let examples = examples::Examples::new();
+    let roots = examples.roots();
+    let player = Player::new(&roots).unwrap();
+    let ctx = Ctx {
+        unit: "builder".into(),
+        hub: player.connect("builder"),
+    };
+    let root = tempfile::tempdir().unwrap();
+    let worker = state::seed(ctx.hub.as_ref(), root.path(), &player.contracts).await;
+    let (ways, _) = player.contracts.examples("override.builder.v2").unwrap();
+    let builder = Builder::new(player.contracts, worker);
+    for (i, ex) in ways.into_iter().enumerate() {
+        let msg = Message::decode(
+            &serde_json::to_vec(&ex.value).unwrap(),
+            Place::new("REQ", i as u64 + 1),
+        )
+        .unwrap();
+        let ov: Override = serde_json::from_value(msg.body.clone()).unwrap();
+        ov.check().unwrap();
+        if matches!(ov.way.as_str(), "skip" | "unskip") {
+            continue;
+        }
+        let changed = match builder.way(&ctx, &msg, &ov).await {
+            WayOutcome::Done(c) => c,
+            WayOutcome::Refused(reason) => panic!("{} refused: {reason}", ov.way),
+        };
+        changed.check().unwrap();
+        let after = changed.after.unwrap();
+        let id = &msg.body["item"]["id"];
+        match ov.way.as_str() {
+            "tree-remove" => {
+                assert_eq!(&after["key"], id);
+                assert_eq!(after["marked"], true);
+                assert_eq!(after["deregistered"], true);
+            }
+            "end" => assert_eq!(after["status"], "not-run"),
+            "recipe" => assert_eq!(&after["unit"], id),
+            "fresh" | "without" => {
+                let key = format!("doc.builder.build.{}", after["id"].as_str().unwrap());
+                let build = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+                if ov.way == "fresh" {
+                    assert_eq!(&build.value["replaces"], id);
+                    assert_eq!(changed.set_aside, ["reuse"]);
+                } else {
+                    assert_eq!(build.value["without"], msg.body["value"]);
+                    assert_eq!(changed.set_aside, [msg.body["value"].as_str().unwrap()]);
+                }
+            }
+            other => panic!("unexpected way {other}"),
+        }
+    }
+}
