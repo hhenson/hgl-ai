@@ -10,6 +10,9 @@ publish = false
 
 [features]
 integration = []
+# Shell fixture for the SSH master, outside the v3 gate (#2720).
+# cargo test --locked --features integration-tests --lib real_process_master
+integration-tests = []
 
 [dependencies]
 url = "2"

@@ -846,17 +846,6 @@ impl Conn {
         Ok(conn)
     }
 
-    // The fixture uses a regular file for its control channel, so no
-    // socket path limit or runtime directory is needed.
-    #[cfg(all(test, feature = "integration"))]
-    pub(crate) fn scripted_master(program: PathBuf, dir: &Path) -> Arc<Self> {
-        let mut conn = Self::direct("win1", "peer", program, dir, Dialect::Posix).unwrap();
-        let c = Arc::get_mut(&mut conn).unwrap();
-        c.owned = true;
-        c.socket = dir.join("control");
-        conn
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1079,23 +1068,7 @@ impl Conn {
         self.connect_via(&Dial::Alias)
     }
 
-    /// [`Conn::connect`], with the master dialling `dial`. A borrower never starts a
-    /// master, so it ignores `dial`.
-    pub fn connect_via(&self, dial: &Dial) -> Result<(), String> {
-        if !self.owned {
-            let generation = self.generation();
-            return if self.answers() && self.observe_health(generation, None) {
-                Ok(())
-            } else {
-                self.mark_down("the remote does not answer");
-                Err("the remote does not answer".into())
-            };
-        }
-        if self.check() {
-            return Ok(());
-        }
-        self.stop_master();
-        let log = std::fs::File::create(&self.log).map_err(|e| e.to_string())?;
+    pub(super) fn master_command(&self, dial: &Dial) -> Command {
         let mut c = Command::new(&self.program);
         for o in [
             format!("ControlPath={}", self.socket.display()),
@@ -1114,9 +1087,32 @@ impl Conn {
         c.args(["-N", "-T"])
             .arg(&self.alias)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(log);
-        let child = c.spawn().map_err(|e| format!("starting ssh: {e}"))?;
+            .stdout(Stdio::null());
+        c
+    }
+
+    /// [`Conn::connect`], with the master dialling `dial`. A borrower never starts a
+    /// master, so it ignores `dial`.
+    pub fn connect_via(&self, dial: &Dial) -> Result<(), String> {
+        if !self.owned {
+            let generation = self.generation();
+            return if self.answers() && self.observe_health(generation, None) {
+                Ok(())
+            } else {
+                self.mark_down("the remote does not answer");
+                Err("the remote does not answer".into())
+            };
+        }
+        if self.check() {
+            return Ok(());
+        }
+        self.stop_master();
+        let log = std::fs::File::create(&self.log).map_err(|e| e.to_string())?;
+        let child = self
+            .master_command(dial)
+            .stderr(log)
+            .spawn()
+            .map_err(|e| format!("starting ssh: {e}"))?;
         {
             let mut state = self.lock();
             state.master = Some(child);
@@ -3186,6 +3182,18 @@ mod tests {
     }
 
     use super::*;
+
+    impl Conn {
+        // The fixture uses a regular file for its control channel, so no
+        // socket path limit or runtime directory is needed.
+        pub(crate) fn scripted_master(program: PathBuf, dir: &Path) -> Arc<Self> {
+            let mut conn = Self::direct("win1", "peer", program, dir, Dialect::Posix).unwrap();
+            let c = Arc::get_mut(&mut conn).unwrap();
+            c.owned = true;
+            c.socket = dir.join("control");
+            conn
+        }
+    }
 
     #[test]
     fn tracked_names_are_data_and_collection_checks_links() {
