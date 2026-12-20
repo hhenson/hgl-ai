@@ -81,7 +81,7 @@ common shapes:
 
 | Id | An example is |
 | --- | --- |
-| `envelope.v1` | the value of `env` |
+| `envelope.v1` | the value of `env`. A control seat is named by its name, and a worker and a topic by their parts. |
 | `reply.v1` | a whole message: a reply |
 | `override.v1` | a whole message: `req.<unit>.override` |
 | `override-record.v1` | a whole message: `evt.<unit>.override` |
