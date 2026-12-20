@@ -1,11 +1,12 @@
 use super::{Hub, platform, text};
-use hgl_ai_build::{request, store};
+use hgl_ai_build::{log, request, store};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, Summary, new_build_id, reply_seat,
 };
+use std::sync::Arc;
 use store::ReceiptGeneration::{Delivery, Expired};
 
 async fn setup(tag: &str) -> (Hub, Bus, BuildJob) {
@@ -55,45 +56,75 @@ fn builder(label: &str) -> BuilderRecord {
     .unwrap()
 }
 
+fn remote_lane(hub: &Hub) -> Arc<hgl_ai_build::service::Lane> {
+    let mut cfg = Config::load(&hub.config).unwrap();
+    cfg.paths.work_root = hub.dir.0.join("remote").display().to_string();
+    hgl_ai_build::service::lanes(&cfg, "ssh".into())
+        .unwrap()
+        .remove(0)
+}
+
+fn save_check(dir: &std::path::Path, run: &mut Summary, bytes: &[u8]) {
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+    let logs = match run.attempt {
+        Some(n) if n > 1 => dir.join(format!("attempt-{n}")),
+        _ => dir.to_owned(),
+    };
+    std::fs::create_dir_all(&logs).unwrap();
+    let path = logs.join("check.log");
+    std::fs::write(&path, bytes).unwrap();
+    let mut step = StepSummary::new("check", StepStatus::Stopped);
+    step.log = Some(path.display().to_string());
+    run.steps.push(step);
+    store::write_status(dir, run).unwrap();
+}
+
+fn assert_only_numbered_log_available(hub: &Hub, id: &str) {
+    let out = hub.run(&["build", "log", id, "check"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert!(
+        text(&out).contains("build log is unavailable"),
+        "{}",
+        text(&out)
+    );
+    let prior = hub.run(&["build", "log", id, "attempt-1/check"]);
+    assert!(prior.status.success(), "{}", text(&prior));
+    assert_eq!(prior.stdout, b"original\n");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn implicit_builder_log_follows_the_job_away_from_local_logs() {
-    use hgl_ai_proto::build::{StepStatus, StepSummary};
     let (hub, bus, job) = setup("moved-logs").await;
-    let mut cfg = Config::load(&hub.config).unwrap();
-    let local = cfg
-        .work_root()
-        .unwrap()
-        .join("builder/logs/source")
-        .join(&job.id);
-    cfg.paths.work_root = hub.dir.0.join("remote").display().to_string();
-    let lane = hgl_ai_build::service::lanes(&cfg, "ssh".into())
-        .unwrap()
-        .remove(0);
+    let local = hub.dir.0.join("work/builder/logs/source").join(&job.id);
+    let lane = remote_lane(&hub);
     let remote = lane.logs.join(&job.id);
-    let save = |dir: &std::path::Path, run: &mut Summary, bytes: &[u8]| {
-        let logs = if run.attempt == Some(2) {
-            dir.join("attempt-2")
-        } else {
-            dir.to_owned()
-        };
-        std::fs::create_dir_all(&logs).unwrap();
-        let path = logs.join("check.log");
-        std::fs::write(&path, bytes).unwrap();
-        let mut step = StepSummary::new("check", StepStatus::Stopped);
-        step.log = Some(path.display().to_string());
-        run.steps.push(step);
-        store::write_status(dir, run).unwrap();
-    };
     let mut first = request::queued(&job, &builder("source"));
     first.status = BuildStatus::Running;
     first.attempt = Some(1);
-    save(&local, &mut first, b"old");
+    save_check(&local, &mut first, b"old");
     let mut next = request::handoff(&job, &lane.record(), &first);
     next.status = BuildStatus::Pass;
-    save(&remote, &mut next, b"current");
+    save_check(&remote, &mut next, b"current");
     store::run_put(&bus, &next).await.unwrap();
+
+    // A second job has returned to the remote builder for attempt 3.
+    // Its disk still names attempt 1, and the local attempt 2 ran no check.
+    let mut returning = job.clone();
+    returning.id = new_build_id();
+    returning.reply_to = reply_seat(&returning.id).unwrap();
+    let mut original = request::queued(&returning, &lane.record());
+    original.status = BuildStatus::Running;
+    original.attempt = Some(1);
+    save_check(&lane.logs.join(&returning.id), &mut original, b"original");
+    let mut middle = request::handoff(&returning, &builder("source"), &original);
+    middle.status = BuildStatus::Running;
+    store::write_status(&local.with_file_name(&returning.id), &middle).unwrap();
+    let back = request::handoff(&returning, &lane.record(), &middle);
+    assert_eq!(back.attempt, Some(3));
+    store::run_put(&bus, &back).await.unwrap();
     let (stop, rx) = tokio::sync::watch::channel(false);
-    let serve = tokio::spawn(hgl_ai_build::log::serve(std::sync::Arc::new(bus), lane, rx));
+    let serve = tokio::spawn(log::serve(Arc::new(bus), lane, rx));
     for (name, expected) in [
         ("check", "current"),
         ("attempt-2/check", "current"),
@@ -110,8 +141,106 @@ async fn implicit_builder_log_follows_the_job_away_from_local_logs() {
         .unwrap();
     assert!(explicit.status.success(), "{}", text(&explicit));
     assert_eq!(explicit.stdout, b"old\n");
+    assert_only_numbered_log_available(&hub, &returning.id);
     stop.send(true).unwrap();
     serve.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redelivered_log_requires_the_new_attempt_except_for_old_clients() {
+    let (hub, bus, job) = setup("redelivered-logs").await;
+    let lane = remote_lane(&hub);
+    let dir = lane.logs.join(&job.id);
+    let mut first = request::queued(&job, &lane.record());
+    first.status = BuildStatus::Running;
+    first.attempt = Some(1);
+    save_check(&dir, &mut first, b"original");
+
+    // Same builder, no local copy at the requester. Only the hub has advanced.
+    let mut next = request::handoff(&job, &lane.record(), &first);
+    next.status = BuildStatus::Running;
+    assert_eq!(next.attempt, Some(2));
+    store::run_put(&bus, &next).await.unwrap();
+    let bus = Arc::new(bus);
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let serve = tokio::spawn(log::serve(bus.clone(), lane, rx));
+    assert_only_numbered_log_available(&hub, &job.id);
+
+    // The original request omits expected_attempt and still reads the saved status.
+    let old = log::request(
+        &bus,
+        Seat::new("w1").unwrap(),
+        &next.host,
+        &job.id,
+        Some("check".into()),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(old, b"original");
+    let (requests, _) = bus
+        .read_page(&[log::address(&next.host).unwrap()], 1, 3)
+        .await
+        .unwrap();
+    let attempts: Vec<_> = requests
+        .iter()
+        .map(|msg| {
+            let body: serde_json::Value = serde_json::from_str(&msg.note.body).unwrap();
+            body.get("expected_attempt").cloned()
+        })
+        .collect();
+    // Plain CLI, numbered CLI, old client.
+    assert_eq!(attempts, [Some(serde_json::json!(2)), None, None]);
+
+    save_check(&dir, &mut next, b"replacement");
+    let out = hub.run(&["build", "log", &job.id, "check"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(out.stdout, b"replacement\n");
+    stop.send(true).unwrap();
+    serve.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn old_log_server_ignores_the_hub_attempt() {
+    use hgl_ai_proto::{Kind, Note};
+    #[derive(serde::Deserialize)]
+    struct OldRequest {
+        id: String,
+        step: Option<String>,
+        bytes: Option<String>,
+        reply: Seat,
+    }
+
+    let (hub, bus, job) = setup("old-log-server").await;
+    let mut run = request::queued(&job, &builder("lab1"));
+    run.attempt = Some(2);
+    store::run_put(&bus, &run).await.unwrap();
+    let addr = log::address(&run.host).unwrap();
+    let mut inbox = bus.inbox(&addr).await.unwrap();
+    let mut cli = tokio::process::Command::from(hub.cmd(&["build", "log", &job.id, "check"]));
+    let output = cli.output();
+    tokio::pin!(output);
+    let msg = tokio::select! {
+        out = &mut output => panic!("CLI exited before requesting the log: {}", text(&out.unwrap())),
+        batch = inbox.fetch(1, std::time::Duration::MAX) => batch.unwrap().pop().unwrap(),
+    };
+    let body: serde_json::Value = serde_json::from_str(&msg.note.body).unwrap();
+    assert_eq!(body["expected_attempt"], 2);
+    let req: OldRequest = serde_json::from_value(body).unwrap();
+    assert_eq!(req.id, job.id);
+    assert_eq!(req.step.as_deref(), Some("check"));
+    assert_eq!(req.bytes, None);
+    let reply = Note::new(
+        addr,
+        req.reply,
+        Kind::Note,
+        r#"{"data":"b2xk","error":null}"#,
+    );
+    bus.send(&reply).await.unwrap();
+    msg.ack().await.unwrap();
+    let out = output.await.unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(out.stdout, b"old\n");
 }
 
 async fn deliver(bus: &Bus, job: &BuildJob, lane: &BuilderRecord) -> u64 {
