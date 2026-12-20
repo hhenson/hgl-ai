@@ -2,8 +2,8 @@
 
 use serde_json::Value;
 
-use crate::shared::capture::Capture;
-use crate::shared::turn::str_at;
+use hgl_ai_kit::adaptor::capture::Capture;
+use hgl_ai_kit::adaptor::turn::str_at;
 
 /// Read one line of Claude Code's stream into `c`.
 pub fn line(c: &mut Capture, line: &str) {
@@ -54,7 +54,7 @@ fn claude(c: &mut Capture, v: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::capture::{Captured, THINKING_MAX, TurnAction};
+    use hgl_ai_kit::adaptor::capture::{Captured, THINKING_MAX, TurnAction};
 
     fn capture(lines: &[&str]) -> Captured {
         let mut c = Capture::new(true);

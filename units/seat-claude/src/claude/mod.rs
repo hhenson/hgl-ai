@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::shared::login::Logins;
-use crate::shared::proc::Limits;
+use hgl_ai_kit::adaptor::login::Logins;
+use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
+use hgl_ai_kit::adaptor::unattended;
 
 /// The runtime, as the contracts name it.
 pub const RUNTIME: &str = "claude";
@@ -31,11 +32,43 @@ pub const UNIT: &str = "seat-claude";
 pub const VARIABLE: &str = "CLAUDE_CONFIG_DIR";
 
 /// Inherited variables that would override a login directory: a run drops them
-/// (v2 `login::overriding_credentials`). [`crate::shared::proc::allows`] holds them out.
+/// (v2 `login::overriding_credentials`). The login environment excludes them.
 pub const OVERRIDING_CREDENTIALS: [&str; 3] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
+];
+
+const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
+    exclude: &[
+        VARIABLE,
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CODEX_HOME",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+    ],
+    exclude_prefixes: &["ANTHROPIC_"],
+};
+
+// The kit always masks the per-turn note token.
+const SECRET_KEYS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+];
+
+// Keep v2's unattended settings in addition to the kit's BROWSER default.
+const UNATTENDED: &[(&str, &str)] = &[
+    ("GH_BROWSER", "/usr/bin/false"),
+    ("GH_PROMPT_DISABLED", "1"),
+    ("AGY_CLI_NONINTERACTIVE_HEADLESS", "1"),
+    ("AGY_CLI_INTERACTIVE_HEADLESS", "0"),
+    #[cfg(target_os = "macos")]
+    ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
 ];
 
 /// Whether this platform keeps a login in a directory of its own: v2's login profiles
@@ -115,7 +148,7 @@ impl Config {
             limits.max_line = n;
         }
         Ok(Config {
-            env: crate::shared::proc::inherited(ctx),
+            env: LOGIN_ENV.inherited(ctx),
             login_dir: LOGIN_DIR,
             device: false,
             logins: Logins {
@@ -174,7 +207,7 @@ const MAX_VERSION_OUTPUT: u64 = 4096;
 pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
-    let base = crate::shared::unattended::command(&cfg.program, &cfg.env)
+    let base = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
     cmd.arg("--version")
@@ -255,7 +288,7 @@ mod tests {
             "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='/state/claude-b' claude auth status"
         );
         for key in OVERRIDING_CREDENTIALS {
-            assert!(!crate::shared::proc::allows(key.as_ref()), "{key}");
+            assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");
         }
     }
 

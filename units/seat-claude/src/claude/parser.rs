@@ -3,8 +3,8 @@
 
 use serde_json::Value;
 
-use crate::shared::stamp::utc_stamp;
-use crate::shared::turn::{Parsed, is_network, is_quota, is_rate_limit, str_at};
+use hgl_ai_kit::adaptor::turn::{Parsed, is_network, is_quota, is_rate_limit, str_at};
+use hgl_ai_kit::clock::utc_stamp;
 
 /// 9999-12-31T23:59:59Z: the last second a `YYYYMMDDTHHMMSSZ` stamp holds.
 const MAX_STAMP_SECONDS: i64 = 253_402_300_799;

@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::shared::binding::Binding;
-use crate::shared::login::{binding_dir, forgotten_mark, private_dir};
-use crate::shared::stamp::sha256_hex;
+use hgl_ai_kit::adaptor::binding::Binding;
+use hgl_ai_kit::adaptor::login::{binding_dir, forgotten_mark, private_dir};
+use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 /// The adaptor's tag of the session a binding's directory keeps.
 pub const TAG: &str = "hgl-session.json";
@@ -419,7 +419,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::binding::session_name;
+    use hgl_ai_kit::adaptor::binding::session_name;
 
     fn binding(n: u64) -> Binding {
         Binding::from_value(&json!({

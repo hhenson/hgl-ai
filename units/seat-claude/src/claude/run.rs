@@ -11,15 +11,15 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::Config;
 use super::command::{TurnInput, command};
 use super::parser::Parser;
 use super::session::{self, Tag};
-use crate::shared::binding::{Binding, account_ok, model_ok};
-use crate::shared::capture::Capture;
-use crate::shared::login::LoginError;
-use crate::shared::proc::{self, Ended};
-use crate::shared::turn::ended;
+use super::{Config, SECRET_KEYS, UNATTENDED};
+use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::capture::{Capture, Captured};
+use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
+use hgl_ai_kit::adaptor::proc::{self, Ended};
+use hgl_ai_kit::adaptor::turn::ended;
 
 /// The longest prompt read from stdin.
 pub const MAX_PROMPT: usize = 16 << 20;
@@ -180,7 +180,7 @@ pub async fn run(
     mut out: impl FnMut(&Value),
 ) -> (bool, Value) {
     // A refused `--resume` is refused before the binding's directory is made.
-    let dir = crate::shared::login::binding_dir(&r.login, &r.binding);
+    let dir = binding_dir(&r.login, &r.binding);
     let resume = match &r.resume {
         Some(s) => match session::resume(&r.login, &r.binding, &dir, s, &r.cwd) {
             Ok(id) => Some(id),
@@ -209,7 +209,7 @@ pub async fn run(
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
     spec.env.push((super::VARIABLE.into(), dir.clone().into()));
-    let masker = proc::launch_masker(&spec);
+    let masker = proc::launch_masker(&spec, SECRET_KEYS);
     let marker = format!("seat-claude-{}", uuid::Uuid::new_v4());
 
     // The tag names the session that this binding continues next. It is written before
@@ -234,7 +234,7 @@ pub async fn run(
     let mut started = false;
     let mut usage = false;
     let mut limit: Option<Map<String, Value>> = None;
-    let ran = proc::run(&spec, &masker, cfg.limits, &marker, |line| {
+    let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
         parser.line(line);
         super::capture::line(&mut capture, line);
         if !started && let Some(id) = parser.session_id() {
@@ -291,9 +291,9 @@ pub async fn run(
 }
 
 /// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
-fn write_capture(dir: &Path, c: &crate::shared::capture::Captured) -> std::io::Result<PathBuf> {
+fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
     let captures = dir.join("captures");
-    crate::shared::login::private_dir(&captures)?;
+    private_dir(&captures)?;
     let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
     std::fs::write(&file, serde_json::to_vec(c)?)?;
     Ok(file)
@@ -472,7 +472,7 @@ mod tests {
                 .unwrap()
                 .contains("not a session")
         );
-        let dir = crate::shared::login::binding_dir(&ready.login, &ready.binding);
+        let dir = binding_dir(&ready.login, &ready.binding);
         assert!(!dir.exists());
     }
 }
