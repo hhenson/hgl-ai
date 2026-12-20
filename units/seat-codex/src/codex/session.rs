@@ -391,16 +391,21 @@ pub fn import(
         }
         private_dir(&day).map_err(|e| Refusal::io("rollout directory", e))?;
     }
-    let path = match find(&dir, &tag.id) {
-        Some(path) if matches_id(&path, &tag.id) => path,
+    match find(&dir, &tag.id) {
+        Some(path) if matches_id(&path, &tag.id) => save(&path, text.as_bytes()),
         Some(_) => return Err(Refusal::new("bad-bundle", "conflicting rollout id")),
-        None => day.join(format!(
-            "rollout-{}-{}.jsonl",
-            time.format("%Y-%m-%dT%H-%M-%S"),
-            tag.id
-        )),
-    };
-    save(&path, text.as_bytes()).map_err(|e| Refusal::io("writing the session", e))?;
+        None => {
+            // An exact-name miss can still alias an existing file on a
+            // case-insensitive volume. Install without replacing any entry.
+            let path = day.join(format!(
+                "rollout-{}-{}.jsonl",
+                time.format("%Y-%m-%dT%H-%M-%S"),
+                tag.id
+            ));
+            save_new(&day, &path, text.as_bytes())
+        }
+    }
+    .map_err(|e| Refusal::io("writing the session", e))?;
     write_tag(&dir, &tag).map_err(|e| Refusal::io("writing the session's tag", e))?;
     // A new copy is not a forgotten one.
     let mark = forgotten_mark(login, b);
@@ -413,6 +418,13 @@ pub fn import(
         save(&mark, kept.as_bytes()).map_err(|e| Refusal::io("the forgotten mark", e))?;
     }
     Ok(tag)
+}
+
+fn save_new(day: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(day)?;
+    tmp.write_all(bytes)?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
 }
 
 /// Rebuild only user and assistant message text. No source account,
@@ -547,17 +559,18 @@ mod tests {
         assert_eq!(resume(&login, &b, &dir, &tag.id, "gpt-5").unwrap(), tag.id);
     }
 
+    fn bundle(id: &str) -> String {
+        std::str::from_utf8(BUNDLE)
+            .unwrap()
+            .replace("00000000-0000-4000-8000-000000000002", id)
+    }
+
     #[test]
     fn full_import_and_resume_require_the_exact_rollout_id() {
         let root = tempfile::tempdir().unwrap();
         let login = root.path();
         let b = binding();
         let dir = binding_dir(login, &b);
-        let bundle = |id: &str| {
-            std::str::from_utf8(BUNDLE)
-                .unwrap()
-                .replace("00000000-0000-4000-8000-000000000002", id)
-        };
         let load = |id: &str| import(login, &b, bundle(id).as_bytes(), Level::Full, "m", "1", "m");
         load("x-y").unwrap();
         assert!(find(&dir, "y").is_none());
@@ -572,6 +585,36 @@ mod tests {
         assert!(resume(login, &b, &dir, &tag.name, "m").is_err());
         assert!(load("y").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), bundle("other"));
+    }
+
+    #[test]
+    fn a_new_rollout_cannot_replace_an_alias_or_change_the_tag() {
+        let root = tempfile::tempdir().unwrap();
+        let login = root.path();
+        let b = binding();
+        let dir = binding_dir(login, &b);
+        let load = |id: &str| import(login, &b, bundle(id).as_bytes(), Level::Full, "m", "1", "m");
+        let tag = load("Y").unwrap();
+        let original = find(&dir, "Y").unwrap();
+        let alias = original.with_file_name(
+            original
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace("-Y.jsonl", "-y.jsonl"),
+        );
+        // Case-insensitive filesystems already have the collision. Elsewhere
+        // create an occupied name that the regular-file search also misses.
+        if !alias.exists() {
+            symlink(&original, &alias).unwrap();
+        }
+        assert!(find(&dir, "y").is_none());
+        assert!(load("y").is_err());
+        assert_eq!(fs::read_to_string(&original).unwrap(), bundle("Y"));
+        assert_eq!(fs::read_to_string(&alias).unwrap(), bundle("Y"));
+        assert_eq!(read_tag(&dir), Some(tag.clone()));
+        assert_eq!(load("Y").unwrap(), tag);
     }
 
     #[test]

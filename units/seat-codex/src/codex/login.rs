@@ -64,12 +64,20 @@ static DEVICE: LazyLock<Regex> =
 struct Challenge {
     address: Option<String>,
     code: Option<String>,
+    awaiting_code: bool,
 }
 
 impl Challenge {
     fn line(&mut self, text: &str) -> Option<(&str, &str)> {
         let text = ANSI.replace_all(text, "");
         let line = text.trim();
+        if line.is_empty() {
+            return None;
+        }
+        // Only the next nonempty line of the CLI's code prompt is a candidate.
+        // Diagnostics on this same stream can have exactly the code's shape.
+        let prompted = self.awaiting_code;
+        self.awaiting_code = line.starts_with("2. Enter this one-time code");
         if let Some((host, path)) = line
             .strip_prefix("https://")
             .and_then(|s| s.split_once('/'))
@@ -77,7 +85,7 @@ impl Challenge {
             && matches!(path, "codex/device" | "codex/device/")
         {
             self.address = Some(line.to_owned());
-        } else if DEVICE.is_match(line) {
+        } else if prompted && DEVICE.is_match(line) {
             self.code = Some(line.to_owned());
         }
         self.address.as_deref().zip(self.code.as_deref())
@@ -210,6 +218,26 @@ pub async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_prompted_code_completes_the_device_challenge() {
+        let address = "https://login.example/codex/device";
+        let prompt = "2. Enter this one-time code (expires in 15 minutes)";
+        for lines in [
+            ["INFO-1234", address, "WARN-5678", prompt, "ABCD-EFGH"],
+            ["INFO-1234", prompt, "ABCD-EFGH", "WARN-5678", address],
+        ] {
+            let mut challenge = Challenge::default();
+            for line in &lines[..4] {
+                assert_eq!(challenge.line(line), None, "{line}");
+            }
+            assert_eq!(challenge.line(lines[4]), Some((address, "ABCD-EFGH")));
+        }
+        let mut interrupted = Challenge::default();
+        for line in [address, prompt, "diagnostic", "INFO-1234"] {
+            assert_eq!(interrupted.line(line), None);
+        }
+    }
 
     #[test]
     fn the_request_is_an_account_and_a_way() {
