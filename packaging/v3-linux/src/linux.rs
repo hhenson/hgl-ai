@@ -150,7 +150,7 @@ impl<'a> Host<'a> {
             &output("df", &["-Pk", paths.root.to_str().unwrap()])?,
         )?;
         let mut pid = None;
-        for role in [HUB, "builder", "tester"] {
+        for role in crate::plan::services() {
             let path = paths.unit(role);
             let state = self.control(&[
                 "show",
@@ -195,13 +195,14 @@ impl<'a> Host<'a> {
             // Also catch a wrong client address or a socket bound without listen().
             for (addr, port) in [
                 (self.profile.listen, self.profile.client),
-                (std::net::Ipv4Addr::LOCALHOST, self.profile.local),
                 (std::net::Ipv4Addr::LOCALHOST, self.profile.monitor),
             ] {
                 std::net::TcpListener::bind((addr, port))
                     .context("cannot bind requested endpoint")?;
             }
         }
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.profile.local))
+            .context("reserved console port in use")?;
         Ok(pid)
     }
 }
@@ -286,6 +287,7 @@ fn listeners(p: &Profile, text: &str, pid: Option<u32>) -> Result<()> {
         let (addr, port) = endpoint.rsplit_once(':').context("unreadable listener")?;
         let port = port.parse::<u16>()?;
         if p.ports().contains(&port) {
+            ensure!(port != p.local, "reserved console port in use");
             let id = pid.context("port occupied")?;
             let expected = if port == p.client {
                 p.listen
@@ -302,7 +304,7 @@ fn listeners(p: &Profile, text: &str, pid: Option<u32>) -> Result<()> {
             seen.push(port);
         }
     }
-    ensure!(pid.is_none() || seen.len() == 3, "missing hub endpoint");
+    ensure!(pid.is_none() || seen.len() == 2, "missing hub endpoint");
     Ok(())
 }
 
@@ -316,7 +318,7 @@ mod tests {
             account: "svc".into(),
             uid: 42,
             home: "/srv/example".into(),
-            hosts: vec!["work".into()],
+            host: "work".into(),
             listen: "10.0.0.8".parse().unwrap(),
             client: 18001,
             local: 18002,
@@ -328,8 +330,8 @@ mod tests {
 
     #[test]
     fn absent_user_manager_and_conflicting_units_fail_closed() {
-        let path = Path::new("hgl-v3-hub.service");
-        let state = "Id=hgl-v3-hub.service\nDropInPaths=\nLoadState=not-found\nActiveState=inactive\nMainPID=0";
+        let path = Path::new("hgl-v3-nats.service");
+        let state = "Id=hgl-v3-nats.service\nDropInPaths=\nLoadState=not-found\nActiveState=inactive\nMainPID=0";
         assert!(manager("", path, true, false).is_err());
         assert_eq!(manager(state, path, true, false).unwrap(), None);
         assert!(manager(state, path, true, true).is_err());
@@ -350,9 +352,9 @@ mod tests {
     fn ports_are_exclusive_to_the_manager_pid() {
         let p = profile();
         let table = "LISTEN 0 64 10.0.0.8:18001 *:* users:((\"nats-server\",pid=72,fd=3))
-LISTEN 0 64 127.0.0.1:18002 *:* users:((\"nats-server\",pid=72,fd=4))
 LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         listeners(&p, table, Some(72)).unwrap();
+        assert!(listeners(&p, &table.replace("18003", "18002"), Some(72)).is_err());
         assert!(listeners(&p, table, None).is_err());
         assert!(listeners(&p, table, Some(2)).is_err());
         assert!(listeners(&p, &table.replace("127.0.0.1", "0.0.0.0"), Some(72)).is_err());
@@ -380,6 +382,14 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p.memory_mib += 1;
         assert!(resources(&p, memory, disk).is_err());
         p.file_mib = 0;
+        assert!(p.validate().is_err());
+        p.memory_mib = 4096;
+        p.file_mib = 65536;
+        p.validate().unwrap();
+        p.memory_mib += 1;
+        assert!(p.validate().is_err());
+        p.memory_mib -= 1;
+        p.file_mib += 1;
         assert!(p.validate().is_err());
         p = profile();
         p.home = "/srv/../elsewhere".into();

@@ -18,13 +18,18 @@ use crate::{
     linux::Host,
 };
 
-pub const HUB: &str = "hub";
-const SERVICE: &str = "hgl-v3-hub.service";
+pub const HUB: &str = "nats";
+const SERVICE: &str = "hgl-v3-nats.service";
+
+pub fn services() -> impl Iterator<Item = &'static str> {
+    std::iter::once(HUB).chain(hub::APPLICATIONS.iter().copied())
+}
 
 pub struct Paths {
     pub root: PathBuf,
     units: PathBuf,
     logs: PathBuf,
+    work: PathBuf,
 }
 
 impl Paths {
@@ -41,6 +46,7 @@ impl Paths {
             root: check(".local/share/hgl-v3/nats")?,
             units: check(".config/systemd/user")?,
             logs: check(".local/state/hgl-v3/logs")?,
+            work: check("work")?.join("hgl-v3"),
         })
     }
 
@@ -123,9 +129,14 @@ fn service(role: &str, server: &Path, monitor: u16) -> String {
         )
     } else {
         let program = format!("%h/.local/share/hgl-v3/bin/{role}");
+        let env = if role == "bridge" {
+            "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n"
+        } else {
+            ""
+        };
         (
             format!("After={SERVICE}\nConditionFileIsExecutable={program}\n"),
-            format!("ExecStart={program}\n"),
+            format!("{env}ExecStart={program}\n"),
         )
     };
     format!(
@@ -143,6 +154,7 @@ struct Plan {
     keys: Keys,
     conf: String,
     files: Vec<(PathBuf, String)>,
+    dirs: Vec<PathBuf>,
     config_changed: bool,
 }
 
@@ -151,9 +163,10 @@ impl Plan {
         let root = &paths.root;
         let marker = root.join("admin.cred");
         let binding = format!(
-            "# hgl-v3 {} {} {} {} {} {} {}\n",
+            "# hgl-v3 {} {} {} {} {} {} {} {}\n",
             p.uid,
             p.machine,
+            p.host,
             p.home.display(),
             p.listen,
             p.client,
@@ -217,13 +230,17 @@ impl Plan {
         if regular(&root.join("nats.pid"), p.uid)? {
             ensure!(old.is_some(), "unknown PID file");
         }
-        let origin = format!("# issued by {}\n", admin.public_key());
         let mut users = Vec::new();
-        for id in hub::identities(layout, &p.hosts)? {
-            let file = creds.join(format!("{id}.cred"));
-            let prior = old
+        for (principal, id) in hub::principals(layout, &p.host)? {
+            let origin = format!("# issued by {} for {principal}\n", admin.public_key());
+            let file = creds.join(format!("{principal}.cred"));
+            let label = format!("  # {id}");
+            let prior: Vec<_> = old
                 .as_deref()
-                .and_then(|s| s.lines().find(|l| l.ends_with(&format!("  # {id}"))));
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.ends_with(&label))
+                .collect();
             let c = if regular(&file, p.uid)? {
                 let key = Credential::load(&id, &file)
                     .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
@@ -231,15 +248,15 @@ impl Plan {
                     fs::read_to_string(&file)? == format!("{origin}{}", key.render()),
                     "foreign identity file"
                 );
-                if let Some(line) = prior {
+                if !prior.is_empty() {
                     ensure!(
-                        line.contains(&format!(r#"nkey: "{}","#, key.public_key())),
+                        prior.iter().any(|line|line.contains(&format!(r#"nkey: "{}","#, key.public_key()))),
                         "identity key mismatch"
                     );
                 }
                 key
             } else {
-                ensure!(prior.is_none(), "missing issued key, restore it");
+                ensure!(prior.is_empty(), "missing issued key, restore it");
                 let c = Credential::generate(&id)?;
                 files.push((file, format!("{origin}{}", c.render())));
                 c
@@ -249,11 +266,52 @@ impl Plan {
         let keys = Keys { admin, users };
         let conf = keys.render(layout, p, root)?;
         let config_changed = old.as_deref() != Some(&conf);
+        let base = root.parent().unwrap();
+        let mut dirs = Vec::new();
+        for path in [
+            "bin",
+            "tools",
+            "skills",
+            "logins",
+            "sessions",
+            "build",
+            "test",
+            "bridge",
+            "contracts",
+        ]
+        .into_iter()
+        .map(|name| base.join(name))
+        .chain([paths.work.clone()])
+        {
+            if present(&path)? {
+                owned_dir(&path, p.uid)?;
+                ensure!(
+                    path.symlink_metadata()?.mode() & 0o777 == 0o700,
+                    "nonprivate application directory"
+                );
+            } else {
+                dirs.push(path);
+            }
+        }
+        let settings = base.join("bridge/host.toml");
+        let bridge = format!(
+            "[bridge]\nhost = \"{}\"\nroles = \"{base}/bin/roles\"\ndata_dir = \"{base}/bridge\"\ncontracts = \"{base}/contracts\"\n",
+            p.host,
+            base = base.display()
+        );
+        if let Some(text) = read(&settings, p.uid)? {
+            ensure!(
+                existing.is_some() && text == bridge,
+                "bridge settings collision"
+            );
+        } else {
+            files.push((settings, bridge));
+        }
         let wants = paths.units.join("default.target.wants");
         if present(&wants)? {
             owned_dir(&wants, p.uid)?;
         }
-        for role in [HUB, "builder", "tester"] {
+        for role in services() {
             let unit = paths.unit(role);
             let link = wants.join(unit.file_name().unwrap());
             if present(&link)? {
@@ -284,6 +342,7 @@ impl Plan {
             keys,
             conf,
             files,
+            dirs,
             config_changed,
         })
     }
@@ -316,6 +375,9 @@ impl Plan {
                 DirBuilder::new().mode(0o700).create(path)?;
             }
         }
+        for dir in &self.dirs {
+            DirBuilder::new().mode(0o700).create(dir)?;
+        }
         for (path, data) in &self.files {
             if !path.ends_with("admin.cred") {
                 write(path, data)?;
@@ -345,12 +407,14 @@ pub async fn run(p: &Profile, host: &Host<'_>, mode: Mode) -> Result<()> {
         false
     };
     println!(
-        "preflight passed, {} new files, config change {}, activation needed {}",
+        "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
+        plan.dirs.len(),
         plan.files.len(),
         plan.config_changed,
         !current
     );
-    println!("builder and tester stopped, awaiting reviewed programs");
+    println!("applications stopped (including bridge, builder and tester), pending configuration");
+    println!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
         Mode::Prepare => return Ok(()),
         Mode::Apply => {
@@ -366,7 +430,7 @@ pub async fn run(p: &Profile, host: &Host<'_>, mode: Mode) -> Result<()> {
             }
         }
         Mode::Verify => ensure!(
-            plan.files.is_empty() && !plan.config_changed && current,
+            plan.dirs.is_empty() && plan.files.is_empty() && !plan.config_changed && current,
             "service drift"
         ),
     }

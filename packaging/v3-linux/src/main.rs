@@ -17,7 +17,7 @@ struct Profile {
     account: String,
     uid: u32,
     home: PathBuf,
-    hosts: Vec<String>,
+    host: String,
     listen: Ipv4Addr,
     client: u16,
     local: u16,
@@ -72,8 +72,8 @@ impl Profile {
             "invalid or duplicate ports"
         );
         ensure!(
-            self.memory_mib >= 64 && self.file_mib >= 64,
-            "insufficient JetStream limits"
+            (64..=4096).contains(&self.memory_mib) && (64..=65536).contains(&self.file_mib),
+            "JetStream limits outside pilot bounds"
         );
         Ok(())
     }

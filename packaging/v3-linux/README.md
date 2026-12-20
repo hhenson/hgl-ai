@@ -26,6 +26,7 @@ symlinks or group/other write access.
 - `.config/systemd/user`
 - `.local/share/hgl-v3/nats` (empty at first install)
 - `.local/state/hgl-v3/logs`
+- `work`
 
 Create an operator-owned 0600 TOML profile outside the checkout. Use the
 private reservation in #2675 comment 96024. Never include credentials.
@@ -34,10 +35,10 @@ private reservation in #2675 comment 96024. Never include credentials.
 | --- | --- |
 | `machine`, `account`, `home` | Strings matching remote `uname -n`, service login and absolute registered home |
 | `uid` | Numeric service UID |
-| `hosts` | Nonempty array of distinct fleet host tokens for per-host identities |
+| `host` | Single Linux fleet host token for both the bridge setting and its identity |
 | `listen` | Private IPv4 string on the encrypted fleet network, including shared address space |
-| `client`, `local`, `monitor` | Three distinct reserved integer ports above 1023 for NATS, loopback WebSocket and loopback HTTP |
-| `memory_mib`, `file_mib` | Positive integer JetStream limits of at least 64 MiB each, within free resources. Leave headroom for v2 and logs. |
+| `client`, `local`, `monitor` | Three distinct reserved integer ports above 1023 for private NATS, future loopback WebSocket and loopback HTTP. Leave the WebSocket port unused until a console origin is configured. |
+| `memory_mib`, `file_mib` | Integer JetStream ceilings of 4096 and 65536 MiB respectively, reducible to 64 each. Check free resources and allow headroom for v2, builds and logs. |
 
 ## Run
 
@@ -55,39 +56,61 @@ set -e
 `prepare` checks the host, user, resources, manager, files and listeners
 without writing. `apply` takes the same directory lock, validates the
 candidate with `nats-server -t`, installs private files by rename, reloads
-the user manager and enables only `hgl-v3-hub.service`. A changed config
+the user manager and enables only `hgl-v3-nats.service`. A changed config
 restarts that service. It applies the kit layout and runs verification.
 `verify` checks the running generation, health and limits, stream and bucket
 settings, every identity's authentication, unit reads and a denied operator
 consumer lookup. No verification message enters a stream.
 
-For #2412/#2426, all paths below are relative to the service home.
+## First Linux profile and handoff to #2412/#2426
+
+Start empty. The kit reads all 24 hub contracts, retains accounts without
+users and provisions EVT, NOTE, REQ, REPLY and 17 document buckets. Only
+the operator CLI and the following Linux processes get user keys.
+
+- `rules`, `state`, `usage`, `forge`, `coordinator`, `lander`, `builder`, `tester`.
+- One `bridge.<host>`. Keep the Mac bridge out until that host joins.
+  Builder and tester are singletons under #2544. Keep Mac jobs stopped.
+- `deploy` and `deploy-agent` have different NKeys for the same `deploy`
+  identity. Only the service may hold an order signing seed. Signing,
+  automatic rolls and host helpers are separate (#2667).
+
+All paths below are relative to the service home.
 
 - `.local/share/hgl-v3/nats/` holds `nats.conf`, `nats.pid`, `store/`,
-  `admin.cred` and `credentials/<identity>.cred`. Keep the admin seed on
-  the hub. Deliver only the required identity file to each consumer through
-  private staging. Distribution is separate.
-- `.config/systemd/user/hgl-v3-{hub,builder,tester}.service` logs to
+  `admin.cred` and `credentials/<principal>.cred`. Keep the HUB admin
+  separate from `operator.cred`. Deliver only each consumer's own file
+  through private staging. Distribution is separate.
+- `.config/systemd/user/hgl-v3-<role>.service` logs to
   `.local/state/hgl-v3/logs/<role>.log`. The hub runs the detected server.
-  Builder and tester stay disabled and stopped. Their future entry points
-  are reviewed no-argument executables in `.local/share/hgl-v3/bin/`
-  named `builder` and `tester`. Enabling them ends this bootstrap phase.
+  All applications stay disabled and stopped. Future reviewed no-argument
+  entry points go in `.local/share/hgl-v3/bin/<role>`. The bridge gets
+  `HGL_AI_HOST_FILE` pointing to `.local/share/hgl-v3/bridge/host.toml`.
+  Complete worker configuration before enabling any application.
+- `work/hgl-v3` and the sibling directories under `.local/share/hgl-v3/`
+  (`tools`, `skills`, `logins`, `sessions`, `build`, `test`, `contracts`,
+  `bin`, `bridge`, `nats`) are private. Same-UID processes still need cap
+  confinement. Before admission verify login isolation, individual binding
+  sessions and role grants as the service user. Never grant seats, builds
+  or tests the shared parent, bridge state or NATS tree. Start at N=1 and
+  stagger author and reviewer after checking aggregate headroom.
 - After interruption rerun the same invocation. Restore missing issued keys
   from private backup. Investigate collisions without deleting the store.
-  To back out, run `systemctl --user disable --now hgl-v3-hub.service` in
+  To back out, run `systemctl --user disable --now hgl-v3-nats.service` in
   the same service user manager. Keep its files.
-- Rebuild and apply for changed grants or host lists. The renderer drops
-  removed identities from NATS and leaves their private files for recovery.
-  The kit currently grants common reads as tracked by #2479. When its layout
-  takes unit manifests, include those inputs in the embedded contract set.
-  No extra test grants are added here.
+- **Read isolation is pending #2479.** The kit grants reads of all events,
+  notes and identified buckets. It does not yet read `unit.toml`. Include
+  those inputs when the kit takes them, rebuild and apply with applications
+  stopped. Verify allowed and denied reads against `consumes` before relying
+  on isolation. Keep the same host and issued keys during reconciliation.
 
 Redacted handoff example (fill from actual output only)
 
 ```text
 Reviewed revision <sha>. Preflight <result>. Hub <active or failed>.
 Health and bounds <result>. Streams and buckets <result>, <count> created.
-Authorized <count>, denial <result>. Builder and tester <status>.
+Authorized <count>, denial <result>. Bridge and other applications <status>.
+Shared reads pending #2479. Linux singleton builder and tester only (#2544).
 ```
 
 ## Provenance and checks

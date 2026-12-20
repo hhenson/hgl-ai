@@ -1,5 +1,6 @@
 use super::*;
 use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
+use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
 use std::os::unix::fs::symlink;
 
 fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
@@ -9,6 +10,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         ".config/systemd/user",
         ".local/share/hgl-v3/nats",
         ".local/state/hgl-v3/logs",
+        "work",
     ] {
         DirBuilder::new()
             .mode(0o700)
@@ -20,7 +22,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         account: "svc".into(),
         uid: home.metadata()?.uid(),
         home,
-        hosts: vec!["one".into(), "two".into()],
+        host: "one".into(),
         listen: "127.0.0.1".parse()?,
         client: 0,
         local: 0,
@@ -36,13 +38,17 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
 async fn isolated_jetstream() -> Result<()> {
     let (dir, mut p, paths, server) = setup()?;
     let layout = hub::contracts()?;
+    assert_eq!(
+        layout,
+        Layout::read(Path::new("../../contracts")).map_err(anyhow::Error::msg)?
+    );
     let plan = Plan::build(&p, &paths, &server, &layout)?;
     plan.install(&paths, &server)?;
     let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
     assert!(
         conf.contains("max_memory_store: 134217728") && conf.contains("max_file_store: 268435456")
     );
-    assert!(!conf.contains("seed ="));
+    assert!(!conf.contains("seed =") && !conf.contains("websocket"));
     let hub = HubOptions::conf(conf.replace("127.0.0.1:0", "127.0.0.1:-1"))
         .dir(dir.path())
         .start();
@@ -57,7 +63,23 @@ async fn isolated_jetstream() -> Result<()> {
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
     hub::provision(&js, &layout, true).await?;
+    assert_eq!(js.query_account().await?.streams, 21);
     plan.keys.access(hub.url(), &layout).await?;
+    let key = Credential::load(
+        "bridge.one",
+        &paths.root.join("credentials/bridge.one.cred"),
+    )?;
+    let clock = std::sync::Arc::new(ScriptedClock::at_epoch());
+    let bridge = NatsHub::connect_with(hub.url(), &key, clock.clone()).await?;
+    assert!(bridge.doc_get("doc.bridge.check").await?.is_none());
+    let denied = bridge
+        .request(
+            Draft::new("req.lander.land", serde_json::json!({})),
+            clock.now(),
+        )
+        .await;
+    assert!(matches!(denied,Err(HubError::Denied{ref subject,..}) if subject=="req.lander.land"));
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
     let kv = js.get_key_value("doc_builder").await?;
     kv.put("keep", "data".into()).await?;
     let again = Plan::build(&p, &paths, &server, &layout)?;
@@ -108,24 +130,24 @@ fn interruption_collision_and_validation() -> Result<()> {
 }
 
 #[test]
-fn changing_hosts_reconciles_grants_without_rotating_other_keys() -> Result<()> {
-    let (_dir, mut p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
+    let (_dir, p, paths, server) = setup()?;
+    let mut layout = hub::contracts()?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server)?;
     let builder = paths.root.join("credentials/builder.cred");
     let original = fs::read(&builder)?;
-    p.hosts = vec!["two".into(), "three".into()];
+    layout.requests.retain(|r| r.name != "req.builder.run");
     let next = Plan::build(&p, &paths, &server, &layout)?;
     assert!(next.config_changed);
-    assert!(next.conf.contains("# bridge.three\n") && !next.conf.contains("# bridge.one\n"));
+    assert!(first.conf.contains("req.builder.run") && !next.conf.contains("req.builder.run"));
     let line = next
         .conf
         .lines()
-        .find(|l| l.ends_with("# bridge.three"))
+        .find(|l| l.ends_with("# bridge.one"))
         .unwrap();
     assert!(
-        line.contains("MSG.NEXT.REQ.req_bridge~three")
+        line.contains("MSG.NEXT.REQ.req_bridge~one")
             && !line.contains("MSG.NEXT.REQ.req_bridge~two")
     );
     assert_ne!(
@@ -136,6 +158,73 @@ fn changing_hosts_reconciles_grants_without_rotating_other_keys() -> Result<()> 
     assert!(fs::read(&builder)? == original);
     assert!(!Plan::build(&p, &paths, &server, &layout)?.config_changed);
     fs::write(&builder, Credential::generate("builder")?.render())?;
+    assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    Ok(())
+}
+
+#[test]
+fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
+    let (_dir, mut p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    let plan = Plan::build(&p, &paths, &server, &layout)?;
+    let base = paths.root.parent().unwrap();
+    assert!(!base.join("bin/bridge").exists());
+    assert_eq!(plan.dirs.len(), 10);
+    plan.install(&paths, &server)?;
+    for dir in &plan.dirs {
+        assert_eq!(dir.metadata()?.mode() & 0o777, 0o700);
+        assert!(!paths.root.starts_with(dir) && !dir.starts_with(&paths.root));
+    }
+    let unit = fs::read_to_string(paths.unit("bridge"))?;
+    assert!(unit.contains("ConditionFileIsExecutable=%h/.local/share/hgl-v3/bin/bridge"));
+    assert!(unit.contains("HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml"));
+    let settings = fs::read_to_string(base.join("bridge/host.toml"))?;
+    let parsed: toml::Value = toml::from_str(&settings)?;
+    assert_eq!(parsed["bridge"]["host"].as_str(), Some("one"));
+    assert!(!settings.contains(".cred"));
+    let mut ids = plan
+        .keys
+        .users
+        .iter()
+        .map(|key| key.identity.as_str())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "bridge.one",
+            "builder",
+            "coordinator",
+            "deploy",
+            "deploy",
+            "forge",
+            "lander",
+            "operator",
+            "rules",
+            "state",
+            "tester",
+            "usage"
+        ]
+    );
+    let load = |name: &str| {
+        Credential::load(
+            "deploy",
+            &paths.root.join(format!("credentials/{name}.cred")),
+        )
+    };
+    assert_ne!(load("deploy")?, load("deploy-agent")?);
+    let line = plan
+        .conf
+        .lines()
+        .find(|l| l.ends_with("# bridge.one"))
+        .unwrap();
+    assert!(line.contains("req.builder.run") && !line.contains("req.lander.land"));
+    assert!(plan.conf.contains("\"console\" {\n    users: [\n    ]"));
+    p.host = "other".into();
+    assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    p.host = "one".into();
+    fs::remove_dir(base.join("tools"))?;
+    symlink(&paths.root, base.join("tools"))?;
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
     Ok(())
 }

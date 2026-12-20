@@ -27,25 +27,58 @@ pub fn contracts() -> Result<Layout> {
     Layout::from_files(&inputs).map_err(anyhow::Error::msg)
 }
 
-pub fn identities(layout: &Layout, hosts: &[String]) -> Result<BTreeSet<String>> {
-    ensure!(
-        !hosts.is_empty() && hosts.iter().all(|h| is_host(h)),
-        "invalid host list"
-    );
-    let mut ids = BTreeSet::from([layout.operator.clone()]);
-    for unit in &layout.units {
-        if let Some(id) = &unit.identity {
-            if unit.per_host {
-                for host in hosts {
-                    ensure!(ids.insert(format!("{id}.{host}")), "duplicate identity");
-                }
-            } else {
-                ensure!(ids.insert(id.clone()), "duplicate identity");
-            }
-        }
+// Installed processes for the first Linux deployment (#2675). Only the kit
+// assigns identities and grants. A second deploy key serves the local agent.
+pub const APPLICATIONS: &[&str] = &[
+    "rules",
+    "state",
+    "usage",
+    "forge",
+    "coordinator",
+    "lander",
+    "builder",
+    "tester",
+    "bridge",
+    "deploy",
+    "deploy-agent",
+];
+
+pub fn principals(layout: &Layout, host: &str) -> Result<Vec<(String, String)>> {
+    ensure!(is_host(host), "invalid bridge host");
+    let mut out = vec![("operator".into(), layout.operator.clone())];
+    for &role in APPLICATIONS {
+        let account = if role == "deploy-agent" {
+            "deploy"
+        } else {
+            role
+        };
+        let unit = layout
+            .units
+            .iter()
+            .find(|u| u.unit == account)
+            .context("missing service contract")?;
+        let id = unit.identity.as_ref().context("service has no identity")?;
+        ensure!(
+            unit.per_host == (role == "bridge"),
+            "pilot identity scope changed"
+        );
+        let identity = if unit.per_host {
+            format!("{id}.{host}")
+        } else {
+            id.clone()
+        };
+        ensure!(
+            layout.account_of(&identity).as_deref() == Some(account),
+            "unexpected account"
+        );
+        let file = if unit.per_host {
+            identity.clone()
+        } else {
+            role.into()
+        };
+        out.push((file, identity));
     }
-    ensure!(!ids.contains("admin"), "admin identity reserved");
-    Ok(ids)
+    Ok(out)
 }
 
 pub struct Keys {
@@ -54,7 +87,7 @@ pub struct Keys {
 }
 
 impl Keys {
-    // v2 render_conf_ws, with a private monitor and explicit server-wide limits.
+    // v2 render_conf_ws without a console, with a private monitor and server-wide limits.
     pub fn render(&self, layout: &Layout, profile: &Profile, root: &Path) -> Result<String> {
         let users = self
             .users
@@ -82,16 +115,9 @@ jetstream {{
   max_memory_store: {memory}
   max_file_store: {file}
 }}
-websocket {{
-  host: "127.0.0.1"
-  port: {local}
-  no_tls: true
-  same_origin: true
-}}
 {accounts}"#,
             listen = profile.listen,
             client = profile.client,
-            local = profile.local,
             monitor = profile.monitor,
             root = root.display(),
             memory = profile.memory_bytes(),
@@ -142,7 +168,7 @@ websocket {{
             }
         }
         println!(
-            "authorized access confirmed for {} identities",
+            "authorized access confirmed for {} credentials",
             self.users.len()
         );
         Ok(())
