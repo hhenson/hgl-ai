@@ -258,10 +258,37 @@ fn ssh_g_output_names_the_target() {
     assert_eq!(target(&format!("hostname {PEER}\nport 22\nport x\n")), None);
 }
 
-/// v2 tests/proxy.rs. Dial both paths through the master process.
-#[cfg(feature = "integration")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Keep the LAN choice cached across the two connections regardless of host load.
+#[tokio::test(start_paused = true)]
 async fn a_master_takes_the_lan_path_and_falls_back_to_tailscale() {
+    let r = resolver(22, true);
+    let target = peer(22);
+    let s = Script::new(vec![Ok(()), Err("lan down".into()), Ok(())]);
+    let lan = lan_dial(22, PEER);
+    let addr = SocketAddr::new(wired(), 22);
+
+    let path = connect(&r, "win1", Some(&target), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(path, format!("{PEER} ssh port 22: lan {addr} (config)"));
+    assert_eq!(s.dials(), std::slice::from_ref(&lan));
+    let probes = r_probes(&r);
+
+    let path = connect(&r, "win1", Some(&target), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(r_probes(&r), probes);
+    assert_eq!(s.dials(), [lan.clone(), lan, Dial::Alias]);
+    assert_eq!(
+        path,
+        format!("{PEER} ssh port 22: tailscale (lan {addr} failed)")
+    );
+}
+
+/// v2 tests/proxy.rs. The child and its control checks use wall-clock deadlines.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_process_master_dials_lan_then_falls_back_to_tailscale() {
     use crate::exec::ssh::Conn;
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();

@@ -848,7 +848,7 @@ impl Conn {
 
     // The fixture uses a regular file for its control channel, so no
     // socket path limit or runtime directory is needed.
-    #[cfg(all(test, feature = "integration"))]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn scripted_master(program: PathBuf, dir: &Path) -> Arc<Self> {
         let mut conn = Self::direct("win1", "peer", program, dir, Dialect::Posix).unwrap();
         let c = Arc::get_mut(&mut conn).unwrap();
