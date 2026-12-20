@@ -558,12 +558,12 @@ pub(crate) fn verify_input(
     tree: &str,
 ) -> Result<Option<String>, HostError> {
     let fail = || HostError::Failed("prepared checkout does not match the requested input".into());
-    let read = |args: &[&str]| {
-        let out = exec.git(&ws.src, args)?;
+    let value = |out: crate::exec::Out| {
         out.ok
             .then(|| out.stdout.trim_start_matches('\u{feff}').trim().to_owned())
             .ok_or_else(fail)
     };
+    let read = |args: &[&str]| value(exec.git(&ws.src, args)?);
     let head = meta.head.as_deref().ok_or_else(fail)?;
     if let Some(base) = &meta.base {
         let start = ws.base_sha.as_deref().ok_or_else(fail)?;
@@ -584,13 +584,14 @@ pub(crate) fn verify_input(
     }
     if !read(&[
         "--no-replace-objects",
+        "--no-optional-locks",
         "status",
         "--porcelain",
         "--untracked-files=normal",
         "--ignore-submodules=none",
     ])?
     .is_empty()
-        || read(&["--no-replace-objects", "write-tree"])? != tree
+        || value(exec.index_tree(&ws.src, &meta.repo)?)? != tree
     {
         return Err(fail());
     }
@@ -599,7 +600,13 @@ pub(crate) fn verify_input(
     // '-', '+' or 'U' for an absent, mismatched or conflicted checkout.
     let modules = exec.git(
         &ws.src,
-        &["--no-replace-objects", "submodule", "status", "--recursive"],
+        &[
+            "--no-replace-objects",
+            "--no-optional-locks",
+            "submodule",
+            "status",
+            "--recursive",
+        ],
     )?;
     if !modules.ok
         || modules

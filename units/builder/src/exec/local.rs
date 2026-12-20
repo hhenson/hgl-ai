@@ -510,6 +510,7 @@ impl Local {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_AUTHOR_NAME")
             .env_remove("GIT_AUTHOR_EMAIL")
             .env_remove("GIT_COMMITTER_NAME")
@@ -1329,6 +1330,17 @@ pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cance
     }
 }
 
+impl From<std::process::Output> for Out {
+    fn from(o: std::process::Output) -> Self {
+        Self {
+            ok: o.status.success(),
+            code: o.status.code(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    }
+}
+
 impl Executor for Local {
     fn kind(&self) -> &'static str {
         "local"
@@ -1392,13 +1404,13 @@ impl Executor for Local {
         let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        let o = self.capture_git(&cmd).map_err(fail)?;
-        Ok(Out {
-            ok: o.status.success(),
-            code: o.status.code(),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        })
+        self.capture_git(&cmd).map(Out::from).map_err(fail)
+    }
+
+    fn index_tree(&self, src: &str, repo: &str) -> Result<Out, HostError> {
+        self.read_index_tree(Path::new(src), repo)
+            .map(Out::from)
+            .map_err(|e| HostError::Failed(e.to_string()))
     }
 
     fn fetch_main(&self, src: &str, repo: &str) -> Result<(), HostError> {

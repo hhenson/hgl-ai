@@ -9,11 +9,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn pointer(path: &Path) -> Result<String> {
-    let file = File::options()
+fn open_file(path: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+}
+
+fn pointer(path: &Path) -> Result<String> {
+    let file = open_file(path)?;
     ensure!(file.metadata()?.is_file(), "invalid Git pointer");
     let mut text = String::new();
     file.take(8193).read_to_string(&mut text)?;
@@ -21,9 +25,14 @@ fn pointer(path: &Path) -> Result<String> {
     Ok(text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
+struct LinkedTree {
+    common: PathBuf,
+    gitdir: PathBuf,
+}
+
 // Match tree's worktrees/<name> registration in both directions. In
 // particular, never grant an arbitrary directory named by a .git file.
-fn shared_clone(src: &Path, repo: &str) -> Result<Option<PathBuf>> {
+fn linked_tree(src: &Path, repo: &str) -> Result<Option<LinkedTree>> {
     ensure!(
         src.canonicalize()? == src && hgl_ai_kit::hub::is_repo(repo),
         "invalid tree checkout"
@@ -59,7 +68,10 @@ fn shared_clone(src: &Path, repo: &str) -> Result<Option<PathBuf>> {
             && Path::new(&pointer(&gitdir.join("gitdir"))?) == link,
         "worktree does not belong to the tree clone for {repo}"
     );
-    Ok(Some(common.to_owned()))
+    Ok(Some(LinkedTree {
+        common: common.to_owned(),
+        gitdir,
+    }))
 }
 
 // When tree has a clone lock, coordinate with its own Git commands too.
@@ -100,8 +112,31 @@ fn tree_lock(common: &Path, repo: &str) -> Result<Option<File>> {
 }
 
 impl Local {
+    pub(super) fn read_index_tree(&self, src: &Path, repo: &str) -> Result<std::process::Output> {
+        let mut cmd = self.git_command(src, super::super::INDEX_TREE);
+        let Some(linked) = linked_tree(src, repo)? else {
+            return Ok(self.capture_git(&cmd)?);
+        };
+        // write-tree takes a mandatory lock even for a clean index. Give
+        // it a private copy, leaving the shared gitdir and objects read-only.
+        let tmp = tempfile::tempdir()?;
+        let scratch = tmp.path().canonicalize()?;
+        let index = scratch.join("index");
+        match open_file(&linked.gitdir.join("index")) {
+            Ok(mut file) => {
+                ensure!(file.metadata()?.is_file(), "invalid Git index");
+                io::copy(&mut file, &mut File::create_new(&index)?)?;
+            }
+            // A missing index represents an empty tree. A zero-byte file does not.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        cmd.env("GIT_INDEX_FILE", index);
+        Ok(self.launcher.start("git", &[&scratch])?.capture(&cmd)?)
+    }
+
     pub(super) fn fetch_tree_main(&self, src: &Path, repo: &str) -> Result<()> {
-        let clone = shared_clone(src, repo)?;
+        let clone = linked_tree(src, repo)?.map(|tree| tree.common);
         let _held = clone
             .as_deref()
             .map(|path| tree_lock(path, repo))

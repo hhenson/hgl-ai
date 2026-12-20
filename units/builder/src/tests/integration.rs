@@ -645,6 +645,8 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
     let store = root.join("tree root");
     let common = store.join("clones/hgl-ai");
     fs::create_dir_all(origin.join("units/demo")).unwrap();
+    fs::write(origin.join("units/demo/unit.toml"), "name='demo'\n").unwrap();
+    fs::write(origin.join("units/demo/tests.toml"), "").unwrap();
     fs::write(
         origin.join("units/demo/recipe.toml"),
         "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n",
@@ -710,22 +712,47 @@ async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
         .unwrap();
     }
     fs::write(root.join("list.json"), "[]").unwrap();
+    let checks = Path::new("tests/support/checks").canonicalize().unwrap();
     let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
-        "contracts":"unused","tree":tree,"checks":"unused","toolchain":"fixture"}))
+        "contracts":"unused","tree":tree,"checks":checks,"toolchain":"fixture"}))
     .unwrap();
     let lane = Lane::new(cfg).await.unwrap();
     let record = json!({"id":"20261218-163500-4c2a19","repo":"hgl-ai","issue":12,"head":head,
-        "purpose":"iterate","asked":{"request":{"body":{"tree":key}}}});
+        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"tree":key,
+        "issue":12,"repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+    // Even a clean write-tree needs an exclusive index lock. Keep the live
+    // one unavailable for both checkout proofs, including when running as root.
+    let registration = common.join("worktrees/task");
+    let original = fs::read(registration.join("index")).unwrap();
+    fs::write(registration.join("index.lock"), "held").unwrap();
     let start = Barrier::new(2);
-    std::thread::scope(|scope| {
+    let job = std::thread::scope(|scope| {
         let activate = scope.spawn(|| {
             start.wait();
             lane.refresh_recipe("demo").unwrap();
         });
         start.wait();
-        lane.take(&record).unwrap();
+        let job = lane.prepare(&record, Value::Null).unwrap();
         activate.join().unwrap();
+        job
     });
+    let summary = lane
+        .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}"
+    );
+    let proofs = fs::read_to_string(task.parent().unwrap().join("proofs")).unwrap();
+    assert_eq!(proofs.lines().count(), 2);
+    assert!(
+        proofs
+            .lines()
+            .all(|dir| !Path::new(dir).try_exists().unwrap())
+    );
+    assert_eq!(fs::read(registration.join("index")).unwrap(), original);
+    assert_eq!(fs::read(registration.join("index.lock")).unwrap(), b"held");
     assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
     let fetches = fs::read_to_string(common.join("fetches")).unwrap();
     assert_eq!(fetches.lines().count(), 2);

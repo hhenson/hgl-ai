@@ -405,6 +405,7 @@ pub struct ArtifactTarget<'a> {
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
 }
 
+const INDEX_TREE: &[&str] = &["--no-replace-objects", "write-tree"];
 const FETCH_MAIN: &[&str] = &[
     "fetch",
     "--no-auto-maintenance",
@@ -452,6 +453,10 @@ pub trait Executor: Send + Sync {
     }
     /// Run Git on this executor's host.
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
+    /// Read the tree represented by the checkout's index.
+    fn index_tree(&self, src: &str, _repo: &str) -> Result<Out, HostError> {
+        self.git(src, INDEX_TREE)
+    }
     /// Update origin/main in a checkout registered by tree.
     fn fetch_main(&self, src: &str, _repo: &str) -> Result<(), HostError> {
         if self.git(src, FETCH_MAIN)?.ok {
