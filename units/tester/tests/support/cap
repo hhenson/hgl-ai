@@ -1,0 +1,15 @@
+#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+  case "$1" in
+    --profile) [ "$2" = test ] || exit 2 ;;
+  esac
+  shift
+done
+shift
+trap 'kill "$child" 2>/dev/null; wait "$child"; exit 143' TERM
+"$@" &
+child=$!
+wait "$child"
+status=$?
+printf '{"cap":"result","status":%s,"command_status":%s,"memory_limit":false,"time_limit":false,"stopped":false}\n' "$status" "$status" >&2
+exit "$status"

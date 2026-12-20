@@ -1,0 +1,321 @@
+pub mod launch;
+pub mod local;
+pub mod record;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::build::Platform;
+/// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    next: u64,
+    hooks: Vec<(u64, Box<dyn Fn() + Send>)>,
+}
+
+/// Removes its hook when dropped.
+pub struct Hook {
+    cancel: Cancel,
+    id: u64,
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        let mut s = self.cancel.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.hooks.retain(|(i, _)| *i != self.id);
+    }
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        let run_hooks = self.begin_cancel();
+        run_hooks();
+    }
+
+    /// Close the launch gate before sending the verdict. Run hooks after
+    /// releasing the coordinator lock since a hook may block.
+    pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
+        let hooks = {
+            let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.cancelled = true;
+            std::mem::take(&mut s.hooks)
+        };
+        move || {
+            for (_, h) in hooks {
+                h();
+            }
+        }
+    }
+
+    /// The same request (a clone of it).
+    pub fn same(&self, other: &Cancel) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.1
+            .as_ref()
+            .is_some_and(|build| build.lock().unwrap_or_else(|e| e.into_inner()).cancelled)
+            || self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    /// The scheduler forwards build stops to the child, but an earlier hook
+    /// may still be running. Consult the original decision at launch, too.
+    pub(crate) fn for_worker(&self, build: &Cancel) -> Self {
+        if self.same(build) {
+            self.clone()
+        } else {
+            Self(self.0.clone(), Some(build.0.clone()))
+        }
+    }
+
+    /// Serialize the final spawn and stop-hook registration with cancellation.
+    /// Do setup before this call and wait for the child only after it returns.
+    pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
+        &self,
+        start: impl FnOnce() -> Result<(T, F), E>,
+    ) -> Result<Option<(T, Hook)>, E> {
+        // Always take the build lock first. Both decisions stay fenced until
+        // the child is registered, even before the forwarding hook fires.
+        let build = self
+            .1
+            .as_ref()
+            .map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cancelled || build.as_ref().is_some_and(|b| b.cancelled) {
+            return Ok(None);
+        }
+        let (child, stop) = start()?;
+        let id = s.next;
+        s.next += 1;
+        s.hooks.push((id, Box::new(stop)));
+        Ok(Some((
+            child,
+            Hook {
+                cancel: self.clone(),
+                id,
+            },
+        )))
+    }
+
+    pub fn hook(&self, f: impl Fn() + Send + 'static) -> Hook {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let id = s.next;
+        s.next += 1;
+        if s.cancelled {
+            drop(s);
+            f();
+        } else {
+            s.hooks.push((id, Box::new(f)));
+        }
+        Hook {
+            cancel: self.clone(),
+            id,
+        }
+    }
+}
+
+/// Where a build runs: paths on the executor's host (`/`-separated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    pub src: String,
+    pub build: String,
+    pub tmp: String,
+}
+
+/// Short, unique within this plan, including on case-insensitive hosts.
+pub(crate) fn step_tmp(root: &str, index: usize) -> String {
+    format!("{root}/s{index}")
+}
+/// One step to run.
+#[derive(Debug, Clone)]
+pub struct StepSpec {
+    /// Apply the kill limit to the recorded step slice and its nested scopes.
+    pub limit_slice: bool,
+    /// Verify and drain the per-step macOS profile before releasing the permit.
+    pub track_profile: bool,
+    /// The native executor publishes the slice name here for live RSS accounting.
+    pub slice: Option<crate::driver::SliceRegistration>,
+    /// A supervisor-prepared directory on the execution host. Internal preflight
+    /// commands keep their executor's own temporary directory.
+    pub scratch: Option<String>,
+    pub name: String,
+    pub script: String,
+    /// Relative to the checkout.
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub mem_bytes: u64,
+    pub time: Duration,
+    /// A per-process address-space limit where the cap uses one (off for sanitizers).
+    pub address_limit: bool,
+    /// Allow debugging within the same sandbox for a profiled macOS step.
+    pub macos_debug: bool,
+}
+
+/// How a step ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepRun {
+    /// Set only when the process launch succeeds.
+    pub launched: Option<std::time::Instant>,
+    pub exit: Option<i32>,
+    pub wall: Duration,
+    pub cpu: Option<Duration>,
+    pub peak: Option<u64>,
+    pub cap: Option<u64>,
+    /// `memory` or `time`.
+    pub limit: Option<&'static str>,
+    pub stopped: bool,
+    /// The connection dropped or step supervision failed. The lane must recover.
+    pub unreachable: bool,
+    /// It could not start.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostError {
+    Unreachable(String),
+    Failed(String),
+}
+pub struct ArtifactTarget<'a> {
+    pub dir: &'a Path,
+    pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+}
+pub trait Executor: Send + Sync {
+    /// `local`, `container` or `ssh`.
+    fn kind(&self) -> &'static str;
+    fn image_digest(&self) -> Option<&str> {
+        None
+    }
+    fn platform(&self) -> Platform;
+    /// The prefix of SDK `name` on the executor's host, if configured.
+    fn sdk(&self, name: &str) -> Option<String>;
+    /// Every SDK configured on the executor's host, by name: steps see them all
+    /// (`HGL_SDK_<NAME>`); `needs` only requires one.
+    fn sdk_names(&self) -> Vec<String>;
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
+    /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
+    /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.
+    /// A probe writes to `log`, is bounded in time and ends when `cancel` fires.
+    fn tool_blocked(&self, _tool: &str, _log: &Path, _cancel: &Cancel) -> Option<String> {
+        None
+    }
+    fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
+        Ok(ws.tmp.clone())
+    }
+    /// Run one step, its stdout and stderr together in `log` (a local file).
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
+    /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
+    /// `env`) into `dest`, stopping at `cancel`; returns the copies.
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        target: ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> Vec<PathBuf>;
+    fn verify_retry(&self) -> bool {
+        true
+    }
+}
+pub fn expand_vars(s: &str, env: &[(String, String)]) -> String {
+    let get = |k: &str| {
+        env.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+    };
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, used) = if let Some(b) = after.strip_prefix('{') {
+            match b.find('}') {
+                Some(e) => (&b[..e], e + 2),
+                None => ("", 0),
+            }
+        } else {
+            let e = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..e], e)
+        };
+        match (name.is_empty(), get(name)) {
+            (false, Some(v)) => {
+                out.push_str(&v);
+                rest = &after[used..];
+            }
+            _ => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `*` and `?` within one path segment.
+pub fn wildcard(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Bound on the artifacts kept of one step.
+pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+pub const ARTIFACT_FILES: usize = 100;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vars_and_wildcards() {
+        let env = vec![("B".to_string(), "/b".to_string())];
+        assert_eq!(expand_vars("$B/x.xml", &env), "/b/x.xml");
+        assert_eq!(expand_vars("${B}x/$NONE", &env), "/bx/$NONE");
+        assert_eq!(expand_vars("a$", &env), "a$");
+        assert!(wildcard("*.xml", "ctest.xml"));
+        assert!(wildcard("t?st-*.xml", "test-1.xml"));
+        assert!(!wildcard("*.xml", "ctest.xml.bak"));
+    }
+
+    #[test]
+    fn cancel_hooks() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let c = Cancel::default();
+        let n = Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        let h = c.hook(move || {
+            n2.fetch_add(1, Ordering::SeqCst);
+        });
+        let n3 = n.clone();
+        let gone = c.hook(move || {
+            n3.fetch_add(10, Ordering::SeqCst);
+        });
+        drop(gone);
+        c.cancel();
+        c.cancel();
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let n4 = n.clone();
+        let _late = c.hook(move || {
+            n4.fetch_add(100, Ordering::SeqCst);
+        });
+        assert_eq!(n.load(Ordering::SeqCst), 101);
+        drop(h);
+    }
+}

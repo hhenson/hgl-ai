@@ -1,0 +1,39 @@
+Test project /work/probe/build
+      Start  1: hglrt_values
+ 1/10 Test  #1: hglrt_values ................................................................................   Passed    0.00 sec
+      Start  2: CHECK_OUTPUT also compares against an existing vector
+ 2/10 Test  #2: CHECK_OUTPUT also compares against an existing vector .......................................   Passed    0.00 sec
+      Start  3: hgraph.arrow_dependencies.pyarrow.all
+ 3/10 Test  #3: hgraph.arrow_dependencies.pyarrow.all .......................................................   Passed    0.00 sec
+      Start  4: punctuation: [brackets], (parens), semi;colon, quote's, hyphen-ated, 100% & more!
+ 4/10 Test  #4: punctuation: [brackets], (parens), semi;colon, quote's, hyphen-ated, 100% & more! ...........   Passed    0.00 sec
+      Start  5: spawn recovery: a configured component that no stage hosts is still reported as not wired
+ 5/10 Test  #5: spawn recovery: a configured component that no stage hosts is still reported as not wired ...   Passed    0.00 sec
+      Start  6: ellipsis ... inside a multiword name
+ 6/10 Test  #6: ellipsis ... inside a multiword name ........................................................   Passed    0.00 sec
+      Start  7: a failing multiword test
+ 7/10 Test  #7: a failing multiword test ....................................................................***Failed    0.00 sec
+assertion failed: 3 == 4
+expected: 4
+
+      Start  8: another failing test, with punctuation [x] & 100%!
+ 8/10 Test  #8: another failing test, with punctuation [x] & 100%! ..........................................***Failed    0.00 sec
+output mismatch (2 elements)
+
+      Start  9: a skipped multiword test
+ 9/10 Test  #9: a skipped multiword test ....................................................................***Skipped   0.00 sec
+      Start 10: a skipped test with punctuation: [y]
+10/10 Test #10: a skipped test with punctuation: [y] ........................................................***Skipped   0.00 sec
+
+80% tests passed, 2 tests failed out of 10
+
+Total Test time (real) =   0.03 sec
+
+The following tests did not run:
+	  9 - a skipped multiword test (Skipped)
+	 10 - a skipped test with punctuation: [y] (Skipped)
+
+The following tests FAILED:
+	  7 - a failing multiword test (Failed)
+	  8 - another failing test, with punctuation [x] & 100%! (Failed)
+Errors while running CTest

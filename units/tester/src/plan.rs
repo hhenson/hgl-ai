@@ -1,0 +1,173 @@
+//! Freeze selectors at admission. Result rows are never selectors for a retry.
+use crate::lane::{build, field};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Hub, Message, clock::utc_stamp};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+pub fn selectors(r: &Value) -> Result<Option<Vec<String>>> {
+    let ask = &r["asked"];
+    let body = ask.get("event").unwrap_or(&ask["request"]["body"]);
+    let Some(steps) = body.get("steps") else {
+        return Ok(None);
+    };
+    let names: Vec<String> = serde_json::from_value(steps.clone())?;
+    ensure!(
+        !names.is_empty()
+            && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+            && names.iter().all(|n| crate::recipe::name_ok(n)),
+        "invalid named tests"
+    );
+    Ok(Some(names))
+}
+
+fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Value) -> Value {
+    let mut r = json!({"v":1,"id":id,"kind":kind,"repo":b["repo"],"host":host,"arch":b["arch"],
+        "platform":b["platform"],"executor":"local","started_at":utc_stamp(h.clock().now()),
+        "log_dir":"","steps":[],"status":"queued","asked":asked,"build":b["id"],"builder":b["host"],
+        "unit":b["unit"],"purpose":b["purpose"],"full":kind=="release" && b["without"].is_null()});
+    for k in ["head", "base_sha", "tree", "for"] {
+        if !b[k].is_null() {
+            r[k] = b[k].clone()
+        }
+    }
+    r
+}
+
+pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Result<Value> {
+    let night = m.env.kind == "evt.scheduler.tick";
+    let purpose = if night {
+        "nightly"
+    } else {
+        field(b, "purpose")?
+    };
+    let mut event =
+        json!({"kind":m.env.kind,"id":m.env.id,"purpose":purpose,"unit":b["unit"],"build":b["id"]});
+    let custom = matches!(purpose, "custom" | "iterate");
+    if custom {
+        event["steps"] = b["test"]["steps"].clone();
+        if let Some(times) = b["test"].get("times") {
+            event["times"] = times.clone()
+        }
+        if purpose == "custom" {
+            event["for"] = b["for"].clone()
+        }
+    } else {
+        event["worktree_trigger"] = if night { "nightly" } else { "full" }.into();
+    }
+    if custom || purpose == "ready" {
+        event["notify"] = field(b, "notify")?.into();
+        event["ask"] = m
+            .env
+            .about
+            .as_ref()
+            .and_then(|a| a.ask.clone())
+            .context("missing original ask")?
+            .into();
+    }
+    let mut r = initial(
+        h,
+        host,
+        id,
+        if custom { "custom" } else { "release" },
+        json!({"event":event}),
+        b,
+    );
+    for k in ["purpose", "notify", "worktree_trigger", "times"] {
+        if let Some(v) = event.get(k) {
+            r[k] = v.clone()
+        }
+    }
+    if let Some(a) = &m.env.about {
+        r["about"] = json!(a)
+    }
+    Ok(r)
+}
+
+pub async fn request(h: &dyn Hub, host: &str, m: &Message) -> Result<Value> {
+    let body = &m.body;
+    let kind = field(body, "kind")?;
+    let id = field(body, "id")?;
+    let asked = json!({"request":m.to_json()});
+    if kind == "rehearsal" {
+        // Keep the legacy request answerable during the contract transition.
+        // It is never executed and cannot contribute a verdict.
+        ensure!(m.env.sender == "deploy", "unsupported test kind");
+        return Ok(
+            json!({"v":1,"id":id,"kind":kind,"repo":m.env.about.as_ref().and_then(|a|a.repo.as_deref()).unwrap_or(&m.env.sender),"set":body["set"],"asked":asked,
+            "host":host,"platform":std::env::consts::OS,"arch":std::env::consts::ARCH,"executor":"local",
+            "started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"}),
+        );
+    }
+    let b = build(h, field(body, "build")?).await?;
+    ensure!(
+        body.get("repo").is_none_or(|repo| repo == &b["repo"]),
+        "wrong repository"
+    );
+    let mut r = initial(h, host, id, kind, asked, &b);
+    if let Some(a) = &m.env.about {
+        ensure!(
+            a.repo.as_deref().is_none_or(|repo| repo == b["repo"]),
+            "wrong task repository"
+        );
+        r["about"] = json!(a)
+    }
+    if m.env.sender.starts_with("bridge.") || m.env.sender == "bridge" {
+        let seat = m.env.seat.as_deref().context("missing seat")?;
+        ensure!(
+            m.env.role.is_some()
+                && m.env
+                    .about
+                    .as_ref()
+                    .is_some_and(|a| a.issue.is_some() && a.repo.is_some())
+                && body.get("notify").is_none_or(|v| v == seat),
+            "incomplete or inconsistent asker"
+        );
+        r["notify"] = seat.into();
+        r["about"]["ask"] = m.env.id.clone().into();
+    } else {
+        ensure!(
+            m.env.sender == "operator" && body.get("notify").is_none(),
+            "unexpected sender or destination"
+        )
+    }
+    for k in ["times", "purpose", "worktree_trigger"] {
+        if let Some(v) = body.get(k) {
+            r[k] = v.clone()
+        }
+    }
+    selectors(&r)?;
+    Ok(r)
+}
+
+pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
+    let mut r = json!({"v":1,"id":id,"started_at":utc_stamp(h.clock().now()),"log_dir":"","steps":[],"status":"queued"});
+    for k in [
+        "repo",
+        "host",
+        "arch",
+        "platform",
+        "executor",
+        "about",
+        "asked",
+        "build",
+        "builder",
+        "full",
+        "unit",
+        "kind",
+        "head",
+        "tree",
+        "base_sha",
+        "for",
+        "times",
+        "purpose",
+        "worktree_trigger",
+        "notify",
+        "set",
+    ] {
+        if let Some(v) = old.get(k) {
+            r[k] = v.clone()
+        }
+    }
+    r
+}

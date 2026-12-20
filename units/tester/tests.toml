@@ -1,0 +1,20 @@
+repo = "hgl-ai"
+unit = "tester"
+
+[[step]]
+name = "engine"
+run = "tests/hgl_ai_tester"
+parser = "cargo"
+time = "20m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "parsers"
+run = "tests/parsers"
+parser = "cargo"
+time = "10m"

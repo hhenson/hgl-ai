@@ -1,0 +1,59 @@
+//! Step selection shared by submission and execution.
+use crate::build::{StepSelection as Selection, TriggerSkip};
+use crate::recipe::{Step, StepTrigger};
+
+pub use crate::build::Trigger;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StepPlan {
+    pub omitted: bool,
+    pub selection: Option<Selection>,
+    pub trigger_skip: Option<TriggerSkip>,
+}
+
+impl StepPlan {
+    pub fn is_skipped(self) -> bool {
+        self.omitted || self.trigger_skip.is_some() || self.selection == Some(Selection::Unrelated)
+    }
+}
+
+fn trigger_matches(on: &[StepTrigger], trigger: &Trigger) -> bool {
+    on.iter().any(|t| {
+        matches!(
+            (t, trigger),
+            (StepTrigger::Main, Trigger::Full)
+                | (StepTrigger::Release, Trigger::ReleaseTag)
+                | (StepTrigger::PullRequest, Trigger::PullRequest { .. })
+                | (StepTrigger::WorkflowDispatch, Trigger::WorkflowDispatch)
+                | (StepTrigger::Nightly, Trigger::Nightly)
+        )
+    })
+}
+
+fn trigger_skip_reason(on: &[StepTrigger]) -> TriggerSkip {
+    let has_main = on.contains(&StepTrigger::Main);
+    let has_release = on.contains(&StepTrigger::Release);
+    let only_main_release = on
+        .iter()
+        .all(|t| matches!(t, StepTrigger::Main | StepTrigger::Release));
+    if only_main_release {
+        match (has_main, has_release) {
+            (true, true) => TriggerSkip::MainReleaseOnly,
+            (true, false) => TriggerSkip::MainOnly,
+            (false, true) => TriggerSkip::ReleaseOnly,
+            (false, false) => TriggerSkip::TriggerMismatch,
+        }
+    } else {
+        TriggerSkip::TriggerMismatch
+    }
+}
+
+impl Step {
+    /// An exclusion by `on` is the only permitted skip in a full release build.
+    pub fn trigger_skip(&self, trigger: &Trigger) -> Option<TriggerSkip> {
+        self.on
+            .as_deref()
+            .filter(|on| !trigger_matches(on, trigger))
+            .map(trigger_skip_reason)
+    }
+}

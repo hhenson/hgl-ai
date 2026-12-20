@@ -1,0 +1,460 @@
+//! A test host takes the task's place, never its source as test input.
+use crate::{
+    build::check_build_id,
+    cap::Method,
+    driver,
+    exec::{Cancel, Workspace, launch::Launcher, local::Local},
+    live::Live,
+    recipe::Recipe,
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use hgl_ai_kit::{Answer, Draft, Hub, Reply, State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+#[derive(Deserialize)]
+pub struct Settings {
+    pub host: String,
+    pub root: PathBuf,
+    pub tree: PathBuf,
+    pub contracts: PathBuf,
+    #[serde(default)]
+    pub sdk: BTreeMap<String, String>,
+    #[serde(default)]
+    pub resources: crate::config::Builder,
+}
+pub struct Lane {
+    pub cfg: Settings,
+    pub launcher: Launcher,
+    pub live: Arc<Live>,
+    admission: Option<Arc<driver::admission::Host>>,
+}
+
+pub fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str().with_context(|| format!("missing {k}"))
+}
+pub fn digest(input: &[u8]) -> u64 {
+    u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
+}
+pub fn task(r: &Value) -> Option<Value> {
+    r["about"]["issue"]
+        .as_u64()
+        .or_else(|| r["about"]["pr"].as_u64())
+        .map(|issue| json!({"repo":r["repo"],"issue":issue}))
+}
+
+pub async fn build(h: &dyn Hub, id: &str) -> Result<Value> {
+    check_build_id(id)?;
+    let record = h
+        .doc_get(&format!("doc.builder.build.{id}"))
+        .await?
+        .context("unknown build")?
+        .value;
+    ensure!(
+        record["id"] == id && record["status"] == "pass",
+        "build did not pass"
+    );
+    Ok(record)
+}
+pub fn compatible(b: &Value) -> bool {
+    b["platform"] == std::env::consts::OS && b["arch"] == std::env::consts::ARCH
+}
+pub struct Prepared {
+    pub exec: Local,
+    pub ws: Workspace,
+    pub recipe: Recipe,
+    pub opts: driver::Options,
+    pub meta: driver::Meta,
+}
+
+// req.builder.artifact is a range request, including the mode on every reply.
+// A short read, changing length or changing mode invalidates the whole run.
+async fn fetch(
+    h: &dyn Hub,
+    b: &Value,
+    dest: &Path,
+    inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
+    cancel: &Cancel,
+) -> Result<()> {
+    ensure!(compatible(b), "no tester on this platform");
+    let initial_files = inputs.len();
+    let mut bytes_left = 16u64 << 30;
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    for row in b["steps"]
+        .as_array()
+        .context("missing inventory")?
+        .iter()
+        .filter(|row| row["status"] == "pass")
+    {
+        for item in row["artifacts"].as_array().into_iter().flatten() {
+            let path = item.as_str().context("invalid artifact")?;
+            ensure!(
+                path.starts_with("artifacts/")
+                    && !path.contains(['\\', '\0'])
+                    && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+                "invalid artifact path"
+            );
+            let target = dest.join(path);
+            fs::create_dir_all(target.parent().unwrap())?;
+            let mut file = fs::File::create_new(&target)?;
+            let mut offset = 0u64;
+            let mut expected = None;
+            let mut hash = Sha256::new();
+            loop {
+                ensure!(!cancel.is_cancelled(), "ended");
+                let body =
+                    json!({"id":b["id"],"step":path,"bytes":format!("{offset}-{}",offset+65536)});
+                let draft = Draft::new("req.builder.artifact", body);
+                let reply = tokio::select! {
+                    answer=h.request(draft,h.clock().now()+chrono::Duration::minutes(5))=>match answer?{
+                        Answer::Reply(m)=>Reply::of(&m.body).context("invalid artifact reply")?.1,
+                        Answer::NoAnswer{..}=>bail!("builder did not answer"),
+                    },
+                    _=stop.notified()=>bail!("ended")
+                };
+                ensure!(reply.state == State::Done, "artifact unavailable");
+                let v = reply.value.context("missing artifact bytes")?;
+                let size = v["size"].as_u64().context("invalid size")?;
+                let mode = v["mode"].as_u64().context("invalid mode")?;
+                ensure!(
+                    size <= bytes_left
+                        && mode <= 0o777
+                        && *expected.get_or_insert((size, mode)) == (size, mode),
+                    "inconsistent or oversized artifact"
+                );
+                let data = STANDARD.decode(field(&v, "data")?)?;
+                ensure!(
+                    data.len() as u64 == (size - offset).min(65536),
+                    "incomplete artifact"
+                );
+                file.write_all(&data)?;
+                hash.update(&data);
+                offset += data.len() as u64;
+                if offset == size {
+                    bytes_left -= size;
+                    file.set_permissions(fs::Permissions::from_mode(mode as u32))?;
+                    break;
+                }
+            }
+            inputs.insert(target, hash.finalize().into());
+        }
+    }
+    ensure!(inputs.len() > initial_files, "empty artifact");
+    Ok(())
+}
+
+impl Lane {
+    pub fn new(cfg: Settings) -> Result<Self> {
+        Self::with_method(cfg, Method::detect())
+    }
+    pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
+        ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
+        fs::create_dir_all(&cfg.root)?;
+        let records = cfg.root.join("records");
+        let logs = cfg.root.join("logs");
+        let admission = if cfg.resources.concurrency > 0 {
+            Some(driver::admission::Host::native(
+                false,
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(records.clone()),
+                cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
+                &cfg.resources,
+                &cfg.root.join("ledger"),
+                &logs,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            live: Live::new(&logs),
+            launcher: Launcher::recorded(records, method),
+            cfg,
+            admission,
+        })
+    }
+    fn tree_command(
+        &self,
+        cmd: &str,
+        args: &[&str],
+        input: Option<Value>,
+    ) -> Result<(Option<i32>, Value)> {
+        let mut c = Command::new(&self.cfg.tree);
+        c.arg(cmd).args(args).arg("--json");
+        let request = input
+            .map(|v| -> Result<_> {
+                let mut file = tempfile::NamedTempFile::new_in(&self.cfg.root)?;
+                file.write_all(&serde_json::to_vec(&v)?)?;
+                c.arg("--request").arg(file.path());
+                Ok(file)
+            })
+            .transpose()?;
+        let out = c.stdin(Stdio::null()).output()?;
+        drop(request);
+        Ok((
+            out.status.code(),
+            serde_json::from_slice(&out.stdout).context("unreadable tree reply")?,
+        ))
+    }
+    fn place(&self, t: &Value) -> Result<String> {
+        let repo = field(t, "repo")?;
+        crate::build::check_repo(repo)?;
+        Ok(format!(
+            "{}={repo}={}",
+            self.cfg.host,
+            t["issue"].as_u64().context("missing task")?
+        ))
+    }
+    pub fn take(&self, r: &Value) -> Result<PathBuf> {
+        let id = field(r, "id")?;
+        check_build_id(id)?;
+        let root = if let Some(t) = task(r) {
+            let (exit,v)=self.tree_command("make",&[],Some(json!({"task":t,"user":{"kind":"run","run":id},"create":{"kind":"implement","title":""}})))?;
+            ensure!(
+                exit == Some(0) && v["key"] == self.place(&t)?,
+                "task place unavailable"
+            );
+            PathBuf::from(field(&v, "dir")?).join("runs")
+        } else {
+            self.cfg.root.join("logs")
+        };
+        fs::create_dir_all(&root)?;
+        ensure!(
+            root.symlink_metadata()?.is_dir(),
+            "invalid output directory"
+        );
+        let dir = root.canonicalize()?.join(id);
+        fs::create_dir(&dir)?;
+        let index = self.cfg.root.join("index");
+        fs::create_dir_all(&index)?;
+        fs::write(index.join(id), serde_json::to_vec(&dir)?)?;
+        Ok(dir)
+    }
+    pub fn log(&self, id: &str, body: &Value) -> Result<Vec<u8>> {
+        check_build_id(id)?;
+        let dir: PathBuf =
+            serde_json::from_slice(&fs::read(self.cfg.root.join("index").join(id))?)?;
+        crate::log::saved_redacted(
+            &dir,
+            id,
+            &self.cfg.host,
+            body["step"].as_str(),
+            body["bytes"].as_str(),
+        )
+        .map_err(anyhow::Error::msg)
+    }
+    pub fn free(&self, t: &Value, id: &str) -> Result<()> {
+        let key = self.place(t)?;
+        let (exit, v) = self.tree_command(
+            "free",
+            &[],
+            Some(json!({"key":key,"user":{"kind":"run","run":id}})),
+        )?;
+        ensure!(
+            exit == Some(0) || matches!(v["code"].as_str(), Some("gone" | "not-owner" | "in-use")),
+            "could not release task place"
+        );
+        Ok(())
+    }
+    pub fn remove(&self, t: &Value) -> Result<bool> {
+        let (exit, v) = self.tree_command("remove", &[&self.place(t)?], None)?;
+        if exit == Some(1) && v["code"] == "not-on-forge" {
+            return Ok(false);
+        }
+        ensure!(
+            exit == Some(0) || v["code"] == "gone",
+            "tree removal refused"
+        );
+        Ok(true)
+    }
+
+    pub async fn prepare(
+        &self,
+        h: &dyn Hub,
+        r: &Value,
+        dir: PathBuf,
+        cancel: &Cancel,
+    ) -> Result<Prepared> {
+        let id = field(r, "id")?;
+        let b = build(h, field(r, "build")?).await?;
+        ensure!(
+            b["unit"] == r["unit"]
+                && b["repo"] == r["repo"]
+                && b["head"] == r["head"]
+                && b["base_sha"] == r["base_sha"]
+                && b["host"] == r["builder"],
+            "build changed"
+        );
+        let root = dir.join("work");
+        let mut inputs = BTreeMap::new();
+        fetch(h, &b, &root, &mut inputs, cancel).await?;
+        let pack = root.join("artifacts/pack");
+        let mut env = vec![
+            ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
+            ("HGL_AI_RUN_ID".into(), id.into()),
+        ];
+        if let Some(other) = r["for"].as_str() {
+            let source = build(h, other).await?;
+            ensure!(
+                source["unit"] == r["unit"] && source["repo"] == r["repo"],
+                "wrong artifact under test"
+            );
+            let under = pack.join("under-test");
+            fs::create_dir(&under)?;
+            fetch(h, &source, &under, &mut inputs, cancel).await?;
+            env.push((
+                "HGL_AI_UNDER_TEST".into(),
+                under.join("artifacts").display().to_string(),
+            ));
+        }
+        // Packed entry points run from the unpacked unit. Preserve the
+        // declared paths of additional outputs alongside tests/ and bin/.
+        let artifacts = pack.join("artifacts");
+        fs::create_dir(&artifacts)?;
+        for entry in fs::read_dir(root.join("artifacts"))? {
+            let entry = entry?;
+            if entry.file_name() != "pack" {
+                let target = artifacts.join(entry.file_name());
+                fs::rename(entry.path(), &target)?;
+                inputs = inputs
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let p = k
+                            .strip_prefix(entry.path())
+                            .map_or_else(|_| k.clone(), |rel| target.join(rel));
+                        (p, v)
+                    })
+                    .collect();
+            }
+        }
+        let text =
+            fs::read_to_string(pack.join("tests.toml")).context("missing packed tests.toml")?;
+        let mut recipe = Recipe::parse(&text)?;
+        ensure!(
+            recipe.repo == r["repo"] && recipe.unit.as_ref().is_none_or(|u| u == &r["unit"]),
+            "test recipe belongs to another unit"
+        );
+        let only = crate::plan::selectors(r)?;
+        if let Some(names) = &only {
+            for name in names {
+                if !recipe.steps.iter().any(|s| &s.name == name) {
+                    ensure!(
+                        crate::recipe::name_ok(name) && pack.join("tests").join(name).is_file(),
+                        "missing packed test"
+                    );
+                    recipe.steps.push(serde_json::from_value(
+                        json!({"name":name,"run":format!("tests/{name}")}),
+                    )?);
+                }
+            }
+        }
+        let tmp = dir.join("scratch");
+        let out = dir.join("output");
+        fs::create_dir(&tmp)?;
+        fs::create_dir(&out)?;
+        env.push(("HGL_AI_BUILD_DIR".into(), out.display().to_string()));
+        let ws = Workspace {
+            src: pack.display().to_string(),
+            build: out.display().to_string(),
+            tmp: tmp.display().to_string(),
+        };
+        let meta = driver::Meta {
+            id: id.into(),
+            host: self.cfg.host.clone(),
+            repo: recipe.repo.clone(),
+            head: b["head"].as_str().map(String::from),
+            base_sha: b["base_sha"].as_str().map(String::from),
+            recipe_rev: Some(digest(text.as_bytes())),
+            ..Default::default()
+        };
+        let opts = driver::Options {
+            admission: self.admission.as_ref().map(|h| h.build()),
+            release: r["kind"] == "release",
+            times: r["times"].as_u64().unwrap_or(1) as u32,
+            only,
+            trigger: r
+                .get("worktree_trigger")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?
+                .unwrap_or_default(),
+            keep_going: r["kind"] == "release"
+                || r["asked"]["request"]["body"]["keep_going"] == true,
+            env,
+            log_dir: dir,
+            ..Default::default()
+        };
+        let exec = Local {
+            launcher: self.launcher.clone(),
+            inputs,
+            sdk: self.cfg.sdk.clone(),
+        };
+        Ok(Prepared {
+            exec,
+            ws,
+            recipe,
+            opts,
+            meta,
+        })
+    }
+}
+
+/// Only published, successful runs outside a task can age out. The marker
+/// follows the last send so interrupted runs keep their evidence on restart.
+pub fn prune_logs(root: &Path, keep: usize) {
+    let Ok(rd) = fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<_> = rd
+        .flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir())
+                && check_build_id(&e.file_name().to_string_lossy()).is_ok()
+                && e.path().join("published").is_file()
+        })
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+    let n = dirs.len().saturating_sub(keep);
+    let live = Live::new(root);
+    for dir in &dirs[..n] {
+        let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
+            continue;
+        };
+        let Ok(Some(_idle)) = live.try_idle(id) else {
+            continue;
+        };
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn prune_keeps_live_and_unpublished_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let live = Live::new(&logs);
+    let id = "20261218-172233-9c04ee";
+    let dir = logs.join(id);
+    fs::create_dir_all(&dir).unwrap();
+    prune_logs(&logs, 0);
+    assert!(dir.exists());
+    let run = live.register(id, 1).unwrap();
+    fs::write(dir.join("published"), b"").unwrap();
+    prune_logs(&logs, 0);
+    assert!(dir.exists());
+    drop(run);
+    prune_logs(&logs, 0);
+    assert!(!dir.exists());
+}
