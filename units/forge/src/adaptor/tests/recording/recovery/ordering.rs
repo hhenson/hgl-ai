@@ -2,6 +2,76 @@ use super::*;
 use hgl_ai_kit::{Answer, Draft};
 
 #[tokio::test(start_paused = true)]
+async fn completed_read_replays_through_the_kit_without_touching_a_later_webhook() {
+    let (bus, _) = MemoryHub::scripted();
+    bus.only("req.forge.*", &["operator"]);
+    let ingress = receiver(&bus);
+    let hub = ingress.hub.clone();
+    let now = hub.clock().now();
+    let start = || {
+        Service::new(ROLE, "test", hub.clone())
+            .boot(now, None)
+            .started(now)
+            .ways(&["read"])
+            .start(read::Reader(ingress.clone()))
+    };
+    let first = start().await.unwrap();
+    bus.cut("doc.forge.override.read-before-edit", 0);
+    let operator = bus.connect("operator");
+    let ask = Draft::new(
+        "req.forge.override",
+        json!({"way":"read","item":{"repo":"alpha","number":12},"reason":"missing update"}),
+    )
+    .id("read-before-edit");
+    let until = now + chrono::Duration::minutes(1);
+    let restart = async {
+        // The adaptor committed completion, but the kit lost its outcome.
+        assert!(first.join().await.is_err());
+        bus.cut("evt.forge.issue", 0);
+        let edit = signed("issues", json!({"action":"edited","issue":issue(12)}));
+        assert_eq!(
+            delivery(&ingress, edit).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let key = record::key("alpha", 12);
+        let pending = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(pending.value["body"]["kind"], "issue-edited");
+        let blocked = bus.gate(&format!("get:{key}"));
+        let mut second = start().await.unwrap();
+        tokio::select! {
+            () = blocked.reached() => panic!("completed read waited on a later webhook"),
+            status = second.wait(|s| s.answered.iter().any(|id| id == "read-before-edit")) => {
+                assert!(status.answered.iter().any(|id| id == "read-before-edit"));
+            }
+        }
+        let health = Draft::new("req.forge.health", json!({}));
+        let Answer::Reply(reply) = operator.request(health, until).await.unwrap() else {
+            panic!("missing health reply")
+        };
+        assert_eq!(reply.body["state"], "done");
+        second.stop().await.unwrap();
+        blocked.open();
+        assert_eq!(
+            hub.doc_get(&key).await.unwrap().unwrap().revision,
+            pending.revision
+        );
+        record::resume(hub.as_ref(), &key).await.unwrap();
+    };
+    let (answer, ()) = tokio::join!(operator.request(ask, until), restart);
+    let Answer::Reply(reply) = answer.unwrap() else {
+        panic!("missing read reply")
+    };
+    assert_eq!(reply.body["state"], "done");
+    let kinds = bus
+        .stored()
+        .into_iter()
+        .filter(|s| s.subject == "evt.forge.issue")
+        .map(|s| s.decode().unwrap().body["kind"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["issue-opened", "issue-labelled", "issue-edited"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn committed_override_finishes_before_the_kit_caches_its_outcome() {
     let (bus, _) = MemoryHub::scripted();
     bus.only("req.forge.override", &["operator"]);
@@ -130,26 +200,76 @@ async fn changing_listing_restarts_at_page_one_before_reading_any_items() {
     assert_eq!(bus.stored().len(), 2);
 }
 
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TIMELINE: &str = "repos/Owner/alpha/issues/40/timeline?page=0";
+
+fn local(head: &str) -> Value {
+    let mut row = pr();
+    row["head"] = json!({"sha":head,"repo":{"full_name":"Owner/alpha"}});
+    row["user"] = json!({"id":1});
+    row["mergeable"] = json!(true);
+    row
+}
+
+fn sync() -> Request {
+    signed(
+        "pull_request",
+        json!({
+            "action":"synchronized","sender":{"id":2},"pull_request":local(B)
+        }),
+    )
+}
+
+fn timeline() -> String {
+    let push = json!({"is_force_push":false,"commit_ids":[B]});
+    json!([{"id":17,"type":"pull_push","user":{"id":2},"created_at":DATE,"body":push.to_string()}])
+        .to_string()
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_push_preserves_an_already_recorded_close_or_merge() {
+    for merged in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let mut closed = local(HEAD);
+        closed["state"] = json!("closed");
+        closed["closed_at"] = json!(DATE);
+        closed["merged"] = json!(merged);
+        closed["base"] = json!({"ref":"main"});
+        closed["merge_commit_sha"] = json!(HEAD);
+        let script = Scripted::new(API)
+            .ok(PR, &closed.to_string())
+            .ok(TIMELINE, &timeline())
+            .ok(
+                "repos/Owner/alpha/git/refs/pull/40/head",
+                &json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":HEAD}}])
+                    .to_string(),
+            );
+        let ingress = scripted(&bus, script);
+        let terminal = || {
+            signed(
+                "pull_request",
+                json!({"action":"closed","pull_request":closed}),
+            )
+        };
+        delivery(&ingress, terminal()).await.unwrap();
+        delivery(&ingress, sync()).await.unwrap();
+        delivery(&ingress, sync()).await.unwrap();
+        delivery(&ingress, terminal()).await.unwrap();
+        let events = bus.stored();
+        assert_eq!(events.len(), 2, "merged={merged}");
+        let kind = if merged {
+            "pull-request-merged"
+        } else {
+            "pull-request-closed"
+        };
+        assert_eq!(events[0].decode().unwrap().body["kind"], kind);
+        assert_eq!(events[1].decode().unwrap().body["push"], 17);
+        assert_eq!(bus.sent_calls().len(), 2);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() {
-    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    let local = |head: &str| {
-        let mut row = pr();
-        row["head"] = json!({"sha":head,"repo":{"full_name":"Owner/alpha"}});
-        row["user"] = json!({"id":1});
-        row["mergeable"] = json!(true);
-        row
-    };
-    let sync = || {
-        signed(
-            "pull_request",
-            json!({
-                "action":"synchronized","sender":{"id":2},"pull_request":local(B)
-            }),
-        )
-    };
-    let push = json!({"is_force_push":false,"commit_ids":[B]});
-    let timeline = json!([{"id":17,"type":"pull_push","user":{"id":2},"created_at":DATE,"body":push.to_string()}]);
     for delayed in [false, true] {
         let (bus, _) = MemoryHub::scripted();
         let current = if delayed { HEAD } else { B };
@@ -159,10 +279,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(HEAD).to_string())
-            .ok(
-                "repos/Owner/alpha/issues/40/timeline?page=0",
-                &timeline.to_string(),
-            );
+            .ok(TIMELINE, &timeline());
         let ingress = scripted(&bus, script);
         read(&ingress, 40, None).await.unwrap();
         if delayed {

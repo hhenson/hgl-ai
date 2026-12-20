@@ -135,6 +135,9 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
     // return to that value, even within the same second, is a new fact.
     let field = match event.forge {
         IssueLabelled { .. } | PullRequestLabelled { .. } => Some("labels".to_owned()),
+        // A proved push on a now-closed PR is historical. Give it its
+        // timeline receipt without replacing the close or merge cursor.
+        PullRequestSynchronized { .. } if payload["pull_request"]["state"] == "closed" => None,
         IssueOpened { .. }
         | IssueClosed { .. }
         | PullRequestOpened
@@ -305,9 +308,8 @@ impl Record {
         explicit: bool,
         staged: &mut BTreeMap<String, Value>,
     ) -> Outcome<bool> {
-        // Push IDs are immutable timeline identities. They also advance
-        // the open snapshot cursor, including before a live snapshot
-        // later in this same batch.
+        // Push IDs are immutable timeline identities. On open PRs they
+        // advance the cursor before the live snapshot in the same batch.
         let push = self.body["kind"] == "pull-request-synchronized";
         if (push || self.state.is_none())
             && hub
@@ -473,10 +475,7 @@ pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>
         .map(Some)
 }
 
-// Check this before the REST read. A retry of the same override must
-// finish the original snapshot even if the forge has since changed.
-pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
-    resume(hub, key).await?;
+async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await
@@ -485,6 +484,21 @@ pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcom
         Some(doc) if doc.value != key => Err(BAD),
         doc => Ok(doc.is_some()),
     }
+}
+
+// The kit can replay a completed read after another delivery has taken
+// the cursor. Only an unfinished snapshot of this request needs recovery.
+pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+    if recorded(hub, key, request).await? {
+        return Ok(true);
+    }
+    if let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)?
+        && doc.value["request"] == request
+    {
+        drain(hub, key, doc.value, doc.revision, true).await?;
+        return recorded(hub, key, request).await;
+    }
+    Ok(false)
 }
 
 pub(super) async fn publish(
