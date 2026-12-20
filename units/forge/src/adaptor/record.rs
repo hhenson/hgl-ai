@@ -1,0 +1,663 @@
+//! Map provider facts into contract bodies before acknowledging the delivery.
+use super::{ForgejoForge, sync};
+use crate::fact::{Event, ForgeFact, digest, timestamp};
+use axum::http::StatusCode;
+use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+fn text(body: &mut Value, field: &str, value: &Value, max: usize, cut: &str) {
+    if let Some(s) = value.as_str() {
+        let mut n = s.len().min(max);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        body[field] = json!(&s[..n]);
+        if n < s.len() {
+            body[cut] = json!(s.len());
+        }
+    }
+}
+
+fn author(body: &mut Value, login: &Value) {
+    if let Some(login) = login.as_str() {
+        let bare = login.strip_suffix("[bot]").unwrap_or(login);
+        if bare.len() <= 64
+            && bare
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && bare
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        {
+            body["author"] = json!(login);
+        }
+    }
+}
+
+fn details(body: &mut Value, item: &Value, edited: bool) {
+    text(body, "body", &item["body"], 262144, "cut");
+    if !edited {
+        author(body, &item["user"]["login"]);
+    }
+    let field = if edited { "updated_at" } else { "created_at" };
+    if let Some(at) = item[field].as_str().and_then(timestamp) {
+        body["at"] = json!(at);
+    }
+}
+
+fn labels(body: &mut Value, item: &Value, issue: bool) -> Result<(), StatusCode> {
+    let mut names = BTreeMap::new();
+    for label in item["labels"].as_array().ok_or(BAD)? {
+        let id = label["id"].as_u64().ok_or(BAD)?;
+        let name = label["name"].as_str().ok_or(BAD)?;
+        if names.insert(id, name).is_some() {
+            return Err(BAD);
+        }
+    }
+    body["names"] = json!(names.into_values().collect::<Vec<_>>());
+    if issue {
+        body["created_at"] = json!(item["created_at"].as_str().and_then(timestamp).ok_or(BAD)?);
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<State>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    historical: bool,
+    kind: String,
+    id: String,
+    about: About,
+    body: Value,
+}
+
+// Prefer evidence already bound to this closure. A later reopen can
+// move even the stored pull ref.
+async fn restore_closed_head(
+    hub: &dyn Hub,
+    about: &About,
+    pull: &Value,
+    close_id: Option<u64>,
+) -> Outcome<Option<String>> {
+    let Some(last) = hub
+        .doc_get(&state_key(about, "open"))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    else {
+        return Ok(None);
+    };
+    let cursor = last.value;
+    let same_closure = if let Some(at) = cursor.get("closed_at") {
+        cursor["close_id"].as_u64() == close_id
+            && pull["closed_at"]
+                .as_str()
+                .and_then(timestamp)
+                .is_some_and(|s| *at == s)
+    } else {
+        cursor
+            .get("merge_commit")
+            .is_some_and(|sha| pull["merged"] == true && *sha == pull["merge_commit_sha"])
+    };
+    Ok(if same_closure {
+        crate::sha_at(&cursor, "/closed_head").map(str::to_owned)
+    } else {
+        None
+    })
+}
+
+async fn draft(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    event: Event,
+    payload: &Value,
+    read: Option<&str>,
+) -> Result<Record, StatusCode> {
+    let mut body = json!(event.forge);
+    let mut about = About {
+        repo: Some(event.repo),
+        pr: event.pr,
+        head: event.commit,
+        ..Default::default()
+    };
+    let issue = &payload["issue"];
+    use ForgeFact::*;
+    let pull = &payload["pull_request"];
+    if pull["state"] == "closed"
+        && matches!(
+            event.forge,
+            PullRequestEdited { .. } | PullRequestLabelled { .. } | PullRequestClosed { .. }
+        )
+    {
+        about.head = restore_closed_head(hub, &about, pull, event.close_id).await?;
+        if about.head.is_none() {
+            let number = event.pr.ok_or(BAD)?;
+            let head = repo
+                .stored_pull_head(number)
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            // A reopen between the timeline and ref reads would bind
+            // another revision to this close, even in the same second.
+            if let Some(id) = event.close_id
+                && sync::close_id(repo, number, pull).await? != id
+            {
+                return Err(StatusCode::BAD_GATEWAY);
+            }
+            about.head = Some(head);
+        }
+    }
+    match &event.forge {
+        IssueOpened { .. } | IssueEdited { .. } => {
+            details(&mut body, issue, matches!(event.forge, IssueEdited { .. }));
+            if issue["title"].as_str().is_some_and(|t| !t.is_empty()) {
+                text(&mut body, "title", &issue["title"], 1024, "title_cut");
+            }
+        }
+        IssueLabelled { .. } => labels(&mut body, issue, true)?,
+        PullRequestLabelled { .. } => labels(&mut body, &payload["pull_request"], false)?,
+        CommentCreated { .. } | CommentEdited { .. } => details(
+            &mut body,
+            &payload["comment"],
+            matches!(event.forge, CommentEdited { .. }),
+        ),
+        Review { .. } => {
+            // Never infer a clean head from a review alone.
+            body["blocking"] = Value::Null;
+            if let Some(row) = event.review {
+                details(&mut body, &row, false);
+                if row["body"].is_null() {
+                    text(&mut body, "body", &row["content"], 262144, "cut");
+                }
+                if row["user"].is_null() {
+                    author(&mut body, &payload["sender"]["login"]);
+                }
+                if let Some(at) = row["submitted_at"].as_str().and_then(timestamp) {
+                    body["at"] = json!(at);
+                }
+            }
+        }
+        PullRequestOpened | PullRequestSynchronized { .. } => {
+            let mergeable = &payload["pull_request"]["mergeable"];
+            if mergeable.is_boolean()
+                && payload["pull_request"]["head"]["sha"].as_str() == about.head.as_deref()
+            {
+                body["mergeable"] = mergeable.clone();
+            }
+        }
+        Push { .. } => return Err(BAD),
+        _ => {}
+    }
+    if about.pr.is_none() {
+        about.issue = body["number"].as_u64();
+    }
+    let kind = event.forge.kind();
+    // A replay matches the last observation of a mutable field. A later
+    // return to that value, even within the same second, is a new fact.
+    let field = match event.forge {
+        IssueLabelled { .. } | PullRequestLabelled { .. } => Some("labels".to_owned()),
+        // A proved push on a now-closed PR is historical. Give it its
+        // timeline receipt without replacing the close or merge cursor.
+        PullRequestSynchronized { .. } if payload["pull_request"]["state"] == "closed" => None,
+        IssueOpened { .. }
+        | IssueClosed { .. }
+        | PullRequestOpened
+        | PullRequestSynchronized { .. }
+        | PullRequestClosed { .. }
+        | PullRequestMerged { .. } => Some("open".to_owned()),
+        IssueEdited { .. } | PullRequestEdited { .. } => Some("edit".to_owned()),
+        CommentEdited { comment, .. } => Some(format!("edit-{comment}")),
+        _ => None,
+    };
+    let updated = match event.forge {
+        IssueOpened { .. } => issue.get("updated_at"),
+        PullRequestOpened | PullRequestSynchronized { .. } => {
+            payload["pull_request"].get("updated_at")
+        }
+        _ => None,
+    }
+    .and_then(Value::as_str)
+    .and_then(timestamp);
+    let state = field.map(|field| State {
+        key: state_key(&about, &field),
+        close_id: event.close_id,
+        value: match event.forge {
+            // Ordinary closes have a timeline ID even when timestamps
+            // coincide. A merge outside main can close the PR only once.
+            PullRequestClosed { .. } if event.close_id.is_some() => {
+                digest(&(&body, event.close_id))
+            }
+            PullRequestClosed { .. } => digest(&body),
+            // At the same head, a push already supplies the open snapshot.
+            // Keep the timeline ID out of this comparison, but in its receipt.
+            PullRequestSynchronized { .. } => {
+                let mut open = json!(PullRequestOpened);
+                if let Some(mergeable) = body.get("mergeable") {
+                    open["mergeable"] = mergeable.clone();
+                }
+                digest(&(open, &about, updated))
+            }
+            _ => digest(&(&body, &about, updated)),
+        },
+    });
+    let id = format!("forge-{}", digest(&(event.id, &about, read)));
+    Ok(Record {
+        kind: format!("evt.forge.{kind}"),
+        historical: false,
+        body,
+        about,
+        id,
+        state,
+    })
+}
+
+fn state_key(about: &About, field: &str) -> String {
+    format!(
+        "doc.forge.last.{}",
+        digest(&(&about.repo, about.issue, about.pr, field))
+    )
+}
+
+// Provider comment IDs are permanent. The delete receipt is a tombstone,
+// and an edit supersedes a late creation, including across restarts.
+pub(super) async fn superseded(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    number: u64,
+    pull: bool,
+    payload: &Value,
+) -> Outcome<bool> {
+    let comment = super::normalize::id(&payload["comment"]["id"])?;
+    let deleted = ForgeFact::CommentDeleted { number, comment }
+        .into_event(&repo.repo, pull.then_some(number), None)
+        .map_err(|_| BAD)?;
+    let tombstone = draft(hub, repo, deleted, payload, None).await?;
+    if hub
+        .doc_get(&tombstone.receipt())
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let edited = state_key(&tombstone.about, &format!("edit-{comment}"));
+    Ok(payload["action"] == "created"
+        && hub
+            .doc_get(&edited)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .is_some())
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    key: String,
+    value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    close_id: Option<u64>,
+}
+
+pub(super) const PENDING: &str = "doc.forge.pending.";
+type Outcome<T> = Result<T, StatusCode>;
+
+pub(super) fn key(repo: &str, number: u64) -> String {
+    format!("{PENDING}{}", digest(&(repo, number)))
+}
+
+fn read_key(id: &str) -> String {
+    format!("doc.forge.read.{}", digest(id))
+}
+
+impl Record {
+    fn cursor(&self, state: &State) -> Value {
+        let mut cursor = json!({"value":state.value,"id":self.id});
+        if self.body["kind"] == "pull-request-closed" {
+            cursor["closed_head"] = json!(self.about.head);
+            cursor["closed_at"] = self.body["closed_at"].clone();
+            cursor["close_id"] = json!(state.close_id);
+        } else if self.body["kind"] == "pull-request-merged" {
+            cursor["closed_head"] = json!(self.about.head);
+            cursor["merge_commit"] = self.body["merge"]["merge_commit"].clone();
+        }
+        cursor
+    }
+
+    fn is_push(&self) -> bool {
+        self.body["kind"] == "pull-request-synchronized"
+    }
+
+    fn receipt(&self) -> String {
+        format!("doc.forge.seen.{}", self.id)
+    }
+
+    fn message(&self) -> Draft {
+        Draft::new(&self.kind, self.body.clone())
+            .about(self.about.clone())
+            .id(&self.id)
+    }
+
+    fn encoded_len(&self, hub: &dyn Hub) -> Outcome<usize> {
+        if !matches!(
+            self.kind.as_str(),
+            "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment"
+        ) {
+            return Err(BAD);
+        }
+        let (env, body) = self.message().stamp(hub.identity(), hub.clock().as_ref());
+        env.check().map_err(|_| BAD)?;
+        let message = Message {
+            env,
+            body,
+            place: Place::new("", 0),
+        };
+        Ok(message.encode().len())
+    }
+
+    fn validate(&self, hub: &dyn Hub) -> Outcome<()> {
+        if self.encoded_len(hub)? > MAX_MESSAGE_BYTES {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        Ok(())
+    }
+
+    fn fit(&mut self, hub: &dyn Hub) -> Outcome<()> {
+        let size = self.encoded_len(hub)?;
+        if size <= MAX_MESSAGE_BYTES {
+            return Ok(());
+        }
+        let fields = self.body.as_object_mut().ok_or(BAD)?;
+        let Some(Value::String(mut text)) = fields.remove("body") else {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        };
+        if fields.contains_key("cut") {
+            // Keep the original byte length and the longest UTF-8 prefix
+            // that fits. Trim whole scalars by their serde_json wire cost.
+            let mut excess = size - MAX_MESSAGE_BYTES;
+            while excess > 0 {
+                let ch = text.pop().ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+                let bytes = match ch {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                    '\0'..='\x1f' => 6,
+                    _ => ch.len_utf8(),
+                };
+                excess = excess.saturating_sub(bytes);
+            }
+            fields.insert("body".into(), Value::String(text));
+        } else {
+            // v1 forbids cut <= 262144. Never emit a silent partial body
+            // or invent an original length for these shorter overflows.
+            tracing::warn!(kind=%self.kind,"omitted escaped forge text below the v1 cut minimum");
+        }
+        self.validate(hub)
+    }
+
+    async fn prepare(
+        &mut self,
+        hub: &dyn Hub,
+        explicit: bool,
+        staged: &mut BTreeMap<String, Value>,
+    ) -> Outcome<bool> {
+        // Push IDs are immutable timeline identities. On open PRs they
+        // advance the cursor before the live snapshot in the same batch.
+        let push = self.is_push();
+        if (push || self.state.is_none())
+            && hub
+                .doc_get(&self.receipt())
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        if let Some(state) = &self.state {
+            if !push {
+                let last = match staged.get(&state.key) {
+                    Some(value) => Some(value.clone()),
+                    None => hub
+                        .doc_get(&state.key)
+                        .await
+                        .map_err(|_| UNAVAILABLE)?
+                        .map(|d| d.value),
+                };
+                if let Some(last) = last {
+                    if !explicit && last["value"] == state.value {
+                        return Ok(false);
+                    }
+                    self.id = format!("forge-{}", digest(&(&self.id, &state.value, &last["id"])));
+                } else {
+                    self.id = format!("forge-{}", digest(&(&self.id, &state.value)));
+                }
+            }
+            staged.insert(state.key.clone(), self.cursor(state));
+        }
+        self.fit(hub)?;
+        Ok(true)
+    }
+
+    async fn finish(&self, hub: &dyn Hub, recovering: bool) -> Outcome<()> {
+        let key = self.receipt();
+        let seen = recovering && hub.doc_get(&key).await.map_err(|_| UNAVAILABLE)?.is_some();
+        if !seen {
+            if self.historical {
+                let evidence = json!({"historical_push":self.body["push"], "about":self.about});
+                hub.doc_create(&key, evidence)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                return Ok(());
+            }
+            let previous = if recovering {
+                hub.fetch(&self.id).await.map_err(|_| UNAVAILABLE)?
+            } else {
+                None
+            };
+            let seq = if let Some(found) = previous {
+                if found.env.sender != "forge"
+                    || found.env.kind != self.kind
+                    || found.env.about.as_ref() != Some(&self.about)
+                    || found.body != self.body
+                {
+                    return Err(UNAVAILABLE);
+                }
+                found.place.seq
+            } else {
+                hub.publish(self.message())
+                    .await
+                    .map_err(|_| UNAVAILABLE)?
+                    .place
+                    .seq
+            };
+            hub.doc_create(&key, json!(seq))
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+        }
+        if let Some(state) = &self.state {
+            let value = self.cursor(state);
+            match hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)? {
+                Some(doc) if doc.value == value => return Ok(()),
+                Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
+                None => hub.doc_create(&state.key, value).await,
+            }
+            .map_err(|_| UNAVAILABLE)?;
+        }
+        Ok(())
+    }
+}
+
+// A batch can exceed a KV value. Stage its tail in reverse order,
+// pinning each link by revision. The one CAS of the first record commits
+// the entire chain. The same part slots are reused on the next delivery.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    #[serde(flatten)]
+    record: Record,
+    #[serde(default)]
+    next: Option<(String, Revision)>,
+    #[serde(default)]
+    request: Option<String>,
+}
+
+async fn put(
+    hub: &dyn Hub,
+    key: &str,
+    value: Value,
+    revision: Option<Revision>,
+) -> Outcome<Revision> {
+    match revision {
+        Some(r) => hub.doc_update(key, value, r).await,
+        None => hub.doc_create(key, value).await,
+    }
+    .map_err(|_| UNAVAILABLE)
+}
+
+async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
+    let rejected = format!("doc.forge.rejected.{}", digest(&value));
+    if hub
+        .doc_get(&rejected)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .is_none()
+    {
+        put(hub, &rejected, value, None).await?;
+    }
+    tracing::error!(%rejected,"set aside invalid pending forge record");
+    Ok(())
+}
+
+async fn drain(
+    hub: &dyn Hub,
+    key: &str,
+    mut value: Value,
+    mut revision: Revision,
+    recovering: bool,
+) -> Outcome<Revision> {
+    while !value.is_null() {
+        let Ok(pending) = serde_json::from_value::<Pending>(value.clone()) else {
+            reject(hub, value).await?;
+            return put(hub, key, Value::Null, Some(revision)).await;
+        };
+        if pending.record.validate(hub).is_err() {
+            // Pre-upgrade pending records can exceed the wire budget.
+            // Retain the original for inspection and allow catch-up to run.
+            reject(hub, value).await?;
+        } else {
+            pending.record.finish(hub, recovering).await?;
+        }
+        value = if let Some((name, at)) = pending.next {
+            hub.doc_get_at(&name, at)
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAVAILABLE)?
+                .value
+        } else {
+            if let Some(request) = pending.request {
+                let name = read_key(&request);
+                if hub.doc_get(&name).await.map_err(|_| UNAVAILABLE)?.is_none() {
+                    put(hub, &name, json!(key), None).await?;
+                }
+            }
+            Value::Null
+        };
+        revision = put(hub, key, value.clone(), Some(revision)).await?;
+    }
+    Ok(revision)
+}
+
+pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
+    let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
+        return Ok(None);
+    };
+    drain(hub, key, doc.value, doc.revision, true)
+        .await
+        .map(Some)
+}
+
+async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+    match hub
+        .doc_get(&read_key(request))
+        .await
+        .map_err(|_| UNAVAILABLE)?
+    {
+        Some(doc) if doc.value != key => Err(BAD),
+        doc => Ok(doc.is_some()),
+    }
+}
+
+// The kit can replay a completed read after another delivery has taken
+// the cursor. Only an unfinished snapshot of this request needs recovery.
+pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+    if recorded(hub, key, request).await? {
+        return Ok(true);
+    }
+    if let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)?
+        && doc.value["request"] == request
+    {
+        drain(hub, key, doc.value, doc.revision, true).await?;
+        return recorded(hub, key, request).await;
+    }
+    Ok(false)
+}
+
+pub(super) async fn publish(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    events: Vec<Event>,
+    payload: &Value,
+    read: Option<&str>,
+) -> Outcome<()> {
+    let Some(first) = events.first() else {
+        return Ok(());
+    };
+    let number = first
+        .pr
+        .or_else(|| payload["issue"]["number"].as_u64())
+        .ok_or(BAD)?;
+    let key = key(&first.repo, number);
+    let revision = resume(hub, &key).await?;
+    let mut batch = Vec::new();
+    let mut staged = BTreeMap::new();
+    let mut terminal_seen = false;
+    for event in events {
+        let terminal = matches!(
+            event.forge,
+            ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }
+        );
+        let mut record = draft(hub, repo, event, payload, read).await?;
+        if record.prepare(hub, read.is_some(), &mut staged).await? {
+            batch.push(record);
+        } else if terminal {
+            terminal_seen = true;
+        }
+    }
+    // A v1 sync moves the published head. It can precede a new close or
+    // merge, but cannot follow one already on the stream. Persist this
+    // choice with the batch so recovery records the same evidence once.
+    let mut next = None;
+    for (index, mut record) in batch.into_iter().enumerate().rev() {
+        record.historical = terminal_seen && record.is_push();
+        let value = json!(Pending {
+            record,
+            next: next.take(),
+            request: read.map(str::to_owned)
+        });
+        if index == 0 {
+            let at = put(hub, &key, value.clone(), revision).await?;
+            drain(hub, &key, value, at, false).await?;
+        } else {
+            let name = format!("doc.forge.part.{}.{index}", digest(&key));
+            let previous = hub
+                .doc_get(&name)
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .map(|doc| doc.revision);
+            let at = put(hub, &name, value, previous).await?;
+            next = Some((name, at));
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,267 @@
+use super::*;
+use crate::{http::scripted::Scripted, provider};
+use hgl_ai_kit::{hub::memory::MemoryHub, testing::contract};
+use serde_json::json;
+const DATE: &str = "2026-12-18T17:00:00Z";
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
+    Arc::new(Ingress {
+        path: "/hook".into(),
+        key: Hmac::new_from_slice(b"fixture").unwrap(),
+        main_branch: "main".into(),
+        subscriptions: [
+            "issues",
+            "issue_label",
+            "pull_request",
+            "pull_request_label",
+            "pull_request_sync",
+            "issue_comment",
+            "pull_request_comment",
+            "pull_request_review",
+        ]
+        .map(String::from)
+        .into(),
+        review_bot: "advisory".into(),
+        repos: BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]),
+        hub,
+        order: std::array::from_fn(|_| Mutex::new(())),
+        stats: Arc::default(),
+    })
+}
+
+fn receiver(bus: &MemoryHub) -> Arc<Ingress> {
+    fixture(
+        Arc::new(bus.connect(ROLE)),
+        provider(Arc::new(Scripted::new("https://forge.example/api/v1")
+        .ok("repos/Owner/alpha/issues/comments/18",r#"{"id":18,"body":"comment","user":{"login":"person"}}"#)
+        .ok("repos/Owner/alpha/issues/12",&issue(12).to_string())
+        .ok("repos/Owner/alpha/pulls/40",&json!({"number":40,"state":"open","head":{"sha":HEAD},"updated_at":DATE,"labels":[]}).to_string()))),
+    )
+}
+
+fn issue(n: u64) -> Value {
+    json!({"number":n,"title":"Build","body":"details","created_at":DATE,"updated_at":DATE,"state":"open",
+    "labels":[{"id":8,"name":"ready"},{"id":1,"name":"unit:sample"}],"user":{"login":"tester"}})
+}
+
+fn signed(event: &str, mut payload: Value) -> Request {
+    if payload.get("repository").is_none() {
+        payload["repository"] = json!({"full_name":"Owner/alpha"});
+    }
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let mut key = Hmac::<Sha256>::new_from_slice(b"fixture").unwrap();
+    key.update(&bytes);
+    Request::post("/hook")
+        .header(EVENT, event)
+        .header(SIGNATURE, hex::encode(key.finalize().into_bytes()))
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+fn contracts() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+    for (name, data) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, data).unwrap();
+    }
+    dir
+}
+
+#[tokio::test(start_paused = true)]
+async fn contracts_for_signed_facts_and_read() {
+    let dir = contracts();
+    let path = dir.path().join("unit.toml");
+    std::fs::write(&path, include_str!("../../../unit.toml")).unwrap();
+    let report = contract::service(&[dir.path().to_owned()], &path, |hub| async move {
+        let mut repo = provider(Arc::new(
+            Scripted::new("https://forge.example/api/v1")
+                .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
+        ));
+        repo.repo = "hgl-ai".into();
+        let ingress = fixture(hub.clone(), repo);
+        Service::new(ROLE, "test", hub.clone())
+            .boot(hub.clock().now(), None)
+            .ways(&["read"])
+            .start(read::Reader(ingress))
+            .await
+    })
+    .await;
+    report.assert_clean();
+    assert!(report.not_run.is_empty());
+
+    let (bus, _) = MemoryHub::scripted();
+    let ingress = receiver(&bus);
+    let pull = json!({"number":40,"head":{"sha":HEAD},"updated_at":DATE,"labels":[]});
+    let examples = [
+        ("issues", json!({"action":"opened","issue":issue(12)})),
+        (
+            "issues",
+            json!({"action":"label_updated","issue":issue(12)}),
+        ),
+        (
+            "pull_request",
+            json!({"action":"opened","pull_request":pull}),
+        ),
+        (
+            "pull_request",
+            json!({"action":"label_cleared","pull_request":pull}),
+        ),
+        (
+            "issue_comment",
+            json!({"action":"created","issue":issue(12),"comment":{"id":18,"body":"comment","user":{"login":"person"}}}),
+        ),
+        (
+            "pull_request_approved",
+            json!({"action":"reviewed","pull_request":pull,"sender":{"id":2,"login":"reviewer"},
+                "review":{"type":"pull_request_review_approved","id":9,"commit_id":HEAD,"content":"approved"}}),
+        ),
+    ];
+    for (header, payload) in &examples {
+        for _ in 0..2 {
+            delivery(&ingress, signed(header, payload.clone()))
+                .await
+                .unwrap();
+        }
+    }
+    let messages = bus
+        .stored()
+        .into_iter()
+        .map(|s| s.decode().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), examples.len());
+    assert_eq!(bus.sent_calls().len(), examples.len());
+    for m in &messages {
+        let errors = contract::check(
+            &[dir.path().to_owned()],
+            &format!("{}.v1", m.env.kind),
+            &m.to_json(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert_eq!(messages[1].body["names"], json!(["unit:sample", "ready"]));
+    assert_eq!(messages[2].env.about.as_ref().unwrap().pr, Some(40));
+    assert_eq!(messages[2].env.about.as_ref().unwrap().issue, None);
+    assert_eq!(messages[4].body["body"], "comment");
+    assert_eq!(messages[5].body["blocking"], Value::Null);
+    assert_eq!(messages[5].body["body"], "approved");
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_finishes_before_next_event_even_after_lost_receipt() {
+    let opened = || signed("issues", json!({"action":"opened","issue":issue(12)}));
+    let (control, _) = MemoryHub::scripted();
+    delivery(&receiver(&control), opened()).await.unwrap();
+    let id = control.stored()[0].decode().unwrap().env.id;
+    for (key, after) in [
+        ("evt.forge.issue".to_owned(), 0),
+        (format!("doc.forge.seen.{id}"), 0),
+        ("evt.forge.issue".to_owned(), 1),
+        (record::key("alpha", 12), 1),
+    ] {
+        let (bus, _) = MemoryHub::scripted();
+        bus.cut(&key, after);
+        assert_eq!(
+            delivery(&receiver(&bus), opened()).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        let restarted = receiver(&bus);
+        delivery(
+            &restarted,
+            signed("issues", json!({"action":"edited","issue":issue(12)})),
+        )
+        .await
+        .unwrap();
+        delivery(&restarted, opened()).await.unwrap();
+        assert_eq!(bus.sent_calls().len(), 3);
+        let kinds = bus
+            .stored()
+            .into_iter()
+            .map(|m| m.decode().unwrap().body["kind"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["issue-opened", "issue-labelled", "issue-edited"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn catch_up_and_concurrent_delivery_share_one_record() {
+    let (bus, _) = MemoryHub::scripted();
+    let script = Arc::new(
+        Scripted::new("https://forge.example/api/v1")
+            .page(
+                "repos/Owner/alpha/issues?state=open&limit=50",
+                r#"[{"number":12}]"#,
+                1,
+                None,
+            )
+            .ok("repos/Owner/alpha/issues/12", &issue(12).to_string()),
+    );
+    let ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
+    ingress.reconcile().await.unwrap();
+    let request = || {
+        signed(
+            "issues",
+            json!({"action":"label_updated","issue":issue(12)}),
+        )
+    };
+    let (a, b) = tokio::join!(delivery(&ingress, request()), delivery(&ingress, request()));
+    a.unwrap();
+    b.unwrap();
+    assert!(script.all_authenticated());
+    assert_eq!(bus.stored().len(), 2);
+    assert_eq!(bus.sent_calls().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_or_ambiguous_facts_do_not_reach_the_hub() {
+    let (bus, _) = MemoryHub::scripted();
+    let ingress = receiver(&bus);
+    let mut payload =
+        json!({"action":"opened","issue":issue(12),"repository":{"full_name":"another/alpha"}});
+    delivery(&ingress, signed("issues", payload.clone()))
+        .await
+        .unwrap();
+    payload["repository"]["full_name"] = json!("owner/alpha");
+    payload["number"] = json!(13);
+    assert_eq!(
+        delivery(&ingress, signed("issues", payload)).await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+    assert!(bus.stored().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn edit_hashes_whole_text_before_utf8_cut() {
+    let (bus, _) = MemoryHub::scripted();
+    let rows = ["é", "ê"].map(|suffix| {
+        let mut data = issue(12);
+        data["title"] = json!(format!("{}{suffix}", "a".repeat(1023)));
+        data["body"] = json!(format!("{}{suffix}", "a".repeat(262143)));
+        data
+    });
+    let ingress = fixture(
+        Arc::new(bus.connect(ROLE)),
+        provider(Arc::new(
+            Scripted::new("https://forge.example/api/v1")
+                .ok("repos/Owner/alpha/issues/12", &rows[0].to_string())
+                .ok("repos/Owner/alpha/issues/12", &rows[1].to_string()),
+        )),
+    );
+    for data in rows {
+        delivery(
+            &ingress,
+            signed("issues", json!({"action":"edited","issue":data})),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(bus.stored().len(), 2);
+    let m = bus.stored()[0].decode().unwrap();
+    assert_eq!(m.body["body"].as_str().unwrap().len(), 262143);
+    assert_eq!(m.body["cut"], 262145);
+    assert_eq!(m.body["title_cut"], 1025);
+}
+
+mod recovery;
