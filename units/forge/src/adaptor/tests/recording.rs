@@ -17,6 +17,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
             "pull_request_label",
             "pull_request_sync",
             "issue_comment",
+            "pull_request_comment",
             "pull_request_review",
         ]
         .map(String::from)
@@ -33,6 +34,7 @@ fn receiver(bus: &MemoryHub) -> Arc<Ingress> {
     fixture(
         Arc::new(bus.connect(ROLE)),
         provider(Arc::new(Scripted::new("https://forge.example/api/v1")
+        .ok("repos/Owner/alpha/issues/comments/18",r#"{"id":18,"body":"comment","user":{"login":"person"}}"#)
         .ok("repos/Owner/alpha/issues/12",&issue(12).to_string())
         .ok("repos/Owner/alpha/pulls/40",&json!({"number":40,"state":"open","head":{"sha":HEAD},"updated_at":DATE,"labels":[]}).to_string()))),
     )

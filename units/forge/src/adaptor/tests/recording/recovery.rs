@@ -1,6 +1,8 @@
 use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
+mod ordering;
+
 const API: &str = "https://forge.example/api/v1";
 const PR: &str = "repos/Owner/alpha/pulls/40";
 const ISSUE: &str = "repos/Owner/alpha/issues/12";
@@ -38,7 +40,13 @@ async fn wire_bound_precedes_pending_and_legacy_oversize_is_recoverable() {
         "body":{"kind":"comment-created","number":12,"comment":8,"body":escaped}});
     let size = serde_json::to_vec(&legacy).unwrap().len();
     assert!((MAX_MESSAGE_BYTES + 1..MAX_DOC_BYTES).contains(&size));
-    let ingress = receiver(&bus);
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API).ok(
+            "repos/Owner/alpha/issues/comments/9",
+            &json!({"id":9,"body":escaped}).to_string(),
+        ),
+    );
     let key = record::key("alpha", 12);
     ingress.hub.doc_create(&key, legacy).await.unwrap();
     record::resume(ingress.hub.as_ref(), &key).await.unwrap();

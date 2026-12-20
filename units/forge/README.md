@@ -17,21 +17,27 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 token. This slice only reads the forge.
 
 The listener serves during recovery and the open issue and PR scan.
-The scan uses numbered pages at the configured API base. Webhooks for
-mutable fields read current state, so delayed deliveries cannot restore
-old labels. Only same-repository PR pushes use the activity proof. A fork
-sync reads the current PR on the base repository. A merge outside
-`main_branch` records an ordinary closure.
+The scan uses numbered pages at the configured API base and restarts
+from page one if the listing changes. Webhooks read current fields even
+on closed items. Comment edits supersede creation and a delete receipt
+prevents resurrection. A same-repository sync records proved pushes at
+the signed revision followed by the current PR if it differs. A fork sync
+uses only the base repository's current PR. A merge outside `main_branch`
+records an ordinary closure.
 
 Run one instance. It stages a batch in `doc.forge.part.*` and commits its
 first record and revision links in `doc.forge.pending.*`. Each publication
 advances that cursor after its receipt in `doc.forge.seen.*`. The latest
 mutable field and event ID in `doc.forge.last.*` distinguish a replay
 from a return to an earlier state. An explicit `read` finishes its saved
-snapshot once per request ID and records completion in `doc.forge.read.*`.
+snapshot once per request ID and records completion in `doc.forge.read.*`
+before answering the kit, including after a transient publish failure.
 
-If JSON escaping exceeds the hub message limit, the adaptor logs a warning
-and omits optional body text. Oversized required data gets HTTP 413.
+Truncated bodies keep the longest UTF-8 prefix within the decoded and
+encoded limits and `cut` records the original byte length. For bodies of
+262144 bytes or less that overflow only after escaping, v1 disallows
+`cut`. The adaptor warns and omits that optional text. Oversized required
+data gets HTTP 413.
 Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 
 Thread counts remain unknown until the thread reader lands. No association

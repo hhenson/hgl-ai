@@ -1,6 +1,6 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{Delivery, ForgejoForge, Ingress, record};
-use crate::{MAX_JSON, Result, invalid};
+use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, Message, Override, Unit, WayOutcome};
 use serde_json::{Value, json};
@@ -27,15 +27,45 @@ impl Unit for Reader {
                 "expected read of a configured repository and positive number".into(),
             );
         };
-        match self
-            .0
-            .read(ctx.hub.as_ref(), repo, number, Some(&req.env.id))
-            .await
-        {
-            Ok(()) => WayOutcome::Done(Changed::default()),
-            Err(_) => WayOutcome::Refused("could not read or publish the forge record".into()),
+        let hub = ctx.hub.as_ref();
+        let id = &req.env.id;
+        let result = self.0.read(hub, repo, number, Some(id)).await;
+        // The kit stores either outcome permanently. A lost acknowledgement
+        // can mean the snapshot is already committed. Resolve that ambiguity
+        // and finish the cursor before letting the kit record an answer.
+        let done = match result {
+            Ok(()) => true,
+            Err(StatusCode::SERVICE_UNAVAILABLE) => {
+                let key = record::key(&repo.repo, number);
+                loop {
+                    let result = {
+                        let _guard = self.0.lock(&key).await;
+                        record::completed(hub, &key, id).await
+                    };
+                    match result {
+                        Err(StatusCode::SERVICE_UNAVAILABLE) => {
+                            tracing::warn!(number, "retrying committed forge read");
+                            backoff(hub).await;
+                        }
+                        other => break other.unwrap_or(false),
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        if done {
+            WayOutcome::Done(Changed::default())
+        } else {
+            WayOutcome::Refused("could not read or publish the forge record".into())
         }
     }
+}
+
+async fn backoff(hub: &dyn Hub) {
+    let clock = hub.clock();
+    clock
+        .until(clock.now() + chrono::Duration::seconds(1))
+        .await;
 }
 
 impl Ingress {
@@ -54,9 +84,20 @@ impl Ingress {
         for repo in self.repos.values() {
             let api = repo.repo_api(&repo.repo)?;
             // The issue endpoint includes pulls. Only take numbers from the list.
-            let rows = repo
-                .list("open issues and pulls", &format!("{api}/issues?state=open"))
-                .await?;
+            let path = format!("{api}/issues?state=open");
+            let mut retry = false;
+            let rows = loop {
+                match repo.list("open issues and pulls", &path).await {
+                    Err(Error::ListingChanged(_)) => {
+                        tracing::warn!(repo=%repo.repo, "open list changed, restarting at page one");
+                        if retry {
+                            backoff(hub).await;
+                        }
+                        retry = true;
+                    }
+                    result => break result?,
+                }
+            };
             for item in rows {
                 let number = item["number"]
                     .as_u64()
@@ -124,7 +165,7 @@ impl Ingress {
         &self,
         repo: &ForgejoForge,
         number: u64,
-    ) -> std::result::Result<(Vec<crate::fact::Event>, Value), StatusCode> {
+    ) -> std::result::Result<(Vec<Event>, Value), StatusCode> {
         let fail = StatusCode::BAD_GATEWAY;
         let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
         let issue = repo
@@ -188,16 +229,17 @@ impl Delivery {
     /// with the base repository's token or attest an unproved fork push.
     pub(super) async fn current(
         self,
+        ingress: &Ingress,
         repo: &ForgejoForge,
         number: u64,
         mut payload: Value,
-    ) -> std::result::Result<(Self, Value), StatusCode> {
+    ) -> std::result::Result<(Self, Value, Vec<Event>), StatusCode> {
         let fail = StatusCode::BAD_GATEWAY;
         let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
         let pull = match self {
             Self::Issue | Self::IssueLabel => false,
             Self::PullRequest | Self::PullLabel | Self::Sync => true,
-            Self::Comment { .. } if payload["action"] == "edited" => {
+            Self::Comment { .. } if payload["action"] != "deleted" => {
                 let id = super::normalize::id(&payload["comment"]["id"])?;
                 let row = repo
                     .get(
@@ -211,9 +253,9 @@ impl Delivery {
                     return Err(fail);
                 }
                 payload["comment"] = row;
-                return Ok((self, payload));
+                return Ok((self, payload, vec![]));
             }
-            _ => return Ok((self, payload)),
+            _ => return Ok((self, payload, vec![])),
         };
         let item = if pull {
             repo.pr_value(&repo.repo, number, MAX_JSON).await
@@ -227,7 +269,26 @@ impl Delivery {
         }
         let key = if pull { "pull_request" } else { "issue" };
         let lifecycle = if pull { Self::PullRequest } else { Self::Issue };
-        let mut delivery = self;
+        if matches!(self, Self::IssueLabel | Self::PullLabel) || payload["action"] == "edited" {
+            payload[key] = item;
+            return Ok((self, payload, vec![]));
+        }
+        let mut pushes = vec![];
+        if matches!(self, Self::Sync) {
+            let full = repo.full(&repo.repo);
+            let local = |row: &Value| {
+                row["head"]["repo"]["full_name"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&full))
+            };
+            if local(&payload[key]) && local(&item) {
+                // Bound the timeline proof by the signed revision even if
+                // the current read has already advanced or closed.
+                pushes = self
+                    .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
+                    .await?;
+            }
+        }
         match item["state"].as_str() {
             Some("closed") => {
                 // Preserve the signed merge SHA for the historical evidence check.
@@ -240,31 +301,16 @@ impl Delivery {
                 {
                     return Err(fail);
                 }
-                delivery = lifecycle;
                 payload["action"] = json!("closed");
             }
             Some("open") => {
                 if matches!(self, Self::Sync) {
-                    let signed = &payload[key];
-                    let full = repo.full(&repo.repo);
-                    let local = |row: &Value| {
-                        row["head"]["repo"]["full_name"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(&full))
-                    };
-                    if item["head"]["sha"] == signed["head"]["sha"] && local(signed) && local(&item)
-                    {
-                        // v2's proof is bounded by the signed revision, not the live one.
-                        payload[key]["mergeable"] = item["mergeable"].clone();
-                        return Ok((self, payload));
-                    }
                     if !item["head"]["sha"]
                         .as_str()
                         .is_some_and(crate::fact::exact_commit)
                     {
                         return Err(fail);
                     }
-                    delivery = lifecycle;
                     payload["action"] = json!("opened");
                 } else if payload["action"] == "closed" {
                     payload["action"] = json!("opened");
@@ -273,6 +319,6 @@ impl Delivery {
             _ => return Err(fail),
         }
         payload[key] = item;
-        Ok((delivery, payload))
+        Ok((lifecycle, payload, pushes))
     }
 }

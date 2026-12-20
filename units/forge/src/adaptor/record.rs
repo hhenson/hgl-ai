@@ -118,7 +118,9 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
         }
         PullRequestOpened | PullRequestSynchronized { .. } => {
             let mergeable = &payload["pull_request"]["mergeable"];
-            if mergeable.is_boolean() {
+            if mergeable.is_boolean()
+                && payload["pull_request"]["head"]["sha"].as_str() == about.head.as_deref()
+            {
                 body["mergeable"] = mergeable.clone();
             }
         }
@@ -136,6 +138,7 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
         IssueOpened { .. }
         | IssueClosed { .. }
         | PullRequestOpened
+        | PullRequestSynchronized { .. }
         | PullRequestClosed { .. }
         | PullRequestMerged { .. } => Some("open".to_owned()),
         IssueEdited { .. } | PullRequestEdited { .. } => Some("edit".to_owned()),
@@ -144,17 +147,26 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
     };
     let updated = match event.forge {
         IssueOpened { .. } => issue.get("updated_at"),
-        PullRequestOpened => payload["pull_request"].get("updated_at"),
+        PullRequestOpened | PullRequestSynchronized { .. } => {
+            payload["pull_request"].get("updated_at")
+        }
         _ => None,
     }
     .and_then(Value::as_str)
     .and_then(timestamp);
     let state = field.map(|field| State {
-        key: format!(
-            "doc.forge.last.{}",
-            digest(&(&about.repo, about.issue, about.pr, field))
-        ),
-        value: digest(&(&body, &about, updated)),
+        key: state_key(&about, &field),
+        // At the same head, a push already supplies the open snapshot.
+        // Keep the timeline ID out of this comparison, but in its receipt.
+        value: if matches!(event.forge, PullRequestSynchronized { .. }) {
+            let mut open = json!(PullRequestOpened);
+            if let Some(mergeable) = body.get("mergeable") {
+                open["mergeable"] = mergeable.clone();
+            }
+            digest(&(open, &about, updated))
+        } else {
+            digest(&(&body, &about, updated))
+        },
     });
     let id = format!("forge-{}", digest(&(event.id, &about, read)));
     Ok(Record {
@@ -164,6 +176,44 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
         id,
         state,
     })
+}
+
+fn state_key(about: &About, field: &str) -> String {
+    format!(
+        "doc.forge.last.{}",
+        digest(&(&about.repo, about.issue, about.pr, field))
+    )
+}
+
+// Provider comment IDs are permanent. The delete receipt is a tombstone,
+// and an edit supersedes a late creation, including across restarts.
+pub(super) async fn superseded(
+    hub: &dyn Hub,
+    repo: &str,
+    number: u64,
+    pull: bool,
+    payload: &Value,
+) -> Outcome<bool> {
+    let comment = super::normalize::id(&payload["comment"]["id"])?;
+    let deleted = ForgeFact::CommentDeleted { number, comment }
+        .into_event(repo, pull.then_some(number), None)
+        .map_err(|_| BAD)?;
+    let tombstone = draft(deleted, payload, None)?;
+    if hub
+        .doc_get(&tombstone.receipt())
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let edited = state_key(&tombstone.about, &format!("edit-{comment}"));
+    Ok(payload["action"] == "created"
+        && hub
+            .doc_get(&edited)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .is_some())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,7 +244,7 @@ impl Record {
             .id(&self.id)
     }
 
-    fn validate(&self, hub: &dyn Hub) -> Outcome<()> {
+    fn encoded_len(&self, hub: &dyn Hub) -> Outcome<usize> {
         if !matches!(
             self.kind.as_str(),
             "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment"
@@ -208,47 +258,88 @@ impl Record {
             body,
             place: Place::new("", 0),
         };
-        if message.encode().len() > MAX_MESSAGE_BYTES {
+        Ok(message.encode().len())
+    }
+
+    fn validate(&self, hub: &dyn Hub) -> Outcome<()> {
+        if self.encoded_len(hub)? > MAX_MESSAGE_BYTES {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         Ok(())
     }
 
-    async fn prepare(&mut self, hub: &dyn Hub, explicit: bool) -> Outcome<bool> {
-        if let Some(state) = &self.state {
-            let last = hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)?;
-            if let Some(last) = last {
-                if !explicit && last.value["value"] == state.value {
-                    return Ok(false);
-                }
-                self.id = format!(
-                    "forge-{}",
-                    digest(&(&self.id, &state.value, &last.value["id"]))
-                );
-            } else {
-                self.id = format!("forge-{}", digest(&(&self.id, &state.value)));
+    fn fit(&mut self, hub: &dyn Hub) -> Outcome<()> {
+        let size = self.encoded_len(hub)?;
+        if size <= MAX_MESSAGE_BYTES {
+            return Ok(());
+        }
+        let fields = self.body.as_object_mut().ok_or(BAD)?;
+        let Some(Value::String(mut text)) = fields.remove("body") else {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        };
+        if fields.contains_key("cut") {
+            // Keep the original byte length and the longest UTF-8 prefix
+            // that fits. Trim whole scalars by their serde_json wire cost.
+            let mut excess = size - MAX_MESSAGE_BYTES;
+            while excess > 0 {
+                let ch = text.pop().ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+                let bytes = match ch {
+                    '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                    '\0'..='\x1f' => 6,
+                    _ => ch.len_utf8(),
+                };
+                excess = excess.saturating_sub(bytes);
             }
-        } else if hub
-            .doc_get(&self.receipt())
-            .await
-            .map_err(|_| UNAVAILABLE)?
-            .is_some()
+            fields.insert("body".into(), Value::String(text));
+        } else {
+            // v1 forbids cut <= 262144. Never emit a silent partial body
+            // or invent an original length for these shorter overflows.
+            tracing::warn!(kind=%self.kind,"omitted escaped forge text below the v1 cut minimum");
+        }
+        self.validate(hub)
+    }
+
+    async fn prepare(
+        &mut self,
+        hub: &dyn Hub,
+        explicit: bool,
+        staged: &mut BTreeMap<String, Value>,
+    ) -> Outcome<bool> {
+        // Push IDs are immutable timeline identities. They also advance
+        // the open snapshot cursor, including before a live snapshot
+        // later in this same batch.
+        let push = self.body["kind"] == "pull-request-synchronized";
+        if (push || self.state.is_none())
+            && hub
+                .doc_get(&self.receipt())
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .is_some()
         {
             return Ok(false);
         }
-        // Optional text has a decoded byte bound, but JSON escapes can
-        // expand that prefix beyond the wire budget. Preserve the fact,
-        // including the original edit fingerprint, without the optional text.
-        match self.validate(hub) {
-            Err(StatusCode::PAYLOAD_TOO_LARGE) if self.body.get("body").is_some() => {
-                let fields = self.body.as_object_mut().ok_or(BAD)?;
-                fields.remove("body");
-                fields.remove("cut");
-                tracing::warn!(kind=%self.kind,"omitted forge text exceeding the hub message limit");
-                self.validate(hub)?;
+        if let Some(state) = &self.state {
+            if !push {
+                let last = match staged.get(&state.key) {
+                    Some(value) => Some(value.clone()),
+                    None => hub
+                        .doc_get(&state.key)
+                        .await
+                        .map_err(|_| UNAVAILABLE)?
+                        .map(|d| d.value),
+                };
+                if let Some(last) = last {
+                    if !explicit && last["value"] == state.value {
+                        return Ok(false);
+                    }
+                    self.id = format!("forge-{}", digest(&(&self.id, &state.value, &last["id"])));
+                } else {
+                    self.id = format!("forge-{}", digest(&(&self.id, &state.value)));
+                }
             }
-            result => result?,
+            staged.insert(state.key.clone(), json!({"value":state.value,"id":self.id}));
         }
+        self.fit(hub)?;
         Ok(true)
     }
 
@@ -412,9 +503,10 @@ pub(super) async fn publish(
     let key = key(&first.repo, number);
     let revision = resume(hub, &key).await?;
     let mut batch = Vec::new();
+    let mut staged = BTreeMap::new();
     for event in events {
         let mut record = draft(event, payload, read)?;
-        if record.prepare(hub, read.is_some()).await? {
+        if record.prepare(hub, read.is_some(), &mut staged).await? {
             batch.push(record);
         }
     }

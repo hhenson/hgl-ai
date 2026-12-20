@@ -320,10 +320,21 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     let number = delivery.number(&payload)?;
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
-    let (delivery, payload) = delivery.current(repo, number, payload).await?;
-    let events = delivery
-        .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
-        .await?;
+    if let Delivery::Comment { pull } = delivery
+        && payload["action"] != "deleted"
+    {
+        let hub = ingress.hub.as_ref();
+        record::resume(hub, &key).await?;
+        if record::superseded(hub, &repo.repo, number, pull, &payload).await? {
+            return Ok(());
+        }
+    }
+    let (delivery, payload, mut events) = delivery.current(ingress, repo, number, payload).await?;
+    events.extend(
+        delivery
+            .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
+            .await?,
+    );
     record::publish(ingress.hub.as_ref(), events, &payload, None).await
 }
 

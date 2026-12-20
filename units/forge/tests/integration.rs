@@ -70,10 +70,18 @@ async fn signed_deliveries_after_catch_up_and_restart() {
     let first_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let reset = first_read.clone();
     let proceed = release.clone();
+    let first_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let router = Router::new()
         .route(
             "/api/v1/repos/owner/demo/issues",
-            get(move || async move {
+            get(move |uri: axum::http::Uri| async move {
+                // An issue closes between pages on the first startup.
+                if first_list.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return ([("x-total-count", "2")], r#"[{"number":11}]"#);
+                }
+                if uri.query().is_some_and(|q| q.contains("page=2")) {
+                    return ([("x-total-count", "1")], "[]");
+                }
                 reset.store(true, std::sync::atomic::Ordering::SeqCst);
                 ([("x-total-count", "1")], r#"[{"number":12}]"#)
             }),

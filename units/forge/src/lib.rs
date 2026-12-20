@@ -20,6 +20,8 @@ pub enum Error {
     RateLimited(String),
     #[error("{what}: {msg}")]
     Response { what: String, msg: String },
+    #[error("{0} changed during pagination")]
+    ListingChanged(String),
     #[error("response too large")]
     ResponseTooLarge,
     #[error("unsupported: {0}")]
@@ -171,7 +173,7 @@ impl ForgejoForge {
                 .await?;
             if !read_status(what, &reply)? {
                 if page_number != 1 {
-                    return Err(not_found(what));
+                    return Err(Error::ListingChanged(what.into()));
                 }
                 return Ok(None);
             }
@@ -184,7 +186,7 @@ impl ForgejoForge {
                 .and_then(|t| t.trim().parse::<usize>().ok())
                 .ok_or_else(|| resp(what, "no X-Total-Count; the list cannot be shown complete"))?;
             if total.replace(count).is_some_and(|prev| prev != count) {
-                return Err(resp(what, "X-Total-Count changed between pages"));
+                return Err(Error::ListingChanged(what.into()));
             }
             let page = match serde_json::from_str::<Value>(&reply.body) {
                 Ok(Value::Array(page)) => page,
@@ -193,18 +195,18 @@ impl ForgejoForge {
                 _ => return Err(resp(what, "page is not a JSON array")),
             };
             if page.is_empty() && items.len() < count {
-                return Err(resp(what, "empty page before the list was complete"));
+                return Err(Error::ListingChanged(what.into()));
             }
             for item in page {
                 if let Some(id) = item.get("id").and_then(Value::as_u64)
                     && !ids.insert(id)
                 {
-                    return Err(resp(what, "an item repeats across pages"));
+                    return Err(Error::ListingChanged(what.into()));
                 }
                 items.push(item);
             }
             if items.len() > count {
-                return Err(resp(what, "more items than X-Total-Count"));
+                return Err(Error::ListingChanged(what.into()));
             }
             if items.len() == count {
                 break;
