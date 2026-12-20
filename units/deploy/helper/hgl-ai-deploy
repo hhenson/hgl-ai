@@ -1,0 +1,182 @@
+#!/usr/bin/env -S -i /bin/sh
+case $# in
+2) case "$1 $2" in "--supervised status"|"--supervised check"|"--reserved install") ;; *) exit 2 ;; esac ;;
+1) case $1 in check|rollback|status|selection|start-a|start-b|drain|abandon) ;; *) exit 2 ;; esac ;;
+*) exit 2 ;;
+esac
+case $0 in /*/hgl-ai-deploy) base=${0%/*} ;; *) exit 2 ;; esac
+. "$base/common.sh"
+
+# Recovery has a cancellation socket. The
+# deploy UID cannot kill a root process. Use a privileged PID 1 to supervise
+# the same fixed verb. Its exit tears down even nested probe namespaces.
+# The socket carries no arguments. EOF, data or read failure all cancel.
+if [ "$1" = --supervised ]; then
+    [ -S /dev/stdin ] || die 'cancellation socket required'
+    # Never load shell startup files on socket stdin. Wait for the watcher
+    # to prove the peer is still open before dispatching the ordinary verb.
+    exec /usr/bin/unshare --pid --fork --kill-child /bin/bash --noprofile --norc -p -euc '
+        trap "exit 124" USR1
+        supervisor=$$
+        exec 3<&0
+        coproc watcher {
+            exec 2>/dev/null
+            printf . >&3 || exit 1
+            echo ready
+            IFS= read -r -d "" -n 1 <&3 || :
+            kill -USR1 "$supervisor"
+        }
+        IFS= read -r ack <&"${watcher[0]}"
+        [ "$ack" = ready ]
+        echo "deploy: supervised" >&2
+        "$1" "$2" </dev/null 3<&- &
+        wait "$!"
+    ' supervisor "$helper" "$2"
+fi
+
+lock_state
+read_profile
+current
+case $live in
+    "$state/a") next=$state/b ;;
+    "$state/b") next=$state/a ;;
+    *) die 'invalid slot' ;;
+esac
+if [ "$1" = --reserved ]; then
+    shift
+    [ /dev/stdin -ef "$binary" ] && /usr/bin/flock -xn 0 || die 'executable reservation required'
+    exec 8<&0 </dev/null
+fi
+# Pin each directory entry without dereferencing it. Only open the private
+# link after checking its type and UID. The deploy user can change the source
+# inode during copy, but has no handle to the independently checked bytes.
+snapshot() {
+    private_dir "$stage"
+    /usr/bin/mkdir "$next/new"
+    for dest in $files; do
+        name=${dest##*/}
+        /usr/bin/ln -PT -- "$stage/program" "$next/source"
+        [ ! -L "$next/source" ] && [ -f "$next/source" ] &&
+            [ "$(/usr/bin/stat -c %u "$next/source")" = "$deploy_uid" ] ||
+            die "wrong owner or type for $name"
+        limit=536870912
+        size=$(/usr/bin/stat -c %s "$next/source")
+        [ "$size" -gt 0 ] && [ "$size" -le "$limit" ] || die "size limit for $name"
+        # A writer can still grow the pinned inode. Bound the read itself.
+        /usr/bin/head -c "$((size + 1))" "$next/source" > "$next/new/$name"
+        [ "$(/usr/bin/stat -c %s "$next/new/$name")" = "$size" ] || die "size changed for $name"
+        /usr/bin/chmod 0755 "$next/new/$name"
+        /usr/bin/rm "$next/source"
+    done
+    manifest "$next/new" > "$next/new/digests"
+}
+
+
+check() {
+    [ "$phase" = complete ] || die 'incomplete transaction'
+    match_set '' "$active"
+    /usr/bin/rm -rf "$next"
+    /usr/bin/mkdir "$next"
+    snapshot
+    /usr/bin/ln -PT -- "$stage/commit" "$next/source"
+    [ ! -L "$next/source" ] && [ -f "$next/source" ] &&
+        [ "$(/usr/bin/stat -c %u:%s "$next/source")" = "$deploy_uid:64" ] || die 'invalid ticket'
+    /usr/bin/head -c 64 "$next/source" > "$next/commit"
+    /usr/bin/rm "$next/source"
+    candidate=$(/usr/bin/cat "$next/commit")
+    [ "${#candidate}" = 63 ] && printf '%s\n' "$candidate" |
+        /usr/bin/grep -Eq '^[0-9a-f]{40}\.[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$' || die 'invalid release'
+    sync_set "$next/new"
+    /usr/bin/sync "$next/commit" "$next" "$state"
+    /usr/bin/ln -s "${next##*/}" "$state/checked"
+    /usr/bin/sync "$state"
+    hash=$(/usr/bin/sha256sum "$next/new/${binary##*/}")
+    printf '%s\nchecked %s over %s\n' "${hash%% *}" "$candidate" "$installed"
+}
+
+replace() {
+    for dest in $files; do
+        tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
+        /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
+        /usr/bin/sync "$tmp"
+        /usr/bin/mv -fT "$tmp" "$dest"
+        /usr/bin/sync "${dest%/*}"
+    done
+    match_set '' "$1"
+}
+
+verify_installed() {
+    match_set '' "$2"
+    /usr/bin/sync "$1/journal" "$1"
+
+    publish_phase "$1" complete
+}
+
+# The live pointer commits the journal and both complete sets together
+# before any destination changes. Until completion only rollback can repair it.
+deploy() {
+    [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
+    /usr/bin/rm "$state/checked"
+    /usr/bin/sync "$state"
+    [ "$phase" = complete ] || die "incomplete $phase"
+    match_set '' "$active"
+    if [ -n "$manager" ]; then
+        case $(/usr/bin/cat "$state/slot") in
+            a) "$manager" settled a b ;;
+            b) "$manager" settled b a ;;
+            *) die 'standby busy' ;;
+        esac
+    fi
+    match_set "$next/new" "$next/new"
+    /usr/bin/cp -a "$active" "$next/old"
+    match_set "$next/old" "$active"
+    candidate=$(/usr/bin/cat "$next/commit")
+    /usr/bin/cp "$live/journal" "$next/journal"
+    printf 'install %s over %s\n' "$candidate" "$installed" >> "$next/journal"
+    sync_set "$next/old"
+    sync_set "$next/new"
+    /usr/bin/sync "$next/journal"
+    publish_phase "$next" install
+    /usr/bin/sync "$state"
+    /usr/bin/ln -sfn "${next##*/}" "$state/switch"
+    /usr/bin/mv -Tf "$state/switch" "$state/live"
+    /usr/bin/sync "$state"
+    replace "$next/new"
+    verify_installed "$next" "$next/new"
+}
+
+rollback() {
+    # A stop after the journal rename only owes installed verification.
+    if [ "$action" = rollback ] && [ "$phase" = rollback ]; then
+        verify_installed "$live" "$live/old"
+        return
+    fi
+    [ "$action" = install ] || die 'no install to roll back'
+    match_set "$live/old" "$live/old"
+    publish_phase "$live" rollback
+    replace "$live/old"
+    /usr/bin/cp "$live/journal" "$live/restored"
+    printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
+    /usr/bin/sync "$live/restored"
+    /usr/bin/mv -Tf "$live/restored" "$live/journal"
+    /usr/bin/sync "$live"
+    verify_installed "$live" "$live/old"
+}
+
+
+case $1 in
+    check|rollback) /usr/bin/rm -f "$state/checked"; /usr/bin/sync "$state" ;;
+esac
+case $1 in
+    check) check ;;
+    status)
+        case $phase in
+            complete) match_set '' "$active"
+                printf 'installed %s\nprevious %s\n' "$installed" "$previous" ;;
+            install|rollback) /usr/bin/tail -n 1 "$live/journal" ;;
+            *) die 'invalid phase' ;;
+        esac ;;
+    install) deploy ;;
+    rollback) rollback ;;
+    *) pair "$1" ;;
+esac

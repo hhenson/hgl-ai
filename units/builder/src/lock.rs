@@ -1,0 +1,164 @@
+//! Exclusive `flock` locks on files: one builder taking a label's jobs on a host, one
+//! git operation at a time on a shared clone, a run or a cache slot held by the process
+//! using it (hgl-ai#1122). Released when dropped, by an explicit
+//! `LOCK_UN`: a `flock` belongs to the open file description, and a child forked by
+//! any thread holds a copy of it until `exec`, so closing the file alone does not
+//! release it then.
+
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+
+pub struct FileLock(std::fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // SAFETY: a valid descriptor. Unlocks the description, whoever else holds a copy.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn open(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+}
+
+impl FileLock {
+    /// Take it, or `None` when another process (or handle) holds it.
+    pub fn try_lock(path: &Path) -> std::io::Result<Option<FileLock>> {
+        let f = open(path)?;
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(f)));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
+
+    /// [`FileLock::try_lock`] on a file that exists: `None` also when there is none. A
+    /// file listed a moment ago and removed since is not made again.
+    pub fn try_lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
+        let f = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(f)));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
+
+    /// Replace the locked file's contents (what other processes read beside the lock).
+    pub fn rewrite(&self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+        let mut f = &self.0;
+        f.set_len(0)?;
+        f.seek(std::io::SeekFrom::Start(0))?;
+        f.write_all(bytes)
+    }
+
+    /// Read a bounded value from the same file descriptor that holds the lock.
+    pub(crate) fn read(&self, limit: u64) -> std::io::Result<String> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = &self.0;
+        file.seek(SeekFrom::Start(0))?;
+        let mut text = String::new();
+        file.take(limit).read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    /// Whether `path` still names the locked file: another process may have removed a
+    /// stale lock file and created a new one there since it was opened.
+    pub fn is_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (self.0.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
+    /// A shared hold, waited for: any number of processes hold it at once, and an
+    /// exclusive [`FileLock::try_lock_existing`] fails while one does.
+    pub fn shared(path: &Path) -> std::io::Result<FileLock> {
+        let f = open(path)?;
+        loop {
+            // SAFETY: a valid descriptor.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH) } == 0 {
+                return Ok(FileLock(f));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                return Err(e);
+            }
+        }
+    }
+
+    /// Wait for it.
+    pub fn lock(path: &Path) -> std::io::Result<FileLock> {
+        let f = open(path)?;
+        loop {
+            // SAFETY: a valid descriptor.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(FileLock(f));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("x/a.lock");
+        let a = FileLock::try_lock(&p).unwrap().unwrap();
+        assert!(FileLock::try_lock(&p).unwrap().is_none());
+        drop(a);
+        assert!(FileLock::try_lock(&p).unwrap().is_some());
+        let _b = FileLock::lock(&p).unwrap();
+    }
+
+    /// A copy of the descriptor (what a child forked by another thread holds until
+    /// `exec`) does not keep the lock past the drop.
+    #[test]
+    fn released_despite_a_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.lock");
+        let a = FileLock::try_lock(&p).unwrap().unwrap();
+        // SAFETY: a valid descriptor; the copy is closed below.
+        let copy = unsafe { libc::dup(a.0.as_raw_fd()) };
+        assert!(copy >= 0);
+        drop(a);
+        let taken = FileLock::try_lock(&p).unwrap().is_some();
+        // SAFETY: the copy made above.
+        unsafe { libc::close(copy) };
+        assert!(taken);
+    }
+}

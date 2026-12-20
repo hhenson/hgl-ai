@@ -1,0 +1,17 @@
+name = "builder"
+job = "Builds one tree and says whether it built."
+platforms = ["linux-x86_64", "macos-arm64"]
+provides = [
+  "req.builder.run.v2", "req.builder.again.v2", "override.builder.v2", "req.builder.log.v1",
+  "req.builder.artifact.v1", "evt.builder.progress.v1", "evt.builder.built.v1",
+  "evt.builder.not_run.v1", "doc.builder.build.v2", "note.build.v1",
+  "file.builder.recipe.v1", "build-log.v1",
+]
+consumes = [
+  "file.release.release.v1",
+  "evt.coordinator.decision.v2", "evt.lander.landed.v1",
+  "cmd.tree.make.v1", "cmd.tree.copy.v1", "cmd.tree.list.v1", "cmd.tree.free.v1", "cmd.tree.remove.v2",
+  "cmd.cap.run.v1", "cmd.checks.change.v1", "cmd.checks.contracts.v1",
+  "cmd.checks.units.v1", "cmd.checks.literals.v1",
+]
+commands = ["build", "builder"]

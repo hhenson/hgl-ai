@@ -1,0 +1,31 @@
+#!/bin/sh
+case "$1" in
+    -print-prog-name=*) echo "$PWD/${1#*=}"; exit 0 ;;
+esac
+case " $* " in
+    *" -E "*)
+        [ -z "${DEPENDENCIES_OUTPUT+x}${SUNPRO_DEPENDENCIES+x}" ] || : > leaked-env
+        [ "$PROBE" != structured ] || : > unexpected-probe
+        [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
+        case "$PROBE" in
+            pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
+            quoted) echo '#pragma GCC pch_preprocess "our"header.h.gch"' ;;
+            raw)
+                echo 'auto s = R"('
+                echo '#pragma GCC pch_preprocess "raw.gch"'
+                echo ')";' ;;
+            prefix) echo '#pragma GCC pch_preprocess_extra "ordinary"' ;;
+            prefix_then_pch)
+                echo '#pragma GCC pch_preprocess_extra "ordinary"'
+                echo '#pragma GCC pch_preprocess "force.h.gch"' ;;
+            unquoted) echo '#pragma GCC pch_preprocess ordinary' ;;
+            failed) exit 1 ;;
+        esac
+        exit 0 ;;
+esac
+[ "$DEPENDENCIES_OUTPUT" = env.d ] && [ "$SUNPRO_DEPENDENCIES" = sun.d ] || exit 1
+if [ "$PROBE" = structured ]; then
+    [ "$1" = "-fdeps-file=structured.json" ] || exit 1
+fi
+echo compile >> calls
+[ "$(wc -l < calls)" -gt 1 ] || exit 42

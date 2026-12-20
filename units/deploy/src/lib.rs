@@ -1,0 +1,158 @@
+//! Deploy service and host agent. The set revision selects at most one order
+//! for the fleet. The host revision fences every local state transition.
+pub mod agent;
+pub mod local;
+mod proof;
+pub mod proto;
+mod restart;
+pub mod round;
+mod service;
+pub mod slots;
+pub mod upgrade;
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::testing::player::Contracts;
+use hgl_ai_kit::{Answer, Draft, Hub, Message, Reply, Revision, clock::utc_stamp};
+pub use proof::{Entry, Plan, Release};
+use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
+pub use round::serve;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+pub use service::{Deploy, Options, command};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const SET: &str = "doc.deploy.set";
+const RULES: &str = "doc.rules.rules";
+
+fn build_id(id: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$").unwrap())
+        .is_match(id)
+}
+
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn stamp(h: &dyn Hub) -> String {
+    utc_stamp(h.clock().now())
+}
+fn digest(v: impl Serialize) -> String {
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(&v).expect("serializable identity"),
+    ))
+}
+fn host_key(host: &str) -> String {
+    format!("doc.deploy.host.{host}")
+}
+
+async fn put(h: &dyn Hub, key: &str, value: Value, revision: Revision) -> Result<Revision> {
+    Ok(if revision.0 == 0 {
+        h.doc_create(key, value).await?
+    } else {
+        h.doc_update(key, value, revision).await?
+    })
+}
+
+async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
+    let kind = draft.kind.clone();
+    let Answer::Reply(msg) = h
+        .request(draft, h.clock().now() + chrono::Duration::seconds(30))
+        .await?
+    else {
+        bail!("no answer from {kind}")
+    };
+    let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
+    ensure!(reply.state != hgl_ai_kit::State::Refused, "{kind} refused");
+    let value = reply.value.unwrap_or_default();
+    if kind == "req.rules.set" {
+        ensure!(
+            value.get("stale").is_none() && value["state"] != "stale" && value["status"] != "stale",
+            "rules revision changed"
+        );
+    }
+    Ok(value)
+}
+
+pub struct Schemas(std::sync::Mutex<Contracts>);
+impl Schemas {
+    pub fn open(path: PathBuf) -> Result<Self> {
+        Ok(Self(std::sync::Mutex::new(
+            Contracts::open(&[path]).map_err(anyhow::Error::msg)?,
+        )))
+    }
+    pub fn check(&self, id: &str, v: &Value) -> Result<()> {
+        let errors = self.0.lock().unwrap().check_value(id, v);
+        ensure!(errors.is_empty(), "invalid {id}");
+        Ok(())
+    }
+    async fn doc(&self, h: &dyn Hub, name: &str, id: &str) -> Result<hgl_ai_kit::Doc> {
+        let d = h
+            .doc_get(name)
+            .await?
+            .with_context(|| format!("missing {name}"))?;
+        self.check(id, &d.value)?;
+        Ok(d)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Host {
+    pub running_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_commit: Option<String>,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub active: Map<String, String>,
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub platform: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boot: String,
+    pub units: Map<String, Record>,
+    #[serde(default)]
+    pub services: Set<String>,
+    #[serde(default)]
+    pub restarts: Map<u64, restart::Restart>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(flatten)]
+    pub deploy: DeployRecord,
+    pub status: Option<agent::Status>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub build: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_build: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<String>,
+    #[serde(default)]
+    pub prior_without: Vec<String>,
+    #[serde(default)]
+    pub journal: agent::Journal,
+    #[serde(default)]
+    pub failed_builds: Set<String>,
+    pub completed: Option<String>,
+    #[serde(default)]
+    pub switch_seq: u64,
+    pub rollback: Option<Value>,
+}
+impl std::ops::Deref for Record {
+    type Target = DeployRecord;
+    fn deref(&self) -> &DeployRecord {
+        &self.deploy
+    }
+}
+impl std::ops::DerefMut for Record {
+    fn deref_mut(&mut self) -> &mut DeployRecord {
+        &mut self.deploy
+    }
+}
+
+pub mod sys;

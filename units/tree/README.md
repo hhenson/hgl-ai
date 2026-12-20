@@ -1,0 +1,36 @@
+# tree
+
+Moved with tests from v2 `main` at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`
+(#2394). Sources are tree, proto's task records and validation, bridge's turn
+lock, config's lock directory, seatbelt's confined removal, the builder's
+checkout and clonefile copy, and the local tree commands. Only the kit is linked.
+
+The binary takes the words after `hgl-ai`, including `tree`. Its host file's
+`[tree]` table supplies `host`, absolute `work_root` and `clone_url` with a
+`{repo}` placeholder. Optional `branch_prefix` defaults to empty and
+`stale_after` to `3d`. Listing is local. Staleness uses age only.
+
+Under the work root, `.tasks/<repo>#N` holds the primary tree and its
+`-test`, `-debug` and `-gate` siblings. Each directory has `src`, `build`
+and `tmp`. The first copy seeds its build directory from the idle build
+output of the primary tree. Main builds use `.main/<repo>`. One bare clone
+serves the repository. Legacy seat directories still list, rebind and remove.
+
+A stable lock serializes changes to the place. `make` and `copy` leave the
+tree's user in `user.json` until a matching `free`. A reviewer needs `at`.
+Test and debug copies use a pushed commit or replay a gate with
+`from_build` and `merge`. Roles checks the gate result. Tree verifies both
+commits against Git and requires the replay base to be on the forge's
+`main`. It has no hub identity and stores no build records.
+
+`remove KEY` checks every claim and reports unpublished commits and edits
+in each worker tree as `not-on-forge`. For an override, `remove KEY --salvage`
+saves the work outside the place first. The result's `salvage` is null,
+a patch path, or a JSON file mapping each affected key to its patch.
+A Git bundle beside a patch holds unpublished commits. A patch names a
+separate staged patch if the index has different edits. Gate copies are
+disposable. Renaming the whole place commits removal. A retry finishes
+Git cleanup and leaves a mark for the task.
+
+Run `sh ci/v3-gate.sh tree` from the repository root. The integration
+feature exercises the binary with isolated local Git repositories.

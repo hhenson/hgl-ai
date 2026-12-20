@@ -1,0 +1,751 @@
+//! v2 admission, recovery and publication cases on the scripted hub.
+use super::*;
+use futures::FutureExt;
+use hgl_ai_kit::hub::memory::MemoryHub;
+
+const FIRST: &str = "20261218-163500-4c2a19";
+const SECOND: &str = "20261218-163500-4c2a20";
+const THIRD: &str = "20261218-163500-4c2a21";
+const CLAIM: &str = "doc.builder.admit.inputs";
+
+fn record(id: &str, status: &str) -> Value {
+    json!({"v":1,"id":id,"repo":"demo","unit":"demo","purpose":"ready","host":"host-a",
+    "platform":"linux","arch":"x86_64","executor":"local","status":status,
+    "started_at":"20261218T163500Z","log_dir":"","steps":[],"fingerprint":CLAIM})
+}
+fn hub() -> (MemoryHub, Bus) {
+    let (hub, _) = MemoryHub::scripted();
+    hub.rights(&toml::from_str(include_str!("../../../../contracts/builder/hub.toml")).unwrap());
+    let client = Arc::new(hub.connect("builder"));
+    (hub, client)
+}
+#[tokio::test(start_paused = true)]
+async fn the_first_job_leads_and_records_itself() {
+    let (_, h) = hub();
+    let r = record(FIRST, "running");
+    for _ in 0..2 {
+        assert!(
+            admit_work(h.as_ref(), &r, CLAIM, &Cancel::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], FIRST);
+}
+#[tokio::test(start_paused = true)]
+async fn identical_jobs_attach_to_the_one_running_build() {
+    let (_, h) = hub();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let rev = h
+        .doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let follower = record(SECOND, "running");
+    let cancel = Cancel::default();
+    let waiting = admit_work(h.as_ref(), &follower, CLAIM, &cancel);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    h.doc_update(&key(FIRST), record(FIRST, "fail"), rev)
+        .await
+        .unwrap();
+    let (result, kind) = waiting.await.unwrap().unwrap();
+    assert_eq!(kind, ReuseKind::Attached);
+    assert_eq!(result.status, BuildStatus::Fail);
+    assert_eq!(result.id, FIRST);
+}
+#[tokio::test(start_paused = true)]
+async fn a_follower_runs_when_its_leader_did_not_judge() {
+    let (_, h) = hub();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    h.doc_create(&key(FIRST), record(FIRST, "not-run"))
+        .await
+        .unwrap();
+    assert!(
+        admit_work(
+            h.as_ref(),
+            &record(SECOND, "running"),
+            CLAIM,
+            &Cancel::default()
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], SECOND);
+}
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_follower_returns_its_job() {
+    let (_, h) = hub();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    h.doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let follower = record(SECOND, "running");
+    let cancel = Cancel::default();
+    let waiting = admit_work(h.as_ref(), &follower, CLAIM, &cancel);
+    tokio::pin!(waiting);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    cancel.cancel();
+    assert!(waiting.await.is_err());
+    assert_eq!(h.doc_get(CLAIM).await.unwrap().unwrap().value["id"], FIRST);
+}
+#[tokio::test(start_paused = true)]
+async fn fresh_waits_for_the_new_record_and_checks_its_inputs() {
+    for (fingerprint, reuse) in [(CLAIM, true), ("other-inputs", false)] {
+        let (_, h) = hub();
+        let mut original = record(FIRST, "pass");
+        original["replaced"] = json!({"by":SECOND,"override":"again"});
+        h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+        h.doc_create(&key(FIRST), original).await.unwrap();
+        let follower = record(THIRD, "running");
+        let cancel = Cancel::default();
+        let waiting = admit_work(h.as_ref(), &follower, CLAIM, &cancel);
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        let mut fresh = record(SECOND, "pass");
+        fresh["fingerprint"] = fingerprint.into();
+        h.doc_create(&key(SECOND), fresh).await.unwrap();
+        assert_eq!(
+            waiting.await.unwrap().map(|(s, _)| s.id),
+            reuse.then(|| SECOND.to_owned())
+        );
+    }
+}
+
+async fn worker(root: &std::path::Path) -> Worker {
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
+    Worker::new(Lane::new(cfg).await.unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
+    let (_hub, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let _permit = worker.slots.acquire().await.unwrap();
+    let mut r = record(FIRST, "queued");
+    r["head"] = "1".repeat(40).into();
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    worker.dispatch(h.clone(), FIRST.into());
+    let ended = worker.end(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(ended.value["status"], "not-run");
+    assert_eq!(ended.value["not_run_cause"], "ended");
+    worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_ends_running_work_and_replays_only_missing_publications() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut running = record(FIRST, "running");
+    running["notify"] = "seat-a".into();
+    h.doc_create(&key(FIRST), running).await.unwrap();
+    let mut done = record(SECOND, "pass");
+    done["notify"] = "seat-a".into();
+    done["purpose"] = "iterate".into();
+    h.doc_create(&key(SECOND), done).await.unwrap();
+    for _ in 0..2 {
+        worker.reconcile_runs(h.clone()).await.unwrap();
+    }
+    let ended = get(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(ended.value["not_run_cause"], "ended");
+    let calls: Vec<_> = memory.stored().iter().map(|s| s.subject.clone()).collect();
+    assert_eq!(
+        calls,
+        ["evt.builder.not_run", "evt.builder.built", "note.seat-a"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_after_each_publication_and_ack_boundary() {
+    for point in ["evt.builder.built", "note.seat-a", &key(FIRST)] {
+        let (memory, _) = MemoryHub::scripted();
+        let h = memory.connect("builder");
+        let mut done = record(FIRST, "fail");
+        done["notify"] = "seat-a".into();
+        h.doc_create(&key(FIRST), done.clone()).await.unwrap();
+        // The memory hub supports cuts on events and documents. To
+        // interrupt the note write, withhold the writer's grant once.
+        if point != "note.seat-a" {
+            memory.grant("builder", "note.>");
+            memory.cut(point, 0);
+        }
+        assert!(publish(&h, &done).await.is_err(), "{point}");
+        memory.grant("builder", "note.>");
+        publish(&h, &done).await.unwrap();
+        let calls: Vec<_> = memory.stored().iter().map(|s| s.subject.clone()).collect();
+        assert_eq!(calls, ["evt.builder.built", "note.seat-a"], "{point}");
+        assert_eq!(get(&h, FIRST).await.unwrap().value["published"], true);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_follower_yields_its_tree_before_the_fresh_build_starts() {
+    let (_, h) = hub();
+    h.doc_create(CLAIM, json!({"id":FIRST})).await.unwrap();
+    let mut old = record(FIRST, "pass");
+    old["replaced"] = json!({"by":SECOND});
+    h.doc_create(&key(FIRST), old).await.unwrap();
+    let waiting = record(THIRD, "running");
+    let cancel = Cancel::default();
+    let (released, observed) = tokio::sync::oneshot::channel();
+    let follower = admit_while(h.as_ref(), &waiting, CLAIM, &cancel, async {
+        released.send(()).unwrap();
+        Ok(())
+    });
+    let fresh = async {
+        observed.await.unwrap();
+        h.doc_create(&key(SECOND), record(SECOND, "pass"))
+            .await
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(follower, fresh);
+    assert_eq!(result.unwrap().unwrap().0.id, SECOND);
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
+    use std::{fs, path::Path};
+    for task_first in [false, true] {
+        let (_memory, h) = hub();
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            &tree,
+        )
+        .unwrap();
+        let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
+        for (id, purpose, issue) in [(FIRST, "gate", 40), (SECOND, "iterate", 12)] {
+            let mut item = record(id, "pass");
+            item["issue"] = issue.into();
+            item["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
+            item["purpose"] = purpose.into();
+            item["published"] = true.into();
+            h.doc_create(&key(id), item).await.unwrap();
+            fs::create_dir_all(root.join("artifacts").join(id)).unwrap();
+        }
+        let mut artifact = record(THIRD, "running");
+        artifact["purpose"] = "artifact".into();
+        artifact["landing"] = 12.into();
+        let rev = h.doc_create(&key(THIRD), artifact.clone()).await.unwrap();
+        let mut parts = [json!({"builds":[THIRD]}), json!({"ended":true})];
+        if task_first {
+            parts.reverse();
+        }
+        for part in parts {
+            worker
+                .record_landing(h.as_ref(), "demo", 12, part)
+                .await
+                .unwrap();
+            assert!(!root.join("removed").exists());
+        }
+        artifact["status"] = "not-run".into();
+        artifact["published"] = true.into();
+        h.doc_update(&key(THIRD), artifact.clone(), rev)
+            .await
+            .unwrap();
+        worker.artifact_ended(h.as_ref(), THIRD).await.unwrap();
+        assert!(!root.join("removed").exists());
+        let retry = "20261218-163500-4c2a22";
+        artifact["id"] = retry.into();
+        artifact["retry_of"] = THIRD.into();
+        artifact["status"] = "pass".into();
+        artifact["reused"] = json!({"from":FIRST,"how":"pass","host":"host-a"});
+        artifact["published"] = true.into();
+        h.doc_create(&key(retry), artifact).await.unwrap();
+        if task_first {
+            worker.artifact_ended(h.as_ref(), retry).await.unwrap();
+        }
+        let restarted = Worker::new(Lane::new(cfg).await.unwrap());
+        restarted.reconcile_runs(h.clone()).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("removed")).unwrap(),
+            "host-a=demo=12\n"
+        );
+        assert!(root.join("artifacts").join(FIRST).is_dir());
+        assert!(!root.join("artifacts").join(SECOND).exists());
+        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
+        assert_eq!(
+            get(h.as_ref(), SECOND).await.unwrap().value["removed"],
+            true
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_records_new_builds_and_starts_them_on_resume() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let key_control = "doc.builder.control.host-a";
+    let rev = h
+        .doc_create(key_control, json!({"state":"draining"}))
+        .await
+        .unwrap();
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let stop = Cancel::default();
+    let claim = worker.claim(h.as_ref(), &mut d, &stop);
+    tokio::pin!(claim);
+    assert!(claim.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+    h.doc_update(key_control, json!({"state":"active"}), rev)
+        .await
+        .unwrap();
+    assert!(claim.await.unwrap().is_some());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "running"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let r = record(FIRST, "queued");
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let permit = worker.slots.acquire().await.unwrap();
+    let stop = Cancel::default();
+    let claim = worker.claim(h.as_ref(), &mut d, &stop);
+    tokio::pin!(claim);
+    assert!(claim.as_mut().now_or_never().is_none());
+    h.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))
+        .await
+        .unwrap();
+    drop(permit);
+    assert!(claim.as_mut().now_or_never().is_none());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+    worker.quiesce();
+    assert!(claim.await.unwrap().is_none());
+    assert_eq!(
+        get(h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+}
+
+// v2 tests/jobs.rs, using the document and request boundary.
+#[tokio::test(start_paused = true)]
+async fn a_malformed_id_is_refused_and_writes_nothing() {
+    let (_, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = worker(&dir.path().join("builder")).await;
+    let bad = record("../escaped", "queued");
+    assert!(worker.submit(h.clone(), bad).await.is_err());
+    assert!(records(h.as_ref()).await.unwrap().is_empty());
+    assert!(!dir.path().join("escaped").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_id_is_not_replayed_for_another_request() {
+    let (memory, h) = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = worker(dir.path()).await;
+    let mut first = record(FIRST, "pass");
+    first["asked"] = json!({"request":{"env":{"seat":"seat-a"},"body":{"head":"a".repeat(40)}}});
+    let rev = h.doc_create(&key(FIRST), first.clone()).await.unwrap();
+    let mut retry = first.clone();
+    retry["asked"]["request"]["env"]["reply"] = "_INBOX.new".into();
+    assert!(worker.submit(h.clone(), retry).await.unwrap().repeated);
+    for (field, value) in [("head", "b".repeat(40)), ("notify", "seat-b".into())] {
+        let mut other = first.clone();
+        other["asked"]["request"]["body"][field] = value.into();
+        assert!(worker.submit(h.clone(), other).await.is_err());
+    }
+    let kept = get(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(kept.value, first);
+    assert_eq!(kept.revision, rev);
+    assert!(memory.stored().is_empty());
+}
+
+async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
+    let worker = worker(root).await;
+    let mut row = record(FIRST, "pass");
+    // Synthetic packing has no separate log.
+    row["steps"] = json!([{"name":"check","status":"pass","wall_ms":1,"log":"check.log",
+        "artifacts":["artifacts/check/report"]},{"name":"pack","status":"pass","wall_ms":0}]);
+    let dir = root.join("logs").join(FIRST);
+    let artifacts = root.join("artifacts").join(FIRST).join("check");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&artifacts).unwrap();
+    std::fs::write(artifacts.join("report"), "report").unwrap();
+    std::fs::write(dir.join("check.log"), bytes).unwrap();
+    worker.lane.remember_log(FIRST, &dir).unwrap();
+    crate::store::write_final(&dir, &serde_json::from_value(row.clone()).unwrap()).unwrap();
+    h.doc_create(&key(FIRST), row).await.unwrap();
+    worker
+}
+
+async fn log_read(
+    worker: &Worker,
+    h: &dyn Hub,
+    step: &str,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>> {
+    let kind = if step.starts_with("artifacts/") {
+        "req.builder.artifact"
+    } else {
+        "req.builder.log"
+    };
+    let reply = worker
+        .local_read(h, kind, &json!({"id":FIRST,"step":step,"bytes":bytes}))
+        .await?;
+    Ok(STANDARD.decode(reply.value.unwrap()["data"].as_str().unwrap())?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_log_skips_pack_and_bounds_expanding_redactions() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut data = b"seed=s\n".repeat(9000);
+    data.extend_from_slice(b"diagnostic\xff\n");
+    let worker = log_fixture(root.path(), h.as_ref(), &data).await;
+    let got = worker
+        .local_read(
+            h.as_ref(),
+            "req.builder.log",
+            &json!({"id":FIRST,"step":null}),
+        )
+        .await
+        .unwrap();
+    let bytes = STANDARD
+        .decode(got.value.unwrap()["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes.len(), crate::log::MAX as usize);
+    assert!(bytes.starts_with(b"[redacted]"));
+    let result = log_read(&worker, h.as_ref(), "check", Some("63000-64000"))
+        .await
+        .unwrap();
+    assert_eq!(result, b"diagnostic?\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_ranges_are_bounded() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), &vec![b'x'; 100_000]).await;
+    for bytes in [Some("0-999999"), None] {
+        assert_eq!(
+            log_read(&worker, h.as_ref(), "check", bytes)
+                .await
+                .unwrap()
+                .len(),
+            64 << 10
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn log_access_is_limited_to_summary_steps_and_artifacts() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = log_fixture(root.path(), h.as_ref(), b"abcdef").await;
+    assert_eq!(
+        log_read(&worker, h.as_ref(), "check", Some("1-4"))
+            .await
+            .unwrap(),
+        b"bcd"
+    );
+    let report = "artifacts/check/report";
+    assert_eq!(
+        log_read(&worker, h.as_ref(), report, None).await.unwrap(),
+        b"report"
+    );
+    for path in ["status.json", "../status.json", "artifacts/check/other"] {
+        assert!(log_read(&worker, h.as_ref(), path, None).await.is_err());
+    }
+    let file = root
+        .path()
+        .join("artifacts")
+        .join(FIRST)
+        .join("check/report");
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(
+        root.path().join("logs").join(FIRST).join("status.json"),
+        file,
+    )
+    .unwrap();
+    assert!(log_read(&worker, h.as_ref(), report, None).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn macos_remote_is_refused_before_connect_or_advertisement() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":dir.path(),"contracts":"unused",
+       "tree":"unused","checks":"unused","toolchain":"example",
+       "remote":{"platform":"macos","dialect":"sh","ssh":"unused","arch":"aarch64","alias":"mac","root":"work"}})).unwrap();
+    let err = Lane::new(cfg).await.err().unwrap();
+    assert!(err.to_string().contains("macOS builder must run locally"));
+}
+
+#[test]
+fn release_takes_each_local_unit_once() {
+    let list = json!({"release":[
+        {"platform":[
+            {"name":"linux-arm64","units":["foreign"]},
+            {"name":"macos-x86_64","units":["other"]},
+            {"name":"macos-arm64","units":["one","release","two","one"]}
+        ]},
+        {"platform":[{"name":"macos-arm64","units":["two","three"]}]}
+    ]});
+    assert_eq!(
+        release_units(&list, "macos", "aarch64").unwrap(),
+        ["one", "two", "three"]
+    );
+    assert_eq!(release_units(&list, "macos", "x86_64").unwrap(), ["other"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn publication_fills_missing_change_metadata_from_the_build() {
+    for (purpose, asked, status) in [
+        ("artifact", json!({"event":{"id":"landed"}}), "pass"),
+        (
+            "artifact",
+            json!({"request":{"env":{"id":"ask"}}}),
+            "not-run",
+        ),
+        ("release", json!({"request":{"env":{"id":"ask"}}}), "pass"),
+    ] {
+        let (memory, h) = hub();
+        let mut build = record(FIRST, status);
+        build["head"] = "1".repeat(40).into();
+        build["purpose"] = purpose.into();
+        build["asked"] = asked;
+        h.doc_create(&key(FIRST), build.clone()).await.unwrap();
+        publish(h.as_ref(), &build).await.unwrap();
+        let event = memory.stored()[0].decode().unwrap();
+        let about = event.env.about.unwrap();
+        assert_eq!(about.repo.as_deref(), Some("demo"));
+        assert_eq!(about.head.as_deref(), build["head"].as_str());
+        assert_eq!(
+            about.ask.as_deref(),
+            build["asked"]["request"]["env"]["id"].as_str()
+        );
+    }
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn live_task_end_acknowledges_unpushed_work_and_salvage_completes_cleanup() {
+    let examples = crate::integration::examples::Examples::new();
+    for (action, decision_first, restart) in [
+        ("closed", true, false),
+        ("closed", true, true),
+        ("landed", true, false),
+        ("landed", false, false),
+    ] {
+        check_salvage(
+            Contracts::open(&examples.roots()).unwrap(),
+            action,
+            decision_first,
+            restart,
+        )
+        .await;
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool, restart: bool) {
+    use std::{fs, path::Path};
+    let (_, h) = hub();
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a","root":root,
+        "contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"}))
+    .unwrap();
+    let ctx = Ctx {
+        unit: "builder".into(),
+        hub: h.clone(),
+    };
+    let mut builder = Builder::new(
+        contracts,
+        Worker::new(Lane::new(cfg.clone()).await.unwrap()),
+    );
+    let mut gate = record(FIRST, "pass");
+    gate["purpose"] = "gate".into();
+    gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":34});
+    gate["published"] = true.into();
+    h.doc_create(&key(FIRST), gate).await.unwrap();
+    let artifacts = root.join("artifacts").join(FIRST);
+    fs::create_dir_all(&artifacts).unwrap();
+    let logs = root.join("logs").join(FIRST);
+    builder.jobs.lane.remember_log(FIRST, &logs).unwrap();
+
+    let play = |example: &str| {
+        let ex: Value = serde_json::from_str(example).unwrap();
+        fs::write(root.join("remove.json"), ex["result"].to_string()).unwrap();
+        fs::write(root.join("remove.exit"), ex["exit"].to_string()).unwrap();
+        ex["result"].clone()
+    };
+    play(include_str!(
+        "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/not-on-forge.json"
+    ));
+    let decision = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
+        "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12}},
+        "body":{"action":action,"state":"applied","trigger":0,"rule":"end","to":null,"reason":"task ended","candidates":[]}});
+    let mut events = vec![decision];
+    if action == "landed" {
+        let mut landed: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/by-rules.json"
+        ))
+        .unwrap();
+        landed["env"]["about"]["repo"] = "demo".into();
+        landed["env"]["about"]["issue"] = 12.into();
+        landed["env"]["about"]["pr"] = 34.into();
+        landed["body"]["units"] = json!([]);
+        events.push(landed);
+        if !decision_first {
+            events.reverse();
+        }
+    }
+    for (i, event) in events.iter().enumerate() {
+        let message = Message::decode(
+            &serde_json::to_vec(event).unwrap(),
+            hgl_ai_kit::Place::new("EVT", i as u64 + 1),
+        )
+        .unwrap();
+        assert_eq!(builder.handle(&ctx, &message).await, Handled::Done);
+        assert_eq!(builder.handle(&ctx, &message).await, Handled::Done);
+    }
+    let landing = "doc.builder.landing.demo.12";
+    assert_eq!(
+        h.doc_get(landing).await.unwrap().unwrap().value["waiting_for_salvage"],
+        true
+    );
+    if restart {
+        builder.jobs = Worker::new(Lane::new(cfg).await.unwrap());
+        let ownership = builder.jobs.start(h.clone()).await.unwrap();
+        ownership.abort();
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("removed")).unwrap(),
+        "host-a=demo=12\n"
+    );
+    assert_eq!(builder.jobs.lane.log_dir(FIRST).unwrap(), logs);
+    assert!(artifacts.exists());
+    let doc = get(h.as_ref(), FIRST).await.unwrap();
+    assert_ne!(doc.value["gone"], true);
+    assert_ne!(doc.value["removed"], true);
+
+    let saved = play(include_str!(
+        "../../../../contracts/tree/cmd.tree.remove.v2.examples/ok/removed-with-salvage.json"
+    ));
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/override.builder.v2.examples/ok/tree-remove.json"
+    ))
+    .unwrap();
+    request["body"]["item"]["id"] = "host-a=demo=12".into();
+    let message = Message::decode(
+        &serde_json::to_vec(&request).unwrap(),
+        hgl_ai_kit::hub::Place::new("REQ", 1),
+    )
+    .unwrap();
+    let ov = serde_json::from_value(message.body.clone()).unwrap();
+    let WayOutcome::Done(change) = builder.way(&ctx, &message, &ov).await else {
+        panic!("salvage refused")
+    };
+    assert_eq!(change.after, Some(saved));
+    assert!(
+        fs::read_to_string(root.join("removed"))
+            .unwrap()
+            .ends_with("host-a=demo=12 --salvage\n")
+    );
+    assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
+
+    assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["removed"], true);
+    assert_eq!(
+        h.doc_get(landing).await.unwrap().unwrap().value["done"],
+        true
+    );
+    assert!(!artifacts.exists());
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellation() {
+    use std::{fs, path::Path};
+    for (action, status) in [("closed", "pass"), ("landed", "fail")] {
+        let (_, h) = hub();
+        let place = tempfile::tempdir().unwrap();
+        let root = place.path().canonicalize().unwrap();
+        let tree = root.join("tree");
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            &tree,
+        )
+        .unwrap();
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let worker = Worker::new(Lane::new(cfg).await.unwrap());
+        let mut gate = record(FIRST, "running");
+        gate["purpose"] = "gate".into();
+        gate["issue"] = 40.into();
+        gate["asked"]["request"]["env"]["about"] = json!({"repo":"demo","issue":12,"pr":40});
+        let mut other = gate.clone();
+        other["id"] = SECOND.into();
+        other["status"] = "pass".into();
+        other["asked"]["request"]["env"]["about"] = json!({"repo":"demo","pr":40});
+        assert_eq!(task_issue(&other), Some(40));
+        h.doc_create(&key(SECOND), other).await.unwrap();
+        let rev = h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
+        fs::create_dir_all(root.join("artifacts").join(FIRST)).unwrap();
+        let cancel = Cancel::default();
+        worker
+            .active
+            .lock()
+            .unwrap()
+            .insert(FIRST.into(), cancel.clone());
+        let event = json!({"env":{"id":"decision","kind":"evt.coordinator.decision","v":2,
+            "time":"20261218T172001Z","sender":"coordinator","about":{"repo":"demo","issue":12,"pr":40}},
+            "body":{"action":action,"state":"applied","trigger":0}});
+        let message = Message::decode(
+            &serde_json::to_vec(&event).unwrap(),
+            hgl_ai_kit::hub::Place::new("EVT", 1),
+        )
+        .unwrap();
+        if action == "landed" {
+            worker
+                .record_landing(h.as_ref(), "demo", 12, json!({"builds":[]}))
+                .await
+                .unwrap();
+        }
+        let cleanup = worker.handle(h.clone(), &message);
+        tokio::pin!(cleanup);
+        assert!(cleanup.as_mut().now_or_never().is_none());
+        assert!(cancel.is_cancelled());
+        gate["status"] = status.into();
+        h.doc_update(&key(FIRST), gate, rev).await.unwrap();
+        cleanup.await.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("removed")).unwrap(),
+            "host-a=demo=12\n"
+        );
+        assert_ne!(get(h.as_ref(), SECOND).await.unwrap().value["gone"], true);
+        assert!(!root.join("artifacts").join(FIRST).exists());
+        assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value["gone"], true);
+        assert_eq!(
+            worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string(),
+            "already built"
+        );
+    }
+}

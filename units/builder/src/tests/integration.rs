@@ -1,0 +1,891 @@
+//! One real local run against played neighbours.
+use crate::{
+    lane::Lane,
+    service::{Builder, Worker},
+};
+use hgl_ai_kit::{
+    Reply, State,
+    testing::player::{Contracts, Player},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command};
+fn git(src: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=example@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(src)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+async fn ask(player: &mut Player, example: &Value) -> Value {
+    let (id, _) = player.give(example, false).unwrap();
+    player.hub.until(|_| player.reply(&id).is_some()).await;
+    let (_, reply) = Reply::of(&player.reply(&id).unwrap().body).unwrap();
+    assert_ne!(reply.state, State::Refused, "{reply:?}");
+    reply.value.unwrap()
+}
+#[tokio::test]
+async fn builds_packs_and_hands_off_without_testing() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let src = root.join("src");
+    let unit = src.join("units/demo");
+    fs::create_dir_all(unit.join("src")).unwrap();
+    fs::create_dir_all(unit.join("tests/proof")).unwrap();
+    fs::write(
+        unit.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        unit.join("Cargo.lock"),
+        "version=3\n[[package]]\nname='demo'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(unit.join("src/lib.rs"), "").unwrap();
+    fs::write(unit.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        unit.join("tests/proof/main.rs"),
+        r#"#[test]
+fn never_executed() {
+    std::fs::write("TESTED", b"ran").unwrap();
+    panic!("the builder ran a test");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        unit.join("unit.toml"),
+        "name='demo'\nconsumes=['note.build.v1']\n",
+    )
+    .unwrap();
+    for owner in ["roles", "bridge"] {
+        fs::create_dir_all(src.join("contracts").join(owner)).unwrap();
+    }
+    fs::write(
+        src.join("contracts/roles/note.build.v1.schema.json"),
+        r#"{"$ref":"../bridge/shared.v1.schema.json#/properties"}"#,
+    )
+    .unwrap();
+    let imported = src.join("contracts/bridge/shared.v1.schema.json");
+    fs::write(&imported, "{}").unwrap();
+    fs::write(
+        unit.join("recipe.toml"),
+        r#"
+repo="hgl-ai"
+unit="demo"
+[[step]]
+name="lint"
+run="true"
+[[step]]
+name="compile"
+needs=["step:lint"]
+parser="cargo"
+run="cargo build --offline --locked --bins --tests --message-format=json && printf demo > $HGL_AI_BUILD_DIR/demo && chmod +x $HGL_AI_BUILD_DIR/demo"
+artifacts=["$HGL_AI_BUILD_DIR/demo"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        unit.join("tests.toml"),
+        "[[step]]\nname='test'\nrun='touch TESTED; exit 1'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(unit.join("scripts")).unwrap();
+    for i in 0..=crate::exec::ARTIFACT_FILES {
+        fs::write(unit.join(format!("scripts/fixture {i}")), i.to_string()).unwrap();
+    }
+    std::os::unix::fs::symlink("fixture 100", unit.join("scripts/link")).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-m", "demo"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    git(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    let support = Path::new("tests/support").canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(support.join("tree"), &tree).unwrap();
+    let checks = support.join("checks");
+    let play_tree = |key: &str| {
+        fs::write(
+            root.join("response.json"),
+            json!({"key":key,"dir":root}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("free.json"),
+            json!({"key":key,"freed":true}).to_string(),
+        )
+        .unwrap();
+    };
+    play_tree("host-a=hgl-ai=12");
+    fs::write(root.join("list.json"),json!([{"key":"host-a=hgl-ai=12","host":"host-a","kind":"task","task":{"repo":"hgl-ai","issue":12}}]).to_string()).unwrap();
+    let examples = examples::Examples::new();
+    let roots = examples.roots();
+    assert!(examples.manifest().is_file());
+    let mut p = Player::new(&roots).unwrap();
+    let hub = p.connect("builder");
+    let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root.join("service"),"contracts":roots[0],"tree":tree,"checks":checks,"toolchain":"example"})).unwrap();
+    let worker = Worker::new(Lane::new(cfg).await.unwrap());
+    let ownership = worker.start(hub.clone()).await.unwrap();
+    let service = Builder::service(hub.clone())
+        .start(Builder::new(
+            Contracts::open(&roots).unwrap(),
+            worker.clone(),
+        ))
+        .await
+        .unwrap();
+    let mut req: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/req.builder.run.v2.examples/ok/ready.json"
+    ))
+    .unwrap();
+    for key in ["repo", "head"] {
+        let value = if key == "repo" { "hgl-ai" } else { &head };
+        req["env"]["about"][key] = value.into();
+        req["body"][key] = value.into();
+    }
+    let id = ask(&mut p, &req).await["id"].clone();
+    p.hub
+        .until(|h| {
+            h.stored().iter().any(|s| {
+                matches!(
+                    s.subject.as_str(),
+                    "evt.builder.built" | "evt.builder.not_run"
+                )
+            })
+        })
+        .await;
+    let events: Vec<_> = p
+        .hub
+        .stored()
+        .into_iter()
+        .filter(|s| s.subject.starts_with("evt.builder.") && s.subject != "evt.builder.up")
+        .map(|s| s.decode().unwrap())
+        .collect();
+    let result = events.last().unwrap();
+    assert_eq!(result.body["status"], "pass", "{}", result.body);
+    assert_eq!(result.body["id"], id);
+    assert_eq!(result.body["head"], head);
+    assert_eq!(result.body["test"], json!({"release":true}));
+    let first = events.first().unwrap();
+    assert_eq!(first.env.kind, "evt.builder.progress");
+    assert_eq!(
+        first.body["fields"][0],
+        json!({"name":"steps","value":0,"total":7})
+    );
+    assert!(
+        first.body["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["name"] != "step")
+    );
+    assert!(!root.join("tmp").join(id.as_str().unwrap()).exists());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|m| m.env.kind == "evt.builder.built")
+            .count(),
+        1
+    );
+    for event in events {
+        let errors = p
+            .contracts
+            .check(&format!("{}.v1", event.env.kind), &event.to_json());
+        assert!(errors.is_empty(), "{errors:?} {}", event.body);
+    }
+    assert!(!unit.join("TESTED").exists());
+    let packed = root
+        .join("service/artifacts")
+        .join(id.as_str().unwrap())
+        .join("pack");
+    for name in [
+        "scripts/fixture 100",
+        "scripts/link",
+        "bin/demo",
+        "tests/proof",
+        "tests.toml",
+        "test-sources/proof/main.rs",
+        "tests/demo",
+        "tests/demo.bin",
+    ] {
+        assert!(packed.join(name).is_file(), "missing {name}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("build/checked")).unwrap(),
+        "change\ncontracts\nunits\nliterals\n"
+    );
+    let mut read = p
+        .contracts
+        .examples("req.builder.artifact.v1")
+        .unwrap()
+        .0
+        .remove(0)
+        .value;
+    read["body"] = json!({"id":id,"step":"artifacts/compile/demo"});
+    let got = ask(&mut p, &read).await;
+    assert_eq!(got["data"], "ZGVtbw==");
+    assert_ne!(got["mode"].as_u64().unwrap() & 0o111, 0);
+    // Another request gets its own result and points to the original
+    // work. A superseding fresh build invalidates both answers.
+    req["body"]["id"] = "20261218-163500-4c2a20".into();
+    let second = ask(&mut p, &req).await["id"].clone();
+    wait_result(&p, &second).await;
+    let doc = hub
+        .doc_get(&format!("doc.builder.build.{}", second.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.value["reused"]["from"], id);
+    assert!(
+        p.contracts
+            .check("doc.builder.build.v2", &doc.value)
+            .is_empty()
+    );
+    let mut fresh = p
+        .contracts
+        .examples("override.builder.v2")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.value["body"]["way"] == "fresh")
+        .unwrap()
+        .value;
+    fresh["body"]["item"]["id"] = second.clone();
+    let (ask_id, _) = p.give(&fresh, false).unwrap();
+    p.hub.until(|_| p.reply(&ask_id).is_some()).await;
+    let (_, outcome) = Reply::of(&p.reply(&ask_id).unwrap().body).unwrap();
+    assert_ne!(outcome.state, State::Refused, "{outcome:?}");
+    let original = hub
+        .doc_get(&format!("doc.builder.build.{}", id.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    let new = &original.value["replaced"]["by"];
+    assert!(new.is_string());
+    wait_result(&p, new).await;
+    let mut again = p
+        .contracts
+        .examples("req.builder.again.v2")
+        .unwrap()
+        .0
+        .remove(0)
+        .value;
+    again["body"]["id"] = second;
+    let third = ask(&mut p, &again).await["id"].clone();
+    wait_result(&p, &third).await;
+    let answer = hub
+        .doc_get(&format!("doc.builder.build.{}", third.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer.value["reused"]["from"], new);
+    worker.drained().await;
+    let released: Vec<Value> = fs::read_to_string(root.join("freed"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        released,
+        [&id, &doc.value["id"], new, &third]
+            .map(|id| json!({"key":"host-a=hgl-ai=12","user":{"kind":"build","build":id}}))
+    );
+    // The gate and main build state the same work under their own
+    // commits. Neither may point to the intermediate statement.
+    let examples = p.contracts.examples("req.builder.run.v2").unwrap().0;
+    let mut artifact_id = Value::Null;
+    for (purpose, key) in [
+        ("gate", "host-a=hgl-ai=12=gate"),
+        ("artifact", "host-a=hgl-ai"),
+    ] {
+        play_tree(key);
+        let mut next = examples
+            .iter()
+            .find(|e| {
+                e.value["body"]["purpose"] == purpose
+                    && (purpose != "gate" || e.value["env"]["about"]["issue"].is_null())
+            })
+            .unwrap()
+            .value
+            .clone();
+        next["body"]["unit"] = "demo".into();
+        next["body"]["head"] = head.clone().into();
+        next["body"]["platform"] = std::env::consts::OS.into();
+        next["body"]["arch"] = std::env::consts::ARCH.into();
+        if purpose == "gate" {
+            next["env"]["about"]["head"] = head.clone().into();
+            next["env"]["about"]["pr"] = 12.into();
+            next["body"]["issue"] = 12.into();
+            next["body"]["base"] = head.clone().into();
+        } else {
+            next["body"]["cold"] = false.into();
+        }
+        let asked = ask(&mut p, &next).await["id"].clone();
+        wait_result(&p, &asked).await;
+        worker.drained().await;
+        let d = hub
+            .doc_get(&format!("doc.builder.build.{}", asked.as_str().unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.value["status"], "pass", "{}", d.value);
+        assert_eq!(d.value["base_sha"], head);
+        assert_eq!(d.value["head"], head);
+        assert_eq!(d.value["purpose"], purpose);
+        assert_eq!(&d.value["reused"]["from"], new);
+        if purpose == "gate" {
+            assert!(!root.join("copy.json").exists(), "Ready covered the merge");
+        } else {
+            assert_eq!(d.value["version"], head);
+            artifact_id = asked;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("build/checked")).unwrap(),
+        "change\ncontracts\nunits\nliterals\n"
+    );
+    let example = p
+        .contracts
+        .examples("override.builder.v2")
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|e| e.value["body"]["way"] == "without")
+        .unwrap()
+        .value;
+    for omitted in ["lint", "checks-units", "pack"] {
+        let mut request = example.clone();
+        request["env"]["id"] = format!("omit-{omitted}").into();
+        request["body"]["item"]["id"] = artifact_id.clone();
+        request["body"]["value"] = omitted.into();
+        let (ask_id, _) = p.give(&request, false).unwrap();
+        p.hub.until(|_| p.reply(&ask_id).is_some()).await;
+        let (_, outcome) = Reply::of(&p.reply(&ask_id).unwrap().body).unwrap();
+        assert_ne!(outcome.state, State::Refused, "{outcome:?}");
+        worker.drained().await;
+        let events = p.hub.stored();
+        let result = events
+            .iter()
+            .filter(|s| s.subject == "evt.builder.built")
+            .map(|s| s.decode().unwrap())
+            .find(|m| m.body["without"] == omitted)
+            .unwrap();
+        assert_eq!(result.body["status"], "pass", "{}", result.body);
+        let rows = result.body["steps"].as_array().unwrap();
+        let skipped = rows.iter().find(|r| r["name"] == omitted).unwrap();
+        assert_eq!(skipped["status"], "skipped");
+        assert_eq!(skipped["reason"], "left out by the override (without)");
+        assert!(
+            rows.iter()
+                .any(|r| r["name"] == "compile" && r["status"] == "pass")
+        );
+    }
+    // Use the contract's distinct task and PR numbers with this checkout.
+    let mut gate = examples
+        .iter()
+        .find(|e| e.file.ends_with("gate-task.json"))
+        .unwrap()
+        .value
+        .clone();
+    gate["body"]["repo"] = "hgl-ai".into();
+    gate["env"]["about"]["repo"] = "hgl-ai".into();
+    gate["body"]["unit"] = "demo".into();
+    gate["body"]["base"] = head.clone().into();
+    gate["body"]["head"] = head.clone().into();
+    gate["body"]["platform"] = std::env::consts::OS.into();
+    gate["body"]["arch"] = std::env::consts::ARCH.into();
+    gate["env"]["about"]["head"] = head.clone().into();
+    assert_eq!(gate["env"]["about"]["issue"], 12);
+    assert_eq!(gate["env"]["about"]["pr"], 34);
+    assert_eq!(gate["body"]["issue"], 34);
+    gate["body"]["cold"] = true.into();
+    play_tree("host-a=hgl-ai=12=gate");
+    let gate_id = ask(&mut p, &gate).await["id"].clone();
+    wait_result(&p, &gate_id).await;
+    worker.drained().await;
+    let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
+    assert_eq!(copy["purpose"], "gate");
+    assert_eq!(copy["task"]["issue"], 12);
+    assert_eq!(copy["merge"], json!({"head":head,"base":head}));
+    let events: Vec<_> = p
+        .hub
+        .stored()
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.subject.as_str(),
+                "evt.builder.progress" | "evt.builder.built" | "evt.builder.not_run"
+            )
+        })
+        .map(|s| s.decode().unwrap())
+        .filter(|m| m.body["id"] == gate_id || m.body["work"]["id"] == gate_id)
+        .collect();
+    let (built, progress) = events.split_last().unwrap();
+    assert_eq!(built.env.kind, "evt.builder.built", "{}", built.body);
+    assert_eq!(built.body["status"], "pass", "{}", built.body);
+    let about = built.env.about.as_ref().unwrap();
+    assert_eq!(about.issue, Some(12));
+    assert_eq!(about.pr, Some(34));
+    assert!(!progress.is_empty());
+    for event in progress {
+        assert_eq!(event.env.kind, "evt.builder.progress");
+        assert_eq!(event.body["task"], copy["task"]);
+    }
+    play_tree("host-a=hgl-ai=12");
+    let mut probe = req.clone();
+    probe["body"]["id"] = "20261218-163500-4c2a23".into();
+    probe["body"]["purpose"] = "custom".into();
+    probe["body"]["for"] = artifact_id;
+    probe["body"]["steps"] = json!(["compile"]);
+    probe["body"]["worktree_trigger"] = "manual".into();
+    probe["body"]["test"] = json!({"steps":["probe-recipe"]});
+    let custom = ask(&mut p, &probe).await["id"].clone();
+    wait_result(&p, &custom).await;
+    worker.drained().await;
+    let result = hub
+        .doc_get(&format!("doc.builder.build.{}", custom.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(result["status"], "pass", "{result}");
+    assert_eq!(result["test"], probe["body"]["test"]);
+    let rows = result["steps"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "compile" && r["status"] == "pass")
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r["name"] == "lint" || r["name"].as_str().unwrap().starts_with("checks-"))
+    );
+    // No change to the unit or to its directly named contract. A
+    // transitive input did change, so it must do new work.
+    fs::write(imported, r#"{"title":"other"}"#).unwrap();
+    git(&src, &["commit", "-am", "new contract"]);
+    let changed = git(&src, &["rev-parse", "HEAD"]);
+    req["body"]["head"] = changed.clone().into();
+    req["env"]["about"]["head"] = changed.into();
+    req["body"]["id"] = "20261218-163500-4c2a22".into();
+    let fourth = ask(&mut p, &req).await["id"].clone();
+    wait_result(&p, &fourth).await;
+    worker.drained().await;
+    let different = hub
+        .doc_get(&format!("doc.builder.build.{}", fourth.as_str().unwrap()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(different.value["status"], "pass", "{}", different.value);
+    assert!(different.value["reused"].is_null());
+    service.stop().await.unwrap();
+    ownership.abort();
+}
+
+async fn wait_result(p: &Player, id: &Value) {
+    p.hub
+        .until(|h| {
+            h.stored().iter().any(|s| {
+                matches!(
+                    s.subject.as_str(),
+                    "evt.builder.built" | "evt.builder.not_run"
+                ) && s.decode().unwrap().body["id"] == *id
+            })
+        })
+        .await;
+}
+#[path = "../../tests/support/examples.rs"]
+pub(crate) mod examples;
+
+#[tokio::test]
+async fn unit_version_follows_the_first_parent_of_a_landing() {
+    let place = tempfile::tempdir().unwrap();
+    let src = place.path().canonicalize().unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":src.join("service"),"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
+    let lane = Lane::new(cfg).await.unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["commit", "--allow-empty", "-m", "base"]);
+    git(&src, &["checkout", "-b", "change"]);
+    fs::create_dir_all(src.join("units/demo")).unwrap();
+    fs::write(src.join("units/demo/file"), "changed").unwrap();
+    git(&src, &["add", "units/demo"]);
+    git(&src, &["commit", "-m", "demo"]);
+    git(&src, &["checkout", "main"]);
+    git(&src, &["merge", "--no-ff", "-m", "land", "change"]);
+    let landed = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["commit", "--allow-empty", "-m", "later"]);
+    assert_eq!(
+        lane.version(src.to_str().unwrap(), "units/demo").unwrap(),
+        landed
+    );
+}
+
+#[tokio::test]
+async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+    let lane = Lane::new(cfg).await.unwrap();
+    let id = "20261218-163500-4c2a19";
+    let user = json!({"kind":"build","build":id});
+    let key = "host-a=demo=12=debug";
+    fs::write(
+        root.join("response.json"),
+        json!({"key":key,"dir":root}).to_string(),
+    )
+    .unwrap();
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["commit", "--allow-empty", "-m", "debug"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    let mut record = json!({"id":id,"host":"host-a","repo":"demo","issue":12,"head":head,"purpose":"iterate","asked":{"request":{"body":{"tree":key}}},"status":"running","taking_tree":true,"unit":"demo","platform":"linux","arch":"x86_64","executor":"local","started_at":"20261218T163500Z","steps":[],"log_dir":"","v":1});
+    lane.take(&record).unwrap();
+    let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
+    assert_eq!(
+        copy,
+        json!({"task":{"repo":"demo","issue":12},"purpose":"debug","user":user,"at":head})
+    );
+    fs::write(
+        root.join("free.json"),
+        json!({"key":key,"freed":true}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("list.json"),json!([
+        {"key":"host-a=demo=12","host":"host-a","user":{"kind":"build","build":"20261218-163500-4c2a20"}},
+        {"key":"host-b=demo=12=debug","host":"host-b","user":user},
+        {"key":key,"host":"host-a","user":user}
+    ]).to_string()).unwrap();
+    let fixtures = examples::Examples::new();
+    let p = Player::new(&fixtures.roots()).unwrap();
+    let h = p.connect("builder");
+    let name = format!("doc.builder.build.{id}");
+    record["asked"]["request"]["body"]["head"] = head.into();
+    h.doc_create(&name, record).await.unwrap();
+    let worker = Worker::new(lane);
+    worker.reconcile_runs(h.clone()).await.unwrap();
+    worker.reconcile_runs(h.clone()).await.unwrap();
+    assert_eq!(
+        h.doc_get(&name).await.unwrap().unwrap().value["status"],
+        "not-run"
+    );
+    let free: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
+    assert_eq!(free, json!({"key":key,"user":user}));
+}
+
+#[tokio::test]
+async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
+    let place = tempfile::tempdir().unwrap();
+    let root = place.path().canonicalize().unwrap();
+    let tree = root.join("tree");
+    std::os::unix::fs::symlink(
+        Path::new("tests/support/tree").canonicalize().unwrap(),
+        &tree,
+    )
+    .unwrap();
+    let fixtures = examples::Examples::new();
+    let mut contracts = Contracts::open(&fixtures.roots()).unwrap();
+    let (examples, _) = contracts.examples("cmd.tree.free.v1").unwrap();
+    for ex in examples {
+        let mut case = ex.value;
+        let request = &mut case["request"];
+        let key = request["key"].as_str().unwrap().to_owned();
+        let host = key.split_once('=').unwrap().0;
+        let cfg=serde_json::from_value(json!({"host":host,"root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let lane = Lane::new(cfg).await.unwrap();
+        // The already-free and in-use examples use other kinds of
+        // caller. This unit only releases a build's claim.
+        let id = request["user"]["build"]
+            .as_str()
+            .unwrap_or("20261219-090500-ab12cd")
+            .to_owned();
+        request["user"] = json!({"kind":"build","build":id});
+        assert!(contracts.check("cmd.tree.free.v1", &case).is_empty());
+        fs::write(root.join("free.json"), case["result"].to_string()).unwrap();
+        fs::write(root.join("free.exit"), case["exit"].to_string()).unwrap();
+        let result = lane.free(&key, &id);
+        let actual: Value = serde_json::from_slice(&fs::read(root.join("freed")).unwrap()).unwrap();
+        fs::remove_file(root.join("freed")).unwrap();
+        assert_eq!(actual, case["request"]);
+        if case["exit"] == 0 || case["result"]["code"] == "in-use" {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), case["result"]["error"]);
+        }
+    }
+}
+
+struct LinkedFixture {
+    _temp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    common: std::path::PathBuf,
+    lane: Lane,
+    head: String,
+    empty: String,
+}
+
+impl LinkedFixture {
+    async fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let origin = root.join("origin");
+        let store = root.join("tree root: shared");
+        let common = store.join("clones/hgl-ai");
+        fs::create_dir_all(origin.join("units/demo")).unwrap();
+        fs::write(origin.join("units/demo/unit.toml"), "name='demo'\n").unwrap();
+        fs::write(origin.join("units/demo/tests.toml"), "").unwrap();
+        fs::write(
+            origin.join("units/demo/recipe.toml"),
+            "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n",
+        )
+        .unwrap();
+        git(&origin, &["init", "-b", "main"]);
+        git(&origin, &["commit", "--allow-empty", "-m", "empty"]);
+        let empty = git(&origin, &["rev-parse", "HEAD"]);
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "first"]);
+        let head = git(&origin, &["rev-parse", "HEAD"]);
+        fs::create_dir_all(&common).unwrap();
+        git(&common, &["init", "--bare", "-b", "main"]);
+        git(
+            &common,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&common, &["-c", "fetch.unpackLimit=100", "fetch", "origin"]);
+        // Only this disposable clone opts in to the cap stub's permission changes.
+        fs::write(common.join("protect-objects"), common.to_str().unwrap()).unwrap();
+        let locks = store.join("clones/.locks");
+        fs::create_dir(&locks).unwrap();
+        fs::write(locks.join("hgl-ai.lock"), "").unwrap();
+        let tree = root.join("tree");
+        std::os::unix::fs::symlink(
+            Path::new("tests/support/tree").canonicalize().unwrap(),
+            &tree,
+        )
+        .unwrap();
+        fs::write(root.join("list.json"), "[]").unwrap();
+        let checks = Path::new("tests/support/checks").canonicalize().unwrap();
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root.join("service"),
+        "contracts":"unused","tree":tree,"checks":checks,"toolchain":"fixture"}))
+        .unwrap();
+        let lane = Lane::new(cfg).await.unwrap();
+        Self {
+            _temp: temp,
+            root,
+            common,
+            lane,
+            head,
+            empty,
+        }
+    }
+
+    // Register a detached worktree of the fixture's bare repository.
+    // Git reads the backlinks and shares objects and remote-tracking refs.
+    fn linked(&self, name: &str, dir: &str, head: &str) -> std::path::PathBuf {
+        let common = &self.common;
+        let src = self.root.join("tree root: shared").join(dir).join("src");
+        let registration = common.join("worktrees").join(name);
+        fs::create_dir_all(&registration).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join(".git"),
+            format!("gitdir: {}\n", registration.display()),
+        )
+        .unwrap();
+        fs::write(
+            registration.join("gitdir"),
+            format!("{}/.git\n", src.display()),
+        )
+        .unwrap();
+        fs::write(registration.join("commondir"), "../..\n").unwrap();
+        fs::write(registration.join("HEAD"), format!("{head}\n")).unwrap();
+        git(&src, &["read-tree", "--reset", "-u", "HEAD"]);
+        assert_eq!(
+            git(&src, &["rev-parse", "--git-common-dir"]),
+            common.to_str().unwrap()
+        );
+        src
+    }
+
+    fn play(&self, command: &str, key: &str, src: &Path) {
+        fs::write(
+            self.root.join(format!("{command}-response.json")),
+            json!({"key":key,"dir":src.parent().unwrap()}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+fn assert_proofs(src: &Path, expected: &[&str]) {
+    let proofs = fs::read_to_string(src.parent().unwrap().join("proofs")).unwrap();
+    let ops: Vec<_> = proofs
+        .lines()
+        .map(|line| {
+            let (op, dir) = line.split_once(' ').unwrap();
+            assert!(!Path::new(dir).try_exists().unwrap());
+            op
+        })
+        .collect();
+    assert_eq!(ops, expected);
+}
+
+#[tokio::test]
+async fn task_and_recipe_fetch_share_a_capped_tree_clone() {
+    use std::sync::Barrier;
+    let fixture = LinkedFixture::new().await;
+    let LinkedFixture {
+        common, head, lane, ..
+    } = &fixture;
+    let origin = fixture.root.join("origin");
+    let task = fixture.linked("task", ".tasks/hgl-ai#12/hgl-ai#12-debug", head);
+    let main = fixture.linked("main", ".main/hgl-ai", head);
+    git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
+    let expected = git(&origin, &["rev-parse", "HEAD"]);
+    let key = "host-a=hgl-ai=12=debug";
+    fixture.play("make", "host-a=hgl-ai", &main);
+    fixture.play("copy", key, &task);
+    let record = json!({"id":"20261218-163500-4c2a19","repo":"hgl-ai","issue":12,"head":head,
+        "unit":"demo","purpose":"iterate","asked":{"request":{"body":{"tree":key,
+        "issue":12,"repo":"hgl-ai","head":head,"unit":"demo","purpose":"iterate"}}}});
+    let registration = common.join("worktrees/task");
+    // Rebuild the index from paths without read-tree's cached TREE extension.
+    // Fetch left the tree loose, so write-tree must use a writable object store.
+    fs::remove_file(registration.join("index")).unwrap();
+    git(
+        &task,
+        &[
+            "update-index",
+            "--add",
+            "units/demo/recipe.toml",
+            "units/demo/tests.toml",
+            "units/demo/unit.toml",
+        ],
+    );
+    let tree = git(&task, &["rev-parse", "HEAD^{tree}"]);
+    assert!(
+        common
+            .join("objects")
+            .join(&tree[..2])
+            .join(&tree[2..])
+            .is_file()
+    );
+    // Even a clean write-tree needs an exclusive index lock. Keep the live
+    // one unavailable for both checkout proofs, including when running as root.
+    let original = fs::read(registration.join("index")).unwrap();
+    fs::write(registration.join("index.lock"), "held").unwrap();
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let activate = scope.spawn(|| {
+            start.wait();
+            lane.refresh_recipe("demo").unwrap();
+        });
+        start.wait();
+        lane.take(&record).unwrap();
+        activate.join().unwrap();
+    });
+    assert_eq!(git(&task, &["rev-parse", "origin/main"]), expected);
+    let fetches = fs::read_to_string(common.join("fetches")).unwrap();
+    assert_eq!(fetches.lines().count(), 2);
+    for src in [&main, &task] {
+        assert!(fetches.lines().any(|line| Path::new(line) == src));
+    }
+    // The cap stub can now protect the shared objects without racing fetch.
+    let job = lane.prepare(&record, Value::Null).unwrap();
+    let summary = lane
+        .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}"
+    );
+    assert_proofs(&task, &["write-tree", "write-tree"]);
+    assert_eq!(fs::read(registration.join("index")).unwrap(), original);
+    assert_eq!(fs::read(registration.join("index.lock")).unwrap(), b"held");
+    // Neither a foreign checkout nor a redirected common directory may
+    // cause a writable grant.
+    assert!(lane.fetch_main(task.to_str().unwrap(), "other").is_err());
+    fs::write(
+        common.join("worktrees/task/commondir"),
+        origin.to_str().unwrap(),
+    )
+    .unwrap();
+    assert!(lane.fetch_main(task.to_str().unwrap(), "hgl-ai").is_err());
+}
+
+#[tokio::test]
+async fn linked_gate_verifies_merge_with_read_only_objects() {
+    let fixture = LinkedFixture::new().await;
+    let origin = fixture.root.join("origin");
+    git(&origin, &["switch", "-c", "candidate"]);
+    fs::write(origin.join("candidate"), "new file").unwrap();
+    git(&origin, &["add", "candidate"]);
+    git(&origin, &["commit", "-m", "candidate"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "main"]);
+    fs::write(origin.join("landed"), "another file").unwrap();
+    git(&origin, &["add", "landed"]);
+    git(&origin, &["commit", "-m", "landed"]);
+    let base = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["merge", "-m", "gate", "candidate"]);
+    let merged = git(&origin, &["rev-parse", "HEAD"]);
+    git(&fixture.common, &["fetch", "origin"]);
+    let gate = fixture.linked("gate", ".tasks/hgl-ai#12", &merged);
+    fixture.play("make", "host-a=hgl-ai=12", &gate);
+    let record = json!({"id":"20261218-163500-4c2a20","repo":"hgl-ai","issue":34,"head":head,
+        "base":base,"unit":"demo","purpose":"gate","asked":{"request":{
+        "env":{"about":{"issue":12,"pr":34}},"body":{"issue":34,"repo":"hgl-ai",
+        "base":base,"head":head,"unit":"demo","purpose":"gate"}}}});
+    let job = fixture.lane.prepare(&record, Value::Null).unwrap();
+    assert_eq!(job.tree, git(&origin, &["rev-parse", "HEAD^{tree}"]));
+    assert_proofs(&gate, &["merge-tree", "write-tree"]);
+}
+
+#[tokio::test]
+async fn linked_empty_commit_without_index_uses_private_objects() {
+    let fixture = LinkedFixture::new().await;
+    let src = fixture.linked("empty", ".tasks/hgl-ai#13", &fixture.empty);
+    let index = fixture.common.join("worktrees/empty/index");
+    fs::remove_file(&index).unwrap();
+    fixture.play("make", "host-a=hgl-ai=13", &src);
+    let record = json!({"id":"20261218-163500-4c2a21","repo":"hgl-ai","issue":13,
+        "head":fixture.empty,"purpose":"iterate"});
+    let (ws, _) = fixture.lane.take(&record).unwrap();
+    let meta = crate::driver::Meta {
+        repo: "hgl-ai".into(),
+        head: Some(fixture.empty.clone()),
+        ..Default::default()
+    };
+    let tree = git(&src, &["rev-parse", "HEAD^{tree}"]);
+    crate::driver::verify_input(
+        fixture.lane.exec.as_ref(),
+        &ws,
+        &meta,
+        &fixture.empty,
+        &tree,
+    )
+    .unwrap();
+    assert!(!index.try_exists().unwrap());
+    assert_proofs(&src, &["write-tree"]);
+}

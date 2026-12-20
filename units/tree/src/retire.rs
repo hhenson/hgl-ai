@@ -1,0 +1,218 @@
+//! One preflight and one rename for the entire place. A retired directory is
+//! already a tombstone. Retrying remove finishes pruning even after a stop.
+use super::*;
+use crate::place::{Place, invalid, publish, real_dir};
+use serde_json::{Value, json};
+
+const JOURNAL: &str = ".removal.json";
+
+impl Trees {
+    pub(crate) fn retire(&self, key: &str, salvage: bool) -> Result<Value> {
+        let p = Place::parse(self, key)?;
+        if p.suffix.is_some() {
+            return Err(invalid("remove takes a whole place"));
+        }
+        let _held = self.inspect_lock(&p.root)?;
+        if real_dir(&p.retired())? {
+            let _guard = self.lock_clone(&p.repo)?;
+            let receipt = self.finish_place(&p)?;
+            // A plain request may finish an earlier salvage's cleanup, but
+            // only the salvage command can return that saved work's path.
+            if !salvage && !receipt["salvage"].is_null() {
+                return Err(TreeError::Refused("gone", format!("{key} is gone")));
+            }
+            return Ok(receipt);
+        }
+        let removed = p.removed()?;
+        if !real_dir(&p.root)? {
+            if p.task.is_some() && !removed {
+                mkdir(p.root.parent().unwrap())?;
+                publish(&p.mark(), &json!({"key":key}))?;
+            }
+            return Err(TreeError::Refused("gone", format!("{key} is gone")));
+        }
+        let trees = p.trees(self)?;
+        for tree in &trees {
+            tree.check_user(None)?;
+        }
+        let _guard = self.lock_clone(&p.repo)?;
+        let clone = self.layout.clone_dir(&p.repo)?;
+        let mut tips = None;
+        let mut branch = None;
+        let mut local = None;
+        let mut old = None;
+        let mut copies = Vec::new();
+        let mut unpublished = Vec::new();
+        let mut patches = BTreeMap::new();
+        for tree in trees {
+            if tree.suffix.is_some() {
+                copies.push(tree.key.clone())
+            }
+            if tree.suffix == Some("gate") {
+                continue;
+            }
+            let recorded = tree.recorded()?;
+            if !recorded && !tree.partial_has_source()? {
+                continue;
+            }
+            let Some(task) = &tree.task else {
+                self.clean_head(&tree.dir, &tree.repo)?;
+                continue;
+            };
+            let file = recorded.then(|| tree.file(task)).transpose()?;
+            self.verify_checkout(&tree.dir, &tree.repo)?;
+            if tree.suffix.is_none()
+                && let Some(file) = &file
+            {
+                branch = file.branch.clone();
+                if let Some(b) = file.local() {
+                    check_branch(b)?;
+                    let name = format!("refs/heads/{b}");
+                    if self.has_ref(&clone, &name)?
+                        && self
+                            .live_tree_of(&clone, &p.repo, b, Some(&tree.dir))?
+                            .is_none()
+                    {
+                        old = Some(self.rev(&clone, &name)?);
+                        local = Some(b.to_owned());
+                    }
+                }
+            }
+            if tips.is_none() {
+                tips = Some(self.pushed_heads(&clone, &tree.repo, "")?.1)
+            }
+            let tips = tips.as_ref().unwrap();
+            let src = tree.dir.join("src");
+            let head = self
+                .head_and_state(&src)
+                .map_err(TreeError::BranchBlocked)?;
+            let commits = !match &file {
+                Some(file) => self.published(&tree.dir, file, &head, tips)?,
+                None => self.partial_pushed(&src, &head, tips)?,
+            };
+            if !salvage {
+                let edits = self.checkout_is_clean(&src, &head).is_err();
+                let what = match (commits, edits) {
+                    (false, false) => continue,
+                    (true, false) => "commit",
+                    (false, true) => "edit",
+                    (true, true) => "commit and edit",
+                };
+                unpublished.push(format!("{} ({what})", tree.key));
+                continue;
+            }
+            // A pristine replay merge needs no bundle. With edits, keep the
+            // merge too so the patch has a recoverable base.
+            let edits = self
+                .check_changes(&src, &head, true)
+                .map_err(TreeError::BranchBlocked)?;
+            if commits || edits {
+                let refs = file
+                    .as_ref()
+                    .and_then(TaskFile::local)
+                    .map(|b| format!("refs/heads/{b}"))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                let who = Seat::new(tree.suffix.unwrap_or("task"))?;
+                let patch = self
+                    .salvage_tree(
+                        &src,
+                        &who,
+                        task,
+                        &tree.dir,
+                        &refs,
+                        SalvageOrigin::Advertised(tips),
+                    )?
+                    .ok_or_else(|| invalid("could not save unpublished work"))?;
+                patches.insert(tree.key, patch);
+            }
+        }
+        if !unpublished.is_empty() {
+            return Err(TreeError::Refused(
+                "not-on-forge",
+                format!("work not on forge in {}", unpublished.join(", ")),
+            ));
+        }
+        let saved = self.salvage_path(patches)?;
+        let receipt = json!({"key":key,"dir":p.root,"branch":branch,"local_branch":local,
+            "freed_bytes":dir_size(&p.root),"trees":copies,"salvage":saved,
+            "deregistered":false,"marked":p.task.is_some()});
+        // A task's journal moves with the whole place so its permanent mark
+        // cannot precede the rename. Main has no tombstone and its root is
+        // the checkout itself, which must stay retryable until the rename.
+        let journal = if p.task.is_some() {
+            p.root.join(JOURNAL)
+        } else {
+            p.mark()
+        };
+        publish(&journal, &json!({"result":receipt,"old":old}))?;
+        std::fs::rename(&p.root, p.retired()).map_err(|e| TreeError::io(&p.root, e))?;
+        self.finish_place(&p)
+    }
+
+    /// Keep v2's patch path for a single tree. For multiple trees return
+    /// one index of all the patches, each beside its optional Git bundle.
+    fn salvage_path(&self, mut patches: BTreeMap<String, PathBuf>) -> Result<Option<PathBuf>> {
+        if patches.len() <= 1 {
+            return Ok(patches.pop_first().map(|(_, path)| path));
+        }
+        let dir = self.layout.salvage_dir();
+        let mut index = tempfile::Builder::new()
+            .prefix("trees-")
+            .suffix(".json")
+            .tempfile_in(&dir)
+            .map_err(|e| TreeError::io(&dir, e))?;
+        serde_json::to_writer_pretty(&mut index, &patches).map_err(|source| TreeError::Json {
+            path: index.path().to_owned(),
+            source,
+        })?;
+        let (_, path) = index.keep().map_err(|e| TreeError::io(&dir, e.error))?;
+        Ok(Some(path))
+    }
+
+    /// Requires both the place and clone locks.
+    pub(crate) fn finish_place(&self, p: &Place) -> Result<Value> {
+        let retired = p.retired();
+        let marker = p.mark();
+        let path = if marker.exists() {
+            marker.clone()
+        } else {
+            retired.join(JOURNAL)
+        };
+        let journal: Value =
+            serde_json::from_str(&read_regular(&path).map_err(|e| TreeError::io(&path, e))?)
+                .map_err(|_| invalid("invalid removal journal"))?;
+        let receipt = &journal["result"];
+        if receipt["key"] != p.key {
+            return Err(invalid("removal journal names another place"));
+        }
+        // Keep the journal outside the directory before clearing it.
+        if path != marker {
+            publish(&marker, &journal)?;
+        }
+        let clone = self.layout.clone_dir(&p.repo)?;
+        if real_dir(&clone)? {
+            self.git
+                .run(&clone, ["worktree", "prune", "--expire", "now"])?;
+            if let (Some(branch), Some(old)) =
+                (receipt["local_branch"].as_str(), journal["old"].as_str())
+            {
+                check_branch(branch)?;
+                check_head(old)?;
+                let name = format!("refs/heads/{branch}");
+                if self.has_ref(&clone, &name)?
+                    && self.rev(&clone, &name)? == old
+                    && self.live_tree_of(&clone, &p.repo, branch, None)?.is_none()
+                {
+                    self.git
+                        .run(&clone, ["update-ref", "--no-deref", "-d", &name, old])?;
+                }
+            }
+        }
+        self.remove_dir(&retired)?;
+        if p.task.is_none() {
+            std::fs::remove_file(&marker).map_err(|e| TreeError::io(&marker, e))?;
+        }
+        Ok(receipt.clone())
+    }
+}

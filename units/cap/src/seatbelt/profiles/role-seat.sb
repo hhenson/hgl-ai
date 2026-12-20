@@ -1,0 +1,20 @@
+; Part 2 of 4, a seat (the agent CLI and what it runs). Parameters: WORK (the
+; task directory), CACHE, CLI_STATE (the agent CLI's own configuration
+; and file-token directory), HUB_CONFIG (hgl-ai client configuration and the
+; seat's hub credential, read only).
+; Not readable: other seats' task directories are a later step; any other home;
+; any keychain.
+(allow file-read-metadata
+  (path-ancestors (param "WORK"))
+  (path-ancestors (param "CACHE"))
+  (path-ancestors (param "CLI_STATE"))
+  (path-ancestors (param "HUB_CONFIG")))
+(allow file-read* (subpath (param "HUB_CONFIG")))
+(allow file-read* file-write*
+  (subpath (param "WORK"))
+  (subpath (param "CACHE"))
+  (subpath (param "CLI_STATE")))
+; securityd: TLS through Security.framework's legacy path (codex) fails
+; without it ("workspace routing discovery failed"). Keychain files stay
+; denied in deny-last.sb.
+(allow mach-lookup (global-name "com.apple.SecurityServer"))

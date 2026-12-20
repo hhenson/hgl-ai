@@ -1,0 +1,747 @@
+use super::*;
+use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
+use nkeys::KeyPair;
+use proof::{Flight, Proof, Rehearsal, Replaced, Roll};
+
+#[derive(Deserialize)]
+pub struct Options {
+    pub repo: String,
+    pub host: String,
+    pub contracts: PathBuf,
+    #[serde(default)]
+    pub manifests: PathBuf,
+    #[serde(default)]
+    pub keys: proto::HostKeys,
+    pub hub: String,
+    pub credential: PathBuf,
+    pub signer: Option<PathBuf>,
+    pub agent: Option<local::Config>,
+}
+
+impl Options {
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        let mut options: Self = hgl_ai_kit::settings::load_from(path, "deploy")?;
+        // The agent may have selected a different file with --host-file.
+        if let Some(agent) = &mut options.agent {
+            for local in agent.units.values_mut() {
+                local.host_file = path.to_owned();
+            }
+        }
+        Ok(options)
+    }
+}
+
+pub struct Deploy {
+    pub schemas: Arc<Schemas>,
+    pub options: Options,
+    signer: KeyPair,
+}
+
+impl Deploy {
+    pub fn new(options: Options, signer: KeyPair) -> Result<Self> {
+        ensure!(
+            options.keys.install.contains(&signer.public_key())
+                && !options.keys.restart.contains(&signer.public_key()),
+            "not an install key"
+        );
+        Ok(Self {
+            schemas: Arc::new(Schemas::open(options.contracts.clone())?),
+            options,
+            signer,
+        })
+    }
+
+    pub async fn start(
+        self,
+        h: Arc<dyn Hub>,
+        boot: hgl_ai_kit::Time,
+    ) -> hgl_ai_kit::hub::Result<Running> {
+        if h.identity() != "deploy" {
+            return Err(hgl_ai_kit::HubError::Invalid(
+                "requires deploy identity".into(),
+            ));
+        }
+        Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
+            .boot(boot, Some(&self.options.host))
+            .started(h.clock().now())
+            .consume(&[
+                "evt.lander.landed",
+                "evt.builder.built",
+                "evt.builder.not_run",
+                "evt.tester.verdict",
+                "evt.tester.not_run",
+                "evt.scheduler.tick",
+                "evt.bridge.drain",
+                "evt.*.up",
+            ])
+            .ways(&["roll"])
+            .start(self)
+            .await
+    }
+
+    async fn queue(&self, h: &dyn Hub, m: &Message, roll: Roll) -> Result<()> {
+        let (mut p, rev) = Plan::load(h).await?;
+        if p.seen.insert(m.env.id.clone()) {
+            p.asks.insert(m.env.id.clone(), roll);
+            p.save(h, rev).await?;
+        }
+        Ok(())
+    }
+
+    async fn order(&self, h: &dyn Hub, m: &Message) -> Result<()> {
+        ensure!(
+            m.env.kind == "req.deploy.roll" && m.env.v == 1,
+            "unknown request"
+        );
+        self.schemas.check("req.deploy.roll.v1", &m.body)?;
+        let b = &m.body;
+        let mut roll = Roll {
+            unit: string(&b["unit"]).into(),
+            version: string(&b["version"]).into(),
+            prior: b["prior"].as_str().map(String::from),
+            ..Default::default()
+        };
+        if b.get("host").is_some() {
+            ensure!(m.env.sender == "deploy", "agent orders require deploy");
+            let signed = SignedOrder {
+                order: Order {
+                    id: m.env.id.clone(),
+                    operation: serde_json::from_value(b.clone())?,
+                },
+                signer: string(&b["signer"]).into(),
+                signature: string(&b["signature"]).into(),
+            };
+            signed
+                .verify(string(&b["host"]), &self.options.keys)
+                .map_err(anyhow::Error::msg)?;
+            let (plan, _) = Plan::load(h).await?;
+            if let Some(f) = plan.flight.filter(|f| f.id() == m.env.id) {
+                ensure!(
+                    f.signed.order == signed.order && f.signed.signature == signed.signature,
+                    "wrong order"
+                );
+                return Ok(());
+            }
+            // A delayed confirmation of an order we already issued must
+            // never be interpreted as a fresh request to roll the unit.
+            ensure!(!plan.seen.contains(&m.env.id), "inactive signed order");
+            roll.signed = Some(signed);
+        } else {
+            ensure!(
+                matches!(
+                    m.env.sender.as_str(),
+                    "console" | "slack" | "operator" | "deploy"
+                ),
+                "unknown sender"
+            );
+        }
+        self.queue(h, m, roll).await
+    }
+
+    async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
+        let (mut p, rev) = Plan::load(h).await?;
+        if m.place.seq <= p.seq {
+            return Ok(());
+        }
+        p.ingest(m, &self.options.repo);
+        if m.env.kind == "evt.scheduler.tick" {
+            let nightly = m.body["schedule"] == "rehearsal";
+            if let Err(e) = self.round(h, &mut p, nightly).await {
+                if let Some(r) = e.downcast_ref::<Replaced>()
+                    && !p.retried.contains_key(&r.id)
+                {
+                    p.retries.insert(r.id.clone(), r.kind.clone());
+                }
+                p.blocked = Some(e.to_string());
+            }
+        }
+        p.save(h, rev).await?;
+        Ok(())
+    }
+
+    async fn round(&self, h: &dyn Hub, p: &mut Plan, nightly: bool) -> Result<()> {
+        let proof = Proof {
+            hub: h,
+            schemas: &self.schemas,
+            repo: &self.options.repo,
+            manifests: &self.options.manifests,
+        };
+        p.last_round = stamp(h);
+        let mut hosts = Map::new();
+        let mut names = p
+            .health
+            .active
+            .keys()
+            .map(|host| host_key(host))
+            .collect::<Set<_>>();
+        names.extend(h.doc_keys("doc.deploy.host.").await?);
+        let mut unreadable = Vec::new();
+        for key in names {
+            let host = key
+                .strip_prefix("doc.deploy.host.")
+                .context("invalid host key")?;
+            let record = self
+                .schemas
+                .doc(h, &key, "doc.deploy.host.v1")
+                .await
+                .ok()
+                .and_then(|d| serde_json::from_value::<Host>(d.value).ok());
+            p.health
+                .observe(host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
+            match record {
+                Some(host_doc) => {
+                    hosts.insert(host.to_owned(), host_doc);
+                }
+                None => unreadable.push(host.to_owned()),
+            }
+        }
+        ensure!(
+            unreadable.is_empty(),
+            "unreadable host reports for {}",
+            unreadable.join(", ")
+        );
+        if let Some(f) = &p.flight {
+            let op = f.op();
+            let r = hosts
+                .get(&op.host)
+                .and_then(|v| v.units.get(&op.unit))
+                .context("missing host")?;
+            ensure!(r.state != State::Broken, "{} broken", op.unit);
+            if r.completed.as_deref() != Some(f.id()) {
+                return Ok(());
+            }
+            p.seen.insert(f.id().into());
+            if let Some(id) = &f.request
+                && p.asks.get(id).is_some_and(|r| r.signed.is_some())
+            {
+                p.asks.remove(id);
+            }
+            if r.build != op.build {
+                if let Some(id) = &f.request {
+                    p.asks.remove(id);
+                }
+                p.blocked = r.reason.clone();
+                p.flight = None;
+                return Ok(());
+            }
+            p.flight = None;
+        }
+        for (id, unit) in p.retries.clone() {
+            let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
+                .v(if unit == "builder" { 2 } else { 1 })
+                .id(digest((&p.tick, &id, &unit)));
+            let reply = ask(h, draft).await?;
+            let new = reply["id"]
+                .as_str()
+                .filter(|s| build_id(s))
+                .context("missing retry id")?;
+            p.retried.insert(id.clone(), new.into());
+            if let Some(r) = &mut p.release.rehearsal
+                && r.run == id
+            {
+                r.run = new.into();
+            }
+            p.retries.remove(&id);
+        }
+        p.blocked = None;
+        let request = p
+            .asks
+            .iter()
+            .find(|(_, r)| r.force.is_some())
+            .or_else(|| p.asks.iter().next())
+            .map(|(id, r)| (id.clone(), r.clone()));
+        let forced = request.as_ref().is_some_and(|(_, r)| r.force.is_some());
+        let signed_target = request
+            .as_ref()
+            .and_then(|(_, r)| r.signed.as_ref())
+            .map(|s| &s.order.operation);
+        let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
+        if !forced {
+            if let Some((id, r)) = &request {
+                ensure!(
+                    p.landed
+                        .get(&r.unit)
+                        .is_some_and(|v| v.contains_key(&r.version)),
+                    "waiting for landing {}",
+                    r.version
+                );
+                if let Some(op) = signed_target {
+                    let host = hosts
+                        .get(&op.host)
+                        .filter(|host| host.units.contains_key(&op.unit))
+                        .context("unknown signed host or unit")?;
+                    let (_, artifact) =
+                        p.artifact(&op.unit, &op.version, &host.platform, Some(&op.build))?;
+                    ensure!(
+                        artifact.without.is_empty(),
+                        "marked build requires override"
+                    );
+                }
+                if hosts
+                    .iter()
+                    .filter(|(name, _)| signed_target.is_none_or(|op| op.host == **name))
+                    .any(|(_, host)| {
+                        host.units.get(&r.unit).is_some_and(|rec| {
+                            r.prior.as_ref().is_some_and(|prior| {
+                                rec.installed.as_ref() != Some(prior)
+                                    && (rec.installed.as_ref() != Some(&r.version)
+                                        || signed_target.is_some_and(|op| rec.build != op.build))
+                            })
+                        })
+                    })
+                {
+                    p.asks.remove(id);
+                    bail!("wrong prior version");
+                }
+                if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
+                    p.wanted.insert(r.unit.clone(), r.version.clone());
+                    p.release.rehearsal = None;
+                }
+            }
+            let candidate = p.candidate(signed_target)?;
+            for unit in hosts.values().flat_map(|host| host.units.keys()) {
+                ensure!(
+                    candidate.units.contains_key(unit),
+                    "missing release entry for {unit}"
+                );
+            }
+            if candidate.units != p.release.units {
+                p.requested = false;
+            }
+            p.release = candidate;
+            proof.check(p, false).await?;
+            if p.release
+                .rehearsal
+                .as_ref()
+                .is_none_or(|r| r.deploy_build.is_empty())
+                || nightly
+            {
+                let set = p.release.tester_set()?;
+                let run = format!("{}-{}", p.tick_time, &digest((&p.tick, &set))[..6]);
+                p.release.rehearsal = Some(Rehearsal {
+                    run,
+                    deploy_build: string(&set["deploy"]).into(),
+                });
+                p.requested = false;
+            }
+            let rehearsal = p.release.rehearsal.as_ref().unwrap();
+            if !p.requested {
+                let body =
+                    json!({"id":rehearsal.run,"kind":"rehearsal","set":p.release.tester_set()?});
+                self.schemas.check("req.tester.run.v1", &body)?;
+                ask(
+                    h,
+                    Draft::new("req.tester.run", body).id(format!("rehearse-{}", rehearsal.run)),
+                )
+                .await?;
+                p.requested = true;
+                return Ok(());
+            }
+            proof.check(p, true).await?;
+        }
+        let mut stalled = None;
+        let mut targets = p.wanted.clone();
+        if (forced || signed_target.is_some())
+            && let Some((_, r)) = &request
+        {
+            targets = Map::from([(r.unit.clone(), r.version.clone())]);
+        }
+        // Finish a partially rolled unit before considering its successors.
+        let mut jobs = Vec::new();
+        for (unit, version) in targets {
+            let req = request.as_ref().filter(|(_, r)| r.unit == unit);
+            // The candidate already pins signed orders to the requested build.
+            // Overrides carry their own selection outside the rehearsed set.
+            let builds = match req {
+                Some((_, r)) if forced => &r.builds,
+                _ => {
+                    &p.release
+                        .units
+                        .get(&unit)
+                        .context("missing rollout target")?
+                        .builds
+                }
+            };
+            let started = hosts.iter().any(|(name, host)| {
+                signed_target.is_none_or(|op| op.host == *name)
+                    && host.units.get(&unit).is_some_and(|r| {
+                        r.installed.as_ref() == Some(&version)
+                            && builds.get(&host.platform) == Some(&r.build)
+                    })
+            });
+            jobs.push((started, unit, version, req, builds));
+        }
+        jobs.sort_by_key(|(started, ..)| !*started);
+        for (started, unit, version, req, builds) in jobs {
+            let roll = req.map(|(_, r)| r);
+            let mut pending = false;
+            for (name, host) in &hosts {
+                let Some(r) = host.units.get(&unit) else {
+                    continue;
+                };
+                let signed = roll.and_then(|r| r.signed.as_ref());
+                if signed.is_some_and(|s| s.order.operation.host != *name) {
+                    continue;
+                }
+                let target = builds
+                    .get(&host.platform)
+                    .context("missing platform build")?;
+                let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
+                if r.build == build && r.installed.as_ref() == Some(&version) {
+                    continue;
+                }
+                pending = true;
+                let op = Operation {
+                    unit: unit.clone(),
+                    version: version.clone(),
+                    host: name.clone(),
+                    prior: r.installed.clone().context("unknown installed version")?,
+                    build: build.into(),
+                };
+                if !forced
+                    && let Err(e) = allowed(&op, r, &rules, &stamp(h))
+                        .and_then(|_| self.compatible(&op, &hosts, &p.release))
+                {
+                    if started {
+                        return Err(e);
+                    }
+                    stalled = Some(e);
+                    break;
+                }
+                ensure!(
+                    r.state == State::Idle && host.blocked.is_none(),
+                    "host {name} not idle"
+                );
+                ensure!(
+                    build_id(&r.build),
+                    "unknown prior build for {unit} on {name}"
+                );
+                proof.build(p, &op, &host.platform, &a.without).await?;
+                let signed = if let Some(s) = signed {
+                    ensure!(s.order.operation == op, "signed target changed");
+                    s.clone()
+                } else {
+                    Order {
+                        id: digest((&p.tick, &op)),
+                        operation: op,
+                    }
+                    .sign(&self.signer)
+                    .map_err(anyhow::Error::msg)?
+                };
+                p.flight = Some(Flight {
+                    signed,
+                    platform: host.platform.clone(),
+                    prior_build: r.build.clone(),
+                    without: a.without.clone(),
+                    force: roll.and_then(|r| r.force.clone()),
+                    request: req.map(|(id, _)| id.clone()),
+                });
+                return Ok(());
+            }
+            if !pending && let Some((id, _)) = req {
+                p.asks.remove(id);
+            }
+        }
+        if let Some(e) = stalled {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn manifest(&self, unit: &str, version: &str) -> Result<hgl_ai_kit::testing::player::UnitToml> {
+        ensure!(
+            hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
+            "invalid manifest name"
+        );
+        let path = self
+            .options
+            .manifests
+            .join(version)
+            .join(unit)
+            .join("unit.toml");
+        let value: toml::Value = toml::from_str(
+            &std::fs::read_to_string(path)
+                .with_context(|| format!("missing manifest {unit} {version}"))?,
+        )?;
+        self.schemas.check("file.unit.v1", &json!(value))?;
+        let manifest: hgl_ai_kit::testing::player::UnitToml = value.try_into()?;
+        ensure!(manifest.name == unit, "wrong manifest");
+        Ok(manifest)
+    }
+
+    fn compatible(
+        &self,
+        op: &Operation,
+        hosts: &Map<String, Host>,
+        release: &Release,
+    ) -> Result<()> {
+        let new = self.manifest(&op.unit, &op.version)?;
+        let old = self.manifest(&op.unit, &op.prior)?;
+        ensure!(
+            new.platforms.contains(&hosts[&op.host].platform),
+            "unsupported platform"
+        );
+        // A contract can have alternative providers. Require one to be
+        // installed and check every installed instance for readiness.
+        let mut providers = Map::new();
+        let mut missing = Set::new();
+        for (name, entry) in &release.units {
+            if *name == op.unit {
+                continue;
+            }
+            let target = self.manifest(name, &entry.version)?;
+            let needs: Vec<_> = new
+                .consumes
+                .iter()
+                .filter(|c| !new.provides.contains(c) && target.provides.contains(c))
+                .collect();
+            if !needs.is_empty() {
+                missing.extend(needs.iter().copied());
+                providers.insert(name, needs);
+            }
+        }
+        for host in hosts.values() {
+            for (name, r) in &host.units {
+                if *name == op.unit {
+                    continue;
+                }
+                let installed = self.manifest(
+                    name,
+                    r.installed
+                        .as_deref()
+                        .context("unknown installed version")?,
+                )?;
+                for c in providers.get(name).into_iter().flatten() {
+                    ensure!(
+                        installed.provides.contains(c),
+                        "{name} does not yet provide {c}"
+                    );
+                    missing.remove(*c);
+                }
+                for other in std::iter::once(installed).chain(
+                    r.prior
+                        .as_ref()
+                        .map(|v| self.manifest(name, v))
+                        .transpose()?,
+                ) {
+                    for c in other.consumes {
+                        ensure!(
+                            !old.provides.contains(&c) || new.provides.contains(&c),
+                            "{name} still consumes {c}"
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(contract) = missing.first() {
+            bail!("missing provider for {contract}");
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn allowed(op: &Operation, r: &Record, rules: &Value, now: &str) -> Result<()> {
+    ensure!(
+        !r.failed_builds.contains(&op.build),
+        "{} failed before",
+        op.build
+    );
+    let pin = &rules["pins"][&op.unit];
+    if !pin.is_null() && pin["until"].as_str().is_none_or(|end| end > now) {
+        ensure!(
+            pin["version"] == op.version && (pin["build"].is_null() || pin["build"] == op.build),
+            "{} pinned",
+            op.unit
+        );
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl Unit for Deploy {
+    async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        use hgl_ai_kit::Check;
+        let Ok((plan, _)) = Plan::load(ctx.hub.as_ref()).await else {
+            return vec![Check::fail(
+                "deploy-set",
+                "unreadable release set",
+                "check deploy status",
+            )];
+        };
+        let mut checks = vec![];
+        for (host, conditions) in plan.health.active {
+            for condition in conditions {
+                checks.push(Check::warn(
+                    format!("{host}-{condition}"),
+                    format!("deployment on {host} needs attention"),
+                    "check deploy status",
+                ));
+            }
+        }
+        checks
+    }
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        let kind = &m.env.kind;
+        let (contract, v) = if kind.ends_with(".up") {
+            ("up".to_owned(), 1)
+        } else {
+            (kind.clone(), if kind == "evt.bridge.drain" { 2 } else { 1 })
+        };
+        if m.env.v != v
+            || self
+                .schemas
+                .check(&format!("{contract}.v{v}"), &m.body)
+                .is_err()
+            || (kind == "evt.lander.landed"
+                && m.env
+                    .about
+                    .as_ref()
+                    .and_then(|a| a.head.as_deref())
+                    .is_none_or(|s| s.bytes().all(|c| c == b'0')))
+            || (kind == "evt.bridge.drain"
+                && m.env.sender != format!("bridge.{}", string(&m.body["host"])))
+        {
+            return Handled::Refused("invalid event".into());
+        }
+        match self.event(ctx.hub.as_ref(), m).await {
+            Ok(()) => Handled::Done,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        match self.order(ctx.hub.as_ref(), m).await {
+            Ok(()) => Reply::accepted(),
+            Err(e) => Reply::refused(e.to_string()),
+        }
+    }
+    async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
+        let result: Result<_> = async {
+            ensure!(
+                ov.way == "roll" && m.env.sender == "operator",
+                "unknown way"
+            );
+            self.schemas.check("override.deploy.v1", &m.body)?;
+            let (unit, version) = string(&m.body["item"]["id"])
+                .split_once('@')
+                .context("expected UNIT@VERSION")?;
+            let builds: Map<String, String> = m
+                .body
+                .get("builds")
+                .map(|b| serde_json::from_value(b.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            let h = ctx.hub.as_ref();
+            let (p, _) = Plan::load(h).await?;
+            let platforms = p
+                .landed
+                .get(unit)
+                .and_then(|m| m.get(version))
+                .context("not landed")?;
+            ensure!(
+                builds.is_empty()
+                    || builds.keys().collect::<Set<_>>() == platforms.iter().collect(),
+                "name one build for each platform"
+            );
+            let mut selected = Map::new();
+            let mut skipped = vec![
+                "contract order".to_string(),
+                "release set rehearsal".into(),
+                "pin and previous failure checks".into(),
+            ];
+            let proof = Proof {
+                hub: h,
+                schemas: &self.schemas,
+                repo: &self.options.repo,
+                manifests: &self.options.manifests,
+            };
+            for platform in platforms {
+                let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
+                proof
+                    .build(
+                        &p,
+                        &Operation {
+                            unit: unit.into(),
+                            version: version.into(),
+                            build: id.into(),
+                            host: String::new(),
+                            prior: String::new(),
+                        },
+                        platform,
+                        &a.without,
+                    )
+                    .await?;
+                selected.insert(platform.clone(), id.to_owned());
+                skipped.push(format!("release tests of {id} on {platform}"));
+                skipped.extend(a.without.iter().map(|step| format!("{id} without {step}")));
+            }
+            self.queue(
+                h,
+                m,
+                Roll {
+                    unit: unit.into(),
+                    version: version.into(),
+                    builds: selected,
+                    force: Some(m.env.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            Ok(Changed {
+                set_aside: skipped,
+                ..Changed::default()
+            })
+        }
+        .await;
+        match result {
+            Ok(c) => WayOutcome::Done(c),
+            Err(e) => WayOutcome::Refused(e.to_string()),
+        }
+    }
+}
+
+pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
+    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice(){
+        ["deploy","status"]=>{
+            let mut hosts=Map::new();
+            for name in h.doc_keys("doc.deploy.host.").await?{hosts.insert(name.clone(),h.doc_get(&name).await?.context("host missing")?.value);}
+            Ok(json!({"set":h.doc_get(SET).await?.map(|d|d.value),"hosts":hosts}))
+        }
+        ["deploy","rollback",unit]=>{
+            let mut pair=None;
+            for key in h.doc_keys("doc.deploy.host.").await?{
+                let d=h.doc_get(&key).await?.context("missing report")?;
+                let r=&d.value["units"][unit];
+                if !r.is_null(){
+                    let body=json!({"unit":unit,"version":r["prior"].as_str().context("no previous version")?,"prior":r["installed"].as_str().context("unknown installed version")?});
+                    ensure!(pair.as_ref().is_none_or(|p|*p==body),"hosts disagree on rollback");
+                    pair=Some(body);
+                }
+            }
+            ask(h,Draft::new("req.deploy.roll",pair.context("unknown unit")?)).await
+        }
+        ["deploy","override","roll",target,flags @ ..]=>{
+            ensure!(flags.len()%2==0,"missing option value");
+            let mut draft=Draft::new("req.deploy.override",json!({"way":"roll","item":{"id":target}}));
+            let mut builds=Map::new();
+            for pair in flags.as_chunks::<2>().0{
+                let value=pair[1];
+                match pair[0]{
+                    "--build"=>{
+                        ensure!(build_id(value),"invalid build");
+                        let d=h.doc_get(&format!("doc.builder.build.{value}")).await?.context("unknown build")?;
+                        ensure!(builds.insert(proof::platform(&d.value),value).is_none(),"duplicate platform");
+                    }
+                    "--reason"=>draft.body["reason"]=json!(value),
+                    "--thread"=>draft.body["thread"]=json!(value),
+                    "--id"=>draft=draft.id(value),
+                    _=>bail!("unknown override option"),
+                }
+            }
+            ensure!(!string(&draft.body["reason"]).trim().is_empty(),"--reason required");
+            if !builds.is_empty(){draft.body["builds"]=json!(builds);}
+            ask(h,draft).await
+        }
+        ["restart",host]=>restart::request(h,host).await,
+        _=>Err(hgl_ai_kit::command::Usage("expected deploy status, deploy rollback UNIT, deploy override roll UNIT@VERSION, or restart HOST".into()).into())
+    }
+}

@@ -1,0 +1,40 @@
+1/8 Test #1: a passing test ......................   Passed    0.01 sec
+    Start 2: fails a regular expression
+2/8 Test #2: fails a regular expression ..........***Failed  Error regular expression found in output. Regex=[boom]  0.01 sec
+boom
+
+    Start 3: lacks the pass regular expression
+3/8 Test #3: lacks the pass regular expression ...***Failed  Required regular expression not found. Regex=[needle
+]  0.01 sec
+hay
+
+    Start 4: killed by SIGQUIT
+4/8 Test #4: killed by SIGQUIT ...................SIGQUIT***Exception:   0.11 sec
+
+    Start 5: killed by SIGHUP
+5/8 Test #5: killed by SIGHUP ....................SIGHUP***Exception:   0.00 sec
+
+    Start 6: aborted
+6/8 Test #6: aborted .............................Subprocess aborted***Exception:   1.15 sec
+
+    Start 7: skips itself
+7/8 Test #7: skips itself ........................***Skipped   0.00 sec
+    Start 8: times out
+8/8 Test #8: times out ...........................***Timeout   1.04 sec
+
+
+25% tests passed, 6 tests failed out of 8
+
+Total Test time (real) =   2.45 sec
+
+The following tests did not run:
+	  7 - skips itself (Skipped)
+
+The following tests FAILED:
+	  2 - fails a regular expression (Failed)
+	  3 - lacks the pass regular expression (Failed)
+	  4 - killed by SIGQUIT (SIGQUIT)
+	  5 - killed by SIGHUP (SIGHUP)
+	  6 - aborted (Subprocess aborted)
+	  8 - times out (Timeout)
+Errors while running CTest

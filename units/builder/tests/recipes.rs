@@ -1,0 +1,2345 @@
+//! The recipes this repository keeps (`recipes/*.toml`) parse and validate, as
+//! `hgl-ai build recipe import` would check them.
+
+use hgl_ai_builder::recipe::Recipe;
+
+#[test]
+fn every_recipe_here_validates() {
+    let dir = std::path::Path::new(".").join("tests/fixtures/recipes");
+    let mut n = 0;
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "toml") {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let r = Recipe::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            r.validate()
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            n += 1;
+        }
+    }
+    assert!(n >= 3, "{n} recipes");
+}
+
+#[test]
+fn compiler_jobs_leave_room_under_the_kill_limit() {
+    let r = Recipe::parse(include_str!("fixtures/recipes/hgl-compiler.toml")).unwrap();
+    for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
+        let step = r.steps.iter().find(|s| s.name == name).unwrap();
+        let budget = step.job_budget_mib.unwrap();
+        assert!((u64::from(budget) << 20) < step.memcap_bytes(), "{name}");
+        assert!(budget >= step.memory_per_job_mib.unwrap(), "{name}");
+    }
+}
+
+fn hgraph() -> Recipe {
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgraph.toml");
+    Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn sdk_consumers_pin_the_installer_and_offline_date_source() {
+    let release = hgraph();
+    let date = release.sources.iter().find(|s| s.name == "date").unwrap();
+    for text in [
+        include_str!("fixtures/recipes/hgl-compiler.toml"),
+        include_str!("fixtures/recipes/hgl_core.toml"),
+        include_str!("fixtures/recipes/hgl_std.toml"),
+    ] {
+        let recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.env["HGL_HGRAPH_REPO"], release.repo);
+        hgl_ai_builder::check_head(&recipe.env["HGL_HGRAPH_SCRIPTS_TREE"]).unwrap();
+        assert_eq!(
+            recipe.env["HGL_HGRAPH_TAG_FILE"],
+            if recipe.repo == "hgl-compiler" {
+                "HGRAPH_TAG"
+            } else {
+                "compiler:HGRAPH_TAG"
+            }
+        );
+        assert!(recipe.sources.contains(date));
+        assert!(
+            recipe
+                .git_dependencies
+                .iter()
+                .any(|dep| dep.name == "compiler" && dep.repo == "hgl-compiler")
+        );
+    }
+}
+
+/// hgl-ai#976: the plugin's gate is the four Gradle tasks on JDK 25. The recipe
+/// sets `JAVA_HOME` from the builder account's stable user-local install, so the
+/// builder needs no service environment or `[builder.sdk]` entry.
+/// hgl-ai#978: a compiler step runs the plugin's tracked compiler script and
+/// leaves `HGL_TEST_CLI`, `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` for the Gradle
+/// step, which is what makes the four opt-in process classes run.
+/// hgl-ai#1331: two more steps regenerate the parser and documentation fixtures
+/// and reject stale tracked outputs, with documentation reusing that compiler.
+#[test]
+fn jetbrains_plugin_recipe_runs_the_linux_gate() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl_jetbrains_plugin.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(r.repo, "hgl_jetbrains_plugin");
+    let plan = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        plan.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "compiler",
+            "parser-fixtures",
+            "documentation-fixture",
+            "gradle",
+            "verifier-integration"
+        ]
+    );
+
+    let compiler = plan[0].run_for(Platform::Linux).unwrap();
+    assert!(
+        compiler.contains("tools/build_test_compiler.sh"),
+        "{compiler}"
+    );
+    assert!(compiler.contains("tools/test-compiler.pin"), "{compiler}");
+    assert!(
+        compiler.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
+        "{compiler}"
+    );
+    assert!(
+        compiler.contains(r#"CARGO_TARGET_DIR="$dest/target""#),
+        "{compiler}"
+    );
+    let needs = plan[0].needs();
+    for tool in ["cargo", "git", "g++-15", "micromamba"] {
+        assert!(
+            needs
+                .iter()
+                .any(|n| matches!(n, Need::Tool(t) if t == tool)),
+            "compiler does not need tool:{tool}"
+        );
+    }
+
+    let parser = plan[1].run_for(Platform::Linux).unwrap();
+    assert!(parser.contains("tools/refresh_test_data.sh"), "{parser}");
+    assert!(
+        parser.contains(r#"test -z "$(git status --porcelain -- src/test/testData/parser)""#),
+        "{parser}"
+    );
+    for tool in ["python3", "git"] {
+        assert!(
+            plan[1]
+                .needs()
+                .iter()
+                .any(|n| matches!(n, Need::Tool(t) if t == tool)),
+            "parser-fixtures does not need tool:{tool}"
+        );
+    }
+
+    let documentation = plan[2].run_for(Platform::Linux).unwrap();
+    assert!(
+        documentation
+            .contains(r#"python3 tools/refresh_doc_fixture.py "$HGL_AI_BUILD_DIR/test-compiler""#),
+        "{documentation}"
+    );
+    assert!(
+        documentation.contains("git diff --exit-code -- src/test/testData/documentation"),
+        "{documentation}"
+    );
+    assert!(
+        plan[2]
+            .needs()
+            .iter()
+            .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
+        "documentation-fixture does not need the compiler step"
+    );
+
+    let run = plan[3].run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
+        "{run}"
+    );
+    assert!(
+        run.contains("export HGL_TEST_CLI HGL_HGRAPH_SDK HGL_HGRAPH_DEPS"),
+        "{run}"
+    );
+    assert!(run.contains(r#"PATH="$deps/bin:$PATH""#), "{run}");
+    assert!(
+        run.lines().any(
+            |l| l.trim() == "./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin"
+        ),
+        "{run}"
+    );
+    assert!(
+        plan[3]
+            .needs()
+            .iter()
+            .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
+        "gradle does not need the compiler step"
+    );
+
+    let verifier = plan[4];
+    assert!(!verifier.applies(Platform::Macos));
+    assert_eq!(verifier.needs(), [Need::Tool("python3".into())]);
+    let probe = verifier.run_for(Platform::Linux).unwrap();
+    for script in [run, probe] {
+        assert!(
+            script.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
+            "{script}"
+        );
+        assert!(script.contains(r#"*'"25"'*|*'"25.'*)"#), "{script}");
+    }
+    assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
+
+    assert_eq!(
+        verifier.paths.as_deref().unwrap(),
+        &[
+            "build.gradle.kts",
+            "settings.gradle.kts",
+            "gradle.properties",
+            "gradlew",
+            "gradle/wrapper/**",
+            "tools/integration/**",
+            "recipes/hgl_jetbrains_plugin.toml",
+            ".github/workflows/ci.yml",
+        ]
+    );
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn jetbrains_plugin_checks_the_jdk_banner() {
+    use hgl_ai_builder::build::Platform;
+    let r = Recipe::parse(include_str!("fixtures/recipes/hgl_jetbrains_plugin.toml")).unwrap();
+    for name in ["gradle", "verifier-integration"] {
+        assert_jdk_25_version_check(step_of(&r, name).run_for(Platform::Linux).unwrap());
+    }
+}
+
+#[cfg(feature = "integration")]
+fn assert_jdk_25_version_check(script: &str) {
+    let start = "case \"$version\" in\n";
+    let (_, arms) = script.split_once(start).unwrap();
+    let (arms, _) = arms.split_once("\nesac").unwrap();
+    let check = format!("{start}{arms}\nesac");
+
+    for (banner, expected_exit) in [
+        (r#"openjdk version "25" 2025-09-16"#, 0),
+        (r#"openjdk version "25.0.1" 2025-10-21"#, 0),
+        (r#"openjdk version "26.0.1" 2026-04-21"#, 1),
+    ] {
+        let result = std::process::Command::new("sh")
+            .args(["-c", &check])
+            .env("version", banner)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(expected_exit),
+            "{banner}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+/// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
+/// 3.12 suite and the extension wheels on every platform (the extensions tested on
+/// Linux only), the Linux source distributions and the AddressSanitizer steps. The
+/// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
+/// exactly what remains, and no step runs ctest outside the sanitizer one.
+#[test]
+fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
+    use hgl_ai_builder::build::Platform;
+    let r = hgraph();
+    let names = |p| {
+        r.plan(p, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(Platform::Linux),
+        [
+            "deps",
+            "asan-configure",
+            "asan-build",
+            "asan-test",
+            "wheel",
+            "wheel-test",
+            "ext-env",
+            "ext-kafka",
+            "ext-analytics",
+            "ext-web",
+            "ext-persistence",
+            "ext-test-kafka",
+            "ext-test-analytics",
+            "ext-test-web",
+            "ext-test-persistence"
+        ]
+    );
+    assert_eq!(
+        names(Platform::Macos),
+        [
+            "wheel-macos",
+            "wheel-test-macos",
+            "ext-env-macos",
+            "ext-kafka-macos",
+            "ext-analytics-macos",
+            "ext-web-macos",
+            "ext-persistence-macos"
+        ]
+    );
+    assert_eq!(
+        names(Platform::Windows),
+        [
+            "msvc-helpers",
+            "msvc-checks",
+            "wheel-msvc",
+            "wheel-test-msvc",
+            "ext-env-msvc",
+            "ext-kafka-msvc",
+            "ext-analytics-msvc",
+            "ext-web-msvc",
+            "ext-persistence-msvc"
+        ]
+    );
+    for s in &r.steps {
+        for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
+            if let Some(run) = s.run_for(p).filter(|_| s.applies(p)) {
+                assert_eq!(
+                    run.contains("ctest "),
+                    s.name == "asan-test",
+                    "{}: only the sanitizer step runs ctest",
+                    s.name
+                );
+            }
+        }
+    }
+    assert!(
+        r.sources.iter().all(|s| s.name != "catch2"),
+        "Catch2 only served the removed tests"
+    );
+}
+
+/// hgl-ai#692 review: Linux steps use the cmake and ninja `deps` provisions, so no
+/// Linux step may need them on the host PATH (that made `asan-configure` not-run on a
+/// host without them). macOS checks its host tools; no other platform has `deps`.
+#[test]
+fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let r = hgraph();
+    let host_tool = |s: &hgl_ai_builder::Step| {
+        s.needs()
+            .into_iter()
+            .any(|n| matches!(&n, Need::Tool(t) if t == "cmake" || t == "ninja"))
+    };
+    let linux = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(linux.first().map(|s| s.name.as_str()), Some("deps"));
+    for s in &linux {
+        assert!(
+            !host_tool(s),
+            "linux step {} needs host cmake or ninja",
+            s.name
+        );
+    }
+    let mac = r.plan(Platform::Macos, None).unwrap();
+    let wheel = mac.iter().find(|s| s.name == "wheel-macos").unwrap();
+    assert!(host_tool(wheel), "macos: wheel-macos checks host tools");
+    for p in [Platform::Macos, Platform::Windows] {
+        let plan = r.plan(p, None).unwrap();
+        assert!(plan.iter().all(|s| s.name != "deps"), "{p}: no deps step");
+    }
+}
+
+/// hgl-ai#636: a Windows builder found no C++ compiler: a step started outside the Visual Studio
+/// developer environment. The wheel build runs cmake itself, so the Windows wheel step
+/// adopts the environment the builder's wrapper prints, and never runs plain cmake.
+#[test]
+fn hgraph_windows_wheel_enters_the_msvc_environment() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let r = hgraph();
+    let wheel = step_of(&r, "wheel-msvc");
+    let run = wheel.run_for(Platform::Windows).unwrap();
+    let env = run.find("\nAdopt\n").expect("adopts it");
+    let build = run.find("-m build --wheel").expect("builds the wheel");
+    assert!(env < build, "the environment is adopted before the build");
+    assert!(
+        !run.contains("ctest ") && !run.starts_with("cmake "),
+        "{run}"
+    );
+    let helpers = step_of(&r, "msvc-helpers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    assert!(
+        helpers.contains("msvc-cmake.cmd -E environment"),
+        "{helpers}"
+    );
+    assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
+}
+
+/// Libtest exits successfully even when an exact filter matches no test.
+#[cfg(feature = "integration")]
+#[test]
+fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
+    use hgl_ai_builder::build::Platform;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let recipe = Recipe::parse(include_str!("fixtures/recipes/hgl-compiler.toml")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tests = root.join("crates/hgl_cli/tests");
+    fs::create_dir_all(tests.join("hgraph")).unwrap();
+    fs::write(tests.join("hgraph.rs"), "").unwrap();
+    fs::create_dir(root.join("hgraph-sdk-stub")).unwrap();
+    fs::write(root.join("hgraph-sdk-stub/hgl-sdk.txt"), "").unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    let cargo = root.join("bin/cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf '%s' \"$OUTPUT\"\nexit \"$STATUS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (platform, step) in [
+        (Platform::Linux, "sdk-sanitize"),
+        (Platform::Macos, "macos-sdk-sanitize"),
+    ] {
+        let run = step_of(&recipe, step).run_for(platform).unwrap();
+        let check = |output: &str, status: i32, expected: bool| {
+            let result = Command::new("sh")
+                .args(["-c", run])
+                .current_dir(root)
+                .env("HGL_SDK_HGRAPH_SDKS", root)
+                .env("HGL_AI_HGRAPH_TAG", "stub")
+                .env("HGL_SDK_HGRAPH_DEPS", root)
+                .env("CMAKE_BUILD_PARALLEL_LEVEL", "8")
+                .env("TMPDIR", root)
+                .env("OUTPUT", output)
+                .env("STATUS", status.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), expected, "{step}: {result:?}");
+            if status != 0 {
+                assert_eq!(result.status.code(), Some(status), "{step}: {result:?}");
+                assert_eq!(result.stdout, output.as_bytes(), "{step}: {result:?}");
+            }
+        };
+        let gate = tests.join("hgraph/gate.txt");
+        let passed = "test nested::two ... ok\ntest one ... ok\n";
+        fs::write(&gate, "one\nnested::two").unwrap();
+        check(passed, 0, true);
+        check(passed, 1, false);
+        check("test one ... ok\n", 137, false);
+        check("test one ... ok\n", 0, false);
+        check("test one ... ok\ntest other ... ok\n", 0, false);
+        check("running 0 tests\n", 0, false);
+        fs::write(&gate, "").unwrap();
+        check(passed, 0, false);
+        fs::remove_file(&gate).unwrap();
+        check("running 0 tests\n", 0, false);
+        check(passed, 0, true);
+    }
+}
+
+/// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one
+/// recipe step per step of the job, split like the Linux `cpp` section so that
+/// each step keeps one parser. Linux and Windows keep ci.yml's steps.
+#[test]
+fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, ParserKind};
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl-compiler.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(r.repo, "hgl-compiler");
+
+    // The Linux plan is the ci.yml jobs, unchanged by the macOS suite.
+    let linux = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        linux.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "fmt",
+            "clippy",
+            "test",
+            "test-full",
+            "runtime-plain",
+            "runtime-plain-test",
+            "runtime-sanitize",
+            "runtime-sanitize-test",
+            "sdk-plain",
+            "sdk-full",
+            "sdk-sanitize",
+            "sdk-sanitize-full",
+            "build-tool-test",
+            "core-cases",
+            "core-doc-examples"
+        ]
+    );
+    assert!(
+        !linux
+            .iter()
+            .find(|s| s.name == "test")
+            .unwrap()
+            .run_for(Platform::Linux)
+            .unwrap()
+            .contains("opt-level"),
+        "linux test keeps ci.yml's command"
+    );
+
+    let mac = r.plan(Platform::Macos, None).unwrap();
+    assert_eq!(
+        mac.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "fmt",
+            "clippy",
+            "test",
+            "test-full",
+            "macos-runtime-plain",
+            "macos-runtime-plain-test",
+            "macos-runtime-sanitize",
+            "macos-runtime-sanitize-test",
+            "macos-sdk-plain",
+            "macos-sdk-full",
+            "macos-core-cases",
+            "macos-sdk-sanitize",
+            "macos-sdk-sanitize-full",
+            "macos-core-cases-sanitize"
+        ]
+    );
+
+    // cpp-macos runs the workspace tests with dependencies at opt-level=3.
+    let test = mac.iter().find(|s| s.name == "test").unwrap();
+    let run = test.run_for(Platform::Macos).unwrap();
+    assert!(
+        run.contains(r#"--config "profile.dev.package.'*'.opt-level=3""#),
+        "{run}"
+    );
+
+    // Every C++ step is macOS-only. The steps that build against the SDK
+    // need it from the builder's prefix and name Apple clang at deployment
+    // target 26.0; the two ctest steps only rerun the tree their build made.
+    let plain_flags = "";
+    let sanitize_flags =
+        "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined";
+    let sdk_steps = [
+        "macos-runtime-plain",
+        "macos-runtime-sanitize",
+        "macos-sdk-plain",
+        "macos-sdk-full",
+        "macos-core-cases",
+        "macos-sdk-sanitize",
+        "macos-sdk-sanitize-full",
+        "macos-core-cases-sanitize",
+    ];
+    for s in &mac[4..] {
+        assert_eq!(
+            s.platforms.as_deref(),
+            Some(&[Platform::Macos][..]),
+            "{}",
+            s.name
+        );
+        if sdk_steps.contains(&s.name.as_str()) {
+            let needs = s.needs();
+            assert!(
+                needs.contains(&Need::Sdk("hgraph-sdks".into())),
+                "{} needs sdk:hgraph-sdks",
+                s.name
+            );
+            assert!(
+                needs.contains(&Need::Sdk("hgraph-deps".into())),
+                "{} needs sdk:hgraph-deps",
+                s.name
+            );
+            for (k, v) in [
+                ("CC", "clang"),
+                ("CXX", "clang++"),
+                ("MACOSX_DEPLOYMENT_TARGET", "26.0"),
+            ] {
+                assert_eq!(s.env.get(k), Some(&v.to_string()), "{} env {k}", s.name);
+            }
+        } else {
+            assert!(
+                matches!(
+                    s.name.as_str(),
+                    "macos-runtime-plain-test" | "macos-runtime-sanitize-test"
+                ),
+                "{}",
+                s.name
+            );
+            assert!(
+                !s.needs().iter().any(|n| matches!(n, Need::Sdk(_))),
+                "{} runs the built tree, not the SDKs",
+                s.name
+            );
+        }
+    }
+
+    // The plain runtime build and its sanitized twin; the tests are ctest
+    // steps on the tree the build step made, with doctest staged (a macOS
+    // builder step has no network to download it).
+    let plain = mac
+        .iter()
+        .find(|s| s.name == "macos-runtime-plain")
+        .unwrap();
+    let sanitize = mac
+        .iter()
+        .find(|s| s.name == "macos-runtime-sanitize")
+        .unwrap();
+    for (s, dir, flags) in [
+        (plain, "cpp-macos-plain", None),
+        (sanitize, "cpp-macos-sanitize", Some("-DHGLRT_SANITIZE=ON")),
+    ] {
+        let run = s.run_for(Platform::Macos).unwrap();
+        assert!(
+            run.contains(&format!("build=\"$HGL_AI_BUILD_DIR/{dir}\"")),
+            "{run}"
+        );
+        assert!(run.contains("-DCMAKE_BUILD_TYPE=Debug"), "{run}");
+        assert!(
+            run.contains(
+                r#"-DFETCHCONTENT_SOURCE_DIR_DOCTEST="$HGL_AI_SOURCE_DOCTEST/doctest-2.5.3""#
+            ),
+            "{run}"
+        );
+        assert_eq!(
+            run.contains("-DHGLRT_SANITIZE=ON"),
+            flags.is_some(),
+            "{run}"
+        );
+        assert_eq!(s.parser, ParserKind::Clang);
+        assert_eq!(s.address_limit, flags.map(|_| false));
+    }
+    for name in ["macos-runtime-plain-test", "macos-runtime-sanitize-test"] {
+        let s = mac.iter().find(|s| s.name == name).unwrap();
+        let run = s.run_for(Platform::Macos).unwrap();
+        assert!(
+            run.contains("ctest --test-dir \"$HGL_AI_BUILD_DIR/"),
+            "{run}"
+        );
+        assert!(run.contains(r#"--parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-1}""#));
+        assert_eq!(s.parser, ParserKind::Ctest);
+        assert!(
+            s.needs()
+                .iter()
+                .any(|n| matches!(n, Need::Step(st) if st.starts_with("macos-runtime-"))),
+            "{name} needs its build step"
+        );
+        // Only the sanitized tree's ctest runs ASan binaries.
+        assert_eq!(s.address_limit, name.contains("sanitize").then_some(false));
+    }
+    let doctest = r
+        .sources
+        .iter()
+        .find(|s| s.name == "doctest")
+        .expect("doctest is a staged source");
+    assert!(doctest.url.contains("/refs/tags/v2.5.3"), "{}", doctest.url);
+    assert!(plain.needs().contains(&Need::Source("doctest".into())));
+
+    // Only the sanitized PR sample must bypass the script's full selection.
+    let sdk_plain = step_of(&r, "macos-sdk-plain");
+    let sdk_san = step_of(&r, "macos-sdk-sanitize");
+    let sdk_full = step_of(&r, "macos-sdk-full");
+    let sdk_san_full = step_of(&r, "macos-sdk-sanitize-full");
+    for (s, sanitized) in [
+        (sdk_plain, false),
+        (sdk_full, false),
+        (sdk_san, true),
+        (sdk_san_full, true),
+    ] {
+        let run = s.run_for(Platform::Macos).unwrap();
+        assert!(
+            run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
+            "{run}"
+        );
+        assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
+        if s.name != sdk_san.name {
+            assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
+            assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
+        }
+        assert!(
+            run.contains(r#"--config "profile.dev.package.'*'.opt-level=3""#),
+            "{run}"
+        );
+        let flags = if sanitized {
+            sanitize_flags
+        } else {
+            plain_flags
+        };
+        assert_eq!(
+            s.env.get("HGL_CPP_FLAGS"),
+            Some(&flags.to_string()),
+            "{}",
+            s.name
+        );
+        assert_eq!(s.parser, ParserKind::Cargo);
+        assert_eq!(s.address_limit, sanitized.then_some(false));
+        if sanitized {
+            assert_eq!(
+                s.env.get("HGL_NATIVE_CACHE"),
+                Some(&"$HGL_AI_BUILD_DIR/native-sanitize".to_string())
+            );
+        }
+    }
+    let cases = mac.iter().find(|s| s.name == "macos-core-cases").unwrap();
+    let cases_san = mac
+        .iter()
+        .find(|s| s.name == "macos-core-cases-sanitize")
+        .unwrap();
+    let cases_run = cases.run_for(Platform::Macos).unwrap();
+    assert!(
+        cases_run.contains(
+            r#"cargo build --locked --config "profile.dev.package.'*'.opt-level=3" --bin hgl"#
+        ),
+        "{cases_run}"
+    );
+    assert!(
+        cases_run.contains(r#"check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core"#),
+        "{cases_run}"
+    );
+    assert_eq!(cases.env.get("HGL_CPP_FLAGS"), Some(&"".to_string()));
+    assert_eq!(cases_san.run_for(Platform::Macos).unwrap(), cases_run);
+    assert_eq!(
+        cases_san.env.get("HGL_CPP_FLAGS"),
+        Some(&sanitize_flags.to_string())
+    );
+    assert_eq!(
+        cases_san.env.get("HGL_NATIVE_CACHE"),
+        Some(&"$HGL_AI_BUILD_DIR/native-core-sanitize".to_string())
+    );
+    assert_eq!(cases_san.address_limit, Some(false));
+    assert_eq!(cases_san.parser, ParserKind::Lines);
+}
+
+/// hgl-ai#692 review: an unbounded `uv pip install` aborted under an address-space
+/// cap on a many-CPU host. The bound must be exported before the first install.
+#[test]
+fn hgraph_deps_bounds_uv_installs_before_installing() {
+    use hgl_ai_builder::build::Platform;
+    let r = hgraph();
+    let deps = r.steps.iter().find(|s| s.name == "deps").unwrap();
+    let run = deps.run_for(Platform::Linux).unwrap();
+    let bound = run
+        .find("export UV_CONCURRENT_INSTALLS=")
+        .expect("bound exported");
+    let install = run.find("uv\" pip install").expect("an install");
+    assert!(bound < install, "the bound follows the first install");
+}
+
+/// hgl-ai#862: unbounded tokio/rayon worker threads on a many-CPU host can abort
+/// inside `DeltaTable.__init__` under the Linux `wheel-test` memory cap.
+#[test]
+fn hgraph_wheel_test_bounds_worker_threads() {
+    use hgl_ai_builder::build::Platform;
+    let r = hgraph();
+    let step = step_of(&r, "wheel-test");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.memcap_bytes(), 16u64 << 30);
+    for key in ["TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS"] {
+        let val = step
+            .env
+            .get(key)
+            .unwrap_or_else(|| panic!("wheel-test missing {key}"));
+        let n: usize = val
+            .parse()
+            .unwrap_or_else(|e| panic!("wheel-test {key}={val:?}: {e}"));
+        assert!(
+            (1..=8).contains(&n),
+            "wheel-test {key}={n} must be bounded in 1..=8"
+        );
+    }
+}
+
+/// hgl-ai#1101: macOS builds the release's core wheel (release-platform-wheel.yml,
+/// macos-26) offline. fmt, spdlog and simdjson, which a wheel build always fetches,
+/// and date come from staged sources at the directory each archive unpacks to; the
+/// Python tools come from an SDK venv. The wheel is checked as the release checks it.
+#[test]
+fn hgraph_macos_wheel_mirrors_the_release() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, source_var};
+    let r = hgraph();
+    let plan = r.plan(Platform::Macos, None).unwrap();
+    let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(&names[..2], ["wheel-macos", "wheel-test-macos"]);
+    let wheel = r.steps.iter().find(|s| s.name == "wheel-macos").unwrap();
+    let run = wheel.run_for(Platform::Macos).unwrap();
+    for flag in [
+        "MACOSX_DEPLOYMENT_TARGET=26.0",
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0",
+        "-DHGRAPH_WARNINGS_AS_ERRORS=ON",
+        "-DHGRAPH_ENABLE_COMPILER_CACHE=OFF",
+        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_date=ON",
+        "CC=/usr/bin/clang CXX=/usr/bin/clang++",
+        "CMAKE_GENERATOR=Ninja",
+        "-m build --wheel --no-isolation --skip-dependency-check",
+        "tools/audit_distribution.py",
+        "-cp312-abi3-",
+        "-macosx_26_0_arm64.whl",
+        "abi3audit\" --strict",
+    ] {
+        assert!(run.contains(flag), "{flag}: {run}");
+    }
+    for (name, cmake, top) in [
+        ("date", "DATE", "date-"),
+        ("fmt", "FMT", "fmt-"),
+        ("spdlog", "SPDLOG", "spdlog-"),
+        ("simdjson", "SIMDJSON", "simdjson-"),
+    ] {
+        let src = r.sources.iter().find(|s| s.name == name).unwrap();
+        let tag = src.url.rsplit_once('/').unwrap().1;
+        let tag = tag.trim_start_matches('v').trim_end_matches(".tar.gz");
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=${}/{top}{tag}",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{want}: {run}");
+        assert!(wheel.needs().contains(&Need::Source(name.into())));
+    }
+    assert!(wheel.needs().contains(&Need::Sdk("hgraph-python".into())));
+    let test = r
+        .steps
+        .iter()
+        .find(|s| s.name == "wheel-test-macos")
+        .unwrap();
+    let run = test.run_for(Platform::Macos).unwrap();
+    assert!(
+        run.contains("-m pytest python/tests -q -m \"not wip\""),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("wheel-macos".into())));
+    for s in [wheel, test] {
+        for p in [Platform::Linux, Platform::Windows] {
+            assert!(!s.applies(p), "{}: {p}", s.name);
+        }
+    }
+}
+
+/// hgl-ai#1101: Windows builds the same wheel through the developer environment, which
+/// the step adopts from msvc-cmake.cmd because the wheel build runs cmake itself. The
+/// release's Windows flags are kept; the suite installs the wheel as the Linux one does.
+#[test]
+fn hgraph_windows_wheel_mirrors_the_release() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let r = hgraph();
+    let wheel = step_of(&r, "wheel-msvc");
+    let run = full_run(&r, "wheel-msvc", Platform::Windows);
+    for flag in [
+        "msvc-cmake.cmd -E environment",
+        "CMAKE_GENERATOR = \"Ninja\"",
+        "-DHGRAPH_WARNINGS_AS_ERRORS=OFF",
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>",
+        "uv venv --python 3.12",
+        "pyarrow==26.0.0",
+        "-m build --wheel --no-isolation --skip-dependency-check",
+        "-cp312-abi3-",
+        "-win_amd64.whl",
+        "tools/audit_distribution.py",
+        "abi3audit.exe\" --strict",
+    ] {
+        assert!(run.contains(flag), "{flag}: {run}");
+    }
+    assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
+    // uv's directory goes first on PATH, in the helper every other step sources, and no
+    // step needs `tool:uv`, which the non-interactive ssh PATH would fail.
+    let helpers = step_of(&r, "msvc-helpers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    let path = helpers
+        .find("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\"")
+        .expect("uv's directory goes first on PATH");
+    assert!(path < helpers.find("Get-Command uv").unwrap());
+    let test = step_of(&r, "wheel-test-msvc");
+    for s in &r.steps {
+        if s.applies(Platform::Windows) {
+            assert!(!s.needs().contains(&Need::Tool("uv".into())), "{}", s.name);
+            let run = s.run_for(Platform::Windows).unwrap();
+            if s.name != "msvc-helpers" && s.name != "msvc-checks" {
+                assert!(
+                    run.contains(". \"$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1\""),
+                    "{}: sources the helper",
+                    s.name
+                );
+            }
+        }
+    }
+    let run = test.run_for(Platform::Windows).unwrap();
+    assert!(
+        run.contains("uv sync --frozen --all-extras --all-groups"),
+        "{run}"
+    );
+    assert!(
+        run.contains("-m pytest python/tests -q -m \"not wip\""),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("wheel-msvc".into())));
+    for s in [wheel, test] {
+        for p in [Platform::Linux, Platform::Macos] {
+            assert!(!s.applies(p), "{}: {p}", s.name);
+        }
+    }
+}
+
+const PACKAGES: [&str; 4] = ["kafka", "analytics", "web", "persistence"];
+
+fn step_of<'a>(r: &'a Recipe, name: &str) -> &'a hgl_ai_builder::Step {
+    r.steps
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no step {name}"))
+}
+
+/// A step's script with, on Windows, the helper functions it dot-sources.
+fn full_run(r: &Recipe, name: &str, p: hgl_ai_builder::build::Platform) -> String {
+    let mut text = step_of(r, name).run_for(p).unwrap().to_string();
+    if p == hgl_ai_builder::build::Platform::Windows {
+        for h in ["msvc-helpers", "msvc-checks"] {
+            text.push_str(step_of(r, h).run_for(p).unwrap());
+        }
+    }
+    text
+}
+
+/// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
+/// for now". All three platforms build and audit the four extension wheels, one step
+/// each after one environment step; only Linux runs their suites (Kafka's integration
+/// tier with them); no source distributions are built. The macOS build is offline: every
+/// fetched dependency is a staged source at the directory its archive unpacks to.
+#[test]
+fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, source_var};
+    let r = hgraph();
+    assert!(
+        r.steps.iter().all(|s| !s.name.contains("sdist")),
+        "no sdists"
+    );
+    for (suffix, p, core, tag, env) in [
+        ("", Platform::Linux, "wheel", "linux_x86_64", "ext-env"),
+        (
+            "-macos",
+            Platform::Macos,
+            "wheel-macos",
+            "macosx_26_0_arm64",
+            "ext-env-macos",
+        ),
+        (
+            "-msvc",
+            Platform::Windows,
+            "wheel-msvc",
+            "win_amd64",
+            "ext-env-msvc",
+        ),
+    ] {
+        let env_step = step_of(&r, env);
+        assert!(env_step.needs().contains(&Need::Step(core.into())), "{env}");
+        for pkg in PACKAGES {
+            let name = format!("ext-{pkg}{suffix}");
+            let s = step_of(&r, &name);
+            let run = full_run(&r, &name, p);
+            for want in ["abi3audit", "audit_distribution.py", "--no-isolation", tag] {
+                assert!(run.contains(want), "{name}: {want}");
+            }
+            assert!(!run.contains("pytest"), "{name}: builds, does not test");
+            assert!(
+                !run.contains("build_extension_wheel.py"),
+                "{name}: that tool always tests"
+            );
+            assert!(s.needs().contains(&Need::Step(env.into())), "{name}");
+            for other in [Platform::Linux, Platform::Macos, Platform::Windows] {
+                assert_eq!(s.applies(other), other == p, "{name}: {other}");
+            }
+            let own = format!("extensions/{pkg}/**");
+            let paths = s.paths.as_ref().unwrap_or_else(|| panic!("{name}: paths"));
+            assert!(paths.contains(&own), "{name}: {paths:?}");
+            assert!(paths.contains(&"src/**".to_string()), "{name}: the core");
+        }
+    }
+    // The Fabric extension is removed (hgl-ai#1754): no step builds, tests or watches it.
+    for s in &r.steps {
+        let step = format!("{s:?}").to_lowercase();
+        assert!(!step.contains("fabric"), "{}: {step}", s.name);
+    }
+    // Linux web links the release's pinned private static OpenSSL, not the host's.
+    let run = step_of(&r, "ext-web").run_for(Platform::Linux).unwrap();
+    assert!(run.contains("openssl-3.5.9.tar.gz"), "{run}");
+    assert!(
+        run.contains("603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"),
+        "{run}"
+    );
+    // Tests: Linux only, one step per package.
+    for pkg in PACKAGES {
+        let name = format!("ext-test-{pkg}");
+        let test = step_of(&r, &name);
+        let run = test.run_for(Platform::Linux).unwrap();
+        let suite = format!(
+            "python -m pytest extensions/{pkg}/python/tests -q -m \"not wip and not integration\""
+        );
+        assert!(run.contains(&suite), "{name}: {run}");
+        assert!(test.needs().contains(&Need::Step(format!("ext-{pkg}"))));
+        assert!(!test.applies(Platform::Macos) && !test.applies(Platform::Windows));
+        assert_eq!(
+            run.contains("extensions/kafka/python/tests -q -m integration"),
+            pkg == "kafka",
+            "{name}: Kafka's integration tier"
+        );
+    }
+    // macOS: offline, so each fetched dependency is a staged source its package needs.
+    for (pkg, name, cmake, dir) in [
+        ("kafka", "librdkafka", "LIBRDKAFKA", "librdkafka-2.15.0"),
+        (
+            "persistence",
+            "curl",
+            "HGRAPH_PERSISTENCE_CURL",
+            "curl-curl-8_11_1",
+        ),
+        ("web", "curl", "CURL", "curl-curl-8_11_1"),
+        ("web", "nghttp2", "NGHTTP2", "nghttp2-1.64.0"),
+        ("web", "boost", "BOOST", "boost-1.87.0"),
+        ("analytics", "boost-math", "BOOST_MATH", "math-boost-1.91.0"),
+    ] {
+        let s = step_of(&r, &format!("ext-{pkg}-macos"));
+        let run = s.run_for(Platform::Macos).unwrap();
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=${}/{dir}",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{pkg}: {want}");
+        assert!(
+            s.needs().contains(&Need::Source(name.into())),
+            "{pkg}: {name}"
+        );
+        assert!(
+            run.contains("-DFETCHCONTENT_FULLY_DISCONNECTED=ON"),
+            "{pkg}"
+        );
+    }
+    assert!(
+        step_of(&r, "ext-web-macos")
+            .run_for(Platform::Macos)
+            .unwrap()
+            .contains("-DHGRAPH_WEB_FORCE_FETCH_DEPENDENCIES=ON")
+    );
+    assert!(
+        step_of(&r, "ext-analytics-macos")
+            .run_for(Platform::Macos)
+            .unwrap()
+            .contains("-DCMAKE_DISABLE_FIND_PACKAGE_boost_math=ON")
+    );
+    // Windows: the developer environment, and uv's directory first on PATH.
+    for pkg in PACKAGES {
+        let win = step_of(&r, &format!("ext-{pkg}-msvc"))
+            .run_for(Platform::Windows)
+            .unwrap();
+        assert!(win.contains("\nAdopt\n"), "{win}");
+        assert!(
+            win.trim_end().ends_with(&format!("BuildExt {pkg}")),
+            "{win}"
+        );
+    }
+}
+
+/// hgl-ai#1101: the release's Python 3.12 test job also builds the installed Python
+/// extension consumer and the installed native consumer; so do the core wheel's test
+/// steps on every platform.
+#[test]
+fn hgraph_core_wheel_tests_run_the_installed_consumers() {
+    use hgl_ai_builder::build::Platform;
+    let r = hgraph();
+    for (name, p) in [
+        ("wheel-test", Platform::Linux),
+        ("wheel-test-macos", Platform::Macos),
+        ("wheel-test-msvc", Platform::Windows),
+    ] {
+        let run = step_of(&r, name).run_for(p).unwrap();
+        for consumer in [
+            "tests/python_extension_consumer/check.py",
+            "tests/install_consumer/check.py",
+        ] {
+            assert!(run.contains(consumer), "{name}: {consumer}");
+        }
+    }
+}
+
+/// Run git in `dir`: its exit status (0 or 1) and standard output.
+#[cfg(feature = "integration")]
+fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
+    (out.status.code().unwrap(), out.stdout)
+}
+
+/// hgl-ai#1742: against a real tree, the files nothing names are listed by
+/// `unnamed_files_args`, and a change to one is found by the pathspecs the planner
+/// uses; a file a step's `paths` or an `inert` pattern names is in neither.
+#[test]
+#[cfg(feature = "integration")]
+fn unnamed_files_are_listed_and_found_by_git() {
+    let recipe = |inert: &str| {
+        Recipe::parse(&format!(
+            "repo = \"demo\"\n{inert}\n[[step]]\nname = \"lib\"\nrun = \"true\"\npaths = [\"src/**\", \"Cargo.lock\"]\n[[step]]\nname = \"docs\"\nrun = \"true\"\npaths = [\"docs/*.md\"]\n"
+        ))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| git_in(dir.path(), args);
+    git(&["init", "-q"]);
+    let files = [
+        "src/a.rs",
+        "src/deep/b.rs",
+        "Cargo.lock",
+        "docs/a.md",
+        "docs/deep/b.md",
+        "CHANGELOG.md",
+        "notes/x/y.md",
+        "README.md",
+        "tools/run.sh",
+    ];
+    for f in files {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, f).unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    let unnamed = |r: &Recipe| {
+        let args: Vec<_> = r.unnamed_files_args();
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (_, out) = git(&args);
+        String::from_utf8(out)
+            .unwrap()
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // `docs/*.md` stays within one component, so docs/deep/b.md is not named.
+    let plain = recipe("");
+    assert_eq!(
+        unnamed(&plain),
+        [
+            "CHANGELOG.md",
+            "README.md",
+            "docs/deep/b.md",
+            "notes/x/y.md",
+            "tools/run.sh"
+        ]
+    );
+    let inert = recipe(
+        "inert = [\"CHANGELOG.md\", \"notes/**\", \"README.md\", \"docs/deep/**\", \"tools\"]",
+    );
+    assert!(unnamed(&inert).is_empty(), "{:?}", unnamed(&inert));
+    assert_eq!(
+        inert.named_patterns().unwrap().len(),
+        3 + 5,
+        "paths of every step and every inert pattern"
+    );
+    assert_eq!(plain.named_patterns(), None);
+
+    // A change is unnamed exactly when it touches a file the list above holds.
+    let changed = |r: &Recipe, f: &str| {
+        let p = dir.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "changed").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", f]);
+        let specs = hgl_ai_builder::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        git(&args).0 == 1
+    };
+    for (f, is_unnamed) in [
+        ("src/a.rs", false),
+        ("src/deep/b.rs", false),
+        ("Cargo.lock", false),
+        ("docs/a.md", false),
+        ("CHANGELOG.md", false),
+        ("notes/x/y.md", false),
+        ("docs/deep/b.md", false),
+        ("tools/run.sh", false),
+        ("new/file.txt", true),
+        ("docs/a.txt", true),
+    ] {
+        assert_eq!(changed(&inert, f), is_unnamed, "{f}");
+    }
+    // A deleted unnamed file counts, as does one moved out of a named path.
+    git(&["rm", "-q", "README.md"]);
+    git(&["commit", "-q", "-m", "rm"]);
+    let specs = hgl_ai_builder::recipe::unnamed_pathspecs(&plain.every_named_pattern());
+    let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    assert_eq!(git(&args).0, 1);
+}
+
+/// The steps a pull request selects, as the builder's changed-path selection decides
+/// it: a step without `paths` always runs, one with `paths` runs when `git diff` between
+/// the base and the head touches them, or when a selected later step needs it.
+fn selected(r: &Recipe, p: hgl_ai_builder::build::Platform, changed: &[&str]) -> Vec<String> {
+    use hgl_ai_builder::recipe::Need;
+    #[cfg(feature = "integration")]
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(feature = "integration")]
+    let git = {
+        let git = |args: &[&str]| git_in(dir.path(), args).0;
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("README.md"), "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        for c in changed {
+            let f = dir.path().join(c);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "change").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        git
+    };
+    let touched = |args: &[&str]| {
+        let specs = &args[args.iter().position(|s| *s == "--").unwrap() + 1..];
+        let scripted = changed.iter().any(|p| pathspec::pathspecs_match(specs, p));
+        #[cfg(feature = "integration")]
+        assert_eq!(scripted, git(args) == 1, "{args:?} for {changed:?}");
+        scripted
+    };
+    // hgl-ai#1742: with an `inert` list, a change nothing names runs every step.
+    let unnamed = r.named_patterns().is_some() && {
+        let specs = hgl_ai_builder::recipe::unnamed_pathspecs(&r.every_named_pattern());
+        let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+        args.extend(specs.iter().map(String::as_str));
+        touched(&args)
+    };
+    let mut needed = std::collections::BTreeSet::new();
+    let mut picked = Vec::new();
+    for s in r.plan(p, None).unwrap().into_iter().rev() {
+        let on = match &s.paths {
+            None => true,
+            Some(_) if unnamed => true,
+            Some(paths) => {
+                let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
+                let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+                args.extend(specs.iter().map(String::as_str));
+                touched(&args) || needed.contains(&s.name)
+            }
+        };
+        if on {
+            needed.extend(s.needs().into_iter().filter_map(|n| match n {
+                Need::Step(d) => Some(d),
+                _ => None,
+            }));
+            picked.push(s.name.clone());
+        }
+    }
+    picked.reverse();
+    picked
+}
+
+/// hgl-ai#1101: build only what a change affects. A change confined to one extension
+/// selects its steps and what they need (the environment step) and no other
+/// extension's; a core change, or one to a shared tool, selects every extension; a
+/// change to docs selects none.
+#[test]
+fn hgraph_extension_steps_follow_the_changed_paths() {
+    use hgl_ai_builder::build::Platform;
+    let r = hgraph();
+    let ext = |p: Platform, changed: &[&str]| -> Vec<String> {
+        selected(&r, p, changed)
+            .into_iter()
+            .filter(|n| n.starts_with("ext-"))
+            .collect()
+    };
+    for (suffix, p, env) in [
+        ("", Platform::Linux, "ext-env"),
+        ("-macos", Platform::Macos, "ext-env-macos"),
+        ("-msvc", Platform::Windows, "ext-env-msvc"),
+    ] {
+        let mut kafka = vec![env.to_string(), format!("ext-kafka{suffix}")];
+        if p == Platform::Linux {
+            kafka.push("ext-test-kafka".into());
+        }
+        assert_eq!(ext(p, &["extensions/kafka/src/producer.cpp"]), kafka, "{p}");
+        let mut web = vec![env.to_string(), format!("ext-web{suffix}")];
+        if p == Platform::Linux {
+            web.push("ext-test-web".into());
+        }
+        assert_eq!(
+            ext(p, &["extensions/web/python/hgraph_web/x.py"]),
+            web,
+            "{p}"
+        );
+        let mut persistence = vec![env.to_string(), format!("ext-persistence{suffix}")];
+        if p == Platform::Linux {
+            persistence.push("ext-test-persistence".into());
+        }
+        assert_eq!(
+            ext(p, &["extensions/persistence/src/a.cpp"]),
+            persistence,
+            "{p}"
+        );
+        // The core, and the shared tools and build files, select every extension.
+        for core in [
+            "src/runtime.cpp",
+            "include/hgraph/a.h",
+            "python/hgraph/a.py",
+            "tools/audit_distribution.py",
+            "CMakeLists.txt",
+            "pyproject.toml",
+        ] {
+            let all = ext(p, &[core]);
+            for pkg in PACKAGES {
+                assert!(
+                    all.iter().any(|n| n == &format!("ext-{pkg}{suffix}")),
+                    "{p}: {core} selects {pkg}"
+                );
+            }
+        }
+        assert!(ext(p, &["docs/guide.md"]).is_empty(), "{p}: docs");
+    }
+    // The core wheel itself is always built: the extensions need it.
+    assert!(
+        selected(&r, Platform::Linux, &["extensions/kafka/src/a.cpp"])
+            .contains(&"wheel".to_string())
+    );
+}
+
+/// hgl-ai#1101: a step to a Windows remote is one encoded PowerShell command of at most
+/// 8000 bytes, the step wrapper's environment lines included; wheel-msvc was refused at
+/// 8950. The wrapper below carries 500 characters more environment than the failed run's
+/// measured one, so a step that passes here has that margin.
+#[test]
+fn hgraph_windows_steps_fit_the_remote_command_limit() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::exec::ssh::{Dialect, MAX_COMMAND};
+    let r = hgraph();
+    let dir = "C:/hgl-ai/work/jobs/20261205-063201-1cb832";
+    let env: Vec<(String, String)> = [
+        ("HGL_AI_BUILD_ID", "20261205-063201-1cb832".to_string()),
+        ("HGL_AI_SRC", format!("{dir}/src")),
+        ("HGL_AI_BUILD_DIR", format!("{dir}/build")),
+        ("CARGO_TARGET_DIR", format!("{dir}/build/cargo-target")),
+        ("TMPDIR", format!("{dir}/tmp")),
+        ("HGL_AI_MARGIN", "x".repeat(500)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let plan = r.plan(Platform::Windows, None).unwrap();
+    assert!(plan.len() >= 9, "{} Windows steps", plan.len());
+    for s in plan {
+        let script = Dialect::PowerShell.step(
+            &format!("{dir}/src"),
+            &env,
+            s.run_for(Platform::Windows).unwrap(),
+        );
+        let command = Dialect::PowerShell.command(&script);
+        assert!(
+            command.is_ok(),
+            "{}: {command:?} (limit {MAX_COMMAND})",
+            s.name
+        );
+    }
+}
+
+/// Each hgl-compiler C++ step takes the hgraph SDK of the checkout's own
+/// `HGRAPH_TAG` from the builder's `hgraph-sdks` directory, so one builder
+/// serves main and a pull request that moves the tag at once: no step names a
+/// single SDK prefix, and each stops, naming the tag, where none is installed.
+#[test]
+fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl-compiler.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }"#;
+    let mut seen = 0;
+    for platform in [Platform::Linux, Platform::Macos] {
+        for s in r.plan(platform, None).unwrap() {
+            let needs = s.needs();
+            assert!(
+                !needs.contains(&Need::Sdk("hgraph".into())),
+                "{} names one SDK prefix (sdk:hgraph)",
+                s.name
+            );
+            assert!(
+                !s.env.contains_key("HGL_HGRAPH_SDK"),
+                "{} sets HGL_HGRAPH_SDK in env; its run chooses it by HGRAPH_TAG",
+                s.name
+            );
+            if needs.contains(&Need::Sdk("hgraph-sdks".into())) {
+                seen += 1;
+                let run = s.run_for(platform).unwrap();
+                assert!(
+                    run.trim_start_matches("set -e\n").starts_with(choose),
+                    "{} does not first choose the SDK of HGRAPH_TAG: {run}",
+                    s.name
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 16, "the eight Linux and eight macOS SDK steps");
+}
+
+/// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
+/// --rejections-only suites, and both C++ suites on Linux with a pinned
+/// hgl-compiler checkout, also built on macOS, and uses path filters so
+/// doc-only changes run only what they need.
+#[test]
+fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, ParserKind};
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(r.repo, "hgl_core");
+    assert_eq!(
+        r.plan(Platform::Macos, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["compiler"]
+    );
+    assert!(r.plan(Platform::Windows, None).unwrap().is_empty());
+
+    let linux = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        linux.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "rule-heads",
+            "conformance-map",
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+            "core-run-output",
+        ]
+    );
+
+    let compiler = step_of(&r, "compiler");
+    let compiler_run = compiler.run_for(Platform::Linux).unwrap();
+    let pins = r
+        .git_dependencies
+        .iter()
+        .map(|dep| {
+            (
+                dep.name.as_str(),
+                dep.repo.as_str(),
+                dep.rev.as_str(),
+                dep.cargo,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pins,
+        [
+            (
+                "compiler",
+                "hgl-compiler",
+                "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f",
+                true
+            ),
+            (
+                "core",
+                "hgl_core",
+                "8817cc670aba4a7930d8765315ffa8b512088792",
+                false
+            ),
+        ]
+    );
+    assert!(compiler.needs().contains(&Need::Git("compiler".into())));
+    assert!(compiler.needs().contains(&Need::Git("core".into())));
+    assert!(
+        compiler_run.contains("clone --quiet --no-local --template= -- \"$HGL_AI_GIT_COMPILER\"")
+            && compiler_run.contains("config submodule.spec/hgl_core.url \"$HGL_AI_GIT_CORE\""),
+        "{compiler_run}"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Tool("flock".into())),
+        "compiler declares its cache lock"
+    );
+    assert!(
+        compiler_run.contains("crates/hgl_hgraph/ci/unsupported_cases.toml")
+            && !compiler_run.contains("crates/hgl_cpp"),
+        "{compiler_run}"
+    );
+    // hgl-ai#1723: the rejection cases run on a release hgl; the cache name
+    // keeps an older debug binary at the same pin from being reused.
+    assert!(
+        compiler_run.contains("cargo build --release --locked --bin hgl")
+            && compiler_run.contains("hgl-compiler-target/release/hgl")
+            && compiler_run.contains("compiler-release-$PIN")
+            && !compiler_run.contains("debug/hgl")
+            && !compiler_run.contains("t=\"$cache/compiler-$PIN\""),
+        "{compiler_run}"
+    );
+    // hgl-ai#1722: one CMake job at a time in the C++ conformance step.
+    assert_eq!(
+        step_of(&r, "conformance-cpp")
+            .env
+            .get("CMAKE_BUILD_PARALLEL_LEVEL")
+            .map(String::as_str),
+        Some("1")
+    );
+    let conformance_run = step_of(&r, "conformance-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    assert!(
+        conformance_run.contains("--target hgraph") && !conformance_run.contains("--target cpp"),
+        "{conformance_run}"
+    );
+    let core_conformance_run = step_of(&r, "core-conformance-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    assert!(
+        core_conformance_run.contains("--target hgraph")
+            && !core_conformance_run.contains("--target cpp")
+            && core_conformance_run.contains("the hgraph target does not write (.+) yet")
+            && !core_conformance_run.contains("the cpp target"),
+        "{core_conformance_run}"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Sdk("hgraph-sdks".into())),
+        "compiler needs sdk:hgraph-sdks"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Sdk("hgraph-deps".into())),
+        "compiler needs sdk:hgraph-deps"
+    );
+
+    for name in [
+        "conformance-rejections",
+        "core-conformance-rejections",
+        "conformance-cpp",
+        "core-conformance-cpp",
+    ] {
+        let s = step_of(&r, name);
+        assert_eq!(s.parser, ParserKind::HglTest, "{name}");
+        assert!(
+            s.needs().contains(&Need::Step("compiler".into())),
+            "{name} needs step:compiler"
+        );
+    }
+
+    assert_eq!(
+        selected(&r, Platform::Linux, &["spec/formatting.md"]),
+        ["rule-heads", "conformance-map"]
+    );
+    assert!(selected(&r, Platform::Linux, &["README.md"]).is_empty());
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/conformance/README.md"]),
+        ["conformance-map"],
+        "conformance README edits run no compiler steps"
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]),
+        ["conformance-map"],
+        "core_conformance README edits run no compiler steps"
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["scripts/check_core_bodies.py"]),
+        ["compiler", "core-bodies"]
+    );
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/language/rejected/formatting.hgl"]
+        ),
+        [
+            "conformance-map",
+            "compiler",
+            "conformance-rejections",
+            "conformance-cpp",
+        ]
+    );
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/runtime/cache.hgl"]
+        ),
+        ["conformance-map", "compiler", "conformance-cpp"]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/lists.hgl"]),
+        [
+            "conformance-map",
+            "compiler",
+            "core-conformance-rejections",
+            "core-conformance-cpp",
+            "core-run-output",
+        ]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["hgl/core/core.hgl"]),
+        [
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+            "core-run-output",
+        ]
+    );
+}
+
+/// hgl-ai#1940: hgl_core runs the run-output checker and its unit tests on Linux
+/// with the compiler step's environment, gated to Core, native, core_conformance
+/// cases/expectations, the checker scripts and recipes.
+#[test]
+fn hgl_core_run_output_step_and_selection() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, ParserKind};
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    let step = step_of(&r, "core-run-output");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.cargo_group.as_deref(), Some("core-run-output"));
+    assert_eq!(step.memcap_gb, Some(20));
+    assert_eq!(step.time.as_deref(), Some("30m"));
+    assert_eq!(step.parser, ParserKind::Lines);
+    assert_eq!(
+        step.needs(),
+        vec![
+            Need::Tool("python3".into()),
+            Need::Step("compiler".into()),
+            Need::Sdk("hgraph-deps".into()),
+            Need::Tool("g++-15".into()),
+        ]
+    );
+    assert_eq!(step.env, step_of(&r, "core-conformance-cpp").env);
+
+    let run = step.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("env_file=\"$HGL_AI_BUILD_DIR/hgl-core-compiler.env\"")
+            && run.contains("export HGL_HGRAPH_SDK=\"$sdk\"")
+            && run.contains("python3 -B scripts/test_check_run_output.py")
+            && run.contains(
+                "python3 -B scripts/check_run_output.py --hgl \"$hgl\" --keep \"$HGL_AI_BUILD_DIR/core-run-output\""
+            ),
+        "{run}"
+    );
+
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/core_conformance/run_output.json"]
+        ),
+        ["conformance-map", "compiler", "core-run-output"]
+    );
+    for path in [
+        "scripts/check_run_output.py",
+        "scripts/test_check_run_output.py",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["compiler", "core-run-output"],
+            "{path}"
+        );
+        assert!(
+            selected(&r, Platform::Macos, &[path]).is_empty(),
+            "{path} does not select macOS compiler"
+        );
+    }
+    assert!(
+        selected(
+            &r,
+            Platform::Macos,
+            &["tests/core_conformance/run_output.json"]
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["native/core/print.cpp"]),
+        [
+            "compiler",
+            "conformance-cpp",
+            "core-conformance-cpp",
+            "core-run-output",
+        ]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]),
+        ["conformance-map"]
+    );
+}
+
+/// hgl-ai#1771: hgl_std runs `hgl test hgl tests --target hgraph` on Linux with
+/// Core's compiler pin and Core's compiler step (so one cached release build
+/// serves both recipes), and takes the SDK and deps from the builder's sdk
+/// table.
+#[test]
+fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let dir = std::path::Path::new(".").join("tests/fixtures/recipes");
+    let load = |f: &str| Recipe::parse(&std::fs::read_to_string(dir.join(f)).unwrap()).unwrap();
+    let (core, std) = (load("hgl_core.toml"), load("hgl_std.toml"));
+    assert_eq!(std.repo, "hgl_std");
+
+    let pins = |r: &Recipe| {
+        r.git_dependencies
+            .iter()
+            .map(|d| (d.name.clone(), d.repo.clone(), d.rev.clone(), d.cargo))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pins(&std), pins(&core), "one compiler pin for Core and std");
+
+    // The same script, so the cache directory, lock and layout are Core's: a
+    // build by either recipe satisfies the other.
+    let (core_compiler, std_compiler) = (step_of(&core, "compiler"), step_of(&std, "compiler"));
+    assert_eq!(
+        std_compiler.run_for(Platform::Linux),
+        core_compiler.run_for(Platform::Linux),
+        "hgl_std's compiler step is hgl_core's"
+    );
+    assert_eq!(std_compiler.needs, core_compiler.needs);
+    assert_eq!(std_compiler.env, core_compiler.env);
+    assert_eq!(std_compiler.cargo_group, core_compiler.cargo_group);
+    assert_eq!(std_compiler.memcap_gb, core_compiler.memcap_gb);
+    assert_eq!(std_compiler.time, core_compiler.time);
+    assert_eq!(std_compiler.parser, core_compiler.parser);
+    assert_eq!(std_compiler.platforms, Some(vec![Platform::Linux]));
+
+    let names = |r: &Recipe, p| {
+        r.plan(p, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&std, Platform::Linux), ["compiler", "tests-cpp"]);
+    assert!(names(&std, Platform::Macos).is_empty());
+    assert!(names(&std, Platform::Windows).is_empty());
+
+    let tests = step_of(&std, "tests-cpp");
+    let run = tests.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("\"$hgl\" test hgl tests --target hgraph\n")
+            && run.contains("sed -n 's/^HGL_HGRAPH_SDK=//p'")
+            && run.contains("export HGL_HGRAPH_SDK=\"$sdk\""),
+        "{run}"
+    );
+    assert_eq!(
+        tests.env.get("HGL_HGRAPH_DEPS").map(String::as_str),
+        Some("$HGL_SDK_HGRAPH_DEPS")
+    );
+    assert!(tests.needs().contains(&Need::Step("compiler".into())));
+    assert!(tests.needs().contains(&Need::Sdk("hgraph-deps".into())));
+    assert_eq!(tests.parser, hgl_ai_builder::recipe::ParserKind::HglTest);
+
+    assert!(selected(&std, Platform::Linux, &["README.md"]).is_empty());
+    assert!(selected(&std, Platform::Linux, &["spec/modules.md"]).is_empty());
+    // hgl-ai#1742: a path no step and no inert pattern names runs every step.
+    assert_eq!(
+        selected(&std, Platform::Linux, &["native/std/stream.cpp"]),
+        ["compiler", "tests-cpp"]
+    );
+    assert_eq!(
+        selected(&std, Platform::Linux, &["tests/stream.hgl"]),
+        ["compiler", "tests-cpp"]
+    );
+    assert_eq!(
+        selected(&std, Platform::Linux, &["hgl/std/collection.hgl"]),
+        ["compiler", "tests-cpp"]
+    );
+}
+
+/// hgl-ai#1289: hgl_core runs the conformance-map regression suite and map check
+/// on Linux without a file guard or compiler prerequisite, selects on Core/pinned
+/// spec, both conformance trees, both checker scripts, .gitmodules, and the recipe,
+/// and keeps real-time test execution opt-in.
+#[test]
+fn hgl_core_conformance_map_step_and_selection() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::{Need, ParserKind};
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    // hgl-ai#1750: the generated map and the step that checks it.
+    assert_eq!(r.generated.len(), 1);
+    assert_eq!(r.generated[0].step, "conformance-map");
+    assert_eq!(r.generated[0].paths, ["tests/conformance/rule-map.json"]);
+
+    let step = step_of(&r, "conformance-map");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.memcap_gb, Some(2));
+    assert_eq!(step.parser, ParserKind::Lines);
+    assert_eq!(
+        step.needs(),
+        vec![Need::Tool("python3".into()), Need::Tool("git".into())]
+    );
+
+    let run = step.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("python3 -B scripts/test_check_conformance.py")
+            && run.contains("python3 -B scripts/check_conformance.py --check"),
+        "{run}"
+    );
+    assert!(
+        !run.contains("-f scripts/check_conformance.py"),
+        "conformance-map must not guard against a missing script: {run}"
+    );
+    assert!(
+        !run.contains("--target") && !run.contains("integration_test"),
+        "conformance-map must not execute real-time or compiler suites: {run}"
+    );
+
+    assert_eq!(
+        selected(&r, Platform::Linux, &["spec/pinned-spec"]),
+        ["rule-heads", "conformance-map"]
+    );
+    for path in [
+        ".gitmodules",
+        "scripts/check_conformance.py",
+        "scripts/test_check_conformance.py",
+        "tests/conformance/rule-map.json",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["conformance-map"],
+            "{path} selects only conformance-map"
+        );
+    }
+    assert_eq!(
+        selected(&r, Platform::Linux, &["recipes/hgl_core.toml"]),
+        [
+            "conformance-map",
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+            "core-run-output",
+        ]
+    );
+    assert!(selected(&r, Platform::Linux, &["explanations/overview.md"]).is_empty());
+}
+
+/// hgl-ai#1291: relocated language and ordinary runtime cases select their execution
+/// steps recursively, including multi-module providers. Rejected programs can retain
+/// executable cases, so rejected providers select both suites. Real-time remains opt-in.
+#[test]
+fn hgl_core_conformance_execution_selection() {
+    use hgl_ai_builder::build::Platform;
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    for (path, expected) in [
+        (
+            "tests/conformance/language/accepted/case.hgl",
+            &["conformance-map", "compiler", "conformance-cpp"][..],
+        ),
+        (
+            "tests/conformance/language/accepted/programs/mixed/provider.hgl",
+            &["conformance-map", "compiler", "conformance-cpp"][..],
+        ),
+        (
+            "tests/conformance/language/rejected/case.hgl",
+            &[
+                "conformance-map",
+                "compiler",
+                "conformance-rejections",
+                "conformance-cpp",
+            ][..],
+        ),
+        (
+            "tests/conformance/language/rejected/programs/mixed/provider.hgl",
+            &[
+                "conformance-map",
+                "compiler",
+                "conformance-rejections",
+                "conformance-cpp",
+            ][..],
+        ),
+        (
+            "tests/conformance/runtime/case.hgl",
+            &["conformance-map", "compiler", "conformance-cpp"][..],
+        ),
+    ] {
+        assert_eq!(selected(&r, Platform::Linux, &[path]), expected, "{path}");
+    }
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/runtime/realtime/case.hgl"]
+        ),
+        ["conformance-map", "compiler"],
+        "real-time execution remains opt-in"
+    );
+}
+
+#[test]
+fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
+    use hgl_ai_builder::build::{Platform, Trigger};
+    let recipe = Recipe::parse(include_str!("fixtures/recipes/hgl-ai.toml")).unwrap();
+    let group = |name| {
+        step_of(&recipe, name)
+            .cargo_group
+            .as_deref()
+            .unwrap_or("default")
+    };
+    // Reuse the workspace step's Git comparison for both fixture filters.
+    let workspace = step_of(&recipe, "test");
+    for name in ["git-fixtures-integration", "process-fixtures-integration"] {
+        let fixture = step_of(&recipe, name);
+        assert_eq!(fixture.paths, workspace.paths, "{name}");
+        assert_eq!(
+            fixture.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+            Some("changed-paths")
+        );
+    }
+    for platform in [Platform::Linux, Platform::Macos] {
+        // Every build_cli case can observe the enclosing checkout via CARGO_TARGET_TMPDIR.
+        for (name, targets) in [
+            ("build_cli", "--test build_cli"),
+            (
+                "hgl-ai-cli-integration",
+                "--test bridge_cli --test build_cli --test bus_cli",
+            ),
+        ] {
+            let run = step_of(&recipe, name).run_for(platform).unwrap();
+            assert_eq!(
+                run.split_once("cargo test ").unwrap().1.trim(),
+                format!("-p hgl-ai --locked --features integration-tests {targets}"),
+                "keep {name} unfiltered on {platform:?}"
+            );
+        }
+        let live = step_of(&recipe, "gh-live-integration");
+        let gate = step_of(&recipe, "gh-gate-integration");
+        assert_eq!(live.paths, gate.paths);
+        for filter in gate
+            .run_for(platform)
+            .unwrap()
+            .split_whitespace()
+            .filter(|f| f.starts_with("live_tests::"))
+        {
+            assert!(
+                live.run_for(platform)
+                    .unwrap()
+                    .contains(&format!("--skip {filter} ")),
+                "repeated live case {filter}"
+            );
+        }
+        assert_ne!(group("test-schedule"), group("test"));
+        assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
+        assert_eq!(group("release-profile-override-integration"), "checks");
+        let plan = recipe.plan(platform, None).unwrap();
+        let pr = Trigger::PullRequest {
+            base: None,
+            full: true,
+        };
+        for (trigger, expected) in [
+            (pr, false),
+            (Trigger::Full, false),
+            (Trigger::Nightly, true),
+            (Trigger::ReleaseTag, true),
+        ] {
+            assert_eq!(
+                plan.iter()
+                    .any(|s| s.name == "test-schedule" && s.trigger_skip(&trigger).is_none()),
+                expected,
+                "test-schedule on {platform} for {trigger:?}"
+            );
+        }
+        assert!(
+            plan.iter()
+                .take_while(|s| s.parallel_safe)
+                .any(|s| s.name == "test-schedule")
+        );
+        assert!(
+            step_of(&recipe, "test-schedule")
+                .run_for(platform)
+                .unwrap()
+                .contains("hgl-ai-ci -- test-schedule")
+        );
+        for step in plan {
+            let run = step.run_for(platform).unwrap();
+            if run.contains("-p hgl-ai-ci")
+                && !run.contains("-- image context")
+                && !matches!(step.name.as_str(), "test" | "test-schedule")
+            {
+                assert_eq!(group(&step.name), "checks", "{}", step.name);
+            }
+            if run.contains("CARGO_TARGET_DIR=") || run.contains("CARGO_BUILD_BUILD_DIR=") {
+                assert_eq!(step.name, "build_cli");
+            }
+            if run.contains("-p hgl-ai-gh ") {
+                assert_eq!(group(&step.name), "default");
+            }
+        }
+        for (name, target, expected) in [
+            ("build_cli", "--test build_cli", "checkout-target"),
+            ("hgl-ai-cli-integration", "--test build_cli", "default"),
+            ("install-lock-integration", "--test install_lock", "default"),
+            (
+                "closed-stdout-integration",
+                "--test closed_stdout",
+                "default",
+            ),
+            (
+                "gh-gate-integration",
+                "gate::owner_questions::tests",
+                "default",
+            ),
+        ] {
+            let run = step_of(&recipe, name).run_for(platform).unwrap();
+            assert_eq!(group(name), expected);
+            assert!(
+                run.contains("--features integration-tests") && run.contains(target),
+                "{name}"
+            );
+            assert_eq!(
+                run.contains("CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target"),
+                name == "build_cli"
+            );
+        }
+    }
+}
+
+/// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
+/// for its changed paths, so a change to it alone never skips the suite; the runner then
+/// widens to the full suite. Lint and format follow the toolchain too.
+fn check_shared_rust_inputs() {
+    use hgl_ai_builder::build::Platform;
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl-ai.toml");
+    let mut r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    // Limit the Git comparison to the steps under test.
+    let steps = ["test", "clippy", "fmt"];
+    r.steps.retain(|s| steps.contains(&s.name.as_str()));
+    let test = r.steps.iter().find(|s| s.name == "test").unwrap();
+    assert_eq!(
+        test.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+        Some("changed-paths")
+    );
+    for shared in [
+        "rust-toolchain.toml",
+        "rust-toolchain",
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/bus/Cargo.toml",
+        ".cargo/config.toml",
+        "crates/config/build.rs",
+        "crates/build/tests/recipes.rs",
+        "recipes/hgl-ai.toml",
+    ] {
+        for platform in [Platform::Linux, Platform::Macos] {
+            let picked = selected(&r, platform, &[shared]);
+            for step in steps {
+                assert!(
+                    picked.iter().any(|s| s == step),
+                    "{shared} on {platform}: {step} not in {picked:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "integration"))]
+#[test]
+fn shared_rust_inputs_select_the_test_step_scripted() {
+    check_shared_rust_inputs();
+}
+
+// Only the feature-enabled version of selected() checks each decision with Git.
+#[cfg(feature = "integration")]
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+    check_shared_rust_inputs();
+}
+
+#[cfg(feature = "integration")]
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step_with_git_exclusions() {
+    use hgl_ai_builder::build::Platform;
+    let mut r = Recipe::parse(include_str!("fixtures/recipes/hgl-ai.toml")).unwrap();
+    r.steps.retain(|s| s.name == "test");
+    // The planner excludes both a named input and an inert path from the
+    // unnamed-file fallback. Only the input matches the step itself.
+    r.inert = Some(vec!["docs/guide.md".into()]);
+    assert_eq!(selected(&r, Platform::Linux, &["Cargo.lock"]), ["test"]);
+    assert!(selected(&r, Platform::Linux, &["docs/guide.md"]).is_empty());
+    assert_eq!(selected(&r, Platform::Linux, &["unknown"]), ["test"]);
+}
+
+/// hgl-ai#2382: a v3 change runs the two v3 steps and, of v2's, only the two that run
+/// for every change; a v2 change runs neither v3 step; and only a pull request runs
+/// them, so a build of main, a nightly and a release run no v3.
+#[test]
+fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
+    use hgl_ai_builder::build::{Platform, Trigger};
+    let r = Recipe::parse(include_str!("fixtures/recipes/hgl-ai.toml")).unwrap();
+    let always = ["deployment-literals", "structure"];
+    for (changed, linux, macos) in [
+        ("units/tree/src/lib.rs", &["v3", "v3-hub"][..], &["v3"][..]),
+        ("units/rules/Cargo.lock", &["v3", "v3-hub"], &["v3"]),
+        ("kit/src/lib.rs", &["v3", "v3-hub"], &["v3"]),
+        ("contracts/common/envelope.v1.schema.json", &["v3"], &["v3"]),
+        ("units/README.md", &["v3", "v3-hub"], &["v3"]),
+    ] {
+        for (platform, v3) in [(Platform::Linux, linux), (Platform::Macos, macos)] {
+            let mut wanted: Vec<_> = always.iter().chain(v3).map(|s| s.to_string()).collect();
+            wanted.sort();
+            let mut picked = selected(&r, platform, &[changed]);
+            picked.sort();
+            assert_eq!(picked, wanted, "{changed} on {platform}");
+        }
+    }
+    for changed in [
+        "crates/bus/src/lib.rs",
+        "Cargo.lock",
+        "ci/fixtures.sh",
+        "docs/build.md",
+    ] {
+        let picked = selected(&r, Platform::Linux, &[changed]);
+        assert!(
+            !picked.iter().any(|s| s.starts_with("v3")),
+            "{changed}: {picked:?}"
+        );
+    }
+    for name in ["v3", "v3-hub"] {
+        let step = step_of(&r, name);
+        let pr = Trigger::PullRequest {
+            base: None,
+            full: true,
+        };
+        assert!(step.trigger_skip(&pr).is_none(), "{name}");
+        for trigger in [Trigger::Full, Trigger::Nightly, Trigger::ReleaseTag] {
+            assert!(
+                step.trigger_skip(&trigger).is_some(),
+                "{name} on {trigger:?}"
+            );
+        }
+        let run = step.run_for(Platform::Linux).unwrap();
+        assert!(
+            run.contains("skipped: no v3 gate script in this checkout"),
+            "{run}"
+        );
+        assert_eq!(run.contains("sh ci/v3-gate.sh --hub"), name == "v3-hub");
+    }
+    assert_eq!(
+        step_of(&r, "v3-hub").platforms.as_deref(),
+        Some(&[Platform::Linux][..])
+    );
+}
+
+/// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
+/// step of its recipe declares or runs Python or Perl.
+#[test]
+fn hgl_ai_recipe_needs_neither_python_nor_perl() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl-ai.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    for platform in [Platform::Linux, Platform::Macos] {
+        for step in r.plan(platform, None).unwrap() {
+            let interpreter = |word: &str| word.starts_with("python") || word == "perl";
+            assert!(
+                !step
+                    .needs()
+                    .iter()
+                    .any(|n| matches!(n, Need::Tool(t) if interpreter(t))),
+                "{}: {:?}",
+                step.name,
+                step.needs()
+            );
+            let run = step.run_for(platform).unwrap();
+            // Words as commands are named; `Python-era` in a message is another word.
+            let words = run.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+            assert!(!words.into_iter().any(interpreter), "{}: {run}", step.name);
+        }
+    }
+}
+/// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on native lanes.
+/// The compiler workspace test keeps the default group. A step that names
+/// another's build-directory path needs its producer. Each Core check builds
+/// its own hgl so it can start independently (#2191).
+#[test]
+fn hgl_compiler_and_core_steps_can_overlap() {
+    use hgl_ai_builder::build::Platform;
+    use hgl_ai_builder::recipe::Need;
+    let compiler_groups = [
+        ("fmt", Some("lint")),
+        ("clippy", Some("lint")),
+        ("test", None),
+        ("test-full", None),
+        ("runtime-plain", Some("cpp-plain")),
+        ("runtime-plain-test", Some("cpp-plain")),
+        ("runtime-sanitize", Some("cpp-sanitize")),
+        ("runtime-sanitize-test", Some("cpp-sanitize")),
+        ("sdk-plain", Some("sdk")),
+        ("sdk-full", Some("sdk")),
+        ("sdk-sanitize", Some("sdk-sanitize")),
+        ("sdk-sanitize-full", Some("sdk-sanitize")),
+        ("build-tool-test", Some("core")),
+        ("core-cases", Some("core")),
+        ("core-doc-examples", Some("core-docs")),
+        ("macos-runtime-plain", Some("cpp-plain")),
+        ("macos-runtime-plain-test", Some("cpp-plain")),
+        ("macos-runtime-sanitize", Some("cpp-sanitize")),
+        ("macos-runtime-sanitize-test", Some("cpp-sanitize")),
+        ("macos-sdk-plain", Some("sdk")),
+        ("macos-sdk-full", Some("sdk")),
+        ("macos-core-cases", Some("core")),
+        ("macos-sdk-sanitize", Some("sdk-sanitize")),
+        ("macos-sdk-sanitize-full", Some("sdk-sanitize")),
+        ("macos-core-cases-sanitize", Some("core-sanitize")),
+    ];
+    let core_groups = [
+        "rule-heads",
+        "conformance-map",
+        "compiler",
+        "core-bodies",
+        "conformance-rejections",
+        "core-conformance-rejections",
+        "conformance-cpp",
+        "core-conformance-cpp",
+        "core-run-output",
+    ]
+    .map(|n| (n, Some(n)));
+    for (file, groups) in [
+        ("hgl-compiler.toml", &compiler_groups[..]),
+        ("hgl_core.toml", &core_groups[..]),
+    ] {
+        let p = std::path::Path::new(".")
+            .join("tests/fixtures/recipes")
+            .join(file);
+        let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert_eq!(
+            r.steps
+                .iter()
+                .map(|s| (s.name.as_str(), s.cargo_group.as_deref()))
+                .collect::<Vec<_>>(),
+            groups,
+            "{file}: cargo groups"
+        );
+        let step_needs = |s: &hgl_ai_builder::Step| -> Vec<String> {
+            s.needs()
+                .into_iter()
+                .filter_map(|n| match n {
+                    Need::Step(n) => Some(n),
+                    _ => None,
+                })
+                .collect()
+        };
+        for s in &r.steps {
+            for platform in [Platform::Linux, Platform::Macos] {
+                if let Some(run) = s.run_for(platform)
+                    && let Some((before, _)) = run.split_once("/debug/hgl\"")
+                {
+                    assert!(
+                        before.contains("cargo build --locked") && before.contains("--bin hgl"),
+                        "{file} {} must build its own hgl before running it",
+                        s.name
+                    );
+                }
+            }
+        }
+        let linux = r.plan(Platform::Linux, None).unwrap();
+        let paths = |s: &hgl_ai_builder::Step| {
+            let run = s.run_for(Platform::Linux).unwrap();
+            run.match_indices("$HGL_AI_BUILD_DIR/")
+                .map(|(i, m)| {
+                    run[i + m.len()..]
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                        .next()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for (i, s) in linux.iter().enumerate() {
+            assert!(s.parallel_safe, "{file} {}", s.name);
+            assert!(s.memory_per_job_mib.is_some(), "{file} {}", s.name);
+            if s.name != "conformance-cpp" {
+                assert!(!s.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"));
+            }
+            for path in paths(s) {
+                if let Some(first) = linux[..i].iter().find(|t| paths(t).contains(&path)) {
+                    assert!(
+                        step_needs(s).contains(&first.name),
+                        "{file} {} reads {}'s $HGL_AI_BUILD_DIR/{path} without needing it",
+                        s.name,
+                        first.name
+                    );
+                }
+            }
+        }
+    }
+    let p = std::path::Path::new(".").join("tests/fixtures/recipes/hgl-compiler.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let cache = |name: &str| {
+        step_of(&r, name)
+            .env
+            .get("HGL_NATIVE_CACHE")
+            .or(r.env.get("HGL_NATIVE_CACHE"))
+            .cloned()
+    };
+    assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
+    assert_ne!(cache("core-doc-examples"), cache("core-cases"));
+    let docs = step_of(&r, "core-doc-examples");
+    assert!(docs.needs().contains(&Need::Tool("g++-15".into())));
+    assert!(
+        docs.run_for(Platform::Linux)
+            .unwrap()
+            .contains(r#""${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target"#)
+    );
+    for name in [
+        "core-doc-examples",
+        "macos-core-cases",
+        "macos-sdk-sanitize",
+        "macos-core-cases-sanitize",
+    ] {
+        let step = step_of(&r, name);
+        assert!(
+            !step.needs().iter().any(|n| matches!(n, Need::Step(_))),
+            "{name} must be ready for admission at gate start"
+        );
+    }
+    let mac = r.plan(Platform::Macos, None).unwrap();
+    for s in mac {
+        assert!(s.parallel_safe, "{}", s.name);
+        assert!(s.memory_per_job_mib.is_some(), "{}", s.name);
+        for key in [
+            "CARGO_BUILD_JOBS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "RUST_TEST_THREADS",
+        ] {
+            assert!(!s.env.contains_key(key), "{} pins {key}", s.name);
+        }
+        if s.name == "macos-sdk-sanitize" {
+            let script = s.run_for(Platform::Macos).unwrap();
+            assert!(script.contains("CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))"));
+        }
+    }
+    let caches = [
+        "test",
+        "macos-sdk-plain",
+        "macos-sdk-sanitize",
+        "macos-core-cases",
+        "macos-core-cases-sanitize",
+    ]
+    .map(cache);
+    assert_eq!(
+        caches
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
+}
+
+#[path = "support/pathspec.rs"]
+mod pathspec;

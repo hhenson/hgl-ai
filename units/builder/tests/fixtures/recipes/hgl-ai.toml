@@ -1,0 +1,1392 @@
+# hgl-ai: format, lint, test, as AGENTS.md and the release check run them.
+# Linux and macOS only: the binary does not build on Windows (crates/cap is Unix).
+# Import: hgl-ai build recipe import recipes/hgl-ai.toml
+repo = "hgl-ai"
+env = { CARGO_TERM_COLOR = "never" }
+
+# Independent groups can overlap on pooled Linux builders (docs/build.md).
+# Keep CI checks together, and let Cargo fingerprint each integration invocation
+# in the default group. Hub fixtures and the in-checkout build keep their own roots.
+[[step]]
+name = "test"
+# The live tests use nats-server from PATH and skip without it.
+# Builders also run this imported recipe against checkouts predating the runner.
+run = """
+# Match the hosted Linux job, including the cap and nested turn OOM cases.
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  cargo test --workspace --locked --message-format=json
+else
+  cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+# An iteration build gives the runner its changed paths; it runs the harnesses of the
+# changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+cargo_group = "workspace"
+parallel_safe = true
+memcap_gb = 40
+time = "40m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "test-schedule"
+on = ["nightly", "release"]
+# Start with the independent groups and warm the default group for the
+# fixture and release-profile commands. Skip only on a verified older base.
+run = """
+module=crates/ci/src/workspace/inventory/schedule.rs
+if [ -f "$module" ] && grep -Fq 'test-schedule' recipes/hgl-ai.toml; then
+  cargo run --locked -p hgl-ai-ci -- test-schedule
+else
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE") || exit 1
+  else
+    base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main) || exit 1
+  fi
+  prior=$(git show "$base:recipes/hgl-ai.toml") || exit 1
+  entry=$(git ls-tree "$base" -- "$module") || exit 1
+  if [ ! -f "$module" ] && [ -s recipes/hgl-ai.toml ] && ! grep -Fq 'test-schedule' recipes/hgl-ai.toml &&
+     [ -n "$prior" ] && [ -z "$entry" ] && ! printf '%s' "$prior" | grep -Fq 'test-schedule'; then
+    echo 'skipped: no schedule audit here or at the merge base'
+  else
+    echo 'missing test-schedule module or recipe entry' >&2
+    exit 1
+  fi
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
+parallel_safe = true
+memcap_gb = 40
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "clippy"
+run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", "release.toml", "containers/versions.toml", ".github/workflows/release.yml"]
+cargo_group = "clippy"
+parallel_safe = true
+memcap_gb = 16
+time = "30m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "web"
+# The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
+# web/dist must be what the sources build to (the binary embeds it).
+run = '''
+if [ ! -d crates/console/web ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']web["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no crates/console/web'
+else
+  set -eu
+  src=$(cd crates/console/web && pwd -P)
+  stage=$(mktemp -d "${TMPDIR:?}/web.XXXXXXXX")
+  (cd "$src" && tar --exclude=./node_modules --exclude=./dist -cf "$stage/inputs.tar" .)
+  mkdir "$stage/src"
+  cd "$stage/src"
+  tar -xf "$stage/inputs.tar"
+  npm ci --no-audit --no-fund
+  npm run typecheck
+  if [ -n "${RUST_TEST_THREADS:-}" ]; then
+    npm test -- --maxWorkers="$RUST_TEST_THREADS"
+  else
+    npm test
+  fi
+  npm run build
+  diff -qr "$src/dist" dist
+fi
+'''
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh"]
+cargo_group = "web"
+parallel_safe = true
+memcap_gb = 4
+# Node and WASM reserve far more address space than they use.
+address_limit = false
+time = "15m"
+parser = "lines"
+needs = ["tool:node", "tool:npm"]
+
+[[step]]
+name = "fmt"
+run = "cargo fmt --all --check"
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh"]
+cargo_group = "fmt"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+# `Diff in <file>:<line>:` per unformatted hunk.
+patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
+
+[[step]]
+name = "deployment-literals"
+# Imported recipes run on Python-era checkouts too. The CI package name
+# in their own recipe distinguishes a missing manifest from that older layout.
+run = """
+# Review-run evidence for the execution backend and effective inner build limit.
+if [ -r /proc/self/cgroup ]; then
+  cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+  parent=${cg%/*}
+  printf 'step parent=%s memory.max=%s cargo_jobs=%s\\n' "$parent" "$(cat "/sys/fs/cgroup$parent/memory.max")" "$CARGO_BUILD_JOBS"
+fi
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust deployment-literal guard in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test deployment &&
+  cargo run --locked -p hgl-ai-ci -- deployment-literals
+fi
+"""
+platforms = ["linux", "macos"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "structure"
+# The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
+# baseline at the merge base with HGL_AI_STRUCTURE_BASE if set (only that ref), else
+# origin/main, then main; the checkout must hold it. Skip the Rust check when both
+# the checkout and merge base predate the CI crate.
+run = """
+if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+else
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+fi
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml &&
+  [ -n "$base" ] && ! git cat-file -e "$base:crates/ci/Cargo.toml" 2>/dev/null; then
+  echo 'skipped: no Rust structure check in this checkout or at its merge base'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test structure &&
+  cargo run --locked -p hgl-ai-ci -- structure
+fi
+"""
+platforms = ["linux", "macos"]
+# Check every change because script paths and farm inputs can occur anywhere.
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+# The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
+# packages beside the workspace, and no v2 step builds them. Pull requests only, so a
+# build of main, a nightly and a release run no v3. Skip only on proof that the checkout,
+# its own recipe and its merge base all predate the script: deleting the script, or a
+# read that fails, fails the step.
+[[step]]
+name = "v3"
+# The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
+on = ["pull-request"]
+run = """
+if [ -f ci/v3-gate.sh ]; then
+  sh ci/v3-gate.sh
+else
+  # The gate's base, with no fallback to main: an origin/main that cannot be read
+  # fails the step.
+  ref=${HGL_AI_STRUCTURE_BASE:-refs/remotes/origin/main}
+  base=$(git merge-base HEAD "$ref" 2>/dev/null) || base=
+  named=2
+  [ ! -f recipes/hgl-ai.toml ] || { grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml; named=$?; }
+  at_base=unread
+  [ -z "$base" ] || at_base=$(git ls-tree --name-only "$base" -- ci/v3-gate.sh) || at_base=unread
+  if [ "$named" = 1 ] && [ -z "$at_base" ]; then
+    echo 'skipped: no v3 gate script in this checkout, its recipe or its base'
+  else
+    echo 'v3: FAIL no ci/v3-gate.sh here, and its recipe or base has it or could not be read' >&2
+    exit 1
+  fi
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3"
+parallel_safe = true
+memcap_gb = 16
+time = "60m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "v3-hub"
+# The units of ci/v3-hub-units.txt, which run on the hub host only.
+on = ["pull-request"]
+run = """
+if [ -f ci/v3-gate.sh ]; then
+  sh ci/v3-gate.sh --hub
+else
+  # The gate's base, with no fallback to main: an origin/main that cannot be read
+  # fails the step.
+  ref=${HGL_AI_STRUCTURE_BASE:-refs/remotes/origin/main}
+  base=$(git merge-base HEAD "$ref" 2>/dev/null) || base=
+  named=2
+  [ ! -f recipes/hgl-ai.toml ] || { grep -Fq 'ci/v3-gate.sh' recipes/hgl-ai.toml; named=$?; }
+  at_base=unread
+  [ -z "$base" ] || at_base=$(git ls-tree --name-only "$base" -- ci/v3-gate.sh) || at_base=unread
+  if [ "$named" = 1 ] && [ -z "$at_base" ]; then
+    echo 'skipped: no v3 gate script in this checkout, its recipe or its base'
+  else
+    echo 'v3: FAIL no ci/v3-gate.sh here, and its recipe or base has it or could not be read' >&2
+    exit 1
+  fi
+fi
+"""
+platforms = ["linux"]
+paths = ["kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3"
+parallel_safe = true
+memcap_gb = 16
+time = "60m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
+
+[[step]]
+name = "test-time"
+# The test-time ratchet (design/4-non-functional.md Tests 1, hgl-ai#1072): no unit-tier
+# test sleeps, reads the wall clock or starts a real process beyond the counted baseline.
+run = """
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust test-time ratchet in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test test_time &&
+  cargo run --locked -p hgl-ai-ci -- test-time
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "recipes/**", "Cargo.*", ".cargo/**"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "test-sleeps"
+# The test sleep ratchet (hgl-ai#1941): no sleep, polling loop or time-out in test code
+# beyond the counted baseline, and no baseline count above the merge base without a new
+# `exception:` reason. The base is chosen as for `structure`.
+run = """
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust test-sleep ratchet in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test test_sleeps &&
+  cargo run --locked -p hgl-ai-ci -- test-sleeps
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "recipes/**", "Cargo.*", ".cargo/**"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "timer-loops"
+# The production timer-loop and timer-unit ratchet (design/components/scheduler.md, hgl-ai#1396):
+# no production job loop or timer-unit generator outside the Q3-option-a allowlist beyond the
+# counted baseline.
+run = """
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust timer-loop ratchet in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test timer_loops &&
+  cargo run --locked -p hgl-ai-ci -- timer-loops
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "recipes/**", "packaging/**", "Cargo.*", ".cargo/**"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "role-image-context"
+# Build from the files admitted by containers/context.ignore, matching Containerfile.toolchain's
+# COPY of that context. This catches compile-time embedded files missing from every role image.
+# The image test target also covers apt-install.sh, the artifact lock commands and these steps.
+# Imported recipes run on Python-era checkouts too; their own recipe names no Rust image tooling.
+run = """
+if [ ! -f crates/ci/src/image/mod.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci -- image' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust role image tooling in this checkout'
+else
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test image &&
+  cargo run --locked -p hgl-ai-ci -- image context
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "recipes/*.toml"]
+cargo_group = "role-image"
+parallel_safe = true
+memcap_gb = 16
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "role-image-sources"
+# Classify the pinned base image's deb822 sources before any apt operation.
+run = """
+if [ ! -f crates/ci/src/image/mod.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci -- image' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust role image tooling in this checkout'
+else
+  cargo run --locked -p hgl-ai-ci -- image build check-base-sources
+fi
+"""
+platforms = ["linux"]
+paths = ["containers/**", "examples/artifact-sources.toml", "crates/ci/src/image/**", "crates/ci/Cargo.toml", "recipes/hgl-ai.toml"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "5m"
+parser = "lines"
+needs = ["tool:cargo", "tool:podman"]
+
+[[step]]
+name = "test-workspace"
+# The parallel workspace test runner: unit tests, binary stability, and coloured Cargo output (#1335, #1353).
+run = """
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust workspace test runner regression in this checkout'
+else
+  CARGO_TERM_COLOR=always cargo test --locked -p hgl-ai-ci --features integration-tests --test workspace
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["ci/fixtures.sh", "crates/ci/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "git-fixtures-integration"
+# The subordinate UID cases need native rootless Podman and live_scratch needs
+# an owner-provisioned repository. The other skips have dedicated steps.
+run = """
+if [ ! -f ci/fixtures.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/fixtures.sh' recipes/hgl-ai.toml; then
+  fixture() { "$@"; }
+else
+  . ./ci/fixtures.sh || exit 1
+fi
+fixture cargo test --locked -p hgl-ai-tree --features integration-tests --lib -- tests:: \
+  --skip clean:: --skip layout:: --skip remove:: --skip slug:: --skip stale:: --skip scripted:: \
+  --skip failed_lock_probe --skip a_staged_copy_keeps --skip added_lines_are_numbered \
+  --skip removal_uses_rootless_podman --skip deep_rename_retries \
+  --skip a_stale_index_lock_does_not_stop_the_removal --skip a_turn_end_registers_only_the_tasks_clean_pushed_branch --skip detached_recovery &&
+fixture cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
+  note_send::tests::a_task_turn_stamps note_send::tests::an_event_publish_failure \
+  note_send::tests::confirmed_ready_requires_positive_pr_binding note_send::tests::ready_refuses &&
+fixture cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
+  batch::draft_title_tests::a_forgejo_rebuild batch::tests::batch_open_names_each \
+  batch::tests::batch_small_count_follows batch::tests::batch_counts_deleted_lines \
+  sequence::dispatch::tests::publication_judges gate::tests::github_lagging_base \
+  gate::carry::tests:: train::history::tests:: batch::git::tests:: \
+  batch::tests::batch_orders_two_parent batch::tests::batch_rejects_stacked \
+  coord::tests::dry_run_once coord::tests::a_failed_backlog_round_fails_once \
+  no_gh::no_repository_on_github_means_no_gh_process precheck::tests::merge_shape_ \
+  forge::tests::real_cli_launches forge::tests::forgejo_land:: \
+  exec::controller_merge::tests::only_exact_head --skip gate::carry::tests::land_check_ \
+  --skip a_forge_git_read_carries --skip classifies_push_failures --skip conflict_paths_escape \
+  --skip a_change_lands_through_forgejo --skip a_second_host_failure_alerts \
+  --skip a_thread_its_record_resolved --skip an_owner_thread_without_a_record \
+  --skip the_landing_adapter_keeps --skip the_second_host_alert_is_one &&
+fixture cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib -- \
+  forge::forgejo::land::tests:: \
+  forge::forgejo::numstat::tests::attribute_lines_agree forge::forgejo::numstat::tests::given_counts_equal \
+  exec::controller_merge::tests::controller_diagnostics exec::conditional::tests::rounds_over_ \
+  exec::conditional::tests::failures_are_classified &&
+fixture cargo test --locked -p hgl-ai-release --features integration-tests,test-util --lib -- \
+  release_back::tests:: bump::publish::tests::the_release_host_check \
+  --skip supersession_requires_both --skip resume_publication_ \
+  --skip api_profile_without --skip clone_url_override --skip expired_claim_fork_push \
+  --skip fence_before_transfer --skip fenced_inflight_record --skip forgejo_and_github_pagination \
+  --skip forgejo_fallback_after --skip fork_bound_lease --skip fork_identity_preserves \
+  --skip link_header_commas --skip live_nats_bus --skip live_release_lease --skip multiple_link_headers \
+  --skip per_repo_profile --skip release_git_and_public --skip release_back::tests::public:: \
+  --skip virtual_lease_clock --skip release_back::tests::live_scratch:: --skip release_back::tests::promote::live_
+"""
+platforms = ["linux", "macos"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+parallel_safe = true
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "process-fixtures-integration"
+run = """
+if [ ! -f ci/fixtures.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/fixtures.sh' recipes/hgl-ai.toml; then
+  fixture() { "$@"; }
+else
+  . ./ci/fixtures.sh || exit 1
+fi
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+fixture cargo test --locked -p hgl-ai-cap --features integration-tests --test cap -- \
+  --skip time_limit_terms_then_kills --skip stopper_ends_the_tree \
+  --skip the_process_group_reaches_an_orphan --skip a_forwarded_signal_before_start_is_not_rerun &&
+fixture cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --lib -- holder::tests::dead_holders note_send::tests::assignment_finishes &&
+fixture cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
+fixture cargo test --locked -p hgl-ai-build --features integration-tests --test remove &&
+fixture cargo test --locked -p hgl-ai-build --features integration-tests --lib --test recipes --test local -- \
+  driver::admission::tests::stalled_usage_ledger_does_not_block_supervising_a_running_step \
+  orphan::tests::a_concurrent_run_update_wins orphan::tests::tree_cleanup_ \
+  exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
+  exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop \
+  exec::local::ccache::store::tests::private_fetch_ignores_side_parents \
+  hgl_ai_shared_rust_inputs_select_the_test_step jetbrains_plugin_checks_the_jdk_banner \
+  unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
+  a_local_origin a_step_reads_the_sources concurrent_checkouts_share \
+  every_configured_sdk local_merge_uses_builder &&
+fixture cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
+  doctor::lander::hub::tests::handoff_distinguishes_two_initialized_hubs_and_the_reader_role \
+  doctor::lander::tests::mirror_cannot_borrow_a_global_ssh_command \
+  doctor::lander::tests::mirror_only_change_fails_the_running_lander_check_even_with_identical_main \
+  system::tests::a_planted_symlink system::tests::a_separate_client_user \
+  system::tests::the_printed_token_step system::tests::the_secret_writer \
+  sys::tests::exec_ sys::tests::native_deadline_ hub::probe:: \
+  host::deploy::tests::git_refuses_a_redirect service::standby::only_the_configured_uid \
+  doctor::macos::tests::checks_running_uids forge::reconcile::tests::push_create_only_branch &&
+fixture cargo test --locked -p hgl-ai --features integration-tests --bin hgl-ai -- \
+  cmd::bridge::tests::a_failed_gh cmd::bridge::tests::a_gh_that_hangs cmd::bridge::tests::bad_json \
+  cmd::bridge::tests::graphql_closing cmd::bridge::tests::merged_branch cmd::bridge::tests::open_branch \
+  cmd::bridge::tests::reused_branch cmd::bridge::tests::task_branch \
+  cmd::bridge::tests::task_pr_identifies cmd::bridge::tests::task_pr_tells \
+  cmd::bridge::tests::the_blocking_lookup cmd::bridge::tests::the_title_from \
+  cmd::gh::crossing::tests::client_sends_term cmd::gh::crossing::tests::installed_helper_executes \
+  cmd::gh::crossing::tests::stale_recovery_requires cmd::gh::bump::tests::owner_client_binds \
+  cmd::build::tests::step_reaped cmd::build::tests::exit_143_without_parent &&
+fixture cargo test --locked -p hgl-ai --features integration-tests --test non_utf8_args --test server_install_args
+"""
+platforms = ["linux", "macos"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+parallel_safe = true
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "server-install-pty-integration"
+run = "cargo test --locked -p hgl-ai --features integration-tests --test server_install_pty"
+platforms = ["linux"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml"]
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "tree-integration"
+run = "cargo test -p hgl-ai-tree --locked --features integration-tests -- a_stale_index_lock_does_not_stop_the_removal a_turn_end_registers_only_the_tasks_clean_pushed_branch"
+platforms = ["linux", "macos"]
+paths = ["crates/tree/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "detached-recovery-integration"
+run = """
+cargo test --locked -p hgl-ai-tree -p hgl-ai-roles --features integration-tests --lib detached_recovery &&
+cargo test --locked -p hgl-ai --features integration-tests --test bridge_cli tree_set_branch_refuses_until_it_names_the_checked_out_branch -- --exact
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/tree/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/hgl-ai/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "Cargo.*", ".cargo/config.toml", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 32
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "cap-integration"
+# Real child processes: the process table, zombies, and signals bound to one process.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --lib procs::"
+platforms = ["linux", "macos"]
+paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "cap-stopper-integration"
+# Real child processes: a time limit sends TERM then KILL, the stopper ends the
+# tree, the group signal reaches a process that left the parent chain, and a
+# signal forwarded before the scope starts ends the run instead of rerunning it
+# under the fallback.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap -- --test-threads=1 --exact time_limit_terms_then_kills stopper_ends_the_tree the_process_group_reaches_an_orphan a_forwarded_signal_before_start_is_not_rerun"
+platforms = ["linux", "macos"]
+paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "build-signal-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_term_stops_a_local_build_without_a_failure_verdict turn_term_preserves_an_earlier_failure turn_term_preserves_an_earlier_failure_under_contention turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_task_builds_seed_and_reuse_an_isolated_cargo_home local_task_builds_use_the_inherited_config_relative_wrapper repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests local_clippy_matches_cold_after_a_workspace_api_change seat_submits_a_recipe_build_under_its_profile"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "build-jobs-integration"
+# Real nats-server, git and fake-ssh processes: the builder service's job handling and
+# the proxy lane's checkouts, kills, reconnects and shutdown (hgl-ai#940, hgl-ai#305).
+# The foreign-owner case must not trust a host's safe.directory=* system config (#1343).
+# Fails without nats-server. Imported recipes run on older checkouts too: the
+# selection_env target (hgl-ai#1698) is left out only where neither the checkout nor its
+# own recipe has it; a recipe naming it without the fixture fails the step.
+run = """
+system_config=$(mktemp "${TMPDIR:?}/hgl-ai-git-system.XXXXXX")
+trap 'rm -f "$system_config"' EXIT
+printf '[safe]\n\tdirectory = *\n' >"$system_config"
+selection_env='--test selection_env'
+if [ ! -f crates/build/tests/selection_env.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'selection_env' recipes/hgl-ai.toml; then
+  echo 'skipped: no selection_env fixture in this checkout'
+  selection_env=
+fi
+GIT_CONFIG_SYSTEM="$system_config" cargo test -p hgl-ai-build --locked --features integration-tests --test worktree a_builder_of_another_owner_reads_a_snapshot_read_only -- --exact &&
+cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree $selection_env &&
+cargo test -p hgl-ai-build --locked --features integration-tests --lib -- --exact exec::local::hgraph_sdk::cache::tests::concurrent_jobs_install_once &&
+cargo test -p hgl-ai-build --locked --features integration-tests --test local -- --exact builder_only_profile_builds_core_with_a_fresh_compiler_cache builder_provisions_only_the_selected_hgraph_tag
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/build/**", "crates/build-client/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 16
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "two-uid-fixture-integration"
+# The two-UID acceptance's fixture against a scripted podman: its storage goes on every
+# exit path and signal (hgl-ai#1361, hgl-ai#1449). The live container case is `--ignored`.
+run = """
+if [ ! -f crates/build/tests/two_uid_namespace.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'two_uid_namespace' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust two-UID fixture in this checkout'
+else
+  cargo test -p hgl-ai-build --locked --features integration-tests --test two_uid_namespace
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/build/**", "crates/build-client/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "build-takeover-integration"
+# Real processes and, on Linux, the user's systemd: the local executor's recorded
+# children, their containers and a successor's takeover (BUILD-19, BUILD-20, hgl-ai#778).
+# Linux: a step on macOS runs inside the builder-step profile, where a takeover cannot
+# read or signal another process's children. On macOS run it natively, as the builder
+# account outside any profile: `cargo test -p hgl-ai-build --locked --features
+# integration-tests --test takeover`, with the profiled cases (fetch-integration's note).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --test takeover"
+platforms = ["linux"]
+paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/service/**", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "fetch-integration"
+# Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
+# Recipe sources with the host's real tar, bsdtar or GNU tar (hgl-ai#636).
+# macOS: the profiled lane's takeover (exec::toolchain::live::mac, hgl-ai#778) runs its
+# refusal and provisioning checks here; the rest is native (ignored here): as the builder
+# account outside any Seatbelt profile, with rustup's cargo on PATH and a default
+# toolchain (rustup's settings or RUSTUP_TOOLCHAIN), the network, and
+# HGL_AI_TEST_HGL_AI_BIN naming a built hgl-ai (the fetch probe's observer and
+# the session starter):
+# `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
+# -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
+# --include-ignored`.
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman exec::local::ccache::tests::"
+platforms = ["linux", "macos"]
+paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 4
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "hub-health-integration"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib -- hub::live:: host::live:: host::deploy::tests::ceiling:: host::deploy::tests::recovery::a_full_legacy_cas_"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "install-hub-integration"
+# Live nats-server tests for hgl-ai-install (hgl-ai#937, hgl-ai#305): every hub-user
+# case on both layouts, and the rendered confs read back by nats-server. Fails without
+# nats-server.
+run = """
+cargo test -p hgl-ai-install --locked --features integration-tests --test users_live &&
+cargo test -p hgl-ai-install --locked --features integration-tests --lib -- nats::tests::conf_parses_with_nats_server users::tests::authorization_parses_with_nats_server users::tests::accounts_parse_with_nats_server
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "credential-isolation-integration"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test credential_isolation"
+platforms = ["linux"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "packaging/hub-deploy/**", "packaging/hgl-approve-and-merge", "packaging/hgl-builder-step", "packaging/hgl-buildwatch", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:podman", "tool:jq", "tool:flock", "tool:unshare", "tool:setpriv", "tool:prlimit", "tool:setsid", "tool:mount", "tool:getent", "tool:timeout", "tool:sync", "tool:sha256sum", "tool:install", "tool:truncate"]
+
+[[step]]
+name = "install-script-integration"
+# Real controlling terminals, signals and the printed daemon migration under its lock.
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib -- system::tests::the_printed_prompt client::macos::tests::printed_daemons"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "macos-client-handover-fixture"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib client::macos::tests::bridge_install_and_handover_preview_migrate_the_incumbent_and_recover -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "install-lock-integration"
+# The lock a macOS install script runs under, as the binary (hgl-ai#1449).
+run = """
+if [ ! -f crates/hgl-ai/tests/install_lock.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'install_lock' recipes/hgl-ai.toml; then
+  echo 'skipped: no hgl-ai install lock in this checkout'
+else
+  cargo test -p hgl-ai --locked --features integration-tests --test install_lock
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/install/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "release-profile-override-integration"
+# Anyone can select a Cargo feature for a release build, so the fixtures' install-profile
+# override is compiled only into dev-profile builds (hgl-ai#1871): the release half of
+# that test (the `test` step has the dev half). An older checkout has neither.
+run = """
+if [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'release-profile-override-integration' recipes/hgl-ai.toml; then
+  echo 'skipped: no test-profile override in this checkout'
+else
+  cargo test --release --locked -p hgl-ai-config --all-features --lib test_profile
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/config/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "recipes/hgl-ai.toml"]
+cargo_group = "checks"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "closed-stdout-integration"
+# Real pipes with no reader: stdout exits cleanly; other writers get BrokenPipe (hgl-ai#1318).
+run = "cargo test -p hgl-ai --locked --features integration-tests --test closed_stdout"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/main.rs", "crates/hgl-ai/tests/closed_stdout.rs", "crates/hgl-ai/Cargo.toml", "crates/output/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "author-ledger-integration"
+# Live nats-server, both layouts: only the coordinator writes `authors.>` (hgl-ai#736).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test users_live author_ledger_writes_require_the_coord -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "controller-release-authority-integration"
+# Live nats-server, both layouts + shared-token hub: only controller-bridge writes
+# `inbox.release.>` and headless controller bridges enforce an isolated release signer (hgl-ai#764).
+run = """
+cargo test -p hgl-ai-install --locked --features integration-tests --test users_live inbox_release_writes_require_the_controller_bridge -- --exact &&
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli -- headless_controller_bridge_enforces_release_authority_in_both_layouts isolation::
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/install/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "build-handoff-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "gh-gate-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again live_tests::pipeline_live::order_edits_move_waiting_cars_in_status_and_the_published_pipeline live_tests::train_front::a_built_front_lands_before_a_preferred_waiting_car live_tests::train::queued_cars_build_the_entire_prefix_up_to_free_slots live_tests::train::stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt live_tests::train::busy_author_front_handoff_yields_and_returns_to_its_position live_tests::train::merge_worker_preserves_the_live_independent_receipt gate::owner_questions::tests"
+platforms = ["linux", "macos"]
+# The seven live cases run here once. Match all gh-live inputs.
+paths = [
+    "release.toml",
+    "crates/bridge/**",
+    "crates/roles/**",
+    "crates/seats/**",
+    "crates/watchers/**",
+    "crates/build/**", "crates/build-client/**",
+    "crates/bus/**",
+    "crates/cap/**",
+    "crates/config/**",
+    "crates/forge/**",
+    "crates/release/**",
+    "crates/gh/**",
+    "crates/install/**",
+    "crates/owner/**",
+    "crates/proto/**",
+    "crates/seatbelt/**",
+    "crates/test-hub/**",
+    "crates/tree/**",
+    "crates/usage/**",
+    ".cargo/config.toml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/ci/**",
+    "recipes/hgl-ai.toml",
+    ".github/workflows/ci.yml",
+]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "forge-integration"
+# A real forge from the install profile (hgl-ai#825): a bridge host's token cannot move main,
+# the lander's can, a builder's cannot write; doctor fails on a version behind and on a token
+# with a right outside its row. Forgejo ships Linux builds only.
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_live"
+platforms = ["linux"]
+paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 4
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3"]
+
+[[step]]
+name = "forge-transport-integration"
+# Real sockets: the forge client reads a forge that was killed and started again on its address
+# (a kept connection to the old process must not be the first request's road; hgl-ai#825).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib forge::api::live::"
+platforms = ["linux", "macos"]
+paths = ["crates/install/src/forge/api.rs", "crates/install/Cargo.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "forge-backup-integration"
+# FORGE-15 restore drill against a real Forgejo, NATS JetStream hub, SQLite and Git bare mirrors (hgl-ai#826).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_backup_live && cargo test -p hgl-ai --locked --features integration-tests --test forge_restore_gate_live"
+platforms = ["linux"]
+paths = ["crates/install/**", "crates/config/**", "crates/test-hub/**", "crates/hgl-ai/tests/forge_restore_gate_live.rs", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 16
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-server"]
+
+[[step]]
+name = "forge-reads-integration"
+# Profile reads and the protected landing rehearsal on loopback Forgejo and JetStream.
+run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live -- --show-output"
+env = { HGL_AI_REQUIRE_TWO_UID = "1" }
+platforms = ["linux"]
+paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "crates/install/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/proto/**", "examples/forge-landing.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:nats-server", "tool:podman"]
+
+[[step]]
+name = "bridge-integration-linux"
+run = "cargo test --locked -p hgl-ai-seats --features integration-tests --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["linux"]
+paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:lsof"]
+
+[[step]]
+name = "bridge-integration-macos"
+run = "cargo test --locked -p hgl-ai-seats --features integration-tests --lib the_portable_listing_finds_a_group_and_a_lock_holder -- --ignored"
+platforms = ["macos"]
+paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "seatbelt-launch"
+run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests -- fake_launcher_refusal_never_executes_payload sdk_compilation_excludes_step_scratch"
+platforms = ["linux", "macos"]
+paths = ["crates/seatbelt/**", "crates/seats/src/seatbelt.rs", "crates/build/src/exec/local.rs"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "controller-delivery-integration"
+run = "cargo test --locked -p hgl-ai-roles --features integration-tests --lib tests::controller_delivery::"
+platforms = ["linux", "macos"]
+paths = ["skill/controller-runbook.md", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "bridge-kimi-integration"
+run = "cargo test -p hgl-ai-roles --locked --features integration-tests tests::kimi"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "periodic-lookup-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli periodic_lookup_outcomes_as_the_binary -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/owner/**", "crates/hgl-ai/src/cmd/owner.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/proto/src/runbook.rs", "crates/bus/src/feed.rs", "crates/test-hub/**", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "bridge-controller-integration"
+# Delivery needs JetStream and runs only in controller-delivery-integration.
+run = "cargo test -p hgl-ai-roles --locked --features integration-tests tests::controller -- --skip tests::controller_delivery::"
+platforms = ["linux", "macos"]
+paths = ["crates/roles/src/prompt.rs", "crates/roles/src/turn.rs", "crates/seats/src/lib.rs", "crates/roles/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "bridge-provider-integration"
+run = "cargo test -p hgl-ai-roles --locked --features integration-tests tests::provider"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "doctor-provider-integration"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests provider_probe"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "crates/usage/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "gh-routing-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::integration::"
+platforms = ["linux", "macos"]
+paths = ["crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "receipt-cli-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli note_send_requires_proto19_review_receipts -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/cmd/note.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "gh-bot-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli bot_run_uses_the_owners_keyring_login -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/usage/**", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "train-recovery-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli killed_train_is_recovered_on_its_own_installation -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "precheck-worker-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli precheck::precheck_worker_reuses_a_durable_result_after_restart -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/install/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "bridge-work-integration"
+# Live nats-server and a real bridge killed between its commit and its push (hgl-ai#498).
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli work::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/tree/**", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "client-relabel-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli relabel::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/config/**", "crates/tree/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "release-import-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::bump_import && cargo test -p hgl-ai-forge --locked --features integration-tests --lib -- forge::github::git::real_git_push_creates_only_a_missing_tag forge::github::git::real_git_moves_a_branch_only_from_the_expected_commit"
+platforms = ["linux", "macos"]
+paths = ["release.toml", "crates/release/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/github/git.rs", "crates/forge/src/forge/version_only.rs", "crates/gh/src/tests/live/bump*.rs", "crates/gh/src/tier.rs", "crates/forge/src/exec.rs", "crates/forge/src/guard.rs", "crates/bus/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "forge-write-integration"
+# Provider writes, thread resolve and signed ingress against a private Forgejo.
+# Ingress uses private JetStream with the scoped adaptor credential.
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- forge::tests::forgejo_live_write"
+platforms = ["linux"]
+paths = ["crates/forge/src/forge/forgejo.rs", "crates/forge/src/forge/forgejo/**", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/forge/src/forge/private_text.rs", "crates/forge/src/forge/write.rs", "crates/hgl-ai/src/cmd/forge.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/forge/tests/forgejo_live_write/**", "crates/gh/src/thread_resolve.rs", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/install/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:nats-server"]
+
+[[step]]
+name = "release-back-credentials"
+# Two fixture App keys and an accepted Unix socket. GitHub replies are scripted.
+run = "cargo test -p hgl-ai-forge --locked --features integration-tests --lib -- forge::github::app::service::live_tests"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/cmd/gh/release_back*", "crates/forge/src/forge/github/app.rs", "crates/forge/src/forge/github/app/**", "examples/release-back*.toml", "packaging/release-back/**", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:openssl"]
+
+[[step]]
+name = "release-back-integration"
+# Live nats-server, real time: a release alert replayed after the hub's deduplication window
+# is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
+run = "cargo test -p hgl-ai-release --locked --features integration-tests --lib -- release_back::tests::promote::live_"
+platforms = ["linux", "macos"]
+paths = ["crates/release/**", "crates/build-client/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/release_back.rs", "crates/forge/src/forge/github/release_back.rs", "crates/forge/src/forge/forgejo/release_back.rs", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "test-hub-integration"
+# Live nats-server: every fixture case of the shared test hub, including startup
+# diagnostics and a restart onto a taken port (hgl-ai#196). Fails without nats-server.
+run = "cargo test -p hgl-ai-test-hub --locked --features integration-tests --lib"
+platforms = ["linux", "macos"]
+paths = ["crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "bus-integration"
+# Live nats-server: every bus live case, on both account layouts and a shared token
+# (hgl-ai#939, hgl-ai#305). Fails without nats-server.
+run = "cargo test -p hgl-ai-bus --locked --features integration-tests --test live"
+platforms = ["linux", "macos"]
+paths = ["crates/bus/**", "crates/install/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "console-integration"
+# Live nats-server: owner channel, hub WebSocket, service fold and digest,
+# and builder telemetry (hgl-ai#939, hgl-ai#305, hgl-ai#1596).
+run = """
+cargo test -p hgl-ai-console --locked --features integration-tests --test owner_live &&
+cargo test -p hgl-ai-console --locked --features integration-tests --test telemetry &&
+cargo test -p hgl-ai-console --locked --features integration-tests --lib -- service::tests::a_long_thread_does_not_block_the_feed service::tests::a_failed_fold_holds_the_threads_later_events service::tests::an_owner_note_too_large_is_refused_and_never_stops_the_feed service::tests::an_answer_quotes_what_the_record_shortened service::tests::slack_digest_batches_reports_decisions_and_open_p2_once service::tests::slack_digest_redacts_console_answer_sign_in service::tests::slack_digest_catches_up_to_open_p2_across_downtime builders::tests::foreground_expiry_respects_file_limits_and_bridge_power_without_a_lane builders::tests::pinned_review_limit_uses_the_observed_run_revision service::tests::a_gate_speed_page_waits_for_a_channel
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/notify/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "slack-integration"
+# Live nats-server: Slack and the console on one owner conversation, Socket Mode
+# reconnects, and the status feed (hgl-ai#939, hgl-ai#305). Fails without nats-server.
+run = "cargo test -p hgl-ai-slack --locked --features integration-tests --lib -- tests::question_and_replies_survive_slack_and_jetstream_restart tests::slack_and_console_share_owner_actions_once tests::socket_startup_failure_is_recorded_until_connection_succeeds tests::startup_retry_logs_and_persists_error_then_clears_it tests::record_startup_logs_denial_after_concurrent_unscoped_failure tests::switch_between_slack_and_console_on_one_conversation tests::socket_mode_retries_quick_disconnects_with_growing_delays tests::status_feed_recovers_a_post_without_blocking_qa tests::a_permanent_slack_refusal_falls_back_to_text_and_does_not_block_the_next_digest"
+platforms = ["linux", "macos"]
+paths = ["crates/slack/**", "crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "roles-fixtures-integration"
+# Fake bus with real Git and scripted agent processes (hgl-ai#1574).
+# Keep the number of simultaneous fixture processes independent of builder size.
+# Skip the fake-only cases and those covered by dedicated integration steps.
+run = """
+threads="${RUST_TEST_THREADS:-4}"
+if [ "$threads" -gt 4 ]; then threads=4; fi
+cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
+  --test-threads="$threads" \
+  tests::build_receipts:: tests::class:: tests::clean:: tests::disk:: tests::ends:: \
+  tests::failover:: tests::hold:: tests::leases:: tests::priority:: tests::registry:: \
+  tests::reuse:: tests::soft_limit:: tests::trees:: tests::turns:: tests::work:: \
+  --skip tests::leases::a_hanging_refresh_stops_ \
+  --skip tests::leases::a_seat_another_hosts_bridge_serves_is_not_served \
+  --skip tests::leases::controllers_are_not_served_unless_named \
+  --skip tests::leases::hanging_refreshes_stop_ \
+  --skip tests::priority::backlog_batches_allow_ack_extensions_and_lease_loss \
+  --skip tests::priority::live_ \
+  --skip tests::reuse::detached_recovery \
+  --skip tests::soft_limit::legacy_configuration_consumes_an_answer_without_starting_a_turn \
+  --skip tests::soft_limit::native:: \
+  --skip tests::soft_limit::the_hard_limit_still_stops_a_turn_after_its_soft_event \
+  --skip tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed \
+  --skip tests::turns::a_hang_is_killed_and_turns_never_overlap
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/roles/**", "crates/bridge/**", "crates/seats/**", "crates/watchers/**", "crates/tree/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/usage/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "bridge-live-integration"
+run = "cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- screen::tests::live_ tests::priority::live_"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/tree/**", "crates/usage/**", "crates/seatbelt/**", "crates/cap/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "bridge-proc-integration"
+# Real child processes: agent runs, time limits, process groups and signals (hgl-ai#940,
+# hgl-ai#305). No hub is needed.
+run = """
+cargo test -p hgl-ai-seats --locked --features integration-tests --lib -- proc::tests:: &&
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- launch_tests:: &&
+cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- --test-threads=1 --exact tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed tests::turns::a_hang_is_killed_and_turns_never_overlap &&
+cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- tests::soft_limit::the_hard_limit_still_stops_a_turn_after_its_soft_event tests::soft_limit::native::
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/cap/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "precheck-evaluate-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --bin hgl-ai -- cmd::precheck::judgement::evaluate::live_tests::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "backtest-archive-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --bin hgl-ai -- cmd::backtest::live_tests::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/cmd/backtest.rs", "crates/hgl-ai/src/cmd/backtest/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+parallel_safe = true
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "build_cli"
+# GitHub CI's target-dir layout on the builder (hgl-ai#1202): the runs above keep
+# CARGO_TARGET_DIR in the build workspace, but GitHub runs build_cli with it inside the
+# checkout, where a fixture directory under target/tmp sits in the enclosing hgl-ai
+# repository. hgl-ai#887's regression passed here and failed only on GitHub; this step
+# is the suite under GitHub's layout. The build dir goes with the target dir: the
+# driver's CARGO_BUILD_BUILD_DIR would otherwise move the test binary (and with it
+# CARGO_TARGET_TMPDIR) back outside the checkout.
+run = "CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target cargo test -p hgl-ai --locked --features integration-tests --test build_cli"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "checkout-target"
+parallel_safe = true
+memcap_gb = 16
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "hgl-ai-cli-integration"
+# Live nats-server and the binary: every real-hub CLI case in the hgl-ai crate
+# (hgl-ai#938, hgl-ai#305). The narrower steps above still select individual cases for
+# a quick rerun; this runs every CLI integration target in full. Fails without
+# nats-server.
+run = """
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+parallel_safe = true
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "package-x86_64-unknown-linux-musl"
+# hgl-ai#1109: the x86_64 Linux package the release publishes, built by
+# ci/release-package.sh as release.yml's `build` job builds it (the job calls the same
+# script). The musl C toolchain and the musl standard library are builder needs; without
+# musl-gcc the step is not run.
+# hgl-ai#1385: run only on main and release builds, not on pull-request gates.
+run = "bash ci/release-package.sh x86_64-unknown-linux-musl"
+platforms = ["linux"]
+on = ["main", "release"]
+# Build only what changes the package: the binary's sources and Cargo inputs, the files
+# it embeds from outside `crates/` (the Homebrew template, the skill and runbook, the
+# roles doc), the archive's LICENSE and README, the script that builds and packages it,
+# the recipe and the release's build definition. A docs-only change skips it.
+paths = [
+    "crates/**",
+    "Cargo.*",
+    ".cargo/**",
+    "ci/release-package.sh",
+    "packaging/**",
+    "skill/**",
+    "docs/roles.md",
+    "LICENSE",
+    "README.md",
+    "recipes/hgl-ai.toml",
+    "release.toml",
+    ".github/workflows/release.yml",
+]
+env = { CC_x86_64_unknown_linux_musl = "musl-gcc", DIST_DIR = "$HGL_AI_BUILD_DIR/release", RUSTUP_TOOLCHAIN = "1.98.1" }
+cargo_group = "musl"
+parallel_safe = true
+memcap_gb = 64
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:file", "tool:musl-gcc"]
+artifacts = [
+    "$HGL_AI_BUILD_DIR/release/hgl-ai-*-x86_64-unknown-linux-musl.tar.gz",
+    "$HGL_AI_BUILD_DIR/release/hgl-ai-*-x86_64-unknown-linux-musl.tar.gz.sha256",
+]
+
+[[step]]
+name = "gh-live-integration"
+# Live nats-server tests for hgl-ai-gh (hgl-ai#908, hgl-ai#305). Fails without nats-server.
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests:: coord::build_speed::tests:: coord::gate_speed::tests:: --skip live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again --skip live_tests::pipeline_live::order_edits_move_waiting_cars_in_status_and_the_published_pipeline --skip live_tests::train_front::a_built_front_lands_before_a_preferred_waiting_car --skip live_tests::train::queued_cars_build_the_entire_prefix_up_to_free_slots --skip live_tests::train::stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt --skip live_tests::train::busy_author_front_handoff_yields_and_returns_to_its_position --skip live_tests::train::merge_worker_preserves_the_live_independent_receipt gate::tests::tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge gate::tests::a_lagging_pr_base_uses_current_main_for_tier_and_can_update coord::harvest::tests::harvest_two_coordinators_share_a_tick_and_accept_early_manual_triggers coord::harvest::tests::harvest_restarts_after_reservation_and_after_publish batch::tests::batch_on_a_second_github_profile_writes_through_its_provider routing::tests::a_routing_write_reaches_each_repositorys_provider batch::tests::batch_hold_preserves_until_before_github_access batch::tests::batch_restarts_and_carries_only_with_green_ci gate::carry::tests::land_check_ batch::tests::clean_member_ batch::tests::batch_refuses_push_between_member_checks_and_publication batch::tests::batch_can_drop_several_findings_and_review_an_undrafted_tip batch::tests::batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned batch::tests::batch_checks_the_account_that_writes forge::conformance_2b::an_unserved_fleet_alerts_the_controller_once forge::tests::forgejo::forgejo_conformance_unsupported_refusals_and_alerts_in_jetstream forge::tests::forgejo_write::a_fence_revoked_during_the_post_claim_read_posts_nothing forge::tests::forgejo_land::a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landing_finishes_once forge::tests::forgejo_land::a_second_host_failure_alerts_the_controller_once_across_attempts forge::tests::forgejo_land::an_owner_thread_without_a_record_blocks_the_landing forge::tests::forgejo_land::the_landing_adapter_keeps_finding_records_in_the_hub forge::tests::forgejo_land::a_thread_its_record_resolved_does_not_block_the_landing forge::tests::bot_request_binds_host_owner_and_credentials_in_real_cli_launches forge::tests::bump_execute_and_tag_push_bind_resolved_host_owner_and_credentials forge::tests::bump_resume_revalidates_changed_tap_target_before_publication forge::tests::conformance_unsupported_refusals_and_alerts_in_jetstream && cargo test -p hgl-ai-release --locked --features integration-tests --lib -- release_back::tests::live_nats_bus_store_round_trips_records_bumps_and_intake release_back::tests::live_release_lease_renews_past_max_age_and_fences_displaced_writer release_back::tests::fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holder_on_empty_dest release_back::tests::fence_before_transfer_blocks_empty_and_existing_writes_before_lock_moves_and_disjoint_e_repo release_back::tests::expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl release_back::tests::fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry release_back::tests::fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_across_bucket_recreation"
+platforms = ["linux", "macos"]
+paths = [
+    "release.toml",
+    "crates/bridge/**",
+    "crates/roles/**",
+    "crates/seats/**",
+    "crates/watchers/**",
+    "crates/build/**", "crates/build-client/**",
+    "crates/bus/**",
+    "crates/cap/**",
+    "crates/config/**",
+    "crates/forge/**",
+    "crates/release/**",
+    "crates/gh/**",
+    "crates/install/**",
+    "crates/owner/**",
+    "crates/proto/**",
+    "crates/seatbelt/**",
+    "crates/test-hub/**",
+    "crates/tree/**",
+    "crates/usage/**",
+    ".cargo/config.toml",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/ci/**",
+    "recipes/hgl-ai.toml",
+    ".github/workflows/ci.yml",
+]
+parallel_safe = true
+memcap_gb = 16
+time = "30m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
