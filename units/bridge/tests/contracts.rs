@@ -1785,6 +1785,7 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
     assert_eq!(record["asks"][1]["id"], about["ask"]);
     assert!(h.events(subject).is_empty());
     if sent {
+        h.p.hub.gate(&format!("put:{SEAT}")).open(); // Authorization.
         let confirming = h.p.hub.gate(&format!("put:{SEAT}"));
         staged.open();
         confirming.reached().await;

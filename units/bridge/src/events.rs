@@ -142,8 +142,12 @@ impl Event {
             return Err(e);
         }
 
-        // Serialize the first publication with relay retries. Only a
-        // definite rejection of that first attempt permits rollback.
+        // A successor can admit closure while the staging reply is in flight.
+        // Authorize on the staged revision before publishing. Keep the lock
+        // through the first attempt so only its definite denial can roll back.
+        if !matches!(self.authorize(bus, &mut doc).await, Ok(true)) {
+            return Err(self.unknown().into());
+        }
         let result = bus.hub.publish(draft).await;
         let refused = match &result {
             Ok(receipt) if !receipt.duplicate => false,
@@ -156,6 +160,30 @@ impl Event {
             .map_err(|_| self.unknown())?;
         result?;
         Ok(json!({"id":self.id}))
+    }
+
+    async fn authorize(&self, bus: &Bus, doc: &mut Record) -> Result<bool> {
+        let mut next = doc.value.clone();
+        let Some(row) = next
+            .get_mut("events")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .find(|e| e["id"] == self.id)
+        else {
+            return Ok(false);
+        };
+        ensure!(
+            serde_json::from_value::<Self>(row.clone())? == *self,
+            "event changed"
+        );
+        // A retry can reuse durable authorization without renewing a retired
+        // seat's lease. Admission defers notes that would clear this event.
+        if row["publishing"] != true {
+            row["publishing"] = json!(true);
+            doc.save(bus, next).await?;
+        }
+        Ok(true)
     }
 
     async fn settle(&self, bus: &Bus, doc: &mut Record, refused: bool) -> Result<()> {
@@ -299,25 +327,8 @@ impl Event {
                 // Closure can win while the sender reads the draft. The CAS
                 // also fences a lost rollback acknowledgement or a lost lease.
                 let mut doc = bus.record(record).await?;
-                let mut next = doc.value.clone();
-                let Some(row) = next
-                    .get_mut("events")
-                    .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e["id"] == self.id)
-                else {
+                if !self.authorize(bus, &mut doc).await? {
                     return Ok(());
-                };
-                ensure!(
-                    serde_json::from_value::<Self>(row.clone())? == *self,
-                    "event changed"
-                );
-                // Reuse durable authorization. A retry must not refresh
-                // a retired seat's lease just to repeat the same mark.
-                if row["publishing"] != true {
-                    row["publishing"] = json!(true);
-                    doc.save(bus, next).await?;
                 }
             }
             self.contact(bus, seat, false).await?;

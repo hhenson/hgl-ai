@@ -591,7 +591,7 @@ mod relay_tests {
 
     #[tokio::test(start_paused = true)]
     async fn retrying_an_uncertain_role_event_uses_the_original_id() {
-        for sent in [false, true] {
+        for cut in ["authorize", "publish", "settle"] {
             for message in [
                 question(),
                 json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":12},
@@ -600,17 +600,18 @@ mod relay_tests {
                     "body":{"ask":"tests","build":"20261218-164657-83181b","text":"Cover"}}),
             ] {
                 let (p, handler) = relay("designer");
-                if sent {
-                    p.hub.cut(&handler.doc.lock().await.name, 1);
-                } else {
-                    p.hub.cut(message["kind"].as_str().unwrap(), 0);
+                let key = handler.doc.lock().await.name.clone();
+                match cut {
+                    "authorize" => p.hub.cut(&key, 1),
+                    "settle" => p.hub.cut(&key, 2),
+                    _ => p.hub.cut(message["kind"].as_str().unwrap(), 0),
                 }
                 let reply = relay_reply(handler.send(&message).await);
                 let staged = handler.doc.lock().await.value.clone();
                 let id = staged["events"][0]["id"].as_str().unwrap();
                 let error = reply["error"].as_str().unwrap();
                 assert!(error.contains("unknown") && error.contains(id));
-                assert_eq!(p.hub.stored().len(), usize::from(sent));
+                assert_eq!(p.hub.stored().len(), usize::from(cut == "settle"));
                 assert_eq!(handler.send(&message).await.unwrap()["id"], id);
                 let saved = handler.doc.lock().await.value.clone();
                 assert_eq!(saved["asks"], staged["asks"]);
@@ -633,7 +634,7 @@ mod relay_tests {
             let other = json!({"id":"other","kind":"debug"});
             handler.doc.lock().await.value["asks"] = json!([other]);
             if cut {
-                hub.cut(&handler.doc.lock().await.name, 1);
+                hub.cut(&handler.doc.lock().await.name, 2);
             }
             let reply = relay_reply(handler.send(&question()).await);
             let staged = handler.doc.lock().await.value.clone();
@@ -667,8 +668,9 @@ mod relay_tests {
         handler.doc.lock().await.value["serving"] = json!("first");
         let name = handler.doc.lock().await.name.clone();
         let message = question();
-        // Staging creates the document. Drop the first update's reply after
-        // the denied send has been rolled back, leaving the cached draft.
+        // Staging creates the document. Let authorization finish, then
+        // drop the rollback's reply, leaving the cached draft.
+        hub.gate(&format!("wrote:{name}")).open();
         let rollback = hub.gate(&format!("wrote:{name}"));
         tokio::select! {
             result = handler.send(&message) => panic!("rollback did not stop: {result:?}"),
@@ -718,8 +720,8 @@ mod relay_tests {
                 handler.turn = job.id.clone();
                 let mut doc = handler.doc.lock().await;
                 doc.value["turn"] = job.turn;
-                // Only updates pass the gates. Make staging an update
-                // for the first cut and a create for the settlement cut.
+                // Only updates pass the gates. Make staging an update for
+                // its cut and let it create the document for the settlement cut.
                 if stage {
                     let initial = doc.value.clone();
                     doc.save(bus, initial).await.unwrap();
@@ -727,6 +729,9 @@ mod relay_tests {
                 let key = doc.name.clone();
                 drop(doc);
                 let point = if delayed { "put" } else { "wrote" };
+                if !stage {
+                    p.hub.gate(&format!("{point}:{key}")).open(); // Authorization.
+                }
                 let cut = p.hub.gate(&format!("{point}:{key}"));
                 let message = question();
                 tokio::select! {
@@ -884,11 +889,133 @@ mod relay_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_successor_can_close_an_ask_before_the_first_publish() {
+        let (p, mut handler) = relay("designer");
+        let bus = &handler.bus;
+        handler.cfg.binding = json!({"host":kit::testing::player::PLAYED_HOST,
+            "account":"login","runtime":"codex","family":"gpt","model":"model-a"});
+        let coordinator = p.connect("coordinator");
+        let about = kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        };
+        coordinator
+            .send_note(
+                "desk",
+                Draft::new("note.assign", json!({"text":"Investigate"}))
+                    .id("assign")
+                    .about(about.clone()),
+            )
+            .await
+            .unwrap();
+        let rules = p
+            .connect("rules")
+            .doc_create(RULES, json!({}))
+            .await
+            .unwrap();
+        let note = bus.hub.fetch("assign").await.unwrap().unwrap();
+        let job = Job::new(&handler.cfg, rules.0, &note, 1, bus.hub.clock().now());
+        handler.turn = job.id;
+        bus.hub
+            .doc_create(
+                &dispatch::note_key("assign"),
+                json!({"seat":handler.cfg.seat(),"note":"assign","seq":note.place.seq,
+                    "end":{"kind":"turn","turn":handler.turn,"at":job.turn["started_at"]}}),
+            )
+            .await
+            .unwrap();
+        let mut doc = handler.doc.lock().await;
+        let mut next = doc.value.clone();
+        next["turn"] = job.turn;
+        doc.save(bus, next).await.unwrap();
+        let key = doc.name.clone();
+        drop(doc);
+
+        let staged = p.hub.gate(&format!("wrote:{key}"));
+        let message = json!({"kind":"evt.roles.asked","about":about,
+            "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+        let send = handler.send(&message);
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("missed staging: {result:?}"),
+            () = staged.reached() => {}
+        }
+        let committed = bus.hub.doc_get(&key).await.unwrap().unwrap();
+        let id = committed.value["events"][0]["id"].as_str().unwrap();
+        assert_eq!(committed.value["asks"][0]["event_id"], id);
+        assert_ne!(committed.value["events"][0]["publishing"], true);
+
+        p.clock.advance(activity::GAP);
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            host: "second".into(),
+            data_dir: dir.path().into(),
+            roles: PathBuf::new(),
+            contracts: PathBuf::new(),
+            models: Default::default(),
+        };
+        let successor = Bus {
+            hub: p.connect("bridge.second"),
+            contracts: bus.contracts.clone(),
+        };
+        let mut cfg = handler.cfg.clone();
+        cfg.binding["host"] = json!(opts.host);
+        let mut seat = SeatRt::take_seat(&opts, &successor, cfg)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&seat.doc, &handler.doc));
+        assert!(seat.doc.lock().await.value.get("turn").is_none());
+        coordinator
+            .send_note(
+                "desk",
+                Draft::new("note.closed", json!({"text":"Closed"}))
+                    .id("closed")
+                    .about(about),
+            )
+            .await
+            .unwrap();
+        let close = successor.hub.fetch("closed").await.unwrap().unwrap();
+        seat.on_delivery(&successor, Delivery::detached(close))
+            .await
+            .unwrap();
+        let state = RunState {
+            revision: rules.0,
+            ..Default::default()
+        };
+        let mut turns = Turns::new();
+        seat.start_next(&successor, &state, &opts, &mut turns)
+            .await
+            .unwrap();
+        // Admission is durable. Cancel the role task before it runs.
+        turns.abort_all();
+        let closed = successor.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(closed.value["serving"], "second");
+        assert_eq!(closed.value["turn"]["notes"], json!(["closed"]));
+        assert_eq!(closed.value["asks"], json!([]));
+        assert!(closed.value.get("events").is_none());
+
+        staged.open();
+        let error = send.await.unwrap_err();
+        assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
+        assert!(
+            p.hub.sent_calls().iter().all(|(_, sent)| sent != id),
+            "the old holder published retired event {id}"
+        );
+        assert_eq!(
+            successor.hub.doc_get(&key).await.unwrap().unwrap().revision,
+            closed.revision
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn replay_cannot_publish_an_event_retired_by_a_new_holder() {
         let (p, handler) = relay("designer");
-        p.hub.cut("evt.roles.question", 0);
+        let key = handler.doc.lock().await.name.clone();
+        p.hub.cut(&key, 1);
         assert!(handler.send(&question()).await.is_err());
-        let doc = handler.doc.lock().await;
+        let doc = handler.bus.record(&handler.doc).await.unwrap();
         let old = events::pending(&doc.value).unwrap().pop().unwrap();
         let retired = json!({"seat":handler.cfg.seat(),"serving":"second","asks":[]});
         p.connect("bridge.second")
@@ -996,13 +1123,14 @@ mod relay_tests {
         let mut message = question();
         message["about"]["repo"] = json!("demo");
         message["about"]["issue"] = json!(12);
-        p.hub.cut("evt.roles.question", 0);
+        let key = handler.doc.lock().await.name.clone();
+        p.hub.cut(&key, 1); // Leave staging committed and authorization unwritten.
         assert!(handler.send(&message).await.is_err());
         let mut owner = handler.bus.clone();
         if moved {
             owner.hub = p.connect("bridge.second");
         }
-        let mut doc = handler.doc.lock().await;
+        let mut doc = handler.bus.record(&handler.doc).await.unwrap();
         let mut next = doc.value.clone();
         next.as_object_mut().unwrap().remove("turn");
         next["serving"] = json!(owner.hub.identity().strip_prefix("bridge.").unwrap());
@@ -1062,8 +1190,9 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_closure_retires_only_its_tasks_unsent_asks() {
         let (p, handler) = relay("designer");
+        let key = handler.doc.lock().await.name.clone();
         for issue in [12, 13] {
-            p.hub.cut("evt.roles.asked", 0);
+            p.hub.cut(&key, 1);
             let message = json!({"kind":"evt.roles.asked","about":{"repo":"demo","issue":issue},
                 "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
             assert!(
@@ -1073,6 +1202,7 @@ mod relay_tests {
                     .unwrap_err()
                     .is::<requests::Unknown>()
             );
+            drop(handler.bus.record(&handler.doc).await.unwrap());
         }
         let (env, body) = Draft::new("note.closed", json!({}))
             .about(kit::About {
@@ -1143,7 +1273,8 @@ mod relay_tests {
             handler.send(&message).await.unwrap();
             message["body"] = body;
             let point = format!("wrote:{}", handler.doc.lock().await.name);
-            p.hub.gate(&point).open(); // Let staging complete.
+            p.hub.gate(&point).open(); // Staging.
+            p.hub.gate(&point).open(); // Authorization.
             let settled = p.hub.gate(&point);
             tokio::select! {
                 result = handler.send(&message) => panic!("missed settlement: {result:?}"),
@@ -1219,7 +1350,7 @@ mod relay_tests {
         let mut withdraw = ask.clone();
         withdraw["body"] = json!({"type":"withdraw"});
         handler.send(&ask).await.unwrap();
-        p.hub.cut(&handler.doc.lock().await.name, 1);
+        p.hub.cut(&handler.doc.lock().await.name, 2);
         assert!(
             handler
                 .send(&withdraw)

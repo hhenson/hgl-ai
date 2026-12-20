@@ -60,12 +60,13 @@ clears the draft. An answer, task closure or confirmed withdrawal ends
 the ask. An unknown outcome names the ID. An initial denial becomes a
 refusal once rollback is durable.
 
-The holder checks the retained envelope and body. For a missing event,
-the sender first reads the pending draft, using the replay mailbox after
-a move. Closure can still cancel it. The holder then marks `publishing`
-by revision. The sender checks that mark before publishing and admission
-defers a matching closure until confirmation. Retired seats finish their
-events before release without taking new notes.
+The first send marks `publishing` by revision after staging the draft.
+A successor that claims the seat before this write can admit closure and
+remove the draft. On replay, the holder checks the retained envelope and
+body. For a missing event, the sender reads the pending draft, using the
+replay mailbox after a move, and checks the holder's durable authorization
+before publishing. Admission defers a matching closure once authorized.
+Retired seats finish their events before release without taking new notes.
 
 The contract tests use the kit command player and memory hub. The
 manifest names six note kinds and two role events read by ID. The kit
