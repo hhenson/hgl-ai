@@ -23,8 +23,12 @@ The caller supplies the writable tree first and the binding's directory
 second. A reviewer gets the test tree and its session. The adaptor's
 `--cwd` and `--binding` add read access only. Linux requires Landlock ABI 3
 for filesystem grants. macOS uses Seatbelt and a per-run process marker.
+Seatbelt profiles cannot nest. When already confined, cap refuses a new
+profile or writable grant before starting the command.
 
 Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
 checks actual stderr against the schema, releases a blocked child after its
 warnings, checks tree shutdown and tries forbidden writes. Scope tests require
 user systemd. Set `HGL_AI_OOM_TESTS=1` for v2's optional over-limit cases.
+Inside a macOS builder the tests check the generated grants and refusal of
+nested launches. The same tests exercise live grants on an unconfined Mac.

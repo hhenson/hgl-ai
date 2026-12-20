@@ -144,6 +144,12 @@ impl Launch {
             return Ok(None);
         }
         let opts = LaunchOptions::new(profile.unwrap_or(Profile::Seat), writable, program, args)?;
+        // A parent Seatbelt profile can grant the whole checkout. It cannot
+        // stand in for the requested narrower grants, and profiles cannot nest.
+        #[cfg(target_os = "macos")]
+        if seatbelt::probe::is_confined()? {
+            return Err(io::Error::other("cannot apply a nested Seatbelt profile"));
+        }
         #[cfg(target_os = "linux")]
         let launch = Self {
             rules: linux::Rules::new(&opts)?,
@@ -228,5 +234,54 @@ impl Launch {
             tree,
             _control: control,
         })
+    }
+}
+
+// Inspect the actual sandbox-exec arguments even in a confined builder step,
+// where the kernel will not let the test apply a second profile.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn reviewer_seatbelt_grants_the_checkout_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let task = root.join("task");
+    let test = root.join("task-test");
+    let sessions = root.join("sessions");
+    let mine = sessions.join("mine");
+    let other = sessions.join("other");
+    for path in [&task, &test, &mine, &other] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let program = root.join("seat-example");
+    std::fs::write(&program, []).unwrap();
+    let opts = LaunchOptions::new(
+        Profile::Reviewer,
+        &[test.clone(), mine.clone()],
+        &program,
+        &["run".into(), "--cwd".into(), task.clone().into_os_string()],
+    )
+    .unwrap();
+    let launch = Launch::seat(&opts, &program).unwrap();
+    let command = launch.command(&program).unwrap();
+    let args: Vec<_> = command
+        .get_args()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    let (params, tail) = args.split_at(args.iter().position(|arg| *arg == "-p").unwrap());
+    let profile = tail[1];
+    let mut checkout = false;
+    for pair in params.chunks_exact(2) {
+        let (key, value) = pair[1].split_once('=').unwrap();
+        let path = Path::new(value);
+        assert!(path != root && path != sessions && path != other);
+        if path == task {
+            checkout = true;
+            assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
+        }
+    }
+    assert!(checkout);
+    for (key, path) in [("WORK", &test), ("CACHE", &test), ("CLI_STATE", &mine)] {
+        let param = format!("{key}={}", path.display());
+        assert!(params.contains(&param.as_str()));
     }
 }

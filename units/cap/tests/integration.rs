@@ -241,6 +241,25 @@ fn hard_memory_limit_reports_the_sampled_peak() {
     assert!(record["result"]["peak_bytes"].as_u64().unwrap() > 16 << 20);
 }
 
+// The macOS gate itself runs under Seatbelt. In that environment require
+// refusal before exec, even when the outer profile allows the test directory.
+// Everywhere else require the payload to run and enforce the grants.
+fn checked_sandbox_run(args: &[&str], out: &Output) -> bool {
+    let record = check(args, out);
+    if cfg!(target_os = "macos") && hgl_ai_cap::seatbelt::probe::is_confined().unwrap() {
+        assert_eq!(record["exit"], 1);
+        assert_eq!(
+            record["error"],
+            "hgl-ai cap: cannot apply a nested Seatbelt profile"
+        );
+        assert!(out.stdout.is_empty());
+        false
+    } else {
+        assert_eq!(record["exit"], 0, "{record}");
+        true
+    }
+}
+
 #[test]
 fn reviewer_can_write_only_the_test_tree_and_its_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -270,9 +289,14 @@ fn reviewer_can_write_only_the_test_tree_and_its_session() {
             if cat sessions/other/private 2>/dev/null; then exit 14; fi"#,
         ]);
         let out = cap(&args).current_dir(root).output().unwrap();
-        assert!(out.status.success(), "{}", err(&out));
-        assert_eq!(check(&args, &out)["exit"], 0);
-        assert!(root.join("task-test/ok").exists() && root.join("sessions/mine/ok").exists());
+        let ran = checked_sandbox_run(&args, &out);
+        for marker in ["task-test/ok", "sessions/mine/ok"] {
+            let path = root.join(marker);
+            assert_eq!(path.exists(), ran);
+            if ran {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
         assert!(!root.join("task/out").exists() && !root.join("sessions/other/out").exists());
     }
     let args = [
@@ -350,9 +374,9 @@ if (echo forbidden > login/.credentials.json) 2>/dev/null; then exit 14; fi
         .env("HGL_AI_HOST_FILE", root.join("absent"))
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", err(&out));
-    assert_eq!(out.stdout, b"fixturefixturefixture");
-    assert_eq!(check(&args, &out)["exit"], 0);
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(out.stdout, b"fixturefixturefixture");
+    }
 }
 
 #[test]
