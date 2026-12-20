@@ -287,6 +287,7 @@ fn sha(value: Option<&str>) -> &str {
 async fn confirmed_verdicts(
     bus: &Bus,
     run: &Summary,
+    main: &str,
     cut: &crate::gate::release::Cut,
 ) -> Result<BTreeSet<String>> {
     let mut confirmed = BTreeSet::new();
@@ -295,6 +296,24 @@ async fn confirmed_verdicts(
     else {
         return Ok(confirmed);
     };
+    // A projected pass can cover another base only if neither the cited
+    // recipe nor the current gate compares against that base.
+    if base != main {
+        for revision in [None, Some(recipe)] {
+            let Some(stored) = store::recipe_get(bus, &run.repo, revision)
+                .await
+                .map_err(crate::store_err)?
+            else {
+                return Ok(confirmed);
+            };
+            if crate::builds::requires_base(&stored.recipe, Some(run.platform)) {
+                return Ok(confirmed);
+            }
+            if stored.revision == recipe {
+                break;
+            }
+        }
+    }
     let alias = (run.platform == Platform::Macos).then_some("mac");
     for name in std::iter::once(run.platform.as_str()).chain(alias) {
         for key_for in [
@@ -515,7 +534,7 @@ async fn verify_inner(
             if clean_pass && !verified {
                 // A comparison may be valid in its own scope. Only a verified
                 // replacement can supply coverage for a failed gate.
-                let verdicts = Box::pin(confirmed_verdicts(bus, run, &cut)).await?;
+                let verdicts = Box::pin(confirmed_verdicts(bus, run, &main, &cut)).await?;
                 verified = !verdicts.is_empty();
                 if on_builds {
                     confirmed.extend(

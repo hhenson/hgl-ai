@@ -3433,6 +3433,36 @@ async fn land_citations_hold_a_release_cut_to_the_nightlys_steps() {
 }
 
 #[tokio::test]
+async fn a_marked_land_citation_needs_the_live_base_even_for_the_same_tree() {
+    let mut t = Rig::manual(false).await;
+    let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+    runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+    let report = t.ask("7 8").await;
+    let jobs = t.jobs().await;
+    let tree = json!(report.positions[1].tree);
+    t.finish(&jobs[1], &tree, BuildStatus::Pass).await;
+    t.main = t.land(&t.main, &t.r.head);
+    assert_ne!(jobs[1].base.as_ref(), Some(&t.main));
+    let fx = t.queue_forge(true);
+    let ask = |job: &BuildJob| {
+        let body = format!(
+            "Land: demo#8 head {}\nBuilds: {} {}\n",
+            t.b, t.r.name, job.id
+        );
+        verify_ask(&fx, &t.r.b, 8, &t.b, body)
+    };
+    let err = ask(&jobs[1]).await.unwrap_err().to_string();
+    assert!(err.contains("no matching builder verdict"), "{err}");
+    let report = t.ask("8").await;
+    assert_eq!(json!(report.positions[0].tree), tree);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    t.finish(&jobs[2], &tree, BuildStatus::Pass).await;
+    assert!(ask(&jobs[2]).await.unwrap().is_some());
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
     let mut t = Rig::manual(false).await;
     let report = t.ask("7 8").await;
