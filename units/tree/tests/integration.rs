@@ -771,3 +771,229 @@ fn legacy_listing_and_removal_are_local() {
     assert_eq!(removed["deregistered"], false);
     assert!(!legacy.exists());
 }
+
+#[test]
+fn interrupted_copy_reseeds_output_and_recovers_an_unrecorded_checkout() {
+    let f = Fixture::new();
+    let main = dir(&f.ok(&["make"], make()));
+    let copy_dir = main.parent().unwrap().join("demo#12-test");
+    fs::write(main.join("build/warm"), "complete").unwrap();
+    fs::create_dir_all(copy_dir.join("tmp")).unwrap();
+    fs::create_dir(copy_dir.join("build")).unwrap();
+    fs::write(copy_dir.join("build/warm"), "partial").unwrap();
+    let made = f.ok(&["copy"], copy("test", &f.head));
+    assert_eq!(made["reused"], false);
+    assert_eq!(
+        fs::read_to_string(copy_dir.join("build/warm")).unwrap(),
+        "complete"
+    );
+    f.free(&format!("{KEY}=test"), turn("test"));
+    fs::remove_file(copy_dir.join("task.json")).unwrap();
+    fs::write(copy_dir.join("tmp/.tmp-stopped"), "{").unwrap();
+    let retry = f.ok(&["copy"], copy("test", &f.base));
+    assert_eq!(retry["reused"], false);
+    assert_eq!(f.head(&copy_dir), f.base);
+    assert_eq!(f.head(&main), f.base);
+}
+
+#[test]
+fn interrupted_review_build_and_run_recover_before_reuse() {
+    let f = Fixture::new();
+    let path = f.root.join("work/.tasks/demo#12/demo#12");
+    fs::create_dir_all(path.join("tmp")).unwrap();
+    let review = json!({"task":task(),"user":turn("review"),"at":f.head});
+    let mut request = make();
+    for user in [turn("review"), build(), json!({"kind":"run","run":ID})] {
+        request["user"] = user.clone();
+        let req = if user == turn("review") {
+            review.clone()
+        } else {
+            request.clone()
+        };
+        let made = f.ok(&["make"], req);
+        assert_eq!(made["reused"], false);
+        assert_eq!(dir(&made), path);
+        f.free(KEY, user);
+        fs::remove_file(path.join("task.json")).unwrap();
+    }
+    fs::write(path.join("src/draft"), "keep").unwrap();
+    f.err(&["make"], review, "not-clean");
+    assert_eq!(fs::read_to_string(path.join("src/draft")).unwrap(), "keep");
+}
+
+#[test]
+fn partial_trees_list_and_retire_without_hiding_or_discarding_work() {
+    let f = Fixture::new();
+    let worker = dir(&f.ok(&["make"], make()));
+    f.free(KEY, turn("impl"));
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    fs::remove_file(debug.join("task.json")).unwrap();
+    let pending = worker.parent().unwrap().join("demo#12-test");
+    fs::create_dir_all(pending.join("tmp")).unwrap();
+    let main = f.root.join("work/.main/demo");
+    fs::create_dir_all(main.join("build")).unwrap();
+    let rows = f.ok(&["list"], Value::Null);
+    for key in [
+        KEY,
+        "host-a=demo",
+        "host-a=demo=12=debug",
+        "host-a=demo=12=test",
+    ] {
+        assert!(
+            rows.as_array().unwrap().iter().any(|r| r["key"] == key),
+            "{rows}"
+        );
+    }
+    f.ok(&["remove", "host-a=demo"], Value::Null);
+    assert!(!main.exists());
+    fs::write(debug.join("src/draft"), "keep me").unwrap();
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    assert!(pending.exists() && worker.exists());
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    assert!(
+        fs::read_to_string(saved["salvage"].as_str().unwrap())
+            .unwrap()
+            .contains("keep me")
+    );
+    assert!(!worker.parent().unwrap().exists());
+}
+
+#[test]
+fn plain_remove_of_an_unrecorded_clean_tree_still_marks_the_place() {
+    let f = Fixture::new();
+    let debug = dir(&f.ok(&["copy"], copy("debug", &f.head)));
+    f.free(&format!("{KEY}=debug"), turn("debug"));
+    fs::remove_file(debug.join("task.json")).unwrap();
+    let foreign = debug.join("handoff.md");
+    fs::write(&foreign, "keep").unwrap();
+    assert_ne!(f.call(&["remove", KEY], Value::Null).0, 0);
+    assert!(foreign.is_file());
+    fs::remove_file(foreign).unwrap();
+    assert_eq!(f.ok(&["remove", KEY], Value::Null)["marked"], true);
+    f.err(&["make"], make(), "removed");
+}
+
+#[test]
+fn main_can_be_recreated_after_a_stop_before_marker_cleanup() {
+    let f = Fixture::new();
+    let main = json!({"kind":"main","repo":"demo","user":build()});
+    let key = "host-a=demo";
+    let marker = f.root.join("work/.main/.removed-demo");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    let stale = json!({"result":{"key":key,"freed_bytes":0}}).to_string();
+    fs::write(&marker, &stale).unwrap();
+    let made = f.ok(&["make"], main.clone());
+    assert!(!marker.exists());
+    assert_eq!(f.head(&dir(&made)), f.base);
+    f.free(key, build());
+    assert!(
+        f.ok(&["remove", key], Value::Null)["freed_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    fs::write(&marker, stale).unwrap();
+    f.err(&["remove", key], Value::Null, "gone");
+    assert!(!marker.exists());
+    f.ok(&["make"], main);
+}
+
+#[test]
+fn refused_build_and_run_cannot_refresh_a_dirty_worker() {
+    let f = Fixture::new();
+    let path = dir(&f.ok(&["make"], make()));
+    f.free(KEY, turn("impl"));
+    let src = path.join("src");
+    let record = fs::read(path.join("task.json")).unwrap();
+    fs::write(src.join("draft"), "keep").unwrap();
+    f.git.run(&f.seed, ["checkout", "-b", "advance"]).unwrap();
+    let pushed = commit(&f.git, &f.seed, "advance", "later", "later");
+    f.git.run(&f.seed, ["push", "origin", "advance"]).unwrap();
+    for user in [build(), json!({"kind":"run","run":ID})] {
+        let req = json!({"task":task(),"user":user,"create":{"kind":"pull-request",
+            "branch":"advance","verdict_heads":[pushed]}});
+        f.err(&["make"], req, "not-clean");
+        assert_eq!(f.head(&path), f.base);
+        assert_eq!(
+            f.git
+                .run(&src, ["rev-parse", "refs/heads/q12-fix"])
+                .unwrap()
+                .trim(),
+            f.base
+        );
+        assert!(!f.git.output(&src, ["rev-parse", "@{u}"]).unwrap().ok);
+        assert_eq!(fs::read(path.join("task.json")).unwrap(), record);
+        assert_eq!(fs::read_to_string(src.join("draft")).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn validation_is_independent_of_checkout_path() {
+    let f = Fixture::new();
+    let merge = json!({"task":task(),"user":build(),"merge":f.merge(),"create":{
+        "kind":"pull-request","branch":"topic","verdict_heads":[f.head]}});
+    for (field, bad) in [
+        ("branch", json!("")),
+        ("base", json!("")),
+        ("verdict_heads", json!(["short"])),
+        ("delivery", json!({"seq":-1})),
+        ("delivery", json!({"seq":3,"stream_created":null})),
+    ] {
+        let mut req = merge.clone();
+        req["create"][field] = bad;
+        f.err(&["make"], req, "bad-request");
+    }
+    for user in [build(), json!({"kind":"run","run":ID})] {
+        let mut req = make();
+        req["user"] = user;
+        req["create"]["delivery"] = json!({"stream_created":10});
+        f.err(&["make"], req, "bad-request");
+    }
+    for (cmd, mut req) in [("make", make()), ("copy", copy("debug", &f.head))] {
+        req["seat"] = "bad seat".into();
+        f.err(&[cmd], req, "bad-request");
+    }
+    let mut req = make();
+    req["repo"] = "../bad".into();
+    f.err(&["make"], req, "bad-request");
+    assert_eq!(f.ok(&["list"], Value::Null), json!([]));
+}
+
+#[test]
+fn unrecorded_merge_is_reproducible_but_a_private_commit_is_kept() {
+    let f = Fixture::new();
+    let ask = json!({"task":task(),"user":build(),"create":make()["create"],"merge":f.merge()});
+    let primary = dir(&f.ok(&["make"], ask.clone()));
+    f.free(KEY, build());
+    fs::remove_file(primary.join("task.json")).unwrap();
+    assert_eq!(f.ok(&["make"], ask.clone())["reused"], false);
+    f.free(KEY, build());
+    assert!(primary.join("src/base").exists() && primary.join("src/topic").exists());
+
+    let gate = dir(&f.ok(&["copy"], f.gate()));
+    let key = format!("{KEY}=gate");
+    f.free(&key, build());
+    fs::remove_file(gate.join("task.json")).unwrap();
+    assert_eq!(f.ok(&["copy"], f.gate())["reused"], false);
+    f.free(&key, build());
+
+    fs::remove_file(primary.join("task.json")).unwrap();
+    let mine = commit(
+        &f.git,
+        &primary.join("src"),
+        "private",
+        "keep",
+        "private work",
+    );
+    f.err(&["make"], ask, "not-clean");
+    f.err(&["remove", KEY], Value::Null, "not-on-forge");
+    assert_eq!(f.head(&primary), mine);
+    let saved = f.ok(&["remove", KEY, "--salvage"], Value::Null);
+    let bundle = Path::new(saved["salvage"].as_str().unwrap()).with_extension("bundle");
+    let heads = f
+        .git
+        .run(&f.seed, ["bundle", "list-heads", bundle.to_str().unwrap()])
+        .unwrap();
+    assert!(heads.contains(&mine));
+}

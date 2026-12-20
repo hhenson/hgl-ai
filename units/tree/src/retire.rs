@@ -23,8 +23,9 @@ impl Trees {
             }
             return Ok(receipt);
         }
+        let removed = p.removed()?;
         if !real_dir(&p.root)? {
-            if p.task.is_some() && !p.removed()? {
+            if p.task.is_some() && !removed {
                 mkdir(p.root.parent().unwrap())?;
                 publish(&p.mark(), &json!({"key":key}))?;
             }
@@ -50,13 +51,19 @@ impl Trees {
             if tree.suffix == Some("gate") {
                 continue;
             }
+            let recorded = tree.recorded()?;
+            if !recorded && !tree.partial_has_source()? {
+                continue;
+            }
             let Some(task) = &tree.task else {
                 self.clean_head(&tree.dir, &tree.repo)?;
                 continue;
             };
-            let file = tree.file(task)?;
+            let file = recorded.then(|| tree.file(task)).transpose()?;
             self.verify_checkout(&tree.dir, &tree.repo)?;
-            if tree.suffix.is_none() {
+            if tree.suffix.is_none()
+                && let Some(file) = &file
+            {
                 branch = file.branch.clone();
                 if let Some(b) = file.local() {
                     check_branch(b)?;
@@ -79,7 +86,10 @@ impl Trees {
             let head = self
                 .head_and_state(&src)
                 .map_err(TreeError::BranchBlocked)?;
-            let commits = !self.published(&tree.dir, &file, &head, tips)?;
+            let commits = !match &file {
+                Some(file) => self.published(&tree.dir, file, &head, tips)?,
+                None => self.partial_pushed(&src, &head, tips)?,
+            };
             if !salvage {
                 let edits = self.checkout_is_clean(&src, &head).is_err();
                 let what = match (commits, edits) {
@@ -98,7 +108,8 @@ impl Trees {
                 .map_err(TreeError::BranchBlocked)?;
             if commits || edits {
                 let refs = file
-                    .local()
+                    .as_ref()
+                    .and_then(TaskFile::local)
                     .map(|b| format!("refs/heads/{b}"))
                     .into_iter()
                     .collect::<Vec<_>>();

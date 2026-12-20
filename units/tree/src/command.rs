@@ -173,8 +173,13 @@ impl Trees {
             let _held = self.inspect_lock(&p.root)?;
             for tree in p.trees(self)? {
                 let mut row = if let Some(task) = &tree.task {
-                    let f = tree.file(task)?;
-                    json!(self.record(&tree.dir, &f, dir_size(&tree.dir)))
+                    // As in v2, keep partial trees visible with the identity
+                    // from the layout when no usable record was published.
+                    match tree.file(task) {
+                        Ok(f) => json!(self.record(&tree.dir, &f, dir_size(&tree.dir))),
+                        Err(_) => json!({"host":self.host,"task":task,"path":tree.dir,
+                            "created_at":mtime_stamp(&tree.dir),"size_bytes":dir_size(&tree.dir)}),
+                    }
                 } else {
                     json!({"host":self.host,"repo":tree.repo,"path":tree.dir,"branch":"main","created_at":mtime_stamp(&tree.dir),"size_bytes":dir_size(&tree.dir)})
                 };

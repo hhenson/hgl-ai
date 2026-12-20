@@ -266,13 +266,6 @@ impl Trees {
                         dir.display()
                     )));
                 }
-                // A missing v3 record alone is never evidence that src is disposable.
-                let src = dir.join("src");
-                if seat.absent() && place::real_dir(&src)? && !read_dir(&src)?.is_empty() {
-                    let head = self.clean_head(&dir, &task.repo)?;
-                    let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
-                    self.prove_pushed(&clone, &head, &tips, "unpushed HEAD in partial tree")?;
-                }
                 self.remove_dir(&dir)?;
             }
             self.git.run(&clone, ["worktree", "prune"])?;

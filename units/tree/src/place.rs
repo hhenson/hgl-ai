@@ -205,6 +205,34 @@ impl Place {
         }
         Ok(found)
     }
+    /// Task creation commits with task.json. Main has no task record.
+    /// A bad record is never treated as a missing one.
+    pub fn recorded(&self) -> Result<bool> {
+        let record = self.dir.join(if self.task.is_some() {
+            TASK_FILE
+        } else {
+            "src/.git"
+        });
+        match record.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(TreeError::io(&record, e)),
+        }
+    }
+
+    /// Before publication only the checkout, scratch and seeded output can
+    /// belong to a create. Any nonempty src still needs Git inspection.
+    pub fn partial_has_source(&self) -> Result<bool> {
+        clean::only_bridge_entries(&self.dir, &[("tmp", true), ("build", true), ("src", true)])
+            .map_err(|why| TreeError::Invalid(format!("{}: partial tree holds {why}", self.key)))?;
+        let src = self.dir.join("src");
+        Ok(real_dir(&src)?
+            && std::fs::read_dir(&src)
+                .map_err(|e| TreeError::io(&src, e))?
+                .next()
+                .is_some())
+    }
+
     pub fn check_user(&self, expected: Option<&User>) -> Result<bool> {
         if let Some(owner) = user_at(&self.dir)? {
             if Some(&owner) != expected {
@@ -233,15 +261,26 @@ impl Place {
             self.root.file_name().unwrap().to_string_lossy()
         ))
     }
+    /// Under the place lock, finish an interrupted final unlink for main.
+    /// Its marker is a cleanup journal only while the retired directory exists.
     pub fn removed(&self) -> Result<bool> {
-        for path in [self.mark(), self.retired()] {
-            match path.symlink_metadata() {
-                Ok(_) => return Ok(true),
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(TreeError::io(&path, e)),
-            }
+        if real_dir(&self.retired())? {
+            return Ok(true);
         }
-        Ok(false)
+        let marker = self.mark();
+        if self.task.is_none() {
+            match std::fs::remove_file(&marker) {
+                Ok(()) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(TreeError::io(&marker, e)),
+            }
+            return Ok(false);
+        }
+        match marker.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(TreeError::io(&marker, e)),
+        }
     }
 }
 

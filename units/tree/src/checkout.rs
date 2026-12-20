@@ -22,7 +22,7 @@ fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-use crate::place::{Place, User, build_id, invalid, parse, publish, real_dir, user_at};
+use crate::place::{Place, User, build_id, invalid, parse, real_dir, user_at};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -49,7 +49,23 @@ struct Ask {
 }
 
 impl Ask {
-    fn validate(&self, request: &Value, user: &User, copy: bool) -> Result<()> {
+    fn validate(&self, request: &Value, user: &User, copy: bool) -> Result<Option<Delivery>> {
+        // Optional fields stay in the transcript even on paths that do not
+        // use them to select a checkout. Validate before taking a claim.
+        if let Some(seat) = request.get("seat")
+            && !seat.as_str().is_some_and(|name| valid_name(name, true))
+        {
+            return Err(invalid("invalid seat"));
+        }
+        if let Some(repo) = request.get("repo") {
+            check_task_repo(repo.as_str().ok_or_else(|| invalid("invalid repo"))?)?;
+        }
+        if ["at", "merge", "task", "create", "from_build"]
+            .iter()
+            .any(|k| request.get(k).is_some_and(Value::is_null))
+        {
+            return Err(invalid("null tree request field"));
+        }
         if let Some(at) = &self.at {
             check_head(at)?
         }
@@ -91,7 +107,7 @@ impl Ask {
                 }
                 _ => return Err(invalid("expected test, debug or a gate build with merge")),
             }
-            return Ok(());
+            return Ok(None);
         }
         if self.merge.is_some() && !user.build() {
             return Err(invalid("only builds merge"));
@@ -112,17 +128,46 @@ impl Ask {
                     && request.get("seat").is_none()
                     && self.merge.is_none() =>
             {
-                Ok(())
+                Ok(None)
             }
             Some("task")
                 if self.task.is_some()
                     && self.at.is_some() != self.create.is_some()
                     && !matches!(self.create, Some(Create::Review { .. })) =>
             {
-                Ok(())
+                Self::validate_create(&request["create"])
             }
             _ => Err(invalid("invalid make request")),
         }
+    }
+
+    fn validate_create(create: &Value) -> Result<Option<Delivery>> {
+        for key in ["branch", "base"] {
+            if let Some(v) = create.get(key) {
+                check_branch(
+                    v.as_str()
+                        .ok_or_else(|| invalid("invalid branch or base"))?,
+                )?;
+            }
+        }
+        if let Some(heads) = create.get("verdict_heads") {
+            for head in parse::<Vec<String>>(heads)? {
+                check_head(&head)?;
+            }
+        }
+        if let Some(head) = create.get("head") {
+            check_head(head.as_str().ok_or_else(|| invalid("invalid head"))?)?;
+        }
+        if create.get("title").is_some_and(|v| !v.is_string())
+            || create.get("stamp").is_some_and(|v| !v.is_object())
+            || create
+                .get("delivery")
+                .and_then(|d| d.get("stream_created"))
+                .is_some_and(Value::is_null)
+        {
+            return Err(invalid("invalid create fields"));
+        }
+        create.get("delivery").map(parse).transpose()
     }
 }
 
@@ -130,12 +175,11 @@ impl Trees {
     pub(crate) fn take(&self, request: &Value, copy: bool) -> Result<Value> {
         let mut ask: Ask = parse(request)?;
         let user = User::read(&ask.user)?;
-        ask.validate(request, &user, copy)?;
+        let delivery = ask.validate(request, &user, copy)?;
         let mut key = if let Some(task) = &ask.task {
             tree_key(&self.host, &Seat::default(), task, false)
         } else {
             let repo = ask.repo.as_deref().unwrap();
-            check_task_repo(repo)?;
             format!("{}={repo}", self.host)
         };
         if copy {
@@ -152,11 +196,15 @@ impl Trees {
         }
         p.check_user(Some(&user))?;
         let dir = &p.dir;
-        let reused = real_dir(dir)? && dir.join("src/.git").exists();
-        if real_dir(dir)? {
+        let exists = real_dir(dir)?;
+        if exists {
             for sub in ["src", "tmp", "build"] {
                 real_dir(&dir.join(sub))?;
             }
+        }
+        let reused = exists && p.recorded()?;
+        if exists && !reused {
+            self.recover_partial(&p)?;
         }
         let mut result = json!({"key":key,"dir":dir,"reused":reused});
         if let Some(task) = &p.task {
@@ -179,14 +227,16 @@ impl Trees {
                 ask.at = Some(head);
             }
             let file = if !copy && ask.merge.is_none() && ask.at.is_none() {
-                let made = self.worker(&p, task, &ask, request)?;
+                // Refresh may advance a branch, set its upstream and rewrite
+                // task.json. A build or run must qualify before any of that.
+                let non_turn = !matches!(user, User::Turn { .. });
+                if non_turn && reused {
+                    self.check_worker_input(&p, &p.file(task)?)?;
+                }
+                let made = self.worker(&p, task, &ask, request, delivery)?;
                 result["reused"] = made.reused.into();
-                if !matches!(user, User::Turn { .. }) {
-                    // A role may need its unpaid round end. A build or run can
-                    // only use clean, pushed input, including on a retry.
-                    let _guard = self.lock_clone(&task.repo)?;
-                    let (_, tips) = self.pushed_heads(&p.dir.join("src"), &task.repo, "")?;
-                    self.safe_to_move(&p.dir, &made.file, &tips)?;
+                if non_turn {
+                    self.check_worker_input(&p, &made.file)?;
                 }
                 if let Some(head) = made.pushed_pr_head {
                     result["pushed_pr_head"] = head.into()
@@ -199,8 +249,77 @@ impl Trees {
         } else {
             self.main_tree(&p, ask.at.as_deref(), reused)?;
         }
-        publish(&dir.join("user.json"), &user)?;
+        clean::write_fresh(dir, "user.json", &user)?;
         Ok(result)
+    }
+
+    fn check_worker_input(&self, place: &Place, file: &TaskFile) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        self.verify_checkout(&place.dir, &place.repo)?;
+        let (_, tips) = self.pushed_heads(&place.dir.join("src"), &place.repo, "")?;
+        self.safe_to_move(&place.dir, file, &tips)?;
+        Ok(())
+    }
+
+    /// No record means a create may have stopped at any point, including
+    /// during seeding. Only discard known scaffolding and reproducible Git data.
+    fn recover_partial(&self, place: &Place) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        if place.partial_has_source()? {
+            let head = self.clean_head(&place.dir, &place.repo)?;
+            let src = place.dir.join("src");
+            let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;
+            if !self.partial_pushed(&src, &head, &tips)? {
+                return Err(TreeError::BranchBlocked(
+                    "unpushed HEAD in partial tree".into(),
+                ));
+            }
+        }
+        self.remove_dir(&place.dir)
+    }
+
+    /// A stop after a detached merge may leave no task.json to vouch for
+    /// its start. Require both advertised parents and reproduce the tree.
+    pub(crate) fn partial_pushed(&self, src: &Path, head: &str, tips: &[String]) -> Result<bool> {
+        if self.is_pushed(src, head, tips)? {
+            return Ok(true);
+        }
+        let info = self.git.run(
+            src,
+            [
+                "--no-replace-objects",
+                "show",
+                "-s",
+                "--format=%P%n%T%n%ae%n%s",
+                head,
+            ],
+        )?;
+        let lines: Vec<_> = info.lines().collect();
+        let [parents, tree, "tree@example.invalid", subject] = lines.as_slice() else {
+            return Ok(false);
+        };
+        let Some((base, topic)) = parents.split_once(' ') else {
+            return Ok(false);
+        };
+        if check_head(base).is_err()
+            || check_head(topic).is_err()
+            || *subject != format!("Review merge of {} onto {}", &topic[..12], &base[..12])
+            || !self.is_pushed(src, base, tips)?
+            || !self.is_pushed(src, topic, tips)?
+        {
+            return Ok(false);
+        }
+        let merged = self.git.output(
+            src,
+            [
+                "--no-replace-objects",
+                "merge-tree",
+                "--write-tree",
+                base,
+                topic,
+            ],
+        )?;
+        Ok(merged.ok && merged.stdout.trim() == *tree)
     }
 
     fn branch_for(&self, task: &TaskKey, what: &Create, create: &Value) -> Result<String> {
@@ -217,9 +336,6 @@ impl Trees {
             _ => return Err(invalid("invalid create")),
         };
         check_branch(&branch)?;
-        if let Some(base) = create.get("base") {
-            check_branch(base.as_str().ok_or_else(|| invalid("invalid base"))?)?;
-        }
         Ok(branch)
     }
 
@@ -239,10 +355,16 @@ impl Trees {
         }
     }
 
-    fn worker(&self, p: &Place, task: &TaskKey, ask: &Ask, request: &Value) -> Result<Created> {
+    fn worker(
+        &self,
+        p: &Place,
+        task: &TaskKey,
+        ask: &Ask,
+        request: &Value,
+        delivery: Option<Delivery>,
+    ) -> Result<Created> {
         let what = ask.create.as_ref().unwrap();
         let create = &request["create"];
-        let delivery: Option<Delivery> = create.get("delivery").map(parse).transpose()?;
         let branch = self.branch_for(task, what, create)?;
         if p.dir.join(TASK_FILE).is_file() {
             let f = p.file(task)?;
@@ -420,9 +542,6 @@ impl Trees {
         } else {
             None
         };
-        if !reused && real_dir(dir)? && fs_nonempty(dir)? {
-            return Err(invalid("partial checkout kept"));
-        }
         mkdir(&dir.join("tmp"))?;
         let prepare = || {
             let build = dir.join("build");
@@ -455,7 +574,7 @@ impl Trees {
                 f.created_at = old.created_at;
                 f.sessions = old.sessions;
             }
-            publish(&dir.join(TASK_FILE), &f)?;
+            write_task(dir, &f)?;
             Ok(f)
         };
         let result = prepare();
@@ -506,10 +625,6 @@ impl Trees {
         }
         Ok(())
     }
-}
-
-fn fs_nonempty(dir: &Path) -> Result<bool> {
-    Ok(!read_dir(dir)?.is_empty())
 }
 
 fn seed_output(source: &Path, target: &Path) -> Result<()> {
