@@ -1,0 +1,1211 @@
+//! One built program, a real checkout and bare forge. The programs for
+//! other units are kit players. Shell glue supplies only their side effects.
+use hgl_ai_kit::testing::{command_player::CommandPlayer, player::Contracts};
+use hgl_ai_roles::Git;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+hgl_ai_kit::command_player_test!();
+
+fn roots() -> [PathBuf; 1] {
+    [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")]
+}
+fn read(p: impl AsRef<Path>) -> Value {
+    serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
+}
+fn assign() -> Value {
+    read(roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/assign.json"))["request"].take()
+}
+fn script(path: &Path, text: &str) {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, format!("#!/bin/sh\nset -eu\n{text}\n")).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(tmp, path).unwrap();
+}
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    src: PathBuf,
+    forge: PathBuf,
+    git: Git,
+    tree: CommandPlayer,
+    cap: CommandPlayer,
+    location: CommandPlayer,
+    run: CommandPlayer,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let src = root.join("work/demo-12/src");
+        let forge = root.join("forge.git");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&forge).unwrap();
+        let config = root.join("gitconfig");
+        fs::write(&config, "[user]\nname=bot\nemail=bot@example.invalid\n").unwrap();
+        let git = Git::isolated(&config);
+        git.run(&forge, ["init", "-q", "--bare", "-b", "main"])
+            .unwrap();
+        git.run(&src, ["init", "-q", "-b", "q12-fix"]).unwrap();
+        git.run(&src, ["remote", "add", "origin", forge.to_str().unwrap()])
+            .unwrap();
+        git.run(&src, ["commit", "-q", "--allow-empty", "-m", "initial"])
+            .unwrap();
+        git.run(&src, ["push", "-q", "origin", "HEAD:main"])
+            .unwrap();
+        let player = |name: &str, id: &str, example: &str| {
+            let p = CommandPlayer::new(&roots(), id, &root.join(name)).unwrap();
+            p.answer(example).unwrap();
+            p
+        };
+        let tree = player("tree", "cmd.tree.make.v1", "implement.json");
+        let location = player("location", "cmd.seat.where.v1", "where.json");
+        let cap = player("cap", "cmd.cap.run.v1", "passed.json");
+        let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
+        fs::create_dir(root.join("bin")).unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hgl-ai-roles"), root.join("bin/roles"))
+            .unwrap();
+        script(
+            &root.join("bin/hgl-ai"),
+            r#"
+case "$1" in
+tree) exec tree/program "$@" ;;
+note) exec roles "$@" ;;
+cap)
+    # Play cap's own failures and kills, including a truncated stream.
+    cap/program "$@" </dev/null >cap-record || {
+        code=$?
+        cat cap-record >&2
+        if [ -f cap-error ]; then cat cap-error >&2; fi
+        if [ -f truncated ]; then printf '{"line":'; fi
+        exit "$code"
+    }
+    if [ -f not-started ]; then
+        sed 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/' cap-record >&2
+        exit 1
+    fi
+    while [ "$1" != -- ]; do shift; done
+    shift
+    code=0
+    "$@" || code=$?
+    if [ -f supervisor-error ]; then
+        echo "cap supervisor failed" >&2
+        exit 1
+    fi
+    if [ -f conflicting-results ]; then
+        # Report a non-start before the normal result for the same exit.
+        sed -n 's/"status":0/"status":1/;s/"command_status":0/"command_status":1/;s/"started":true/"started":false/p' cap-record >&2
+    fi
+    # A normal cap exit reports the wrapped command's actual status.
+    if [ -f mismatch ]; then cat cap-record >&2
+    else sed "s/\"status\":0/\"status\":$code/;s/\"command_status\":0/\"command_status\":$code/" cap-record >&2
+    fi
+    exit "$code" ;;
+*) exit 2 ;;
+esac"#,
+        );
+        let f = Self {
+            _tmp: tmp,
+            root,
+            src,
+            forge,
+            git,
+            tree,
+            cap,
+            location,
+            run,
+        };
+        f.adaptor("exec run/program \"$@\"");
+        f
+    }
+
+    fn adaptor(&self, finish: &str) {
+        // A player does not edit the tree or call the agent CLI. Do that
+        // as the agent, under cap and with only the run's environment.
+        let text = r#"
+if [ "$1" = where ]; then exec location/program "$@"; fi
+[ "$1" = run ]
+[ "$2" = --account ] && [ "$4" = --serves ] && [ "$6" = --binding ] && [ "$8" = --cwd ]
+cp "$7" actual-binding
+cat >prompt
+echo change >>"$9/file"
+[ -z "${HGL_AI_HUB_CREDENTIAL:-}" ] || exit 1
+if HGL_AI_NOTE_TOKEN=foreign hgl-ai note send --kind blocked --body forged >bad 2>&1; then exit 1; fi
+hgl-ai note send --kind blocked --body check --repo other --issue 93 --head wrong --from other --json >stamped
+hgl-ai note send --kind ready --to controller --body done --json >ack
+"#;
+        script(
+            &self.root.join("bin/seat-claude"),
+            &format!("{text}\n{finish}"),
+        );
+    }
+    fn command(&self, req: &Value) -> Command {
+        fs::write(self.root.join("request"), req.to_string()).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-roles"));
+        cmd.args(["roles", "turn", "--request", "request", "--json"])
+            .current_dir(&self.root)
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HGL_AI_HUB_CREDENTIAL", "must-not-be-inherited")
+            .env(
+                "PATH",
+                format!(
+                    "{}/bin:{}",
+                    self.root.display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            );
+        cmd
+    }
+    fn turn(&self, req: &Value) -> Value {
+        let output = self.command(req).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut lines = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .collect::<Vec<_>>();
+        let result = lines.pop().unwrap();
+        let mut record =
+            json!({"args":["--request","request","--json"],"request":req,"result":result,"exit":0});
+        if !lines.is_empty() {
+            record["control"] = json!({"out":lines,"in":[]});
+        }
+        let mut contracts = Contracts::open(&roots()).unwrap();
+        let errors = contracts.check("cmd.roles.turn.v2", &record);
+        assert!(errors.is_empty(), "{errors:?} {record}");
+        for msg in result["messages"].as_array().unwrap() {
+            let kind = msg["kind"].as_str().unwrap();
+            let version = if matches!(kind, "evt.roles.run" | "evt.roles.done" | "req.builder.run")
+            {
+                2
+            } else {
+                1
+            };
+            let errors = contracts.check_value(&format!("{kind}.v{version}"), &msg["body"]);
+            assert!(errors.is_empty(), "{errors:?} {msg}");
+        }
+        result
+    }
+    fn head(&self) -> String {
+        self.git
+            .run(&self.src, ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .into()
+    }
+    fn pushed(&self, result: &Value) {
+        let head = self.head();
+        assert_eq!(result["round_end"]["head"], head, "{result}");
+        assert_eq!(result["round_end"]["pushed"], true, "{result}");
+        assert_eq!(result["handoff"]["role"]["head"], head);
+        assert_eq!(
+            self.git
+                .run(&self.forge, ["rev-parse", "q12-fix"])
+                .unwrap()
+                .trim(),
+            head
+        );
+        assert!(
+            self.git
+                .run(&self.src, ["status", "--porcelain"])
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+fn find<'a>(result: &'a Value, kind: &str) -> Option<&'a Value> {
+    result["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["kind"] == kind)
+}
+
+#[test]
+fn child_commands_inherit_the_selected_host_settings_only() {
+    let f = Fixture::new();
+    for program in ["hgl-ai", "seat-claude"] {
+        let path = f.root.join("bin").join(program);
+        fs::rename(&path, path.with_extension("player")).unwrap();
+        script(
+            &path,
+            r#"
+[ -z "${HGL_AI_HUB_CREDENTIAL:-}" ] && [ -z "${FORGE_TOKEN:-}" ] || exit 1
+printf '%s\n%s\n' "${HGL_AI_HOST_FILE:-}" "${XDG_CONFIG_HOME:-}" >"$1.settings"
+exec "$0.player" "$@""#,
+        );
+    }
+    let xdg = f.root.join("custom-config");
+    for (flag, expected) in [(None, "env.toml"), (Some("explicit.toml"), "explicit.toml")] {
+        let mut cmd = f.command(&assign());
+        cmd.env("XDG_CONFIG_HOME", &xdg)
+            .env("HGL_AI_HOST_FILE", "env.toml")
+            .env("FORGE_TOKEN", "must-not-be-inherited");
+        if let Some(file) = flag {
+            cmd.args(["--host-file", file]);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for child in ["tree", "where", "cap", "run"] {
+            let got = fs::read_to_string(f.root.join(format!("{child}.settings"))).unwrap();
+            assert_eq!(got, format!("{expected}\n{}\n", xdg.display()), "{child}");
+        }
+    }
+}
+
+#[test]
+fn note_send_reads_dash_from_the_turn_input() {
+    let f = Fixture::new();
+    fs::write(f.root.join("-"), "wrong source").unwrap();
+    f.adaptor(
+        r#"printf 'first\nsecond\n' | hgl-ai note send --kind done --body-file - --json >sent
+exec run/program "$@""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(
+        find(&r, "evt.roles.done").unwrap()["body"]["text"],
+        "first\nsecond\n"
+    );
+}
+
+#[test]
+fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
+    let f = Fixture::new();
+    let req = assign();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(r["handoff"]["role"]["commits"], json!([f.head()]));
+    assert_eq!(f.tree.runs()[0]["request"]["user"]["seat"], req["seat"]);
+    assert_eq!(f.tree.runs()[0]["request"]["create"], req["create"]);
+    assert_eq!(f.location.runs()[0]["request"]["account"], "claude-a");
+    let binding = json!({"seat":req["seat"],"number":1});
+    assert_eq!(f.location.runs()[0]["request"]["binding"], binding);
+    assert_eq!(read(f.root.join("actual-binding")), binding);
+    let cap = f.cap.runs();
+    let writable = cap[0]["args"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .filter(|w| w[0] == "--writable")
+        .map(|w| w[1].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        writable,
+        json!([f.src, f.root.join("sessions/impl-demo-12.2")])
+            .as_array()
+            .unwrap()
+            .as_slice()
+    );
+    let args = &f.run.runs()[0]["args"];
+    assert!(
+        args.as_array()
+            .unwrap()
+            .windows(4)
+            .any(|a| a == ["--account", "claude-a", "--serves", "impl-demo#12"])
+    );
+    assert!(
+        fs::read_to_string(f.root.join("prompt"))
+            .unwrap()
+            .contains("note-0007-7c1e")
+    );
+    let receipt = read(f.root.join("stamped"));
+    let mut contracts = Contracts::open(&roots()).unwrap();
+    for (kind, result) in [
+        ("blocked", receipt.clone()),
+        ("ready", read(f.root.join("ack"))),
+    ] {
+        let errors = contracts.check(
+            "cmd.roles.note-send.v1",
+            &json!({"args":["--kind",kind,"--body","check","--json"],"result":result,"exit":0}),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert_eq!(receipt["issue"], 12);
+    assert_eq!(receipt["repo"], "demo");
+    assert_eq!(receipt["head"], r["record"]["start_head"]);
+    assert_eq!(
+        find(&r, "evt.roles.blocked").unwrap()["body"]["text"],
+        "check"
+    );
+    assert!(find(&r, "evt.roles.ready").is_none());
+    assert_eq!(read(f.root.join("ack"))["deferred"], true);
+    let build = find(&r, "req.builder.run").unwrap();
+    assert_eq!(build["body"]["purpose"], "ready");
+    assert_eq!(build["body"]["head"], f.head());
+    assert!(build.get("id").is_none());
+    assert_eq!(r["handoff"]["role"]["asked"], json!([build["body"]["id"]]));
+    let usage = find(&r, "evt.roles.run").unwrap();
+    assert_eq!(usage["body"]["seat"], req["seat"]);
+    assert_eq!(usage["body"]["binding"], 1);
+}
+
+#[test]
+fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
+    let f = Fixture::new();
+    f.run.answer("cannot-start.json").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":"no such program"}),
+        "{r}"
+    );
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_no_provider(&r);
+    f.pushed(&r);
+    assert_eq!(f.run.runs().len(), 1);
+    assert!(r["handoff"].get("model").is_none());
+    assert!(find(&r, "req.builder.run").is_none());
+    assert!(find(&r, "evt.roles.ready").is_none());
+}
+
+fn assert_no_provider(r: &Value) {
+    assert!(find(r, "evt.roles.run").is_none(), "{r}");
+    assert!(r.get("run").is_none());
+    assert_eq!(r["record"]["can_write"], false);
+    assert_eq!(r["record"]["family"], Value::Null);
+}
+
+#[test]
+fn a_restarted_bridge_pushes_the_owed_commit_once() {
+    let f = Fixture::new();
+    let hook = f.forge.join("hooks/pre-receive");
+    script(&hook, "exit 1");
+    let req = assign();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["round_end"]["pushed"], false);
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert!(find(&r, "req.builder.run").is_none());
+    let first = f.head();
+    assert_eq!(r["record"]["end_head"], first);
+    assert_eq!(r["run"]["result_ok"], true);
+    let mut retry = read(
+        roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json"),
+    )["request"]
+        .take();
+    retry["owed"]["turn"] = json!("evt-first");
+    let blocked = f.turn(&retry);
+    assert_eq!(blocked["record"]["from_turn"], "evt-first");
+    assert_eq!(blocked["record"]["end_head"], first);
+    assert_eq!(blocked["record"]["forge_has"], false);
+    assert_eq!(blocked["record"]["owed_host"], req["binding"]["host"]);
+    fs::remove_file(hook).unwrap();
+    let result = f.turn(&retry);
+    assert_eq!(result["record"]["from_turn"], "evt-first");
+    assert_eq!(result["record"]["end_head"], first);
+    assert_eq!(result["record"]["forge_has"], true);
+    assert!(result["record"].get("owed_host").is_none());
+    assert_eq!(result["outcome"], "clean", "{result}");
+    assert_eq!(result["owed_end"]["turn"], "evt-first");
+    assert_eq!(result["owed_end"]["head"], first);
+    assert_eq!(result["owed_end"]["commits"], json!([first]));
+    assert_eq!(result["owed_end"]["pushed"], true);
+    assert!(result.get("round_end").is_none());
+    assert!(result["handoff"].get("model").is_none());
+    assert!(result.get("run").is_none());
+    assert_eq!(f.run.runs().len(), 1);
+    assert_eq!(
+        f.git
+            .run(&f.forge, ["rev-parse", "q12-fix"])
+            .unwrap()
+            .trim(),
+        first
+    );
+}
+
+#[test]
+fn a_dead_turn_keeps_its_link_and_the_followup_resumes() {
+    let f = Fixture::new();
+    let mut j = assign();
+    let initial = f.head();
+    let work = json!({"active":["earlier",initial],"stamp":{"seat":"impl-demo#12","family":"gpt","model":"old"}});
+    fs::write(f.src.parent().unwrap().join("work.json"), work.to_string()).unwrap();
+    fs::write(f.src.join("from-earlier"), "owed").unwrap();
+    j["binding"]["session"] = "continued".into();
+    let missing = f.turn(&j);
+    assert_eq!(missing["outcome"], "prep-failed");
+    assert!(missing.get("owed_end").is_none());
+    assert!(f.run.runs().is_empty());
+    assert_eq!(f.head(), initial);
+    j["owed"] = json!({"turn":"evt-earlier-end"});
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_eq!(r["owed_end"]["turn"], "evt-earlier-end");
+    assert_eq!(r["record"]["from_turn"], "evt-earlier-end");
+    let parent = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
+    assert_eq!(r["record"]["start_head"], parent.trim());
+    assert_eq!(r["owed_end"]["head"], parent.trim());
+    assert_eq!(r["round_end"]["commits"], json!([f.head()]));
+    assert!(
+        f.git
+            .run(&f.src, ["log", "-1", "--format=%B", "HEAD^"])
+            .unwrap()
+            .contains("gpt/old")
+    );
+    assert!(
+        f.run.runs()[0]["args"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|w| w == ["--resume", "continued"])
+    );
+}
+
+#[test]
+fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
+    let f = Fixture::new();
+    let mut j = assign();
+    let first = f.turn(&j);
+    let mut pass = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
+    pass["body"]["head"] = json!(f.head());
+    pass["env"]["about"]["head"] = json!(f.head());
+    // Keep the independent bridge envelope id from the tester example.
+    let build = find(&first, "req.builder.run").unwrap();
+    pass["body"]["build"] = build["body"]["id"].clone();
+    assert_ne!(pass["body"]["build"], pass["env"]["about"]["ask"]);
+    j["turn_id"] = "20261219T093000Z-impl-demo-12-2".into();
+    j["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    j["notes"][0]["note"] = pass;
+    let mut mixed = j.clone();
+    mixed["notes"]
+        .as_array_mut()
+        .unwrap()
+        .push(assign()["notes"][0].clone());
+    let output = f.command(&mixed).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(f.run.runs().len(), 1);
+    let mut wrong = j.clone();
+    wrong["notes"][0]["note"]["body"]["build"] = "20261218-170500-9c2e41".into();
+    let rejected = f.turn(&wrong);
+    assert!(find(&rejected, "evt.roles.ready").is_none());
+    assert_eq!(
+        rejected["handoff"]["role"]["asked"],
+        first["handoff"]["role"]["asked"]
+    );
+    j["handoff"]["record"] = rejected["handoff"].clone();
+    let ready = f.turn(&j);
+    assert_eq!(ready["handoff"]["role"]["asked"], json!([]));
+    assert_eq!(ready["outcome"], "clean", "{ready}");
+    assert_eq!(
+        find(&ready, "evt.roles.ready").unwrap()["about"]["head"],
+        f.head()
+    );
+    assert!(ready.get("run").is_none());
+    assert_eq!(f.run.runs().len(), 1);
+
+    let head = f.head();
+    let old = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
+    f.git
+        .run(&f.forge, ["update-ref", "refs/heads/q12-fix", old.trim()])
+        .unwrap();
+    let no_recovery = |r: &Value| {
+        assert!(find(r, "evt.roles.ready").is_none());
+        assert!(r.get("round_end").is_none(), "{r}");
+        assert_ne!(r["handoff"]["role"]["owed"], true);
+        assert!(r["record"].get("owed_host").is_none());
+        assert!(r["record"].get("forge_has").is_none());
+        assert!(
+            read(f.src.parent().unwrap().join("work.json"))
+                .get("active")
+                .is_none()
+        );
+    };
+    let stale = f.turn(&j);
+    no_recovery(&stale);
+    j["handoff"]["record"] = stale["handoff"].clone();
+    no_recovery(&f.turn(&j));
+    assert_eq!(
+        f.git
+            .run(&f.forge, ["rev-parse", "q12-fix"])
+            .unwrap()
+            .trim(),
+        old.trim()
+    );
+    let why = stale["failure"]["why"].as_str().unwrap();
+    assert!(why.contains(&head) && why.contains(old.trim()), "{why}");
+    assert!(find(&stale, "evt.roles.ready").is_none());
+    f.git
+        .run(&f.forge, ["update-ref", "refs/heads/q12-fix", &head])
+        .unwrap();
+    f.git
+        .run(&f.src, ["config", "status.showUntrackedFiles", "no"])
+        .unwrap();
+    fs::write(f.src.join("dirty"), "uncommitted").unwrap();
+    let dirty = f.turn(&j);
+    no_recovery(&dirty);
+    j["handoff"]["record"] = dirty["handoff"].clone();
+    no_recovery(&f.turn(&j));
+    assert_eq!(
+        fs::read_to_string(f.src.join("dirty")).unwrap(),
+        "uncommitted"
+    );
+    fs::remove_file(f.src.join("dirty")).unwrap();
+    f.git.run(&f.src, ["remote", "remove", "origin"]).unwrap();
+    no_recovery(&f.turn(&j));
+    assert_eq!(f.head(), head);
+    assert_eq!(f.run.runs().len(), 1);
+}
+
+#[test]
+fn a_soft_limit_exchange_ends_the_capped_run_and_commits_the_work() {
+    let f = Fixture::new();
+    Command::new("mkfifo")
+        .current_dir(&f.root)
+        .arg("wait")
+        .status()
+        .unwrap();
+    f.adaptor(
+        r#"echo '{"cap":"soft","limit":"time","soft":"1h"}' >&2
+exec cat wait"#,
+    );
+    let j = assign();
+    let mut child = f
+        .command(&j)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+    let mut warnings = vec![];
+    let warning = loop {
+        let line = lines.next().unwrap();
+        assert!(line.get("warning").is_some(), "{line}");
+        warnings.push(line.clone());
+        if line["warning"]["body"]["progress"]
+            .as_str()
+            .unwrap()
+            .contains("time")
+        {
+            break line;
+        }
+    };
+    let end = json!({"turn":j["turn_id"],"warning":warning["warning"]["id"],"decision":{"action":"end"},"reason":"finish"});
+    // Keep the bridge pipe open through completion.
+    writeln!(child.stdin.as_mut().unwrap(), "{end}").unwrap();
+    let r = lines.next().unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(r["failure"]["ending"]["kind"], "controller-ended", "{r}");
+    assert_eq!(r["record"]["can_write"], true);
+    f.pushed(&r);
+    let record = json!({"args":["--request","request","--json"],"request":j,"control":{"in":[end],"out":warnings},"result":r,"exit":0});
+    let errors = Contracts::open(&roots())
+        .unwrap()
+        .check("cmd.roles.turn.v2", &record);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_held_turn_lock_defers_the_turn() {
+    let f = Fixture::new();
+    let lock = fs::File::create(f.src.parent().unwrap().join("roles-turn.lock")).unwrap();
+    lock.lock().unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "busy");
+    assert!(f.run.runs().is_empty());
+}
+
+#[test]
+fn a_spent_allowance_keeps_the_previous_model_text_and_still_pushes() {
+    let f = Fixture::new();
+    let mut j = assign();
+    j["handoff"] = read(
+        roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json"),
+    )["request"]["handoff"]
+        .clone();
+    f.run.answer("claude-quota.json").unwrap();
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "quota", "{r}");
+    assert_eq!(r["run"]["result_ok"], false);
+    assert_eq!(r["record"]["phase"], "failed");
+    assert_eq!(r["record"]["ending"]["kind"], "allowance-spent");
+    assert!(r["handoff"].get("model").is_none());
+    assert!(
+        fs::read_to_string(f.root.join("prompt"))
+            .unwrap()
+            .contains("Drain answers once")
+    );
+    f.pushed(&r);
+}
+
+#[test]
+fn a_push_refusal_does_not_replace_the_run_ending() {
+    for (answer, kind, outcome) in [
+        ("claude-quota.json", "allowance-spent", "quota"),
+        ("time.json", "limit", "failed"),
+    ] {
+        let f = Fixture::new();
+        script(&f.forge.join("hooks/pre-receive"), "exit 1");
+        if kind == "limit" {
+            f.cap.answer(answer).unwrap();
+        } else {
+            f.run.answer(answer).unwrap();
+        }
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], outcome, "{r}");
+        assert_eq!(r["record"]["phase"], "failed");
+        assert_eq!(r["record"]["ending"]["kind"], kind);
+        assert_eq!(r["record"]["end_head"], f.head());
+        assert_eq!(r["record"]["forge_has"], false);
+        assert_eq!(r["handoff"]["role"]["owed"], true);
+        assert!(r["round_end"]["refusal"].is_string());
+    }
+}
+
+#[test]
+fn only_success_replaces_the_model_part_and_the_role_stamps_the_turn() {
+    let f = Fixture::new();
+    // #2501 writes the captured summary under the binding's directory.
+    let captures = f.root.join("sessions/impl-demo-12.2/captures");
+    fs::create_dir_all(&captures).unwrap();
+    let file = captures.join("turn.json");
+    let captured = json!({
+        "summary":json!({"turn":"wrong","done":"finished","layer":[]}).to_string(),
+        "actions":[{"kind":"command","at":"20261202T143205Z","argv":"echo password=hidden","exit":0}],
+        "files_changed":1
+    });
+    fs::write(&file, captured.to_string()).unwrap();
+    f.adaptor(&format!(
+        r#"run/program "$@" | sed '/"line":"result"/s|^{{|{{"capture":{},|'"#,
+        json!(file)
+    ));
+    let j = assign();
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_eq!(r["handoff"]["model"]["turn"], j["turn_id"], "{r}");
+    assert_eq!(r["handoff"]["model"]["done"], "finished");
+    assert_eq!(r["record"]["files_changed"], 1);
+    assert_eq!(r["record"]["actions"][0]["exit"], 0);
+    assert!(!r.to_string().contains("hidden"));
+    let hook = f.forge.join("hooks/pre-receive");
+    script(&hook, "exit 1");
+    let failed = f.turn(&j);
+    assert_eq!(failed["outcome"], "failed");
+    assert!(failed["handoff"].get("model").is_none());
+}
+
+#[test]
+fn a_refusal_at_the_start_is_in_the_prompt_and_paid_by_the_followup() {
+    let f = Fixture::new();
+    let hook = f.forge.join("hooks/pre-receive");
+    script(&hook, "exit 1");
+    let mut j = assign();
+    let first = f.turn(&j);
+    let earlier = f.head();
+    assert_eq!(first["round_end"]["pushed"], false);
+    // The bare forge accepts the next push only once the writer runs.
+    script(&hook, "test -f allow");
+    f.adaptor("touch forge.git/allow\nexec run/program \"$@\"");
+    j["owed"] = json!({"turn":"evt-first","refusal":"previous push refused"});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_eq!(r["owed_end"]["turn"], "evt-first");
+    assert_eq!(r["owed_end"]["pushed"], true);
+    assert_eq!(r["owed_end"]["head"], earlier);
+    assert_eq!(r["record"]["start_head"], earlier);
+    assert!(
+        fs::read_to_string(f.root.join("prompt"))
+            .unwrap()
+            .contains("push refused")
+    );
+}
+
+#[test]
+fn a_followup_can_repair_an_uncommitted_round_end() {
+    for (break_it, repair, reason) in [
+        (
+            "git -C \"$9\" checkout -q --detach",
+            "git -C \"$9\" checkout -q q12-fix",
+            "detached",
+        ),
+        (
+            r#"git -C "$9" checkout -q -b side
+git -C "$9" -c user.email=t@example.invalid -c user.name=t commit -q --allow-empty -m unrelated"#,
+            "git -C \"$9\" checkout -q q12-fix",
+            "branch side",
+        ),
+        ("touch \"$9/reject.rej\"", "rm \"$9/reject.rej\"", "hygiene"),
+    ] {
+        let f = Fixture::new();
+        f.adaptor(&format!("{break_it}\nexec run/program \"$@\""));
+        let mut j = assign();
+        let base = f.head();
+        let first = f.turn(&j);
+        if reason == "branch side" {
+            assert_ne!(f.head(), base);
+            assert_eq!(first["round_end"]["head"], base);
+        }
+        assert_eq!(first["round_end"]["pushed"], false, "{first}");
+        assert!(first["record"].get("end_head").is_none(), "{first}");
+        assert_eq!(first["record"]["forge_has"], false);
+        let original = json!("evt-original");
+        j["owed"] = json!({"turn":original,"refusal":first["round_end"]["refusal"]});
+        j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+        let mut alone = j.clone();
+        alone.as_object_mut().unwrap().remove("notes");
+        let held = f.turn(&alone);
+        assert_eq!(held["owed_end"]["turn"], original, "{held}");
+        assert_eq!(held["owed_end"]["pushed"], false);
+        assert_eq!(held["record"]["from_turn"], original);
+        assert!(held["record"].get("end_head").is_none());
+        assert_eq!(f.run.runs().len(), 1);
+        // The seat may be rebound on this host before the repair.
+        j["binding"]["number"] = json!(2);
+        j["binding"]["model"] = json!("replacement");
+        f.adaptor(&format!("{repair}\nexec run/program \"$@\""));
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert_eq!(r["owed_end"]["turn"], original);
+        assert_eq!(r["owed_end"]["pushed"], true);
+        let old = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
+        assert_eq!(r["owed_end"]["head"], old.trim());
+        assert_eq!(r["owed_end"]["commits"], json!([old.trim()]));
+        assert_eq!(r["round_end"]["commits"], json!([f.head()]));
+        assert_eq!(
+            f.git.run(&f.src, ["show", "HEAD^:file"]).unwrap(),
+            "change\n"
+        );
+        assert_eq!(
+            f.git.run(&f.src, ["show", "HEAD:file"]).unwrap(),
+            "change\nchange\n"
+        );
+        assert!(
+            f.git
+                .run(&f.src, ["ls-tree", "--name-only", "HEAD^", "reject.rej"])
+                .unwrap()
+                .is_empty()
+        );
+        let repair_message = f.git.run(&f.src, ["log", "-1", "--format=%B"]).unwrap();
+        assert!(
+            repair_message.contains("claude/replacement"),
+            "{repair_message}"
+        );
+        assert_eq!(r["record"]["start_head"], r["owed_end"]["head"]);
+        let message = f
+            .git
+            .run(&f.src, ["log", "-1", "--format=%B", "HEAD^"])
+            .unwrap();
+        assert!(message.contains("claude/claude-opus-5-5"), "{message}");
+        assert_eq!(r["record"]["model"], "replacement");
+        assert!(
+            fs::read_to_string(f.root.join("prompt"))
+                .unwrap()
+                .contains(reason)
+        );
+        f.pushed(&r);
+    }
+}
+
+fn conflicting_branches() -> Fixture {
+    let f = Fixture::new();
+    f.git.run(&f.src, ["checkout", "-q", "-b", "side"]).unwrap();
+    for (branch, content) in [("side", "theirs"), ("q12-fix", "ours")] {
+        f.git.run(&f.src, ["checkout", "-q", branch]).unwrap();
+        fs::write(f.src.join("both"), content).unwrap();
+        f.git.run(&f.src, ["add", "both"]).unwrap();
+        f.git.run(&f.src, ["commit", "-qm", content]).unwrap();
+    }
+    f
+}
+
+#[test]
+fn a_failed_checkpoint_keeps_the_old_writer_across_a_rebind() {
+    let f = conflicting_branches();
+    f.adaptor(
+        r#"git -C "$9" -c user.email=t@example.invalid -c user.name=t cherry-pick side >&2 || :
+exec run/program "$@""#,
+    );
+    let mut j = assign();
+    let first = f.turn(&j);
+    assert_eq!(first["round_end"]["pushed"], false, "{first}");
+    assert!(f.src.join(".git/CHERRY_PICK_HEAD").is_file());
+    let journal = f.src.parent().unwrap().join("work.json");
+    let old = read(&journal);
+    let start = f.head();
+    j["owed"] = json!({"turn":"evt-cherry","refusal":first["round_end"]["refusal"]});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    j["binding"]["number"] = json!(2);
+    j["binding"]["model"] = json!("replacement");
+    f.adaptor(
+        r#"git -C "$9" cherry-pick --quit
+echo resolved >"$9/both"
+git -C "$9" add both
+exec run/program "$@""#,
+    );
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(r["owed_end"]["turn"], "evt-cherry");
+    assert_eq!(r["owed_end"]["pushed"], false);
+    assert!(r.get("round_end").is_none());
+    assert!(r["record"].get("end_head").is_none());
+    assert_eq!(r["handoff"]["role"]["owed"], true);
+    assert_no_provider(&r);
+    assert_eq!(f.run.runs().len(), 1);
+    let retained = read(&journal);
+    assert_eq!(retained["active"], old["active"]);
+    assert_eq!(retained["stamp"], old["stamp"]);
+    assert_eq!(f.head(), start);
+    assert_eq!(fs::read_to_string(f.src.join("file")).unwrap(), "change\n");
+}
+
+#[test]
+fn a_repair_separates_the_old_work_from_the_merge_resolution() {
+    let f = conflicting_branches();
+    f.adaptor(
+        r#"git -C "$9" -c user.email=t@example.invalid -c user.name=t merge --no-edit side >&2 || :
+exec run/program "$@""#,
+    );
+    let mut j = assign();
+    let first = f.turn(&j);
+    assert_eq!(first["round_end"]["pushed"], false, "{first}");
+    assert!(first["record"].get("end_head").is_none());
+    j["owed"] = json!({"turn":"evt-merge","refusal":first["round_end"]["refusal"]});
+    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+    j["binding"]["number"] = json!(2);
+    j["binding"]["model"] = json!("replacement");
+    f.adaptor(
+        r#"echo resolved >"$9/both"
+git -C "$9" add both
+exec run/program "$@""#,
+    );
+    let r = f.turn(&j);
+    f.pushed(&r);
+    let git = |args| f.git.run(&f.src, args).unwrap();
+    assert_eq!(r["owed_end"]["head"], git(["rev-parse", "HEAD^"]).trim());
+    assert_eq!(r["record"]["start_head"], r["owed_end"]["head"]);
+    assert_eq!(git(["show", "HEAD^:both"]), "ours");
+    assert_eq!(git(["show", "HEAD^:file"]), "change\n");
+    assert_eq!(git(["show", "HEAD:both"]), "resolved\n");
+    assert_eq!(git(["rev-parse", "HEAD^2"]), git(["rev-parse", "side"]));
+}
+
+#[test]
+fn a_direct_checkout_keeps_its_state_outside_git_and_the_working_tree() {
+    let mut f = Fixture::new();
+    let root = f.src.parent().unwrap().to_owned();
+    fs::rename(&f.src, f.root.join("moved")).unwrap();
+    fs::rename(f.root.join("moved"), &root).unwrap();
+    f.src = root;
+    f.adaptor("echo \"$HGL_AI_TASK_DIR\" >task-dir\nexec run/program \"$@\"");
+    let r = f.turn(&assign());
+    f.pushed(&r);
+    let dir = PathBuf::from(fs::read_to_string(f.root.join("task-dir")).unwrap().trim());
+    assert!(!dir.starts_with(&f.src));
+    for file in ["roles-turn.lock", "work.json"] {
+        assert!(dir.join(file).is_file());
+        assert!(!f.src.join(".git").join(file).exists());
+    }
+}
+
+#[test]
+fn hard_limits_win_over_truncated_stdout() {
+    for limit in ["memory", "time"] {
+        let f = Fixture::new();
+        f.cap.answer(&format!("{limit}.json")).unwrap();
+        fs::write(f.root.join("truncated"), "").unwrap();
+        let r = f.turn(&assign());
+        assert_eq!(
+            r["failure"]["ending"],
+            json!({"kind":"limit","limit":limit}),
+            "{r}"
+        );
+        f.pushed(&r);
+    }
+}
+
+#[test]
+fn cap_and_pre_spawn_failures_name_the_start_error() {
+    let f = Fixture::new();
+    f.cap.answer("not-found.json").unwrap();
+    let why =
+        read(roots()[0].join("cap/cmd.cap.run.v1.examples/ok/not-found.json"))["error"].clone();
+    fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":why}),
+        "{r}"
+    );
+    assert_no_provider(&r);
+    f.pushed(&r);
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"echo '{"error":"where failed"}'; exit 1"#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"start-failed","why":"where failed"}),
+        "{r}"
+    );
+    assert_no_provider(&r);
+    assert_eq!(r["record"]["forge_has"], true);
+    assert_eq!(r["record"]["end_head"], f.head());
+    assert!(f.run.runs().is_empty());
+}
+
+#[test]
+fn quota_without_a_vendor_result_keeps_result_ok_null() {
+    let f = Fixture::new();
+    f.run.answer("claude-quota.json").unwrap();
+    // A rejected rate_limit_event can be the last vendor event.
+    f.adaptor(
+        r#"run/program "$@" >seat-lines || code=$?
+sed 's/"result_ok":false/"result_ok":null/' seat-lines
+exit "$code""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "quota", "{r}");
+    assert_eq!(r["run"].get("result_ok"), Some(&Value::Null));
+    assert!(r.get("failure").is_none());
+    f.pushed(&r);
+}
+
+#[test]
+fn quota_before_reading_the_prompt_survives_a_closed_pipe() {
+    let f = Fixture::new();
+    f.run.answer("claude-quota.json").unwrap();
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+exec run/program "$@" </dev/null"#,
+    );
+    let mut j = assign();
+    // Exceed the pipe capacity so the prompt cannot finish before exit.
+    j["thread"]["text"]["issue"]["body"] = json!("x".repeat(512 * 1024));
+    let r = f.turn(&j);
+    assert_eq!(r["outcome"], "quota", "{r}");
+    assert_eq!(r["run"]["result_ok"], false);
+    assert!(r.get("failure").is_none());
+    f.pushed(&r);
+}
+
+#[test]
+fn quota_cannot_mask_a_status_mismatch_or_bad_stdout() {
+    let f = Fixture::new();
+    f.run.answer("claude-quota.json").unwrap();
+    let mismatch = f.root.join("mismatch");
+    fs::write(&mismatch, "").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert!(r["failure"]["why"].as_str().unwrap().contains("cap status"));
+    assert!(r.get("run").is_none());
+    fs::remove_file(mismatch).unwrap();
+    f.adaptor(
+        r#"run/program "$@" || code=$?
+echo invalid
+exit "$code""#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert!(
+        r["failure"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("invalid adaptor JSON")
+    );
+    assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+    assert_eq!(r["failure"]["ending"]["exit"], 1);
+    f.pushed(&r);
+}
+
+#[test]
+fn invalid_streams_never_prove_a_binding() {
+    for finish in [
+        r#"run/program "$@"; echo bad"#,
+        r#"run/program "$@"; exit 1"#,
+        r#"run/program "$@" >out; cat out; tail -1 out"#,
+        r#"echo '{"line":"started"}'; exec run/program "$@""#,
+        r#"echo '{"line":"result","result_ok":null,"session_id":"s","quota":true,"ended":{"kind":"exited"}}'; exit 1"#,
+        r#"echo '{"line":"result","session_id":"s","result_ok":false,"ended":{"kind":"exited","status":1}}'; echo bad; exit 1"#,
+        r#"echo '{"line":"result","session_id":"s","result_ok":false,"ended":{"kind":"exited","status":1}}'; exit 0"#,
+    ] {
+        let f = Fixture::new();
+        f.adaptor(finish);
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], "failed", "{r}");
+        assert!(r.get("run").is_none(), "{r}");
+        assert!(find(&r, "req.builder.run").is_none());
+        f.pushed(&r);
+    }
+}
+
+#[test]
+fn a_crash_before_any_valid_line_keeps_the_writer_without_usage_or_proof() {
+    for finish in ["exit 1", r#"echo '{"line":"started"}'; exit 1"#] {
+        let f = Fixture::new();
+        let start = f.head();
+        f.adaptor(finish);
+        let j = assign();
+        let r = f.turn(&j);
+        f.pushed(&r);
+        assert_ne!(f.head(), start);
+        assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+        assert_eq!(r["record"]["can_write"], true);
+        assert_eq!(r["record"]["family"], j["binding"]["family"]);
+        assert_eq!(r["record"]["start_head"], start);
+        assert!(find(&r, "evt.roles.run").is_none());
+        assert!(r.get("run").is_none());
+    }
+}
+
+#[test]
+fn a_cap_supervisor_error_after_edits_keeps_the_writer() {
+    assert_cap_crash_keeps_writer("supervisor-error", "cap supervisor failed");
+}
+
+#[test]
+fn conflicting_cap_results_cannot_exclude_the_writer() {
+    assert_cap_crash_keeps_writer("conflicting-results", "duplicate cap result");
+}
+
+fn assert_cap_crash_keeps_writer(marker: &str, why: &str) {
+    let f = Fixture::new();
+    let start = f.head();
+    f.adaptor("exit 1");
+    fs::write(f.root.join(marker), "").unwrap();
+    let j = assign();
+    let r = f.turn(&j);
+    f.pushed(&r);
+    assert_ne!(f.head(), start);
+    assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+    assert_eq!(r["failure"]["why"], why);
+    assert_eq!(r["record"]["can_write"], true);
+    assert_eq!(r["record"]["family"], j["binding"]["family"]);
+    assert_eq!(r["record"]["start_head"], start);
+    assert!(find(&r, "evt.roles.run").is_none());
+    assert!(r.get("run").is_none());
+}
+
+#[test]
+fn cap_confirming_no_start_excludes_the_writer() {
+    let f = Fixture::new();
+    fs::write(f.root.join("not-started"), "").unwrap();
+    let r = f.turn(&assign());
+    assert_eq!(r["failure"]["ending"]["kind"], "start-failed");
+    assert_no_provider(&r);
+    assert!(r["record"].get("start_head").is_none());
+    assert!(f.run.runs().is_empty());
+    f.pushed(&r);
+}
+
+#[test]
+fn a_failed_model_returns_its_validated_session_for_resume() {
+    let finish = r#"echo '{"line":"result","session_id":"resume-me","result_ok":false,"ended":{"kind":"exited","status":1}}'
+exit 1"#;
+    for early in [false, true] {
+        let f = Fixture::new();
+        let mut j = assign();
+        if early {
+            j["thread"]["text"]["issue"]["body"] = json!("x".repeat(512 * 1024));
+            script(
+                &f.root.join("bin/seat-claude"),
+                &format!(
+                    r#"if [ "$1" = where ]; then exec location/program "$@"; fi
+{finish}"#
+                ),
+            );
+        } else {
+            f.adaptor(finish);
+        }
+        let r = f.turn(&j);
+        assert_eq!(r["outcome"], "failed");
+        assert_eq!(r["failure"]["ending"]["exit"], 1);
+        assert_eq!(r["run"], json!({"session":"resume-me","result_ok":false}));
+        assert!(find(&r, "req.builder.run").is_none());
+        f.pushed(&r);
+    }
+}
+
+#[test]
+fn a_valid_model_result_survives_a_nonzero_vendor_exit_without_ready() {
+    let f = Fixture::new();
+    f.adaptor(
+        r#"run/program "$@" >seat-lines
+sed 's/"status":0/"status":42/' seat-lines
+exit 1"#,
+    );
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "failed");
+    assert_eq!(r["failure"]["ending"]["exit"], 42);
+    let played = read(roots()[0].join("seat/cmd.seat.run.v1.examples/ok/codex-ok.json"));
+    assert_eq!(
+        r["run"],
+        json!({"session":played["result"]["session_id"],"result_ok":true})
+    );
+    assert!(find(&r, "req.builder.run").is_none());
+    assert!(find(&r, "evt.roles.ready").is_none());
+    f.pushed(&r);
+}
+
+#[test]
+fn an_exited_model_reports_its_own_exit_code() {
+    let f = Fixture::new();
+    f.adaptor(r#"echo '{"line":"result","result_ok":false,"error":"model stopped","ended":{"kind":"exited","status":42}}'
+exit 1"#);
+    let r = f.turn(&assign());
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"crashed","exit":42,"why":"model stopped"}),
+        "{r}"
+    );
+    f.pushed(&r);
+}
+
+#[test]
+fn the_kit_caller_supplies_the_live_turns_input() {
+    use hgl_ai_kit::command::{Command as _, Ctx};
+    let f = Fixture::new();
+    // Run the players from their fixture without changing the process cwd.
+    script(
+        &f.root.join("bin/hgl-ai"),
+        r#"
+cd "$(dirname "$0")/.."
+case "$1" in
+tree) tree/program "$@" | sed "s|work/demo-12|$PWD/work/demo-12|" ;;
+cap) exec cap/program "$@" </dev/null >&2 ;;
+esac"#,
+    );
+    script(
+        &f.root.join("bin/seat-claude"),
+        r#"
+cd "$(dirname "$0")/.."
+exec location/program "$@""#,
+    );
+    let request = assign();
+    let decision =
+        json!({"turn":request["turn_id"],"reason":"in-process stop","decision":{"action":"end"}});
+    let ctx = Ctx {
+        args: vec!["roles".into(), "turn".into()],
+        request: Some(request),
+        env: f
+            .command(&assign())
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_owned(), v?.to_owned())))
+            .collect(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let response = hgl_ai_roles::Roles::default()
+        .run_with_io(&ctx, &mut decision.to_string().as_bytes(), &mut out)
+        .unwrap()
+        .value;
+    assert_eq!(
+        response["failure"]["ending"],
+        json!({"kind":"controller-ended","reason":"in-process stop"}),
+        "{response}"
+    );
+}

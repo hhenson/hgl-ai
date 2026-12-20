@@ -1,0 +1,302 @@
+//! v2 soft_limit::beside. The bridge now takes the warning over stdout
+//! and authenticates the reply. Only cap owns the hard deadline.
+use crate::job::Job;
+use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use serde_json::{Value, json};
+use std::os::fd::BorrowedFd;
+use std::{
+    future::Future,
+    io::{BufRead, Write},
+    time::Duration,
+};
+use tokio::io::unix::AsyncFd;
+use tokio::{sync::mpsc, time::Instant};
+
+pub const HARD_SECS: u64 = 7200;
+pub type Replies = mpsc::Receiver<Value>;
+
+// A scoped reader on the kit's input. Never block the current-thread
+// runtime on a live pipe, or leave a reader behind when the turn wins.
+struct Pipe<'a> {
+    fd: AsyncFd<BorrowedFd<'a>>,
+    flags: OFlags,
+}
+impl Drop for Pipe<'_> {
+    fn drop(&mut self) {
+        let _ = fcntl_setfl(self.fd.get_ref(), self.flags);
+    }
+}
+
+pub async fn input(reader: &mut dyn BufRead, fd: Option<BorrowedFd<'_>>, tx: mpsc::Sender<Value>) {
+    let pipe = if let Some(fd) = fd {
+        let Ok(stat) = fstat(fd) else { return };
+        if matches!(
+            FileType::from_raw_mode(stat.st_mode),
+            FileType::Fifo | FileType::Socket
+        ) || std::io::IsTerminal::is_terminal(&fd)
+        {
+            let Ok(flags) = fcntl_getfl(fd) else { return };
+            // SAFETY: BorrowedFd fixes the descriptor and keeps it open
+            // through deregistration when this future is dropped.
+            let Ok(fd) =
+                (unsafe { AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) })
+            else {
+                return;
+            };
+            if fcntl_setfl(fd.get_ref(), flags | OFlags::NONBLOCK).is_err() {
+                return;
+            }
+            Some(Pipe { fd, flags })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut line = Vec::new();
+    loop {
+        // read_until retains partial lines across WouldBlock.
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) => {
+                if let Ok(v) = serde_json::from_slice(&line)
+                    && tx.send(v).await.is_err()
+                {
+                    return;
+                }
+                line.clear();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(pipe) = &pipe else { return };
+                let Ok(mut ready) = pipe.fd.readable().await else {
+                    return;
+                };
+                ready.clear_ready();
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+struct Control<'a> {
+    job: &'a Job,
+    hard_at: Instant,
+    current: Option<String>,
+    next: Option<Instant>,
+}
+impl<'a> Control<'a> {
+    fn new(job: &'a Job) -> Self {
+        Self {
+            job,
+            hard_at: Instant::now() + Duration::from_secs(HARD_SECS),
+            current: None,
+            next: None,
+        }
+    }
+    fn event(&mut self, progress: &str) -> Value {
+        let id = format!("soft-limit-{}", uuid::Uuid::new_v4().simple());
+        self.current = Some(id.clone());
+        self.next = None;
+        let mut body =
+            json!({"turn":self.job.turn_id,"progress":crate::redact::single_line(progress,2048)});
+        if let Some(item) = self.job.items().first() {
+            let env = &item.note["env"];
+            if let Some(from) = env["sender"]
+                .as_str()
+                .filter(|s| crate::job::matches(s, r"^[a-z0-9][a-z0-9_-]{0,31}$"))
+            {
+                body["note"] = json!({"seq":item.seq,"kind":env["kind"].as_str().unwrap().trim_start_matches("note."),"from":from});
+            }
+        }
+        json!({"warning":{"id":id,"kind":"evt.roles.limit","body":body,"about":self.job.task()}})
+    }
+    fn apply(&mut self, answer: &Value) -> Option<String> {
+        let now = Instant::now();
+        if now >= self.hard_at
+            || answer["turn"] != self.job.turn_id
+            || answer.get("v").is_some_and(|v| v != 1)
+        {
+            return None;
+        }
+        let reason = answer["reason"]
+            .as_str()
+            .filter(|r| (1..=512).contains(&r.chars().count()))?;
+        let scoped = answer.get("warning").is_some();
+        if scoped
+            && (self.current.is_none() || self.current.as_deref() != answer["warning"].as_str())
+        {
+            return None;
+        }
+        let d = &answer["decision"];
+        match d["action"].as_str()? {
+            "go-on" if scoped => {
+                let at = now.checked_add(Duration::from_secs(d["after_secs"].as_u64()?))?;
+                if at > now && at < self.hard_at {
+                    self.next = Some(at);
+                    self.current = None;
+                }
+                None
+            }
+            "end" => Some(crate::redact::single_line(reason, 512)),
+            _ => None,
+        }
+    }
+}
+
+pub async fn beside<T>(
+    turn: impl Future<Output = T>,
+    job: &Job,
+    mut replies: Replies,
+    mut limits: mpsc::Receiver<String>,
+    out: &mut dyn Write,
+    stop: impl FnOnce(),
+) -> (T, Option<String>) {
+    let mut control = Control::new(job);
+    tokio::pin!(turn);
+    loop {
+        let event = tokio::select! {
+            biased;
+            done=&mut turn=>return (done,None),
+            Some(line)=limits.recv()=>control.event(&line),
+            _=tokio::time::sleep_until(control.next.unwrap_or(control.hard_at)),if control.next.is_some()=>control.event("still running after go-on"),
+            Some(answer)=replies.recv()=>{
+                if let Some(reason)=control.apply(&answer){
+                    stop();
+                    return (turn.await,Some(reason))
+                }
+                continue;
+            }
+        };
+        // A lost output pipe must not skip the round end.
+        let _ = writeln!(out, "{event}").and_then(|_| out.flush());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::example;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_early_finish_wins_over_a_warning_and_a_late_end() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let (send, replies) = mpsc::channel(1);
+        let (cross, limits) = mpsc::channel(1);
+        send.send(json!({"turn":j.turn_id,"reason":"stop","decision":{"action":"end"}}))
+            .await
+            .unwrap();
+        cross.send("over".to_string()).await.unwrap();
+        let mut lines = Vec::new();
+        let result = beside(async { 42 }, &j, replies, limits, &mut lines, || {
+            panic!("already finished")
+        })
+        .await;
+        assert_eq!(result, (42, None));
+        assert!(lines.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_on_moves_only_the_soft_deadline_and_uses_a_fresh_warning() {
+        struct Output(Vec<u8>, mpsc::UnboundedSender<Value>);
+        impl Write for Output {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.1
+                    .send(serde_json::from_slice(&self.0).unwrap())
+                    .unwrap();
+                self.0.clear();
+                Ok(())
+            }
+        }
+        let j = Job::parse(&example("assign")).unwrap();
+        let (send, replies) = mpsc::channel(1);
+        let (cross, limits) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut output = Output(vec![], tx);
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let run = beside(done, &j, replies, limits, &mut output, || {
+            stop.send(()).unwrap()
+        });
+        let answer = async {
+            cross
+                .send(format!("password=hidden {}", "x".repeat(4500)))
+                .await
+                .unwrap();
+            let first = rx.recv().await.unwrap();
+            let progress = first["warning"]["body"]["progress"].as_str().unwrap();
+            assert!(progress.len() <= 2048 && !progress.contains("hidden"));
+            let mut decision = json!({"turn":j.turn_id,"warning":first["warning"]["id"],"reason":"keep going",
+                "decision":{"action":"go-on","after_secs":30}});
+            send.send(decision.clone()).await.unwrap();
+            let next = rx.recv().await.unwrap();
+            assert_ne!(first["warning"]["id"], next["warning"]["id"]);
+            decision["warning"] = next["warning"]["id"].clone();
+            decision["decision"] = json!({"action":"end"});
+            decision["reason"] = "stop".into();
+            send.send(decision).await.unwrap();
+        };
+        let ((done, reason), ()) = tokio::join!(run, answer);
+        done.unwrap();
+        assert_eq!(reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_on_to_or_beyond_the_hard_limit_leaves_the_warning_open() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let mut ctrl = Control::new(&j);
+        let event = ctrl.event("still running");
+        for secs in [0, HARD_SECS, HARD_SECS + 1, u64::MAX] {
+            ctrl.apply(
+                &json!({"turn":j.turn_id,"warning":event["warning"]["id"],"reason":"renew",
+                "decision":{"action":"go-on","after_secs":secs}}),
+            );
+            assert!(ctrl.current.is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn go_on_applies_to_the_live_turn_and_rejects_foreign_stale_and_duplicate_answers() {
+        let j = Job::parse(&example("assign")).unwrap();
+        let mut control = Control::new(&j);
+        let first = control.event("working");
+        let mut answer = json!({"turn":"wrong","warning":first["warning"]["id"],"decision":{"action":"go-on","after_secs":30},"reason":"more"});
+        control.apply(&answer);
+        assert!(control.current.is_some());
+        answer["turn"] = json!(j.turn_id);
+        control.apply(&answer);
+        assert!(control.current.is_none());
+        answer["decision"] = json!({"action":"end"});
+        assert!(control.apply(&answer).is_none());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let second = control.event("again");
+        assert_ne!(first["warning"]["id"], second["warning"]["id"]);
+        assert!(control.apply(&answer).is_none());
+        answer["warning"] = second["warning"]["id"].clone();
+        tokio::time::advance(Duration::from_secs(HARD_SECS)).await;
+        assert!(control.apply(&answer).is_none());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn end_stops_the_live_turn_once_with_controller_ended_and_no_retry() {
+        use hgl_ai_kit::testing::player::Contracts;
+        let req = example("assign");
+        let j = Job::parse(&req).unwrap();
+        let mut ctrl = Control::new(&j);
+        let event = ctrl.event("still running");
+        let mut end = json!({"turn":j.turn_id,"warning":event["warning"]["id"],"reason":"stop","decision":{"action":"end"}});
+        assert_eq!(ctrl.apply(&end).as_deref(), Some("stop"));
+        let record = json!({"args":["--request","turn.json","--json"],"request":req,"control":{"out":[event],"in":[end]},"exit":0,
+          "result":{"messages":[],"outcome":"failed","failure":{"turn_id":j.turn_id,"why":"stop","ending":{"kind":"controller-ended","reason":"stop"}}}});
+        let mut contracts =
+            Contracts::open(&[
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
+            ])
+            .unwrap();
+        let errors = contracts.check("cmd.roles.turn.v2", &record);
+        assert!(errors.is_empty(), "{errors:?}");
+        end.as_object_mut().unwrap().remove("warning");
+        assert_eq!(Control::new(&j).apply(&end).as_deref(), Some("stop"));
+    }
+}

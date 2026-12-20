@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "comment-503-edit",
+    "kind": "evt.forge.comment",
+    "v": 1,
+    "time": "20261219T100300Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "pr": 18
+    }
+  },
+  "body": {
+    "kind": "comment-edited",
+    "number": 18,
+    "comment": 503,
+    "body": "Added tests for both line endings.",
+    "at": "2026-12-19T10:03:00Z",
+    "revision": {
+      "updated_at": "2026-12-19T10:03:00Z",
+      "fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  }
+}

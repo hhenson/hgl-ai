@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "comment-503",
+    "kind": "evt.forge.comment",
+    "v": 1,
+    "time": "20261219T100200Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "pr": 18
+    }
+  },
+  "body": {
+    "kind": "comment-created",
+    "number": 18,
+    "comment": 503,
+    "author": "alex",
+    "at": "2026-12-19T10:02:00Z",
+    "body": "Added a test.",
+    "review": 45,
+    "thread": {
+      "id": "502",
+      "path": "src/lines.rs",
+      "line": 42
+    }
+  }
+}
