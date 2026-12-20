@@ -2180,11 +2180,9 @@ async fn execute_job(
             let job = job.clone();
             let (bus, lane, budget) = (bus.clone(), lane.clone(), budget.clone());
             tokio::spawn(async move {
-                let mut written = false;
                 while let Some(s) = rx.recv().await {
-                    written = forward_progress(&bus, &lane, &budget, &job, seq, &s).await;
+                    forward_progress(&bus, &lane, &budget, &job, seq, &s).await;
                 }
-                written
             })
         };
         // What the head was merged onto: the verdict binds it (BUILD-15).
@@ -2407,7 +2405,7 @@ async fn execute_job(
                 (drive.await, closed)
             }
         };
-        let forwarded = fwd.await.unwrap_or(false);
+        let _ = fwd.await;
         if closed && driven.summary.status == BuildStatus::Stopped {
             driven.summary.reason = Some("ahead pull request landed or closed".into());
         }
@@ -2428,7 +2426,9 @@ async fn execute_job(
         if driven.unreachable {
             // A census abort uses the fresh retry checkout in serial mode.
             // Only a hard fence requires takeover before another attempt.
-            if !saved && (fenced || !forwarded) {
+            // Shutdown can return the job to the inbox during the wait.
+            // Redelivery must be able to recover the drive from local disk.
+            if !saved {
                 return Some(driver::not_run(
                     driven.summary,
                     "could not save interrupted build attempt",

@@ -1357,28 +1357,7 @@ async fn wait_for_lane(
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn proxy_builder_holds_jobs_while_unreachable_retries_a_drop_and_cleans_up_at_shutdown() {
-    let n = nats();
-    let bus = Arc::new(
-        Bus::connect_url(n.url(), Some(n.token().to_string()))
-            .await
-            .unwrap(),
-    );
-    bus.provision().await.unwrap();
-    let w = World::new();
-    if w.conn().is_none() {
-        return;
-    }
-    let recipe = r#"
-repo = "demo"
-[[step]]
-name = "build"
-run = 'test -f main.c && mkdir -p "$CARGO_BUILD_BUILD_DIR" && echo warm > "$CARGO_BUILD_BUILD_DIR/marker"'
-time = "2m"
-"#;
-    store::recipe_put(&bus, recipe, None).await.unwrap();
-
+fn proxy_service(w: &World) -> (Vec<Arc<service::Lane>>, Settings) {
     let mut cfg = hgl_ai_config::Config::new("lab1");
     cfg.paths.work_root = w.root.join("work").display().to_string();
     cfg.paths.data_dir = w.root.join("data").display().to_string();
@@ -1411,6 +1390,86 @@ time = "2m"
         wait_for_outgoing: false,
         handover_timeout: None,
     };
+    (lanes, settings)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_after_forwarding_a_drop_without_any_local_checkpoint() {
+    use hgl_ai_test_hub::signal::{Gate, Signal};
+    let w = World::new();
+    if w.conn().is_none() {
+        return;
+    }
+    let n = nats();
+    let bus = Arc::new(
+        Bus::connect_url(n.url(), Some(n.token().to_string()))
+            .await
+            .unwrap(),
+    );
+    bus.provision().await.unwrap();
+    let (lanes, settings) = proxy_service(&w);
+    let id = "20261219-200001-abcdef";
+    let dir = lanes[0].logs.join(id);
+    let started = Signal::new(&w.root.join("started"));
+    let gate = Gate::new(&w.root.join("release"));
+    let recipe = format!(
+        r#"repo = "demo"
+[[step]]
+name = "build"
+run = 'echo start > {0}/started && read -r token < {0}/release'
+"#,
+        w.root.display()
+    );
+    store::recipe_put(&bus, &recipe, None).await.unwrap();
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let svc = tokio::spawn(service::serve(bus.clone(), lanes, settings, rx));
+    let (note, _) = job(id, &w.head);
+    bus.send(&note).await.unwrap();
+    assert_eq!(started.next().await, "start");
+    for name in ["status.json.tmp", "interrupted.json.tmp"] {
+        std::fs::create_dir(dir.join(name)).unwrap();
+    }
+    w.down(true);
+    let drained = bus.wait_run(id, |s| s.ended_at.is_some()).await.unwrap();
+    stop.send(true).unwrap();
+    gate.release();
+    svc.await.unwrap().unwrap();
+    let result = store::run_get(&bus, id).await.unwrap().unwrap();
+    assert_eq!(result.status, BuildStatus::NotRun);
+    assert_eq!(
+        result.reason.as_deref(),
+        Some("could not save interrupted build attempt")
+    );
+    assert_eq!(result.steps, drained.steps);
+    assert_eq!(
+        result.steps[0].status,
+        hgl_ai_proto::build::StepStatus::Stopped
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_builder_holds_jobs_while_unreachable_retries_a_drop_and_cleans_up_at_shutdown() {
+    let n = nats();
+    let bus = Arc::new(
+        Bus::connect_url(n.url(), Some(n.token().to_string()))
+            .await
+            .unwrap(),
+    );
+    bus.provision().await.unwrap();
+    let w = World::new();
+    if w.conn().is_none() {
+        return;
+    }
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "build"
+run = 'test -f main.c && mkdir -p "$CARGO_BUILD_BUILD_DIR" && echo warm > "$CARGO_BUILD_BUILD_DIR/marker"'
+time = "2m"
+"#;
+    store::recipe_put(&bus, recipe, None).await.unwrap();
+
+    let (lanes, settings) = proxy_service(&w);
     // A leftover job directory and an old proxy's cache slot, removed by the startup
     // cleanup (one that cannot be removed: `leftovers_that_cannot_be_removed_hold_no_job`).
     let jobs = w.remote.join("jobs");
