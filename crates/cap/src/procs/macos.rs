@@ -99,8 +99,8 @@ impl IncompleteCensus {
     }
 }
 
-pub(crate) struct Sample {
-    pub members: Vec<Process>,
+pub(crate) struct Sample<P = Process> {
+    pub members: Vec<P>,
     pub rss: u64,
     pub(super) gap: Option<Gap>,
 }
@@ -137,60 +137,29 @@ impl StepTree {
     /// seen during that census, replaced, or lost before classification
     /// invalidates it. Only a process already dead before the census can
     /// be skipped without checking its profile (it can no longer fork).
-    /// Fork churn in the builder's other builds keeps adding PIDs, so the
-    /// census is the first listing whose every PID was bound before it
-    /// was taken ([`settle`], hgl-ai#2364).
+    /// [`settle`] retries fork and exit races within one budget.
     fn sweep(&self, leader: u32, gate: Option<(u32, u64)>) -> io::Result<Sample> {
         self.check_files()?;
-        let (census, mut bound) = settle(leader, user_pids, |pid| {
-            if let Some(birth) = super::imp::zombie_birth(pid) {
-                Bound::Zombie(birth)
-            } else if let Ok(process) = Process::open(pid) {
-                Bound::Pinned(process)
-            } else {
-                Bound::Unbound
-            }
-        })?;
-        let mut sample = Sample::new();
-        for pid in census {
-            if pid == leader {
-                continue;
-            }
-            let binding = bound.remove(&pid);
-            if let Some(Bound::Pinned(p)) = binding {
+        let sample = settle(
+            leader,
+            user_pids,
+            Process::open,
+            super::imp::zombie_birth,
+            |pid, p| {
                 // Recovery includes the recorded shell even if it had not
                 // yet exec'd sandbox-exec when its supervisor died.
-                let matched = match gate {
-                    Some((id, token)) if id == pid => p.start_token().and_then(|current| {
-                        if current == token {
-                            Ok(true)
-                        } else {
-                            self.contains(pid)
-                        }
-                    }),
-                    _ => self.contains(pid),
+                let shell = match gate {
+                    Some((id, token)) if id == pid => p.start_token()? == token,
+                    _ => false,
                 };
-                let rss = matches!(matched, Ok(true)).then(|| get(pid)).flatten();
-                if matched.is_err() {
-                    sample.gap = Some(Gap::ProfileQuery);
-                } else if p.handle.still(pid).is_err() {
-                    sample.gap = Some(Gap::IdentityChanged);
-                } else if matches!(matched, Ok(true)) {
-                    sample.members.push(p);
-                    // get's BSD-only fallback has no task memory. Keep the
-                    // pinned signal target even when we cannot measure it.
-                    sample.add_rss(rss.map(|info| info.rss), Gap::WorkerRss);
+                if shell || self.contains(pid)? {
+                    Ok(Profile::Worker(get(pid).map(|info| info.rss)))
+                } else {
+                    Ok(Profile::Other)
                 }
-            } else {
-                sample.gap = match binding {
-                    Some(Bound::Zombie(birth)) if super::imp::zombie_birth(pid) == Some(birth) => {
-                        continue;
-                    }
-                    Some(_) => Some(Gap::Unpinned),
-                    None => Some(Gap::NewProcess),
-                };
-            }
-        }
+            },
+            |pid, p| p.handle.still(pid).is_ok(),
+        )?;
         // Missing inputs could hide a worker or misclassify the supervisor.
         // Reject that census before using either its signals or its emptiness.
         self.check_files()?;
@@ -288,7 +257,7 @@ fn verification_sample(mut sweep: impl FnMut() -> io::Result<Sample>) -> io::Res
     Err(io::Error::other("incomplete builder profile census"))
 }
 
-impl Sample {
+impl<P> Sample<P> {
     fn new() -> Self {
         Self {
             members: Vec::new(),
@@ -301,6 +270,16 @@ impl Sample {
         self.gap.is_none()
     }
 
+    pub(crate) fn add_rss(&mut self, rss: Option<u64>, gap: Gap) {
+        if let Some(bytes) = rss.filter(|n| *n > 0) {
+            self.rss = self.rss.saturating_add(bytes);
+        } else {
+            self.gap = Some(gap);
+        }
+    }
+}
+
+impl Sample {
     pub(super) fn verify_pair(&self, leader: u32, worker: u32) -> io::Result<()> {
         if !self.complete()
             || self.members.len() != 2
@@ -326,14 +305,6 @@ impl Sample {
         Ok(())
     }
 
-    pub(crate) fn add_rss(&mut self, rss: Option<u64>, gap: Gap) {
-        if let Some(bytes) = rss.filter(|n| *n > 0) {
-            self.rss = self.rss.saturating_add(bytes);
-        } else {
-            self.gap = Some(gap);
-        }
-    }
-
     pub(crate) fn signal(&self, signal: i32) {
         for p in &self.members {
             let _ = p.signal(signal);
@@ -350,38 +321,85 @@ enum Bound<P> {
     Unbound,
 }
 
-/// The census listing and the binding of each PID [`settle`] tried to pin.
-type Settled<P> = (Vec<u32>, BTreeMap<u32, Bound<P>>);
+enum Profile {
+    Other,
+    Worker(Option<u64>),
+}
 
-/// Bind every listed PID except the leader, then list again, until a listing
-/// holds only PIDs bound before it was taken: that listing is the census, and
-/// every identity it classifies was pinned before it, as with a single pin
-/// pass. A process forked between two listings is pinned in the next round
-/// instead of invalidating the census, so the race window is one listing
-/// rather than a whole classification pass. After [`MAX_INCOMPLETE`] rounds
-/// the last listing is returned; its unbound PIDs are the caller's gaps.
+/// Bind before listing, then check each identity after its profile and RSS.
+/// A fork during binding or an exit during classification costs one round
+/// from the same budget. Only one listing contributes to the result, even
+/// on exhaustion, when its known workers still need signalling and charging.
 fn settle<P>(
     leader: u32,
     mut list: impl FnMut() -> io::Result<Vec<u32>>,
-    mut bind: impl FnMut(u32) -> Bound<P>,
-) -> io::Result<Settled<P>> {
+    mut pin: impl FnMut(u32) -> io::Result<P>,
+    mut zombie_birth: impl FnMut(u32) -> Option<(u64, u64)>,
+    mut query: impl FnMut(u32, &P) -> io::Result<Profile>,
+    mut still: impl FnMut(u32, &P) -> bool,
+) -> io::Result<Sample<P>> {
+    let mut classify = |pid, p: &P| {
+        // Exit or PID reuse can itself make a token or profile query fail.
+        // Check the pin before interpreting either success or failure.
+        let profile = query(pid, p);
+        if !still(pid, p) {
+            return Err(Gap::IdentityChanged);
+        }
+        profile.map_err(|_| Gap::ProfileQuery)
+    };
     let mut bound = BTreeMap::new();
     let ready = |bound: &BTreeMap<u32, Bound<P>>, pid: &u32| {
         *pid == leader || matches!(bound.get(pid), Some(Bound::Pinned(_) | Bound::Zombie(_)))
     };
     let mut listed = list()?;
-    for _ in 0..MAX_INCOMPLETE {
+    let mut remaining = MAX_INCOMPLETE;
+    loop {
+        remaining -= 1;
         for &pid in &listed {
             if !ready(&bound, &pid) {
-                bound.insert(pid, bind(pid));
+                let binding = match zombie_birth(pid) {
+                    Some(birth) => Bound::Zombie(birth),
+                    None => pin(pid).map_or(Bound::Unbound, Bound::Pinned),
+                };
+                bound.insert(pid, binding);
             }
         }
         listed = list()?;
-        if listed.iter().all(|pid| ready(&bound, pid)) {
-            break;
+        if remaining > 0 && !listed.iter().all(|pid| ready(&bound, pid)) {
+            continue;
         }
+
+        let mut sample = Sample::new();
+        for &pid in &listed {
+            if pid == leader {
+                continue;
+            }
+            let gap = match bound.remove(&pid) {
+                Some(Bound::Pinned(p)) => match classify(pid, &p) {
+                    Ok(Profile::Other) => continue,
+                    Ok(Profile::Worker(rss)) => {
+                        sample.members.push(p);
+                        sample.add_rss(rss, Gap::WorkerRss);
+                        continue;
+                    }
+                    Err(gap) => gap,
+                },
+                Some(Bound::Zombie(birth)) if zombie_birth(pid) == Some(birth) => continue,
+                Some(_) => Gap::Unpinned,
+                None => Gap::NewProcess,
+            };
+            // A later race must not hide a profile or memory failure.
+            if !matches!(sample.gap, Some(Gap::ProfileQuery | Gap::WorkerRss)) {
+                sample.gap = Some(gap);
+            }
+        }
+        if remaining == 0 || !matches!(sample.gap, Some(Gap::Unpinned | Gap::IdentityChanged)) {
+            return Ok(sample);
+        }
+        // The failed listing seeds new pins. Only a subsequent listing can
+        // establish that a vanished process left no descendants.
+        bound.clear();
     }
-    Ok((listed, bound))
 }
 
 /// Only this service account's processes. A short, truncated or failed
@@ -548,10 +566,6 @@ mod tests {
         assert_eq!(attempts, 2);
     }
 
-    fn bind_all(pid: u32) -> Bound<u32> {
-        Bound::Pinned(pid)
-    }
-
     #[test]
     fn churn_between_listings_is_pinned_before_the_census() {
         // Each listing adds a fork from another build until it goes quiet.
@@ -562,58 +576,223 @@ mod tests {
             vec![2, 3, 4],
         ];
         let mut calls = 0;
-        let (census, bound) = settle(
+        let sample = settle(
             9,
             || {
                 calls += 1;
                 Ok(listings[calls - 1].clone())
             },
-            bind_all,
+            |pid| {
+                assert_ne!(pid, 9);
+                Ok(pid)
+            },
+            |_| None,
+            |_, _| Ok(Profile::Worker(Some(10))),
+            |_, _| true,
         )
         .unwrap();
         assert_eq!(calls, 4);
-        assert_eq!(census, vec![2, 3, 4]);
-        assert!(
-            census
-                .iter()
-                .all(|pid| matches!(bound.get(pid), Some(Bound::Pinned(_))))
-        );
-        assert!(!bound.contains_key(&9));
+        assert!(sample.complete());
+        assert_eq!(sample.members, vec![2, 3, 4]);
     }
 
     #[test]
     fn persistent_churn_or_an_unpinnable_pid_stays_a_gap() {
         let mut next = 10;
-        let (census, bound) = settle(
+        let sample = settle(
             0,
             || {
                 next += 1;
                 Ok(vec![1, next])
             },
-            bind_all,
+            Ok,
+            |_| None,
+            |_, _| Ok(Profile::Worker(Some(10))),
+            |_, _| true,
         )
         .unwrap();
         assert_eq!(next, 11 + MAX_INCOMPLETE as u32);
-        assert!(!bound.contains_key(&census[1]));
+        assert!(matches!(sample.gap, Some(Gap::NewProcess)));
+        assert_eq!(sample.members, [1]);
 
         let mut binds = 0;
-        let (census, bound) = settle(
+        let sample = settle(
             0,
             || Ok(vec![1, 2]),
             |pid| {
                 binds += 1;
                 if pid == 2 {
-                    Bound::Unbound
+                    Err(io::ErrorKind::NotFound.into())
                 } else {
-                    Bound::Pinned(pid)
+                    Ok(pid)
                 }
             },
+            |_| None,
+            |_, _| Ok(Profile::Worker(Some(10))),
+            |_, _| true,
         )
         .unwrap();
-        assert_eq!(census, vec![1, 2]);
-        assert!(matches!(bound.get(&2), Some(Bound::Unbound)));
+        assert!(matches!(sample.gap, Some(Gap::Unpinned)));
+        assert_eq!(sample.members, [1]);
         // The unpinnable PID is retried each round, the pinned one only once.
         assert_eq!(binds, 1 + MAX_INCOMPLETE);
+    }
+
+    #[test]
+    fn exit_during_classification_needs_a_fresh_census_of_descendants() {
+        // PID 2 forked 3 before exiting. Neither the missing identity nor
+        // the first sighting of 3 is enough to finish the sweep.
+        let mut listings = [vec![1, 2], vec![1, 2], vec![3], vec![3]].into_iter();
+        let sample = settle(
+            0,
+            || Ok(listings.next().unwrap()),
+            Ok,
+            |_| None,
+            |pid, _| match pid {
+                1 => Ok(Profile::Worker(Some(10))),
+                2 => Ok(Profile::Other),
+                3 => Ok(Profile::Worker(Some(20))),
+                _ => unreachable!(),
+            },
+            |pid, _| pid != 2,
+        )
+        .unwrap();
+        assert!(listings.next().is_none());
+        assert!(sample.complete());
+        assert_eq!(sample.members, [3]);
+        assert_eq!(sample.rss, 20);
+    }
+
+    #[test]
+    fn a_reused_zombie_pid_must_be_pinned_before_it_can_match() {
+        let listings = std::cell::Cell::new(0);
+        let sample = settle(
+            0,
+            || {
+                listings.set(listings.get() + 1);
+                Ok(vec![7])
+            },
+            |pid| Ok((pid, listings.get())),
+            |_| (listings.get() == 1).then_some((1, 2)),
+            |_, _| Ok(Profile::Worker(Some(100))),
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(listings.get(), 3);
+        assert!(sample.complete());
+        assert_eq!(sample.members, [(7, 2)]);
+        assert_eq!(sample.rss, 100);
+    }
+
+    #[test]
+    fn a_failed_relist_after_identity_loss_cannot_prove_absence() {
+        let mut listings = [
+            Ok(vec![7]),
+            Ok(vec![7]),
+            Err(io::ErrorKind::PermissionDenied.into()),
+        ]
+        .into_iter();
+        let result = settle(
+            0,
+            || listings.next().unwrap(),
+            Ok,
+            |_| None,
+            |_, _| Ok(Profile::Other),
+            |_, _| false,
+        );
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn sustained_identity_churn_shares_the_fork_budget_and_keeps_a_survivor() {
+        let mut listings = 0;
+        let mut generation = 0;
+        let sample = settle(
+            0,
+            || {
+                listings += 1;
+                Ok(if listings == 1 { vec![1] } else { vec![1, 2] })
+            },
+            |pid| {
+                if pid == 1 {
+                    generation += 1;
+                    Ok((pid, generation))
+                } else {
+                    Ok((pid, 1))
+                }
+            },
+            |_| None,
+            |_, _| Ok(Profile::Worker(Some(50))),
+            |pid, _| pid != 1,
+        )
+        .unwrap();
+        assert_eq!(listings, MAX_INCOMPLETE + 1);
+        assert_eq!(generation, MAX_INCOMPLETE - 1);
+        assert!(matches!(sample.gap, Some(Gap::IdentityChanged)));
+        assert_eq!(sample.members, [(2, 1)]);
+        assert_eq!(sample.rss, 50);
+    }
+
+    #[test]
+    fn a_failed_query_retries_only_if_the_pinned_identity_was_lost() {
+        // The same error can mean a denied query or reuse by another UID.
+        for stable in [true, false] {
+            let mut listings = 0;
+            let sample = settle(
+                0,
+                || {
+                    listings += 1;
+                    Ok(vec![7])
+                },
+                Ok,
+                |_| None,
+                |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+                |_, _| stable,
+            )
+            .unwrap();
+            if stable {
+                assert_eq!(listings, 2);
+                assert!(matches!(sample.gap, Some(Gap::ProfileQuery)));
+            } else {
+                assert_eq!(listings, MAX_INCOMPLETE + 1);
+                assert!(matches!(sample.gap, Some(Gap::IdentityChanged)));
+            }
+        }
+    }
+
+    #[test]
+    fn churn_cannot_mask_a_failed_profile_query_or_missing_worker_rss() {
+        for missing_rss in [false, true] {
+            let mut listings = 0;
+            let sample = settle(
+                0,
+                || {
+                    listings += 1;
+                    Ok(vec![1, 2, 3])
+                },
+                Ok,
+                |_| None,
+                |pid, _| match pid {
+                    1 if missing_rss => Ok(Profile::Worker(None)),
+                    1 => Err(io::ErrorKind::PermissionDenied.into()),
+                    _ => Ok(Profile::Worker(Some(50))),
+                },
+                |pid, _| pid != 2,
+            )
+            .unwrap();
+            assert_eq!(listings, 2);
+            if missing_rss {
+                assert!(matches!(sample.gap, Some(Gap::WorkerRss)));
+                assert_eq!(sample.members, [1, 3]);
+            } else {
+                assert!(matches!(sample.gap, Some(Gap::ProfileQuery)));
+                assert_eq!(sample.members, [3]);
+            }
+            assert_eq!(sample.rss, 50);
+        }
     }
 
     #[test]
@@ -708,7 +887,7 @@ mod tests {
     #[test]
     fn missing_task_data_is_not_a_zero_byte_process() {
         for rss in [None, Some(0)] {
-            let mut sample = Sample::new();
+            let mut sample = Sample::<Process>::new();
             sample.add_rss(Some(100), Gap::WorkerRss);
             sample.add_rss(rss, Gap::WorkerRss);
             assert!(!sample.complete());
