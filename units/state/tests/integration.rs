@@ -121,3 +121,16 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
         .collect();
     assert_eq!(repos, ["zed", "gamma", "alpha", "beta", "hgl-ai"]);
 }
+
+mod support;
+
+#[tokio::test]
+async fn two_large_skips_fit_live_jetstream_and_replay() {
+    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let live = LaidOut::start(&layout, &["state"]).await;
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(live.connect("state", Arc::new(UtcClock)).await.unwrap()),
+    };
+    support::large_skips(&c).await;
+}

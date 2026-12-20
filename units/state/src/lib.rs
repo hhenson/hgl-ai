@@ -278,10 +278,9 @@ fn valid_turn(b: &Value) -> bool {
             && matches!(text(&b["phase"]), "ended" | "failed" | "round-end-done")
             && !(b["override"].is_string() && b["from_turn"].is_string());
     }
-    if b["override"].is_string() || b["from_turn"].is_string() || b["phase"] == "round-end-done" {
-        return false;
-    }
-    true
+    // A new note can start at the head left by an earlier turn.
+    // Only the separate round-end-done record must have no admissions.
+    !b["override"].is_string() && b["phase"] != "round-end-done"
 }
 
 // An admission names the note by id. The cause and trigger can supply
@@ -293,40 +292,57 @@ fn admitted_notes(e: &Event) -> Option<Vec<Value>> {
         .map(|n| pick(n, &["id", "seq", "kind", "from"]))
         .collect();
     let task = e.task();
-    let causes = b.get("note").map(|note| (note, false)).into_iter();
-    for (source, trigger) in causes.chain(rows(&b["trigger"]).iter().map(|item| (item, true))) {
-        if trigger
-            && let Some(t) = &task
+    let mut sources = Vec::new();
+    if let Some(cause) = b.get("note") {
+        sources.push((cause, false));
+    }
+    for source in rows(&b["trigger"]) {
+        if let Some(t) = &task
             && (source["repo"].as_str().is_some_and(|r| r != t.repo)
                 || source["issue"].as_u64().is_some_and(|n| n != t.issue)
                 || Task::read(&source["to"]).is_some_and(|other| other != *t))
         {
             return None;
         }
-        // A trigger may use zero for an unknown place. Never use it
-        // as evidence of NOTE identity, even in a single-note turn.
-        let known = source["seq"] != 0;
-        let exact = known && notes.iter().any(|n| n["seq"] == source["seq"]);
-        let mut candidates = notes.iter_mut().filter(|n| {
-            (if exact {
-                n["seq"] == source["seq"]
-            } else {
-                !known || n["seq"].is_null()
-            }) && ["kind", "from"]
-                .iter()
-                .all(|&k| n[k].is_null() || n[k] == source[k])
-        });
-        let note = candidates.next()?;
-        if candidates.next().is_some() {
+        sources.push((source, true));
+    }
+
+    // An exact place wins. Otherwise a more specific source can force
+    // another match, so defer ambiguous sources until no progress is possible.
+    while !sources.is_empty() {
+        let mut deferred = Vec::new();
+        for &(source, trigger) in &sources {
+            // A zero trigger has no NOTE place to contribute.
+            let known = source["seq"] != 0;
+            let exact = known && notes.iter().any(|n| n["seq"] == source["seq"]);
+            let mut candidates = notes.iter_mut().filter(|n| {
+                let place_matches = if exact {
+                    n["seq"] == source["seq"]
+                } else {
+                    !known || n["seq"].is_null()
+                };
+                place_matches
+                    && ["kind", "from"]
+                        .iter()
+                        .all(|&k| n[k].is_null() || n[k] == source[k])
+            });
+            let note = candidates.next()?;
+            if candidates.next().is_some() {
+                deferred.push((source, trigger));
+                continue;
+            }
+            if known {
+                note["seq"] = source["seq"].clone();
+            }
+            extend(note, pick(source, &["kind", "from"]));
+            if trigger {
+                extend(note, pick(source, &["to", "at"]));
+            }
+        }
+        if deferred.len() == sources.len() {
             return None;
         }
-        if known {
-            note["seq"] = source["seq"].clone();
-        }
-        extend(note, pick(source, &["kind", "from"]));
-        if trigger {
-            extend(note, pick(source, &["to", "at"]));
-        }
+        sources = deferred;
     }
     Some(notes)
 }

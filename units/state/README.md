@@ -42,6 +42,13 @@ before replacing a row. If ownership changes during the index commit, it
 replays before acknowledging. A late event can lower the row's last
 contributing place.
 
+Unit history keeps whole overrides and skipped messages in stream
+order within each array, splitting by encoded size. When the history needs several
+documents, `doc.state.unit.<unit>` gives the `parts` count. Read suffixes
+`.2` through that count in order with the same `folded` event. Status lists
+the skipped message IDs and places across those parts. These additive
+fields await a contract update tracked on #2391.
+
 Parts precede their header and the timeline precedes the task. If skip
 removes the only contributor or the link that joined it, state clears
 the projection to its required identity fields and marks it withdrawn.

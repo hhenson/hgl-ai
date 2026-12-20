@@ -45,16 +45,24 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
         .await?
         .filter(|d| d.value["withdrawn"] != true)
         .context("no such document")?;
-    let root = if name.starts_with("timeline.") && name.split('.').count() == 4 {
+    let unit_part = name.starts_with("unit.") && name.split('.').count() == 3;
+    let root = if unit_part || (name.starts_with("timeline.") && name.split('.').count() == 4) {
         let (root, n) = name.rsplit_once('.').unwrap();
         let first = hub
             .doc_get(&format!("doc.state.{root}"))
             .await?
-            .context("no timeline")?;
+            .context("no first part")?;
+        let n = n.parse::<u64>()?;
         ensure!(
-            n.parse::<u64>()? <= first.value["parts"].as_u64().unwrap_or(1),
+            (2..=first.value["parts"].as_u64().unwrap_or(1)).contains(&n),
             "no such part"
         );
+        if unit_part {
+            ensure!(
+                doc.value["part"] == n && doc.value["folded"] == first.value["folded"],
+                "unit parts changed"
+            );
+        }
         Some(first)
     } else {
         None
@@ -86,10 +94,30 @@ fn prioritise(tasks: &mut [Value], first: &[Value]) {
 async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
     let mut values = Vec::new();
     for name in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+        if kind == "unit" && name.split('.').count() != 4 {
+            continue;
+        }
         if let Some(doc) = hub.doc_get(&name).await?
             && doc.value["withdrawn"] != true
         {
+            let index = values.len();
             values.push(doc.value);
+            if kind == "unit" {
+                for n in 2..=values[index]["parts"].as_u64().unwrap_or(1) {
+                    let part = hub
+                        .doc_get(&format!("{name}.{n}"))
+                        .await?
+                        .context("missing unit part")?
+                        .value;
+                    ensure!(
+                        part["withdrawn"] != true
+                            && part["part"] == n
+                            && part["folded"] == values[index]["folded"],
+                        "unit parts changed"
+                    );
+                    values.push(part);
+                }
+            }
         }
     }
     Ok(values)

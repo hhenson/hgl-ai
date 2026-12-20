@@ -45,6 +45,17 @@ impl NotesIndex {
         }
     }
 }
+// A restarted turn may have only an envelope id for an admitted
+// note. Keep its retirement even before its NOTE place becomes known.
+#[derive(Default)]
+struct NoteEvidence {
+    seq: Option<u64>,
+    kind: String,
+    seat: String,
+    admitted: bool,
+    ended: bool,
+}
+
 #[derive(Default)]
 struct Assignment {
     decided: bool,
@@ -79,6 +90,8 @@ pub(super) struct Work {
     row: Value,
     notes: NotesIndex,
     pending: BTreeMap<u64, Assignment>,
+    evidence: BTreeMap<String, NoteEvidence>,
+    closed_through: u64,
     started: BTreeSet<String>,
     sendbacks: BTreeSet<String>,
     closed_notes: BTreeSet<u64>,
@@ -98,6 +111,11 @@ pub(super) struct Work {
 }
 impl Work {
     fn end(&mut self, seat: &str) {
+        for n in self.evidence.values_mut() {
+            if seat == "all" || n.seat == seat {
+                n.ended = true;
+            }
+        }
         for a in self.pending.values_mut() {
             if seat == "all" || a.row["seat"] == seat {
                 a.ended = true;
@@ -115,15 +133,25 @@ impl Work {
     // repeat the start's notes. Retain both bits after retirement.
     fn note(&mut self, n: &Value, kind: &str, seat: &str, decision: bool, stamp: &str) {
         let id = text(&n["id"]);
+        let evidence = self.evidence.entry(id.into()).or_default();
+        if !decision {
+            evidence.admitted = true;
+            self.started.insert(id.into());
+        }
+        if decision || evidence.seat.is_empty() {
+            evidence.seat = seat.into();
+        }
+        if !kind.is_empty() {
+            evidence.kind = kind.into();
+        }
+        let kind = evidence.kind.as_str();
         if kind == "sendback" && self.sendbacks.insert(id.into()) {
             self.fixing = true;
         }
-        if !decision {
-            self.started.insert(id.into());
+        if let Some(seq) = n["seq"].as_u64().filter(|&s| s > 0) {
+            evidence.seq = Some(seq);
         }
-        let Some(seq) = n["seq"].as_u64().filter(|&s| s > 0) else {
-            return;
-        };
+        let Some(seq) = evidence.seq else { return };
         let at = n["time"].as_str().or(n["at"].as_str()).unwrap_or(stamp);
         let from = if decision {
             "coordinator"
@@ -154,6 +182,9 @@ impl Work {
             if !self.closed_notes.insert(seq) {
                 return;
             }
+            if seat == "all" {
+                self.closed_through = self.closed_through.max(seq);
+            }
             self.end(seat);
             remove(&mut self.row, &["slot"]);
             self.done = true;
@@ -165,7 +196,8 @@ impl Work {
         let a = self.pending.entry(seq).or_default();
         if a.row.is_null() {
             a.row = json!({"seat":seat,"seq":seq});
-            a.ended = self.row.get("closed_at").is_some();
+            a.ended =
+                evidence.ended || seq <= self.closed_through || self.row.get("closed_at").is_some();
             if !a.ended {
                 self.done = false;
                 if self.row.get("slot").is_none() {
@@ -179,9 +211,8 @@ impl Work {
                 a.row["seat"] = json!(seat);
             }
             extend(&mut a.row, pick(n, &["class", "branch"]));
-        } else {
-            a.admitted = true;
         }
+        a.admitted |= evidence.admitted;
         if a.admitted {
             remove(&mut a.row, &["in_flight"])
         } else {
@@ -813,6 +844,28 @@ mod tests {
         assert_eq!(work.pending[&11].row["in_flight"], true);
         assert_eq!(work.row["slot"]["seq"], 10);
     }
+    #[test]
+    fn landing_retires_an_id_before_its_note_place_is_known() {
+        let mut w = Work {
+            row: json!({}),
+            ..Default::default()
+        };
+        w.note(&json!({"id":"delayed"}), "", "w1", false, "");
+        w.finish();
+        w.note(
+            &json!({"id":"delayed","seq":12}),
+            "sendback",
+            "w1",
+            true,
+            "",
+        );
+        let old = &w.pending[&12];
+        assert!(old.admitted && old.decided && old.ended);
+        assert!(w.done && w.row.get("slot").is_none());
+        w.note(&json!({"id":"fresh","seq":13}), "sendback", "w1", true, "");
+        assert_eq!(w.row["slot"]["seq"], 13);
+    }
+
     #[test]
     fn settled_after_checkpoint_recovers_only_matching_completion() {
         for first in [true, false] {

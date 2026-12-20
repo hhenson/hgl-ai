@@ -1414,3 +1414,194 @@ async fn replay_between_retry_and_record_uses_the_kits_attempt_outcome() {
         assert_eq!(row.value["slot"]["seq"] == 88010, given);
     }
 }
+
+mod support;
+
+#[tokio::test]
+async fn unit_history_keeps_large_skips_in_parts() {
+    let (_, c) = context();
+    support::large_skips(&c).await;
+}
+
+#[tokio::test]
+async fn a_note_can_start_the_next_turn_at_an_owed_head() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply_owed(&p, &c).await;
+    let done = example("evt.bridge.turn.v2", "round-end-done");
+    let mut start = example("evt.bridge.turn.v2", "started");
+    start["body"]["from_turn"] = done["body"]["from_turn"].clone();
+    start["body"]["start_head"] = done["body"]["end_head"].clone();
+    start["body"]["notes"][0]["kind"] = json!("sendback");
+    start["body"]["note"]["kind"] = json!("sendback");
+    apply(&p, &c, start, 2).await;
+    apply(&p, &c, done, 3).await;
+    let task = get(&c, "task.demo.12").await;
+    assert_eq!(task["state"]["name"], "FIXING");
+    assert_eq!(task["slot"]["seq"], 115923);
+    assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
+}
+
+#[tokio::test]
+async fn coalesced_triggers_resolve_together_in_either_order() {
+    for reverse in [false, true] {
+        let (_, c) = context();
+        let mut end = example("evt.bridge.turn.v2", "ended");
+        end["body"]["notes"] = json!([{"id":"first","kind":"assign"},{"id":"second"}]);
+        let mut second = end["body"]["trigger"][0].clone();
+        second["seq"] = json!(115924);
+        second["kind"] = json!("sendback");
+        let triggers = end["body"]["trigger"].as_array_mut().unwrap();
+        triggers.push(second);
+        if reverse {
+            triggers.reverse();
+        }
+        apply(&Projector::default(), &c, end, 1).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["slot"]["seq"], 115923);
+        assert_eq!(task["pending"][1]["seq"], 115924);
+    }
+}
+
+#[tokio::test]
+async fn id_only_admission_and_decision_share_retirement_in_either_order() {
+    for reverse in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let restart = example("evt.bridge.turn.v2", "failed-restart");
+        let mut close = decision("closed", 115925);
+        close["env"]["about"]["issue"] = json!(17);
+        close["body"]["to"] = json!("all");
+        let mut sendback = example(
+            "evt.coordinator.decision.v2",
+            "v3-sendback-to-a-bound-worker",
+        );
+        sendback["env"]["about"] = restart["env"]["about"].clone();
+        sendback["body"]["worker"] = restart["body"]["seat"].clone();
+        sendback["body"]["note"]["id"] = restart["body"]["notes"][1]["id"].clone();
+        sendback["body"]["note"]["seq"] = json!(115924);
+        let (first, last) = if reverse {
+            (sendback, restart)
+        } else {
+            (restart, sendback)
+        };
+        apply(&p, &c, first, 1).await;
+        apply(&p, &c, close, 2).await;
+        for projector in [&p, &Projector::default()] {
+            apply(projector, &c, last.clone(), 3).await;
+            let task = get(&c, "task.demo.17").await;
+            assert_eq!(task["state"]["name"], "DONE");
+            assert!(task.get("slot").is_none());
+            assert!(
+                !task["ended_early"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!(115924)))
+            );
+        }
+        apply(
+            &p,
+            &c,
+            {
+                let mut d = decision("sendback", 115926);
+                d["env"]["about"]["issue"] = json!(17);
+                d
+            },
+            4,
+        )
+        .await;
+        assert_eq!(get(&c, "task.demo.17").await["slot"]["seq"], 115926);
+    }
+}
+
+#[tokio::test]
+async fn debt_settlement_cannot_release_a_held_seat() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply_owed(&p, &c).await;
+    apply(&p, &c, example("evt.bridge.seat.v1", "held"), 2).await;
+    let seat = get(&c, "seat.worker.impl.demo.12").await;
+    let done = example("evt.bridge.turn.v2", "round-end-done");
+    let mut wrong = done.clone();
+    wrong["body"]["from_turn"] = json!("wrong-end");
+    for (seq, event) in [(3, wrong), (4, done)] {
+        apply(&p, &c, event, seq).await;
+        assert_eq!(get(&c, "seat.worker.impl.demo.12").await, seat);
+    }
+}
+
+#[tokio::test]
+async fn topic_opened_before_control_retains_its_first_observation() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    let mut topic = example("evt.bridge.seat.v1", "idle");
+    topic["body"]["role"] = json!("designer");
+    topic["body"]["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    let mut control = topic.clone();
+    control["body"]["seat"] = json!({"kind":"control","name":"designer"});
+    control["body"].as_object_mut().unwrap().remove("task");
+    apply(&p, &c, topic.clone(), 1).await;
+    let first = get(&c, "event.00000000000000000001").await["at"].clone();
+    clock.advance(chrono::Duration::minutes(1));
+    apply(&p, &c, topic, 2).await;
+    for projector in [&p, &Projector::default()] {
+        apply(projector, &c, control.clone(), 3).await;
+        let seat = get(&c, "seat.control.designer").await;
+        assert_eq!(
+            seat["topics"],
+            json!([{"task":{"repo":"demo","issue":12},"since":first}])
+        );
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_cause_cannot_claim_an_arbitrary_note() {
+    let (_, c) = context();
+    let mut start = example("evt.bridge.turn.v2", "started");
+    start["body"]["notes"] = json!([{"id":"first"},{"id":"second"}]);
+    assert!(matches!(
+        Projector::default().handle(&c, &msg(start, 1)).await,
+        Handled::Refused(_)
+    ));
+    assert!(c.hub.doc_keys("doc.state.event.").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn equal_start_time_does_not_allow_another_turn_to_clear_the_seat() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.bridge.turn.v2", "started"), 1).await;
+    let end = example("evt.bridge.turn.v2", "ended");
+    let mut other = end.clone();
+    other["body"]["id"] = json!("20261219T083000Z-host-a-impl-demo-12-1-2");
+    apply(&p, &c, other, 2).await;
+    let key = "seat.worker.impl.demo.12";
+    assert_eq!(get(&c, key).await["state"], "busy");
+    apply(&p, &c, end, 3).await;
+    assert_eq!(get(&c, key).await["state"], "idle");
+}
+
+#[tokio::test]
+async fn override_parts_count_encoded_bytes_and_preserve_order() {
+    let (_, c) = context();
+    let p = Projector::default();
+    for seq in 1..=2 {
+        let mut v = example("override-record.v1", "merge-done");
+        v["body"]["reason"] = json!("\n".repeat(300_000));
+        v["body"]["request"] = json!(format!("request-{seq}"));
+        apply(&p, &c, v, seq).await;
+    }
+    let first = get(&c, "unit.lander").await;
+    assert_eq!(first["parts"], 2);
+    let second = get(&c, "unit.lander.2").await;
+    for (seq, part) in [(1, first), (2, second)] {
+        assert_eq!(part["overrides"][0]["place"]["seq"], seq);
+        assert_eq!(
+            part["overrides"][0]["reason"].as_str().unwrap().len(),
+            300_000
+        );
+    }
+}

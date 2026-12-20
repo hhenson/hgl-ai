@@ -22,6 +22,9 @@ pub struct Fleet {
     hosts: BTreeMap<String, Value>,
     seats: BTreeMap<String, Value>,
     units: BTreeMap<String, Value>,
+    unit_parts: BTreeMap<String, usize>,
+    topics: BTreeMap<String, Vec<Value>>,
+    active_turns: BTreeMap<String, String>,
     trees: BTreeMap<TreeKey, Value>,
     handoffs: BTreeMap<TreeKey, Value>,
     bindings: BTreeMap<String, Value>,
@@ -279,6 +282,11 @@ impl Fleet {
         let b = e.b;
         let parts = &b["seat"];
         let key = address(parts);
+        // Settlement is about a previous end. It is not a seat snapshot
+        // and does not finish a turn that happens to be running now.
+        if e.kind == "evt.bridge.turn" && b["phase"] == "round-end-done" {
+            return;
+        }
         let s = self
             .seats
             .entry(key.clone())
@@ -336,9 +344,15 @@ impl Fleet {
         if e.kind == "evt.bridge.turn" {
             if b["phase"] == "started" {
                 remove(s, &["held", "waits"]);
+                self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
-            } else if s["turn"]["started_at"] == b["started_at"] {
+            } else if s["turn"].is_object()
+                && s["turn"]["started_at"].is_string()
+                && s["turn"]["started_at"] == b["started_at"]
+                && self.active_turns.get(&key).is_none_or(|id| b["id"] == *id)
+            {
+                self.active_turns.remove(&key);
                 remove(s, &["turn"]);
                 s["state"] = json!("idle");
             }
@@ -349,6 +363,11 @@ impl Fleet {
                 }
             }
         } else {
+            if b["turn"]["started_at"].is_null()
+                || b["turn"]["started_at"] != s["turn"]["started_at"]
+            {
+                self.active_turns.remove(&key);
+            }
             remove(s, &["turn", "held", "waits"]);
             extend(s, pick(b, &["turn", "held"]));
             match text(&b["state"]) {
@@ -366,17 +385,20 @@ impl Fleet {
         if let Some(wait) = self.waits.get(&key) {
             s["waits"] = wait.clone();
         }
+        if let Some(topics) = self.topics.get(&key) {
+            s["topics"] = json!(topics);
+        }
         emit(s, e, out);
         if parts["kind"] == "topic" {
             let control = format!("control.{}", token(text(&parts["name"])));
+            let topics = self.topics.entry(control.clone()).or_default();
+            let task = pick(parts, &["repo", "issue"]);
+            if e.kind == "evt.bridge.seat" && b["state"] == "cleared" {
+                topics.retain(|x| x["task"] != task);
+            } else if !topics.iter().any(|x| x["task"] == task) {
+                topics.push(json!({"task":task,"since":e.at}));
+            }
             if let Some(c) = self.seats.get_mut(&control) {
-                let mut topics = rows(&c["topics"]).to_vec();
-                let task = pick(parts, &["repo", "issue"]);
-                if e.kind == "evt.bridge.seat" && b["state"] == "cleared" {
-                    topics.retain(|x| x["task"] != task);
-                } else if !topics.iter().any(|x| x["task"] == task) {
-                    topics.push(json!({"task":task,"since":e.at}));
-                }
                 c["topics"] = json!(topics);
                 emit(c, e, out);
             }
@@ -433,8 +455,58 @@ impl Fleet {
             }
         }
         v["folded"] = e.folded.clone();
-        out.insert(format!("doc.state.unit.{}", token(e.unit)), v.clone());
+        let key = format!("doc.state.unit.{}", token(e.unit));
+        let parts = unit_parts(v);
+        let count = parts.len();
+        let old = self.unit_parts.insert(e.unit.into(), count).unwrap_or(1);
+        for (index, part) in parts.into_iter().enumerate() {
+            let name = if index == 0 {
+                key.clone()
+            } else {
+                format!("{key}.{}", index + 1)
+            };
+            out.insert(name, part);
+        }
+        for n in count + 1..=old {
+            out.insert(
+                format!("{key}.{n}"),
+                json!({"unit":e.unit,"folded":e.folded,"part":n,"withdrawn":true}),
+            );
+        }
     }
+}
+
+// A wire message fits in a single bucket value with room for its
+// metadata. Keep each entry whole and both arrays in their original order.
+fn unit_parts(v: &Value) -> Vec<Value> {
+    use hgl_ai_kit::hub::nats::MAX_DOC_BYTES;
+    let base = pick(v, &["unit", "folded"]);
+    // Reserve both array names, brackets and a full-width part number.
+    let overhead = serde_json::to_vec(&base).unwrap().len() + 96;
+    let mut parts = Vec::new();
+    let mut part = base.clone();
+    let mut size = overhead;
+    for field in ["overrides", "aside"] {
+        for row in rows(&v[field]) {
+            let bytes = serde_json::to_vec(row).unwrap().len() + 1;
+            if size + bytes > MAX_DOC_BYTES && size > overhead {
+                parts.push(part);
+                part = base.clone();
+                part["part"] = json!(parts.len() + 1);
+                size = overhead;
+            }
+            if part.get(field).is_none() {
+                part[field] = json!([]);
+            }
+            part[field].as_array_mut().unwrap().push(row.clone());
+            size += bytes;
+        }
+    }
+    parts.push(part);
+    if parts.len() > 1 {
+        parts[0]["parts"] = json!(parts.len());
+    }
+    parts
 }
 
 fn emit(v: &mut Value, e: &Event, out: &mut BTreeMap<String, Value>) {
