@@ -30,6 +30,26 @@ pub struct StepTree {
 
 pub(crate) const MAX_INCOMPLETE: usize = 8;
 
+/// While the leader handles an interrupt or hangup, preserve that signal.
+/// After its exit, or once TERM was requested, drain new workers on each sweep.
+#[derive(Default)]
+pub(crate) struct ProfileSignals {
+    pub forwarded: bool,
+    term: bool,
+}
+
+impl ProfileSignals {
+    pub(crate) fn needs_term(&mut self, pending: &[i32], exited: bool) -> bool {
+        self.forwarded |= !pending.is_empty();
+        if pending.contains(&libc::SIGTERM) {
+            self.term = true;
+            // Forwarding itself delivers TERM to this sweep's members.
+            return false;
+        }
+        exited || !self.forwarded || self.term
+    }
+}
+
 /// A blind sweep with no live leader has nobody to signal. Start the
 /// grace with the first actual target, then keep it across census gaps.
 #[derive(Default)]
@@ -420,6 +440,23 @@ fn user_pids() -> io::Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_term_resumes_after_leader_exit_or_forwarded_term() {
+        for interrupt in [libc::SIGINT, libc::SIGHUP] {
+            let mut signals = ProfileSignals::default();
+            assert!(!signals.needs_term(&[interrupt], false));
+            assert!(!signals.needs_term(&[], false));
+            assert!(signals.needs_term(&[], true));
+        }
+        let mut signals = ProfileSignals::default();
+        assert!(signals.needs_term(&[], false));
+        assert!(!signals.needs_term(&[libc::SIGTERM], false));
+        // A late worker appears after the forwarding sweep.
+        assert!(signals.needs_term(&[], false));
+        assert!(signals.needs_term(&[libc::SIGHUP], false));
+        assert!(signals.needs_term(&[], true));
+    }
 
     #[cfg(feature = "integration")]
     #[test]

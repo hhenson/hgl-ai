@@ -295,6 +295,105 @@ fn checked_sandbox_run(args: &[&str], out: &Output) -> bool {
 }
 
 #[test]
+fn fetch_reads_the_checkout_and_writes_only_to_disjoint_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("work/src")).unwrap();
+    std::fs::create_dir(root.join("cache")).unwrap();
+    let manifest = root.join("work/Cargo.toml");
+    std::fs::write(&manifest, "fixture").unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "fetch",
+        "--writable",
+        "work",
+        "--writable",
+        "cache",
+        "--",
+        "sh",
+        "-ec",
+        r#"cat work/Cargo.toml > cache/copy
+        if (echo forbidden > work/Cargo.toml) 2>/dev/null; then exit 11; fi
+        if (echo forbidden > work/src/new) 2>/dev/null; then exit 12; fi
+        if rm work/Cargo.toml 2>/dev/null; then exit 13; fi"#,
+    ];
+    let out = cap(&args).current_dir(root).output().unwrap();
+    if checked_sandbox_run(&args, &out) {
+        assert_eq!(std::fs::read(root.join("cache/copy")).unwrap(), b"fixture");
+    }
+    assert_eq!(std::fs::read(manifest).unwrap(), b"fixture");
+    assert!(!root.join("work/src/new").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fetch_rejects_overlapping_writes_before_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("work/src")).unwrap();
+    for extra in [".", "work", "work/src"] {
+        let args = [
+            "1G",
+            "--profile",
+            "fetch",
+            "--writable",
+            "work",
+            "--writable",
+            extra,
+            "--",
+            "echo",
+            "ran",
+        ];
+        let out = cap(&args).current_dir(root).output().unwrap();
+        assert_eq!(
+            check(&args, &out)["error"],
+            "hgl-ai cap: fetch writes overlap the checkout"
+        );
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_profiles_get_private_scratch_and_can_read_the_resolver() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().canonicalize().unwrap();
+    std::fs::write(root.join("private"), "fixture").unwrap();
+    for profile in ["seat", "fetch"] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            "sh",
+            "-ec",
+            r#"test "$TMPDIR" = "$CLAUDE_CODE_TMPDIR"
+            test "$(stat -c %a "$TMPDIR")" = 700
+            set -- "$TMPDIR"/hgl-ai-cap-*
+            if test -e "$1"; then exit 13; fi
+            file=$(mktemp)
+            echo ok > "$file"
+            if cat private 2>/dev/null; then exit 11; fi
+            if (echo forbidden > sibling) 2>/dev/null; then exit 12; fi
+            if test -f /etc/resolv.conf; then cat /etc/resolv.conf >/dev/null; fi
+            printf '%s' "$TMPDIR""#,
+        ];
+        let out = cap(&args)
+            .current_dir(&root)
+            .env("TMPDIR", &root)
+            .env("CLAUDE_CODE_TMPDIR", &root)
+            .output()
+            .unwrap();
+        assert!(checked_sandbox_run(&args, &out));
+        let scratch = Path::new(std::str::from_utf8(&out.stdout).unwrap());
+        assert_eq!(scratch.parent(), Some(root.as_path()));
+        assert!(!scratch.exists());
+        assert!(!root.join("sibling").exists());
+    }
+}
+
+#[test]
 fn reviewer_can_write_only_the_test_tree_and_its_session() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

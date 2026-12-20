@@ -71,6 +71,22 @@ struct LaunchOptions {
 }
 
 impl LaunchOptions {
+    // The first fetch grant is the read-only checkout. Neither a second
+    // grant nor the per-run scratch directory may make it writable.
+    fn check_fetch_writes(&self, scratch: &Path) -> io::Result<()> {
+        if self.role == Role::Fetch
+            && let Some((work, extra)) = self.writable.split_first()
+            && extra
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([scratch])
+                .any(|dir| dir.starts_with(work) || work.starts_with(dir))
+        {
+            return Err(io::Error::other("fetch writes overlap the checkout"));
+        }
+        Ok(())
+    }
+
     fn new(
         profile: Profile,
         writable: &[PathBuf],
@@ -215,17 +231,8 @@ impl Launch {
             std::fs::create_dir(&placeholder)?;
         }
         let work = opts.writable.first().unwrap_or(&placeholder);
-        // Fetch's WORK is read-only, including when composing later grants.
+        opts.check_fetch_writes(&scratch)?;
         let cache = if opts.role == Role::Fetch {
-            if opts
-                .writable
-                .iter()
-                .skip(1)
-                .chain([&scratch])
-                .any(|dir| dir.starts_with(work) || work.starts_with(dir))
-            {
-                return Err(io::Error::other("fetch writes overlap the checkout"));
-            }
             &scratch
         } else {
             work

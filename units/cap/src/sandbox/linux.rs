@@ -5,7 +5,7 @@ use linux_raw_sys::landlock::*;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
@@ -16,7 +16,10 @@ const WRITE: u32 = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
 // The filesystem rights of ABI 3 occupy consecutive bits through TRUNCATE.
 const ALL: u32 = (LANDLOCK_ACCESS_FS_TRUNCATE << 1) - 1;
 
-pub(super) struct Rules(OwnedFd);
+pub(super) struct Rules {
+    fd: OwnedFd,
+    scratch: tempfile::TempDir,
+}
 
 impl Rules {
     pub(super) fn new(opts: &LaunchOptions) -> io::Result<Self> {
@@ -38,7 +41,13 @@ impl Rules {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: create_ruleset returned a new descriptor.
-        let rules = Self(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        let scratch = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        opts.check_fetch_writes(scratch.path())?;
+        let rules = Self { fd, scratch };
+        rules.grant_dir(rules.scratch.path(), ALL)?;
         for dir in [
             "/usr",
             "/bin",
@@ -52,6 +61,12 @@ impl Rules {
             if Path::new(dir).is_dir() {
                 rules.grant(Path::new(dir), READ)?;
             }
+        }
+        // O_PATH follows the resolver link to the file systemd-resolved
+        // maintains outside /etc. Grant just the file, not its parent.
+        let resolver = Path::new("/etc/resolv.conf");
+        if resolver.is_file() {
+            rules.grant(resolver, LANDLOCK_ACCESS_FS_READ_FILE)?;
         }
         for path in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
             rules.grant(
@@ -77,18 +92,22 @@ impl Rules {
         for path in opts.read.iter().chain(&opts.host) {
             rules.grant(path, READ)?;
         }
-        for path in &opts.writable {
-            rules.grant(path, ALL)?;
+        for (index, path) in opts.writable.iter().enumerate() {
+            let checkout = opts.role == Role::Fetch && index == 0;
+            rules.grant_dir(path, if checkout { READ } else { ALL })?;
         }
         Ok(rules)
     }
 
+    fn grant_dir(&self, path: &Path, access: u32) -> io::Result<()> {
+        self.grant_path(path, access, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+    }
+
     fn grant(&self, path: &Path, access: u32) -> io::Result<()> {
-        let flags = if access == ALL {
-            libc::O_DIRECTORY | libc::O_NOFOLLOW
-        } else {
-            0
-        };
+        self.grant_path(path, access, 0)
+    }
+
+    fn grant_path(&self, path: &Path, access: u32, flags: i32) -> io::Result<()> {
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_PATH | flags)
@@ -106,7 +125,7 @@ impl Rules {
         if unsafe {
             libc::syscall(
                 libc::SYS_landlock_add_rule,
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 landlock_rule_type::LANDLOCK_RULE_PATH_BENEATH as u32,
                 &rule,
                 0,
@@ -127,7 +146,11 @@ impl Rules {
             // Only the supervisor's already-created scope counter file, never its directory.
             self.grant(report.path(), WRITE)?;
         }
-        let fd = self.0.try_clone()?;
+        // Set these only after the supervisor has created its scope report.
+        // Keep the report and the caller's other files outside child scratch.
+        cmd.env("TMPDIR", self.scratch.path())
+            .env("CLAUDE_CODE_TMPDIR", self.scratch.path());
+        let fd = self.fd.try_clone()?;
         // SAFETY: only raw system calls in the child. The descriptor is held
         // through restrict_self and closed on exec. No fallback to an unconfined run.
         unsafe {

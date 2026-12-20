@@ -1088,6 +1088,7 @@ impl CapChild {
             forwarded: false,
         };
         let mut term = None;
+        let mut profile_signals = procs::macos::ProfileSignals::default();
         let mut kill = procs::macos::KillGrace::default();
         let mut census = procs::macos::IncompleteCensus::default();
         let mut lost = None;
@@ -1122,10 +1123,10 @@ impl CapChild {
                 continue;
             }
             let mut sample = sweep(tree, pid);
+            let needs_term = profile_signals.needs_term(&pending, exited);
             // Forward to the leader and the pinned profile members, including
             // detached workers. The original signal starts the grace period.
             for sig in pending {
-                out.forwarded = true;
                 self.stop.store(true, Ordering::SeqCst);
                 if !exited {
                     send(pid, sig);
@@ -1192,8 +1193,7 @@ impl CapChild {
                     kill.record(self.started.elapsed(), !exited, sample.members.len());
                     out.killed = out.stopped || out.time_limit;
                     libc::SIGKILL
-                } else if out.forwarded {
-                    // Do not add TERM to a forwarded INT or HUP during grace.
+                } else if !needs_term {
                     continue;
                 } else {
                     libc::SIGTERM
@@ -1209,6 +1209,7 @@ impl CapChild {
         {
             return Err(io::Error::other(gap));
         }
+        out.forwarded = profile_signals.forwarded;
         out.command_status = status_code(ExitStatus::from_raw(status));
         out.status = final_status(&out);
         Ok((out, cpu))
