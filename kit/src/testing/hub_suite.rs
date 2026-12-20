@@ -11,12 +11,13 @@ use serde_json::json;
 
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
-use crate::{Clock, ScriptedClock};
+use crate::{Clock, Ctx, Message, Reply, Running, ScriptedClock, Service, Unit};
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
 /// these rows: `noter` writes notes; `asker` sends `req.answerer.add`, `asker2`
 /// `req.late.x` and `asker3` `req.due.x`; `per-host` is a unit on every host, which
-/// writes `evt.roles.>`.
+/// writes `evt.roles.>` and accepts `req.per-host.work.item`, health and override
+/// from `asker`.
 #[async_trait]
 pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
@@ -39,6 +40,9 @@ impl Default for Memory {
         hub.only("req.due.x", &["asker3"]);
         hub.grant("per-host", "evt.roles.>");
         hub.unit("per-host", "per-host", true);
+        for name in ["work.item", "health", "override"] {
+            hub.only(&format!("req.per-host.{name}"), &["asker"]);
+        }
         Self { hub, clock }
     }
 }
@@ -63,6 +67,7 @@ pub async fn run(f: &dyn Fixture) {
     keeps_what_a_durable_acknowledged(f).await;
     delivers_a_note_to_its_seat(f).await;
     answers_a_request(f).await;
+    Box::pin(requests_by_host(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
     keeps_documents_at_revisions(f).await;
@@ -198,11 +203,16 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     let unit = f.connect("answerer").await;
     let until = f.clock().now() + chrono::Duration::seconds(30);
     let mut taken = unit.requests("answerer").await.unwrap();
-    let ask = asker.request(Draft::new("req.answerer.add", json!({ "a": 2 })), until);
+    assert_eq!(unit.host(), None);
+    let ask = asker.request(
+        Draft::new("req.answerer.add", json!({ "a": 2 })).host("h-1"),
+        until,
+    );
     let serve = async {
         let got = next(&mut taken).await;
         let m = got.message.as_ref().unwrap().clone();
         assert_eq!(m.env.until, Some(until));
+        assert_eq!(m.env.host.as_deref(), Some("h-1"));
         assert_eq!(m.env.sender, "asker");
         let sum = m.body["a"].as_u64().unwrap() + 1;
         // Only the unit answers, and its reply names the request.
@@ -229,6 +239,200 @@ pub async fn answers_a_request(f: &dyn Fixture) {
     assert_eq!(reply.env.kind, "reply.answerer.add");
     assert_eq!(reply.body, json!({ "id": id, "state": "done", "value": 3 }));
     assert_eq!(reply.env.sender, "answerer");
+}
+
+struct Worker;
+
+#[async_trait]
+impl Unit for Worker {
+    async fn request_host(&self, _: &Ctx, m: &Message) -> crate::hub::Result<Option<String>> {
+        assert_eq!(m.env.kind, "req.per-host.work.item");
+        assert!(m.env.host.is_none());
+        Ok(m.body["owner"].as_str().map(str::to_owned))
+    }
+
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        assert_eq!(m.env.sender, "asker");
+        if let Some(host) = m.env.host.as_deref() {
+            assert_eq!(ctx.hub.host(), Some(host));
+            assert!(matches!(
+                ctx.hub.pass(m, "host-c").await,
+                Err(HubError::Invalid(_))
+            ));
+        }
+        Reply::value(m.body.clone())
+    }
+}
+
+async fn start_worker(f: &dyn Fixture, identity: &str) -> Running {
+    Service::new("per-host", "v1", f.connect(identity).await)
+        .boot(f.clock().now(), Some("Machine-Name"))
+        .started(f.clock().now())
+        .start(Worker)
+        .await
+        .unwrap()
+}
+
+fn reply(answer: crate::hub::Result<Answer>) -> Box<Message> {
+    let Answer::Reply(m) = answer.unwrap() else {
+        panic!("missing answer")
+    };
+    m
+}
+
+/// A stops after publishing to B. B answers in time, then gets the original
+/// after expiry and would now choose C. Neither a late refusal nor a second
+/// pass may replace B's answer. Each queue is drained up to a known marker.
+pub async fn requests_by_host(f: &dyn Fixture) {
+    let asker = f.connect("asker").await;
+    let a = f.connect("per-host.host-a").await;
+    let deadline = || f.clock().now() + chrono::Duration::seconds(30);
+    let work = |id: &str, owner: &str| {
+        Draft::new("req.per-host.work.item", json!({"owner": owner})).id(id)
+    };
+    let cut = work("cut", "host-c");
+    let mut shared = a.requests("per-host").await.unwrap();
+    let ask = asker.request(cut.clone(), deadline());
+    tokio::pin!(ask);
+    let original = tokio::select! {
+        got = next(&mut shared) => got,
+        r = &mut ask => panic!("ended before delivery: {r:?}"),
+    };
+    drop(shared);
+    let m = original.message.as_ref().unwrap();
+    assert!(matches!(
+        asker.pass(m, "host-b").await,
+        Err(HubError::Denied { .. })
+    ));
+    let sent = a.pass(m, "host-b").await.unwrap();
+    assert!(!sent.duplicate);
+    let mut b = start_worker(f, "per-host.host-b").await;
+    let first = reply(ask.await);
+    assert_eq!(first.env.sender, "per-host.host-b");
+    assert_eq!(first.body["value"], cut.body);
+    f.clock().advance(chrono::Duration::seconds(31));
+    original.nak(Duration::ZERO).await.unwrap();
+    let status = b.wait(|s| s.settled.contains(original.place())).await;
+    assert_eq!(status.passed, [(original.place().clone(), sent.place)]);
+    assert_eq!(status.answered, ["cut"]);
+    assert_eq!(reply(asker.request(cut.clone(), deadline()).await), first);
+    assert!(matches!(
+        asker.request(cut.host("host-c"), deadline()).await,
+        Err(HubError::Invalid(_))
+    ));
+
+    // A live shared request taken by B, passed by the service and answered by A.
+    let forward = work("forward", "host-a");
+    let take = async {
+        b.wait(|s| s.passed.len() == 2).await;
+        start_worker(f, "per-host.host-a").await
+    };
+    let (answer, mut a) = tokio::join!(asker.request(forward.clone(), deadline()), take);
+    let answer = reply(answer);
+    assert_eq!(answer.env.sender, "per-host.host-a");
+    assert_eq!(answer.body["value"], forward.body);
+    assert_eq!(reply(asker.request(forward, deadline()).await), answer);
+
+    let named = work("named", "host-c").host("host-b");
+    let answer = reply(asker.request(named.clone(), deadline()).await);
+    assert_eq!(answer.env.sender, "per-host.host-b");
+    assert_eq!(answer.body["value"], named.body);
+    assert!(matches!(
+        asker.request(named.host("host-c"), deadline()).await,
+        Err(HubError::Invalid(_))
+    ));
+    let any = Draft::new("req.per-host.work.item", json!({})).id("any");
+    let winner = reply(asker.request(any, deadline()).await);
+    assert!(matches!(
+        winner.env.sender.as_str(),
+        "per-host.host-a" | "per-host.host-b"
+    ));
+    for kind in ["health", "override"] {
+        let kit = Draft::new(format!("req.per-host.{kind}"), json!({}))
+            .id(kind)
+            .host("host-b");
+        let r = reply(asker.request(kit, deadline()).await);
+        assert_eq!(r.env.sender, "per-host.host-b");
+        assert_eq!(
+            r.body["state"],
+            if kind == "health" { "done" } else { "refused" }
+        );
+    }
+
+    // C is down. Its request remains on the queue past the asker's deadline.
+    let absent = work("absent", "host-a").host("host-c");
+    let ask = asker.request(absent.clone(), deadline());
+    let advance = async { f.clock().advance(chrono::Duration::seconds(31)) };
+    let (no, ()) = tokio::join!(ask, advance);
+    assert_eq!(
+        no.unwrap(),
+        Answer::NoAnswer {
+            id: "absent".into()
+        }
+    );
+    let mut c = start_worker(f, "per-host.host-c").await;
+    let late = reply(asker.request(absent, deadline()).await);
+    assert_eq!(late.env.sender, "per-host.host-c");
+    assert!(late.body["reason"].as_str().unwrap().starts_with("late"));
+    assert_eq!(
+        c.wait(|s| !s.answered.is_empty()).await.answered,
+        ["absent"]
+    );
+    let last_a = if winner.env.sender == "per-host.host-a" {
+        "any"
+    } else {
+        "forward"
+    };
+    a.wait(|s| s.answered.iter().any(|id| id == last_a)).await;
+    b.wait(|s| s.answered.iter().any(|id| id == "override"))
+        .await;
+    let answered = [a.status().answered, b.status().answered].concat();
+    for id in ["any", "named", "cut", "forward", "health", "override"] {
+        assert_eq!(
+            answered.iter().filter(|x| *x == id).count(),
+            1,
+            "{answered:?}"
+        );
+    }
+    a.stop().await.unwrap();
+    b.stop().await.unwrap();
+    c.stop().await.unwrap();
+}
+
+/// Cut the service itself at the first delivery's acknowledgement. The
+/// destination gets both the original and the pass. Its own routing decision
+/// would be local, but only the pass may cause an answer.
+#[cfg(test)]
+#[tokio::test]
+async fn the_destination_does_not_answer_the_redelivered_original() {
+    let f = Memory::default();
+    let a = start_worker(&f, "per-host.host-a").await;
+    let asker = f.connect("asker").await;
+    f.hub.cut("ack:REQ/1", 0);
+    let work = Draft::new("req.per-host.work.item", json!({"owner":"host-b"})).id("restart");
+    let until = f.clock.now() + chrono::Duration::seconds(30);
+    let ask = asker.request(work, until);
+    tokio::pin!(ask);
+    tokio::select! {
+        stopped = a.join() => assert!(matches!(stopped, Err(HubError::Unreachable { .. }))),
+        r = &mut ask => panic!("answer before the destination started: {r:?}"),
+    }
+    f.clock.set(until);
+    assert!(matches!(ask.await, Ok(Answer::NoAnswer { .. })));
+    let mut b = start_worker(&f, "per-host.host-b").await;
+    let status = b.wait(|s| s.settled.len() == 2).await;
+    assert_eq!(status.passed.len(), 1);
+    assert_eq!(status.answered, ["restart"]);
+    let replies = f.hub.replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1.env.sender, "per-host.host-b");
+    assert!(
+        replies[0].1.body["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("late")
+    );
+    b.stop().await.unwrap();
 }
 
 pub async fn a_request_with_no_answer_is_asked_again(f: &dyn Fixture) {
