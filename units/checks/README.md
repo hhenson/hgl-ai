@@ -15,6 +15,10 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 
+`one-area.tsv` lists paths that may change together across areas. A change under
+`recipes/` may include its pin tests and builder recipe examples. The `contracts`
+command still checks example compatibility.
+
 Each rule has an `ok` example in its contract that it passes or refuses, as a whole
 fixture. `ci/v3-gate.sh` runs the four commands, and `tests/gate.rs` proves from the
 gate (hgl-ai#2438) that each compatibility rule and the literals rule rejects its case
