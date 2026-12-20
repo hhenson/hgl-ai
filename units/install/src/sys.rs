@@ -151,9 +151,10 @@ impl Output {
         self.code == Some(0)
     }
 }
-use std::io::{self, Read, Write};
+use std::io;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl Cmd {
     pub fn command(&self) -> Command {
@@ -181,48 +182,73 @@ pub trait System {
 pub struct DryRun;
 impl System for DryRun {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
-        println!("would run: {cmd}");
+        report!("would run: {cmd}");
         Ok(Output::success(""))
     }
 }
 pub struct RealSystem;
 impl System for RealSystem {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
-        let mut child = cmd.command().spawn()?;
-        if let (Input::Secret(bytes), Some(mut stdin)) = (&cmd.input, child.stdin.take()) {
-            let bytes = bytes.clone();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-        }
-        let mut stdout = child.stdout.take().unwrap();
-        let limit = cmd.output_limit;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = vec![];
-            let result = stdout
-                .by_ref()
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut bytes);
-            let _ = tx.send(result.map(|_| bytes));
-        });
-        let Ok(out) = rx.recv_timeout(Duration::from_secs(60)) else {
-            let _ = child.kill();
-            child.wait()?;
-            return Ok(Output::expired());
-        };
-        let out = out?;
-        if out.len() as u64 > limit {
-            let _ = child.kill();
-            child.wait()?;
-            return Err(io::Error::other("oversized command output"));
-        }
-        Ok(Output {
-            code: child.wait()?.code(),
-            stdout_invalid: std::str::from_utf8(&out).is_err(),
-            stdout: String::from_utf8_lossy(&out).into_owned(),
-            ..Output::default()
+        // The installer also runs on a current-thread hub runtime. Never
+        // nest a runtime there or orphan a blocking pipe reader on timeout.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(run_child(cmd))
+                })
+                .join()
+                .map_err(|_| io::Error::other("command supervisor failed"))?
         })
+    }
+}
+
+async fn run_child(cmd: &Cmd) -> io::Result<Output> {
+    let mut child = tokio::process::Command::from(cmd.command())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(cmd.output_limit.saturating_add(1));
+    let input = child.stdin.take();
+    let mut bytes = vec![];
+    let run = async {
+        let write = async {
+            if let (Input::Secret(data), Some(mut stdin)) = (&cmd.input, input) {
+                let _ = stdin.write_all(data).await;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let collect = async {
+            stdout.read_to_end(&mut bytes).await?;
+            if bytes.len() as u64 > cmd.output_limit {
+                return Err(io::Error::other("oversized command output"));
+            }
+            child.wait().await
+        };
+        let (status, ()) = tokio::try_join!(collect, write)?;
+        Ok::<_, io::Error>(status)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(60), run).await;
+    match result {
+        Ok(Ok(status)) => Ok(Output {
+            code: status.code(),
+            stdout_invalid: std::str::from_utf8(&bytes).is_err(),
+            stdout: String::from_utf8_lossy(&bytes).into_owned(),
+            ..Output::default()
+        }),
+        other => {
+            let _ = child.start_kill();
+            child.wait().await?;
+            match other {
+                Ok(Err(e)) => Err(e),
+                _ => Ok(Output::expired()),
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -246,6 +272,9 @@ mod tests {
     #[cfg(feature = "integration")]
     #[test]
     fn exec_input() {
+        let child = Cmd::new("sh").args(["-c", "printf ab; exec 1>&-; exit 7"]);
+        assert_eq!(RealSystem.run(&child).unwrap().code, Some(7));
+        assert!(RealSystem.run(&child.bounded_output(1)).is_err());
         let cat = Cmd::new("cat");
         assert_eq!(RealSystem.run(&cat).unwrap().stdout, "");
         let o = RealSystem.run(&cat.clone().secret("s3cret\n")).unwrap();

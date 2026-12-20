@@ -16,7 +16,69 @@ fn arg(path: &Path) -> Result<String> {
     Ok(shell_quote(path.to_str().context("bad launch path")?))
 }
 
+impl Tree {
+    pub(super) fn settings(&self, host: &Host, label: &str) -> Result<toml::Value> {
+        // The bridge file is visible inside the role. Credentials belong
+        // in the transport, never in a clone URL in this table.
+        ensure!(
+            self.clone_url.contains("{repo}")
+                && !self.clone_url.contains(['?', '#', '\n', '\r'])
+                && !self
+                    .clone_url
+                    .split_once("://")
+                    .is_some_and(|(_, a)| a.split('/').next().is_some_and(|v| v.contains('@'))),
+            "invalid public repository template"
+        );
+        let mut t = toml::Table::new();
+        t.insert("host".into(), label.into());
+        let work = host.home.join(if host.home == host.base {
+            "work"
+        } else {
+            "work/hgl-v3"
+        });
+        t.insert("work_root".into(), work.display().to_string().into());
+        t.insert("clone_url".into(), self.clone_url.clone().into());
+        if let Some(prefix) = &self.branch_prefix {
+            t.insert("branch_prefix".into(), prefix.clone().into());
+        }
+        Ok(t.into())
+    }
+}
+
 impl Bundle {
+    pub(super) fn role(
+        &mut self,
+        host: &Host,
+        unit: &str,
+        role: &str,
+        input: &Program,
+    ) -> Result<String> {
+        let exe = host.base.join("services/bin").join(unit);
+        self.program(exe.clone(), input)?;
+        let args = if unit == "bridge" {
+            "[ \"$#\" -eq 0 ] || exit 2"
+        } else {
+            ""
+        };
+        let script = format!(
+            "#!/bin/sh\nset -eu\n{args}\numask 077\nexport HGL_AI_HOST_FILE={}\nexport PATH={}:/usr/bin:/bin:/usr/sbin:/sbin\nexec {} \"$@\"\n",
+            arg(&host.file)?,
+            arg(&host.commands().join("bin"))?,
+            arg(&exe)?
+        );
+        self.add(
+            host.base.join("bin").join(unit),
+            Input::Script(script.clone()),
+        )?;
+        if role != unit {
+            self.add(
+                host.base.join("bin").join(role),
+                Input::Script(script.clone()),
+            )?;
+        }
+        Ok(digest(script.as_bytes()))
+    }
+
     fn add(&mut self, dest: PathBuf, input: Input) -> Result<()> {
         ensure!(
             self.0.insert(dest, input).is_none(),
@@ -60,7 +122,7 @@ impl Bundle {
                     arg(&exe)?
                 )),
             )?;
-        } else if name == "checks" || name.starts_with("seat-") {
+        } else if name == "checks" {
             self.program(root.join("bin").join(name), p)?;
         }
         Ok(())
@@ -86,12 +148,13 @@ impl Bundle {
         role: &str,
         name: &str,
         p: &Program,
-        policy: Option<&Policy>,
-    ) -> Result<String> {
+        settings: &mut Settings,
+    ) -> Result<()> {
         let root = host.base.join("services");
         let bin = host.commands().join("bin");
-        let config = root.join(format!("{role}.toml"));
-        let exe = root.join("bin").join(role);
+        let app = local_service(name, role);
+        let config = root.join(format!("{app}.toml"));
+        let exe = root.join("bin").join(app);
         let credential = host.credentials().join(format!("{role}.cred"));
         let mut cfg = toml::Table::new();
         let mut table = p.settings.clone();
@@ -109,21 +172,7 @@ impl Bundle {
         let args = match name {
             "builder" | "tester" => {
                 let tree = s.tree.as_ref().context("missing tree settings")?;
-                ensure!(
-                    tree.clone_url.contains("{repo}"),
-                    "missing repository placeholder"
-                );
-                let mut t = toml::Table::new();
-                t.insert("host".into(), s.host.clone().into());
-                t.insert(
-                    "work_root".into(),
-                    host.home.join("work/hgl-v3").display().to_string().into(),
-                );
-                t.insert("clone_url".into(), tree.clone_url.clone().into());
-                if let Some(prefix) = &tree.branch_prefix {
-                    t.insert("branch_prefix".into(), prefix.clone().into());
-                }
-                cfg.insert("tree".into(), t.into());
+                cfg.insert("tree".into(), tree.settings(host, &s.host)?);
                 cfg.insert("hub".into(), hub.into());
                 let builder = name == "builder";
                 let work = host.base.join(if builder { "build" } else { "test" });
@@ -170,7 +219,10 @@ impl Bundle {
             _ => {
                 set("hub", hub.into())?;
                 if matches!(name, "coordinator" | "lander") {
-                    let policy = policy.context("missing reviewed landing policy")?;
+                    let policy = settings
+                        .landing
+                        .as_ref()
+                        .context("missing reviewed landing policy")?;
                     set("landing", policy.path.display().to_string().into())?;
                 }
                 ""
@@ -186,14 +238,9 @@ impl Bundle {
             arg(&exe)?
         );
         let hash = digest(launcher.as_bytes());
-        self.add(
-            host.base.join("bin").join(role),
-            Input::Script(launcher.clone()),
-        )?;
-        if cfg!(target_os = "macos") && role == "deploy-agent" {
-            self.add(host.base.join("bin/deploy"), Input::Script(launcher))?;
-        }
-        Ok(hash)
+        self.add(host.base.join("bin").join(app), Input::Script(launcher))?;
+        settings.program.insert(app.to_owned(), hash);
+        Ok(())
     }
 
     pub(super) fn install(self, host: &Host, s: &mut Settings) -> Result<()> {
@@ -298,12 +345,30 @@ pub(super) fn verify(managed: &Managed, home: &Path, settings: &Settings) -> Res
 }
 
 #[cfg(all(test, feature = "integration"))]
-mod fixtures {
+pub(crate) mod fixtures {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::process::Command;
     #[test]
     fn zero_arg_workers_get_distinct_hub_settings_and_direct_tools() -> Result<()> {
+        stage_workers(&crate::hub::contracts()?)?;
+        Ok(())
+    }
+
+    pub(crate) fn stage_workers(layout: &hgl_ai_kit::testing::layout::Layout) -> Result<Settings> {
+        let principal = |unit: &str| {
+            if layout
+                .units
+                .iter()
+                .find(|u| u.unit == unit)
+                .unwrap()
+                .per_host
+            {
+                format!("{unit}.one")
+            } else {
+                unit.to_string()
+            }
+        };
         let dir = OwnedDir::new("worker-entry")?;
         let home = dir.path().canonicalize()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
@@ -362,7 +427,8 @@ if [ "$1" = builder ]; then checks change; fi
             if unit == "builder" {
                 p.settings.insert("toolchain".into(), "fixture".into());
             }
-            bundle.service(&host, &s, unit, unit, &p, None)?;
+            let principal = principal(unit);
+            bundle.service(&host, &s, &principal, unit, &p, &mut settings)?;
         }
         bundle.install(&host, &mut settings)?;
         host.save(&settings)?;
@@ -370,13 +436,14 @@ if [ "$1" = builder ]; then checks change; fi
         assert!(!seat.contains(".cred") && !seat.contains("clone_url"));
         verify_host(&host.managed, &base, &home, Some(&seat))?;
         for unit in ["builder", "tester"] {
+            let principal = principal(unit);
             let file = base.join(format!("services/{unit}.toml"));
             assert_eq!(file.metadata()?.mode() & 0o777, 0o600);
             let cfg: toml::Table = toml::from_str(&fs::read_to_string(&file)?)?;
             assert_eq!(
                 cfg["hub"]["credential"].as_str().unwrap(),
                 host.credentials()
-                    .join(format!("{unit}.cred"))
+                    .join(format!("{principal}.cred"))
                     .to_str()
                     .unwrap()
             );
@@ -393,13 +460,15 @@ if [ "$1" = builder ]; then checks change; fi
                     host.commands().join("bin/checks").to_str()
                 );
             }
-            let mut cmd = Command::new(base.join("bin").join(unit));
+            let launch = host.command(&settings, unit)?;
+            assert_eq!(Path::new(&launch.program), base.join("bin").join(unit));
+            let mut cmd = Command::new(launch.program);
             cmd.env_clear().env("HOME", &home);
             assert!(cmd.status()?.success());
             assert!(!cmd.arg("other").status()?.success());
         }
         fs::write(base.join("services/tester.toml"), "unexpected")?;
         assert!(verify_host(&host.managed, &base, &home, Some(&seat)).is_err());
-        Ok(())
+        Ok(settings)
     }
 }

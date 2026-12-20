@@ -1,5 +1,5 @@
 /// The terminal itself, `/dev/tty`: this process's, never one under `sudo`.
-use std::io::{self, BufRead as _, Write as _};
+use std::io::{self, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd as _;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -24,7 +24,7 @@ extern "C" fn restore_and_reraise(sig: libc::c_int) {
 
 /// Prompt on the terminal and read one line without echo. `None` without a
 /// terminal. Echo comes back on however the read ends, a signal included.
-pub fn read_secret(prompt: &str) -> io::Result<Option<String>> {
+pub fn read_secret(prompt: &str, adaptor: libc::c_int) -> io::Result<Option<String>> {
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -66,9 +66,7 @@ pub fn read_secret(prompt: &str) -> io::Result<Option<String>> {
         let mut w = &file;
         w.write_all(prompt.as_bytes())?;
         w.flush()?;
-        let mut line = String::new();
-        io::BufReader::new(&file).read_line(&mut line)?;
-        Ok(line)
+        paste(fd, adaptor)
     })();
     // SAFETY: restores what was saved; the old handlers were filled by sigaction.
     unsafe {
@@ -81,4 +79,40 @@ pub fn read_secret(prompt: &str) -> io::Result<Option<String>> {
     }
     let line = read?;
     Ok(Some(line.trim_end_matches(['\n', '\r']).to_string()))
+}
+
+// Wait for input and the adaptor together. An early reply or EOF cancels
+// even a partial paste. Do not leave a reader behind consuming later input.
+pub fn paste(input: libc::c_int, adaptor: libc::c_int) -> io::Result<String> {
+    let watch = |fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut fds = [watch(input), watch(adaptor)];
+    let mut code = Vec::new();
+    while code.len() < 4096 {
+        // SAFETY: two initialized pollfd entries with live descriptors.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if fds[1].revents != 0 {
+            return Err(io::Error::other("adaptor cancelled login"));
+        }
+        let mut byte = 0u8;
+        // SAFETY: input is borrowed from the caller and byte has one writable byte.
+        let n = unsafe { libc::read(input, (&mut byte as *mut u8).cast(), 1) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 || byte == b'\n' {
+            break;
+        }
+        code.push(byte);
+    }
+    String::from_utf8(code).map_err(|_| io::Error::other("invalid paste"))
 }

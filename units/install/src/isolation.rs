@@ -8,7 +8,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Check, Clock, UtcClock, clock::parse_stamp, hub::new_id};
 use serde_json::Value;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+};
 
 const PROBE: &str = r#"#!/bin/sh
 set -eu
@@ -25,9 +29,14 @@ else
     [ "$6" = reviewer ]
 fi
 if ( : < "$8" ) 2>/dev/null; then exit 1; fi
-"$7/bin/hgl-ai" --json help > "$3/groups"
+if [ "$9" = selected ]; then
+    [ -L "$3/.credentials.json" ]
+    : < "$3/.credentials.json"
+fi
+[ "$(command -v hgl-ai)" = "$7/bin/hgl-ai" ]
+hgl-ai --json help > "$3/groups"
 cat "$7/units/cap/unit.toml" >/dev/null
-shift 8
+shift 9
 for skill do cat "$skill" >/dev/null; done
 echo confined
 "#;
@@ -51,7 +60,9 @@ fn allowance(v: &Value, host: &str, account: &str, runtime: &str, now: hgl_ai_ki
             .and_then(parse_stamp)
             .is_some_and(|t| (0..=300).contains(&(now - t).num_seconds()))
     };
-    v["host"] == host
+    crate::reader::success("cmd.seat.usage.v1", v)
+        && v.get("replaced_by").is_none()
+        && v["host"] == host
         && v["runtime"] == runtime
         && v["login"] == account
         && v["account"]
@@ -73,6 +84,59 @@ fn allowance(v: &Value, host: &str, account: &str, runtime: &str, now: hgl_ai_ki
         })
 }
 
+// Only remove the directories this invocation actually created.
+#[derive(Default)]
+struct Scratch(Vec<PathBuf>);
+impl Scratch {
+    fn create(&mut self, host: &Host, path: PathBuf) -> Result<PathBuf> {
+        host.managed.mkdir(&path)?;
+        self.0.push(path.clone());
+        Ok(path)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for dir in self.0.iter().rev() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn bindings(
+    host: &Host,
+    root: &Path,
+    account: Option<&str>,
+    scratch: &mut Scratch,
+) -> Result<(PathBuf, PathBuf)> {
+    let sessions = if let Some(name) = account {
+        let login = host.base.join("logins").join(name);
+        host.managed.dir(&login)?;
+        let dir = files::directory(&login, false)?;
+        let key = login.join(".credentials.json");
+        let m = key.symlink_metadata()?;
+        ensure!(
+            m.is_file()
+                && m.nlink() == 1
+                && m.uid() == dir.metadata()?.uid()
+                && m.mode() & 0o777 == 0o600,
+            "unsafe login credential"
+        );
+        files::child_dir(&dir, "sessions", true)?;
+        login.join("sessions")
+    } else {
+        root.to_owned()
+    };
+    let binding = scratch.create(host, sessions.join(format!(".check-{}", new_id())))?;
+    let sibling = scratch.create(host, sessions.join(format!(".other-{}", new_id())))?;
+    if account.is_some() {
+        symlink(
+            sessions.parent().unwrap().join(".credentials.json"),
+            binding.join(".credentials.json"),
+        )?;
+    }
+    Ok((binding, sibling.join("read")))
+}
+
 fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -> Result<()> {
     let cap = host.command(s, "cap")?;
     let work = if cfg!(target_os = "macos") {
@@ -82,89 +146,84 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
     };
     host.managed.dir(&work)?;
     files::directory(&work, false)?;
-    let root = work.join(format!(".check-{}", new_id()));
-    host.managed.mkdir(&root)?;
-    let result = (|| -> Result<()> {
-        let tree = root.join("task");
-        let binding = root.join("binding");
-        let sibling = root.join("other-session");
-        let service = root.join("service");
-        let program = root.join("seat-check");
-        host.managed.mkdir(&tree)?;
-        host.managed.mkdir(&binding)?;
-        for file in [&sibling, &service, &tree.join("read")] {
-            host.managed.write(file, "fixture", None)?;
-        }
-        host.managed.write(&program, PROBE, None)?;
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
-        let cmd = capped(&cap, profile, &tree, &binding);
-        let commands = host.commands();
-        let credential = host.credentials().join(format!("bridge.{}.cred", s.host));
-        host.credential(&format!("bridge.{}", s.host), &format!("bridge.{}", s.host))?;
-        let out = RealSystem.run(
-            &cmd.clone()
-                .args([
-                    program.to_str().context("program")?,
-                    "--cwd",
-                    tree.to_str().unwrap(),
-                    binding.to_str().unwrap(),
-                    sibling.to_str().unwrap(),
-                    service.to_str().unwrap(),
-                    profile,
-                    commands.to_str().context("command path")?,
-                    credential.to_str().context("credential path")?,
-                ])
-                .args(s.skill_paths(&host.home)),
-        )?;
+    let mut scratch = Scratch::default();
+    let root = scratch.create(host, work.join(format!(".check-{}", new_id())))?;
+    let tree = root.join("task");
+    let (binding, sibling) = bindings(host, &root, account, &mut scratch)?;
+    let service = root.join("service");
+    let program = root.join("seat-check");
+    host.managed.mkdir(&tree)?;
+    for file in [&sibling, &service, &tree.join("read")] {
+        host.managed.write(file, "fixture", None)?;
+    }
+    host.managed.write(&program, PROBE, None)?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+    let cmd = capped(&cap, profile, &tree, &binding);
+    let commands = host.commands();
+    let credential = host.credentials().join(format!("bridge.{}.cred", s.host));
+    host.credential(&format!("bridge.{}", s.host), &format!("bridge.{}", s.host))?;
+    let out = RealSystem.run(
+        &cmd.clone()
+            .args([
+                program.to_str().context("program")?,
+                "--cwd",
+                tree.to_str().unwrap(),
+                binding.to_str().unwrap(),
+                sibling.to_str().unwrap(),
+                service.to_str().unwrap(),
+                profile,
+                commands.to_str().context("command path")?,
+                credential.to_str().context("credential path")?,
+                if account.is_some() {
+                    "selected"
+                } else {
+                    "scratch"
+                },
+            ])
+            .args(s.skill_paths(&host.home)),
+    )?;
+    ensure!(
+        out.ok()
+            && out.stdout == "confined\n"
+            && binding.join("ok").is_file()
+            && tree.join("write").exists() == (profile == "implementor"),
+        "profile failed"
+    );
+    let groups: Value = serde_json::from_slice(&files::read_at(
+        &files::directory(&binding, false)?,
+        "groups",
+        1 << 20,
+    )?)?;
+    ensure!(
+        groups["groups"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|r| r["group"] == "cap" && r["unit"] == "cap")),
+        "missing confined command group"
+    );
+    if let Some(account) = account {
+        let login = &s.logins[account];
         ensure!(
-            out.ok()
-                && out.stdout == "confined\n"
-                && binding.join("ok").is_file()
-                && tree.join("write").exists() == (profile == "implementor"),
-            "profile failed"
+            login.user == s.user,
+            "further user needs confined role evidence"
         );
-        let groups: Value = serde_json::from_slice(&files::read_at(
-            &files::directory(&binding, false)?,
-            "groups",
-            1 << 20,
-        )?)?;
+        let seat = format!("seat-{}", login.runtime);
+        host.command(s, &seat)?;
+        let usage =
+            RealSystem.run(&cmd.args([seat.as_str(), "usage", "--account", account, "--json"]))?;
         ensure!(
-            groups["groups"].as_array().is_some_and(|rows| rows
-                .iter()
-                .any(|r| r["group"] == "cap" && r["unit"] == "cap")),
-            "missing confined command group"
+            usage.ok()
+                && !usage.stdout_invalid
+                && allowance(
+                    &serde_json::from_str(&usage.stdout)?,
+                    &s.host,
+                    account,
+                    &login.runtime,
+                    UtcClock.now()
+                ),
+            "allowance unavailable"
         );
-        if let Some(account) = account {
-            let login = &s.logins[account];
-            ensure!(
-                login.user == s.user,
-                "further user needs confined role evidence"
-            );
-            let seat = host.command(s, &format!("seat-{}", login.runtime))?;
-            let usage = RealSystem.run(&cmd.args([
-                seat.program.as_str(),
-                "usage",
-                "--account",
-                account,
-                "--json",
-            ]))?;
-            ensure!(
-                usage.ok()
-                    && !usage.stdout_invalid
-                    && allowance(
-                        &serde_json::from_str(&usage.stdout)?,
-                        &s.host,
-                        account,
-                        &login.runtime,
-                        UtcClock.now()
-                    ),
-                "allowance unavailable"
-            );
-        }
-        Ok(())
-    })();
-    fs::remove_dir_all(root)?;
-    result
+    }
+    Ok(())
 }
 
 // Exercise the executable as a child of the step shell. Granting checks
@@ -177,8 +236,19 @@ fn worker_check(host: &Host, s: &Settings, unit: &str) -> Result<()> {
     let result = (|| -> Result<()> {
         let config = host.base.join(format!("services/{unit}.toml"));
         host.managed.read(&config)?.context("worker file")?;
-        host.credential(unit, unit)?;
-        let credential = host.credentials().join(format!("{unit}.cred"));
+        let layout = crate::hub::contracts()?;
+        let worker = layout
+            .units
+            .iter()
+            .find(|u| u.unit == unit)
+            .context("worker")?;
+        let role = if worker.per_host {
+            format!("{unit}.{}", s.host)
+        } else {
+            unit.to_owned()
+        };
+        host.credential(&role, &role)?;
+        let credential = host.credentials().join(format!("{role}.cred"));
         let cmd = host.command(s, "cap")?;
         let output = RealSystem.run(&cmd.args([
             "cap",
@@ -240,23 +310,31 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
                 "confinement unverified",
                 "check cap, host file, scratch, binding and checkout grants",
             ));
-            continue;
+        } else {
+            out.push(Check::ok(
+                profile,
+                "confinement verified on disposable files",
+            ));
         }
-        out.push(Check::ok(
-            profile,
-            "confinement verified on disposable files",
-        ));
-        for account in s.logins.keys() {
+        for (account, login) in &s.logins {
             let name = format!("{profile} {account}");
-            out.push(if role_check(host, s, profile, Some(account)).is_ok() {
-                Check::ok(name, "confined login and allowance")
-            } else {
-                Check::fail(
-                    name,
-                    "no verified confined allowance",
-                    "verify the selected login and cap grants before admission",
-                )
-            });
+            out.push(
+                if login.user != s.user || login.runtime != "claude" || !login.login_dir {
+                    Check::fail(
+                        name,
+                        "unsupported confined login profile",
+                        "verify binding and allowance through bridge before admission (#2684)",
+                    )
+                } else if role_check(host, s, profile, Some(account)).is_ok() {
+                    Check::ok(name, "confined login and allowance")
+                } else {
+                    Check::fail(
+                        name,
+                        "no verified confined allowance",
+                        "verify the selected login and cap grants before admission",
+                    )
+                },
+            );
         }
     }
     if s.logins.is_empty() {
@@ -292,7 +370,66 @@ mod tests {
             u[key] = bad.into();
             assert!(!ok(&u));
         }
+        for (key, bad) in [("account", "7A3c9e1b2d44"), ("replaced_by", "7a3c9e1b2d44")] {
+            let mut u = usage.clone();
+            u[key] = bad.into();
+            assert!(!ok(&u));
+        }
+        let mut u = usage.clone();
+        u["buckets"][0] = serde_json::json!({"used_pct":1});
+        assert!(!ok(&u));
         usage["buckets"][0]["used_pct"] = 100.into();
         assert!(!ok(&usage));
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod fixtures {
+    use super::*;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+
+    #[test]
+    fn selected_binding_matches_cap_grant_and_cleans_up_both_sessions() -> Result<()> {
+        let tmp = OwnedDir::new("binding")?;
+        let home = tmp.path().canonicalize()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        for name in ["bin", "queue-bridge", "logins", "logins/selected"] {
+            files::directory(&home.join(name), true)?;
+        }
+        let host = Host::open_at(home.clone(), true)?;
+        let login = home.join("logins/selected");
+        let credential = login.join(".credentials.json");
+        host.managed.write(&credential, "fixture", None)?;
+        let sessions = login.join("sessions");
+        for profile in ["implementor", "reviewer"] {
+            let mut scratch = Scratch::default();
+            let (binding, sibling) = bindings(&host, &home, Some("selected"), &mut scratch)?;
+            assert_eq!(binding.parent(), Some(sessions.as_path()));
+            assert_eq!(sibling.parent().unwrap().parent(), Some(sessions.as_path()));
+            assert!(!sibling.starts_with(&binding));
+            assert_eq!(binding.join(".credentials.json").read_link()?, credential);
+            let cmd = capped(&Cmd::new("cap"), profile, &home, &binding);
+            let grants = cmd
+                .args
+                .windows(2)
+                .filter(|a| a[0] == "--writable")
+                .map(|a| Path::new(&a[1]))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                grants,
+                if profile == "implementor" {
+                    vec![home.as_path(), binding.as_path()]
+                } else {
+                    vec![binding.as_path()]
+                }
+            );
+            host.managed.write(&sibling, "other", None)?;
+            drop(scratch);
+            assert_eq!(fs::read_dir(&sessions)?.count(), 0);
+            assert_eq!(fs::read_to_string(&credential)?, "fixture");
+        }
+        fs::set_permissions(&credential, fs::Permissions::from_mode(0o644))?;
+        assert!(bindings(&host, &home, Some("selected"), &mut Scratch::default()).is_err());
+        Ok(())
     }
 }

@@ -254,7 +254,7 @@ pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
             && config["store_dir"] == paths.root.join("store/jetstream").to_str().unwrap(),
         "unexpected live JetStream limits or path"
     );
-    println!("server healthy, storage bounds verified");
+    report!("server healthy, storage bounds verified");
     Ok(())
 }
 

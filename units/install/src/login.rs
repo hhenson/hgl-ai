@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::adaptor::binding::account_ok;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
 use std::process::Stdio;
 
 fn valid_user(s: &str) -> bool {
@@ -77,12 +78,14 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
                 eprintln!("Enter {code}");
             }
             if pasted {
+                ensure!(reader.buffer().is_empty(), "adaptor cancelled login");
+                let output = reader.get_ref().as_raw_fd();
                 let code = if std::io::stdin().is_terminal() {
-                    crate::tty::read_secret("Paste code: ")?.context("missing terminal")?
+                    crate::tty::read_secret("Paste code: ", output)?.context("missing terminal")?
                 } else {
-                    let mut line = String::new();
-                    std::io::stdin().lock().take(4097).read_line(&mut line)?;
-                    line.trim_end_matches(['\n', '\r']).to_owned()
+                    crate::tty::paste(std::io::stdin().as_raw_fd(), output)?
+                        .trim_end_matches('\r')
+                        .to_owned()
                 };
                 ensure!(
                     !code.is_empty() && code.len() < 4096 && !code.chars().any(char::is_control),
@@ -93,7 +96,13 @@ fn interact(cmd: Cmd, account: &str, pasted: bool) -> Result<()> {
             result = line(&mut reader)?.context("no sign-in result")?;
         }
         ensure!(
-            result["account"] == account
+            crate::reader::accepts(
+                "cmd.seat.login.v1",
+                &json!({
+                    "args":[],"exit":0,"result":result,
+                    "request":{"account":account,"by":if pasted {"pasted"} else {"device"}}
+                })
+            ) && result["account"] == account
                 && result["signed_in"] == true
                 && line(&mut reader)?.is_none(),
             "login refused"
@@ -115,6 +124,7 @@ pub fn install(
     runtime: &str,
     user: &str,
     pasted: bool,
+    reauth: bool,
 ) -> Result<()> {
     ensure!(account_ok(account), "invalid account");
     let mut settings = host.settings()?;
@@ -127,7 +137,7 @@ pub fn install(
     let value: Value = serde_json::from_str(&describe.stdout)
         .map_err(|_| anyhow::anyhow!("invalid describe result"))?;
     ensure!(
-        value["runtime"] == runtime && value["proven"].is_array(),
+        value["runtime"] == runtime && crate::reader::success("cmd.seat.describe.v1", &value),
         "wrong adaptor"
     );
     let available = value["login_dir"]["available"]
@@ -139,6 +149,22 @@ pub fn install(
                 old.user == user && old.runtime == runtime && old.login_dir == available,
                 "login collision"
             );
+            if !reauth {
+                let usage =
+                    RealSystem.run(&cmd.clone().args(["usage", "--account", account, "--json"]))?;
+                let row = serde_json::from_str::<Value>(&usage.stdout).unwrap_or_default();
+                ensure!(
+                    usage.ok()
+                        && !usage.stdout_invalid
+                        && crate::reader::success("cmd.seat.usage.v1", &row)
+                        && row["runtime"] == runtime
+                        && row["host"] == settings.host
+                        && row["login"] == account
+                        && row.get("replaced_by").is_none(),
+                    "cannot verify existing sign-in, use --reauth to sign in again"
+                );
+                return Ok(());
+            }
         } else if old.user == user && old.runtime == runtime {
             ensure!(
                 old.login_dir && available,
@@ -186,11 +212,12 @@ pub fn root_script(bridge: &str, user: &str) -> Result<()> {
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
-    print!(
+    report!(
         "{}",
         include_str!("further-user.sh")
             .replace("@BRIDGE@", bridge)
             .replace("@USER@", user)
+            .trim_end()
     );
     Ok(())
 }

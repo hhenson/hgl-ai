@@ -175,8 +175,72 @@ fn bootstrap_settings(text: &str, bridge: &str) -> Result<bool> {
         .all(|(k, v)| actual.get("bridge").and_then(|b| b.get(k)) == Some(v)))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement {
+    issuer: String,
+    host: String,
+    keys: std::collections::BTreeMap<String, String>,
+}
+
+impl Retirement {
+    fn read_key(&self, paths: &Paths, id: &str) -> Result<Option<String>> {
+        let path = paths.root.join(format!("credentials/{id}.cred"));
+        let Some(text) = paths.managed.read(&path)? else {
+            return Ok(None);
+        };
+        let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid retiring key"))?;
+        ensure!(
+            key.identity == id
+                && text == format!("# issued by {} for {id}\n{}", self.issuer, key.render()),
+            "foreign retiring key"
+        );
+        Ok(Some(key.public_key()))
+    }
+
+    fn validate(&self, paths: &Paths, prior: Option<&str>) -> Result<()> {
+        ensure!(
+            self.keys.contains_key(&format!("bridge.{}", self.host)),
+            "missing retiring bridge"
+        );
+        for id in self.keys.keys() {
+            ensure!(
+                ["bridge", "builder", "tester"]
+                    .iter()
+                    .any(|u| *id == format!("{u}.{}", self.host)),
+                "foreign removal intent"
+            );
+        }
+        for unit in ["bridge", "builder", "tester"] {
+            let id = format!("{unit}.{}", self.host);
+            let expected = self.keys.get(&id);
+            if let Some(key) = self.read_key(paths, &id)? {
+                ensure!(expected == Some(&key), "retiring issuance changed");
+            } else {
+                ensure!(prior.is_none() || expected.is_none(), "missing active key");
+            }
+            if let Some(conf) = prior {
+                let lines = conf
+                    .lines()
+                    .filter(|l| l.ends_with(&format!("  # {id}")))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    match (expected, lines.as_slice()) {
+                        (None, []) => true,
+                        (Some(key), [line]) => line.contains(&format!(r#"nkey: "{}","#, key)),
+                        _ => false,
+                    },
+                    "retiring grant mismatch"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Plan {
-    retiring: Vec<String>,
+    initializing: bool,
+    retiring: Vec<Retirement>,
     keys: Keys,
     conf: String,
     files: Vec<(PathBuf, String)>,
@@ -244,6 +308,27 @@ impl Plan {
         };
         let old = managed.read(&root.join("nats.conf"))?;
         let journal = managed.read(&root.join("generation"))?;
+        // #2685 predates this marker. Treat every prior installation as
+        // established unless it still has our first-provision intent.
+        let marker = root.join("initializing");
+        let initializing = if let Some(value) = managed.read(&marker)? {
+            ensure!(value == admin.public_key(), "foreign initialization marker");
+            true
+        } else if old.is_none() {
+            ensure!(journal.is_none(), "lost installation configuration");
+            let issued = root.join("credentials");
+            if present(&issued)? {
+                managed.dir(&issued)?;
+                ensure!(
+                    fs::read_dir(&issued)?.next().is_none(),
+                    "lost installation configuration"
+                );
+            }
+            files.push((marker, admin.public_key()));
+            true
+        } else {
+            false
+        };
         if let Some(conf) = &old {
             let disk = hub::checked_name(conf)?;
             let names = journal
@@ -285,6 +370,9 @@ impl Plan {
                 ensure!(fs::read_dir(&store)?.next().is_none(), "unmanaged store");
             }
             managed.check_store(root)?;
+            if !initializing {
+                crate::forge::check_established(&store)?;
+            }
         }
         if regular(&root.join("nats.pid"), p.uid)? {
             ensure!(old.is_some(), "unknown PID file");
@@ -307,39 +395,37 @@ impl Plan {
         }
         for h in &p.remove_hosts {
             let path = root.join(format!("retiring-{h}"));
-            let intent = format!("{} {h}", admin.public_key());
-            let active = old
-                .as_deref()
-                .unwrap_or_default()
-                .lines()
-                .any(|l| l.ends_with(&format!("  # bridge.{h}")));
-            if let Some(found) = managed.read(&path)? {
-                ensure!(found == intent, "foreign removal intent");
-            } else if active {
-                files.push((path, intent));
-            } else {
-                // Already removed. Never purge an unrelated host on a typo.
-                continue;
-            }
-            for unit in ["bridge", "builder", "tester"] {
-                let id = format!("{unit}.{h}");
-                let file = creds.join(format!("{id}.cred"));
-                if let Some(text) = managed.read(&file)? {
-                    let key = Credential::parse(&text)
-                        .map_err(|_| anyhow::anyhow!("invalid retiring key"))?;
-                    ensure!(
-                        key.identity == id
-                            && text
-                                == format!(
-                                    "# issued by {} for {id}\n{}",
-                                    admin.public_key(),
-                                    key.render()
-                                ),
-                        "foreign retiring key"
-                    );
+            let active = old.as_deref().filter(|conf| {
+                conf.lines()
+                    .any(|l| l.ends_with(&format!("  # bridge.{h}")))
+            });
+            let intent = if let Some(found) = managed.read(&path)? {
+                let intent: Retirement = toml::from_str(&found)
+                    .map_err(|_| anyhow::anyhow!("invalid removal record"))?;
+                ensure!(
+                    intent.host == *h && intent.issuer == admin.public_key(),
+                    "foreign removal intent"
+                );
+                intent
+            } else if active.is_some() {
+                let mut intent = Retirement {
+                    issuer: admin.public_key(),
+                    host: h.clone(),
+                    keys: Default::default(),
+                };
+                for unit in ["bridge", "builder", "tester"] {
+                    let id = format!("{unit}.{h}");
+                    if let Some(key) = intent.read_key(paths, &id)? {
+                        intent.keys.insert(id, key);
+                    }
                 }
-            }
-            retiring.push(h.clone());
+                files.push((path, toml::to_string(&intent)?));
+                intent
+            } else {
+                continue;
+            };
+            intent.validate(paths, active)?;
+            retiring.push(intent);
         }
         let mut users = Vec::new();
         let principals = hub::principals(layout, &p.hosts())?;
@@ -474,6 +560,7 @@ impl Plan {
             }
         }
         Ok(Self {
+            initializing,
             retiring,
             keys,
             conf,
@@ -589,6 +676,9 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     let (before, memory, storage) = if pid.is_some() {
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
+        if !plan.initializing {
+            hub::provision(&js, &layout, false).await?;
+        }
         let usage = js.query_account().await?;
         (Some(running), usage.memory, usage.storage)
     } else {
@@ -598,15 +688,15 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     if matches!(mode, Mode::Prepare | Mode::Apply) {
         host.capacity(&paths, memory, storage)?;
     }
-    println!(
+    report!(
         "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
         plan.dirs.len(),
         plan.files.len(),
         plan.config_changed,
         !current
     );
-    println!("applications stopped (including bridge, builder and tester), pending configuration");
-    println!("#2479 pending: all units can read all events, notes and identified buckets");
+    report!("applications stopped (including bridge, builder and tester), pending configuration");
+    report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
         Mode::Prepare => return Ok(()),
         Mode::Apply
@@ -642,6 +732,7 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
                 && plan.files.is_empty()
                 && !plan.config_changed
                 && current
+                && !plan.initializing
                 && plan.retiring.is_empty(),
             "service drift"
         ),
@@ -674,21 +765,35 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
         paths.managed.write(&journal, &name, Some(&recorded))?;
     }
     paths.managed.check_store(&paths.root)?;
-    hub::provision(&js, &layout, mode == Mode::Apply).await?;
+    hub::provision(&js, &layout, mode == Mode::Apply && plan.initializing).await?;
+    if plan.initializing {
+        crate::forge::check_established(&paths.root.join("store"))?;
+        paths
+            .managed
+            .remove_temp(&paths.root.join("initializing"))?;
+        lock.sync_all()?;
+    }
     plan.keys.access(&host.url(), &layout).await?;
     let req = js.get_stream("REQ").await?;
     if mode == Mode::Apply {
-        for removed in &plan.retiring {
+        for intent in &plan.retiring {
+            let removed = &intent.host;
+            let record = paths.root.join(format!("retiring-{removed}"));
+            ensure!(
+                paths.managed.read(&record)? == Some(toml::to_string(intent)?),
+                "changed removal record"
+            );
+            intent.validate(&paths, None)?;
             // Revoke first, including any running generation. Keep the key
             // until the purge succeeds so interruption can be retried.
             let n = crate::requests::forget(&req, removed).await?;
-            println!("removed {n} addressed requests for {removed}");
-            for unit in ["bridge", "builder", "tester"] {
-                let path = paths
-                    .root
-                    .join(format!("credentials/{unit}.{removed}.cred"));
-                if paths.managed.read(&path)?.is_some() {
-                    paths.managed.remove_temp(&path)?;
+            report!("removed {n} addressed requests for {removed}");
+            for (id, key) in &intent.keys {
+                if let Some(found) = intent.read_key(&paths, id)? {
+                    ensure!(&found == key, "changed retiring key");
+                    paths
+                        .managed
+                        .remove_temp(&paths.root.join(format!("credentials/{id}.cred")))?;
                 }
             }
             paths

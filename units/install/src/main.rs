@@ -1,3 +1,17 @@
+// Installation runs on the main thread. Buffer its progress for a single
+// JSON response, keeping interactive challenges on stderr.
+thread_local! {
+    static MESSAGES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+macro_rules! report {
+    ($($args:tt)*) => {
+        crate::MESSAGES.with_borrow_mut(|messages| match messages {
+            Some(lines) => lines.push(format!($($args)*)),
+            None => println!($($args)*),
+        })
+    };
+}
+
 mod client;
 mod conf;
 mod doctor;
@@ -9,6 +23,7 @@ mod linux;
 mod login;
 mod managed;
 mod plan;
+mod reader;
 mod requests;
 pub mod sys;
 mod tty;
@@ -119,11 +134,72 @@ enum Mode {
     Switch,
 }
 
+use std::process::ExitCode;
+
+fn offline(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<hgl_ai_kit::HubError>(),
+        Some(hgl_ai_kit::HubError::Unreachable { .. })
+    )
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-    let mode = match args.as_slice() {
+    let json = args.iter().any(|a| a == "--json");
+    let args = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect::<Vec<_>>();
+    match dispatch(&args, json).await {
+        Ok(code) => code,
+        Err(e) => {
+            if json {
+                println!("{}", serde_json::json!({"ok":false,"error":e.to_string()}));
+            } else {
+                eprintln!("Error: {e}");
+            }
+            if offline(&e) {
+                ExitCode::from(10)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
+    if args == ["doctor"] {
+        let host = client::Host::open()?;
+        let (checks, unreachable) = doctor::run(&host).await?;
+        if json {
+            println!("{}", serde_json::to_string(&checks)?);
+        } else {
+            for c in &checks {
+                println!("{}", c.line().replace(char::is_control, " "));
+            }
+        }
+        return Ok(if unreachable {
+            ExitCode::from(10)
+        } else if hgl_ai_kit::way::any_fail(&checks) {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+    if json {
+        MESSAGES.set(Some(vec![]));
+    }
+    install(args).await?;
+    if let Some(messages) = MESSAGES.take() {
+        println!("{}", serde_json::json!({"ok":true,"messages":messages}));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn install(args: &[&str]) -> Result<()> {
+    let mode = match args {
         ["install", "check-rights"] => return forge::check(input()?),
         ["install", "backup", src, dst] => return forge::backup(src.as_ref(), dst.as_ref(), None),
         ["install", "restore", src, dst, sha] => {
@@ -144,35 +220,24 @@ async fn main() -> Result<()> {
             "--user",
             user,
             rest @ ..,
-        ] if matches!(rest, [] | ["--pasted"]) => {
+        ] if matches!(
+            rest,
+            [] | ["--pasted"] | ["--reauth"] | ["--pasted", "--reauth"] | ["--reauth", "--pasted"]
+        ) =>
+        {
             let mut host = client::Host::open()?;
             return login::install(
                 &mut host,
                 account,
                 runtime,
                 user,
-                !rest.is_empty() || *runtime == "claude",
+                rest.contains(&"--pasted") || *runtime == "claude",
+                rest.contains(&"--reauth"),
             );
-        }
-        ["doctor"] | ["doctor", "--json"] | ["--json", "doctor"] => {
-            let host = client::Host::open()?;
-            let checks = doctor::run(&host).await?;
-            if args.contains(&"--json") {
-                println!("{}", serde_json::to_string(&checks)?);
-            } else {
-                for c in &checks {
-                    println!("{}", c.line().replace(char::is_control, " "));
-                }
-            }
-            ensure!(
-                !hgl_ai_kit::way::any_fail(&checks),
-                "one or more checks failed"
-            );
-            return Ok(());
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
-            println!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted]\ninstall root BRIDGE USER\ninstall switch --quiesced --effects-settled < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]"
+            report!(
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall switch --quiesced --effects-settled < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]"
             );
             return Ok(());
         }

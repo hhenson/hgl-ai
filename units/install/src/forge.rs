@@ -16,6 +16,22 @@ use std::{
 };
 use store::Inventory;
 
+pub(crate) fn check_established(store: &Path) -> Result<()> {
+    let root = store.join("jetstream/HUB/streams");
+    for stream in store::required_streams()? {
+        for file in ["meta.inf", "meta.sum"] {
+            ensure!(
+                root.join(&stream)
+                    .join(file)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() > 0),
+                "missing established stream {stream}, restore the hub store"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
@@ -38,7 +54,7 @@ pub fn check(report: Report) -> Result<()> {
     }
     let d = rights::compare(report.role, &seen);
     ensure!(d.is_clean(), "scope drift for {}: {d:?}", report.role);
-    println!(
+    report!(
         "{} scope observations match, unprobed: {}",
         report.role,
         rights::UNPROBED.join(", ")
@@ -105,7 +121,11 @@ pub fn backup(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
     for (name, sha) in &sums {
         let origin = src.join(name);
         let target = dst.join(name);
-        fs::create_dir_all(target.parent().unwrap())?;
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(target.parent().unwrap())?;
         let mut out = File::options()
             .create_new(true)
             .write(true)
@@ -129,7 +149,7 @@ pub fn backup(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
     io::Write::write_all(&mut out, &bytes)?;
     out.sync_all()?;
     to.sync_all()?;
-    println!("verified manifest {digest}");
+    report!("verified manifest {digest}");
     Ok(())
 }
 use std::os::unix::fs::PermissionsExt;
@@ -193,6 +213,8 @@ mod tests {
         backup(&src, &off, None)?;
         let sha = sha256_file(&off.join("manifest.json"))?;
         backup(&off, &restored, Some(&sha))?;
+        crate::managed::Managed::new(&restored, restored.metadata()?.uid())
+            .check_store(&restored)?;
         assert_eq!(fs::read(restored.join("forge.zip"))?, b"dump");
         fs::write(off.join("forge.zip"), "lost")?;
         let bad = dir("bad")?;

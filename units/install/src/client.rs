@@ -11,6 +11,8 @@ use hgl_ai_kit::{
     hub::{cred::Credential, is_host, new_id},
     testing::player::UnitToml,
 };
+#[cfg(all(test, feature = "integration"))]
+pub(crate) use launch::fixtures::stage_workers;
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -217,6 +219,10 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     Ok(())
 }
 
+fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
+    if role == "deploy-agent" { role } else { unit }
+}
+
 impl Host {
     pub fn commands(&self) -> PathBuf {
         self.home.join(".local/bin/v3")
@@ -334,7 +340,10 @@ impl Host {
         );
         Ok(Cmd::new(path.to_str().context("bad program path")?)
             .cwd(&self.home)
-            .env("PATH", service_path(&path))
+            .env(
+                "PATH",
+                service_path(&self.commands().join("bin").join(unit)),
+            )
             .env("HOME", self.home.display().to_string())
             .env("HGL_AI_HOST_FILE", self.file.display().to_string())
             .bounded_output(1 << 20))
@@ -444,19 +453,44 @@ impl Host {
             self.audit(&settings)?;
         }
         if let Some(policy) = s.landing.clone() {
+            ensure!(
+                settings.landing.as_ref().is_none_or(|old| old == &policy),
+                "landing policy already pinned"
+            );
             crate::doctor::landing(&policy, &self.home)?;
             settings.landing = Some(policy);
         }
         self.managed.destination(&self.base.join("bin"))?;
         let layout = crate::hub::contracts()?;
         let mut bundle = launch::Bundle::default();
+        if let Some(tree) = &s.tree {
+            let table = tree.settings(self, &s.host)?;
+            ensure!(
+                self.tables.get("tree").is_none_or(|old| old == &table),
+                "tree settings changed"
+            );
+            self.tables.insert("tree".into(), table);
+        }
+        if s.program.contains_key("roles") {
+            ensure!(
+                self.tables.contains_key("tree"),
+                "missing role tree settings"
+            );
+        }
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
         for (role, input) in &s.program {
             let manifest = fs::read_to_string(&input.manifest)?;
-            let unit: UnitToml =
+            let value: toml::Table =
                 toml::from_str(&manifest).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+            ensure!(
+                crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
+                "invalid unit contract"
+            );
+            let unit: UnitToml = value
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid manifest"))?;
             let name = unit.name.as_str();
             ensure!(
                 is_host(name) && !name.starts_with(|c: char| c.is_ascii_digit()),
@@ -496,9 +530,24 @@ impl Host {
             );
             if cfg!(target_os = "macos") && service {
                 ensure!(
-                    name == "bridge" || role == "deploy-agent",
-                    "unsupported Mac service"
+                    name == "bridge",
+                    "remote services including deploy agent need host-specific issuance"
                 );
+            }
+            if matches!(name, "coordinator" | "lander") {
+                ensure!(
+                    unit.consumes
+                        .iter()
+                        .any(|id| id == "file.lander.landing.v1"),
+                    "{name} does not support the shared landing policy"
+                );
+                crate::doctor::landing(
+                    settings
+                        .landing
+                        .as_ref()
+                        .context("missing reviewed landing policy")?,
+                    &self.home,
+                )?;
             }
             if service {
                 ensure!(
@@ -506,7 +555,7 @@ impl Host {
                     "no staged launch definition"
                 );
                 if !cfg!(target_os = "macos") {
-                    let app = if per_host { name } else { role };
+                    let app = local_service(name, role);
                     crate::plan::check_app(
                         &self.home,
                         &self.managed,
@@ -522,12 +571,7 @@ impl Host {
                 };
                 self.credential(role, &identity)?;
                 if name != "bridge" {
-                    let sha =
-                        bundle.service(self, &s, role, name, input, settings.landing.as_ref())?;
-                    settings.program.insert(role.clone(), sha.clone());
-                    if cfg!(target_os = "macos") && role == "deploy-agent" {
-                        settings.program.insert("deploy".into(), sha);
-                    }
+                    bundle.service(self, &s, role, name, input, &mut settings)?;
                 } else {
                     let cred_path = self.credentials().join(format!("{role}.cred"));
                     let bridge = self
@@ -546,6 +590,7 @@ impl Host {
                 ensure!(input.settings.is_empty(), "unexpected program settings");
             }
             if name.starts_with("seat-") {
+                bundle.program(self.commands().join("bin").join(name), input)?;
                 let t = self
                     .tables
                     .entry(name.to_owned())
@@ -567,18 +612,21 @@ impl Host {
             if !unit.commands.is_empty() && role == &principal {
                 bundle.command(self, name, manifest, input)?;
             }
-            if service && name != "bridge" {
+            if matches!(name, "roles" | "bridge") {
+                let sha = bundle.role(self, name, role, input)?;
+                settings.program.insert(role.clone(), sha.clone());
+                settings.program.insert(name.into(), sha);
+                continue;
+            }
+            if service {
                 continue;
             }
             if name == "cli" {
                 let sha = bundle.cli(self, input)?;
                 settings.program.insert("hgl-ai".into(), sha);
             }
-            let alias = per_host.then_some(name);
-            for dest in [Some(role.as_str()), alias].into_iter().flatten() {
-                bundle.program(self.base.join("bin").join(dest), input)?;
-                settings.program.insert(dest.into(), input.sha256.clone());
-            }
+            bundle.program(self.base.join("bin").join(role), input)?;
+            settings.program.insert(role.clone(), input.sha256.clone());
         }
         if cfg!(target_os = "macos") && settings.program.contains_key("bridge") {
             let bridge = self
@@ -614,7 +662,7 @@ impl Host {
         }
         bundle.install(self, &mut settings)?;
         self.save(&settings)?;
-        println!("staged reviewed programs, activation remains separate");
+        report!("staged reviewed programs, activation remains separate");
         Ok(())
     }
 }

@@ -1,3 +1,5 @@
+#[path = "../src/reader.rs"]
+mod reader;
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use std::path::{Path, PathBuf};
 
@@ -11,6 +13,14 @@ fn installed_contracts() {
     for id in unit.consumes.iter().chain(&unit.provides) {
         let (good, bad) = contracts.examples(id).unwrap();
         assert!(!good.is_empty() && !bad.is_empty(), "{id}");
+        let embedded = matches!(
+            id.as_str(),
+            "file.unit.v1"
+                | "cmd.seat.describe.v1"
+                | "cmd.seat.usage.v1"
+                | "cmd.seat.login.v1"
+                | "health.v1"
+        );
         for example in good {
             assert!(
                 contracts.check(id, &example.value).is_empty(),
@@ -18,6 +28,15 @@ fn installed_contracts() {
                 example.file
             );
             let future = contracts.with_unknown(id, &example.value);
+            if embedded {
+                assert!(reader::accepts(id, &example.value), "{:?}", example.file);
+                assert!(reader::accepts(id, &future), "{:?}", example.file);
+                if matches!(id.as_str(), "cmd.seat.describe.v1" | "cmd.seat.usage.v1")
+                    && example.value["exit"] == 0
+                {
+                    assert!(reader::success(id, &example.value["result"]));
+                }
+            }
             assert!(
                 contracts.check(id, &future).is_empty(),
                 "{:?}",
@@ -25,6 +44,9 @@ fn installed_contracts() {
             );
         }
         for example in bad {
+            if embedded {
+                assert!(!reader::accepts(id, &example.value), "{:?}", example.file);
+            }
             assert!(
                 !contracts.check(id, &example.value).is_empty(),
                 "{:?}",

@@ -642,9 +642,22 @@ async fn removed_bridge_is_revoked_before_purge_and_recovery_keeps_other_work() 
     p.other_hosts.clear();
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     p.remove_hosts.push("two".into());
+    let original = fs::read_to_string(&key)?;
+    let changed = format!(
+        "# issued by {} for bridge.two\n{}",
+        first.keys.admin.public_key(),
+        Credential::generate("bridge.two")?.render()
+    );
+    write(&key, &changed)?;
+    assert!(Plan::build(&p, &paths, manager.server(), &layout).is_err());
+    write(&key, &original)?;
     manager.interrupt.set(true);
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     assert!(key.exists());
+    write(&key, &changed)?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert_eq!(fs::read_to_string(&key)?, changed);
+    write(&key, &original)?;
     p.remove_hosts.clear();
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     p.remove_hosts.push("two".into());
@@ -656,5 +669,41 @@ async fn removed_bridge_is_revoked_before_purge_and_recovery_keeps_other_work() 
     assert!(!done.conf.contains("# bridge.two"));
     let (_, js) = done.keys.admin(&manager.url()).await?;
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn established_store_loss_never_reprovisions() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let (_, js) = first.keys.admin(&manager.url()).await?;
+    js.delete_stream("KV_doc_builder").await?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(js.get_stream("KV_doc_builder").await.is_err());
+    manager.hub.take().unwrap().stop_graceful();
+    fs::rename(paths.root.join("store"), dir.path().join("lost"))?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(paths.root.join("store"))?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert_eq!(manager.starts.get(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_refusal_survives_context() -> Result<()> {
+    let keys = Keys {
+        admin: Credential::generate("admin")?,
+        users: vec![],
+    };
+    let error = keys
+        .admin("nats://127.0.0.1:0")
+        .await
+        .err()
+        .context("unexpected hub")?;
+    assert!(crate::offline(&error.context("health")));
     Ok(())
 }

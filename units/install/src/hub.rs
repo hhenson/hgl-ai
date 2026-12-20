@@ -152,7 +152,15 @@ jetstream {{
             .max_reconnects(0)
             .connect(url)
             .await
-            .map_err(|_| anyhow!("admin authentication failed"))?;
+            .map_err(|e| match e.kind() {
+                async_nats::ConnectErrorKind::AuthorizationViolation => {
+                    anyhow!("admin authentication failed")
+                }
+                _ => anyhow::Error::new(HubError::Unreachable {
+                    url: "hub".into(),
+                    reason: "connection failed".into(),
+                }),
+            })?;
         let name = client.server_info().server_name;
         let js = jetstream::new(client);
         js.query_account().await.context("JetStream admin access")?;
@@ -163,7 +171,7 @@ jetstream {{
         for c in &self.users {
             let hub = NatsHub::connect_with(url, c, Arc::new(UtcClock))
                 .await
-                .map_err(|_| anyhow!("identity attestation failed"))?;
+                .context("identity attestation failed")?;
             if c.identity == layout.operator {
                 // Read metadata for a consumer outside every operator grant. Even
                 // an unintended success cannot append an event or change a key.
@@ -174,7 +182,7 @@ jetstream {{
                     matches!(denied, Err(HubError::Denied { .. })),
                     "operator denial missing"
                 );
-                println!("denied access confirmed");
+                report!("denied access confirmed");
             } else {
                 let unit = layout.account_of(&c.identity).context("missing account")?;
                 hub.doc_get(&format!("doc.{unit}.install-check"))
@@ -182,7 +190,7 @@ jetstream {{
                     .map_err(|_| anyhow!("own bucket read failed"))?;
             }
         }
-        println!(
+        report!(
             "authorized access confirmed for {} credentials",
             self.users.len()
         );
@@ -224,7 +232,7 @@ pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) ->
             .apply(js, |_| made += 1)
             .await
             .map_err(anyhow::Error::msg)?;
-        println!("layout applied, {made} created");
+        report!("layout applied, {made} created");
     }
     for row in &layout.streams {
         let stream = js.get_stream(&row.name).await?;
@@ -281,7 +289,7 @@ pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) ->
             "bucket drift"
         );
     }
-    println!("stream and bucket layout verified");
+    report!("stream and bucket layout verified");
     Ok(())
 }
 

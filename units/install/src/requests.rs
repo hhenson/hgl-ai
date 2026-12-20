@@ -42,6 +42,25 @@ async fn readers(req: &Stream) -> Result<Vec<Info>> {
     Ok(req.consumers().try_collect().await?)
 }
 
+fn overlaps(c: &Info, unit: &str) -> bool {
+    let cfg = &c.config;
+    let may_match = |filter: &str| {
+        let mut parts = filter.split('.');
+        match parts.next() {
+            Some("req" | "_req" | "*") => parts
+                .next()
+                .is_some_and(|part| matches!(part, "*" | ">") || part == unit),
+            Some(">") | Some("") | None => true,
+            _ => false,
+        }
+    };
+    if cfg.filter_subjects.is_empty() {
+        may_match(&cfg.filter_subject)
+    } else {
+        cfg.filter_subjects.iter().any(|f| may_match(f))
+    }
+}
+
 pub async fn diagnose(req: &Stream, hosts: &[String], switching: bool) -> Result<Vec<Check>> {
     let rows = readers(req).await?;
     let mut checks = vec![];
@@ -78,7 +97,23 @@ pub async fn diagnose(req: &Stream, hosts: &[String], switching: bool) -> Result
                         ),
                     "unexpected addressed reader"
                 );
+            } else {
+                ensure!(!overlaps(c, unit), "foreign reader overlaps worker traffic");
             }
+        }
+        if !rows.iter().any(|c| c.name == name) {
+            checks.push(Check::fail(
+                &name,
+                "missing shared reader",
+                "restore the shared request consumer",
+            ));
+        }
+        if !switching && !rows.iter().any(|c| c.name == format!("{name}~")) {
+            checks.push(Check::fail(
+                format!("{name}~"),
+                "missing singleton reader",
+                "check the running service",
+            ));
         }
         if switching {
             for host in hosts {
@@ -106,6 +141,10 @@ async fn retirement(req: &Stream) -> Result<Vec<Info>> {
     let mut obsolete = vec![];
     for unit in WORKERS {
         let shared = request_consumer(unit);
+        ensure!(
+            rows.iter().any(|c| c.name == shared),
+            "missing shared reader"
+        );
         for c in &rows {
             if c.name == shared {
                 ensure!(
@@ -117,19 +156,11 @@ async fn retirement(req: &Stream) -> Result<Vec<Info>> {
                     owned(c, unit, "~", &format!("_req.{unit}.>")) && drained(c),
                     "legacy reader not drained or foreign"
                 );
-                ensure!(
-                    rows.iter().any(|s| s.name == shared),
-                    "missing shared reader"
-                );
                 obsolete.push(c.clone());
             } else {
                 // Reject any unknown filter that could own this traffic.
-                let cfg = &c.config;
-                let second = cfg.filter_subject.split('.').nth(1);
                 ensure!(
-                    !c.name.starts_with(&format!("{shared}~"))
-                        && cfg.filter_subjects.is_empty()
-                        && second.is_some_and(|s| !matches!(s, ">" | "*") && s != unit),
+                    !c.name.starts_with(&format!("{shared}~")) && !overlaps(c, unit),
                     "ambiguous request reader"
                 );
             }
@@ -168,6 +199,27 @@ pub async fn retire(req: &Stream) -> Result<()> {
 
 pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
     ensure!(is_host(host), "invalid host");
+    let mut addressed = vec![];
+    for c in readers(req).await? {
+        for unit in ["bridge", "builder", "tester"] {
+            let filter = format!("_req.{unit}.{host}.>");
+            let suffix = format!("~{host}");
+            if c.name == format!("{}{suffix}", request_consumer(unit))
+                || c.config.filter_subject == filter
+                || c.config.filter_subjects.contains(&filter)
+            {
+                ensure!(
+                    owned(&c, unit, &suffix, &filter)
+                        && c.num_waiting == 0
+                        && c.num_ack_pending == 0
+                        && !c.push_bound,
+                    "active or foreign removed-host reader"
+                );
+                addressed.push((c, unit, filter, suffix));
+                break;
+            }
+        }
+    }
     // Both direct asks and pass-ons, never the unaddressed original.
     let filter = format!("_req.*.{host}.>");
     let response = req.purge().filter(&filter).await?;
@@ -181,6 +233,20 @@ pub async fn forget(req: &Stream, host: &str) -> Result<u64> {
                 .is_none(),
         "host still has addressed requests"
     );
+    for (old, unit, filter, suffix) in addressed {
+        let current = readers(req).await?;
+        let Some(c) = current.iter().find(|c| c.name == old.name) else {
+            continue;
+        };
+        ensure!(
+            c.created == old.created && owned(c, unit, &suffix, &filter) && drained(c),
+            "removed-host reader changed or not drained"
+        );
+        ensure!(
+            req.delete_consumer(&c.name).await?.success,
+            "host reader removal failed"
+        );
+    }
     Ok(response.purged)
 }
 
@@ -247,7 +313,13 @@ mod tests {
         let hosts = ["one".to_owned(), "two".to_owned()];
         let hub = LaidOut::start(
             &layout,
-            &["builder.one", "tester.one", "builder.two", "tester.two"],
+            &[
+                "builder.one",
+                "tester.one",
+                "builder.two",
+                "tester.two",
+                "operator",
+            ],
         )
         .await;
         let js = hub.admin();
@@ -298,6 +370,35 @@ mod tests {
         // Crash after just the first deletion. The shared durables survive.
         let first = retirement(&req).await?.remove(0);
         req.delete_consumer(&first.name).await?;
+        let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
+        let config = crate::client::stage_workers(&layout)?;
+        let checks =
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config).await?;
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|c| c.detail.contains("health skipped"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            js.get_stream(REQUESTS).await?.cached_info().state.messages,
+            0
+        );
+        let unit = first
+            .name
+            .strip_prefix("req_")
+            .unwrap()
+            .trim_end_matches('~');
+        req.delete_consumer(&request_consumer(unit)).await?;
+        assert!(retire(&req).await.is_err());
+        req.create_consumer(singleton(unit, false)).await?;
+        let mut foreign = singleton(unit, true);
+        foreign.durable_name = Some("unknown".into());
+        req.create_consumer(foreign).await?;
+        assert!(diagnose(&req, &hosts, true).await.is_err());
+        assert!(retire(&req).await.is_err());
+        req.delete_consumer("unknown").await?;
         retire(&req).await?;
         retire(&req).await?;
         for unit in WORKERS {
@@ -346,6 +447,10 @@ mod tests {
         let hub = LaidOut::start(&crate::hub::contracts()?, &[]).await;
         let js = hub.admin();
         let req = js.get_stream(REQUESTS).await?;
+        let mut cfg = singleton("builder", true);
+        cfg.filter_subject = "_req.builder.one.>".into();
+        cfg.durable_name = Some("req_builder~one".into());
+        req.create_consumer(cfg).await?;
         for subject in [
             "_req.builder.one.ask.run",
             "_req.bridge.one.pass.run",
@@ -357,6 +462,7 @@ mod tests {
         assert!(forget(&req, "*").await.is_err());
         assert_eq!(forget(&req, "one").await?, 2);
         assert_eq!(forget(&req, "one").await?, 0);
+        assert!(readers(&req).await?.is_empty());
         assert_eq!(
             js.get_stream(REQUESTS).await?.cached_info().state.messages,
             2

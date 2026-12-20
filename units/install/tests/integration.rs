@@ -172,7 +172,7 @@ impl Fixture {
             let accounts = layout
                 .render_accounts(&[admin.public_key()], &users)
                 .unwrap();
-            let body = format!("host: 127.0.0.1\nport: 4222\n{accounts}");
+            let body = format!("host: 127.0.0.1\nport: 0\n{accounts}");
             write(
                 &base.join("nats/generation"),
                 &format!("hgl-v3-{:x}", Sha256::digest(&body)),
@@ -203,7 +203,7 @@ impl Fixture {
             ),
         );
         format!(
-            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:4222'\n[program.'{role}']\nmanifest='{}'\npath='{}'\nsha256='{:x}'\n",
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n[program.'{role}']\nmanifest='{}'\npath='{}'\nsha256='{:x}'\n",
             self.user,
             identity("uname", "-n"),
             manifest.display(),
@@ -229,16 +229,20 @@ impl Fixture {
             "../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
         ))
         .unwrap();
+        let usage = serde_json::json!({"runtime":runtime,"login":"claude-b","account":"7a3c9e1b2d44",
+            "host":"one","observed_at":"20261218T160000Z","collected_at":"20261218T160004Z","source_age_s":4,"buckets":[]});
         let script = format!(
             r#"#!/bin/sh
 set -eu
 case "$1" in
 describe) echo '{}' ;;
+usage) [ ! -e "$HOME/signed-out" ] && echo '{usage}' ;;
 health) echo '{}'; exit 1 ;;
 login)
     [ "$2" = --request ] && [ "$4" = --json ]
     grep -q '"account":"claude-b"' "$3" || exit 1
     echo '{}'
+    if [ -e "$HOME/cancel" ]; then exit 1; fi
     if grep -q pasted "$3"; then
         read -r answer
         [ "$answer" = correct ] || {{ echo secret-on-error >&2; exit 1; }}
@@ -304,7 +308,9 @@ fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
     for name in ["bridge", "bridge.one"] {
         let exe = f.base.join("bin").join(name);
         assert_eq!(exe.metadata().unwrap().mode() & 0o777, 0o700);
-        assert_eq!(fs::read_to_string(exe).unwrap(), script);
+        ok(&Command::new(&exe).output().unwrap());
+        assert!(!Command::new(&exe).arg("extra").status().unwrap().success());
+        assert!(fs::read_to_string(exe).unwrap().contains("export PATH="));
     }
     assert!(!f.base.join("queue-bridge/ready").exists());
     assert!(!fs::read_to_string(&f.file).unwrap().contains("seed ="));
@@ -326,6 +332,26 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     assert_eq!(fs::read(&f.file).unwrap(), before);
     assert!(bridge()["logins"].as_table().unwrap().is_empty());
     ok(&f.login("claude", "claude-b", "correct\n"));
+    let saved = fs::read(&f.file).unwrap();
+    ok(&f.login("claude", "claude-b", ""));
+    write(&f.home.join("signed-out"), "yes");
+    let out = f.login("claude", "claude-b", "correct\n");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--reauth"));
+    ok(&run(
+        &f.home,
+        &[
+            "install",
+            "login",
+            "claude-b",
+            "--runtime",
+            "claude",
+            "--user",
+            &f.user,
+            "--reauth",
+        ],
+        "correct\n",
+    ));
+    assert_eq!(fs::read(&f.file).unwrap(), saved);
     let logins = bridge()["logins"].clone();
     let row = logins["claude-b"].as_table().unwrap();
     assert_eq!(row.len(), 3);
@@ -342,7 +368,7 @@ fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     assert_eq!(table["host"].as_str(), Some("one"));
     assert_eq!(table["roles"].as_str(), f.base.join("bin/roles").to_str());
     let hub: hgl_ai_kit::settings::HubSettings = table["hub"].clone().try_into().unwrap();
-    assert_eq!(hub.url, "nats://127.0.0.1:4222");
+    assert_eq!(hub.url, "nats://127.0.0.1:0");
     assert!(hub.credential.ends_with("/bridge.one.cred"));
     let seat: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "seat-claude").unwrap();
     assert_eq!(seat["host"].as_str(), Some("one"));
@@ -474,4 +500,211 @@ fn cli_cap_tree_and_checks_receive_the_exact_caller_argv() {
     write(&command_root.join("skills/worker/SKILL.md"), "changed");
     let result = run(&f.home, &["install", "stage"], &stage);
     assert!(String::from_utf8_lossy(&result.stderr).contains("artifact drift"));
+}
+
+#[test]
+fn cancellation_during_paste_releases_the_install_lock() {
+    let f = Fixture::new();
+    f.adaptor("claude");
+    write(&f.home.join("cancel"), "yes");
+    let mut child = Command::new(binary())
+        .env_clear()
+        .env("HOME", &f.home)
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "install",
+            "login",
+            "claude-b",
+            "--runtime",
+            "claude",
+            "--user",
+            &f.user,
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _hold = child.stdin.take().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cancelled"));
+    fs::remove_file(f.home.join("cancel")).unwrap();
+    ok(&f.login("claude", "claude-b", "correct\n"));
+}
+
+#[test]
+fn contract_failures_precede_publication_and_interaction() {
+    let f = Fixture::new();
+    let profile = f.stage("tree", "#!/bin/sh\nexit 0\n");
+    let m = f.home.join("manifest");
+    write(
+        &m,
+        &format!(
+            "{}commands=['tree']\nprovides=['broken']\n",
+            fs::read_to_string(&m).unwrap()
+        ),
+    );
+    let out = run(&f.home, &["install", "stage", "--json"], &profile);
+    assert!(!out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"],
+        "invalid unit contract"
+    );
+    assert!(!f.base.join("bin/tree").exists());
+    let bad: Value = serde_json::from_str(include_str!(
+        "../../../contracts/seat/cmd.seat.describe.v1.examples/bad/task-only-listed.json"
+    ))
+    .unwrap();
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = describe ]; then echo '{}'; else touch \"$HOME/started\"; fi\n",
+        bad["result"]
+    );
+    ok(&run(
+        &f.home,
+        &["install", "stage"],
+        &f.stage("seat-claude", &script),
+    ));
+    assert!(!f.login("claude", "claude-b", "").status.success());
+    assert!(!f.home.join("started").exists());
+    let out = run(
+        &f.home,
+        &["install", "stage"],
+        &f.stage("coordinator", "#!/bin/sh\nexit 0\n"),
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(if cfg!(target_os = "macos") {
+            "host-specific issuance"
+        } else {
+            "does not support the shared landing policy"
+        })
+    );
+}
+
+#[test]
+fn staged_bridge_roles_and_command_front() {
+    let f = Fixture::new();
+    let stage = |unit: &str, script: &str| {
+        let mut profile = f.stage(unit, script);
+        let manifest = f.home.join("manifest");
+        if unit == "tree" {
+            write(
+                &manifest,
+                &format!(
+                    "{}commands=['tree']\n",
+                    fs::read_to_string(&manifest).unwrap()
+                ),
+            );
+        }
+        if unit == "roles" {
+            assert!(
+                !run(&f.home, &["install", "stage"], &profile)
+                    .status
+                    .success()
+            );
+            profile += "[tree]\nclone_url='https://example.invalid/{repo}'\n";
+        }
+        let out = run(&f.home, &["install", "stage", "--json"], &profile);
+        ok(&out);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["ok"],
+            true
+        );
+    };
+    // Played peers at the installed paths. The install group runs the real binary.
+    stage(
+        "cli",
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+tree) exec "$(dirname "$0")/../units/tree/bin/hgl-ai-tree" "$@" ;;
+install|doctor) exec "$(dirname "$0")/../units/install/bin/hgl-ai-install" "$@" ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    stage(
+        "seat-claude",
+        "#!/bin/sh\n[ \"$*\" = 'describe --json' ] || exit 1\necho seat\n",
+    );
+    stage(
+        "tree",
+        r#"#!/bin/sh
+set -eu
+[ "$*" = "tree make --json" ]
+grep -q '^\[tree\]' "$HGL_AI_HOST_FILE"
+echo tree
+"#,
+    );
+    stage(
+        "roles",
+        r#"#!/bin/sh
+set -eu
+[ "$1" = turn ]
+hgl-ai tree make --json
+seat-claude describe --json
+"#,
+    );
+    stage("bridge", "#!/bin/sh\nexec \"$ROLE\" turn\n");
+    let out = Command::new(f.base.join("bin/bridge"))
+        .env_clear()
+        .env("ROLE", f.base.join("bin/roles"))
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"tree\nseat\n");
+    let tree: toml::Table = hgl_ai_kit::settings::load_from(&f.file, "tree").unwrap();
+    assert_eq!(tree["host"].as_str(), Some("one"));
+    assert_eq!(
+        tree["clone_url"].as_str(),
+        Some("https://example.invalid/{repo}")
+    );
+    let work = f.home.join(if cfg!(target_os = "macos") {
+        "work"
+    } else {
+        "work/hgl-v3"
+    });
+    assert_eq!(tree["work_root"].as_str(), work.to_str());
+    assert!(
+        !fs::read_to_string(&f.file)
+            .unwrap()
+            .contains("builder.cred")
+    );
+
+    let p = f.stage("install", "#!/bin/sh\nexec \"$INSTALL_BINARY\" \"$@\"\n");
+    write(&f.home.join("manifest"), include_str!("../unit.toml"));
+    ok(&run(&f.home, &["install", "stage"], &p));
+    let front = |args: &[&str]| {
+        Command::new(f.base.join("bin/hgl-ai"))
+            .env_clear()
+            .env("HOME", &f.home)
+            .env("INSTALL_BINARY", binary().canonicalize().unwrap())
+            .env("PATH", "/usr/bin:/bin")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = front(&["install", "root", "worker", "more", "--json"]);
+    ok(&out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v["messages"][0]
+            .as_str()
+            .unwrap()
+            .contains("worker ALL=(more)")
+    );
+    // This fixture uses port zero so doctor cannot reach a live service.
+    let out = front(&["doctor", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(if cfg!(target_os = "linux") { 10 } else { 1 })
+    );
+    let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        checks
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["name"] == "cli" && row["level"] == "fail")
+    );
 }

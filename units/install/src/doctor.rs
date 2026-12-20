@@ -14,7 +14,10 @@ use std::{fs, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
 
 pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     ensure!(
-        p.path.is_absolute() && !p.path.starts_with(home) && p.path.canonicalize()? == p.path,
+        p.path.is_absolute()
+            && !p.path.starts_with("/etc/hgl-ai")
+            && !p.path.starts_with(home)
+            && p.path.canonicalize()? == p.path,
         "unsafe landing path"
     );
     for path in p.path.ancestors() {
@@ -59,7 +62,34 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     Ok(())
 }
 
+fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
+    let policy = s.landing.as_ref().context("missing policy")?;
+    landing(policy, &host.home)?;
+    for role in ["coordinator", "lander"] {
+        ensure!(s.program.contains_key(role), "policy reader not installed");
+        let text = host
+            .managed
+            .read(&host.base.join(format!("services/{role}.toml")))?
+            .context("missing service file")?;
+        reader_policy(&text, role, policy)?;
+    }
+    Ok(())
+}
+
+fn reader_policy(text: &str, role: &str, policy: &Policy) -> Result<()> {
+    let cfg: toml::Table = toml::from_str(text)?;
+    ensure!(
+        cfg.get(role)
+            .and_then(|u| u.get("landing"))
+            .and_then(|p| p.as_str())
+            == policy.path.to_str(),
+        "divergent policy"
+    );
+    Ok(())
+}
+
 fn summary(unit: &str, value: &Value) -> Result<Vec<Check>> {
+    ensure!(crate::reader::accepts("health.v1", value), "invalid health");
     let version = value["version"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -95,8 +125,15 @@ pub(crate) async fn service(hub: &dyn Hub, unit: &str, host: Option<&str>) -> Re
     else {
         anyhow::bail!("missing health")
     };
+    check_sender(&m.env.sender, unit, host)?;
     ensure!(m.body["state"] == "done" && m.env.v == 1, "health refused");
     summary(unit, &m.body["value"])
+}
+
+fn check_sender(sender: &str, unit: &str, host: Option<&str>) -> Result<()> {
+    let principal = host.map_or_else(|| unit.to_owned(), |h| format!("{unit}.{h}"));
+    ensure!(sender == principal, "unexpected health sender");
+    Ok(())
 }
 
 async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
@@ -111,15 +148,32 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
         .context("missing operator")?;
     let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
     let req = js.get_stream("REQ").await?;
-    let mut checks = requests::diagnose(&req, &hosts, plan::per_host_workers(&layout))
-        .await
-        .unwrap_or_else(|_| {
-            vec![Check::fail(
-                "REQ",
-                "unexpected readers",
-                "inspect consumer ownership and filters",
-            )]
-        });
+    service_checks(&req, &client, &layout, &hosts, s).await
+}
+
+pub(crate) async fn service_checks(
+    req: &async_nats::jetstream::stream::Stream,
+    client: &dyn Hub,
+    layout: &hgl_ai_kit::testing::layout::Layout,
+    hosts: &[String],
+    s: &Settings,
+) -> Result<Vec<Check>> {
+    let workers = requests::WORKERS.iter().any(|u| s.program.contains_key(*u));
+    let switching = plan::per_host_workers(layout);
+    let mut checks = if workers || switching {
+        requests::diagnose(req, hosts, switching)
+            .await
+            .unwrap_or_else(|_| {
+                vec![Check::fail(
+                    "REQ",
+                    "unexpected readers",
+                    "inspect consumer ownership and filters",
+                )]
+            })
+    } else {
+        vec![]
+    };
+    let blocked = hgl_ai_kit::way::any_fail(&checks);
     checks.push(Check::warn(
         "hub reads",
         "shared reads remain broad (#2479)",
@@ -130,10 +184,21 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
         .iter()
         .filter(|u| u.identity.is_some() && s.program.contains_key(&u.unit))
     {
+        if blocked && requests::WORKERS.contains(&u.unit.as_str()) {
+            checks.push(Check::fail(
+                &u.unit,
+                "health skipped during reader reconciliation",
+                "check REQ first",
+            ));
+            continue;
+        }
         for target in hosts.iter().take(if u.per_host { hosts.len() } else { 1 }) {
-            let mut result = service(&client, &u.unit, u.per_host.then_some(target.as_str()))
-                .await
-                .unwrap_or_else(|_| vec![unavailable(&u.unit)]);
+            let mut result =
+                match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
+                    Ok(checks) => checks,
+                    Err(e) if crate::offline(&e) => return Err(e),
+                    Err(_) => vec![unavailable(&u.unit)],
+                };
             if u.per_host {
                 for check in &mut result {
                     check.name = format!("{target} {}", check.name);
@@ -145,6 +210,18 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
     Ok(checks)
 }
 
+fn command_summary(unit: &str, output: &crate::sys::Output) -> Result<Vec<Check>> {
+    let mut result = summary(unit, &serde_json::from_str(&output.stdout)?)?;
+    if !output.ok() && !hgl_ai_kit::way::any_fail(&result) {
+        result.push(Check::fail(
+            unit,
+            "health command failed",
+            "check command exit status",
+        ));
+    }
+    Ok(result)
+}
+
 fn unavailable(unit: &str) -> Check {
     Check::fail(
         unit,
@@ -153,7 +230,8 @@ fn unavailable(unit: &str) -> Check {
     )
 }
 
-pub async fn run(host: &Host) -> Result<Vec<Check>> {
+pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
+    let mut unreachable = false;
     let s = host.settings()?;
     let mut checks = vec![];
     let disk = RealSystem.run(
@@ -178,7 +256,10 @@ pub async fn run(host: &Host) -> Result<Vec<Check>> {
     if !cfg!(target_os = "macos") {
         match hub_checks(host, &s).await {
             Ok(mut c) => checks.append(&mut c),
-            Err(_) => checks.push(unavailable("hub")),
+            Err(e) => {
+                unreachable = crate::offline(&e);
+                checks.push(unavailable("hub"));
+            }
         }
     } else {
         checks.push(Check::warn(
@@ -188,20 +269,15 @@ pub async fn run(host: &Host) -> Result<Vec<Check>> {
         ));
     }
     if s.program.contains_key("lander") || s.program.contains_key("coordinator") {
-        checks.push(
-            if s.landing
-                .as_ref()
-                .is_some_and(|p| landing(p, &host.home).is_ok())
-            {
-                Check::ok("landing", "protected policy matches reviewed digest")
-            } else {
-                Check::fail(
-                    "landing",
-                    "missing or unsafe policy",
-                    "owner installs a fresh protected v3 policy",
-                )
-            },
-        );
+        checks.push(if shared_policy(host, &s).is_ok() {
+            Check::ok("landing", "protected policy matches reviewed digest")
+        } else {
+            Check::fail(
+                "landing",
+                "missing, unsupported or divergent policy readers",
+                "owner installs a fresh protected v3 policy",
+            )
+        });
     }
     checks.extend(crate::isolation::worker_checks(host, &s));
     if s.program.contains_key("bridge") {
@@ -217,7 +293,7 @@ pub async fn run(host: &Host) -> Result<Vec<Check>> {
             continue;
         };
         if unit.contains('.')
-            || matches!(unit.as_str(), "cap" | "cli" | "hgl-ai" | "install")
+            || matches!(unit.as_str(), "hgl-ai" | "install")
             || hub::APPLICATIONS.contains(&unit.as_str())
         {
             continue;
@@ -226,11 +302,10 @@ pub async fn run(host: &Host) -> Result<Vec<Check>> {
             .run(&cmd.args(["health", "--json"]))
             .ok()
             .filter(|o| matches!(o.code, Some(0 | 1)) && !o.stdout_invalid)
-            .and_then(|o| serde_json::from_str::<Value>(&o.stdout).ok())
-            .and_then(|v| summary(unit, &v).ok());
+            .and_then(|o| command_summary(unit, &o).ok());
         checks.extend(result.unwrap_or_else(|| vec![unavailable(unit)]));
     }
-    Ok(checks)
+    Ok((checks, unreachable))
 }
 pub(super) fn parse_df(out: &str) -> Option<u64> {
     let line = out.lines().nth(1)?;
@@ -257,6 +332,31 @@ pub(super) fn parse_nofile_limits(text: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn health_requires_expected_sender_and_successful_exit() {
+        assert!(check_sender("bridge.one", "bridge", Some("one")).is_ok());
+        assert!(check_sender("bridge.two", "bridge", Some("one")).is_err());
+        assert!(check_sender("builder.one", "builder", None).is_err());
+        let mut out = crate::sys::Output::success(r#"{"version":"test","checks":[]}"#);
+        assert!(!hgl_ai_kit::way::any_fail(
+            &command_summary("cli", &out).unwrap()
+        ));
+        out.code = Some(1);
+        assert!(hgl_ai_kit::way::any_fail(
+            &command_summary("cli", &out).unwrap()
+        ));
+    }
+    #[test]
+    fn only_the_effective_reader_setting_counts() {
+        let pin = Policy {
+            path: "/policy/a".into(),
+            sha256: "digest".into(),
+        };
+        let cfg = "[lander]\nlanding='/policy/a'\n[coordinator]\nlanding='/policy/b'\n";
+        assert!(reader_policy(cfg, "lander", &pin).is_ok());
+        assert!(reader_policy(cfg, "coordinator", &pin).is_err());
+        assert!(reader_policy("[install.landing]\npath='/policy/a'", "lander", &pin).is_err());
+    }
     const DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 976762584 100 524288000 47% /home\n";
 
     #[test]

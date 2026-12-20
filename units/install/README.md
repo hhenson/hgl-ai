@@ -12,7 +12,10 @@ account renderer, streams, buckets and check format. No v2 crate is linked.
 
 Run `hgl-ai-install` with the group word, as the dedicated service user in
 a clean environment. The installed front accepts the same arguments after
-`hgl-ai`. Keep all profiles private. Never supply a seed on the command line.
+`hgl-ai`. Add `--json` to any command for one JSON result. Install returns
+`ok` and `messages` or `error`. Doctor returns an array of checks. An unreachable
+hub gives exit 10. Keep all profiles private. Never supply a seed on
+the command line.
 
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
@@ -23,10 +26,13 @@ a clean environment. The installed front accepts the same arguments after
    apply retains the running process, store, keys and application settings.
    Use this sequence with application units stopped and disabled. The
    operator key stays in the private hub credential directory. Shared reads
-   remain broad pending #2479.
+   remain broad pending #2479. Only a new installation with its private
+   initialization record can create streams or buckets. Missing established
+   state requires recovery from a verified backup.
 2. On macOS use the verified seat home and dormant launch jobs from #2663.
-   Supply only that host's private 0600 bridge and deploy agent credentials.
-   The Mac has no operator key. Keep builder and tester on Linux alone.
+   Supply only that host's private 0600 bridge credential. The Mac has no
+   operator key. Remote deploy agents are deferred until each agent has a
+   separately revocable issuance. Keep builder and tester on Linux alone.
 3. Feed `install stage` a separate TOML table. Set `machine` to the result of
    `uname -n`, `user` to the service login, `host` to the assigned hub label
    and `endpoint` to the client URL. For each reviewed entry point supply
@@ -36,8 +42,9 @@ a clean environment. The installed front accepts the same arguments after
    installer fixes the hub endpoint and credential paths. Stage the
    worker tools first or together with the workers. Set
    `program.builder.settings.toolchain` to the compiler fingerprint and
-   `tree.clone_url` to a URL template containing `{repo}`. Optional
-   `tree.branch_prefix` applies to both workers. Supply reviewed skills
+   `tree.clone_url` to a public URL template containing `{repo}`. Stage
+   this table before or with roles. Roles and workers share these settings,
+   including optional `tree.branch_prefix`. Supply reviewed skills
    under `[skills.<name>]` with absolute `path` and `sha256`.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
@@ -46,15 +53,18 @@ a clean environment. The installed front accepts the same arguments after
    `services/<role>.toml` files through `HGL_AI_HOST_FILE`. The builder
    runs `builder serve`, the tester runs `test serve`, each with its own
    `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
-   The Mac deploy job takes only the agent launcher. Other service inputs
-   must support a zero-argument start.
+   Both are local to the hub. Other service inputs must support a
+   zero-argument start. With per-host worker contracts, use the qualified
+   principal in the profile. The local worker launcher keeps its short name.
 
    The command tree is `.local/bin/v3` under the role home, inside cap's
    existing read grant. Only commands, manifests and reviewed skills go
    there. Its `bin/hgl-ai` is the front, with separate group binaries
    under `units/<unit>/bin/hgl-ai-<unit>`. Direct `bin/tree` and `bin/cap`
    prepend the group for worker calls. Direct `bin/checks` receives the
-   operation first. The base's `bin/hgl-ai` forwards to the front.
+   operation first. The base's `bin/hgl-ai` forwards to the front. Bridge
+   and roles put the command tree first on PATH. It includes direct seat
+   adaptors even when they have no command groups.
 
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
@@ -68,8 +78,9 @@ a clean environment. The installed front accepts the same arguments after
    `--pasted`. A successful sign-in records the runtime, user and
    `login_dir` capability under `[install.logins.<account>]`. Each host
    file write also generates `[bridge.logins.<account>]` for discovery.
-   Native logins
-   are limited to one per user and runtime. The host file is
+   A retry verifies the registered sign-in with usage. Use `--reauth`
+   for an explicit new sign-in. Native logins are limited to one per
+   user and runtime. The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
@@ -79,8 +90,11 @@ a clean environment. The installed front accepts the same arguments after
    file, seat programs and confined-turn launcher. It gets no bridge.
 7. Before landing, stage the contract tree under `contracts` and supply
    `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
-   policy outside the service home. Coordinator and lander get the same
-   path. Check remote login, hook and Git rights through their health
+   v3 policy outside the service home and the legacy policy directory.
+   Staging pins one digest and path. Each reader must declare
+   `file.lander.landing.v1` and accept the landing setting. The current
+   coordinator lacks that declaration and cannot be staged. Doctor checks
+   both installed settings. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
 
@@ -89,18 +103,20 @@ units. Run it on the hub for service health. Missing or malformed reports
 fail. The worker checks run inside the cap step profiles, test direct
 checks access for the builder and refuse readable service settings or
 credentials. The bridge checks verify CLI discovery, skill access and
-disposable files under the cap profiles and
-require confined usage matching the selected login with available buckets
-and observations no older than five minutes. Missing confined access,
-including an unverified further user, fails closed. This does not prove
-a specific binding can run or authorize work.
+disposable files under the cap profiles. For a local Claude login with a
+login directory, doctor creates a disposable binding and sibling under
+`sessions`. It checks the selected credential grant, sibling isolation and
+confined usage with available buckets and observations no older than five
+minutes. Other profiles and further users fail as unsupported. The bridge
+still owns admission for each real binding (#2684).
 
 ## Host changes
 
 List other host labels in `other_hosts`. To revoke one, remove it from
 that list and include it in `remove_hosts`. Quiesce senders first. Apply
 revokes its access before purging only its addressed REQ subjects and
-removing its issued files. Repeat the same inputs after interruption.
+removing drained addressed readers and the exact keys recorded at
+revocation. Repeat the same inputs after interruption.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
 Before a future switch, quiesce asks and automatic work, settle effects
@@ -109,7 +125,8 @@ the reviewed per-host layout and keys for both hosts first. Only then run
 `install switch --quiesced --effects-settled` with the profile. It refuses
 singleton contracts, ambiguous ownership, outstanding pulls or work.
 Run it again after interruption before starting any new reader. Preserve
-the shared consumers. Verify addressed filters and grants and require the
+the shared consumers. Doctor skips worker asks during reader reconciliation.
+Verify addressed filters and grants and require the
 worker replay proofs (#2677, #2678, #2680) before admission.
 
 ## Offline checks and validation
