@@ -42,7 +42,9 @@ the command line.
    installer fixes the hub endpoint and credential paths. Stage the
    worker tools first or together with the workers. Set
    `program.builder.settings.toolchain` to the compiler fingerprint and
-   `tree.clone_url` to a public URL template containing `{repo}`. Stage
+   `tree.clone_url` to a public URL template containing `{repo}`. For
+   further users complete step 6 and set `tree.shared_places = true`
+   before staging tree or roles. The work root is pinned. Stage
    this table before or with roles. Roles and workers share these settings,
    including optional `tree.branch_prefix`. Supply reviewed skills
    under `[skills.<name>]` with absolute `path` and `sha256`.
@@ -64,7 +66,9 @@ the command line.
    prepend the group for worker calls. Direct `bin/checks` receives the
    operation first. The base's `bin/hgl-ai` forwards to the front. Bridge
    and roles put the command tree first on PATH. It includes direct seat
-   adaptors even when they have no command groups.
+   adaptors even when they have no command groups. On Mac the launchers
+   retain the bootstrap Git directory before system tools. Private vendor
+   programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
 
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
@@ -85,9 +89,24 @@ the command line.
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
 6. For an existing further user, `install root BRIDGE USER` **prints** the
-   owner script. Review it first. Both dedicated logins must already share
-   the places group. The second needs its private logins directory, host
-   file, seat programs and confined-turn launcher. It gets no bridge.
+   owner script. Both dedicated logins must already belong to
+   `hgl-v3-places`. Review the script and run it as root with the same
+   reviewed installer binary as its only argument. It verifies the digest,
+   publishes the helper and sudo rule on their respective filesystems and
+   provisions `/opt/hgl-v3/places`. Only the bridge can add registry entries.
+   Tree creates group-writable task directories there. Login and doctor
+   require a disposable write by the further user. Keep both homes private.
+
+   The helper resolves the target's passwd home, checks ownership and runs
+   with a clean environment. Prepare that user's 0700 home, `logins` and
+   `bin`, 0600 `host.toml`, and 0700 `bin/seat-<runtime>` and
+   `bin/confined-turn`. Only the latter handles `run`. No second bridge.
+   For bridge integration (#2684), call `hgl-v3-seat RUNTIME VERB
+   --request - --json` for `export`, `accepts`, `import`, `where` and
+   `forget`. Send one compact JSON line on stdin. Append the bundle through
+   EOF for import. Export appends the bundle after the adaptor's JSON line
+   on stdout. The helper substitutes private paths for `in` and `out`
+   and limits each bundle to 256 MiB.
 7. Before landing, stage the contract tree under `contracts` and supply
    `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
    v3 policy outside the service home and the legacy policy directory.
@@ -100,15 +119,18 @@ the command line.
 
 `doctor [--json]` reports local checks and aggregates health for staged
 units. Run it on the hub for service health. Missing or malformed reports
-fail. The worker checks run inside the cap step profiles, test direct
+fail. CLI and cap lack health reports. Doctor checks CLI group discovery
+and a capped command, warning on success and failing a broken command.
+The worker checks run inside the cap step profiles, test direct
 checks access for the builder and refuse readable service settings or
 credentials. The bridge checks verify CLI discovery, skill access and
 disposable files under the cap profiles. For a local Claude login with a
 login directory, doctor creates a disposable binding and sibling under
-`sessions`. It checks the selected credential grant, sibling isolation and
-confined usage with available buckets and observations no older than five
-minutes. Other profiles and further users fail as unsupported. The bridge
-still owns admission for each real binding (#2684).
+`sessions`. It checks the selected credential grant and sibling isolation.
+The separate bridge usage probe runs as the login user outside the turn
+sandbox. It requires available buckets and observations no older than five
+minutes. Other confined login profiles and further-user bindings report
+unsupported. The bridge owns admission for each real binding (#2684).
 
 ## Host changes
 
@@ -128,7 +150,9 @@ It requires a matching journal and the revoked generation already running.
 It can discard the reconciled deliveries without restoring the old grant.
 
 Singleton wildcard durables can cause JetStream 10100 even after a stop.
-Doctor checks each staged singleton independently. During a per-host switch
+Doctor checks each staged singleton independently. It skips persistent health
+asks without a waiting pull on the route or with an inactive singleton
+service. During a per-host switch
 it requires the complete reader set for both workers before sending asks.
 A staged singleton pins its credential in the private service file. Changing
 its scope needs a separate reviewed migration. This installer refuses the
@@ -156,4 +180,6 @@ and cold image. These commands never provision, stop or import a server.
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including
 both 10100 conflicts, interrupted retirement, a late pull across restart and
-connection loss during checks. No live host setup.
+connection loss during checks. When the recipe supplies `install-tests.tar`,
+the integration harness also runs the packed `tests.toml` steps in a fresh
+directory with four test threads. No live host setup.

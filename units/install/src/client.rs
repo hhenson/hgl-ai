@@ -42,6 +42,8 @@ pub struct Stage {
 struct Tree {
     clone_url: String,
     branch_prefix: Option<String>,
+    #[serde(default)]
+    shared_places: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +104,7 @@ pub struct Host {
     pub home: PathBuf,
     pub file: PathBuf,
     pub managed: Managed,
-    _lock: File,
+    _lock: files::DirectoryLock,
     previous: Option<String>,
     pub tables: toml::Table,
 }
@@ -168,15 +170,11 @@ fn put_file(dir: &File, dest: &str, bytes: &[u8]) -> Result<()> {
     r
 }
 
-// v2 env::service_path, using the private staged directory and a fixed
-// system path. Never inherit a calling shell's search path.
-fn service_path(exe: &Path) -> String {
-    let dir = exe.parent().and_then(Path::to_str).unwrap_or_default();
-    let mut parts = vec!["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-    if !dir.is_empty() && !parts.contains(&dir) {
-        parts.insert(0, dir);
-    }
-    parts.join(":")
+const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+pub(crate) fn service_path(home: &Path) -> String {
+    let h = home.display();
+    format!("{h}/.local/bin/v3/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/.cargo/bin")
 }
 
 fn host_digest(text: Option<&str>) -> String {
@@ -235,7 +233,9 @@ impl Host {
 
     pub(crate) fn open_at(home: PathBuf, mac: bool) -> Result<Self> {
         ensure!(
-            home.is_absolute() && home.canonicalize()? == home,
+            home.is_absolute()
+                && !home.as_os_str().as_encoded_bytes().contains(&b':')
+                && home.canonicalize()? == home,
             "expected canonical service home"
         );
         let uid = unsafe { libc::geteuid() };
@@ -259,7 +259,7 @@ impl Host {
                 base.join("bridge/host.toml"),
             )
         };
-        lock.try_lock().context("installation in progress")?;
+        let lock = files::DirectoryLock::acquire(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
         let tables = toml::from_str(previous.as_deref().unwrap_or_default())
@@ -340,10 +340,7 @@ impl Host {
         );
         Ok(Cmd::new(path.to_str().context("bad program path")?)
             .cwd(&self.home)
-            .env(
-                "PATH",
-                service_path(&self.commands().join("bin").join(unit)),
-            )
+            .env("PATH", service_path(&self.home))
             .env("HOME", self.home.display().to_string())
             .env("HGL_AI_HOST_FILE", self.file.display().to_string())
             .bounded_output(1 << 20))
@@ -464,6 +461,13 @@ impl Host {
         let layout = crate::hub::contracts()?;
         let mut bundle = launch::Bundle::default();
         if let Some(tree) = &s.tree {
+            if tree.shared_places {
+                ensure!(
+                    crate::places::shared(self) || !settings.program.contains_key("tree"),
+                    "choose shared places before staging tree"
+                );
+                crate::places::verify(true)?;
+            }
             let table = tree.settings(self, &s.host)?;
             ensure!(
                 self.tables.get("tree").is_none_or(|old| old == &table),
@@ -624,6 +628,7 @@ impl Host {
             if name == "cli" {
                 let sha = bundle.cli(self, input)?;
                 settings.program.insert("hgl-ai".into(), sha);
+                continue;
             }
             bundle.program(self.base.join("bin").join(role), input)?;
             settings.program.insert(role.clone(), input.sha256.clone());
@@ -671,14 +676,10 @@ impl Host {
 mod tests {
     use super::*;
     #[test]
-    fn service_path_puts_exe_dir_first() {
+    fn service_path_keeps_commands_first_and_includes_private_tools() {
         assert_eq!(
-            service_path(Path::new("/opt/x/bin/hgl-ai")),
-            "/opt/x/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        );
-        assert_eq!(
-            service_path(Path::new("/usr/bin/hgl-ai")),
-            "/usr/bin:/bin:/usr/sbin:/sbin"
+            service_path(Path::new("/seat")),
+            "/seat/.local/bin/v3/bin:/usr/bin:/bin:/usr/sbin:/sbin:/seat/.local/bin:/seat/.cargo/bin"
         );
     }
 }

@@ -1,5 +1,5 @@
 //! v2 doctor/macos role_check and separation checks. Probe the configured
-//! cap and adaptor under the service login. Never fall back to plain usage.
+//! cap separately from bridge-side allowance probes under the login user.
 use crate::{
     client::{Host, Settings},
     files,
@@ -139,7 +139,7 @@ fn bindings(
 
 fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -> Result<()> {
     let cap = host.command(s, "cap")?;
-    let work = if cfg!(target_os = "macos") {
+    let work = if host.home == host.base {
         host.home.join("work")
     } else {
         host.home.join("work/hgl-v3")
@@ -163,24 +163,23 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
     let credential = host.credentials().join(format!("bridge.{}.cred", s.host));
     host.credential(&format!("bridge.{}", s.host), &format!("bridge.{}", s.host))?;
     let out = RealSystem.run(
-        &cmd.clone()
-            .args([
-                program.to_str().context("program")?,
-                "--cwd",
-                tree.to_str().unwrap(),
-                binding.to_str().unwrap(),
-                sibling.to_str().unwrap(),
-                service.to_str().unwrap(),
-                profile,
-                commands.to_str().context("command path")?,
-                credential.to_str().context("credential path")?,
-                if account.is_some() {
-                    "selected"
-                } else {
-                    "scratch"
-                },
-            ])
-            .args(s.skill_paths(&host.home)),
+        &cmd.args([
+            program.to_str().context("program")?,
+            "--cwd",
+            tree.to_str().unwrap(),
+            binding.to_str().unwrap(),
+            sibling.to_str().unwrap(),
+            service.to_str().unwrap(),
+            profile,
+            commands.to_str().context("command path")?,
+            credential.to_str().context("credential path")?,
+            if account.is_some() {
+                "selected"
+            } else {
+                "scratch"
+            },
+        ])
+        .args(s.skill_paths(&host.home)),
     )?;
     ensure!(
         out.ok()
@@ -200,29 +199,27 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
             .any(|r| r["group"] == "cap" && r["unit"] == "cap")),
         "missing confined command group"
     );
-    if let Some(account) = account {
-        let login = &s.logins[account];
-        ensure!(
-            login.user == s.user,
-            "further user needs confined role evidence"
-        );
-        let seat = format!("seat-{}", login.runtime);
-        host.command(s, &seat)?;
-        let usage =
-            RealSystem.run(&cmd.args([seat.as_str(), "usage", "--account", account, "--json"]))?;
-        ensure!(
-            usage.ok()
-                && !usage.stdout_invalid
-                && allowance(
-                    &serde_json::from_str(&usage.stdout)?,
-                    &s.host,
-                    account,
-                    &login.runtime,
-                    UtcClock.now()
-                ),
-            "allowance unavailable"
-        );
-    }
+    Ok(())
+}
+
+// Usage is a bridge operation and needs the vendor's login directory.
+// Running it in a role would require broadening the session grant.
+fn usage_check(host: &Host, s: &Settings, account: &str) -> Result<()> {
+    let login = &s.logins[account];
+    let cmd = crate::login::adaptor(host, s, &login.user, &login.runtime)?;
+    let usage = RealSystem.run(&cmd.args(["usage", "--account", account, "--json"]))?;
+    ensure!(
+        usage.ok()
+            && !usage.stdout_invalid
+            && allowance(
+                &serde_json::from_str(&usage.stdout)?,
+                &s.host,
+                account,
+                &login.runtime,
+                UtcClock.now()
+            ),
+        "allowance unavailable"
+    );
     Ok(())
 }
 
@@ -303,6 +300,32 @@ pub fn worker_checks(host: &Host, s: &Settings) -> Vec<Check> {
 
 pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
     let mut out = vec![];
+    for (account, login) in &s.logins {
+        let name = format!("{account} usage");
+        out.push(if usage_check(host, s, account).is_ok() {
+            Check::ok(name, "current login allowance")
+        } else {
+            Check::fail(
+                name,
+                "allowance unavailable",
+                "check the login and adaptor as its user",
+            )
+        });
+        if login.user != s.user {
+            let name = format!("{account} shared places");
+            let probe = crate::login::adaptor(host, s, &login.user, &login.runtime)
+                .and_then(|cmd| crate::places::check(host, &cmd));
+            out.push(if probe.is_ok() {
+                Check::ok(name, "shared task write verified")
+            } else {
+                Check::fail(
+                    name,
+                    "task places unavailable",
+                    "check the further-user setup",
+                )
+            });
+        }
+    }
     for profile in ["implementor", "reviewer"] {
         if role_check(host, s, profile, None).is_err() {
             out.push(Check::fail(
@@ -326,11 +349,11 @@ pub fn checks(host: &Host, s: &Settings) -> Vec<Check> {
                         "verify binding and allowance through bridge before admission (#2684)",
                     )
                 } else if role_check(host, s, profile, Some(account)).is_ok() {
-                    Check::ok(name, "confined login and allowance")
+                    Check::ok(name, "selected credential grant and session isolation")
                 } else {
                     Check::fail(
                         name,
-                        "no verified confined allowance",
+                        "session isolation unverified",
                         "verify the selected login and cap grants before admission",
                     )
                 },
@@ -430,6 +453,118 @@ mod fixtures {
         }
         fs::set_permissions(&credential, fs::Permissions::from_mode(0o644))?;
         assert!(bindings(&host, &home, Some("selected"), &mut Scratch::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cap_gets_sessions_and_steps_while_usage_gets_the_login() -> Result<()> {
+        use hgl_ai_kit::hub::cred::Credential;
+        let tmp = OwnedDir::new("profile")?;
+        let home = tmp.path().canonicalize()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        for name in [
+            "bin",
+            "work",
+            "build",
+            "test",
+            "queue-bridge",
+            "logins",
+            "logins/selected",
+            "credentials",
+            "services",
+            ".local",
+            ".local/bin",
+            ".cargo",
+            ".cargo/bin",
+        ] {
+            files::directory(&home.join(name), true)?;
+        }
+        let host = Host::open_at(home.clone(), true)?;
+        let mut s = Settings::bootstrap("one", "worker", "nats://127.0.0.1:0");
+        s.logins.insert(
+            "selected".into(),
+            crate::client::Login {
+                runtime: "claude".into(),
+                user: s.user.clone(),
+                login_dir: true,
+            },
+        );
+        let write = |name: &str, text: &str| host.managed.write(&home.join(name), text, None);
+        write("logins/selected/.credentials.json", "fixture")?;
+        for name in ["bridge.one", "builder", "tester"] {
+            write(
+                &format!("credentials/{name}.cred"),
+                &Credential::generate(name)?.render(),
+            )?;
+        }
+        for name in ["builder", "tester"] {
+            write(&format!("services/{name}.toml"), "fixture")?;
+        }
+        let exe = |name: &str, text: &str| -> Result<()> {
+            write(name, text)?;
+            fs::set_permissions(home.join(name), fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        };
+        exe(".local/bin/claude", "#!/bin/sh\nexec quota-fixture\n")?;
+        exe(
+            ".cargo/bin/quota-fixture",
+            r#"#!/bin/sh
+set -eu
+[ ! -e "$HOME/usage" ]
+echo checked > "$HOME/usage"
+now=$(date -u +%Y%m%dT%H%M%SZ)
+printf '{"runtime":"claude","host":"one","login":"selected","account":"7a3c9e1b2d44","observed_at":"%s","collected_at":"%s","source_age_s":0,"buckets":[{"scope":"all","window":"5h","used_pct":20}]}\n' "$now" "$now"
+"#,
+        )?;
+        let seat = r#"#!/bin/sh
+set -eu
+[ "$*" = "usage --account selected --json" ]
+cd "$HOME/logins/selected"
+exec claude
+"#;
+        let cap = r#"#!/bin/sh
+set -eu
+[ "$1" = cap ] && [ "$5" = --profile ] || exit 1
+profile=$6
+shift 6
+[ "$1" = --writable ]
+case "$profile" in
+build|test)
+    [ "$3" = -- ] && [ "$4" = /bin/sh ] && [ "$5" = -ceu ] || exit 1
+    [ -f "$8" ] && [ -f "$9" ] || exit 1
+    ;;
+implementor|reviewer)
+    if [ "$profile" = implementor ]; then touch "$2/write"; shift 2; fi
+    [ "$3" = -- ] && [ "$5" = --cwd ] && [ "$7" = "$2" ] || exit 1
+    [ -f "$8" ] && [ -f "$9" ] || exit 1
+    if [ -L "$2/.credentials.json" ]; then
+        [ "$(readlink "$2/.credentials.json")" = "$HOME/logins/selected/.credentials.json" ]
+        [ "$(dirname "$2")" = "$HOME/logins/selected/sessions" ]
+        [ "$(dirname "$(dirname "$8")")" = "$(dirname "$2")" ]
+    fi
+    umask 077
+    touch "$2/ok"
+    echo '{"groups":[{"group":"cap","unit":"cap"}]}' > "$2/groups"
+    ;;
+*) exit 1 ;;
+esac
+echo confined
+"#;
+        for (unit, body) in [("cap", cap), ("seat-claude", seat)] {
+            exe(&format!("bin/{unit}"), body)?;
+            s.program
+                .insert(unit.into(), crate::client::digest(body.as_bytes()));
+        }
+        let report = checks(&host, &s);
+        assert!(!hgl_ai_kit::way::any_fail(&report), "{report:?}");
+        assert!(home.join("usage").exists());
+        for worker in crate::requests::WORKERS {
+            worker_check(&host, &s, worker)?;
+        }
+        fs::remove_file(home.join("credentials/builder.cred"))?;
+        assert!(worker_check(&host, &s, "builder").is_err());
+        fs::remove_file(home.join("credentials/bridge.one.cred"))?;
+        assert!(role_check(&host, &s, "reviewer", Some("selected")).is_err());
         Ok(())
     }
 }

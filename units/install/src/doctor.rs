@@ -148,7 +148,24 @@ async fn hub_checks(host: &Host, s: &Settings) -> Result<Vec<Check>> {
         .context("missing operator")?;
     let client = NatsHub::connect_with(&s.endpoint, operator, Arc::new(UtcClock)).await?;
     let req = js.get_stream("REQ").await?;
-    service_checks(&req, &client, &layout, &hosts, s).await
+    service_checks(&req, &client, &layout, &hosts, s, |worker| {
+        // A disconnected process can leave a pull behind until its expiry.
+        let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
+        let cmd = Cmd::new("/usr/bin/systemctl")
+            .env("HOME", host.home.display().to_string())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={runtime}/bus"),
+            )
+            .args(["--user", "--no-pager", "--no-ask-password", "is-active"])
+            .arg(format!("hgl-v3-{worker}.service"))
+            .bounded_output(4096);
+        RealSystem
+            .run(&cmd)
+            .is_ok_and(|o| o.ok() && o.stdout.trim() == "active")
+    })
+    .await
 }
 
 pub(crate) async fn service_checks(
@@ -157,6 +174,7 @@ pub(crate) async fn service_checks(
     layout: &hgl_ai_kit::testing::layout::Layout,
     hosts: &[String],
     s: &Settings,
+    singleton_active: impl Fn(&str) -> bool,
 ) -> Result<Vec<Check>> {
     let switching = plan::per_host_workers(layout);
     let mut checks = vec![];
@@ -207,6 +225,32 @@ pub(crate) async fn service_checks(
             continue;
         }
         for target in hosts.iter().take(if u.per_host { hosts.len() } else { 1 }) {
+            // A durable survives its worker. A health ask is persistent work,
+            // so require a waiting pull on the actual route immediately before it.
+            if requests::WORKERS.contains(&u.unit.as_str()) {
+                let mut reader = hgl_ai_kit::hub::nats::request_consumer(&u.unit);
+                if u.per_host {
+                    reader.push('~');
+                    reader.push_str(target);
+                }
+                if !u.per_host && !singleton_active(&u.unit) {
+                    checks.push(Check::fail(
+                        reader,
+                        "singleton inactive or manager unavailable, health skipped",
+                        "verify the local worker service",
+                    ));
+                    continue;
+                }
+                let info = req.consumer_info(&reader).await?;
+                if info.num_waiting == 0 {
+                    checks.push(Check::fail(
+                        reader,
+                        "no waiting worker, health skipped",
+                        "start the worker after reader reconciliation",
+                    ));
+                    continue;
+                }
+            }
             let mut result =
                 match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
                     Ok(checks) => checks,
@@ -222,6 +266,45 @@ pub(crate) async fn service_checks(
         }
     }
     Ok(checks)
+}
+
+// CLI and cap currently have no health command. Exercise their supported
+// interfaces and identify the limited probe separately from health.v1.
+fn tool_check(unit: &str, cmd: &Cmd) -> Check {
+    let (name, args) = if unit == "cap" {
+        (
+            "cap",
+            &[
+                "cap", "2G", "--time", "45s", "--", "/bin/sh", "-c", "exit 0",
+            ][..],
+        )
+    } else {
+        ("cli", &["--json", "help"][..])
+    };
+    let passed = RealSystem
+        .run(&cmd.clone().args(args.iter().copied()))
+        .is_ok_and(|o| {
+            o.ok()
+                && !o.stdout_invalid
+                && (name == "cap"
+                    || serde_json::from_str::<Value>(&o.stdout).is_ok_and(|v| {
+                        v["groups"].is_array()
+                            && v["conflicts"].as_array().is_some_and(Vec::is_empty)
+                    }))
+        });
+    if passed {
+        Check::warn(
+            name,
+            "command probe passed, health report unavailable",
+            "use the unit health report when supported",
+        )
+    } else {
+        Check::fail(
+            name,
+            "command probe failed",
+            "verify the program and command tree",
+        )
+    }
 }
 
 fn command_summary(unit: &str, output: &crate::sys::Output) -> Result<Vec<Check>> {
@@ -306,8 +389,12 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             ));
             continue;
         };
+        if matches!(unit.as_str(), "hgl-ai" | "cap") {
+            checks.push(tool_check(unit, &cmd));
+            continue;
+        }
         if unit.contains('.')
-            || matches!(unit.as_str(), "hgl-ai" | "install")
+            || matches!(unit.as_str(), "cli" | "install")
             || hub::APPLICATIONS.contains(&unit.as_str())
         {
             continue;

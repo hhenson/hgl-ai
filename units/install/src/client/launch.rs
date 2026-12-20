@@ -31,11 +31,15 @@ impl Tree {
         );
         let mut t = toml::Table::new();
         t.insert("host".into(), label.into());
-        let work = host.home.join(if host.home == host.base {
-            "work"
+        let work = if self.shared_places {
+            PathBuf::from(crate::places::ROOT)
         } else {
-            "work/hgl-v3"
-        });
+            host.home.join(if host.home == host.base {
+                "work"
+            } else {
+                "work/hgl-v3"
+            })
+        };
         t.insert("work_root".into(), work.display().to_string().into());
         t.insert("clone_url".into(), self.clone_url.clone().into());
         if let Some(prefix) = &self.branch_prefix {
@@ -60,10 +64,32 @@ impl Bundle {
         } else {
             ""
         };
+        // The Mac bootstrap supplies an audited Git directory followed by
+        // the system path. Keep that single prefix through bridge -> roles.
+        let path = if host.home == host.base {
+            let bin = arg(&host.commands().join("bin"))?;
+            let local = arg(&host.home.join(".local/bin"))?;
+            let cargo = arg(&host.home.join(".cargo/bin"))?;
+            format!(
+                r#"bin={bin}
+gitdir=
+case "${{PATH-}}" in
+    "$bin":*) gitdir=${{PATH#*:}}; gitdir=${{gitdir%%:*}} ;;
+    /*:{SYSTEM_PATH}) gitdir=${{PATH%:{SYSTEM_PATH}}} ;;
+esac
+case "$gitdir" in
+    *[!a-zA-Z0-9_./@+-]*|/usr/bin) gitdir= ;;
+    /*) [ -x "$gitdir/git" ] || gitdir= ;;
+    *) gitdir= ;;
+esac
+export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
+            )
+        } else {
+            format!("export PATH={}", shell_quote(&service_path(&host.home)))
+        };
         let script = format!(
-            "#!/bin/sh\nset -eu\n{args}\numask 077\nexport HGL_AI_HOST_FILE={}\nexport PATH={}:/usr/bin:/bin:/usr/sbin:/sbin\nexec {} \"$@\"\n",
+            "#!/bin/sh\nset -eu\n{args}\numask 077\nexport HGL_AI_HOST_FILE={}\n{path}\nexec {} \"$@\"\n",
             arg(&host.file)?,
-            arg(&host.commands().join("bin"))?,
             arg(&exe)?
         );
         self.add(
@@ -110,7 +136,19 @@ impl Bundle {
         let root = host.commands();
         let unit = root.join("units").join(name);
         let exe = unit.join(format!("bin/hgl-ai-{name}"));
-        self.program(exe.clone(), p)?;
+        if name == "tree" && crate::places::shared(host) {
+            let program = unit.join("bin/tree");
+            self.program(program.clone(), p)?;
+            self.add(
+                exe.clone(),
+                Input::Script(format!(
+                    "#!/bin/sh\nset -eu\numask 007\nexec {} \"$@\"\n",
+                    arg(&program)?
+                )),
+            )?;
+        } else {
+            self.program(exe.clone(), p)?;
+        }
         self.add(unit.join("unit.toml"), Input::Text(manifest))?;
         // CLI dispatch already supplies the group. Only direct callers
         // need these prefixes. Checks takes the operation as its first word.
@@ -232,9 +270,9 @@ impl Bundle {
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
         let launcher = format!(
-            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}export PATH={}:/usr/bin:/bin:/usr/sbin:/sbin\nexec {}{args}\n",
+            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}export PATH={}\nexec {}{args}\n",
             arg(&config)?,
-            arg(&bin)?,
+            shell_quote(&service_path(&host.home)),
             arg(&exe)?
         );
         let hash = digest(launcher.as_bytes());
@@ -350,6 +388,45 @@ pub(crate) mod fixtures {
     use hgl_ai_kit::testing::hub_process::OwnedDir;
     use std::process::Command;
     #[test]
+    fn shared_tree_launchers_create_group_writable_places() -> Result<()> {
+        let dir = OwnedDir::new("shared-tree")?;
+        let home = dir.path().canonicalize()?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        for sub in ["bin", "logins", "queue-bridge"] {
+            files::directory(&home.join(sub), true)?;
+        }
+        let mut host = Host::open_at(home.clone(), true)?;
+        host.tables = toml::from_str(&format!("[tree]\nwork_root='{}'", crate::places::ROOT))?;
+        let code = "#!/bin/sh\nset -eu\n[ \"$1\" = tree ]\nmkdir \"$2\"\n: > \"$2/file\"\n";
+        let path = home.join("played-tree");
+        fs::write(&path, code)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let p = Program {
+            path,
+            manifest: "unit.toml".into(),
+            sha256: digest(code.as_bytes()),
+            settings: toml::Table::new(),
+        };
+        let mut bundle = Bundle::default();
+        bundle.command(&host, "tree", "name='tree'".into(), &p)?;
+        bundle.install(&host, &mut Settings::default())?;
+        for (name, path) in [
+            ("direct", "bin/tree"),
+            ("cli", "units/tree/bin/hgl-ai-tree"),
+        ] {
+            let mut cmd = Command::new(host.commands().join(path));
+            if name == "cli" {
+                cmd.arg("tree");
+            }
+            let place = home.join(name);
+            assert!(cmd.arg(&place).status()?.success());
+            assert_eq!(place.metadata()?.mode() & 0o777, 0o770);
+            assert_eq!(place.join("file").metadata()?.mode() & 0o777, 0o660);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn zero_arg_workers_get_distinct_hub_settings_and_direct_tools() -> Result<()> {
         stage_workers(&crate::hub::contracts()?)?;
         Ok(())
@@ -368,7 +445,7 @@ pub(crate) mod fixtures {
             base: base.clone(),
             home: home.clone(),
             managed: Managed::new(&home, home.metadata()?.uid()),
-            _lock: File::open(&base)?,
+            _lock: files::DirectoryLock::acquire(File::open(&base)?)?,
             previous: None,
             tables: toml::Table::new(),
         };

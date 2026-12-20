@@ -52,6 +52,10 @@ fn root_steps_are_printed_not_run() {
     let script = run(dir.path(), &["install", "root", "worker", "more"], "");
     ok(&script);
     let text = String::from_utf8(script.stdout).unwrap();
+    assert!(
+        text.contains("always_set_home") && text.contains("NOSETENV:") && !text.contains("$HOME")
+    );
+    assert!(text.contains("mktemp -d \"$rules/") && text.contains("publish \"$policy/rule\""));
     assert!(text.contains("worker ALL=(more)") && !text.contains("ALL=(root)"));
     let path = dir.path().join("plan");
     write(&path, &text);
@@ -587,11 +591,11 @@ fn staged_bridge_roles_and_command_front() {
     let stage = |unit: &str, script: &str| {
         let mut profile = f.stage(unit, script);
         let manifest = f.home.join("manifest");
-        if unit == "tree" {
+        if matches!(unit, "tree" | "cap") {
             write(
                 &manifest,
                 &format!(
-                    "{}commands=['tree']\n",
+                    "{}commands=['{unit}']\n",
                     fs::read_to_string(&manifest).unwrap()
                 ),
             );
@@ -617,6 +621,7 @@ fn staged_bridge_roles_and_command_front() {
         r#"#!/bin/sh
 set -eu
 case "$1" in
+--json) [ "$2" = help ]; echo '{"groups":[],"conflicts":[]}' ;;
 tree) exec "$(dirname "$0")/../units/tree/bin/hgl-ai-tree" "$@" ;;
 install|doctor) exec "$(dirname "$0")/../units/install/bin/hgl-ai-install" "$@" ;;
 *) exit 1 ;;
@@ -642,12 +647,36 @@ echo tree
 set -eu
 [ "$1" = turn ]
 hgl-ai tree make --json
+if [ -n "${AUDITED_GIT-}" ]; then [ "$(command -v git)" = "$AUDITED_GIT/git" ]; fi
 seat-claude describe --json
 "#,
     );
+    stage(
+        "cap",
+        r#"#!/bin/sh
+[ "$*" = "cap 2G --time 45s -- /bin/sh -c exit 0" ]
+"#,
+    );
     stage("bridge", "#!/bin/sh\nexec \"$ROLE\" turn\n");
+    assert!(!f.base.join("bin/cli").exists());
+    let git = f.home.join("git-tools");
+    fs::create_dir(&git).unwrap();
+    write(&git.join("git"), "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(git.join("git"), fs::Permissions::from_mode(0o700)).unwrap();
     let out = Command::new(f.base.join("bin/bridge"))
         .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", git.display()),
+        )
+        .env(
+            "AUDITED_GIT",
+            if cfg!(target_os = "macos") {
+                git.to_str().unwrap()
+            } else {
+                ""
+            },
+        )
         .env("ROLE", f.base.join("bin/roles"))
         .output()
         .unwrap();
@@ -700,11 +729,14 @@ seat-claude describe --json
         Some(if cfg!(target_os = "linux") { 10 } else { 1 })
     );
     let checks: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(
-        checks
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["name"] == "cli" && row["level"] == "fail")
-    );
+    for unit in ["cli", "cap"] {
+        assert!(
+            checks
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == unit && row["level"] == "warn"),
+            "{checks}"
+        );
+    }
 }

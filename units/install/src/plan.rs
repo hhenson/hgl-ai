@@ -726,7 +726,8 @@ pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
     let layout = hub::contracts()?;
     let paths = Paths::open(p)?;
     let lock = paths.managed.dir(&paths.root)?;
-    lock.try_lock().context("another installer owns the hub")?;
+    let lock =
+        crate::files::DirectoryLock::acquire(lock).context("another installer owns the hub")?;
     let plan = Plan::build(p, &paths, host.server(), &layout)?;
     let pid = host.inspect(&paths, false)?;
     let name = hub::checked_name(&plan.conf)?;

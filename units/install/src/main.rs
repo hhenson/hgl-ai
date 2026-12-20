@@ -17,11 +17,13 @@ mod conf;
 mod doctor;
 mod files;
 pub mod forge;
+mod further;
 mod hub;
 mod isolation;
 mod linux;
 mod login;
 mod managed;
+mod places;
 mod plan;
 mod reader;
 mod requests;
@@ -169,8 +171,18 @@ fn error_exit(e: &anyhow::Error) -> ExitCode {
     }
 }
 
+fn main() -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::FAILURE;
+    };
+    if exe.file_name() == Some(std::ffi::OsStr::new("hgl-v3-seat")) {
+        return further::run().unwrap_or(ExitCode::FAILURE);
+    }
+    cli()
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+async fn cli() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let json = args.iter().any(|a| a == "--json");
     let args = args

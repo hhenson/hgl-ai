@@ -325,19 +325,50 @@ mod tests {
         let hub = LaidOut::start(&layout, &["operator", "builder"]).await;
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let builder = hub.connect("builder", Arc::new(UtcClock)).await?;
-        let mut stream = builder.requests("builder").await?;
+        drop(builder.requests("builder").await?);
         let req = hub.admin().get_stream(REQUESTS).await?;
         let hosts = ["one".into()];
         let mut settings = crate::client::Settings::default();
+        let shared = req
+            .get_consumer::<pull::Config>("req_builder")
+            .await
+            .unwrap();
         for unit in WORKERS {
+            let mut stream = shared.batch().max_messages(1).messages().await?;
             settings.program.insert(unit.into(), String::new());
-            let doctor = crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings);
+            let inactive =
+                crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, |_| {
+                    false
+                })
+                .await?;
+            assert!(
+                inactive
+                    .iter()
+                    .any(|c| c.detail.contains("singleton inactive"))
+            );
+            assert_eq!(
+                hub.admin()
+                    .get_stream(REQUESTS)
+                    .await?
+                    .cached_info()
+                    .state
+                    .messages,
+                0
+            );
+            let doctor =
+                crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, |_| {
+                    true
+                });
             tokio::pin!(doctor);
             let d = tokio::select! {
                 out=&mut doctor => anyhow::bail!("skipped staged builder: {:?}",out?),
-                d=stream.try_next()=>d?.context("missing delivery")?,
+                d=stream.try_next()=>d.unwrap().context("missing delivery")?,
             };
-            let m = d.message.as_ref().unwrap();
+            let m = &hgl_ai_kit::hub::Message::decode(
+                &d.payload,
+                hgl_ai_kit::Place::new(REQUESTS, d.info().unwrap().stream_sequence),
+            )
+            .map_err(anyhow::Error::msg)?;
             assert_eq!(m.env.kind, "req.builder.health");
             let value: serde_json::Value = serde_json::from_str(include_str!(
                 "../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
@@ -348,7 +379,7 @@ mod tests {
                     serde_json::json!({"id":m.env.id,"state":"done","value":value}),
                 )
                 .await?;
-            d.ack().await?;
+            d.double_ack().await.unwrap();
             let checks = doctor.await?;
             assert!(
                 checks
@@ -418,6 +449,31 @@ mod tests {
                 .context("unexpected overlap")?;
             assert!(err.to_string().contains("10100"), "{err:?}");
         }
+        let mut staged = crate::client::Settings::default();
+        for unit in WORKERS {
+            staged.program.insert(unit.into(), String::new());
+        }
+        let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
+        let stopped = crate::doctor::service_checks(
+            &req,
+            &operator,
+            &crate::hub::contracts()?,
+            &hosts,
+            &staged,
+            |_| true,
+        )
+        .await?;
+        assert_eq!(
+            stopped
+                .iter()
+                .filter(|c| c.detail.contains("no waiting worker"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            js.get_stream(REQUESTS).await?.cached_info().state.messages,
+            0
+        );
         let rows = readers(&req).await?;
         for unit in WORKERS {
             let report = diagnose(&rows, unit, &hosts, true)?;
@@ -453,7 +509,8 @@ mod tests {
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let config = crate::client::stage_workers(&layout)?;
         let checks =
-            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config).await?;
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &config, |_| true)
+                .await?;
         assert_eq!(
             checks
                 .iter()

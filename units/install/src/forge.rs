@@ -87,8 +87,8 @@ fn sha256_file(path: &Path) -> Result<String> {
 pub fn backup(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
     let from = files::directory(src, false)?;
     let to = files::directory(dst, false)?;
-    from.try_lock()?;
-    to.try_lock()?;
+    let from = files::DirectoryLock::acquire(from)?;
+    let to = files::DirectoryLock::acquire(to)?;
     let src = src.canonicalize()?;
     let dst = dst.canonicalize()?;
     ensure!(

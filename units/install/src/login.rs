@@ -20,7 +20,7 @@ fn valid_user(s: &str) -> bool {
         && s.bytes().any(|b| b.is_ascii_lowercase())
 }
 
-fn adaptor(host: &Host, settings: &Settings, user: &str, runtime: &str) -> Result<Cmd> {
+pub(crate) fn adaptor(host: &Host, settings: &Settings, user: &str, runtime: &str) -> Result<Cmd> {
     ensure!(
         valid_user(user) && account_ok(runtime),
         "invalid user or runtime"
@@ -129,6 +129,9 @@ pub fn install(
     ensure!(account_ok(account), "invalid account");
     let mut settings = host.settings()?;
     let cmd = adaptor(host, &settings, user, runtime)?;
+    if user != settings.user {
+        crate::places::check(host, &cmd)?;
+    }
     let describe = RealSystem.run(&cmd.clone().args(["describe", "--json"]))?;
     ensure!(
         describe.ok() && !describe.stdout_invalid,
@@ -212,9 +215,16 @@ pub fn root_script(bridge: &str, user: &str) -> Result<()> {
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
+    let digest = crate::client::digest(&std::fs::read(std::env::current_exe()?)?);
     report!(
         "{}",
         include_str!("further-user.sh")
+            .replace("@DIGEST@", &digest)
+            .replace("@PLACES@", crate::places::ROOT)
+            .replace(
+                "@REGISTRY_MODE@",
+                &format!("{:o}", crate::places::REGISTRY_MODE)
+            )
             .replace("@BRIDGE@", bridge)
             .replace("@USER@", user)
             .trim_end()
