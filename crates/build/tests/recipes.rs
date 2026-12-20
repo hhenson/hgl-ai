@@ -29,6 +29,7 @@ fn compiler_job_budgets_follow_the_platform() {
     let shared = [
         ("fmt", 128, 256, 2),
         ("clippy", 512, 6144, 8),
+        ("check-analyser-layers", 512, 3072, 4),
         ("test", 512, 6144, 8),
         ("test-full", 512, 6144, 8),
     ];
