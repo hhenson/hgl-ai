@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::{Bus, StreamNote};
-use hgl_ai_proto::{Family, HostRecord, Kind, ReviewReceipt, Seat, Verdict, check_head, repo_key};
+use hgl_ai_proto::{
+    Family, HostRecord, Kind, ReceiptKind, ReviewReceipt, Seat, Verdict, check_head, repo_key,
+};
 
 use hgl_ai_proto::review_facts::{self, Carry, Fact, MainFact, Proof, ProofFact};
 
@@ -451,6 +453,8 @@ struct Seen {
     effort: Option<String>,
     /// The runtime of the live seat that serves the original's family and model.
     runtime: Option<hgl_ai_proto::Runtime>,
+    /// An original review delivery of this pull request and head.
+    ours: bool,
     /// The bridge stamped the original's role, family and model.
     stamped: bool,
     /// The stamp says what the receipt says, on the original delivery of
@@ -467,9 +471,10 @@ struct Seen {
 pub(crate) struct Checked {
     pub verified: Option<VerifiedReviews>,
     pub receipts: Vec<review_facts::Receipt>,
-    /// Each copy that does not say what its retained source says. It is
-    /// rejected on its own; the source's record and credit stand.
-    pub copies: Vec<crate::land::check::Review>,
+    /// Each copy rejected on its own, and why: it does not say what its
+    /// retained source says, or no original review of this pull request
+    /// and head backs it. The source's record and credit stand.
+    pub copies: Vec<(crate::land::check::Review, &'static str)>,
 }
 
 impl Checked {
@@ -686,15 +691,24 @@ impl VerifiedReviews {
         let mut receipts = Vec::new();
         let mut conflicting = Vec::new();
         for (seq, copies) in &by_seq {
-            let first = copies[0];
             let why = || match found.refused.0.get(seq) {
                 Some((seat, why)) => stamp_note(seat, why),
                 None => "not verified".to_owned(),
             };
-            let Some(seen) = found.seen.get(seq) else {
-                receipts.push(unread_fact(first, ProofFact::Refused(why())));
-                continue;
+            // Only an original review of this pull request and head has a
+            // record here; a delivery it does not back is a copy.
+            let unbacked = match found.seen.get(seq) {
+                None => Some("no bound original review backs it"),
+                Some(seen) if !seen.ours => {
+                    Some("its original is not a review of this pull request and head")
+                }
+                Some(_) => None,
             };
+            if let Some(why) = unbacked {
+                conflicting.extend(copies.iter().map(|c| ((*c).clone(), why)));
+                continue;
+            }
+            let seen = &found.seen[seq];
             let reviewed = seen.receipt.main.clone();
             let main_fact = if reviewed == main {
                 MainFact::Current
@@ -724,7 +738,7 @@ impl VerifiedReviews {
                 copies
                     .iter()
                     .filter(|c| !copy_matches(c, r))
-                    .map(|c| (*c).clone()),
+                    .map(|c| ((*c).clone(), "it does not match its original")),
             );
             let proof = if let Some(o) = original {
                 ProofFact::Proven {
@@ -832,10 +846,20 @@ impl VerifiedReviews {
                 }
                 continue;
             };
+            // A candidate naming another seat is a copy's claim: it never
+            // replaces what the source's own reviewer recorded (hgl-ai#2588).
+            if gate && r.reviewer.as_str() != reviewer && seen.contains_key(&seq) {
+                continue;
+            }
             if gate {
                 seen.insert(
                     seq,
                     Seen {
+                        ours: r.kind == ReceiptKind::Review
+                            && r.repo == repo
+                            && r.pr == pr
+                            && r.head == head
+                            && crate::state::forwarded_from(item.msg_id.as_deref()).is_none(),
                         receipt: r.clone(),
                         effort: note.receipt_effort.clone(),
                         runtime: binding(&hosts, &r).map(|(runtime, _, _)| runtime),

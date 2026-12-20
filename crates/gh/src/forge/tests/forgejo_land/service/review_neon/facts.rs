@@ -663,4 +663,108 @@ async fn a_copy_renamed_to_another_pull_request_is_no_receipt_there() {
     assert!(seen.iter().all(|s| s.source_seq != seq), "{seen:?}");
     let read = report(&r).await;
     assert_ne!(read.lines[1].status, Status::Holds, "{}", read.text());
+    // No record of #8's original on #7: the copy is rejected on its own.
+    assert!(
+        read.receipts.iter().all(|f| f.seq != seq),
+        "{:?}",
+        read.receipts
+    );
+    assert!(
+        read.lines[1].record.contains(&format!(
+            "copy of seq {seq} (r3): its original is not a review of this pull request and head"
+        )),
+        "{}",
+        read.text()
+    );
+}
+
+// A copy naming another seat never rewrites what the source's own reviewer
+// recorded: a `stamp` original keeps its proof (r3 review 11696 item 1).
+#[tokio::test]
+async fn a_copy_naming_another_seat_keeps_the_stamp_of_its_source() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    r.s.review_publishers = Default::default();
+    let seq = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+    copy_of(&r, seq, |copy, body| {
+        body.reviewer = Seat::new("r9").unwrap();
+        copy.sender = body.reviewer.clone();
+    })
+    .await;
+    authored_by(&r, Family::Claude).await;
+    let read = report(&r).await;
+    let [fact] = read.receipts.as_slice() else {
+        panic!("{}", read.text());
+    };
+    assert_eq!(
+        fact.proof,
+        stamp("no review registry configured"),
+        "{}",
+        read.text()
+    );
+    assert!(
+        read.lines[1]
+            .record
+            .contains(&format!("copy of seq {seq} (r9): ")),
+        "{}",
+        read.text()
+    );
+}
+
+// A routing copy of a sequence that holds no review of this pull request
+// gives no record, of a finding or a clean (r3 review 11696 item 2).
+#[tokio::test]
+async fn a_copy_of_a_sequence_without_a_review_gives_no_record() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let clean = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+    let ask = request(&r).await;
+    let bare = r.controller.send(&ask).await.unwrap().seq;
+    let mut copy = original(&r, clean).await;
+    copy.recipient = r.s.coord_seat.clone();
+    let mut body = crate::state::parse_receipt(&copy.body).unwrap();
+    body.verdict = Verdict::Findings;
+    copy.body = serde_json::to_string(&body).unwrap();
+    r.b.send_with_id(&copy, &format!("coord-routing-{bare}"))
+        .await
+        .unwrap();
+    let read = report(&r).await;
+    let seqs: Vec<_> = read.receipts.iter().map(|f| f.seq).collect();
+    assert_eq!(seqs, [clean], "{}", read.text());
+}
+
+// An original the stamp check refuses still claims its sequence: a copy
+// altered to pass the check is no receipt, in the land check and in the gate
+// (r3 review 11696 item 3).
+#[tokio::test]
+async fn a_refused_original_keeps_its_sequence_from_an_altered_copy() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let seq = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+    let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+    host.seats[0].model = "gemini-4-carbon".into();
+    r.b.host_put(&host).await.unwrap();
+    copy_of(&r, seq, |copy, body| {
+        body.model = "gemini-4-carbon".into();
+        copy.receipt_identity = Some((
+            SeatRole::Reviewer,
+            "gemini".into(),
+            "gemini-4-carbon".into(),
+        ));
+    })
+    .await;
+    authored_by(&r, Family::Claude).await;
+    let seen = crate::gate::receipts(&r.lander, &r.s, "alpha", 7)
+        .await
+        .unwrap();
+    assert!(seen.iter().all(|s| s.source_seq != seq), "{seen:?}");
+    let read = report(&r).await;
+    assert_ne!(read.lines[1].status, Status::Holds, "{}", read.text());
+    assert!(
+        read.lines[1]
+            .record
+            .contains(&format!("copy of seq {seq} (r3): ")),
+        "{}",
+        read.text()
+    );
 }

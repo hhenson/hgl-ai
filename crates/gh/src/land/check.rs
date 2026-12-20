@@ -468,8 +468,9 @@ fn scoped_evidence(
     exact: Option<&super::owner::Target>,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
-    // As the gate (hgl-ai#2588): the first eligible delivery of a source,
-    // whatever pull request it names, decides; a later one is a copy.
+    // As the gate (hgl-ai#2588): the first bound delivery of a source,
+    // whatever pull request it names and eligible or not, claims it; a
+    // later one is a copy and never replaces a refused original.
     let mut sources = BTreeSet::new();
     for item in notes {
         let item = std::borrow::Borrow::borrow(&item);
@@ -477,7 +478,6 @@ fn scoped_evidence(
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
             let first = r.kind != ReceiptKind::Review
-                || !seats.accepts_review(item, &r)
                 || sources.insert(crate::state::review_sequence(seq, item.msg_id.as_deref()));
             // We read both review inboxes. Only the original clean review
             // can establish the exact pair for an owner request. A forwarded
@@ -720,8 +720,8 @@ pub struct Facts {
     pub(crate) carried: Vec<hgl_ai_proto::review_facts::Receipt>,
     /// The change's author seats, whose clean originals item 2 refuses.
     pub(crate) contributors: BTreeSet<String>,
-    /// The copies at the head that do not match their originals.
-    pub(crate) copies: Vec<Review>,
+    /// The copies at the head rejected on their own, and why.
+    pub(crate) copies: Vec<(Review, &'static str)>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -991,13 +991,8 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
             add(r.seq, false, &r.seat, why);
         }
     }
-    for c in f.copies.iter().filter(|c| c.clean) {
-        add(
-            c.seq,
-            true,
-            &c.reviewer,
-            "it does not match its original".into(),
-        );
+    for (c, why) in f.copies.iter().filter(|(c, _)| c.clean) {
+        add(c.seq, true, &c.reviewer, (*why).to_owned());
     }
     // The stamp check, by delivery: a copy's error is the copy's alone.
     for r in f
@@ -1012,7 +1007,7 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
         .evidence
         .reviews
         .iter()
-        .filter(|r| r.clean && r.head == head && !f.copies.contains(r))
+        .filter(|r| r.clean && r.head == head && !f.copies.iter().any(|(c, _)| c == *r))
     {
         if excluded.contains(&r.family) {
             add(

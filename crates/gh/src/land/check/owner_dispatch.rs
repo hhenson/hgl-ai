@@ -117,10 +117,11 @@ impl<'a> OwnerDispatch<'a> {
     ) -> Result<Vec<StreamNote>> {
         let t = &self.authority.work.target;
         let owner = s.owner_for(&t.repo);
-        let records = read_review_notes(bus, s, first, through, |note| {
+        let bound =
+            |note: &Note| crate::gate::bound_receipt(owner, note, note.recipient == s.controller);
+        let target = |note: &Note| {
             // Direct controller receipts may identify the PR only in JSON.
-            if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == s.controller)
-            {
+            if let Some(r) = bound(note) {
                 return r.pr == t.pr && repo_key(&r.repo) == t.repo;
             }
             // Preserve unreadable receipts and plain architect statements,
@@ -129,8 +130,26 @@ impl<'a> OwnerDispatch<'a> {
                 && note.issue == t.pr
                 && note.repo.as_deref().is_some_and(|r| repo_key(r) == t.repo))
                 || plain(note).is_some_and(|(_, repo, pr, _)| repo == t.repo && pr == t.pr)
+        };
+        // The source a review delivery claims, whatever pull request it names.
+        let source = |n: &StreamNote| {
+            bound(&n.note)
+                .filter(|r| r.kind == hgl_ai_proto::ReceiptKind::Review)
+                .map(|_| crate::state::review_sequence(n.seq, n.msg_id.as_deref()))
+        };
+        let mut records = read_review_notes(bus, s, first, through, |note| {
+            target(note) || bound(note).is_some_and(|r| r.kind == hgl_ai_proto::ReceiptKind::Review)
         })
         .await?;
+        // As the land check scan: a delivery of another pull request that
+        // claims a target delivery's source first stays, so the fold decides
+        // the same source (hgl-ai#2588).
+        let claimed: BTreeSet<u64> = records
+            .iter()
+            .filter(|n| target(&n.note))
+            .filter_map(source)
+            .collect();
+        records.retain(|n| target(&n.note) || source(n).is_some_and(|q| claimed.contains(&q)));
         #[cfg(all(test, feature = "integration-tests"))]
         let _ = dispatch_fixture::OWNER_INBOX_SCANS.try_with(|scans| {
             scans
