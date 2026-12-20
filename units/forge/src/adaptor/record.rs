@@ -70,6 +70,8 @@ fn labels(body: &mut Value, item: &Value, issue: bool) -> Result<(), StatusCode>
 struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<State>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    historical: bool,
     kind: String,
     id: String,
     about: About,
@@ -174,6 +176,7 @@ fn draft(event: Event, payload: &Value, read: Option<&str>) -> Result<Record, St
     let id = format!("forge-{}", digest(&(event.id, &about, read)));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
+        historical: false,
         body,
         about,
         id,
@@ -237,6 +240,10 @@ fn read_key(id: &str) -> String {
 }
 
 impl Record {
+    fn is_push(&self) -> bool {
+        self.body["kind"] == "pull-request-synchronized"
+    }
+
     fn receipt(&self) -> String {
         format!("doc.forge.seen.{}", self.id)
     }
@@ -310,7 +317,7 @@ impl Record {
     ) -> Outcome<bool> {
         // Push IDs are immutable timeline identities. On open PRs they
         // advance the cursor before the live snapshot in the same batch.
-        let push = self.body["kind"] == "pull-request-synchronized";
+        let push = self.is_push();
         if (push || self.state.is_none())
             && hub
                 .doc_get(&self.receipt())
@@ -349,6 +356,13 @@ impl Record {
         let key = self.receipt();
         let seen = recovering && hub.doc_get(&key).await.map_err(|_| UNAVAILABLE)?.is_some();
         if !seen {
+            if self.historical {
+                let evidence = json!({"historical_push":self.body["push"], "about":self.about});
+                hub.doc_create(&key, evidence)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                return Ok(());
+            }
             let previous = if recovering {
                 hub.fetch(&self.id).await.map_err(|_| UNAVAILABLE)?
             } else {
@@ -518,14 +532,25 @@ pub(super) async fn publish(
     let revision = resume(hub, &key).await?;
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
+    let mut terminal_seen = false;
     for event in events {
+        let terminal = matches!(
+            event.forge,
+            ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }
+        );
         let mut record = draft(event, payload, read)?;
         if record.prepare(hub, read.is_some(), &mut staged).await? {
             batch.push(record);
+        } else if terminal {
+            terminal_seen = true;
         }
     }
+    // A v1 sync moves the published head. It can precede a new close or
+    // merge, but cannot follow one already on the stream. Persist this
+    // choice with the batch so recovery records the same evidence once.
     let mut next = None;
-    for (index, record) in batch.into_iter().enumerate().rev() {
+    for (index, mut record) in batch.into_iter().enumerate().rev() {
+        record.historical = terminal_seen && record.is_push();
         let value = json!(Pending {
             record,
             next: next.take(),

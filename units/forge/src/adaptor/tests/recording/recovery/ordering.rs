@@ -227,8 +227,8 @@ fn timeline() -> String {
 }
 
 #[tokio::test(start_paused = true)]
-async fn delayed_push_preserves_an_already_recorded_close_or_merge() {
-    for merged in [false, true] {
+async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
+    for (merged, already_closed) in [(false, true), (true, true), (false, false), (true, false)] {
         let (bus, _) = MemoryHub::scripted();
         let mut closed = local(HEAD);
         closed["state"] = json!("closed");
@@ -251,20 +251,61 @@ async fn delayed_push_preserves_an_already_recorded_close_or_merge() {
                 json!({"action":"closed","pull_request":closed}),
             )
         };
-        delivery(&ingress, terminal()).await.unwrap();
+        let key = record::key("alpha", 40);
+        let resume = || record::resume(ingress.hub.as_ref(), &key);
+        if already_closed {
+            delivery(&ingress, terminal()).await.unwrap();
+            // Stop on both sides of the history write. Recovery must retain
+            // the decision to keep this push off the event stream.
+            let committed = bus.gate(&format!("wrote:{key}"));
+            tokio::select! {
+                () = committed.reached() => {}
+                result = delivery(&ingress, sync()) => panic!("missed commit: {result:?}"),
+            }
+            bus.cut(&key, 0);
+            assert_eq!(resume().await, Err(StatusCode::SERVICE_UNAVAILABLE));
+        } else {
+            delivery(&ingress, sync()).await.unwrap();
+        }
+        resume().await.unwrap();
         delivery(&ingress, sync()).await.unwrap();
-        delivery(&ingress, sync()).await.unwrap();
         delivery(&ingress, terminal()).await.unwrap();
-        let events = bus.stored();
-        assert_eq!(events.len(), 2, "merged={merged}");
+        let events = bus
+            .stored()
+            .into_iter()
+            .map(|s| s.decode().unwrap())
+            .collect::<Vec<_>>();
         let kind = if merged {
             "pull-request-merged"
         } else {
             "pull-request-closed"
         };
-        assert_eq!(events[0].decode().unwrap().body["kind"], kind);
-        assert_eq!(events[1].decode().unwrap().body["push"], 17);
-        assert_eq!(bus.sent_calls().len(), 2);
+        let heads = events
+            .iter()
+            .filter_map(|m| m.env.about.as_ref()?.head.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(heads.last(), Some(&HEAD), "merged={merged}");
+        assert_eq!(events.last().unwrap().body["kind"], kind);
+        assert_eq!(events.iter().filter(|m| m.body["kind"] == kind).count(), 1);
+        assert_eq!(bus.sent_calls().len(), events.len());
+        let history = bus
+            .writes()
+            .into_iter()
+            .filter(|w| w.name.starts_with("doc.forge.seen.") && w.value.is_object())
+            .map(|w| w.value)
+            .collect::<Vec<_>>();
+        if already_closed {
+            assert_eq!(heads, [HEAD]);
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                history,
+                [json!({"historical_push":17,"about":{"repo":"alpha","pr":40,"head":B}})]
+            );
+        } else {
+            assert_eq!(heads, [B, HEAD]);
+            assert_eq!(events[0].body["push"], 17);
+            assert!(history.is_empty());
+        }
     }
 }
 

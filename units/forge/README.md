@@ -21,9 +21,12 @@ The scan uses numbered pages at the configured API base and restarts
 from page one if the listing changes. Webhooks read current fields even
 on closed items. Comment edits supersede creation and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
-the signed revision followed by the current PR if it differs. A fork sync
-uses only the base repository's current PR. A merge outside `main_branch`
-records an ordinary closure.
+the signed revision followed by the current PR if it differs. If a close
+or merge is already on the stream, a late push goes only in its durable
+`doc.forge.seen.*` receipt, with the timeline ID and original head.
+Publishing a v1 sync there would move the head after closure. A fork
+sync uses only the base repository's current PR. A merge outside
+`main_branch` records an ordinary closure.
 
 Run one instance. It stages a batch in `doc.forge.part.*` and commits its
 first record and revision links in `doc.forge.pending.*`. Each publication
