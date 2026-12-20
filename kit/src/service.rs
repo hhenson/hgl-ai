@@ -188,6 +188,7 @@ pub struct Service {
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
     ways: Vec<String>,
+    overrides: Vec<u32>,
     boot: Option<crate::Time>,
     host: Option<String>,
     started: Option<crate::Time>,
@@ -203,6 +204,7 @@ impl Service {
             hub,
             filters: Vec::new(),
             ways: Vec::new(),
+            overrides: vec![V],
             boot: None,
             host: way::host(),
             started: None,
@@ -220,6 +222,14 @@ impl Service {
     /// The unit's own ways, as its card lists them.
     pub fn ways(mut self, ways: &[&str]) -> Self {
         self.ways = ways.iter().map(|w| (*w).to_owned()).collect();
+        self
+    }
+
+    /// The major versions of `override.<unit>.v<N>` that the unit's `unit.toml` provides:
+    /// its `req.<unit>.override` is read at each, and refused at any other (v1 by
+    /// default).
+    pub fn override_versions(mut self, versions: &[u32]) -> Self {
+        self.overrides = versions.to_vec();
         self
     }
 
@@ -289,6 +299,7 @@ impl Service {
             unit: Arc::new(unit),
             version: self.version,
             ways: self.ways,
+            overrides: self.overrides,
             retry: self.retry,
             history: self.history.max(1),
             stuck: None,
@@ -463,6 +474,7 @@ struct Runner<U> {
     unit: Arc<U>,
     version: String,
     ways: Vec<String>,
+    overrides: Vec<u32>,
     retry: chrono::Duration,
     history: usize,
     stuck: Option<Stuck>,
@@ -730,14 +742,25 @@ impl<U: Unit> Runner<U> {
         let late = m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
         // The kit's own by their exact subject and major version.
         let kit = matches!(name, "override" | "health");
+        // An override is read at each version the unit provides; health at the kit's own.
+        let reads: &[u32] = match name {
+            "override" => &self.overrides,
+            _ => &[V],
+        };
         let reply = match name {
             _ if d.subject != m.env.kind => Reply::refused(format!(
                 "{} is not read on {}: a request comes on its kind",
                 m.env.kind, d.subject
             )),
-            _ if kit && m.env.v != V => Reply::refused(format!(
-                "{} v{} is not read here: the kit reads v{V}",
-                m.env.kind, m.env.v
+            _ if kit && !reads.contains(&m.env.v) => Reply::refused(format!(
+                "{} v{} is not read here: the kit reads {}",
+                m.env.kind,
+                m.env.v,
+                reads
+                    .iter()
+                    .map(|v| format!("v{v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
             "override" => match self.override_(&m, late).await? {
                 Some(reply) => reply,
