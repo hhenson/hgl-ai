@@ -1,0 +1,656 @@
+//! v2 gh/tasks.rs NotesIndex, gh/routing/cap.rs Work::fold and
+//! proto/capacity.rs Assignment, partitioned by task, plus the v3 timeline.
+use super::*;
+use crate::{fleet::Fleet, pipeline::Table, redact::single_line};
+use serde::Serialize;
+
+#[derive(Clone, Serialize)]
+struct LastNote {
+    seq: u64,
+    kind: String,
+    sender: String,
+    recipient: String,
+    at: String,
+}
+#[derive(Default)]
+struct NotesIndex {
+    by_task: Option<LastNote>,
+    by_seat: BTreeMap<String, LastNote>,
+}
+impl NotesIndex {
+    fn add(&mut self, l: LastNote) {
+        for seat in [&l.sender, &l.recipient] {
+            if self.by_seat.get(seat).is_none_or(|n| l.seq >= n.seq) {
+                self.by_seat.insert(seat.clone(), l.clone());
+            }
+        }
+        if self.by_task.as_ref().is_none_or(|n| l.seq >= n.seq) {
+            self.by_task = Some(l);
+        }
+    }
+    fn get_seat(&self, seat: &str) -> Option<&LastNote> {
+        match (self.by_seat.get(seat), self.by_seat.get("all")) {
+            (Some(a), Some(b)) => Some(if a.seq >= b.seq { a } else { b }),
+            (a, b) => a.or(b),
+        }
+    }
+}
+#[derive(Default)]
+struct Assignment {
+    decided: bool,
+    admitted: bool,
+    ended: bool,
+    row: Value,
+}
+#[derive(Default)]
+pub(super) struct Work {
+    row: Value,
+    notes: NotesIndex,
+    pending: BTreeMap<u64, Assignment>,
+    started: BTreeSet<String>,
+    sendbacks: BTreeSet<String>,
+    turns: BTreeMap<String, String>,
+    progress: BTreeMap<(String, String), Value>,
+    tests: BTreeSet<String>,
+    workers: BTreeMap<String, Value>,
+    waiting: Option<(String, String)>,
+    holds: BTreeSet<String>,
+    landing: bool,
+    fixing: bool,
+    done: bool,
+    timeline: Vec<Value>,
+    bytes: usize,
+    part: usize,
+    first: Value,
+}
+impl Work {
+    fn end(&mut self, seat: &str) {
+        for a in self.pending.values_mut() {
+            if seat == "all" || a.row["seat"] == seat {
+                a.ended = true;
+            }
+        }
+    }
+    fn finish(&mut self) {
+        self.done = true;
+        self.landing = false;
+        self.waiting = None;
+        remove(&mut self.row, &["slot", "queue"]);
+        self.end("all");
+    }
+    // v2 scan_notes. Decision and admission can race and a turn end can
+    // repeat the start's notes. Retain both bits after retirement.
+    fn note(&mut self, n: &Value, kind: &str, seat: &str, decision: bool, stamp: &str) {
+        let id = text(&n["id"]);
+        if kind == "sendback" && self.sendbacks.insert(id.into()) {
+            self.fixing = true;
+        }
+        if !decision {
+            self.started.insert(id.into());
+        }
+        let Some(seq) = n["seq"].as_u64() else { return };
+        let at = n["time"].as_str().or(n["at"].as_str()).unwrap_or(stamp);
+        let from = n["from"].as_str().unwrap_or("coordinator");
+        if hgl_ai_kit::hub::is_seat(seat) && hgl_ai_kit::hub::is_seat(from) && !kind.is_empty() {
+            let last = LastNote {
+                seq,
+                kind: kind.into(),
+                sender: from.into(),
+                recipient: seat.into(),
+                at: at.into(),
+            };
+            if schema::field("doc.state.task.v1", "last", &json!(last)) {
+                self.notes.add(last);
+            }
+        }
+        if kind == "closed" {
+            self.end(seat);
+            remove(&mut self.row, &["slot"]);
+            self.done = true;
+            return;
+        }
+        if !matches!(kind, "assign" | "sendback") || seat == "all" {
+            return;
+        }
+        let a = self.pending.entry(seq).or_default();
+        if a.row.is_null() {
+            a.row = json!({"seat":seat,"seq":seq});
+            a.ended = self.row.get("closed_at").is_some();
+            if !a.ended {
+                self.done = false;
+                if self.row.get("slot").is_none() {
+                    self.row["slot"] = json!({"seq":seq});
+                }
+            }
+        }
+        if decision {
+            a.decided = true;
+            if hgl_ai_kit::hub::is_seat(seat) {
+                a.row["seat"] = json!(seat);
+            }
+            extend(&mut a.row, pick(n, &["class", "branch"]));
+        } else {
+            a.admitted = true;
+        }
+        if a.admitted {
+            remove(&mut a.row, &["in_flight"])
+        } else {
+            a.row["in_flight"] = json!(true)
+        }
+    }
+    fn bind(&mut self, worker: &Value, binding: &Value) {
+        if worker["kind"] != "worker" || binding["number"].is_null() || binding["host"].is_null() {
+            return;
+        }
+        if worker["role"] != "pin"
+            && (!binding["model"].is_string() || !binding["account"].is_string())
+        {
+            return;
+        }
+        let entry = self.workers.entry(fleet::address(worker)).or_default();
+        if entry["number"].as_u64() > binding["number"].as_u64() {
+            return;
+        }
+        let mut row = pick(binding, &["account", "model", "host", "number"]);
+        row["worker"] = worker.clone();
+        extend(&mut row, pick(entry, &["cost"]));
+        *entry = row;
+    }
+    fn wait(&mut self, on: &str, detail: &str) {
+        self.waiting = Some((on.into(), single_line(detail, 200)))
+    }
+    fn await_turn(&mut self, kind: &str, id: &str) {
+        if self.started.contains(id) {
+            return;
+        }
+        if matches!(kind, "review" | "signoff") {
+            self.wait(kind, "");
+        } else if !matches!(
+            self.waiting.as_ref().map(|w| w.0.as_str()),
+            Some("allowance" | "push" | "review" | "signoff")
+        ) {
+            self.wait("turn", kind)
+        }
+    }
+    fn decision(&mut self, e: &Event) {
+        let b = e.b;
+        if b["state"] != "applied" {
+            return;
+        }
+        let action = text(&b["action"]);
+        let note = &b["note"];
+        let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
+        let to = b["to"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| fleet::address(worker));
+        self.bind(worker, &b["binding"]);
+        if note.is_object() {
+            self.note(note, action, &to, true, &e.stamp);
+        }
+        match action {
+            "land" => self.landing = true,
+            "block" | "park" | "escalate" => self.wait("owner", text(&b["reason"])),
+            "unblock" => self.waiting = None,
+            "review" | "signoff" | "assign" | "sendback" | "debug" | "write-tests" | "pin" => {
+                if action == "review" {
+                    self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
+                }
+                self.await_turn(action, text(&note["id"]));
+            }
+            _ => {}
+        }
+    }
+    fn turn(&mut self, e: &Event) {
+        let b = e.b;
+        let seat = fleet::address(&b["seat"]);
+        let id = text(&b["id"]).to_string();
+        for n in rows(&b["notes"]) {
+            let trigger = rows(&b["trigger"]).iter().find(|x| x["seq"] == n["seq"]);
+            let at = trigger.and_then(|t| t["at"].as_str()).unwrap_or(&e.stamp);
+            let recipient = trigger
+                .and_then(|t| t["to"].as_str())
+                .or(e.msg.env.seat.as_deref())
+                .unwrap_or(&seat);
+            self.note(n, text(&n["kind"]), recipient, false, at);
+        }
+        match text(&b["phase"]) {
+            "started" => {
+                self.holds.remove(&seat);
+                self.waiting = None;
+                let role = b["role"].as_str().unwrap_or(text(&b["seat"]["role"]));
+                let name = match role {
+                    "reviewer" | "review" => "REVIEWING",
+                    "debugger" | "debug" => "DEBUGGING",
+                    "test-writer" | "test" => "TESTING",
+                    s if s.starts_with("review-") => "REVIEWING",
+                    "implementor" | "impl" if self.fixing => "FIXING",
+                    _ => "CODING",
+                };
+                self.turns.insert(id, name.into());
+            }
+            "ended" | "failed" => {
+                self.turns.remove(&id);
+                if b["forge_has"] == false {
+                    self.wait("push", "round end");
+                } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
+                    self.wait("allowance", "");
+                } else if b["outcome"] == "blocked" {
+                    self.wait("owner", "");
+                }
+            }
+            "round-end-done" if self.waiting.as_ref().is_some_and(|w| w.0 == "push") => {
+                self.waiting = None
+            }
+            _ => {}
+        }
+    }
+    fn read(&mut self, e: &Event) {
+        let b = e.b;
+        match e.kind {
+            "evt.forge.issue" => match text(&b["kind"]) {
+                "issue-closed" => {
+                    self.row["closed_at"] = b["closed_at"].clone();
+                    self.finish();
+                }
+                "issue-opened" => {
+                    remove(&mut self.row, &["closed_at"]);
+                    self.done = false;
+                }
+                "issue-labelled" => {
+                    let has = |name: &str| {
+                        rows(&b["names"])
+                            .iter()
+                            .any(|s| text(s).eq_ignore_ascii_case(name))
+                    };
+                    let priority = has("priority");
+                    self.row["priority"] = json!(priority);
+                    if !self.done
+                        && (priority || has("ready"))
+                        && !["claimed", "blocked", "needs-owner", "pr-ready"]
+                            .into_iter()
+                            .any(has)
+                    {
+                        self.row["queue"] =
+                            json!({"priority":priority,"created_at":b["created_at"]})
+                    } else {
+                        remove(&mut self.row, &["queue"]);
+                    }
+                }
+                _ => {}
+            },
+            "evt.coordinator.decision" => self.decision(e),
+            "evt.bridge.turn" => self.turn(e),
+            "evt.bridge.seat" => {
+                let seat = fleet::address(&b["seat"]);
+                self.holds.remove(&seat);
+                match text(&b["state"]) {
+                    "bound" => {
+                        self.bind(&b["seat"], &b["binding"]);
+                        if self.waiting.is_none() {
+                            self.wait("turn", "assign");
+                        }
+                    }
+                    "held" => {
+                        self.holds.insert(seat);
+                    }
+                    "cleared" => self.end(&seat),
+                    "limited" => self.wait("allowance", ""),
+                    _ => {}
+                }
+            }
+            "evt.bridge.note" if b["state"] == "taken" => {
+                let kind = text(&b["kind"]).trim_start_matches("note.");
+                if kind == "sendback" && self.sendbacks.insert(text(&b["note"]).into()) {
+                    self.fixing = true
+                }
+                self.await_turn(kind, text(&b["note"]));
+            }
+            "evt.roles.ready" => {
+                self.fixing = false;
+                self.wait("review", "");
+            }
+            "evt.roles.blocked" => self.wait("owner", "blocked"),
+            "evt.roles.limit" => self.wait("allowance", ""),
+            "evt.roles.receipt" | "evt.roles.signoff" => self.waiting = None,
+            "evt.lander.landed" => {
+                self.row["landed"] = json!({"place":e.msg.place.seq});
+                self.finish();
+            }
+            "evt.lander.status" => {
+                self.landing = b["outcome"] == "ready";
+                if !self.landing {
+                    let on = if b["queue"]["place"].is_number() {
+                        "queue"
+                    } else {
+                        "change"
+                    };
+                    self.wait(on, text(&b["summary"]));
+                }
+            }
+            "evt.lander.refused" => {
+                self.landing = false;
+                self.wait("change", text(&b["failure"]));
+            }
+            "evt.usage.cost" => {
+                self.row["cost"] = b["cost"].clone();
+                for w in rows(&b["workers"]) {
+                    for binding in rows(&w["bindings"]) {
+                        self.bind(&w["worker"], binding);
+                    }
+                    if let Some(worker) = self.workers.get_mut(&fleet::address(&w["worker"])) {
+                        worker["cost"] = w["cost"].clone();
+                    }
+                }
+            }
+            "evt.tester.run" => {
+                let run = text(&b["run"]);
+                if b["event"] == "started" {
+                    self.tests.insert(run.into());
+                } else {
+                    self.tests.remove(run);
+                    self.progress.remove(&(e.unit.into(), run.into()));
+                }
+            }
+            "evt.builder.progress" | "evt.tester.progress" => {
+                let mut p = b.clone();
+                p["unit"] = json!(e.unit);
+                p["place"] = e.folded["place"].clone();
+                self.progress
+                    .insert((e.unit.into(), text(&b["work"]["id"]).into()), p);
+            }
+            "evt.builder.built"
+            | "evt.tester.verdict"
+            | "evt.builder.not_run"
+            | "evt.tester.not_run" => {
+                for id in [&b["id"], &b["replaces"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                {
+                    if e.unit == "tester" {
+                        self.tests.remove(id);
+                    }
+                    self.progress.remove(&(e.unit.into(), id.into()));
+                }
+                if e.kind.ends_with("not_run") {
+                    self.wait(
+                        if e.unit == "builder" { "build" } else { "test" },
+                        text(&b["reason"]),
+                    );
+                } else if self
+                    .waiting
+                    .as_ref()
+                    .is_some_and(|w| matches!(w.0.as_str(), "build" | "test"))
+                {
+                    self.waiting = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    fn state(&self) -> (&str, &str, &str) {
+        if self.done {
+            return ("DONE", "", "");
+        }
+        if self.landing {
+            return ("LANDING", "", "");
+        }
+        for state in ["CODING", "FIXING", "REVIEWING", "DEBUGGING", "TESTING"] {
+            if self.turns.values().any(|s| s == state) {
+                return (state, "", "");
+            }
+        }
+        if self.progress.values().any(|p| p["unit"] == "builder") {
+            return ("BUILDING", "", "");
+        }
+        if !self.tests.is_empty() || !self.progress.is_empty() {
+            return ("TESTING", "", "");
+        }
+        if !self.holds.is_empty() {
+            return ("WAITING", "hold", "");
+        }
+        if let Some((on, detail)) = &self.waiting {
+            return ("WAITING", on, detail);
+        }
+        ("QUEUED", "", "")
+    }
+    pub fn fold(
+        &mut self,
+        t: &Task,
+        e: &Event,
+        fleet: &Fleet,
+        table: &Table,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        if self.row.is_null() {
+            self.row = t.value();
+        }
+        self.read(e);
+        self.row["folded"] = e.folded.clone();
+        if let Some(pr) = table.task_prs(t) {
+            self.row["pr"] = pr;
+        }
+        if let Some(last) = &self.notes.by_task {
+            self.row["last"] = json!(last);
+            self.row["seats"] = json!(self.notes.by_seat);
+        }
+        let mut trees = fleet.trees(t);
+        for tree in &mut trees {
+            if let Some(n) = self.notes.get_seat(text(&tree["seat"])) {
+                tree["last"] = json!(n);
+            }
+        }
+        list(&mut self.row, "trees", trees);
+        list(
+            &mut self.row,
+            "pending",
+            self.pending
+                .values()
+                .filter(|a| {
+                    !a.ended && a.row["seat"].as_str().is_some_and(hgl_ai_kit::hub::is_seat)
+                })
+                .map(|a| a.row.clone())
+                .collect(),
+        );
+        list(
+            &mut self.row,
+            "ended_early",
+            self.pending
+                .iter()
+                .filter(|(_, a)| a.ended && a.decided != a.admitted)
+                .map(|(s, _)| json!(s))
+                .collect(),
+        );
+        list(
+            &mut self.row,
+            "workers",
+            self.workers.values().cloned().collect(),
+        );
+        list(
+            &mut self.row,
+            "progress",
+            self.progress.values().cloned().collect(),
+        );
+        let (name, on, detail) = self.state();
+        let prev = &self.row["state"];
+        let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
+        if e.kind == "evt.bridge.note" {
+            row["note"] = pick(e.b, &["kind", "sender", "seat", "state", "end"]);
+            row["note"]["id"] = e.b["note"].clone();
+        }
+        if let Some(summary) = summary(e) {
+            row["summary"] = json!(single_line(&summary, 200));
+        }
+        if prev["name"] != name || text(&prev["for"]) != on || text(&prev["detail"]) != detail {
+            let from = prev["name"].as_str().unwrap_or("QUEUED");
+            let mut state = json!({"name":name,"since":e.at,"place":e.msg.place.seq});
+            if name != from || text(&prev["for"]) != on {
+                row["change"] = json!({"from":from,"to":name});
+                if !on.is_empty() {
+                    row["change"]["for"] = json!(on);
+                }
+            }
+            if !on.is_empty() {
+                state["for"] = json!(on);
+            }
+            if !detail.is_empty() {
+                state["detail"] = json!(detail);
+            }
+            let wait = json!({"on":on,"since":e.at});
+            if name == "WAITING" {
+                self.row["waits"] = wait;
+                extend(&mut self.row["waits"], pick(&state, &["detail"]));
+            } else {
+                remove(&mut self.row, &["waits"]);
+            }
+            self.row["state"] = state;
+        }
+        self.append(t, e, row, out);
+        out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+    }
+    fn append(&mut self, t: &Task, e: &Event, row: Value, out: &mut BTreeMap<String, Value>) {
+        let key = format!("doc.state.timeline.{}", t.key());
+        let size = serde_json::to_vec(&row).unwrap().len() + 1;
+        if self.bytes + size > thread::PART_BYTES {
+            self.timeline.clear();
+            self.bytes = 0;
+            self.part += 1;
+        }
+        self.bytes += size;
+        self.timeline.push(row);
+        if self.first.is_null() {
+            self.first = t.value();
+        }
+        self.first["parts"] = json!(self.part + 1);
+        self.first["folded"] = e.folded.clone();
+        if self.done {
+            if self.first.get("done_at").is_none() {
+                self.first["done_at"] = json!(e.at);
+            }
+        } else {
+            remove(&mut self.first, &["done_at"]);
+        }
+        if self.part == 0 {
+            self.first["rows"] = json!(self.timeline);
+        } else {
+            let mut tail = t.value();
+            tail["part"] = json!(self.part + 1);
+            tail["folded"] = e.folded.clone();
+            tail["rows"] = json!(self.timeline);
+            out.insert(format!("{key}.{}", self.part + 1), tail);
+        }
+        out.insert(key, self.first.clone());
+    }
+}
+
+fn summary(e: &Event) -> Option<String> {
+    let b = e.b;
+    match e.kind {
+        "evt.bridge.seat" | "evt.coordinator.decision" => Some(format!(
+            "{} {} {}",
+            text(b.get("state")?),
+            text(&b["action"]),
+            b["binding"]
+        )),
+        "evt.builder.progress" | "evt.tester.progress" => Some(b["fields"].to_string()),
+        "evt.lander.landed" => Some(landed_line(
+            &e.at,
+            text(&e.about["repo"]),
+            e.about["pr"].as_u64()?,
+            text(&b["merge"]["merge_commit"]),
+        )),
+        "evt.lander.status" => Some(text(&b["summary"]).to_owned()),
+        "evt.roles.receipt" => Some(text(&b["verdict"]).to_owned()),
+        _ => None,
+    }
+}
+
+// gh/state.rs. The timeline holds the history and the PR row holds
+// resulting_main, in place of two mutable, cross-repository text keys.
+fn landed_line(stamp: &str, repo: &str, pr: u64, merge: &str) -> String {
+    format!("{stamp} {repo} #{pr} {merge}")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn landed_log() {
+        let l = landed_line("20260105T120000Z", "alpha", 12, &"c".repeat(40));
+        assert_eq!(l, format!("20260105T120000Z alpha #12 {}", "c".repeat(40)));
+    }
+    fn note(seq: u64, from: &str, to: &str, kind: &str) -> LastNote {
+        LastNote {
+            seq,
+            kind: kind.into(),
+            sender: from.into(),
+            recipient: to.into(),
+            at: "20261128T000000Z".into(),
+        }
+    }
+    #[test]
+    fn each_seat_its_own_last_note() {
+        let mut idx = NotesIndex::default();
+        idx.add(note(1, "controller", "w1", "assign"));
+        idx.add(note(2, "w1", "controller", "blocked"));
+        idx.add(note(3, "controller", "w2", "assign"));
+        assert_eq!(idx.get_seat("w1").unwrap().kind, "blocked");
+        assert_eq!(idx.get_seat("w2").unwrap().kind, "assign");
+        assert_eq!(idx.by_task.as_ref().unwrap().seq, 3);
+        assert!(idx.get_seat("r1").is_none());
+        idx.add(note(4, "controller", "all", "landed"));
+        for seat in ["w1", "w2", "r1"] {
+            assert_eq!(idx.get_seat(seat).unwrap().kind, "landed", "{seat}");
+        }
+        idx.add(note(5, "controller", "w2", "note"));
+        assert_eq!(idx.get_seat("w2").unwrap().kind, "note");
+        assert_eq!(idx.get_seat("w1").unwrap().kind, "landed");
+    }
+
+    #[test]
+    fn last_note_per_task_with_a_tree() {
+        let mut idx = NotesIndex::default();
+        idx.add(note(1, "controller", "w1", "assign"));
+        idx.add(note(3, "controller", "w1", "sendback"));
+        idx.add(note(2, "controller", "w1", "ready"));
+        assert_eq!(idx.by_task.unwrap().kind, "sendback", "older notes ignored");
+        assert_eq!(idx.by_seat["w1"].seq, 3);
+        assert!(!idx.by_seat.contains_key("r1"));
+    }
+    #[test]
+    fn a_queued_sendback_cannot_rename_the_admitted_branch() {
+        let mut work = Work {
+            row: json!({}),
+            ..Default::default()
+        };
+        let n = json!({"seq":10,"id":"a","branch":"one"});
+        work.note(&n, "assign", "w1", true, "");
+        work.note(&n, "assign", "w1", false, "");
+        work.note(
+            &json!({"seq":11,"id":"b","branch":"two"}),
+            "sendback",
+            "w1",
+            true,
+            "",
+        );
+        assert_eq!(work.pending[&10].row["branch"], "one");
+        assert_eq!(work.pending[&11].row["in_flight"], true);
+        assert_eq!(work.row["slot"]["seq"], 10);
+    }
+    #[test]
+    fn settled_after_checkpoint_recovers_only_matching_completion() {
+        for first in [true, false] {
+            let mut w = Work {
+                row: json!({}),
+                ..Default::default()
+            };
+            let n = json!({"seq":12,"id":"assign-12","class":"complex"});
+            w.note(&n, "assign", "w1", first, "");
+            w.finish();
+            w.note(&n, "assign", "w1", !first, "");
+            assert!(w.pending[&12].ended);
+            assert!(w.row.get("slot").is_none());
+            w.note(&json!({"seq":13,"id":"resend"}), "sendback", "w1", true, "");
+            assert_eq!(w.row["slot"]["seq"], 13);
+        }
+    }
+}

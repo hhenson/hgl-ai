@@ -1,0 +1,241 @@
+//! v2 gh/table.rs Row, task_prs and gh/pipeline.rs View and judge.
+//! A lander status supplies the gate's own lines. Never run a gate here.
+use super::*;
+use crate::redact::single_line;
+
+#[derive(Default)]
+pub struct Table {
+    rows: BTreeMap<(String, u64), Row>,
+    replaced: BTreeMap<String, Vec<Value>>,
+    pub links: BTreeMap<(String, u64), Task>,
+    pub orphans: BTreeSet<(String, u64)>,
+}
+#[derive(Default)]
+struct Row {
+    doc: Value,
+    items: Vec<Value>,
+    active: Option<Value>,
+    wait: Option<Value>,
+}
+impl Table {
+    pub fn task_prs(&self, t: &Task) -> Option<Value> {
+        self.rows
+            .values()
+            .filter(|r| Task::read(&r.doc["task"]).as_ref() == Some(t))
+            .max_by_key(|r| r.doc["folded"]["place"].as_u64())
+            .map(|r| pick(&r.doc, &["number", "head"]))
+    }
+    pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
+        let b = e.b;
+        let repo = e.about["repo"].as_str().or(b["repo"].as_str())?;
+        if !hgl_ai_kit::hub::is_repo(repo) {
+            return None;
+        }
+        let replaced = self.replaced.entry(repo.into()).or_default();
+        if matches!(
+            e.kind,
+            "evt.builder.built"
+                | "evt.builder.not_run"
+                | "evt.tester.verdict"
+                | "evt.tester.not_run"
+        ) && b["replaces"].is_string()
+            && !replaced.contains(&b["replaces"])
+        {
+            replaced.push(b["replaces"].clone());
+            for ((r, _), row) in &mut self.rows {
+                if r == repo {
+                    row.items.retain(|i| {
+                        !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
+                    });
+                    row.publish(e, replaced, out);
+                }
+            }
+        }
+        let pr = e.about["pr"].as_u64().or(b["pr"].as_u64())?;
+        let key = (repo.to_owned(), pr);
+        if let Some(t) = e.task().filter(|t| t.repo == repo) {
+            self.links.insert(key.clone(), t);
+        }
+        let task = self.links.get(&key).cloned();
+        if task.is_none() {
+            self.orphans.insert(key.clone());
+        }
+        let head = e.about["head"]
+            .as_str()
+            .or(b["head"].as_str())
+            .filter(|s| hgl_ai_kit::hub::is_head(s));
+        if let Some(head) = head {
+            let row = self.rows.entry(key.clone()).or_default();
+            if row.doc["head"] != head {
+                if row.doc.is_object()
+                    && !matches!(
+                        text(&b["kind"]),
+                        "pull-request-synchronized" | "pull-request-opened" | "pull-request-read"
+                    )
+                    && e.kind != "evt.roles.ready"
+                {
+                    return None;
+                }
+                *row = Row {
+                    doc: json!({"repo":repo,"number":pr,"head":head}),
+                    ..Default::default()
+                };
+            }
+        }
+        let Some(row) = self.rows.get_mut(&key) else {
+            return task;
+        };
+        if let Some(t) = &task {
+            row.doc["task"] = t.value();
+        }
+        match e.kind {
+            "evt.forge.pr" if b["kind"] == "pull-request-read" => {
+                extend(
+                    &mut row.doc,
+                    pick(b, &["draft", "bot", "unresolved", "checks"]),
+                );
+                remove(&mut row.doc, &["detail"]);
+                if b.get("counts").is_some() {
+                    row.doc["detail"] = pick(b, &["counts"]);
+                }
+                row.doc["updated"] = json!(e.stamp);
+            }
+            "evt.lander.landed" => {
+                row.items.clear();
+                row.wait = None;
+                row.doc["landed"] = json!({"merge":b["merge"]["merge_commit"],"main":b["merge"]["resulting_main"],"at":e.at});
+            }
+            "evt.lander.status" | "evt.lander.refused" => row.judge(e),
+            "evt.builder.not_run"
+            | "evt.tester.not_run"
+            | "evt.builder.built"
+            | "evt.tester.verdict"
+                if head.is_some() =>
+            {
+                row.result(e, replaced)
+            }
+            _ => {}
+        }
+        row.publish(e, replaced, out);
+        task
+    }
+}
+impl Row {
+    fn judge(&mut self, e: &Event) {
+        let b = e.b;
+        if b["main"].is_string() {
+            self.doc["gate_main"] = b["main"].clone();
+            self.items.retain(|v| v["main"] == b["main"]);
+            self.active = Some(b["main"].clone());
+        }
+        if matches!(text(&b["outcome"]), "ready" | "fails")
+            || (e.kind == "evt.lander.refused" && b["failure"] != "build_not_run")
+        {
+            self.items.clear();
+        }
+        self.wait = None;
+        if b["outcome"] == "ready" {
+            return;
+        }
+        let line = rows(&b["lines"]).iter().find(|x| x["status"] != "holds");
+        let on = match line.map(|l| text(&l["name"])) {
+            Some("receipt") => "review",
+            Some("sign-off") => "signoff",
+            Some("gate") => "gate",
+            Some("holds") => "hold",
+            _ => "landing",
+        };
+        let reason = line
+            .and_then(|v| v["record"].as_str())
+            .or(b["summary"].as_str())
+            .unwrap_or(text(&b["line"]));
+        let mut wait = json!({"on":on,"since":e.stamp});
+        if !reason.is_empty() {
+            wait["detail"] = json!(single_line(reason, 200));
+        }
+        if let Some(q) = b.get("queue") {
+            wait["queue"] = q.clone();
+        }
+        self.wait = Some(wait);
+    }
+    fn result(&mut self, e: &Event, replaced: &[Value]) {
+        let b = e.b;
+        let test = e.unit == "tester";
+        let id = b["reused"].get("from").unwrap_or(&b["id"]);
+        if b["purpose"] != "gate"
+            || (test && b["kind"] != "release")
+            || replaced.contains(id)
+            || replaced.contains(&b["build"])
+            || !b["base_sha"].is_string()
+        {
+            return;
+        }
+        let main = &b["base_sha"];
+        let platform = format!(
+            "{}-{}",
+            text(&b["platform"]),
+            match text(&b["arch"]) {
+                "aarch64" => "arm64",
+                s => s,
+            }
+        );
+        let work = if test { "test" } else { "build" };
+        let same = |i: &Value| i["work"] == work && i["main"] == *main && i["platform"] == platform;
+        if !e.kind.ends_with("not_run") {
+            self.items
+                .retain(|i| !same(i) || (test && i["build"] != b["build"]));
+            return;
+        }
+        let since = self
+            .items
+            .iter()
+            .find(|v| v["main"] == *main)
+            .map(|v| text(&v["since"]))
+            .unwrap_or(&e.stamp);
+        let mut item = json!({"id":id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
+        if test {
+            item["build"] = b["build"].clone();
+        }
+        if let Some(cause) = b.get("not_run_cause") {
+            item["cause"] = cause.clone();
+        }
+        if let Some(old) = self.items.iter_mut().find(|i| same(i)) {
+            *old = item;
+        } else {
+            self.items.push(item);
+        }
+    }
+    fn publish(&mut self, e: &Event, replaced: &[Value], out: &mut BTreeMap<String, Value>) {
+        let d = &mut self.doc;
+        if d["gate_main"].is_null()
+            && !self
+                .items
+                .iter()
+                .any(|i| Some(&i["main"]) == self.active.as_ref())
+        {
+            self.active = self.items.first().map(|i| i["main"].clone());
+        }
+        let (current, held): (Vec<_>, Vec<_>) = self
+            .items
+            .iter()
+            .cloned()
+            .partition(|i| Some(&i["main"]) == self.active.as_ref());
+        list(d, "gate_held", held);
+        list(d, "gate_replaced", replaced.to_vec());
+        remove(d, &["waits"]);
+        if let Some(first) = current.first() {
+            let platforms: Vec<_> = current
+                .iter()
+                .map(|i| pick(i, &["work", "platform", "id", "reason", "cause", "build"]))
+                .collect();
+            d["waits"] = json!({"on":"gate","since":first["since"],"result":"not-run","main":first["main"],"platforms":platforms});
+        } else if let Some(wait) = &self.wait {
+            d["waits"] = wait.clone();
+        }
+        d["folded"] = e.folded.clone();
+        out.insert(
+            format!("doc.state.pr.{}.{}", token(text(&d["repo"])), d["number"]),
+            d.clone(),
+        );
+    }
+}

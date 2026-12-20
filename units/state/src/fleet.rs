@@ -1,0 +1,421 @@
+//! v2 bus/hosts.rs and bus/power.rs, projected from heartbeats, service
+//! starts, turn records and drains. A heartbeat replaces that host's trees.
+use super::*;
+
+pub fn address(seat: &Value) -> String {
+    if let Some(s) = seat.as_str() {
+        return token(s);
+    }
+    let name = token(text(&seat["name"]));
+    let suffix = Task::read(seat).map(|t| t.key()).unwrap_or_default();
+    match text(&seat["kind"]) {
+        "worker" => format!("worker.{}.{suffix}", token(text(&seat["role"]))),
+        "control" => format!("control.{name}"),
+        "topic" => format!("topic.{name}.{suffix}"),
+        _ => String::new(),
+    }
+}
+
+#[derive(Default)]
+pub struct Fleet {
+    hosts: BTreeMap<String, Value>,
+    seats: BTreeMap<String, Value>,
+    units: BTreeMap<String, Value>,
+    trees: BTreeMap<(String, Task, String, bool), Value>,
+    bindings: BTreeMap<String, Value>,
+    waits: BTreeMap<String, Value>,
+}
+impl Fleet {
+    pub fn skip(&mut self, e: &Event, seq: u64, wire: Value) {
+        let v = self
+            .units
+            .entry(e.unit.into())
+            .or_insert_with(|| json!({"unit":e.unit}));
+        let mut aside = rows(&v["aside"]).to_vec();
+        aside.retain(|a| a["message"]["env"]["id"] != wire["env"]["id"]);
+        aside.push(json!({"message":wire,"place":Place::new(EVENTS,seq),"since":e.msg.place,"skip":e.b["request"]}));
+        v["aside"] = json!(aside);
+    }
+    pub fn trees(&self, t: &Task) -> Vec<Value> {
+        self.trees
+            .iter()
+            .filter(|((_, task, ..), _)| task == t)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+    pub fn fold(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) -> BTreeSet<Task> {
+        let b = e.b;
+        let mut tasks = BTreeSet::new();
+        match e.kind {
+            "evt.bridge.host" | "evt.bridge.drain" | "evt.bridge.seat" | "evt.bridge.turn" => {
+                let host = text(&b["host"]);
+                if !hgl_ai_kit::hub::is_host(host) {
+                    return tasks;
+                }
+                let h = self
+                    .hosts
+                    .entry(host.into())
+                    .or_insert_with(|| json!({"host":host}));
+                match e.kind {
+                    "evt.bridge.host" => {
+                        let mut old = BTreeMap::new();
+                        self.trees.retain(|k, v| {
+                            if k.0 != host {
+                                return true;
+                            }
+                            tasks.insert(k.1.clone());
+                            old.insert(k.clone(), v.clone());
+                            false
+                        });
+                        let mut trees = Vec::new();
+                        let mut inventory = Vec::new();
+                        for tree in rows(&b["trees"]) {
+                            inventory.push(pick(
+                                tree,
+                                &[
+                                    "key",
+                                    "kind",
+                                    "seat",
+                                    "task",
+                                    "review",
+                                    "repo",
+                                    "user",
+                                    "size_bytes",
+                                    "build_bytes",
+                                ],
+                            ));
+                            if let Some(t) = Task::read(&tree["task"]) {
+                                tasks.insert(t.clone());
+                                if let Some(s) = tree["seat"].as_str() {
+                                    let review = tree["review"] == true;
+                                    let key = (host.to_owned(), t, s.to_owned(), review);
+                                    let v=old.remove(&key).unwrap_or_else(||{
+                                        json!({"host":host,"seat":s,"review":review,"created_at":e.at})
+                                    });
+                                    self.trees.insert(key, v);
+                                }
+                            }
+                            if let Some(v) = host_tree(tree) {
+                                trees.push(v)
+                            }
+                        }
+                        let state = pick(h, &["units", "boot", "drain", "seats"]);
+                        *h = pick(
+                            b,
+                            &[
+                                "host",
+                                "memcap_gb",
+                                "min_free_gb",
+                                "free_measured",
+                                "work_root_free_gb",
+                                "main_node",
+                                "can_sleep",
+                                "portable",
+                                "bridge",
+                                "power",
+                                "accounts_capable",
+                                "seat_builds",
+                            ],
+                        );
+                        extend(h, state);
+                        // host.v1's trees arm requires a v2 seat or builder.
+                        // Keep the bridge's complete inventory too, without paths.
+                        h["tree_inventory"] = Value::Array(inventory);
+                        h["trees"] = json!(trees);
+                        h["updated_at"] = json!(e.stamp);
+                    }
+                    "evt.bridge.drain" => {
+                        h["drain"] = pick(b, &["hold", "boot", "outcome"]);
+                        if h["bridge"].is_object() {
+                            extend(&mut h["bridge"], pick(b, &["draining_since"]));
+                        }
+                        for s in rows(&b["seats"]) {
+                            if let Some(t) = Task::read(s) {
+                                tasks.insert(t);
+                            }
+                            if let Some(seat) = self.seats.get_mut(&address(s))
+                                && seat["host"] == host
+                                && b["outcome"] == "stopped"
+                            {
+                                seat["state"] = json!("stopped");
+                                emit(seat, e, out);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.seat(e, out);
+                        if e.kind == "evt.bridge.turn"
+                            && let Some(t) = e.task()
+                        {
+                            for n in rows(&b["trigger"]) {
+                                let Some(s) = n["to"].as_str() else { continue };
+                                let Some(seq) = n["seq"].as_u64() else {
+                                    continue;
+                                };
+                                if let Some(tree) =
+                                    self.trees
+                                        .get_mut(&(host.into(), t.clone(), s.into(), false))
+                                    && (tree.get("handoff").is_none()
+                                        || matches!(text(&n["kind"]), "assign" | "sendback"))
+                                    && tree["handoff"]["seq"].as_u64() < Some(seq)
+                                {
+                                    tree["handoff"] = json!({"seq":seq,"at":n["at"].as_str().unwrap_or(&e.stamp)});
+                                }
+                            }
+                        }
+                    }
+                }
+                let h = self.hosts.get_mut(host).unwrap();
+                h["folded"] = e.folded.clone();
+                out.insert(format!("doc.state.host.{}", token(host)), h.clone());
+            }
+            "evt.coordinator.decision" if b["state"] == "applied" && b["binding"].is_object() => {
+                let k = address(&b["binding"]["worker"]);
+                let binding = pick(&b["binding"], &["number", "host", "model", "account"]);
+                if self
+                    .bindings
+                    .get(&k)
+                    .is_none_or(|v| v["number"].as_u64() < binding["number"].as_u64())
+                {
+                    self.bindings.insert(k.clone(), binding.clone());
+                    if let Some(s) = self.seats.get_mut(&k)
+                        && s["binding"]["number"].as_u64() < binding["number"].as_u64()
+                    {
+                        s["binding"] = binding.clone();
+                        s["host"] = binding["host"].clone();
+                        extend(s, pick(&binding, &["model"]));
+                        emit(s, e, out);
+                    }
+                }
+            }
+            "evt.builder.not_run"
+            | "evt.tester.not_run"
+            | "evt.builder.built"
+            | "evt.tester.verdict" => self.result(e, out),
+            _ if e.kind.ends_with(".up") => {
+                let host = b["host"]
+                    .as_str()
+                    .or_else(|| e.msg.env.sender.split_once('.').map(|(_, host)| host));
+                if let Some(host) = host.filter(|h| hgl_ai_kit::hub::is_host(h)) {
+                    let h = self
+                        .hosts
+                        .entry(host.into())
+                        .or_insert_with(|| json!({"host":host}));
+                    if b.get("boot").is_some() && h["boot"] != b["boot"] {
+                        remove(h, &["units", "drain"]);
+                        h["boot"] = b["boot"].clone();
+                    }
+                    let mut units = rows(&h["units"]).to_vec();
+                    units.retain(|s| s["unit"] != e.unit);
+                    let mut unit = json!({"unit":e.unit,"version":b["running_version"]});
+                    extend(&mut unit, pick(b, &["boot"]));
+                    units.push(unit);
+                    h["units"] = json!(units);
+                    h["folded"] = e.folded.clone();
+                    out.insert(format!("doc.state.host.{}", token(host)), h.clone());
+                }
+                self.unit(e, out);
+            }
+            _ if e.kind.ends_with(".override") => self.unit(e, out),
+            _ => {}
+        }
+        tasks
+    }
+    fn seat(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
+        let b = e.b;
+        let parts = &b["seat"];
+        let key = address(parts);
+        let s = self
+            .seats
+            .entry(key.clone())
+            .or_insert_with(|| json!({"parts":parts}));
+        if b["state"] == "released" {
+            if let Some(p) = s["pending"].as_array_mut() {
+                p.retain(|v| v["host"] != b["host"] || v["number"] != b["binding"]["number"]);
+                emit(s, e, out);
+            }
+            return;
+        }
+        let mut binding = b["binding"].clone();
+        if binding.is_u64() {
+            binding = json!({"number":binding});
+            extend(&mut binding, pick(b, &["account", "model"]));
+        }
+        if binding.is_object() {
+            binding["host"] = b["host"].clone();
+            if self
+                .bindings
+                .get(&key)
+                .is_some_and(|v| v["number"].as_u64() > binding["number"].as_u64())
+            {
+                return;
+            }
+            if b["state"] == "bound"
+                || self
+                    .bindings
+                    .get(&key)
+                    .is_none_or(|old| old["number"].as_u64() < binding["number"].as_u64())
+            {
+                self.bindings.insert(key.clone(), binding);
+            }
+        }
+        if let Some(binding) = self.bindings.get(&key) {
+            if binding["host"] != b["host"] {
+                return;
+            }
+            s["binding"] = binding.clone();
+        }
+        if let Some(task) = Task::read(parts) {
+            s["task"] = task.value();
+        }
+        for k in [
+            "host", "role", "family", "model", "effort", "profile", "runtime", "activity", "state",
+            "pending",
+        ] {
+            if let Some(v) = b.get(k).filter(|v| !v.is_null()) {
+                s[k] = v.clone();
+            }
+        }
+        if e.kind == "evt.bridge.turn" {
+            if b["phase"] == "started" {
+                remove(s, &["held", "waits"]);
+                s["turn"] = pick(b, &["started_at", "task", "runbook"]);
+                s["state"] = json!("busy");
+            } else if s["turn"]["started_at"] == b["started_at"] {
+                remove(s, &["turn"]);
+                s["state"] = json!("idle");
+            }
+            for n in rows(&b["notes"]) {
+                if n["kind"] == "test" && n["ask"].is_string() && s["waits"]["ask"] == n["ask"] {
+                    self.waits.remove(&key);
+                    remove(s, &["waits"]);
+                }
+            }
+        } else {
+            remove(s, &["turn", "held", "waits"]);
+            extend(s, pick(b, &["turn", "held"]));
+            match text(&b["state"]) {
+                "held" => {
+                    s["waits"] = json!({"on":"hold","since":e.at,"detail":b["held"]["reason"]})
+                }
+                "waiting" => s["waits"] = json!({"on":"seat","since":e.at}),
+                "cleared" => {
+                    self.waits.remove(&key);
+                }
+                "bound" => remove(s, &["pending"]),
+                _ => {}
+            }
+        }
+        if let Some(wait) = self.waits.get(&key) {
+            s["waits"] = wait.clone();
+        }
+        emit(s, e, out);
+        if parts["kind"] == "topic" {
+            let control = format!("control.{}", token(text(&parts["name"])));
+            if let Some(c) = self.seats.get_mut(&control) {
+                let mut topics = rows(&c["topics"]).to_vec();
+                let task = pick(parts, &["repo", "issue"]);
+                if b["state"] == "cleared" {
+                    topics.retain(|x| x["task"] != task);
+                } else if !topics.iter().any(|x| x["task"] == task) {
+                    topics.push(json!({"task":task,"since":e.at}));
+                }
+                c["topics"] = json!(topics);
+                emit(c, e, out);
+            }
+        }
+    }
+    fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
+        let b = e.b;
+        let Some(ask) = e.about["ask"].as_str() else {
+            return;
+        };
+        let key = address(&b["notify"]);
+        if key.is_empty() {
+            return;
+        }
+        let test = e.unit == "tester";
+        if e.kind.ends_with("not_run") {
+            let mut wait = json!({"on":if test{"test"}else{"build"},"result":"not-run","since":e.stamp,"ask":ask,"reason":b["reason"]});
+            wait[if test { "run_id" } else { "build_id" }] = b["id"].clone();
+            wait[e.unit] = b["host"].clone();
+            if let Some(c) = b.get("not_run_cause") {
+                wait["cause"] = c.clone();
+            }
+            self.waits.insert(key.clone(), wait);
+        } else if self.waits.get(&key).is_some_and(|v| v["ask"] == ask) {
+            self.waits.remove(&key);
+        } else {
+            return;
+        }
+        if let Some(s) = self.seats.get_mut(&key) {
+            if let Some(w) = self.waits.get(&key) {
+                s["waits"] = w.clone()
+            } else {
+                remove(s, &["waits"])
+            }
+            emit(s, e, out);
+        }
+    }
+    fn unit(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
+        let v = self
+            .units
+            .entry(e.unit.into())
+            .or_insert_with(|| json!({"unit":e.unit}));
+        if e.kind.ends_with(".override") {
+            let mut records = rows(&v["overrides"]).to_vec();
+            let mut r = pick(e.b, &["request", "way", "outcome", "by", "reason", "item"]);
+            r["place"] = json!(e.msg.place);
+            r["time"] = json!(e.stamp);
+            records.push(r);
+            v["overrides"] = json!(records);
+            if e.b["outcome"] == "done" && e.b["way"] == "unskip" {
+                let mut aside = rows(&v["aside"]).to_vec();
+                aside.retain(|a| a["message"]["env"]["id"] != e.b["item"]["id"]);
+                list(v, "aside", aside);
+            }
+        }
+        v["folded"] = e.folded.clone();
+        out.insert(format!("doc.state.unit.{}", token(e.unit)), v.clone());
+    }
+}
+
+fn emit(v: &mut Value, e: &Event, out: &mut BTreeMap<String, Value>) {
+    v["folded"] = e.folded.clone();
+    // A decision alone lacks the runtime and family. Wait for the bridge
+    // to complete the record, including when replay starts mid-binding.
+    if schema::accepts("doc.state.seat.v2", v) {
+        out.insert(
+            format!("doc.state.seat.{}", address(&v["parts"])),
+            v.clone(),
+        );
+    }
+}
+
+fn host_tree(tree: &Value) -> Option<Value> {
+    let mut v = pick(
+        tree,
+        &[
+            "key",
+            "kind",
+            "seat",
+            "task",
+            "review",
+            "repo",
+            "size_bytes",
+            "build_bytes",
+        ],
+    );
+    if matches!(text(&tree["user"]["kind"]), "build" | "run") {
+        v["user"] = json!("builder");
+    }
+    if matches!(text(&tree["kind"]), "gate" | "debug" | "test" | "review") {
+        v["kind"] = json!("copy");
+        v["purpose"] = tree["kind"].clone();
+        v["key"] = json!(format!("{}-1", text(&tree["key"])));
+    }
+    if v["seat"].is_null() && v["user"].is_null() {
+        return None;
+    }
+    Some(v)
+}

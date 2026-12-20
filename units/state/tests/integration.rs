@@ -1,0 +1,97 @@
+#![cfg(feature = "integration")]
+//! Real executable and JetStream. The other publishers play contract examples.
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Ctx, Draft, Handled, Hub, Unit, UtcClock,
+    testing::{
+        hub_process::OwnedDir,
+        layout::{LaidOut, Layout},
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command},
+    sync::Arc,
+};
+
+struct Daemon(Child);
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
+    let root = Path::new("../../contracts");
+    let layout = Layout::read(root).unwrap();
+    let live = LaidOut::start(&layout, &["state", "forge"]).await;
+    let dir = OwnedDir::new("state").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("state").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[state.hub]\nurl = {:?}\ncredential = {:?}\n",
+            live.url(),
+            credential
+        ),
+    )
+    .unwrap();
+    let command = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_hgl-ai-state"));
+        c.env("HGL_AI_HOST_FILE", &settings);
+        c
+    };
+    let state = live.connect("state", Arc::new(UtcClock)).await.unwrap();
+    let forge = live.connect("forge", Arc::new(UtcClock)).await.unwrap();
+    let key = "doc.state.task.hgl-ai.2385";
+    let mut writes = state.doc_watch(key).await.unwrap();
+    let publish = |name: &str| {
+        let file = root.join(format!("forge/evt.forge.issue.v1.examples/ok/{name}.json"));
+        let v: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        Draft::new("evt.forge.issue", v["body"].clone())
+            .about(serde_json::from_value(v["env"]["about"].clone()).unwrap())
+            .id(v["env"]["id"].as_str().unwrap())
+    };
+    let ctx = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(live.connect("state", Arc::new(UtcClock)).await.unwrap()),
+    };
+    let sent = forge.publish(publish("labelled")).await.unwrap();
+    // Stop after the durable writes but before acknowledgement. The real
+    // program takes the same delivery from JetStream at startup.
+    let message = state.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(
+        hgl_ai_state::Projector::default()
+            .handle(&ctx, &message)
+            .await,
+        Handled::Done
+    );
+    let first = writes.next().await.unwrap().unwrap();
+    assert_eq!(first.value["folded"]["place"], sent.place.seq);
+    assert_eq!(first.value["queue"]["priority"], false);
+    let store = live.admin().get_key_value("doc_state").await.unwrap();
+    store.delete("task.hgl-ai.2385").await.unwrap();
+    assert!(state.doc_get(key).await.unwrap().is_none());
+    let _daemon = Daemon(command().arg("serve").spawn().unwrap());
+    // Startup restores the deleted row before the next
+    // issue event. Its original position and since time must survive.
+    let restored = writes.next().await.unwrap().unwrap();
+    assert_eq!(restored.value, first.value);
+    forge.publish(publish("unlabelled")).await.unwrap();
+    let second = writes.next().await.unwrap().unwrap();
+    assert!(second.value.get("queue").is_none());
+    let run = |args: &[&str]| {
+        let o = command().args(args).arg("--json").output().unwrap();
+        assert!(o.status.success(), "{:?}", o);
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    assert_eq!(run(&["state", "get", key])["value"], second.value);
+    assert_eq!(run(&["status"])["tasks"], json!([second.value]));
+    assert_eq!(run(&["status", "hgl-ai#2385"]).as_array().unwrap().len(), 2);
+}
