@@ -1244,6 +1244,28 @@ exit 1"#,
 }
 
 #[test]
+fn cap_denying_a_start_keeps_positive_usage_from_the_result_alone() {
+    for (key, count) in [
+        ("input_tokens", 8),
+        ("output_tokens", 3),
+        ("input_tokens", 0),
+    ] {
+        let f = Fixture::new();
+        let result = json!({"line":"result","result_ok":false,(key):count,
+            "ended":{"kind":"spawn-failed","why":"waiting failed"}});
+        f.adaptor(&format!("echo '{result}'\nexit 1"));
+        fs::write(f.root.join("cap-reply"), cap_without_start(1, false)).unwrap();
+        let r = f.turn(&assign());
+        assert_eq!(r["failure"]["ending"]["kind"], "crashed");
+        assert!(r.get("run").is_none());
+        assert_eq!(
+            find(&r, "evt.roles.run").map(|event| &event["body"][key]),
+            (count > 0).then_some(&result[key])
+        );
+    }
+}
+
+#[test]
 fn cap_confirming_no_start_excludes_the_writer() {
     let f = Fixture::new();
     fs::write(f.root.join("not-started"), "").unwrap();

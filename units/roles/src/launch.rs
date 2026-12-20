@@ -209,6 +209,8 @@ impl Run {
         }
         for key in ["input_tokens", "output_tokens"] {
             if let Some(n) = line[key].as_u64() {
+                // A failed start result can be the only evidence of provider usage.
+                self.launched |= n > 0;
                 self.usage[key] = json!(n);
             }
         }
