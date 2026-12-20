@@ -149,7 +149,7 @@ pub(super) async fn recover(
 impl SeatRt {
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
         let run = self.running.take().context("no running turn")?;
-        let mut doc = self.doc.lock().await;
+        let mut doc = bus.record(&self.doc).await?;
         ensure!(doc.value["turn"]["id"] == run.id, "lost turn");
         let next = doc.value.clone();
         decide(
@@ -161,7 +161,11 @@ impl SeatRt {
         .await?;
         self.activity.turn_ended(bus.hub.clock().now());
         run.delivery.ack().await?;
-        Ok(())
+        if doc.value.get("events").is_none() {
+            return Ok(());
+        }
+        drop(doc);
+        self.resume_sends(bus).await
     }
 }
 
