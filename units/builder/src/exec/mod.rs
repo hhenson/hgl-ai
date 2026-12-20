@@ -1108,6 +1108,15 @@ pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostErro
 fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
     let Some(job) = &ws.job else { return Ok(()) };
     if ws.slot {
+        // A tree-owned checkout has per-build scratch and keeps its warm
+        // target directory. The C++ archive store was committed separately.
+        if ws.clone.is_none()
+            && ws.tmp.starts_with(&format!("{job}/tmp/"))
+            && ws.build == format!("{job}/build")
+        {
+            h.remove(&format!("{}/ccache", ws.build))?;
+            return h.remove(&ws.tmp);
+        }
         h.remove(&ws.build)?;
         return h.remove(&ws.tmp);
     }

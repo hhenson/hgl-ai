@@ -28,6 +28,25 @@ impl Command for Build {
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
+    fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        use hgl_ai_kit::Check;
+        match ctx
+            .host_file()
+            .and_then(|p| Ok(settings::load_from::<Settings>(&p, "builder")?))
+        {
+            Ok(cfg)
+                if cfg.root.is_dir()
+                    && (cfg.remote.is_some() || cfg.tree.is_file() && cfg.checks.is_file()) =>
+            {
+                vec![Check::ok("builder", cfg.host)]
+            }
+            _ => vec![Check::fail(
+                "builder",
+                "missing builder settings or programs",
+                "check builder root, tree and checks",
+            )],
+        }
+    }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
         let mut args = ctx.args.as_slice();
         if matches!(args.first().map(String::as_str), Some("builder" | "build")) {
@@ -40,15 +59,32 @@ impl Command for Build {
             let r = crate::Recipe::parse(&std::fs::read_to_string(&args[0])?)?;
             return display(serde_json::to_value(r)?);
         }
+        if cmd == "health" {
+            let checks = self.checks(ctx);
+            let value = hgl_ai_kit::way::health(self.unit(), self.version(), &checks);
+            if hgl_ai_kit::way::any_fail(&checks) {
+                return Err(hgl_ai_kit::command::WithValue::new(
+                    anyhow::anyhow!("a check failed"),
+                    value,
+                )
+                .into());
+            }
+            return display(value);
+        }
         let path = ctx.host_file()?;
         let config: HubSettings = settings::load_from(&path, "hub")?;
         tokio::runtime::Runtime::new()?.block_on(async {
+            if matches!(cmd.as_str(), "drain" | "resume" | "handover" | "retire") {
+                ensure!(args.is_empty(), "unexpected arguments");
+                let cfg: Settings = settings::load_from(&path, "builder")?;
+                return control_client(&cfg.root, cmd).await;
+            }
             let hub = Arc::new(
                 NatsHub::connect(&config.url, &config.credential_path()?, Arc::new(UtcClock))
                     .await?,
             );
             match cmd.as_str() {
-                "serve" | "drain" | "retire" | "resume" | "handover" | "shell" | "recipe" => {
+                "serve" | "shell" => {
                     let cfg: Settings = settings::load_from(&path, "builder")?;
                     administer(hub, cfg, cmd, args).await
                 }
@@ -70,50 +106,38 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
             .await?
             .context("unknown build")?;
         ensure!(d.value["host"] == cfg.host, "run shell on the build host");
-        let lane = Lane::new(cfg).await?;
+        let lane = Lane::for_shell(cfg).await?;
         ensure!(
             !matches!(d.value["status"].as_str(), Some("running" | "queued")),
             "build in progress"
         );
+        // The shell owns its own tree user. A restart can free a
+        // crashed shell without releasing a still-live one.
+        let user = new_build_id();
+        let marker = lane.shell_marker(&user)?;
+        let _held = crate::lock::FileLock::lock(&marker)?;
+        let mut record = d.value;
+        record["id"] = user.clone().into();
         let result = (|| -> Result<_> {
-            let (ws, _) = lane.take(&d.value)?;
+            let (ws, _) = lane.take(&record)?;
             Ok(lane.exec.shell(&ws, &crate::driver::build_env(id, &ws))?)
         })();
-        lane.free_owned(id)?;
+        lane.free_owned(&user)?;
+        std::fs::remove_file(marker)?;
         let status = result?;
         ensure!(status == 0, "shell exited {status}");
         return display(Value::Null);
     }
-    if cmd == "recipe" {
-        ensure!(
-            args.len() == 2 && args[0] == "activate",
-            "recipe activate UNIT"
-        );
-        Lane::new(cfg).await?.refresh_recipe(&args[1])?;
-        return display(json!({"unit":args[1]}));
-    }
-    ensure!(args.is_empty(), "unexpected arguments");
+    ensure!(cmd == "serve" && args.is_empty(), "unexpected arguments");
     let key = format!("doc.builder.control.{}", cfg.host);
-    if cmd != "serve" {
-        let mode = match cmd {
-            "resume" => "active",
-            "drain" => "draining",
-            "retire" => "retired",
-            "handover" => "handover",
-            _ => bail!("unknown command"),
-        };
-        let value = json!({"state":mode});
-        match h.doc_get(&key).await? {
-            Some(d) => h.doc_update(&key, value.clone(), d.revision).await?,
-            None => h.doc_create(&key, value.clone()).await?,
-        };
-        return display(value);
-    }
     let contracts =
         Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
-    let lane = Lane::new(cfg).await?;
-    let _lock = crate::lock::FileLock::try_lock(&lane.cfg.root.join("builder.lock"))?
+    std::fs::create_dir_all(&cfg.root)?;
+    let _lock = crate::lock::FileLock::try_lock(&cfg.root.join("builder.lock"))?
         .context("already serving")?;
+    let listener = control_listener(&cfg.root)?;
+    let host = cfg.host.clone();
+    let lane = Lane::new(cfg).await?;
     // Only the successor holding the service lock consumes a handover.
     if let Some(d) = h.doc_get(&key).await?
         && d.value["state"] == "handover"
@@ -124,27 +148,135 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     let worker = Worker::new(lane);
     let mut ownership = worker.start(h.clone()).await?;
     let running = Builder::service(h.clone())
+        .boot(h.clock().now(), Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
-    let mut control = h.doc_watch(&key).await?;
-    use futures::StreamExt;
-    loop {
-        tokio::select! {
-            result=&mut ownership=>{result??;break}
-            signal=tokio::signal::ctrl_c()=>{signal?;break}
-            update=control.next()=>{
-                let d=update.context("control stream ended")??;
-                if d.value["state"]=="handover"||d.value["state"]=="retired"{break}
+    let served: Result<()> = async {
+        use futures::StreamExt;
+        let mut control = h.doc_watch(&key).await?;
+        loop {
+            tokio::select! {
+                result = &mut ownership => { result??; break }
+                signal = tokio::signal::ctrl_c() => { signal?; break }
+                peer = listener.accept() => {
+                    let (peer, _) = peer?;
+                    if let Err(e) = serve_control(h.as_ref(), &key, peer).await {
+                        tracing::warn!(%e, "builder control refused");
+                    }
+                }
+                update = control.next() => {
+                    let d = update.context("control stream ended")??;
+                    if d.value["state"] == "handover" || d.value["state"] == "retired" {
+                        break
+                    }
+                }
             }
         }
+        Ok(())
     }
-    running.stop().await?;
+    .await;
+    let stopped = running.stop().await;
     worker.quiesce();
     worker.drained().await;
     ownership.abort();
+    worker.shutdown_remote().await;
+    served?;
+    stopped?;
     display(json!({"stopped":true}))
 }
+// No operator writes a builder document. Local controls use the
+// service's private socket and the service performs the revision check.
+fn control_listener(root: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("control");
+    std::fs::create_dir_all(&dir)?;
+    ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "invalid control directory"
+    );
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.join("socket");
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(tokio::net::UnixListener::bind(path)?)
+}
+const MODES: [(&str, &str); 4] = [
+    ("drain", "draining"),
+    ("resume", "active"),
+    ("retire", "retired"),
+    ("handover", "handover"),
+];
+async fn control_client(root: &std::path::Path, cmd: &str) -> Result<Done> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let index = MODES
+        .iter()
+        .position(|(c, _)| *c == cmd)
+        .context("unknown control")?;
+    let mut peer = tokio::net::UnixStream::connect(root.join("control/socket")).await?;
+    peer.write_u8(index as u8).await?;
+    ensure!(peer.read_u8().await? == 1, "control refused");
+    display(json!({"state":MODES[index].1}))
+}
+async fn serve_control(h: &dyn Hub, key: &str, mut peer: tokio::net::UnixStream) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let index = tokio::time::timeout(std::time::Duration::from_secs(10), peer.read_u8()).await??;
+    let (_, mode) = MODES.get(index as usize).context("unknown control")?;
+    let value = json!({"state":mode});
+    match h.doc_get(key).await? {
+        Some(d) => h.doc_update(key, value, d.revision).await?,
+        None => h.doc_create(key, value).await?,
+    };
+    peer.write_u8(1).await?;
+    Ok(())
+}
+fn override_body(args: &[String]) -> Result<Value> {
+    let [way, id, rest @ ..] = args else {
+        bail!("override WAY ITEM --reason REASON")
+    };
+    let mut b = json!({"way":way,"item":{"id":id}});
+    if way == "tree-remove" {
+        b["item"]["host"] = id.split_once('=').context("expected place key")?.0.into();
+    }
+    let mut tail = rest;
+    if way == "without"
+        && let [value, rest @ ..] = tail
+        && !value.starts_with("--")
+    {
+        b["value"] = value.clone().into();
+        tail = rest;
+    }
+    while let [flag, value, rest @ ..] = tail {
+        match flag.as_str() {
+            "--reason" => b["reason"] = value.clone().into(),
+            "--value" => b["value"] = value.clone().into(),
+            _ => bail!("unexpected option {flag}"),
+        }
+        tail = rest;
+    }
+    ensure!(
+        tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
+        "override requires --reason"
+    );
+    Ok(b)
+}
 async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
+    let (cmd, request) = if cmd == "recipe" {
+        let [activate, unit] = args else {
+            bail!("recipe activate UNIT")
+        };
+        ensure!(activate == "activate", "recipe activate UNIT");
+        (
+            "override",
+            Some(
+                json!({"way":"recipe","item":{"id":unit},"reason":"operator requested activation of the landed recipe"}),
+            ),
+        )
+    } else if cmd == "override" && !args.is_empty() {
+        ("override", Some(override_body(args)?))
+    } else {
+        (cmd, request)
+    };
     match cmd {
         "list" | "speed" => {
             let mut rows = records(h).await?;
@@ -156,7 +288,10 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             }
             let mut groups: BTreeMap<String, Vec<Summary>> = BTreeMap::new();
             for r in rows.iter().filter(|r| {
-                r["status"] == "pass" && r["reused"].is_null() && r["replaced"].is_null()
+                r["status"] == "pass"
+                    && r["reused"].is_null()
+                    && r["replaced"].is_null()
+                    && r["without"].is_null()
             }) {
                 let key = format!(
                     "{}/{}/{}-{}",
@@ -183,11 +318,20 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                     .value,
             )
         }
-        "run" | "again" | "log" | "artifact" => {
+        "run" | "again" | "log" | "artifact" | "override" => {
             let mut b = request.unwrap_or_else(|| json!({}));
             ensure!(b.is_object(), "expected a request object");
-            let mut args = args.iter();
-            if cmd != "run" && !args.as_slice().is_empty() {
+            let mut args = if cmd == "override" {
+                [].iter()
+            } else {
+                args.iter()
+            };
+            if !matches!(cmd, "run" | "override")
+                && args
+                    .as_slice()
+                    .first()
+                    .is_some_and(|s| !s.starts_with("--"))
+            {
                 b["id"] = args.next().unwrap().clone().into();
             }
             while let Some(opt) = args.next() {
@@ -212,8 +356,14 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             if cmd == "run" && b["id"].is_null() {
                 b["id"] = new_build_id().into();
             }
-            check_build_id(b["id"].as_str().context("build id")?)?;
-            let version = if matches!(cmd, "run" | "again") { 2 } else { 1 };
+            if cmd != "override" {
+                check_build_id(b["id"].as_str().context("build id")?)?;
+            }
+            let version = if matches!(cmd, "run" | "again" | "override") {
+                2
+            } else {
+                1
+            };
             let draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
             let reply = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
@@ -267,5 +417,27 @@ fn summarize(runs: &[&Summary]) -> Stats {
             .filter(|h| hgl_ai_kit::hub::is_seat(h))
             .cloned()
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn operator_ways_use_the_request_shape() {
+        let parse =
+            |args: &[&str]| override_body(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let b = parse(&["tree-remove", "host-a=demo=7", "--reason", "done"]).unwrap();
+        assert_eq!(b["item"], json!({"id":"host-a=demo=7","host":"host-a"}));
+        let b = parse(&[
+            "without",
+            "20261218-160000-7a6b5c",
+            "lint",
+            "--reason",
+            "broken lint",
+        ])
+        .unwrap();
+        assert_eq!(b["value"], "lint");
+        assert!(parse(&["fresh", "20261218-160000-7a6b5c"]).is_err());
     }
 }

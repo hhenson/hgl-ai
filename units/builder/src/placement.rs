@@ -16,6 +16,8 @@ pub struct ChangeSlot {
 pub struct BuilderRecord {
     pub label: String,
     pub platform: Platform,
+    #[serde(default)]
+    pub arch: Option<String>,
     pub executor: String,
     #[serde(default)]
     pub toolchains: std::collections::BTreeMap<String, String>,

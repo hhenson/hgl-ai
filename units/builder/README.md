@@ -28,12 +28,23 @@ compiler fingerprint), `tree` and `checks`. The last two are executable
 paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
 
-A builder with sccache on PATH or configured by `sccache` uses its shared
-Rust compiler cache. Run its server as the builder outside the step
-sandbox. Cold and measurement builds bypass the wrapper.
+Set `remote.tree` and `remote.checks` to executable paths on the SSH host.
+The proxy stores packed artifacts and stages requested inputs on that host.
+For local step admission set `resources.concurrency`. An optional
+`resources.step_pool_gib` caps the pool after the host reserve.
+
+Set `sccache` to the local wrapper executable and run a server outside
+the step sandbox per compiler and platform. Set its `SCCACHE_DIR` to
+`<root>/sccache/<namespace>` and `SCCACHE_SERVER_UDS` to `socket` there.
+The namespace is the hex SHA-256 of the platform, toolchain fingerprint
+and trimmed Git listing of the root and unit Rust pins, separated by NUL.
+Cold and measurement builds and lanes without a listening server bypass
+the wrapper.
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `shell ID` and `recipe FILE`. Service controls
+`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT`
+and `override WAY ITEM [STEP] --reason REASON`. Run service controls
+beside the daemon through its private local socket. Those controls
 are `drain`, `retire`, `resume` and `handover` in the builder group.
 A run returns the build id. There is no foreground build or wait command.
 
@@ -43,7 +54,8 @@ Cargo test programs are in `pack/tests/<name>`. Where targets share a
 name, the integration test takes that path first, then the library, then
 the binary. Other programs take a target kind suffix such as `.bin`.
 A tracked `tests/<name>/` directory that would overwrite the program
-travels intact under `pack/test-sources/<name>/`.
+travels intact under `pack/test-sources/<name>/`. Additional outputs for
+the same target kind go under `pack/variants/<index>/`.
 
 ## Proof
 

@@ -12,7 +12,8 @@ use std::{fs, path::Path};
 
 pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
-    let lane = Lane::new(cfg).await.unwrap();
+    // A drained contract worker needs no child launcher or Linux cap probe.
+    let lane = Lane::for_shell(cfg).await.unwrap();
     // Exercise admission and replay on a drained worker. No process may
     // run in this tier. The integration test serves a running worker.
     hub.doc_create("doc.builder.control.host-a", json!({"state":"draining"}))

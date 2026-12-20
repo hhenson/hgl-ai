@@ -55,12 +55,30 @@ pub struct Remote {
     pub dialect: String,
     pub ssh: PathBuf,
     #[serde(default)]
+    pub tree: Option<String>,
+    #[serde(default)]
+    pub checks: Option<String>,
+    #[serde(default)]
     pub lan: crate::config::lan::Lan,
+}
+struct Connection {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Lane {
+    fn drop(&mut self) {
+        if let Some(conn) = self.connection.get_mut().unwrap().take() {
+            conn.stop.send_replace(true);
+        }
+    }
 }
 pub struct Lane {
     pub cfg: Settings,
     pub exec: Arc<dyn Executor>,
+    pub(crate) ssh: Option<Arc<Ssh>>,
+    connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
+    workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
     admission: Option<Arc<driver::admission::Host>>,
 }
 
@@ -80,7 +98,20 @@ pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
 
+pub(crate) fn task_issue(r: &Value) -> Option<u64> {
+    let from_request = r["asked"]["request"]["env"]["about"]["issue"].as_u64();
+    if r["purpose"] == "gate" {
+        from_request.or_else(|| r["issue"].as_u64())
+    } else {
+        r["issue"].as_u64()
+    }
+    .filter(|&n| n > 0)
+}
+
 pub struct Prepared {
+    pub checked_base: String,
+    pub work_key: String,
+    pub ready_key: Option<String>,
     pub ws: Workspace,
     pub meta: Meta,
     pub recipe: Recipe,
@@ -95,6 +126,14 @@ pub struct Prepared {
 
 impl Lane {
     pub async fn new(cfg: Settings) -> Result<Self> {
+        Self::open(cfg, false).await
+    }
+    pub async fn for_shell(cfg: Settings) -> Result<Self> {
+        Self::open(cfg, true).await
+    }
+    async fn open(cfg: Settings, shell: bool) -> Result<Self> {
+        let mut ssh = None;
+        let mut connection = None;
         ensure!(
             cfg.root.is_absolute() && !cfg.toolchain.is_empty(),
             "builder needs an absolute root and a toolchain fingerprint"
@@ -112,7 +151,16 @@ impl Lane {
                 remote.platform != Platform::Macos,
                 "a macOS builder must run locally"
             );
-            let conn = Conn::new(
+            ensure!(
+                crate::recipe::arch_ok(&remote.arch),
+                "invalid remote architecture"
+            );
+            ensure!(
+                remote.tree.is_some() && remote.checks.is_some(),
+                "remote tree and checks paths are required"
+            );
+            let connect = if shell { Conn::borrowed } else { Conn::new };
+            let conn = connect(
                 &cfg.host,
                 &remote.alias,
                 remote.ssh.clone(),
@@ -125,29 +173,43 @@ impl Lane {
                 remote.ssh.clone(),
             ));
             conn.route_via(router.clone());
-            router.connect(&conn).await.map_err(anyhow::Error::msg)?;
             arch = remote.arch.clone();
-            Arc::new(
-                Ssh::new(
-                    remote.platform,
-                    dialect,
-                    &remote.root,
-                    cfg.sdk.clone(),
+            let lane = Ssh::new(
+                remote.platform,
+                dialect,
+                &remote.root,
+                cfg.sdk.clone(),
+                conn.clone(),
+            );
+            let lane = if shell {
+                router.connect(&conn).await.map_err(anyhow::Error::msg)?;
+                Arc::new(lane)
+            } else {
+                let lane = Arc::new(lane.recorded());
+                let (stop, rx) = tokio::sync::watch::channel(false);
+                let task = tokio::spawn(crate::exec::ssh::supervise(
                     conn,
-                )
-                .recorded(),
-            )
+                    std::time::Duration::from_secs(30),
+                    lane.kick(),
+                    rx,
+                ));
+                connection = Some(Connection { stop, task });
+                lane
+            };
+            ssh = Some(lane.clone());
+            lane
         } else {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
                 .rust_default(cfg.rust_default.clone())
-                .recorded()?;
+                .require_seatbelt(cfg!(target_os = "macos"));
+            let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
                 admission = Some(driver::admission::Host::native(
-                    false,
+                    cfg!(target_os = "macos"),
                     #[cfg(target_os = "macos")]
                     crate::exec::record::Records::new(cfg.root.join("records")),
-                    64,
+                    cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
                     &cfg.resources,
                     &cfg.root.join("ledger"),
                     &cfg.root.join("logs"),
@@ -156,11 +218,68 @@ impl Lane {
             Arc::new(local)
         };
         Ok(Self {
+            workspaces: Default::default(),
+            ssh,
+            connection: std::sync::Mutex::new(connection),
             cfg,
             exec,
             arch,
             admission,
         })
+    }
+    pub async fn disconnect(&self) {
+        let conn = self.connection.lock().unwrap().take();
+        if let Some(conn) = conn {
+            conn.stop.send_replace(true);
+            let _ = conn.task.await;
+        }
+    }
+    pub fn shell_marker(&self, user: &str) -> Result<PathBuf> {
+        crate::build::check_build_id(user)?;
+        Ok(self.cfg.root.join("shell-users").join(user))
+    }
+    pub fn reclaim_shells(&self) -> Result<()> {
+        let dir = self.cfg.root.join("shell-users");
+        if !dir.exists() {
+            return Ok(());
+        }
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let user = item
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("bad shell user"))?;
+            let path = self.shell_marker(&user)?;
+            if let Some(_held) = crate::lock::FileLock::try_lock_existing(&path)? {
+                self.free_owned(&user)?;
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+    fn checkout_dir(&self, result: &Value) -> Result<String> {
+        let reported = field(result, "dir")?;
+        if let Some(remote) = &self.cfg.remote {
+            let dir = reported.replace('\\', "/");
+            ensure!(
+                !dir.split('/').any(|p| p == ".."),
+                "invalid remote directory"
+            );
+            if dir.starts_with('/') || dir.as_bytes().get(1) == Some(&b':') {
+                return Ok(dir);
+            }
+            return Ok(format!("{}/{}", remote.root.trim_end_matches('/'), dir));
+        }
+        let path = Path::new(reported);
+        ensure!(path.is_absolute() || clean(path), "invalid tree directory");
+        Ok(self
+            .cfg
+            .root
+            .join(path)
+            .canonicalize()?
+            .to_str()
+            .context("invalid tree path")?
+            .into())
     }
     pub fn platform(&self) -> String {
         format!(
@@ -178,7 +297,7 @@ impl Lane {
         if exit != Some(0) && cmd == "remove" {
             bail!("{}", field(&result, "error")?);
         }
-        ensure!(exit == Some(0), "tree {cmd}: {}", result["code"]);
+        ensure!(exit == Some(0), "tree {cmd}: {}", field(&result, "error")?);
         Ok(result)
     }
     // At task end another service can have removed the place already.
@@ -195,6 +314,25 @@ impl Lane {
         args: &[&str],
         input: Option<Value>,
     ) -> Result<(Option<i32>, Value)> {
+        if let Some(ssh) = &self.ssh {
+            let remote = self
+                .cfg
+                .remote
+                .as_ref()
+                .context("remote configuration missing")?;
+            let out = ssh
+                .tree_command(
+                    remote.tree.as_deref().context("missing tree path")?,
+                    cmd,
+                    args,
+                    input.as_ref(),
+                )
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            return Ok((
+                out.code,
+                serde_json::from_str(&out.stdout).context("unreadable remote tree reply")?,
+            ));
+        }
         let mut c = Command::new(&self.cfg.tree);
         c.arg(cmd).args(args).arg("--json");
         let request = input
@@ -219,6 +357,8 @@ impl Lane {
         Ok(out.stdout.trim_end().into())
     }
     pub fn free(&self, key: &str, id: &str) -> Result<()> {
+        let workspace = self.workspaces.lock().unwrap().remove(id);
+        let cleanup = workspace.map(|ws| self.exec.cleanup(&ws)).transpose();
         let (exit, result) = self.tree_command(
             "free",
             &[],
@@ -236,6 +376,7 @@ impl Lane {
             result["key"] == key && result["freed"].is_boolean(),
             "invalid tree free result"
         );
+        cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
         Ok(())
     }
 
@@ -269,7 +410,7 @@ impl Lane {
                 Some(json!({"user":user,"kind":"main","repo":repo})),
             )?
         } else {
-            let issue = record["issue"].as_u64().context("no task")?;
+            let issue = task_issue(record).context("no task")?;
             expected.push_str(&format!("={issue}"));
             let task = json!({"repo":repo,"issue":issue});
             if let Some(key) = request::asked_body(&record["asked"])["tree"].as_str() {
@@ -283,22 +424,34 @@ impl Lane {
                     &[],
                     Some(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
                 )?
+            } else if record["purpose"] == "custom"
+                && record["asked"]["request"]["env"]["about"]["head"]
+                    .as_str()
+                    .is_some_and(|p| p != head)
+            {
+                expected.push_str("=test");
+                self.tree(
+                    "copy",
+                    &[],
+                    Some(json!({"task":task,"user":user,"purpose":"test","at":head})),
+                )?
             } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
                 base_sha = Some(base.to_owned());
                 let merge = json!({"head":head,"base":base});
                 let trees = self.tree("list", &[], None)?;
-                if trees
+                let worked = trees
                     .as_array()
                     .context("invalid tree list")?
                     .iter()
                     .any(|t| {
-                        t["key"] == expected
-                            || t["host"] == self.cfg.host
+                        let same_place = t["key"] == expected
+                            || (t["host"] == self.cfg.host
                                 && t["task"] == task
-                                && t["kind"] == "task"
-                    })
-                {
+                                && t["kind"] == "task");
+                        same_place && (record["gate_place"] != true || !t["user"].is_null())
+                    });
+                if worked {
                     expected.push_str("=gate");
                     self.tree(
                         "copy",
@@ -317,16 +470,17 @@ impl Lane {
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
-        let reported = Path::new(field(&result, "dir")?);
-        ensure!(
-            reported.is_absolute() || clean(reported),
-            "invalid tree directory"
-        );
-        let absolute = self.cfg.root.join(reported);
-        let dir = absolute.to_str().context("invalid tree path")?;
+        let dir = self.checkout_dir(&result)?;
         let src = format!("{dir}/src");
+        self.git(
+            &src,
+            &[
+                "fetch",
+                "origin",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        )?;
         if main {
-            self.git(&src, &["fetch", "origin", "main"])?;
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
             self.git(&src, &["checkout", "--detach", head])?;
         }
@@ -335,84 +489,83 @@ impl Lane {
         {
             self.git(&src, &["merge-base", "--is-ancestor", parent, head])?;
         }
-        let cold =
-            request::asked_body(&record["asked"])["cold"] == true || record["replaces"].is_string();
+        let cold = request::asked_body(&record["asked"])["cold"] == true
+            || request::asked_body(&record["asked"])["measurement"] == true
+            || record["replaces"].is_string();
         let build = if cold {
             format!("{dir}/build/{id}")
         } else {
             format!("{dir}/build")
         };
         let tmp = format!("{dir}/tmp/{id}");
-        if self.cfg.remote.is_none() {
+        if let Some(ssh) = &self.ssh {
+            ssh.prepare_tree(&build, &tmp)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        } else {
             fs::create_dir_all(&tmp)?;
             fs::create_dir_all(&build)?;
         }
-        Ok((
-            Workspace {
-                src,
-                build,
-                tmp,
-                job: Some(dir.to_owned()),
-                clone: None,
-                slot: true,
-                base_sha,
-            },
-            expected,
-        ))
+        let ws = Workspace {
+            src,
+            build,
+            tmp,
+            job: Some(dir.to_owned()),
+            clone: None,
+            slot: true,
+            base_sha,
+        };
+        self.workspaces
+            .lock()
+            .unwrap()
+            .insert(id.into(), ws.clone());
+        Ok((ws, expected))
     }
 
-    // Contract names need not contain their directory (note.build and
-    // build-log are examples). Resolve names and transitive schema imports
-    // in this checkout, including each owner's examples and hub grants.
-    fn contract_inputs(
-        &self,
-        src: &str,
-        manifest: &toml::Value,
-        inputs: &mut BTreeMap<String, String>,
-    ) -> Result<()> {
-        let files = self.git(
+    pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
+        let version = self.git(
             src,
-            &["ls-tree", "-r", "--name-only", "HEAD", "--", "contracts"],
+            &[
+                "log",
+                "--first-parent",
+                "-m",
+                "-1",
+                "--format=%H",
+                "HEAD",
+                "--",
+                dir,
+            ],
         )?;
-        let mut schemas = BTreeMap::new();
-        for path in files.lines().filter(|s| s.ends_with(".schema.json")) {
-            let Some((dir, file)) = path.rsplit_once('/') else {
-                continue;
-            };
-            ensure!(
-                schemas.insert(file, dir).is_none(),
-                "ambiguous schema {file}"
-            );
+        crate::check_head(&version)?;
+        Ok(version)
+    }
+
+    // A Ready result can pre-empt a gate checkout only when the merge
+    // would keep the exact tree that passed, against this exact base.
+    pub(crate) fn ready_key(&self, b: &Value, base: &str) -> Option<String> {
+        if b["unit"] == "release"
+            || b["cold"] == true
+            || b["measurement"] == true
+            || !b["steps"].is_null()
+        {
+            return None;
         }
-        let mut pending: Vec<_> = ["provides", "consumes"]
-            .iter()
-            .filter_map(|k| manifest.get(*k)?.as_array())
-            .flatten()
-            .filter_map(toml::Value::as_str)
-            .map(|name| format!("{name}.schema.json"))
-            .collect();
-        let mut paths = std::collections::BTreeSet::from(["contracts/common".to_owned()]);
-        let mut visited = std::collections::BTreeSet::new();
-        let reference =
-            regex::Regex::new(r##""\$ref"\s*:\s*"(?:[^"#]*/)?([^"/#]+\.schema\.json)"##)?;
-        while let Some(file) = pending.pop() {
-            if !visited.insert(file.clone()) {
-                continue;
-            }
-            let dir = schemas
-                .get(file.as_str())
-                .with_context(|| format!("unknown contract {file}"))?;
-            paths.insert(dir.to_string());
-            let schema = self.git(src, &["show", &format!("HEAD:{dir}/{file}")])?;
-            pending.extend(reference.captures_iter(&schema).map(|c| c[1].to_owned()));
-        }
-        for path in paths {
-            inputs.insert(
-                path.clone(),
-                self.git(src, &["ls-tree", "HEAD", "--", &path])?,
-            );
-        }
-        Ok(())
+        let input = json!([
+            b["repo"],
+            b["unit"],
+            b["head"],
+            base,
+            self.cfg.host,
+            self.exec.kind(),
+            self.platform(),
+            self.cfg.toolchain,
+            self.cfg.sdk,
+            self.cfg.checks,
+            self.cfg.rust_default,
+            self.cfg.remote.as_ref().map(|r| &r.checks),
+            self.exec.hgraph_inventory(),
+            b["keep_going"] == true
+        ]);
+        Some(hex::encode(Sha256::digest(input.to_string())))
     }
 
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
@@ -437,7 +590,7 @@ impl Lane {
         let (ws, tree_key) = self.take(record)?;
         let work = PathBuf::from(&ws.src);
         let dir = format!("units/{unit}");
-        let cold = record["cold"] == true || b["cold"] == true || record["replaces"].is_string();
+        let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
             slot: Some(if cold {
                 crate::build::SlotUse::Cold
@@ -451,25 +604,28 @@ impl Lane {
             base: record["base"].as_str().map(String::from),
             base_sha: ws.base_sha.clone(),
             host: self.cfg.host.clone(),
-            issue: b["issue"].as_u64(),
-            requester: b["requester"].as_str().map(String::from),
+            issue: b["issue"].as_u64().filter(|&i| i > 0),
+            requester: b["requester"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             ..Default::default()
         };
         let sha = self.git(&ws.src, &["rev-parse", "HEAD"])?;
         let tree = self.git(&ws.src, &["rev-parse", "HEAD^{tree}"])?;
         driver::verify_input(self.exec.as_ref(), &ws, &meta, &sha, &tree)
             .map_err(|_| anyhow::anyhow!("tree failed checkout proof"))?;
-        let version = self.git(&ws.src, &["log", "-1", "--format=%H", "HEAD", "--", &dir])?;
-        crate::check_head(&version)?;
+        let version = self.version(&ws.src, &dir)?;
         if matches!(purpose, "artifact" | "release") {
             meta.base_sha = Some(head.into());
         }
+        let fetched_main = self.git(&ws.src, &["rev-parse", "origin/main"])?;
         let main = if let Some(base) = &ws.base_sha {
             base.as_str()
         } else if matches!(purpose, "artifact" | "release") {
             head
         } else {
-            "origin/main"
+            &fetched_main
         };
         let landed = self.landed_recipe(&ws.src, unit, main, false)?;
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
@@ -495,45 +651,37 @@ impl Lane {
                     && (o["arch"].is_null() || o["arch"] == self.arch)
             })
             .collect();
-        ensure!(
-            !left_out.iter().any(|o| o["what"] == "platform"),
-            "platform left out"
-        );
-        recipe.steps.retain(|s| {
-            s.applies(platform)
-                && s.arch.as_ref().is_none_or(|a| a.contains(&self.arch))
-                && !left_out.iter().any(|o| {
-                    s.target.as_deref().is_some_and(|v| o["target"] == v)
-                        || s.package.as_deref().is_some_and(|v| o["package"] == v)
+        // Platform applicability belongs to the landing settings. An
+        // approved target/package omission remains a step in the receipt.
+        recipe
+            .steps
+            .retain(|s| s.applies(platform) && s.on_arch(Some(&self.arch)));
+        let left_out: std::collections::BTreeSet<_> = recipe
+            .steps
+            .iter()
+            .filter(|s| {
+                left_out.iter().any(|o| match o["what"].as_str() {
+                    Some("target") => s.target.as_deref().is_some_and(|v| o["target"] == v),
+                    Some("package") => s.package.as_deref().is_some_and(|v| o["package"] == v),
+                    _ => false,
                 })
-        });
+            })
+            .map(|s| s.name.clone())
+            .collect();
         let without = record["without"].as_str();
         let custom = purpose == "custom";
-        let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        let plan = recipe.plan(platform, only.as_deref())?;
-        let selected: Vec<_> = plan.into_iter().map(|s| s.name.clone()).collect();
-        recipe.steps.retain(|s| selected.contains(&s.name));
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
             step.cwd = format!("{dir}/{}", step.cwd);
             step.paths = None;
         }
         ensure!(!recipe.steps.is_empty(), "no build steps for platform");
-        // Key the unit and every contract it reads by Git object, including
-        // examples and rights, and the kit by the commit that last changed it.
-        let mut inputs = BTreeMap::new();
-        inputs.insert(
-            dir.clone(),
-            self.git(&ws.src, &["rev-parse", &format!("HEAD:{dir}")])?,
-        );
-        inputs.insert(
-            "kit".into(),
-            self.git(&ws.src, &["log", "-1", "--format=%H", "HEAD", "--", "kit"])?,
-        );
-        let manifest = self.git(&ws.src, &["show", &format!("HEAD:{dir}/unit.toml")])?;
-        let manifest: toml::Value = toml::from_str(&manifest)?;
-        inputs.insert("recipe".into(), recipe_rev.to_string());
-        self.contract_inputs(&ws.src, &manifest, &mut inputs)?;
+        // Checks read the whole candidate tree, including other units,
+        // the root lock and every contract owner. Tree IDs also cover
+        // merges of independent changes to the kit.
+        let inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
+            "checks":self.cfg.remote.as_ref().and_then(|r|r.checks.as_deref()).or(self.cfg.checks.to_str()),
+            "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
         let lane = LaneFacts {
             label: self.cfg.host.clone(),
             platform: platform.to_string(),
@@ -544,29 +692,50 @@ impl Lane {
             toolchains: BTreeMap::from([("toolchain".into(), self.cfg.toolchain.clone())]),
             ..Default::default()
         };
-        let identity = Identity::of(b, &json!(inputs), &recipe, &lane, without, &packed);
+        let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
+        let ready_key = if purpose == "ready"
+            && self
+                .exec
+                .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
+                .is_ok_and(|out| out.ok)
+        {
+            self.ready_key(b, main)
+        } else {
+            None
+        };
         let log_dir = if meta.issue.is_some() && self.cfg.remote.is_none() {
             work.parent().context("no place")?.join("logs").join(id)
         } else {
             self.cfg.root.join("logs").join(id)
         };
         fs::create_dir_all(&log_dir)?;
+        self.install(&log_dir, "unit", unit.as_bytes())?;
         let mut env = driver::build_env(id, &ws);
+        if cold {
+            env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
+        }
         if !cold
-            && b["measurement"] != true
-            && let Some(wrapper) = self.cfg.sccache.clone().or_else(|| {
-                self.cfg
-                    .remote
-                    .is_none()
-                    .then(|| crate::exec::local::find_on_path("sccache"))
-                    .flatten()
-            })
+            && self.ssh.is_none()
+            && let Some(wrapper) = &self.cfg.sccache
         {
-            env.extend(crate::cache::rust::wrapper(
-                &wrapper,
-                &self.cfg.toolchain,
-                &self.platform(),
-            ));
+            let pins = self.git(
+                &ws.src,
+                &[
+                    "ls-tree",
+                    "HEAD",
+                    "--",
+                    "rust-toolchain",
+                    "rust-toolchain.toml",
+                    &format!("{dir}/rust-toolchain"),
+                    &format!("{dir}/rust-toolchain.toml"),
+                ],
+            )?;
+            let compiler = format!("{}\0{}", self.cfg.toolchain, pins);
+            let settings =
+                crate::cache::rust::wrapper(&self.cfg.root, wrapper, &compiler, &self.platform());
+            if crate::cache::rust::running(&settings) {
+                env.extend(settings);
+            }
         }
         if custom {
             let against = self
@@ -575,10 +744,22 @@ impl Lane {
                 .join("artifacts")
                 .join(field(record, "artifact_source")?);
             ensure!(against.is_dir(), "named build artifacts missing");
-            env.push(("HGL_AI_ARTIFACTS".into(), against.display().to_string()));
+            let path = if let Some(ssh) = &self.ssh {
+                let dir = format!("{}/artifacts", ws.tmp);
+                ssh.upload_tree(&against, &dir)
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                dir
+            } else {
+                against.display().to_string()
+            };
+            env.push(("HGL_AI_ARTIFACTS".into(), path));
         }
         if repo == "hgl-ai" {
-            let checks = self.cfg.checks.to_str().context("checks path")?;
+            let checks = if let Some(remote) = &self.cfg.remote {
+                remote.checks.as_deref().context("missing remote checks")?
+            } else {
+                self.cfg.checks.to_str().context("checks path")?
+            };
             ensure!(!checks.contains('\''), "invalid checks path");
             let mut steps = Vec::new();
             for check in ["change", "contracts", "units", "literals"] {
@@ -590,19 +771,48 @@ impl Lane {
                 } else {
                     String::new()
                 };
-                let run = format!("'{checks}' {check}{base}");
+                let prefix = if self
+                    .ssh
+                    .as_ref()
+                    .is_some_and(|s| s.dialect() == Dialect::PowerShell)
+                {
+                    "& "
+                } else {
+                    ""
+                };
+                let run = format!("{prefix}'{checks}' {check}{base}");
                 steps.push(serde_json::from_value(
                     json!({"name":format!("checks-{check}"),"run":run}),
                 )?);
             }
+            ensure!(
+                !recipe.steps.iter().any(|s| s.name.starts_with("checks-")),
+                "reserved check name"
+            );
             steps.append(&mut recipe.steps);
             recipe.steps = steps;
         }
+        let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
+        if let Some(mut only) = only {
+            if request::trigger(b) != crate::build::Trigger::Manual {
+                only.extend(
+                    recipe
+                        .steps
+                        .iter()
+                        .filter(|s| s.name.starts_with("checks-"))
+                        .map(|s| s.name.clone()),
+                );
+            }
+            recipe.plan(platform, Some(&only))?;
+            recipe.steps.retain(|s| only.contains(&s.name));
+        }
+        let identity = Identity::of(b, &inputs, &recipe, &lane, without, &packed);
         ensure!(
-            without.is_none_or(|n| recipe.steps.iter().any(|s| s.name == n)),
+            without.is_none_or(|n| n == "pack" || recipe.steps.iter().any(|s| s.name == n)),
             "unknown omitted step"
         );
         let opts = Options {
+            left_out,
             without: without.map(str::to_owned),
             gate: purpose == "gate",
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
@@ -623,6 +833,9 @@ impl Lane {
             ..Default::default()
         };
         Ok(Prepared {
+            checked_base: main.to_owned(),
+            work_key,
+            ready_key,
             checkout: sha,
             tree,
             tree_key,
@@ -641,6 +854,16 @@ impl Lane {
         cancel: &Cancel,
         progress: &mut dyn FnMut(&Summary),
     ) -> Result<Summary> {
+        let mut start = driver::start(
+            &job.meta,
+            self.exec.as_ref(),
+            &job.opts.log_dir,
+            BuildStatus::Running,
+        );
+        let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
+        let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
+        start.total_steps = Some(total);
+        progress(&start);
         let driven = driver::drive(
             self.exec.as_ref(),
             &job.ws,
@@ -654,8 +877,28 @@ impl Lane {
         if driven.unreachable {
             bail!("executor lost supervision")
         }
-        if summary.status == BuildStatus::Pass {
-            let synthetic = !summary.steps.iter().any(|s| s.name == "pack");
+        summary.total_steps = Some(total);
+        if synthetic
+            && (summary.status != BuildStatus::Pass || job.opts.without.as_deref() == Some("pack"))
+        {
+            let mut row = crate::build::StepSummary::new("pack", crate::build::StepStatus::Skipped);
+            row.reason = Some(
+                if job.opts.without.as_deref() == Some("pack") {
+                    "left out by the override (without)"
+                } else {
+                    "build did not pass"
+                }
+                .into(),
+            );
+            summary.steps.push(row);
+            progress(&summary);
+        } else if summary.status == BuildStatus::Pass
+            && job.opts.without.as_deref() != Some("pack")
+            && !summary
+                .steps
+                .iter()
+                .any(|s| s.name == "pack" && s.status == crate::build::StepStatus::Skipped)
+        {
             if synthetic {
                 let mut start = summary.clone();
                 start.steps.push(crate::build::StepSummary::new(
@@ -669,7 +912,8 @@ impl Lane {
                     crate::build::StepSummary::new("pack", crate::build::StepStatus::Fail);
                 row.reason = Some(crate::redact::single_line(&error.to_string(), 240));
                 if let Some(pack) = summary.steps.iter_mut().find(|s| s.name == "pack") {
-                    *pack = row;
+                    pack.status = row.status;
+                    pack.reason = row.reason;
                 } else {
                     summary.steps.push(row);
                 }
@@ -716,8 +960,7 @@ impl Lane {
                 &[],
                 Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
             )?;
-            let dir = self.cfg.root.join(field(&result, "dir")?).join("src");
-            let src = dir.to_str().context("invalid tree path")?;
+            let src = &format!("{}/src", self.checkout_dir(&result)?);
             self.git(src, &["fetch", "origin", "main"])?;
             self.landed_recipe(src, unit, "origin/main", true)?;
             Ok(())

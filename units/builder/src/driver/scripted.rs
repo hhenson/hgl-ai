@@ -1160,6 +1160,14 @@ fn keep_going_skips_failed_dependencies_but_explicit_steps_can_omit_them() {
         full.steps[2].reason.as_deref(),
         Some("needs step dependent, which did not pass")
     );
+    build.opts.without = Some("dependent".into());
+    let omitted = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&omitted), statuses(&full));
+    assert_eq!(
+        omitted.steps[2].reason.as_deref(),
+        Some("needs step bad, which did not pass")
+    );
+    build.opts.without = None;
     build.opts.only = Some(vec!["transitive".into()]);
     let partial = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(partial.total_steps, Some(1));

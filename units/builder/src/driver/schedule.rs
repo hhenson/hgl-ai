@@ -48,24 +48,33 @@ impl<'a> Schedule<'a> {
     fn new(plan: Vec<(&'a Step, StepPlan)>, summary: Summary, started: Instant) -> Self {
         // Recipe validation puts prerequisites first. An explicit --steps plan
         // can omit one, in which case it imposes no dependency on this run.
-        let mut indices = HashMap::new();
+        let mut indices: HashMap<&str, Vec<usize>> = HashMap::new();
         let findings = (0..plan.len()).map(|_| Collect::default()).collect();
         let slots = plan
             .into_iter()
             .enumerate()
             .map(|(index, (step, plan))| {
-                let deps = step
+                let deps: Vec<_> = step
                     .needs()
                     .into_iter()
                     .filter_map(|need| match need {
-                        Need::Step(dep) => indices.get(dep.as_str()).copied(),
+                        Need::Step(dep) => indices.get(dep.as_str()),
                         _ => None,
                     })
+                    .flatten()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
                     .collect();
-                // A without override also lifts this prerequisite for its dependants.
-                if !plan.omitted {
-                    indices.insert(step.name.as_str(), index);
-                }
+                // Omission bypasses this step, never its prerequisites.
+                indices.insert(
+                    step.name.as_str(),
+                    if plan.omitted {
+                        deps.clone()
+                    } else {
+                        vec![index]
+                    },
+                );
                 Slot {
                     step,
                     plan,
@@ -121,7 +130,14 @@ impl<'a> Schedule<'a> {
         } else if slot.plan.is_skipped() {
             st.status = StepStatus::Skipped;
             if slot.plan.omitted {
-                st.reason = Some("left out by the override (without)".into());
+                st.reason = Some(
+                    if ctx.opts.without.as_ref() == Some(&step.name) {
+                        "left out by the override (without)"
+                    } else {
+                        "left out by the landed recipe"
+                    }
+                    .into(),
+                );
             }
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
@@ -294,7 +310,14 @@ impl<'a> Schedule<'a> {
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready, width) {
+            match client.admit_ready(
+                i,
+                &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
+                step,
+                starting,
+                &ready,
+                width,
+            ) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => blocked = true,
@@ -350,7 +373,10 @@ impl<'a> Schedule<'a> {
     fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
         let opts = ctx.opts;
         if let Some(policy) = &opts.admission {
-            policy.host.record(&ctx.recipe.repo, &done.summary);
+            policy.host.record(
+                &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
+                &done.summary,
+            );
         }
         let stop = done.stop_reason(opts);
         let mut st = done.summary;

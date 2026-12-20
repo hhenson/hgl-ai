@@ -50,11 +50,14 @@ fn live(builder: &BuilderRecord, now: i64) -> bool {
         .is_some_and(|updated| now.saturating_sub(updated.timestamp()) <= 120)
 }
 
-fn requirements(recipe: &Recipe, platform: Platform) -> impl Iterator<Item = (String, &str)> {
+fn requirements<'a>(
+    recipe: &'a Recipe,
+    builder: &'a BuilderRecord,
+) -> impl Iterator<Item = (String, &'a str)> {
     recipe
         .steps
         .iter()
-        .filter(move |step| step.applies(platform))
+        .filter(move |step| step.applies(builder.platform) && step.on_arch(builder.arch.as_deref()))
         .flat_map(|step| {
             step.needs().into_iter().filter_map(|need| match need {
                 Need::Tool(tool) => Some((tool, step.name.as_str())),
@@ -69,12 +72,24 @@ pub fn missing_tools(
     builders: &[BuilderRecord],
     now: i64,
 ) -> Vec<BuilderMissingTools> {
+    missing_tools_for(recipe, builders, now, None)
+}
+
+pub fn missing_tools_for(
+    recipe: &Recipe,
+    builders: &[BuilderRecord],
+    now: i64,
+    without: Option<&str>,
+) -> Vec<BuilderMissingTools> {
     builders
         .iter()
         .filter(|builder| live(builder, now))
         .filter_map(|builder| {
             let mut tools: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (tool, step) in requirements(recipe, builder.platform) {
+            for (tool, step) in requirements(recipe, builder) {
+                if without == Some(step) {
+                    continue;
+                }
                 if builder.missing_toolchains.contains(&tool)
                     && !builder.toolchains.contains_key(&tool)
                 {
@@ -364,6 +379,8 @@ needs = ["tool:node"]
         assert_eq!(gaps[0].builder, "linux-a");
         assert_eq!(gaps[0].missing[0].name, "nats-server");
         assert_eq!(gaps[0].missing[0].steps, ["linux-test", "linux-package"]);
+        let gaps_without = missing_tools_for(&recipe, &builders, now(), Some("linux-test"));
+        assert_eq!(gaps_without[0].missing[0].steps, ["linux-package"]);
         assert_eq!(gaps[0].missing[0].install, "sudo apt install nats-server");
         assert_eq!(gaps[1].builder, "mac-a");
         assert_eq!(gaps[1].missing[0].install, "brew install node");

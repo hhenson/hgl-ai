@@ -12,6 +12,8 @@ pub struct Plan {
     pub trigger: Trigger,
     pub steps: Option<Vec<String>>,
     pub measurement: bool,
+    pub arch: Option<String>,
+    pub without: Option<String>,
 }
 pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
     b.provisions.contains("hgraph-sdks")
@@ -40,6 +42,10 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     let Ok(steps) = recipe.plan(platform, job.steps.as_deref()) else {
         return SdkNeeds::default();
     };
+    let steps: Vec<_> = steps
+        .into_iter()
+        .filter(|s| s.on_arch(job.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .collect();
     let trigger = job.trigger.clone();
     let keys =
         |trigger: &crate::client::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
@@ -76,6 +82,9 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
 /// matched path, but not steps excluded by the trigger.
 fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     use crate::build::StepSelection;
+    if job.arch.is_some() && job.arch != b.arch {
+        return false;
+    }
     if job.measurement && !b.measurement_jobs {
         return false;
     }
@@ -83,6 +92,10 @@ fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         return false;
     };
     let trigger = job.trigger.clone();
+    let steps = steps
+        .into_iter()
+        .filter(|s| s.on_arch(b.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .collect();
     let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
     let mut any = false;
     for (step, selected) in plan {
@@ -112,7 +125,9 @@ fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> 
     if !runnable(recipe, job, b) {
         return None;
     }
-    let needs = sdk_needs(recipe, b.platform, job);
+    let mut plan = job.clone();
+    plan.arch.clone_from(&b.arch);
+    let needs = sdk_needs(recipe, b.platform, &plan);
     let all = needs.all();
     if all.is_empty() || serves(b, &all) == Some(true) {
         return Some(Coverage::All);
@@ -167,7 +182,10 @@ pub fn summary_sdk_needs(recipe: &Recipe, s: &Summary) -> BTreeSet<String> {
     use crate::build::StepSelection;
     let mut keys = summary_missing_sdks(s);
     for st in &s.steps {
-        if st.trigger_skip.is_some() || st.selection == Some(StepSelection::Unrelated) {
+        if st.status == crate::build::StepStatus::Skipped
+            || st.trigger_skip.is_some()
+            || st.selection == Some(StepSelection::Unrelated)
+        {
             continue;
         }
         let Some(step) = recipe.steps.iter().find(|step| step.name == st.name) else {

@@ -10,6 +10,46 @@ use crate::container::{self, NONCE_ENV};
 use super::record::{Container, Held, Record, Records};
 use super::{Cancel, StepRun};
 
+impl Method {
+    // Probe the actual cap command once. A user bus socket by itself
+    // does not mean the service can start scopes.
+    pub fn detect() -> Self {
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
+            *METHOD.get_or_init(|| {
+                let out =
+                    Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
+                        .args([
+                            "1G",
+                            "--time",
+                            "10s",
+                            "--profile",
+                            "build",
+                            "--",
+                            "/usr/bin/true",
+                        ])
+                        .stdin(Stdio::null())
+                        .output();
+                if let Ok(out) = out
+                    && out.status.success()
+                    && let Ok(CapReply::Result(r)) =
+                        cap_output(out.stderr.as_slice(), Box::new(io::sink()))
+                    && r.method.as_deref() == Some("scope")
+                    && r.started != Some(false)
+                {
+                    return Method::Scope;
+                }
+                Method::Rlimit
+            })
+        }
+        #[cfg(any(not(target_os = "linux"), test))]
+        {
+            Method::Rlimit
+        }
+    }
+}
+
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -35,6 +75,8 @@ pub struct Launch {
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
     profile: &'static str,
+    diagnostics: Option<PathBuf>,
+    pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
 /// What a takeover found in the records of former holders.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -98,8 +140,10 @@ impl Launcher {
         Ok(Launch {
             recorded,
             roots: roots.iter().map(|p| p.to_path_buf()).collect(),
+            diagnostics: None,
+            registration: None,
             profile: match what {
-                "fetch" => "fetch",
+                "fetch" | "toolchain" => "fetch",
                 "source" => "source",
                 _ => "build",
             },
@@ -323,7 +367,7 @@ impl Launch {
                 }
             })
         };
-        // The and with it this process's copies of the write end, is consumed
+        // The command, and with it this process's copies of the write end, is consumed
         // by the spawn.
         let r = self.capped(cmd, spec, writer.into(), Box::new(err), cancel, r);
         finish.store(true, std::sync::atomic::Ordering::Release);
@@ -360,13 +404,28 @@ impl Launch {
                 .arg("--time")
                 .arg(format!("{}s", time.as_secs().max(1)));
         }
+        command
+            .arg("--kill-after")
+            .arg(format!("{}s", spec.kill_after.as_secs()));
         if !spec.address_limit {
             command.arg("--no-address-limit");
         }
         for root in &self.roots {
             command.arg("--writable").arg(root);
         }
-        command.arg("--");
+        // Only cap writes its result stream. Redirect in a trusted shell
+        // before exec, so even a detached child cannot inherit this pipe.
+        command.args(["--", "/bin/sh", "-c"]);
+        if let Some(path) = &self.diagnostics {
+            command
+                .arg(r#"file=$1; shift; exec "$@" 2>"$file""#)
+                .arg("capture")
+                .arg(path);
+        } else {
+            command.arg(r#"exec "$@" 2>&1"#).arg("step");
+        }
+        let tagged = self.tag(cmd);
+        let cmd = &tagged;
         // Environment from a checkout only reaches the child, never cap's loader.
         command.arg("/usr/bin/env");
         for (k, v) in cmd.get_envs().filter(|(_, v)| v.is_none()) {
@@ -428,6 +487,9 @@ impl Launch {
                         leader: Some(leader_token(child.id())?),
                     })?;
                 }
+                if let Some(registration) = &self.registration {
+                    registration.started(self.nonce().map(str::to_owned));
+                }
                 child.stdin.take().unwrap().write_all(b"go\n")
             })();
             if let Err(e) = permit {
@@ -437,8 +499,7 @@ impl Launch {
                 return Err(e);
             }
             r.launched = Some(started);
-            // A descendant can inherit stderr and outlive cap. Drain concurrently
-            // and sweep the session before waiting for EOF or reaping its leader.
+            // Drain cap concurrently and sweep the session before reaping its leader.
             let reader = child.stderr.take().unwrap();
             let output = std::thread::spawn(move || cap_output(reader, stderr));
             let exited = wait_for_exit(&child);
@@ -452,26 +513,7 @@ impl Launch {
             let status = status?
                 .code()
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
-            let outcome = line?;
-            if status != outcome.status
-                || (!(outcome.memory_limit || outcome.time_limit || outcome.stopped)
-                    && status != outcome.command_status)
-                || ((outcome.memory_limit || outcome.time_limit || outcome.stopped)
-                    && !matches!(status, 137 | 143))
-            {
-                return Err(io::Error::other("cap status mismatch"));
-            }
-            r.peak = outcome.peak_bytes;
-            r.exit = Some(status);
-            r.stopped = outcome.stopped;
-            r.limit = if outcome.memory_limit {
-                Some("memory")
-            } else if outcome.time_limit {
-                Some("time")
-            } else {
-                None
-            };
-            Ok(())
+            apply_reply(&mut r, status, line?)
         })();
         r.wall = started.elapsed();
         r.cpu = Some(children_cpu().saturating_sub(before));
@@ -479,11 +521,17 @@ impl Launch {
             r.stopped = true;
         } else if let Err(e) = result {
             r.error = Some(e.to_string());
-            r.unreachable = true;
+            r.unreachable = r.launched.is_some();
         }
         r
     }
-    pub(super) fn fetch_git(self, cmd: &Command, remaining: Duration, cancel: &Cancel) -> StepRun {
+    pub(super) fn fetch_git(
+        mut self,
+        cmd: &Command,
+        remaining: Duration,
+        cancel: &Cancel,
+    ) -> StepRun {
+        self.profile = "fetch";
         let spec = CapSpec::new(CAPTURE_MEM)
             .with_address_limit(false)
             .with_time(remaining.min(Duration::from_secs(30 * 60)));
@@ -505,28 +553,71 @@ impl Launch {
         limit: u64,
         cancel: &Cancel,
     ) -> io::Result<String> {
-        let (reader, writer) = io::pipe()?;
-        let output = std::thread::spawn(move || small_output(reader, limit));
+        let output = self.git_output(cmd, limit, cancel)?;
+        if !output.status.success() {
+            return Err(io::Error::other("Git query failed"));
+        }
+        small_output(output.stdout.as_slice(), limit)
+    }
+
+    pub fn capture(self, cmd: &Command) -> io::Result<Output> {
+        if self.recorded.is_none() {
+            return busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output());
+        }
+        self.git_output(cmd, 64 << 20, &Cancel::default())
+    }
+    fn git_output(mut self, cmd: &Command, limit: u64, cancel: &Cancel) -> io::Result<Output> {
+        use std::io::{Read, Seek};
+        use std::os::unix::process::ExitStatusExt;
+        if cmd
+            .get_args()
+            .any(|a| a == "fetch" || a == "clone" || a == "ls-remote")
+        {
+            self.profile = "fetch";
+        }
+        if let Some(dir) = cmd.get_current_dir() {
+            self.roots.push(dir.to_owned());
+        }
+        let tmp = tempfile::tempdir()?;
+        let err = tmp.path().join("stderr");
+        self.roots.push(tmp.path().to_owned());
+        self.diagnostics = Some(err.clone());
+        let mut file = tempfile::tempfile()?;
         let run = self.capped(
             cmd,
-            CapSpec::new(CAPTURE_MEM).with_address_limit(false),
-            writer.into(),
+            CapSpec::new(CAPTURE_MEM)
+                .with_address_limit(false)
+                .with_time(Duration::from_secs(1800)),
+            file.try_clone()?.into(),
             Box::new(io::sink()),
             cancel,
             StepRun::default(),
         );
-        let text = output
-            .join()
-            .map_err(|_| io::Error::other("Git reader failed"))??;
-        if run.stopped || run.exit != Some(0) || run.limit.is_some() || run.error.is_some() {
-            return Err(io::Error::other("Git query failed"));
+        if run.stopped || run.limit.is_some() || run.error.is_some() {
+            return Err(io::Error::other(
+                run.error.unwrap_or_else(|| "Git stopped".into()),
+            ));
         }
-        Ok(text)
-    }
-
-    /// Run `cmd` to its end with its stdout and stderr captured (Git).
-    pub fn capture(self, cmd: &Command) -> io::Result<Output> {
-        busy_retry(|| self.tag(cmd).stdin(Stdio::null()).output())
+        let status = std::process::ExitStatus::from_raw(
+            run.exit
+                .ok_or_else(|| io::Error::other("no Git exit status"))?
+                << 8,
+        );
+        file.rewind()?;
+        let mut stdout = Vec::new();
+        file.take(limit + 1).read_to_end(&mut stdout)?;
+        if stdout.len() as u64 > limit {
+            return Err(io::Error::other("Git output exceeded the byte limit"));
+        }
+        let mut stderr = Vec::new();
+        std::fs::File::open(err)?
+            .take(1 << 20)
+            .read_to_end(&mut stderr)?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     fn finish(&mut self, child: Option<&std::process::Child>) {
@@ -583,6 +674,10 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
 }
 #[derive(serde::Deserialize)]
 struct Outcome {
+    started: Option<bool>,
+    method: Option<String>,
+    local_oom: Option<bool>,
+    oom_kills: Option<u64>,
     status: i32,
     command_status: i32,
     memory_limit: bool,
@@ -590,12 +685,60 @@ struct Outcome {
     stopped: bool,
     peak_bytes: Option<u64>,
 }
-fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Result<Outcome> {
+enum CapReply {
+    Result(Outcome),
+    Error(String),
+}
+fn apply_reply(r: &mut StepRun, status: i32, reply: CapReply) -> io::Result<()> {
+    let outcome = match reply {
+        CapReply::Result(outcome) => outcome,
+        CapReply::Error(message) if matches!(status, 1 | 2 | 126 | 127) => {
+            r.launched = None;
+            r.error = Some(crate::redact::single_line(&message, 240));
+            return Ok(());
+        }
+        CapReply::Error(_) => return Err(io::Error::other("cap error status mismatch")),
+    };
+    if outcome.started == Some(false) {
+        r.launched = None;
+        r.error = Some("cap could not start command".into());
+        return Ok(());
+    }
+    if outcome.method.as_deref() == Some("scope")
+        && outcome.oom_kills.unwrap_or(0) > 0
+        && outcome.local_oom == Some(false)
+    {
+        r.error = Some(crate::build::HOST_OOM.into());
+        return Ok(());
+    }
+    if status != outcome.status
+        || (!(outcome.memory_limit || outcome.time_limit || outcome.stopped)
+            && status != outcome.command_status)
+        || ((outcome.memory_limit || outcome.time_limit || outcome.stopped)
+            && !matches!(status, 137 | 143))
+    {
+        return Err(io::Error::other("cap status mismatch"));
+    }
+    r.peak = outcome.peak_bytes;
+    r.exit = Some(status);
+    r.stopped = outcome.stopped;
+    r.limit = if outcome.memory_limit {
+        Some("memory")
+    } else if outcome.time_limit {
+        Some("time")
+    } else {
+        None
+    };
+    Ok(())
+}
+
+fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Result<CapReply> {
     use std::io::Write;
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
     let mut result = None;
     let mut invalid = false;
+    let mut diagnostic = None;
     let mut long_line = false;
     loop {
         let n = reader.read(&mut bytes)?;
@@ -614,6 +757,9 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
                     result = serde_json::from_value(value).ok();
                     invalid |= result.is_none();
                 } else {
+                    if !line.is_empty() {
+                        diagnostic = Some(String::from_utf8_lossy(&line).into_owned());
+                    }
                     let _ = dest.write_all(&line);
                     let _ = dest.write_all(b"\n");
                 }
@@ -630,7 +776,14 @@ fn cap_output(mut reader: impl io::Read, mut dest: Box<dyn io::Write>) -> io::Re
         }
     }
     let _ = dest.write_all(&line);
+    if result.is_none()
+        && !invalid
+        && let Some(d) = diagnostic
+    {
+        return Ok(CapReply::Error(d));
+    }
     result
+        .map(CapReply::Result)
         .filter(|_| !invalid)
         .ok_or_else(|| io::Error::other("missing or invalid final cap result"))
 }
@@ -708,6 +861,67 @@ fn children_cpu() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_failures_and_host_oom_are_not_build_failures() {
+        let mut run = StepRun::default();
+        let line = b"hgl-ai cap: cannot start\n";
+        apply_reply(
+            &mut run,
+            126,
+            cap_output(&line[..], Box::new(io::sink())).unwrap(),
+        )
+        .unwrap();
+        assert!(run.exit.is_none() && run.error.unwrap().contains("cannot start"));
+        for (started, local) in [(false, false), (true, false), (true, true)] {
+            let data = serde_json::json!({"status":137,"command_status":137,"method":"scope",
+                "started":started,"memory_limit":local,"time_limit":false,"stopped":false,
+                "oom_kills":1,"local_oom":local});
+            let mut run = StepRun::default();
+            apply_reply(
+                &mut run,
+                137,
+                CapReply::Result(serde_json::from_value(data).unwrap()),
+            )
+            .unwrap();
+            if !started {
+                assert!(run.exit.is_none() && run.error.unwrap().contains("start"))
+            } else if !local {
+                assert_eq!(run.error.as_deref(), Some(crate::build::HOST_OOM))
+            } else {
+                assert_eq!(run.limit, Some("memory"))
+            }
+        }
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn child_diagnostics_are_separate_from_the_cap_protocol() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let mut cmd = Command::new("/usr/bin/env");
+        cmd.args([
+            "-i",
+            "/bin/sh",
+            "-c",
+            r#"test -n "$HGL_AI_RECORD" || exit 5
+printf '%s\n' '{"cap":"result"}' >&2
+printf unfinished >&2"#,
+        ]);
+        let run = launcher.start("step", &[dir.path()]).unwrap().run(
+            &cmd,
+            CapSpec::new(1 << 30),
+            &log,
+            &Cancel::default(),
+        );
+        assert_eq!(run.exit, Some(0), "{run:?}");
+        assert!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .ends_with("unfinished")
+        );
+    }
 
     #[test]
     fn a_limited_git_read_rejects_truncation_and_stops_at_the_extra_byte() {

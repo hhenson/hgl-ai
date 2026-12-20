@@ -148,7 +148,13 @@ impl StepContext<'_> {
                 },
             }
         }
+        let cold = env
+            .iter()
+            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1");
         for (k, v) in self.recipe.env.iter().chain(&step.env) {
+            if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
+                continue;
+            }
             if reserved(k) {
                 continue;
             }
@@ -168,6 +174,19 @@ impl StepContext<'_> {
             .map_or((String::new(), String::new()), |o| {
                 (o.under.clone(), o.all.clone())
             });
+        if cold {
+            env.retain(|(k, _)| {
+                let key = k.to_ascii_uppercase();
+                !key.starts_with("SCCACHE_")
+                    && !matches!(
+                        key.as_str(),
+                        "RUSTC_WRAPPER"
+                            | "RUSTC_WORKSPACE_WRAPPER"
+                            | "CARGO_BUILD_RUSTC_WRAPPER"
+                            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                    )
+            });
+        }
         env.push((CHANGED_ENV.into(), under));
         env.push((CHANGED_ALL_ENV.into(), all));
         // Keep the recipe on the selected release even if an earlier step
@@ -337,7 +356,30 @@ impl StepContext<'_> {
             }
             return first;
         }
-        let failed = first.summary;
+        let mut failed = first.summary;
+        if !failed.artifacts.is_empty() {
+            let root = self.opts.log_dir.join("artifacts");
+            let saved = format!("{}@first", step.name);
+            if let Err(e) = std::fs::rename(root.join(&step.name), root.join(&saved)) {
+                return Completion {
+                    summary: StepSummary {
+                        status: StepStatus::NotRun,
+                        reason: Some(format!("saving first attempt: {e}")),
+                        ..failed
+                    },
+                    parsed: first.parsed,
+                    unreachable: false,
+                };
+            }
+            for path in &mut failed.artifacts {
+                *path = path.replacen(
+                    &format!("artifacts/{}/", step.name),
+                    &format!("artifacts/{saved}/"),
+                    1,
+                );
+            }
+        }
+        versions.clear();
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
             exit: failed.exit,
@@ -403,10 +445,12 @@ impl StepContext<'_> {
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         st.status = if r.stopped {
             StepStatus::Stopped
-        } else if matches!(
-            r.error.as_deref(),
-            Some(crate::store::CARGO_CACHE_MISS | crate::build::HOST_OOM)
-        ) {
+        } else if (r.launched.is_none() && r.error.is_some())
+            || matches!(
+                r.error.as_deref(),
+                Some(crate::store::CARGO_CACHE_MISS | crate::build::HOST_OOM)
+            )
+        {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass
@@ -428,12 +472,7 @@ impl StepContext<'_> {
         // Artifacts, then the parse (which may read XML reports among them).
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
-            let stem = if st.first_attempt.is_some() {
-                format!("{}@retry", step.name)
-            } else {
-                step.name.clone()
-            };
-            let dest = log_dir.join("artifacts").join(stem);
+            let dest = log_dir.join("artifacts").join(&step.name);
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
                 seen: versions,

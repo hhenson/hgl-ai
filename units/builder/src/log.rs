@@ -2,13 +2,13 @@ use crate::build::Summary;
 use crate::parse::xml;
 use crate::redact::{redact_range, sensitive_ranges};
 use std::borrow::Cow;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
-const MAX_REDACTION_SOURCE: u64 = 64 << 20;
+const MAX_REDACTION_LINE: u64 = 4 << 20;
 pub(crate) const MAX_STATUS: u64 = 4 << 20;
 pub fn read(
     dir: &Path,
@@ -44,6 +44,22 @@ pub fn read_retained(
     read_saved(&dir, id, host, step, bytes)
 }
 
+pub(crate) fn saved_redacted(
+    dir: &Path,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let parent = dir.parent().ok_or("no log parent")?;
+    let root = open_dir(parent).map_err(|e| e.to_string())?;
+    let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
+    let summary = read_status(&dir)
+        .map_err(|e| e.to_string())?
+        .filter(|s| s.id == id && s.host == host)
+        .ok_or("log unavailable")?;
+    read_in(&dir, &summary, step, bytes, true)
+}
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
@@ -71,8 +87,8 @@ fn read_in(
             &summary
                 .steps
                 .iter()
-                .find(|s| !matches!(s.status.as_str(), "pass" | "skipped"))
-                .or(summary.steps.last())
+                .find(|s| s.log.is_some() && !matches!(s.status.as_str(), "pass" | "skipped"))
+                .or_else(|| summary.steps.iter().rev().find(|s| s.log.is_some()))
                 .ok_or("build has run no step yet")?
                 .name
         }
@@ -104,7 +120,8 @@ fn read_in(
         single_component(&s.name)
             && match &s.first_attempt {
                 Some(first) => {
-                    named(&s.name, &first.artifacts)
+                    named(&format!("{}@first", s.name), &first.artifacts)
+                        || named(&s.name, &s.artifacts)
                         || named(&format!("{}@retry", s.name), &s.artifacts)
                 }
                 None => named(&s.name, &s.artifacts),
@@ -130,22 +147,7 @@ fn read_in(
     let len = metadata.len();
     let range = byte_range(bytes, len)?;
     if redact {
-        if len > MAX_REDACTION_SOURCE {
-            return Err("log exceeds the redaction source limit".into());
-        }
-        let mut source = Vec::new();
-        (&mut f)
-            .take(len)
-            .read_to_end(&mut source)
-            .map_err(|e| e.to_string())?;
-        if source.len() as u64 != len || f.metadata().map_err(|e| e.to_string())?.len() != len {
-            return Err("log size changed during redaction".into());
-        }
-        let source = std::str::from_utf8(&source).map_err(|_| "log is not UTF-8")?;
-        return Ok(redacted_excerpt(
-            source,
-            range.start as usize..range.end as usize,
-        ));
+        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
     }
     f.seek(SeekFrom::Start(range.start))
         .map_err(|e| e.to_string())?;
@@ -156,6 +158,72 @@ fn read_in(
     Ok(data)
 }
 
+// Snapshot length bounds a live read. A private-key block can start far
+// before the requested bytes. Track it while streaming complete lines.
+// A line too large to inspect safely is masked, even across buffers.
+fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
+    let mut reader = BufReader::new(input);
+    let mut offset = 0u64;
+    let mut output = Vec::new();
+    let mut line = Vec::new();
+    let mut private = false;
+    let mut long = false;
+    while offset < range.end && output.len() < MAX as usize {
+        line.clear();
+        let n = (&mut reader)
+            .take(MAX_REDACTION_LINE)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let end = offset + n as u64;
+        let start = (range.start.saturating_sub(offset) as usize).min(n);
+        let stop = (range.end.min(end) - offset) as usize;
+        let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
+        // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
+        let mut at = 0;
+        while let Err(e) = std::str::from_utf8(&line[at..]) {
+            at += e.valid_up_to();
+            let count = e.error_len().unwrap_or(line.len() - at);
+            line[at..at + count].fill(b'?');
+            at += count;
+        }
+        let text = std::str::from_utf8(&line).unwrap();
+        let decoded = xml::unescape(text);
+        let upper = decoded.to_ascii_uppercase();
+        let began = upper.rfind("-----BEGIN ");
+        let ended = upper.rfind("-----END ");
+        let was_private = private;
+        // A marker can span the cut of an overlong line. In doubt,
+        // keep masking until the closing marker is visible.
+        if continued {
+            private = true;
+        }
+        if began.is_some() || ended.is_some() {
+            if began > ended && upper[began.unwrap()..].contains("PRIVATE KEY-----") {
+                private = true;
+            } else if ended > began && upper[ended.unwrap()..].contains("PRIVATE KEY-----") {
+                private = false;
+            }
+        }
+        if start < stop {
+            if long || continued || was_private {
+                if !output.ends_with(b"[redacted]") {
+                    output.extend_from_slice(b"[redacted]");
+                }
+                if !private && line[stop - 1] == b'\n' {
+                    output.push(b'\n');
+                }
+            } else {
+                output.extend(redacted_excerpt(text, start..stop));
+            }
+        }
+        long = continued;
+        offset = end;
+    }
+    output.truncate(MAX as usize);
+    Ok(output)
+}
 fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
     // XML reports can be artifacts or can appear inside a step's log.
     let Cow::Owned(decoded) = xml::unescape(source) else {

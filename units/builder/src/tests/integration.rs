@@ -104,6 +104,11 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         "[[step]]\nname='test'\nrun='touch TESTED; exit 1'\n",
     )
     .unwrap();
+    fs::create_dir_all(unit.join("scripts")).unwrap();
+    for i in 0..=crate::exec::ARTIFACT_FILES {
+        fs::write(unit.join(format!("scripts/fixture {i}")), i.to_string()).unwrap();
+    }
+    std::os::unix::fs::symlink("fixture 100", unit.join("scripts/link")).unwrap();
     git(&src, &["init", "-b", "main"]);
     git(&src, &["add", "."]);
     git(&src, &["commit", "-m", "demo"]);
@@ -175,7 +180,20 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     assert_eq!(result.body["id"], id);
     assert_eq!(result.body["head"], head);
     assert_eq!(result.body["test"], json!({"release":true}));
-    assert_eq!(events.first().unwrap().env.kind, "evt.builder.progress");
+    let first = events.first().unwrap();
+    assert_eq!(first.env.kind, "evt.builder.progress");
+    assert_eq!(
+        first.body["fields"][0],
+        json!({"name":"steps","value":0,"total":7})
+    );
+    assert!(
+        first.body["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["name"] != "step")
+    );
+    assert!(!root.join("tmp").join(id.as_str().unwrap()).exists());
     assert_eq!(
         events
             .iter()
@@ -195,6 +213,8 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .join(id.as_str().unwrap())
         .join("pack");
     for name in [
+        "scripts/fixture 100",
+        "scripts/link",
         "bin/demo",
         "tests/proof",
         "tests.toml",
@@ -325,10 +345,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         assert_eq!(d.value["purpose"], purpose);
         assert_eq!(&d.value["reused"]["from"], new);
         if purpose == "gate" {
-            let copy: Value =
-                serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
-            assert_eq!(copy["purpose"], "gate");
-            assert_eq!(copy["merge"], json!({"head":head,"base":head}));
+            assert!(!root.join("copy.json").exists(), "Ready covered the merge");
         } else {
             assert_eq!(d.value["version"], head);
             artifact_id = asked;
@@ -347,7 +364,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .find(|e| e.value["body"]["way"] == "without")
         .unwrap()
         .value;
-    for omitted in ["lint", "checks-units"] {
+    for omitted in ["lint", "checks-units", "pack"] {
         let mut request = example.clone();
         request["env"]["id"] = format!("omit-{omitted}").into();
         request["body"]["item"]["id"] = artifact_id.clone();
@@ -375,6 +392,30 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         );
     }
     play_tree("host-a=hgl-ai=12");
+    let mut gate = examples
+        .iter()
+        .find(|e| e.value["body"]["purpose"] == "gate")
+        .unwrap()
+        .value
+        .clone();
+    gate["body"]["id"] = "20261218-163500-4c2a25".into();
+    gate["body"]["unit"] = "demo".into();
+    gate["body"]["base"] = head.clone().into();
+    gate["body"]["head"] = head.clone().into();
+    gate["body"]["platform"] = std::env::consts::OS.into();
+    gate["body"]["arch"] = std::env::consts::ARCH.into();
+    gate["env"]["about"]["head"] = head.clone().into();
+    gate["env"]["about"]["issue"] = 12.into();
+    gate["body"]["cold"] = true.into();
+    play_tree("host-a=hgl-ai=12=gate");
+    let gate_id = ask(&mut p, &gate).await["id"].clone();
+    wait_result(&p, &gate_id).await;
+    worker.drained().await;
+    let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
+    assert_eq!(copy["purpose"], "gate");
+    assert_eq!(copy["task"]["issue"], 12);
+    assert_eq!(copy["merge"], json!({"head":head,"base":head}));
+    play_tree("host-a=hgl-ai=12");
     let mut probe = req.clone();
     probe["body"]["id"] = "20261218-163500-4c2a23".into();
     probe["body"]["purpose"] = "custom".into();
@@ -398,7 +439,11 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         rows.iter()
             .any(|r| r["name"] == "compile" && r["status"] == "pass")
     );
-    assert!(!rows.iter().any(|r| r["name"] == "lint"));
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r["name"] == "lint" || r["name"].as_str().unwrap().starts_with("checks-"))
+    );
     // No change to the unit or to its directly named contract. A
     // transitive input did change, so it must do new work.
     fs::write(imported, r#"{"title":"other"}"#).unwrap();
@@ -437,6 +482,29 @@ async fn wait_result(p: &Player, id: &Value) {
 mod examples;
 
 #[tokio::test]
+async fn unit_version_follows_the_first_parent_of_a_landing() {
+    let place = tempfile::tempdir().unwrap();
+    let src = place.path().canonicalize().unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":src.join("service"),"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
+    let lane = Lane::new(cfg).await.unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["commit", "--allow-empty", "-m", "base"]);
+    git(&src, &["checkout", "-b", "change"]);
+    fs::create_dir_all(src.join("units/demo")).unwrap();
+    fs::write(src.join("units/demo/file"), "changed").unwrap();
+    git(&src, &["add", "units/demo"]);
+    git(&src, &["commit", "-m", "demo"]);
+    git(&src, &["checkout", "main"]);
+    git(&src, &["merge", "--no-ff", "-m", "land", "change"]);
+    let landed = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["commit", "--allow-empty", "-m", "later"]);
+    assert_eq!(
+        lane.version(src.to_str().unwrap(), "units/demo").unwrap(),
+        landed
+    );
+}
+
+#[tokio::test]
 async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
     let place = tempfile::tempdir().unwrap();
     let root = place.path().canonicalize().unwrap();
@@ -456,7 +524,12 @@ async fn restart_releases_only_the_tree_owned_by_the_interrupted_build() {
         json!({"key":key,"dir":root}).to_string(),
     )
     .unwrap();
-    let head = "1".repeat(40);
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "-b", "main"]);
+    git(&src, &["commit", "--allow-empty", "-m", "debug"]);
+    git(&src, &["remote", "add", "origin", "."]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
     let mut record = json!({"id":id,"host":"host-a","repo":"demo","issue":12,"head":head,"purpose":"iterate","asked":{"request":{"body":{"tree":key}}},"status":"running","taking_tree":true,"unit":"demo","platform":"linux","arch":"x86_64","executor":"local","started_at":"20261218T163500Z","steps":[],"log_dir":"","v":1});
     lane.take(&record).unwrap();
     let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();

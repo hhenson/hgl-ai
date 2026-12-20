@@ -66,7 +66,6 @@ pub const DEFAULT_MEMCAP_GB: u64 = 32;
 pub const DEFAULT_TIME: &str = "60m";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Recipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
@@ -103,7 +102,6 @@ pub struct Recipe {
 /// The builder plans such a pull request as the nightly; the land check refuses a
 /// passing build of one that lacks any of `steps` on its platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Release {
     /// Repository-relative files or directories, no patterns: a change to one, or under
     /// one, makes the pull request a release cut.
@@ -165,7 +163,7 @@ impl Release {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct FlakePolicy {
     pub percent: u8,
     pub min_runs: u32,
@@ -185,7 +183,6 @@ impl Default for FlakePolicy {
 /// tree that lands. Declared with the steps, so the two cannot drift: a declaration that
 /// names no step is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Generated {
     pub step: String,
     /// Exact repository-relative file paths, no patterns.
@@ -194,7 +191,6 @@ pub struct Generated {
 
 /// A pinned commit exposed to steps as a local bare repository at `HGL_AI_GIT_<NAME>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GitDependency {
     pub name: String,
     pub repo: String,
@@ -218,7 +214,6 @@ pub fn git_var(name: &str) -> String {
 /// steps, checked against `sha256`, extracted, and given read-only to every step as
 /// `HGL_AI_SOURCE_<NAME>` (the directory the archive was extracted into).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Source {
     pub name: String,
     /// `https:` only; redirects must stay on `https:`.
@@ -316,7 +311,6 @@ pub enum ParserKind {
 
 /// The `lines` parser's patterns; named groups `file`, `line`, `col`, `code`, `message`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Patterns {
     #[serde(default)]
     pub error: Vec<String>,
@@ -336,7 +330,6 @@ pub enum StepTrigger {
 
 /// Optional ccache archive and namespace. Direct drivers invoke CXX themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CxxCache {
     pub source: String,
     pub mode: String,
@@ -345,7 +338,6 @@ pub struct CxxCache {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<Vec<String>>,
@@ -465,6 +457,20 @@ pub fn sdk_var(name: &str) -> String {
     )
 }
 
+pub(crate) fn unit_ok(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+pub(crate) fn arch_ok(s: &str) -> bool {
+    matches!(s, "x86_64" | "aarch64")
+}
+fn target_ok(s: &str) -> bool {
+    (1..=80).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
 pub fn name_ok(n: &str) -> bool {
     let mut c = n.chars();
     c.next()
@@ -508,6 +514,12 @@ impl Step {
     }
 
     /// Runs on `p`: listed (or no list) and a command for it.
+    pub fn on_arch(&self, arch: Option<&str>) -> bool {
+        self.arch
+            .as_ref()
+            .is_none_or(|arches| arch.is_none_or(|a| arches.iter().any(|s| s == a)))
+    }
+
     pub fn applies(&self, p: Platform) -> bool {
         self.platforms.as_ref().is_none_or(|ps| ps.contains(&p)) && self.run_for(p).is_some()
     }
@@ -550,11 +562,26 @@ impl Recipe {
 
     pub fn validate(&self) -> Result<(), RecipeError> {
         let bad = |m: String| Err(RecipeError::Invalid(m));
+        if self.unit.as_deref().is_some_and(|s| !unit_ok(s)) {
+            return bad("invalid unit".into());
+        }
         for o in &self.left_out {
             let what = o["what"].as_str().unwrap_or_default();
             if !matches!(what, "platform" | "target" | "package")
                 || !o[what].is_string()
-                || (what == "platform" && !o["arch"].is_string())
+                || (matches!(what, "target" | "platform")
+                    && (o.get("arch").is_none() || o.get("platform").is_none()))
+                || o.get("arch")
+                    .is_some_and(|v| !v.as_str().is_some_and(arch_ok))
+                || o.get("platform")
+                    .is_some_and(|v| !matches!(v.as_str(), Some("linux" | "macos" | "windows")))
+                || o.get("target")
+                    .is_some_and(|v| !v.as_str().is_some_and(target_ok))
+                || o.get("package")
+                    .is_some_and(|v| !v.as_str().is_some_and(name_ok))
+                || o["by"].as_str().is_some_and(|s| s.chars().count() > 200)
+                || o["why"].as_str().is_some_and(|s| s.chars().count() > 2048)
+                || o["on"].as_str().is_none_or(|s| s.len() != 10)
                 || ["by", "on", "why"]
                     .iter()
                     .any(|k| o[k].as_str().is_none_or(str::is_empty))
@@ -679,6 +706,14 @@ impl Recipe {
         }
         for s in &self.steps {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
+            if s.arch
+                .as_ref()
+                .is_some_and(|a| a.iter().any(|v| !arch_ok(v)))
+                || s.target.as_deref().is_some_and(|s| !target_ok(s))
+                || s.package.as_deref().is_some_and(|s| !name_ok(s))
+            {
+                return Err(at("invalid architecture, target or package"));
+            }
             if !name_ok(&s.name) {
                 return Err(at("name: use [a-z0-9_.-], at most 40"));
             }
@@ -1148,13 +1183,6 @@ time = "40m"
                      [[step]]\nname = \"a\"\nrun = \"x\"\n"
                 ),
                 "twice",
-            ),
-            (
-                format!(
-                    "repo = \"x\"\n[[source]]\nname = \"a\"\nurl = \"{url}\"\nsha256 = \"{SUM}\"\nstrip = 1\n\
-                     [[step]]\nname = \"a\"\nrun = \"x\"\n"
-                ),
-                "unknown field",
             ),
         ];
         for (text, want) in bad {

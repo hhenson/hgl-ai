@@ -1,6 +1,5 @@
 //! The decision can follow the landing before its artifact builds end.
-//! Join the two events by the EVT sequence named by the decision's
-//! trigger. The hub keeps both halves across a builder restart.
+//! Join by repository and PR when available, otherwise by EVT sequence. The hub keeps both halves across a builder restart.
 use super::*;
 
 const PREFIX: &str = "doc.builder.landing.";
@@ -8,9 +7,17 @@ fn landing(seq: u64) -> String {
     format!("{PREFIX}{seq}")
 }
 
+fn decision(repo: &str, pr: u64) -> String {
+    format!("{PREFIX}pr.{repo}.{pr}")
+}
+
 impl Worker {
     pub(super) async fn record_landing(&self, h: &dyn Hub, seq: u64, part: Value) -> Result<()> {
-        let name = landing(seq);
+        let by_pr = part["task"]["pr"].as_u64();
+        let name = match by_pr {
+            Some(pr) => decision(field(&part["task"], "repo")?, pr),
+            None => landing(seq),
+        };
         loop {
             let old = h.doc_get(&name).await?;
             let mut row = old
@@ -28,6 +35,7 @@ impl Worker {
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
+                Ok(_) if by_pr.is_some() => return self.resume_landings(h).await,
                 Ok(_) => return self.try_remove(h, &name).await,
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
@@ -57,7 +65,21 @@ impl Worker {
         if row.value["done"] == true {
             return Ok(());
         }
-        let (Some(task), Some(builds)) = (row.value.get("task"), row.value["builds"].as_array())
+        let Some(builds) = row.value["builds"].as_array() else {
+            return Ok(());
+        };
+        let repo = field(&row.value, "repo")?;
+        // A decision may cite a different trigger or no trigger. When it
+        // names the PR, join by that stable key in either delivery order.
+        let linked = if let Some(pr) = row.value["pr"].as_u64() {
+            h.doc_get(&decision(repo, pr)).await?
+        } else {
+            None
+        };
+        let Some(task) = linked
+            .as_ref()
+            .map(|d| &d.value["task"])
+            .or_else(|| row.value.get("task"))
         else {
             return Ok(());
         };
@@ -66,7 +88,12 @@ impl Worker {
         let issue = task["issue"].as_u64().context("missing issue")?;
         for id in builds {
             let build = get(h, id.as_str().context("bad artifact id")?).await?;
-            if pending(&build.value) {
+            if !judged(&build.value)
+                && build.value["not_run_cause"] != "no-builder"
+                && !records(h).await?.iter().any(|r| {
+                    r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
+                })
+            {
                 return Ok(());
             }
         }
@@ -86,14 +113,25 @@ impl Worker {
     ) -> Result<()> {
         self.remove(h, repo, issue).await?;
         if let Some(pr) = pr.filter(|&n| n != issue) {
-            // A gate's request names the PR, not the author's issue.
-            if records(h).await?.iter().any(|v| {
-                v["repo"] == repo
-                    && v["issue"] == pr
-                    && v["purpose"] == "gate"
+            // Only a gate with no task issue uses a PR-number place.
+            let rows = records(h).await?;
+            let mut fallback = false;
+            for v in rows {
+                if v["repo"] == repo
+                    && task_issue(&v) == Some(pr)
                     && v["host"] == self.lane.cfg.host
                     && v["gone"] != true
-            }) {
+                {
+                    if v["purpose"] != "gate"
+                        || v["issue"] != pr
+                        || !v["asked"]["request"]["env"]["about"]["issue"].is_null()
+                    {
+                        return Ok(());
+                    }
+                    fallback = true;
+                }
+            }
+            if fallback {
                 self.remove(h, repo, pr).await?;
             }
         }

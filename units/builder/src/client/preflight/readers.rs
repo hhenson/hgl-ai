@@ -17,7 +17,8 @@ const PARALLEL: u32 = 4;
 const FLAKES: u32 = 5;
 const CXX_CACHE: u32 = 6;
 const RELEASE: u32 = 7;
-pub const RECIPE_SCHEMA: u32 = RELEASE;
+const UNIT: u32 = 8;
+pub const RECIPE_SCHEMA: u32 = UNIT;
 
 fn schema(builder: &BuilderRecord) -> u32 {
     let Some(version) = parse_version(&builder.running_version) else {
@@ -81,6 +82,8 @@ fn first_reader(path: &str) -> Option<u32> {
         | "step.cxx_cache.mode"
         | "step.cxx_cache.direct" => CXX_CACHE,
         "release" | "release.paths" | "release.steps" => RELEASE,
+        "unit" | "left_out" | "step.arch" | "step.package" | "step.target" => UNIT,
+        s if s.starts_with("left_out.") => UNIT,
         _ => return None,
     })
 }

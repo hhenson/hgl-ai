@@ -244,12 +244,22 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
             worker.record_landing(h.as_ref(), 11, part).await.unwrap();
             assert!(!root.join("removed").exists());
         }
+        artifact["status"] = "not-run".into();
+        artifact["published"] = true.into();
+        h.doc_update(&key(THIRD), artifact.clone(), rev)
+            .await
+            .unwrap();
+        worker.artifact_ended(h.as_ref(), THIRD).await.unwrap();
+        assert!(!root.join("removed").exists());
+        let retry = "20261218-163500-4c2a22";
+        artifact["id"] = retry.into();
+        artifact["retry_of"] = THIRD.into();
         artifact["status"] = "pass".into();
         artifact["reused"] = json!({"from":FIRST,"how":"pass","host":"host-a"});
         artifact["published"] = true.into();
-        h.doc_update(&key(THIRD), artifact, rev).await.unwrap();
+        h.doc_create(&key(retry), artifact).await.unwrap();
         if task_first {
-            worker.artifact_ended(h.as_ref(), THIRD).await.unwrap();
+            worker.artifact_ended(h.as_ref(), retry).await.unwrap();
         }
         let restarted = Worker::new(Lane::new(cfg).await.unwrap());
         restarted.reconcile_runs(h.clone()).await.unwrap();
@@ -365,8 +375,9 @@ async fn a_finished_id_is_not_replayed_for_another_request() {
 async fn log_fixture(root: &std::path::Path, h: &dyn Hub, bytes: &[u8]) -> Worker {
     let worker = worker(root).await;
     let mut row = record(FIRST, "pass");
+    // Synthetic packing has no separate log.
     row["steps"] = json!([{"name":"check","status":"pass","wall_ms":1,"log":"check.log",
-        "artifacts":["artifacts/check/report"]}]);
+        "artifacts":["artifacts/check/report"]},{"name":"pack","status":"pass","wall_ms":0}]);
     let dir = root.join("logs").join(FIRST);
     let artifacts = root.join("artifacts").join(FIRST).join("check");
     std::fs::create_dir_all(&dir).unwrap();
@@ -394,6 +405,32 @@ async fn log_read(
         .local_read(h, kind, &json!({"id":FIRST,"step":step,"bytes":bytes}))
         .await?;
     Ok(STANDARD.decode(reply.value.unwrap()["data"].as_str().unwrap())?)
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_log_skips_pack_and_bounds_expanding_redactions() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let mut data = b"seed=s\n".repeat(9000);
+    data.extend_from_slice(b"diagnostic\xff\n");
+    let worker = log_fixture(root.path(), h.as_ref(), &data).await;
+    let got = worker
+        .local_read(
+            h.as_ref(),
+            "req.builder.log",
+            &json!({"id":FIRST,"step":null}),
+        )
+        .await
+        .unwrap();
+    let bytes = STANDARD
+        .decode(got.value.unwrap()["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes.len(), crate::log::MAX as usize);
+    assert!(bytes.starts_with(b"[redacted]"));
+    let result = log_read(&worker, h.as_ref(), "check", Some("63000-64000"))
+        .await
+        .unwrap();
+    assert_eq!(result, b"diagnostic?\n");
 }
 
 #[tokio::test(start_paused = true)]
@@ -536,6 +573,12 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
             hgl_ai_kit::hub::Place::new("EVT", 1),
         )
         .unwrap();
+        if action == "landed" {
+            worker
+                .record_landing(h.as_ref(), 87, json!({"repo":"demo","pr":40,"builds":[]}))
+                .await
+                .unwrap();
+        }
         let cleanup = worker.handle(h.clone(), &message);
         tokio::pin!(cleanup);
         assert!(cleanup.as_mut().now_or_never().is_none());

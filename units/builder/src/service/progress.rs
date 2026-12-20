@@ -15,17 +15,16 @@ impl Worker {
         let usual = usual_ms(h.as_ref(), r).await?;
         let id = field(r, "id")?.to_owned();
         let runtime = tokio::runtime::Handle::current();
-        let task = r["issue"]
-            .as_u64()
+        let task = task_issue(r)
             .filter(|&issue| issue > 0)
             .map(|issue| json!({"repo":r["repo"],"issue":issue}));
-        let about =
-            serde_json::from_value::<About>(r["asked"]["request"]["env"]["about"].clone()).ok();
+        let about = change(r);
         lane.remember_log(&id, &job.opts.log_dir)?;
         let run = move || {
             let total = job.recipe.steps.len()
                 + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
-            let mut last = None;
+            let mut running = BTreeSet::new();
+            let mut last_done = None;
             let mut seq = 0;
             let mut progress = |s: &Summary| {
                 let done = s
@@ -33,32 +32,43 @@ impl Worker {
                     .iter()
                     .filter(|row| row.status != StepStatus::Running)
                     .count();
-                let step = s.steps.iter().find(|row| row.status == StepStatus::Running);
-                let state = (done, step.map(|s| s.name.clone()));
-                if last.as_ref() == Some(&state) {
+                if let Err(e) = crate::store::write_status(&job.opts.log_dir, s) {
+                    tracing::error!(%id,%e,"could not save running status");
+                    cancel.cancel();
                     return;
                 }
-                last = Some(state);
-                let mut fields = vec![json!({"name":"steps","value":done,"total":total})];
-                if let Some(step) = step {
-                    fields.push(json!({"name":"step","value":step.name}));
+                let now: BTreeSet<_> = s
+                    .steps
+                    .iter()
+                    .filter(|row| row.status == StepStatus::Running)
+                    .map(|s| s.name.clone())
+                    .collect();
+                let mut changes: Vec<_> = now.difference(&running).cloned().map(Some).collect();
+                if last_done != Some(done) {
+                    changes.insert(0, None);
                 }
-                fields.push(json!({"name":"elapsed_s","value":s.wall_ms/1000,"unit":"s"}));
-                if let Some(ms) = usual {
-                    fields.push(json!({"name":"usual_s","value":ms/1000,"unit":"s"}));
-                }
-                let mut body = json!({"work":{"kind":"build","id":id},"platform":lane.platform(),"fields":fields});
-                if let Some(t) = &task {
-                    body["task"] = t.clone();
-                }
-                let mut p =
-                    Draft::new("evt.builder.progress", body).id(format!("progress-{id}-{seq}"));
-                if let Some(a) = &about {
-                    p = p.about(a.clone());
-                }
-                seq += 1;
-                if runtime.block_on(h.publish(p)).is_err() {
-                    cancel.cancel();
+                running = now;
+                last_done = Some(done);
+                for step in changes {
+                    let mut fields = vec![json!({"name":"steps","value":done,"total":total})];
+                    if let Some(step) = step {
+                        fields.push(json!({"name":"step","value":step}));
+                    }
+                    fields.push(json!({"name":"elapsed_s","value":s.wall_ms/1000,"unit":"s"}));
+                    if let Some(ms) = usual {
+                        fields.push(json!({"name":"usual_s","value":ms/1000,"unit":"s"}));
+                    }
+                    let mut body = json!({"work":{"kind":"build","id":id},"platform":lane.platform(),"fields":fields});
+                    if let Some(t) = &task {
+                        body["task"] = t.clone();
+                    }
+                    let p =
+                        Draft::new("evt.builder.progress", body).id(format!("progress-{id}-{seq}"));
+                    let p = p.about(about.clone());
+                    seq += 1;
+                    if runtime.block_on(h.publish(p)).is_err() {
+                        cancel.cancel();
+                    }
                 }
             };
             lane.execute_job(&job, &cancel, &mut progress)

@@ -14,6 +14,53 @@ use std::{
     path::Path,
 };
 
+// Resolve in the Git tree. No checkout symlink is ever followed, even
+// if a step replaced the working copy of the link or its target.
+fn tracked_target(lane: &Lane, src: &str, dir: &str, link: &str) -> Result<String> {
+    let mut path = link.to_owned();
+    let mut visited = BTreeSet::new();
+    loop {
+        ensure!(
+            visited.len() < 40 && visited.insert(path.clone()),
+            "cyclic test link"
+        );
+        let target = lane.git(src, &["show", &format!("HEAD:{dir}/{path}")])?;
+        ensure!(
+            !target.starts_with('/') && !target.contains(['\\', '*', '?', ':', '\n', '\r']),
+            "invalid test link"
+        );
+        let mut parts: Vec<_> = path.split('/').collect();
+        parts.pop();
+        for component in target.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    parts.pop().context("test link leaves unit")?;
+                }
+                value => parts.push(value),
+            }
+        }
+        path = parts.join("/");
+        let item = lane.git(
+            src,
+            &[
+                "--literal-pathspecs",
+                "ls-tree",
+                "HEAD",
+                "--",
+                &format!("{dir}/{path}"),
+            ],
+        )?;
+        if item.starts_with("100") {
+            return Ok(path);
+        }
+        ensure!(
+            item.starts_with("120000 blob "),
+            "test link needs a tracked file"
+        );
+    }
+}
+
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
     let root = lane.cfg.root.join("artifacts");
     fs::create_dir_all(&root)?;
@@ -67,8 +114,10 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                         && !name.is_empty(),
                     "invalid target"
                 );
+                let exe = exe.replace('\\', "/");
                 ensure!(
-                    Path::new(exe).starts_with(&job.ws.build),
+                    Path::new(&exe).starts_with(job.ws.build.replace('\\', "/"))
+                        && !exe.split('/').any(|p| p == ".."),
                     "program outside build directory"
                 );
                 let (dir, kind) = if v["profile"]["test"] == true {
@@ -81,35 +130,45 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     ("bin", "")
                 };
                 let key = (dir, name.to_owned(), kind.to_owned());
-                if let Some(previous) = programs.insert(key, exe.to_owned()) {
-                    ensure!(previous == exe, "duplicate executable {name}");
-                }
+                programs
+                    .entry(key)
+                    .or_insert_with(BTreeSet::new)
+                    .insert(exe);
             }
         }
     }
     // Cargo emits in completion order. Give an integration test precedence over
     // a library, then a binary, for the unsuffixed tests/<name> entry point.
-    for ((dir, name, kind), exe) in programs.into_iter().rev() {
-        let mut rel = format!("pack/{dir}/{name}");
-        if dir == "tests" && tmp.path().join(&rel).exists() {
-            rel.push_str(&format!(".{kind}"));
+    for ((dir, name, kind), executables) in programs.into_iter().rev() {
+        for (index, exe) in executables.into_iter().enumerate() {
+            let mut rel = format!("pack/{dir}/{name}");
+            if dir == "tests" && tmp.path().join(&rel).exists() {
+                rel.push_str(&format!(".{kind}"));
+            }
+            if index > 0 {
+                rel = format!("pack/variants/{index}/{dir}/{name}.{kind}")
+                    .trim_end_matches('.')
+                    .into();
+            }
+            let dest = tmp.path().join(&rel);
+            let staging = tempfile::tempdir_in(&root)?;
+            fs::create_dir_all(dest.parent().unwrap())?;
+            ensure!(!dest.exists(), "duplicate executable {name}");
+            let files = lane.exec.collect(
+                &job.ws,
+                ".",
+                &[exe],
+                &[],
+                ArtifactTarget {
+                    dir: staging.path(),
+                    seen: &mut BTreeSet::new(),
+                },
+                cancel,
+            );
+            ensure!(files.len() == 1, "could not collect {name}");
+            fs::rename(&files[0], dest)?;
+            names.insert(format!("artifacts/{rel}"));
         }
-        let dest = tmp.path().join(&rel);
-        ensure!(!dest.exists(), "duplicate executable {name}");
-        let files = lane.exec.collect(
-            &job.ws,
-            ".",
-            &[exe],
-            &[],
-            ArtifactTarget {
-                dir: dest.parent().unwrap(),
-                seen: &mut BTreeSet::new(),
-            },
-            cancel,
-        );
-        ensure!(files.len() == 1, "could not collect {name}");
-        fs::rename(&files[0], dest)?;
-        names.insert(format!("artifacts/{rel}"));
     }
     let unit = job.recipe.unit.as_deref().context("no unit")?;
     let dir = format!("units/{unit}");
@@ -120,7 +179,6 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         &[
             "ls-tree",
             "-r",
-            "--name-only",
             "HEAD",
             "--",
             &format!("{dir}/tests.toml"),
@@ -131,17 +189,25 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         ],
     )?;
     let mut inventory = BTreeMap::<String, Vec<String>>::new();
-    for path in list.lines() {
+    let mut links = BTreeMap::new();
+    for entry in list.lines() {
+        let (info, path) = entry.split_once('\t').context("invalid Git entry")?;
         let rel = path
             .strip_prefix(&format!("{dir}/"))
             .context("unexpected test path")?;
         ensure!(
             rel.split('/')
-                .all(|p| !matches!(p, "." | ".." | "") && !p.contains(['*', '?', '$', '\\'])),
+                .all(|p| !matches!(p, "." | ".." | "") && !p.contains(['*', '?', '\\'])),
             "invalid script name"
         );
         let (base, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-        inventory.entry(base.into()).or_default().push(name.into());
+        let patterns = inventory.entry(base.into()).or_default();
+        if info.starts_with("120000 blob ") {
+            links.insert(rel, tracked_target(lane, &job.ws.src, &dir, rel)?);
+        } else {
+            ensure!(info.starts_with("100"), "unsupported tracked test entry");
+            patterns.push(name.into());
+        }
     }
     for (base, patterns) in inventory {
         let pack = tmp.path().join("pack");
@@ -162,22 +228,57 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             !patterns.iter().any(|name| dest.join(name).exists()),
             "test program name collision"
         );
-        let files = lane.exec.collect(
-            &job.ws,
-            &format!("{dir}/{base}"),
-            &patterns,
-            &[],
-            ArtifactTarget {
-                dir: &dest,
-                seen: &mut BTreeSet::new(),
-            },
-            cancel,
-        );
-        ensure!(files.len() == patterns.len(), "missing test file");
-        for file in files {
+        for patterns in patterns.chunks(crate::exec::ARTIFACT_FILES) {
+            let files = lane.exec.collect(
+                &job.ws,
+                &format!("{dir}/{base}"),
+                patterns,
+                &[],
+                ArtifactTarget {
+                    dir: &dest,
+                    seen: &mut BTreeSet::new(),
+                },
+                cancel,
+            );
+            ensure!(files.len() == patterns.len(), "missing test file");
+            ensure!(
+                patterns.iter().all(|p| dest.join(p).is_file()),
+                "wrong test file"
+            );
+            for file in files {
+                names.insert(format!(
+                    "artifacts/{}",
+                    file.strip_prefix(tmp.path())?.display()
+                ));
+            }
+        }
+        for (link, source) in &links {
+            let (parent, name) = link.rsplit_once('/').unwrap_or(("", link));
+            if parent != base {
+                continue;
+            }
+            let staging = tempfile::tempdir_in(&root)?;
+            let files = lane.exec.collect(
+                &job.ws,
+                &dir,
+                std::slice::from_ref(source),
+                &[],
+                ArtifactTarget {
+                    dir: staging.path(),
+                    seen: &mut BTreeSet::new(),
+                },
+                cancel,
+            );
+            let to = dest.join(name);
+            ensure!(
+                files.len() == 1 && !to.exists(),
+                "cannot materialize tracked link {link}"
+            );
+            fs::create_dir_all(&dest)?;
+            fs::rename(&files[0], &to)?;
             names.insert(format!(
                 "artifacts/{}",
-                file.strip_prefix(tmp.path())?.display()
+                to.strip_prefix(tmp.path())?.display()
             ));
         }
     }

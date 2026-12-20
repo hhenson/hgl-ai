@@ -401,6 +401,12 @@ pub struct Tests {
     pub failures: Vec<TestFailure>,
 }
 
+impl Tests {
+    fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Why a build did not run, where the prose in [`Summary::reason`] is not enough for a
 /// consumer to tell a request error from a builder failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,7 +526,7 @@ pub struct Summary {
     pub errors: Vec<Diag>,
     #[serde(default)]
     pub errors_total: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Tests::empty")]
     pub tests: Tests,
     #[serde(default)]
     pub warnings_total: u64,

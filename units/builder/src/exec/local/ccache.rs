@@ -147,7 +147,7 @@ pub(crate) fn configure(
         (TOOL_ENV, tools.ccache.display().to_string()),
         ("HGL_AI_CXX_HOST", std::env::consts::OS.into()),
         ("CCACHE_CONFIGPATH", "/dev/null".into()),
-        // The executor recreates build even in a warm slot. All selected
+        // The executor clears this directory after each build. All selected
         // archives and namespaces in this job share one cleanup budget.
         ("CCACHE_DIR", format!("{}/ccache", ws.build)),
         ("CCACHE_MAXSIZE", "32G".into()),

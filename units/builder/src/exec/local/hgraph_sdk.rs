@@ -432,7 +432,9 @@ impl Provision<'_> {
         }
         let cap = crate::cap::CapSpec::new(MEM).with_time(crate::driver::SDK_BUILD);
         let result = (|| -> io::Result<_> {
-            let recorded = local.launcher.start("step", &roots)?;
+            let recorded = local
+                .launcher
+                .start(if create { "fetch" } else { "step" }, &roots)?;
             let _reservation = reservation;
             let run = recorded.run_piped(&cmd, cap, &self.opts.log_dir.join(LOG), self.cancel);
             Ok(run)

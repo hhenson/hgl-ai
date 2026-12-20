@@ -16,9 +16,21 @@ async fn replace(h: &dyn Hub, name: &str, v: Value) -> Result<u64> {
 }
 
 impl Worker {
+    pub async fn shutdown_remote(&self) {
+        self.lane.disconnect().await;
+    }
     pub async fn start(&self, h: Bus) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        if let Some(ssh) = &self.lane.ssh {
+            let mut reachable = ssh.conn().watch();
+            reachable.wait_for(|up| *up).await?;
+        }
         let host = &self.lane.cfg.host;
         let owner = format!("doc.builder.owner.{host}");
+        let epoch = h
+            .clock()
+            .now()
+            .timestamp_nanos_opt()
+            .context("invalid builder start")?;
         let generation = replace(
             h.as_ref(),
             &owner,
@@ -28,11 +40,12 @@ impl Worker {
         let lane = self.lane.clone();
         tokio::task::spawn_blocking(move || {
             lane.exec
-                .set_owner(1, generation)
+                .set_owner(i128::from(epoch), generation)
                 .and_then(|()| lane.exec.take_over(&Cancel::default()))
                 .map_err(|e| anyhow::anyhow!("cannot take over: {e:?}"))
         })
         .await??;
+        self.lane.reclaim_shells()?;
         let mut ownership = h.doc_watch(&owner).await?;
         ensure!(
             h.doc_get(&owner)

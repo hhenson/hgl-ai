@@ -9,6 +9,10 @@ const HISTORY: usize = 10;
 #[derive(Default)]
 pub(super) struct Peaks(BTreeMap<String, BTreeMap<String, VecDeque<u64>>>);
 
+pub(super) fn namespace(repo: &str, unit: Option<&str>) -> String {
+    unit.map_or_else(|| repo.into(), |unit| format!("{repo}/{unit}"))
+}
+
 fn measured(step: &StepSummary) -> Option<u64> {
     step.peak_bytes
         .filter(|n| *n > 0 && step.status == StepStatus::Pass)
@@ -20,17 +24,45 @@ impl Peaks {
         // dropping the full summary before opening the next one.
         type Recent = BTreeMap<(Option<String>, String), u64>;
         let mut saved: BTreeMap<(String, String), Recent> = BTreeMap::new();
-        for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
+        let index = logs.with_file_name("log-index");
+        for entry in [logs, &index]
+            .into_iter()
+            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+        {
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
             };
-            if check_build_id(&id).is_ok()
-                && let Some((s, _)) = crate::store::saved_builder_generation(&entry.path(), &id)
+            if check_build_id(&id).is_err() {
+                continue;
+            }
+            let path = entry.path();
+            let dir = if path.parent() == Some(index.as_path()) {
+                if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                    continue;
+                }
+                let Ok(target) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let target = std::path::PathBuf::from(target);
+                if !target.is_absolute() || !target.ends_with(&id) {
+                    continue;
+                }
+                target
+            } else {
+                path
+            };
+            if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && !dir.join("unit").is_symlink()
+                && let Some((s, _)) = crate::store::saved_builder_generation(&dir, &id)
                 && s.reused.is_none()
             {
+                let unit = std::fs::read_to_string(dir.join("unit"))
+                    .ok()
+                    .filter(|u| crate::recipe::name_ok(u));
+                let key = namespace(&s.repo, unit.as_deref());
                 for step in s.steps {
                     if let Some(peak) = measured(&step) {
-                        let recent = saved.entry((s.repo.clone(), step.name)).or_default();
+                        let recent = saved.entry((key.clone(), step.name)).or_default();
                         recent.insert((s.ended_at.clone(), id.clone()), peak);
                         if recent.len() > HISTORY {
                             recent.pop_first();
@@ -86,6 +118,15 @@ mod tests {
         }))
         .unwrap();
         crate::store::write_builder_final(&dir.path().join(&run.id), &run, 1).unwrap();
+        let index = dir.path().join("log-index");
+        std::fs::create_dir(&index).unwrap();
+        let task = dir.path().join("task/logs").join(&run.id);
+        crate::store::write_builder_final(&task, &run, 1).unwrap();
+        std::fs::write(task.join("unit"), "common").unwrap();
+        std::fs::write(index.join(&run.id), task.to_str().unwrap()).unwrap();
+        let from_task = Peaks::load(&dir.path().join("logs"));
+        assert_eq!(from_task.expected("demo/common", "test", 10), Some(55));
+        assert_eq!(from_task.expected("demo/other", "test", 10), None);
         run.reused = Some(crate::build::Reused {
             from: run.id.clone(),
             host: run.host.clone(),

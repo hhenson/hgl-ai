@@ -31,12 +31,53 @@ async fn service() {
 #[test]
 fn recipe() {
     let e = examples::Examples::new();
-    let c = Contracts::open(&e.roots()).unwrap();
+    let mut c = Contracts::open(&e.roots()).unwrap();
     let (ok, bad) = c.examples("file.builder.recipe.v1").unwrap();
     for (examples, good) in [(ok, true), (bad, false)] {
         for ex in examples {
+            if good {
+                let more = c.with_unknown("file.builder.recipe.v1", &ex.value);
+                hgl_ai_builder::Recipe::parse(&toml::to_string(&more).unwrap()).unwrap();
+            }
             let r = hgl_ai_builder::Recipe::parse(&toml::to_string(&ex.value).unwrap());
             assert_eq!(r.is_ok(), good, "{}: {r:?}", ex.file.display());
+        }
+    }
+}
+
+#[test]
+fn step_and_release_files() {
+    let e = examples::Examples::new();
+    let mut c = Contracts::open(&e.roots()).unwrap();
+    for id in ["step.v1", "file.release.release.v1"] {
+        let (ok, bad) = c.examples(id).unwrap();
+        for (examples, good) in [(ok, true), (bad, false)] {
+            for ex in examples {
+                let value = if good {
+                    c.with_unknown(id, &ex.value)
+                } else {
+                    ex.value
+                };
+                if id == "step.v1" {
+                    let recipe = serde_json::json!({"repo":"demo","unit":"demo","step":[value],
+                        "git":[{"name":"fixtures","repo":"demo","rev":"1".repeat(40)}],
+                        "source":[{"name":"date","url":"https://example.org/date.tar.gz","sha256":"a".repeat(64)}]});
+                    let r = hgl_ai_builder::Recipe::parse(&toml::to_string(&recipe).unwrap());
+                    assert_eq!(r.is_ok(), good, "{} {r:?}", ex.file.display());
+                } else {
+                    let problems = c.check(id, &value);
+                    assert_eq!(
+                        problems.is_empty(),
+                        good,
+                        "{} {problems:?}",
+                        ex.file.display()
+                    );
+                    if good {
+                        let _: serde_json::Value =
+                            toml::from_str(&toml::to_string(&value).unwrap()).unwrap();
+                    }
+                }
+            }
         }
     }
 }

@@ -9,6 +9,7 @@
 //! script passed as `-EncodedCommand`, so no quoting passes through `cmd.exe`), or POSIX
 //! `sh`. There is no memory cap on a remote.
 
+mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -423,33 +424,67 @@ rm -rf {p}\n}}",
         }
     }
 
-    /// File size, source version and full path, separated by spaces.
+    fn checked_item(self, path: &str) -> String {
+        format!(
+            r#"$ErrorActionPreference='Stop'
+$item=Get-Item -Force -LiteralPath {}
+for ($p=$item; $null -ne $p;) {{
+  if ($p.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 1 }}
+  if ($p.PSIsContainer) {{ $p=$p.Parent }} else {{ $p=$p.Directory }}
+}}"#,
+            self.quote(path)
+        )
+    }
+
+    /// Keep the pattern data, including when Git supplied a tracked name.
     pub fn list(self, dir: &str, pattern: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "Get-ChildItem -LiteralPath {} -File -Filter {} -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.Length) $($_.LastWriteTimeUtc.Ticks) $($_.FullName)\" }}",
-                self.quote(dir),
+                r#"{}
+Get-ChildItem -Force -LiteralPath $item.FullName -File -Filter {} | Where-Object {{ !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }} | ForEach-Object {{ "$($_.Length) $($_.LastWriteTimeUtc.Ticks) $($_.FullName)" }}"#,
+                self.checked_item(dir),
                 self.quote(pattern)
             ),
-            // The pattern is left unquoted for the shell to expand; recipes refuse quotes
-            // and separators in artifacts.
-            Dialect::Posix => format!(
-                "cd {} 2>/dev/null && for f in {pattern}; do [ -f \"$f\" ] || continue; \
-                 v=$(stat -c '%i:%y' \"./$f\" 2>/dev/null || stat -f '%i:%Fm' \"./$f\") || continue; \
-                 printf '%s %s %s/%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(echo \"$v\" | tr ' ' _)\" \"$(pwd)\" \"$f\"; done; true",
-                self.quote(dir)
-            ),
+            Dialect::Posix => {
+                let matches = if pattern.contains(['*', '?']) {
+                    "case \"$name\" in $pattern) ;; *) continue ;; esac"
+                } else {
+                    "[ \"$name\" = \"$pattern\" ] || continue"
+                };
+                format!(
+                    r#"dir={}; pattern={}
+cd -P "$dir" && [ "$(pwd -P)" = "$dir" ] || exit 1
+for f in ./* ./.[!.]* ./..?*; do
+ name=${{f#./}}
+ {matches}
+ [ ! -L "$f" ] && [ -f "$f" ] || continue
+ x=-; [ ! -x "$f" ] || x=x
+ v=$(stat -c '%s %i:%y' "$f") || continue
+ printf '%s %s:%s %s/%s\n' "${{v%% *}}" "$x" "$(printf '%s' "${{v#* }}" | tr ' ' _)" "$dir" "$name"
+done"#,
+                    self.quote(dir),
+                    self.quote(pattern)
+                )
+            }
         }
     }
 
-    /// Writes file `p` to stdout, byte for byte, streamed (never read whole).
     pub fn cat(self, p: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "$f = [IO.File]::OpenRead({})\n$o = [Console]::OpenStandardOutput()\n$f.CopyTo($o)\n$o.Flush()\n$f.Close()",
-                self.quote(p)
+                "{}\n$f = [IO.File]::OpenRead($item.FullName)\n$o = [Console]::OpenStandardOutput()\n$f.CopyTo($o)\n$o.Flush()\n$f.Close()",
+                self.checked_item(p)
             ),
-            Dialect::Posix => format!("cat {}", self.quote(p)),
+            Dialect::Posix => {
+                let Some((dir, file)) = p.rsplit_once('/') else {
+                    return "exit 1".into();
+                };
+                format!(
+                    "dir={}; cd -P \"$dir\" && [ \"$(pwd -P)\" = \"$dir\" ] && dd if=./{} iflag=nofollow,nonblock status=none",
+                    self.quote(dir),
+                    self.quote(file)
+                )
+            }
         }
     }
 
@@ -3109,6 +3144,19 @@ impl Executor for Ssh {
             } else {
                 format!("{}/{cwd}/{p}", ws.src)
             };
+            let full = full
+                .split('/')
+                .filter(|part| *part != ".")
+                .collect::<Vec<_>>()
+                .join("/");
+            if full.contains(['\r', '\n'])
+                || full.split('/').any(|part| part == "..")
+                || ![&ws.src, &ws.build, &ws.tmp].iter().any(|root| {
+                    !root.is_empty() && full.starts_with(&format!("{}/", root.replace('\\', "/")))
+                })
+            {
+                continue;
+            }
             let Some((dir, pat)) = full.rsplit_once('/') else {
                 continue;
             };
@@ -3128,6 +3176,18 @@ impl Executor for Ssh {
                 let Some((version, f)) = f.split_once(' ') else {
                     continue;
                 };
+                let normal = f.replace('\\', "/");
+                let Some((parent, name)) = normal.rsplit_once('/') else {
+                    continue;
+                };
+                if !parent.eq_ignore_ascii_case(dir)
+                    || name.contains(':')
+                    || !super::wildcard(pat, name)
+                {
+                    continue;
+                }
+                let source = format!("{dir}/{name}");
+                let f = source.as_str();
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
@@ -3147,13 +3207,26 @@ impl Executor for Ssh {
                     continue;
                 }
                 let to = dest.join(&name);
-                match self.fetch(f, &to, budget, ARTIFACT_TIMEOUT, cancel) {
-                    Some(n) => {
+                let Ok(tmp) = tempfile::NamedTempFile::new_in(dest) else {
+                    continue;
+                };
+                if let Some(n) = self.fetch(f, tmp.path(), budget, ARTIFACT_TIMEOUT, cancel)
+                    && n == size
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = if version.starts_with("x:") {
+                        0o755
+                    } else {
+                        0o644
+                    };
+                    if tmp
+                        .as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(mode))
+                        .is_ok()
+                        && tmp.persist(to.as_path()).is_ok()
+                    {
                         total += n;
                         out.push(to);
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&to);
                     }
                 }
             }
@@ -3162,8 +3235,10 @@ impl Executor for Ssh {
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
-        self.fence_windows_starts(None)?;
-        self.kill_orphans()?;
+        if !ws.slot || ws.clone.is_some() {
+            self.fence_windows_starts(None)?;
+            self.kill_orphans()?;
+        }
         remove_job(self, ws)
     }
 
@@ -3634,6 +3709,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn tracked_names_are_data_and_collection_checks_links() {
+        let name = "suite 'a'; example";
+        let d = Dialect::Posix;
+        let command = d.list("/w/src", name);
+        assert!(command.contains(&format!("pattern={}", d.quote(name))));
+        assert!(command.contains("! -L") && command.contains("pwd -P"));
+        assert!(d.cat("/w/src/out").contains("nofollow"));
+        let d = Dialect::PowerShell;
+        assert!(d.list("C:/w/src", name).contains("ReparsePoint"));
+        assert!(d.cat("C:/w/src/out").contains("ReparsePoint"));
+    }
 
     #[test]
     fn is_dir_refuses_a_link() {

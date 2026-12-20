@@ -104,7 +104,7 @@ impl Local {
     /// `<root>/records`, its container a slice where cgroups prove it empty, else a
     /// session; job directories and clones in the lane's current generation of roots.
     pub fn recorded(self) -> std::io::Result<Self> {
-        self.recorded_with(Method::Rlimit)
+        self.recorded_with(Method::detect())
     }
 
     /// [`Local::recorded`] with the containers of `method`.
@@ -525,18 +525,43 @@ impl Local {
     }
 
     /// Never grant a step its logs or the rest of the task place.
-    fn step_roots(ws: &Workspace, cargo: Option<&CargoPaths>) -> Vec<PathBuf> {
-        let mut roots: Vec<PathBuf> = [&ws.src, &ws.build, &ws.tmp]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from)
-            .collect();
+    fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
+        let mut roots = vec![PathBuf::from(&ws.build)];
+        if let Some(path) = &step.scratch {
+            let scratch = Path::new(path);
+            if scratch.parent() != Some(Path::new(&ws.tmp).canonicalize()?.as_path())
+                || !scratch.symlink_metadata()?.is_dir()
+            {
+                return Err(std::io::Error::other("invalid step scratch"));
+            }
+            roots.push(scratch.into());
+        }
+        let cargo = step.cargo.as_ref();
         match cargo {
-            Some(CargoPaths::BuilderLease(slot)) => roots.push(slot.clone()),
+            Some(CargoPaths::BuilderLease(slot)) => {
+                if slot.parent() != Some(self.cargo_cache_dir().as_path())
+                    || !slot.symlink_metadata()?.is_dir()
+                {
+                    return Err(std::io::Error::other("unexpected Cargo lease directory"));
+                }
+                roots.push(slot.clone());
+            }
             Some(CargoPaths::Task { home }) => roots.push(home.clone()),
             None => {}
         }
-        roots
+        if self.platform == Platform::Macos && self.require_seatbelt {
+            let paths = self.seatbelt_roots(&crate::cache::service_home()?);
+            let home = step_cargo_home(&paths.cache, cargo);
+            if !roots.contains(&home) {
+                roots.push(home)
+            }
+        }
+        for root in &roots {
+            if root.is_symlink() {
+                return Err(std::io::Error::other("symlink in writable paths"));
+            }
+        }
+        Ok(roots)
     }
 
     /// Run a step's `cmd`, recorded, with its log as stdout and stderr.
@@ -549,9 +574,10 @@ impl Local {
         log: &Path,
         cancel: &Cancel,
     ) -> std::io::Result<StepRun> {
-        let roots = Self::step_roots(ws, step.cargo.as_ref());
+        let roots = self.step_roots(ws, step)?;
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let mut launch = self.launcher.start("step", &roots)?;
+        launch.registration = step.slice.clone();
         let cmd = cmd(&mut launch)?;
         Ok(launch.run(&cmd, spec, log, cancel))
     }
@@ -565,7 +591,16 @@ impl Local {
         cap: CapSpec,
     ) -> std::io::Result<StepRun> {
         let work = Path::new(ws.job.as_ref().unwrap_or(&ws.src));
-        let mut paths = vec![];
+        let home = crate::cache::service_home()?;
+        let roots = self.seatbelt_roots(&home);
+        let cargo = step_cargo_home(&roots.cache, step.cargo.as_ref());
+        let mut paths = vec![
+            ("HOME".into(), home.into_os_string()),
+            ("CARGO_HOME".into(), cargo.into_os_string()),
+        ];
+        if let Some(dir) = roots.rustup_home {
+            paths.push(("RUSTUP_HOME".into(), dir.into_os_string()));
+        }
         if let Some(tmp) = &step.scratch {
             paths.push(("TMPDIR".into(), tmp.into()));
         }
@@ -853,10 +888,14 @@ impl Local {
         let archives = super::source::archive_dir(&self.sources_dir())?;
         // This build's own directory, beside any other build sharing the build directory.
         let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
-        let mut runner = |cmd: &Command, log: &Path, run: &Path, _| match self
-            .launcher
-            .start("source", &[run])
-        {
+        let mut runner = |cmd: &Command, log: &Path, run: &Path, phase| match self.launcher.start(
+            if phase == super::source::Phase::Download {
+                "fetch"
+            } else {
+                "source"
+            },
+            &[run],
+        ) {
             Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
             Err(e) => StepRun {
                 error: Some(format!("recording a source command: {e}")),
@@ -1532,7 +1571,16 @@ cargo fetch --offline --locked --target "$host""#;
             .with_address_limit(step.address_limit);
         // A lane that owns its rustup home names it to every step (BUILD-19).
         let rustup = self.toolchain_dir();
-        let direct = |_: &mut super::launch::Launch| {
+        let direct = |launch: &mut super::launch::Launch| {
+            if ws.job.is_some() {
+                return inherited_step(
+                    step,
+                    &Path::new(&ws.src).join(&step.cwd),
+                    Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
+                    launch.nonce(),
+                    rustup.as_deref(),
+                );
+            }
             let mut cmd = direct_step(ws, step);
             if let Some(dir) = &rustup {
                 cmd.env("RUSTUP_HOME", dir);

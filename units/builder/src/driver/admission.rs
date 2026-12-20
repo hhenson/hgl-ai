@@ -37,7 +37,7 @@ type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
 fn host_reserve(ram: u64, configured: Option<u32>, linux: bool) -> u64 {
     match configured {
         Some(gib) => u64::from(gib) << 30,
-        None if linux => 24 << 30,
+        None if linux => (24 << 30).min(ram / 4),
         None => ram / 8,
     }
 }
@@ -264,6 +264,33 @@ pub struct Host {
     pub(crate) blocked: tokio::sync::Notify,
 }
 
+// The cap command owns the cgroup name. The private record nonce
+// identifies the processes of one reservation across launcher restarts.
+fn live_rss(nonce: &str) -> Option<u64> {
+    if !cfg!(target_os = "linux") || !crate::container::valid_nonce(nonce) {
+        return None;
+    }
+    let mut bytes = 0u64;
+    for process in crate::container::nonce_carriers(nonce) {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", process.pid())) else {
+            continue;
+        };
+        if let Some(kib) = status.lines().find_map(|l| {
+            l.strip_prefix("RssAnon:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        }) && process
+            .carries(crate::container::NONCE_ENV, nonce)
+            .unwrap_or(false)
+        {
+            bytes = bytes.saturating_add(kib.saturating_mul(1024));
+        }
+    }
+    Some(bytes)
+}
+
 impl Host {
     pub fn native(
         profiles: bool,
@@ -320,8 +347,10 @@ impl Host {
             Ok(free)
         };
         sample()?;
-        let mut pool = Self::with_ledger(total, sample, false, Some(Ledger::open(ledger)?));
+        let scopes = crate::cap::Method::detect() == crate::cap::Method::Scope;
+        let mut pool = Self::with_ledger(total, sample, scopes, Some(Ledger::open(ledger)?));
         let host = Arc::get_mut(&mut pool).expect("new pool");
+        host.rss = live_rss;
         host.profiles = profiles;
         #[cfg(target_os = "macos")]
         {
@@ -2092,6 +2121,7 @@ mod tests {
         // A configured reserve wins on either platform; the defaults differ.
         assert_eq!(host_reserve(ram, Some(16), false), 16 << 30);
         assert_eq!(host_reserve(ram, None, false), 32 << 30);
+        assert_eq!(host_reserve(16 << 30, None, true), 4 << 30);
         assert_eq!(host_reserve(ram, None, true), 24 << 30);
         assert_eq!(host_reserve(ram, Some(12), true), 12 << 30);
     }

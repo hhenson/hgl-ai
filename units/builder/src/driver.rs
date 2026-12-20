@@ -81,6 +81,7 @@ pub struct Options {
     pub only: Option<Vec<String>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
+    pub left_out: BTreeSet<String>,
     pub keep_going: bool,
     pub trigger: Trigger,
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
@@ -769,13 +770,13 @@ fn drive_at_width<const WIDTH: usize>(
         recipe.named_patterns().as_deref(),
         recipe.release.as_ref().map(|r| r.globs()).as_deref(),
     );
-    if let Some(name) = opts.without.as_deref()
-        && let Some((_, plan)) = planned.iter_mut().find(|(step, _)| step.name == name)
-    {
-        *plan = selection::StepPlan {
-            omitted: true,
-            ..Default::default()
-        };
+    for (step, plan) in &mut planned {
+        if opts.without.as_ref() == Some(&step.name) || opts.left_out.contains(&step.name) {
+            *plan = selection::StepPlan {
+                omitted: true,
+                ..Default::default()
+            };
+        }
     }
     // A gate step always runs its whole suite (hgl-ai#1698).
     let changed = if opts.gate || opts.gate_rerun {
@@ -862,8 +863,12 @@ fn drive_at_width<const WIDTH: usize>(
         }
     }
     // A stop must reach the scheduler, which records the unfinished steps for requeue.
+    let mut workspace = ws.clone();
+    if let Some(unit) = recipe.unit.as_deref() {
+        workspace.src = format!("{}/units/{unit}", ws.src);
+    }
     if runs_a_step && !cancel.is_cancelled() {
-        match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+        match exec.fetch_dependencies(&workspace, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
@@ -896,7 +901,8 @@ fn drive_at_width<const WIDTH: usize>(
         && !cancel.is_cancelled()
         && meta.builder_job
         && (opts.gate || opts.gate_rerun)
-        && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
+        && let Some(why) =
+            exec.gate_preflight(&workspace, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {
             summary: not_run(s, why),

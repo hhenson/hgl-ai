@@ -6,6 +6,7 @@ pub mod lan;
 #[serde(default)]
 pub struct Builder {
     pub concurrency: u32,
+    pub step_pool_gib: Option<u32>,
     pub step_reserve_gib: Option<u32>,
     pub step_backfill_seconds: Option<u32>,
     pub step_peak_margin_percent: Option<u32>,
