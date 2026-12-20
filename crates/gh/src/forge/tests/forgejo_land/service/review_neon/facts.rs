@@ -306,34 +306,57 @@ async fn original(r: &Rig, seq: u64) -> Note {
 // copy that differs from its retained source is refused.
 #[tokio::test]
 async fn a_routing_copy_gives_one_record_and_a_conflicting_copy_is_refused() {
-    for conflicting in [false, true] {
+    // No conflict, a delta copy, a copy naming an author seat of the change.
+    for conflict in 0..3 {
         let mut r = Box::pin(Rig::new()).await;
         Box::pin(shared(&mut r)).await;
         let seq = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
         let mut copy = original(&r, seq).await;
         copy.recipient = r.s.coord_seat.clone();
-        if conflicting {
-            let mut body = crate::state::parse_receipt(&copy.body).unwrap();
-            body.review_base = Some(r.fx.repos.base.clone());
-            copy.body = serde_json::to_string(&body).unwrap();
+        let mut body = crate::state::parse_receipt(&copy.body).unwrap();
+        match conflict {
+            0 => {}
+            1 => body.review_base = Some(r.fx.repos.base.clone()),
+            _ => {
+                // A bound copy: its sender is the reviewer it names.
+                body.reviewer = Seat::new("r9").unwrap();
+                copy.sender = body.reviewer.clone();
+                let key = crate::authors::key("alpha", 7);
+                let entry = r.b.state_get(&key).await.unwrap().unwrap();
+                let ledger = format!("{}seat r9\n", entry.value);
+                r.b.state_update(&key, &ledger, entry.revision)
+                    .await
+                    .unwrap();
+            }
         }
+        copy.body = serde_json::to_string(&body).unwrap();
         r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
             .await
             .unwrap();
         let read = report(&r).await;
         let [fact] = read.receipts.as_slice() else {
-            panic!("{conflicting}: {:?}", read.receipts);
+            panic!("{conflict}: {:?}", read.receipts);
         };
-        assert_eq!(fact.seq, seq);
+        // Every field and the authorship are the retained source's.
+        assert_eq!((fact.seq, fact.seat.as_str()), (seq, "r3"));
         assert_eq!(fact.carry, Carry::Exact, "taken from the source");
-        if conflicting {
-            assert_eq!(
-                fact.proof,
-                ProofFact::Refused("a copy of this original does not match it".into())
-            );
-        } else {
+        let item = &read.lines[1];
+        if conflict == 0 {
             assert_eq!(fact.proof, BRIDGE);
+            assert_eq!(item.status, Status::Holds, "{}", read.text());
+            continue;
         }
+        // The rule takes no credit, and item 2 says why.
+        let why = "a copy of this original does not match it";
+        assert_eq!(fact.proof, ProofFact::Refused(why.into()), "{conflict}");
+        assert_eq!(item.status, Status::Missing, "{conflict}: {}", read.text());
+        assert!(
+            item.record
+                .contains(&format!("; refused: seq {seq} (r3): {why}")),
+            "{conflict}: {}",
+            read.text()
+        );
+        assert!(!item.record.contains("author seat"), "{}", read.text());
     }
 }
 
@@ -360,12 +383,19 @@ async fn stamp_needs_the_stamp_and_live_seat_to_agree() {
     let ProofFact::Refused(why) = &fact.proof else {
         panic!("{fact:?}");
     };
-    // An unsigned stamp is refused by the fold itself.
-    assert_eq!(
-        why,
-        "no live seat record of a reviewer of the receipt family and model"
+    assert!(
+        why.starts_with("the live seat record does not match the stamp; "),
+        "{why}"
     );
     assert!(fact.runtime.known().is_err(), "{:?}", fact.runtime);
+    // The fold refuses an unsigned stamp too; item 2 names that apart.
+    assert!(
+        read.lines[1]
+            .record
+            .contains("no live seat record of a reviewer of the receipt family and model"),
+        "{}",
+        read.text()
+    );
 
     let mut r = Box::pin(Rig::new()).await;
     Box::pin(shared(&mut r)).await;
@@ -380,10 +410,64 @@ async fn stamp_needs_the_stamp_and_live_seat_to_agree() {
         panic!("{fact:?}");
     };
     assert!(why.starts_with("no stamp (a legacy receipt); "), "{why}");
+
+    // A stamp that does not say what its receipt says is no stamp proof, of
+    // a clean or of a finding; each keeps its recorded verdict.
+    for verdict in [Verdict::Clean, Verdict::Findings] {
+        let mut r = Box::pin(Rig::new()).await;
+        Box::pin(shared(&mut r)).await;
+        let mut conflicting = review_note(&r, ("r3", MODEL), Family::Gemini, verdict, "stamp");
+        conflicting.receipt_identity =
+            Some((SeatRole::Reviewer, "gemini".into(), "other-model".into()));
+        let seq = r.seat.send(&conflicting).await.unwrap().seq;
+        authored_by(&r, Family::Claude).await;
+        let read = report(&r).await;
+        let fact = read.receipts.iter().find(|f| f.seq == seq).unwrap();
+        assert_eq!(fact.verdict, verdict.as_str());
+        let ProofFact::Refused(why) = &fact.proof else {
+            panic!("{fact:?}");
+        };
+        assert!(
+            why.starts_with("the stamp is not on the original of this pull request and head; "),
+            "{why}"
+        );
+    }
+}
+
+// An unknown author task or an unread main leaves the decision missing, not
+// the records: each original keeps its record and the unknown input's reason.
+#[tokio::test]
+async fn an_unknown_author_task_keeps_each_record() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    let seq = Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await;
+    let key = crate::authors::key("alpha", 7);
+    let entry = r.b.state_get(&key).await.unwrap().unwrap();
+    let ledger: String = entry
+        .value
+        .lines()
+        .filter(|line| !line.starts_with("task "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    r.b.state_update(&key, &ledger, entry.revision)
+        .await
+        .unwrap();
+    let read = report(&r).await;
+    assert!(
+        read.text().contains(crate::authors::TASK_UNKNOWN),
+        "{}",
+        read.text()
+    );
+    assert_ne!(read.lines[1].status, Status::Holds, "{}", read.text());
+    let [fact] = read.receipts.as_slice() else {
+        panic!("{}", read.text());
+    };
+    assert_eq!((fact.seq, fact.proof.clone()), (seq, BRIDGE));
 }
 
 // Each original at the head has a record before eligibility: a contributor's
-// clean original is refused by name, and a later finding keeps its verdict.
+// clean original keeps its proof and item 2 refuses it by name; a later
+// finding keeps its verdict and its own proof, and blocks.
 #[tokio::test]
 async fn contributor_and_finding_originals_keep_their_records() {
     let mut r = Box::pin(Rig::new()).await;
@@ -399,6 +483,10 @@ async fn contributor_and_finding_originals_keep_their_records() {
         .map(|f| (f.seq, f.verdict.as_str()))
         .collect();
     assert_eq!(verdicts, [(clean, "clean"), (finding, "findings")]);
+    assert_eq!(
+        read.receipts[1].proof, BRIDGE,
+        "authenticated, not credited"
+    );
     assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
 
     let mut r = Box::pin(Rig::new()).await;
@@ -412,7 +500,7 @@ async fn contributor_and_finding_originals_keep_their_records() {
     let why = "the reviewer is an author seat of this change";
     let read = report(&r).await;
     assert_eq!(read.receipts[0].seq, seq);
-    assert_eq!(read.receipts[0].proof, ProofFact::Refused(why.into()));
+    assert_eq!(read.receipts[0].proof, BRIDGE, "eligibility is not proof");
     assert_eq!(read.lines[1].status, Status::Missing, "{}", read.text());
     assert!(
         read.lines[1]

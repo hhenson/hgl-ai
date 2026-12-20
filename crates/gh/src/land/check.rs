@@ -179,7 +179,8 @@ pub struct Review {
     pub review_base: Option<String>,
 }
 
-/// A clean typed review receipt the stamp and live seat check refuses.
+/// A typed review receipt the stamp and live seat check refuses, with its
+/// recorded verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refused {
     pub seq: u64,
@@ -187,29 +188,23 @@ pub struct Refused {
     pub family: Family,
     pub model: String,
     pub head: String,
+    pub clean: bool,
     pub review_base: Option<String>,
     pub why: &'static str,
 }
 
 impl Refused {
-    /// Its fact record: refused, with the fold's reason.
-    fn record(&self) -> hgl_ai_proto::review_facts::Receipt {
-        use hgl_ai_proto::review_facts::{Carry, Fact, MainFact, ProofFact, Receipt};
-        Receipt {
+    /// The original as recorded, for its fact record.
+    fn review(&self) -> Review {
+        Review {
             seq: self.seq,
-            seat: self.reviewer.clone(),
-            family: self.family.as_str().to_owned(),
+            reviewer: self.reviewer.clone(),
+            family: self.family,
+            head: self.head.clone(),
+            clean: self.clean,
             model: self.model.clone(),
-            effort: Fact::Unknown("not read".into()),
-            runtime: Fact::Unknown("not read".into()),
-            verdict: Verdict::Clean.as_str().to_owned(),
-            proof: ProofFact::Refused(self.why.to_owned()),
-            main: MainFact::NotCarried("the original was not read".into()),
-            carry: if self.review_base.is_some() {
-                Carry::Delta
-            } else {
-                Carry::Exact
-            },
+            waiver_reason: None,
+            review_base: self.review_base.clone(),
         }
     }
 }
@@ -241,9 +236,9 @@ pub struct Evidence {
     /// Unparseable review records must not turn an older clean into free capacity.
     pub unread: Vec<Option<String>>,
     pub reviews: Vec<Review>,
-    /// Clean review receipts the stamp and live seat check or the author seats
-    /// refuse. Item 2 names them; they decide nothing, so the owner dispatch
-    /// digest leaves them out.
+    /// Review receipts the stamp and live seat check refuses. Item 2 names
+    /// the clean ones; they decide nothing, so the owner dispatch digest
+    /// leaves them out.
     #[serde(skip)]
     pub refused: Vec<Refused>,
     pub signoffs: Vec<Signed>,
@@ -489,16 +484,14 @@ fn scoped_evidence(
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
-                ReceiptKind::Review
-                    if r.verdict == Verdict::Clean
-                        && let Some(why) = seats.review_refusal(item, &r) =>
-                {
+                ReceiptKind::Review if let Some(why) = seats.review_refusal(item, &r) => {
                     entry.refused.push(Refused {
                         seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         family: r.family,
                         model: r.model,
                         head,
+                        clean: r.verdict == Verdict::Clean,
                         review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
                         why,
                     });
@@ -705,6 +698,8 @@ pub struct Facts {
     /// can bring here (merge, same patch, generated), with carry `exact` at
     /// their own head.
     pub(crate) carried: Vec<hgl_ai_proto::review_facts::Receipt>,
+    /// The change's author seats, whose clean originals item 2 refuses.
+    pub(crate) contributors: BTreeSet<String>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -953,12 +948,26 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
             entry.why.push(why);
         }
     };
+    // Eligibility, then each failed check, from the retained source: each
+    // bound original at the head has its record, so no copy names the author.
     for r in &f.receipts {
+        if r.verdict == Verdict::Clean.as_str() && f.contributors.contains(&r.seat) {
+            add(
+                r.seq,
+                &r.seat,
+                "the reviewer is an author seat of this change".into(),
+            );
+        }
         if let Some(why) = policy::refusal(r, verified) {
             add(r.seq, &r.seat, why);
         }
     }
-    for r in f.evidence.refused.iter().filter(|r| r.head == head) {
+    for r in f
+        .evidence
+        .refused
+        .iter()
+        .filter(|r| r.clean && r.head == head)
+    {
         add(r.seq, &r.reviewer, r.why.to_owned());
     }
     for r in f
@@ -2211,7 +2220,19 @@ impl<F: Forge> Gather<'_, F> {
         let simple = false;
         let mut verified = None;
         let mut receipts = Vec::new();
-        let mut author_seats = BTreeSet::new();
+        let mut contributors = BTreeSet::new();
+        // Every bound original at the head, before the stamp check and the
+        // author seats decide its eligibility (hgl-ai#2588).
+        let originals: Vec<Review> = head
+            .as_deref()
+            .map(|head| {
+                let refused = evidence.refused.iter().map(Refused::review);
+                let mut all: Vec<Review> =
+                    evidence.reviews.iter().cloned().chain(refused).collect();
+                all.retain(|r| r.head == head);
+                all
+            })
+            .unwrap_or_default();
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
@@ -2226,74 +2247,10 @@ impl<F: Forge> Gather<'_, F> {
                     .await
                 {
                     Ok(bound) => {
-                        // Every original at the head, before eligibility.
-                        let originals: Vec<Review> = head
-                            .as_deref()
-                            .map(|head| {
-                                evidence
-                                    .reviews
-                                    .iter()
-                                    .filter(|r| r.head == head)
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let (authored, kept): (Vec<_>, Vec<_>) =
-                            std::mem::take(&mut evidence.reviews)
-                                .into_iter()
-                                .partition(|r| r.clean && bound.seats.contains(&r.reviewer));
-                        evidence.reviews = kept;
-                        author_seats.clone_from(&bound.seats);
                         evidence
-                            .refused
-                            .extend(authored.into_iter().map(|r| Refused {
-                                seq: r.seq,
-                                reviewer: r.reviewer,
-                                family: r.family,
-                                model: r.model,
-                                head: r.head,
-                                review_base: r.review_base,
-                                why: "the reviewer is an author seat of this change",
-                            }));
-                        // The same verification for every author; only the
-                        // GPT-only rule takes its stronger proofs (hgl-ai#2588).
-                        if let (Ok(main), Some(head)) = (&self.main, head.as_deref()) {
-                            let gpt = policy::gpt(&bound.families);
-                            if !originals.is_empty() {
-                                let checked = Box::pin(self.phases.time(
-                                    "verified reviews",
-                                    policy::VerifiedReviews::check(
-                                        self.bus,
-                                        self.s,
-                                        self.forge,
-                                        repo,
-                                        pr,
-                                        (head, main),
-                                        (&originals, &bound.seats),
-                                    ),
-                                ))
-                                .await;
-                                // Every other author's rule rests on the stamp
-                                // check, so an unread proof only goes unreported.
-                                let checked = match checked {
-                                    Err(e) if !gpt && !policy::stop_round(&e) => {
-                                        policy::Checked::unread(&originals, &e)
-                                    }
-                                    checked => checked?,
-                                };
-                                receipts = checked.receipts;
-                                if gpt {
-                                    verified = checked.verified;
-                                }
-                            }
-                            // The fold refused these before eligibility.
-                            for r in evidence.refused.iter().filter(|r| r.head == head) {
-                                if !receipts.iter().any(|f| f.seq == r.seq) {
-                                    receipts.push(r.record());
-                                }
-                            }
-                            receipts.sort_by_key(|f| f.seq);
-                        }
+                            .reviews
+                            .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
+                        contributors = bound.seats;
                         Ok(bound.families)
                     }
                     Err(e) if exempt => Err(reason(&e)),
@@ -2302,6 +2259,45 @@ impl<F: Forge> Gather<'_, F> {
                 }
             }
         };
+        // The same verification for every author, whatever input is unread;
+        // only the GPT-only rule takes its stronger proofs (hgl-ai#2588).
+        if let Some(head) = head.as_deref()
+            && !originals.is_empty()
+        {
+            let gpt = authors.as_deref().is_ok_and(policy::gpt);
+            // The sources the unchanged rule reads, as the dispatch reads them.
+            let rule = evidence.clean_at_head(head).map(|(seq, _)| seq).collect();
+            let checked = match &self.main {
+                Ok(main) => {
+                    let checked = Box::pin(self.phases.time(
+                        "verified reviews",
+                        policy::VerifiedReviews::check(
+                            self.bus,
+                            self.s,
+                            self.forge,
+                            repo,
+                            pr,
+                            (head, main),
+                            (&originals, &rule),
+                        ),
+                    ))
+                    .await;
+                    // Every other author's rule rests on the stamp check, so
+                    // an unread proof only goes unreported.
+                    match checked {
+                        Err(e) if !gpt && !policy::stop_round(&e) => {
+                            policy::Checked::unread(&originals, &e.to_string())
+                        }
+                        checked => checked?,
+                    }
+                }
+                Err(e) => policy::Checked::unread(&originals, &format!("main not read: {e}")),
+            };
+            receipts = checked.receipts;
+            if gpt {
+                verified = checked.verified;
+            }
+        }
 
         let carry = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
@@ -2498,7 +2494,7 @@ impl<F: Forge> Gather<'_, F> {
                         repo,
                         pr,
                         (source, main),
-                        (&originals, &author_seats),
+                        (&originals, &BTreeSet::new()),
                     ),
                 ))
                 .await;
@@ -2506,7 +2502,7 @@ impl<F: Forge> Gather<'_, F> {
                 // goes unreported.
                 carried.extend(match checked {
                     Err(e) if !policy::stop_round(&e) => {
-                        policy::Checked::unread(&originals, &e).receipts
+                        policy::Checked::unread(&originals, &e.to_string()).receipts
                     }
                     checked => checked?.receipts,
                 });
@@ -2543,6 +2539,7 @@ impl<F: Forge> Gather<'_, F> {
             verified,
             receipts,
             carried,
+            contributors,
             evidence,
             carry,
             review_chain,

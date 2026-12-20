@@ -106,6 +106,7 @@ fn refusals_stay_bounded_and_recorded_text_is_redacted() {
             family: Family::Kimi,
             model: "m".into(),
             head: head.clone(),
+            clean: true,
             review_base: None,
             why: "no live seat record of a reviewer of the receipt family and model",
         });

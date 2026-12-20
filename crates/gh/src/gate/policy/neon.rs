@@ -97,8 +97,6 @@ type Binding = (hgl_ai_proto::Runtime, Option<String>, String);
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct VerifiedReviews {
     reviews: BTreeMap<u64, Original>,
-    #[serde(skip)]
-    publishers: BTreeMap<Seat, Vec<String>>,
 }
 
 /// Why each candidate that gives no credit was refused. Verification stays
@@ -272,6 +270,21 @@ struct Original {
     confirmation: Option<u64>,
     /// How the record is authenticated: `sender`, `key` or `bridge`.
     proof: Proof,
+    /// The registry keys this proof rests on, kept with it so that only
+    /// credited proofs guard the dispatch (hgl-ai#2588).
+    #[serde(skip)]
+    pins: BTreeMap<Seat, Vec<String>>,
+}
+
+/// Keep the registry keys of `seat` that a proof rests on.
+fn keep_pin(
+    pins: &mut BTreeMap<Seat, Vec<String>>,
+    publishers: &BTreeMap<Seat, Vec<String>>,
+    seat: &Seat,
+) {
+    if let Some(keys) = publishers.get(seat) {
+        pins.insert(seat.clone(), keys.clone());
+    }
 }
 
 /// Only restricted intake or an independently resolved public user can
@@ -424,8 +437,9 @@ struct Verification {
     // that a particular assignment was completed.
     completed: BTreeMap<u64, Completion>,
     current: Option<VerifiedReviews>,
-    /// Gate only: verified full originals of an earlier main.
-    earlier: BTreeMap<u64, Original>,
+    /// Gate only: verified originals the rule takes no credit from, full
+    /// reviews of an earlier main and findings, each with its own pins.
+    uncredited: BTreeMap<u64, Original>,
     refused: Refusals,
     /// Gate only: each bound original read, verified or not.
     seen: BTreeMap<u64, Seen>,
@@ -439,6 +453,9 @@ struct Seen {
     runtime: Option<hgl_ai_proto::Runtime>,
     /// The bridge stamped the original's role, family and model.
     stamped: bool,
+    /// The stamp says what the receipt says, on the original delivery of
+    /// this pull request, head and reviewer.
+    source: bool,
     /// Every live record of the seat is a reviewer of that family and model.
     live: bool,
 }
@@ -454,19 +471,21 @@ pub(crate) struct Checked {
 
 impl Checked {
     /// Each original refused, when the proofs could not be read.
-    pub(crate) fn unread(originals: &[crate::land::check::Review], e: &crate::Error) -> Self {
+    /// One record per source, in source order.
+    pub(crate) fn unread(originals: &[crate::land::check::Review], why: &str) -> Self {
         let why = hgl_ai_proto::redact::single_line(
-            &format!("not verified: {}", crate::precheck::redact(&e.to_string())),
+            &format!("not verified: {}", crate::precheck::redact(why)),
             200,
         );
-        let mut receipts: Vec<_> = originals
-            .iter()
-            .map(|c| unread_fact(c, ProofFact::Refused(why.clone())))
-            .collect();
-        receipts.dedup_by_key(|r| r.seq);
+        let mut by_seq = BTreeMap::new();
+        for c in originals {
+            by_seq
+                .entry(c.seq)
+                .or_insert_with(|| unread_fact(c, ProofFact::Refused(why.clone())));
+        }
         Self {
             verified: None,
-            receipts,
+            receipts: by_seq.into_values().collect(),
         }
     }
 }
@@ -580,22 +599,22 @@ impl VerifiedReviews {
                             assignment: None,
                             confirmation: None,
                             proof: Proof::Sender,
+                            pins: BTreeMap::new(),
                         },
                     )
                 })
                 .collect(),
-            ..Default::default()
         }
     }
 
+    /// Whether the registry keys every credited proof rests on still hold.
     pub(crate) fn publishers_current(&self, s: &Settings) -> bool {
-        if self.publishers.is_empty() {
+        let mut pins = self.reviews.values().flat_map(|o| &o.pins).peekable();
+        if pins.peek().is_none() {
             return true;
         }
         let live = s.review_publishers.keys(&s.controller, &s.coord_seat);
-        self.publishers
-            .iter()
-            .all(|(seat, keys)| live.get(seat) == Some(keys))
+        pins.all(|(seat, keys)| live.get(seat) == Some(keys))
     }
 
     pub async fn read<'a>(
@@ -621,12 +640,13 @@ impl VerifiedReviews {
 
     /// The verification of [`Self::read`] for each original at the head, for
     /// every author: one fact record per retained source, every field taken
-    /// from that source. `contributors`: the change's author seats, whose
-    /// clean originals are reported and never verified for credit.
+    /// from that source. Eligibility, such as an author seat, is the
+    /// caller's and never changes a proof.
     ///
-    /// `verified` is exactly what [`Self::read`] gives for the clean
-    /// originals of other seats, so the unchanged rule and its dispatch
-    /// digests see the same input.
+    /// `rule`: the sources [`Self::read`] is given for the unchanged rule.
+    /// `verified` is what it gives for them, less any source a copy of which
+    /// does not match it, so the rule, its dispatch digest and the refusal
+    /// list agree.
     pub async fn check(
         bus: &Bus,
         s: &Settings,
@@ -634,21 +654,19 @@ impl VerifiedReviews {
         repo: &str,
         pr: u64,
         (head, main): (&str, &str),
-        (originals, contributors): (&[crate::land::check::Review], &BTreeSet<String>),
+        (originals, rule): (&[crate::land::check::Review], &BTreeSet<u64>),
     ) -> Result<Checked> {
-        let authored =
-            |c: &crate::land::check::Review| c.clean && contributors.contains(&c.reviewer);
         let mut by_seq = BTreeMap::<u64, Vec<&crate::land::check::Review>>::new();
         for c in originals {
             by_seq.entry(c.seq).or_default().push(c);
         }
-        // Clean originals as `read` takes them; findings are read for their
-        // record only and refused at the verdict, before any pin is kept.
-        let pairs: Vec<(u64, &str)> = by_seq
+        // Each copy's reviewer, as `read` takes them: only the source's own
+        // reviewer can verify it, so a conflicting copy proves nothing.
+        let mut pairs: Vec<(u64, &str)> = by_seq
             .iter()
-            .filter(|(_, copies)| !copies.iter().copied().any(authored))
-            .map(|(seq, copies)| (*seq, copies[0].reviewer.as_str()))
+            .flat_map(|(seq, copies)| copies.iter().map(|c| (*seq, c.reviewer.as_str())))
             .collect();
+        pairs.dedup();
         let found = Box::pin(Self::verify(
             bus,
             s,
@@ -662,15 +680,9 @@ impl VerifiedReviews {
         let global = &s.gate_rules(repo).global_paths;
         let mut proven = BTreeMap::<String, std::result::Result<(), String>>::new();
         let mut receipts = Vec::new();
+        let mut conflicting = BTreeSet::new();
         for (seq, copies) in &by_seq {
             let first = copies[0];
-            if copies.iter().copied().any(authored) {
-                receipts.push(unread_fact(
-                    first,
-                    ProofFact::Refused("the reviewer is an author seat of this change".into()),
-                ));
-                continue;
-            }
             let why = || match found.refused.0.get(seq) {
                 Some((seat, why)) => stamp_note(seat, why),
                 None => "not verified".to_owned(),
@@ -701,10 +713,11 @@ impl VerifiedReviews {
                 .current
                 .as_ref()
                 .and_then(|p| p.reviews.get(seq))
-                .or_else(|| found.earlier.get(seq));
+                .or_else(|| found.uncredited.get(seq));
             // `stamp` needs the bridge's stamp and the live seat record to
             // agree; anything less is refused with its cause.
             let proof = if !copies.iter().all(|c| copy_matches(c, r)) {
+                conflicting.insert(*seq);
                 ProofFact::Refused("a copy of this original does not match it".into())
             } else if let Some(o) = original {
                 ProofFact::Proven {
@@ -713,6 +726,11 @@ impl VerifiedReviews {
                 }
             } else if !seen.stamped {
                 ProofFact::Refused(format!("no stamp (a legacy receipt); {}", why()))
+            } else if !seen.source {
+                ProofFact::Refused(format!(
+                    "the stamp is not on the original of this pull request and head; {}",
+                    why()
+                ))
             } else if !seen.live {
                 ProofFact::Refused(format!(
                     "the live seat record does not match the stamp; {}",
@@ -743,10 +761,13 @@ impl VerifiedReviews {
                 carry: carry_of(r.review_base.as_deref()),
             });
         }
-        Ok(Checked {
-            verified: found.current,
-            receipts,
-        })
+        let verified = found.current.and_then(|mut proof| {
+            proof
+                .reviews
+                .retain(|seq, _| rule.contains(seq) && !conflicting.contains(seq));
+            (!proof.reviews.is_empty()).then_some(proof)
+        });
+        Ok(Checked { verified, receipts })
     }
 
     // Historical verification checks the original checkout at its own main.
@@ -774,12 +795,12 @@ impl VerifiedReviews {
         let publishers = s.review_publishers.keys(&s.controller, &s.coord_seat);
         let mut proof = Self::default();
         let mut completed = BTreeMap::new();
-        let mut earlier = BTreeMap::new();
+        let mut uncredited = BTreeMap::new();
         let mut refused = Refusals::default();
         let mut seen = BTreeMap::new();
         let gate = matches!(purpose, Purpose::Gate(_));
         for (seq, reviewer) in candidates {
-            if seq == 0 || proof.reviews.contains_key(&seq) || earlier.contains_key(&seq) {
+            if seq == 0 || proof.reviews.contains_key(&seq) || uncredited.contains_key(&seq) {
                 continue;
             }
             let (notes, _) = bus.read_page(&s.review_inboxes(), seq, 1).await?;
@@ -808,6 +829,15 @@ impl VerifiedReviews {
                         effort: note.receipt_effort.clone(),
                         runtime: binding(&hosts, &r).map(|(runtime, _, _)| runtime),
                         stamped: note.receipt_identity.is_some(),
+                        // A stamp proves nothing of another delivery,
+                        // pull request or head.
+                        source: Seats::review_stamp_matches(note, &r)
+                            && r.repo == repo
+                            && r.pr == pr
+                            && r.head == head
+                            && r.reviewer.as_str() == reviewer
+                            && item.msg_id.as_ref() == Some(&note.msg_id())
+                            && crate::state::forwarded_from(item.msg_id.as_deref()).is_none(),
                         live: seats.live_reviewer(&r),
                     },
                 );
@@ -840,13 +870,14 @@ impl VerifiedReviews {
                 Purpose::Gate(_) | Purpose::History { .. } | Purpose::PriorScope => &r.main,
             };
             // The caller checks delta ancestry against actual main. A full
-            // review must name that main directly.
+            // review must name that main directly. The gate authenticates a
+            // finding for its record; it never gives credit.
             if r.repo != repo
                 || r.pr != pr
                 || r.head != head
                 || (r.review_base.is_none() && r.main != main)
                 || r.reviewer.as_str() != reviewer
-                || (!matches!(purpose, Purpose::PriorScope) && r.verdict != Verdict::Clean)
+                || (matches!(purpose, Purpose::History { .. }) && r.verdict != Verdict::Clean)
                 || (matches!(purpose, Purpose::PriorScope)
                     && (note.receipt_checkout.is_none() || note.receipt_identity.is_none()))
                 || note
@@ -865,6 +896,7 @@ impl VerifiedReviews {
             let interim =
                 note.receipt_identity.is_none() || (shared && note.receipt_checkout.is_none());
             let needs_request = interim || shared || note.receipt_checkout.is_some();
+            let mut pins = BTreeMap::new();
             if interim && item.msg_id.as_ref() != Some(&note.msg_id()) {
                 refuse!(Refusal::Unbound("not the retained original"));
             }
@@ -997,10 +1029,10 @@ impl VerifiedReviews {
                     }
                 }
                 if !request.signed_sender() {
-                    proof.track(&publishers, &request.note.sender);
+                    keep_pin(&mut pins, &publishers, &request.note.sender);
                 }
                 if confirmation.is_some() {
-                    proof.track(&publishers, &s.controller);
+                    keep_pin(&mut pins, &publishers, &s.controller);
                 }
                 Some(request.seq)
             } else {
@@ -1032,26 +1064,28 @@ impl VerifiedReviews {
                 continue;
             };
             if shared {
-                proof.track(&publishers, &r.reviewer);
+                keep_pin(&mut pins, &publishers, &r.reviewer);
             }
+            let finding = r.verdict != Verdict::Clean && gate;
             let original = Original {
                 receipt: r,
                 binding: Some(live),
                 assignment: assignment_seq,
                 confirmation,
                 proof: kind,
+                pins,
             };
-            if stale {
-                earlier.insert(seq, original);
+            if stale || finding {
+                uncredited.insert(seq, original);
             } else {
                 proof.reviews.insert(seq, original);
             }
         }
-        if (!completed.is_empty() || !proof.reviews.is_empty() || !earlier.is_empty())
+        if (!completed.is_empty() || !proof.reviews.is_empty() || !uncredited.is_empty())
             && bus.notes_tail().await?.0 != generation
         {
             // Nothing read in a changed stream gives credit; say so per original.
-            for (seq, original) in proof.reviews.iter().chain(&earlier) {
+            for (seq, original) in proof.reviews.iter().chain(&uncredited) {
                 refused.0.insert(
                     *seq,
                     (
@@ -1068,19 +1102,13 @@ impl VerifiedReviews {
         }
         Ok(Verification {
             completed,
-            // An earlier-main original gives no credit under the unchanged
-            // rule, so its pins guard nothing until a rule takes `disjoint`.
+            // An uncredited original keeps its own pins, apart from the
+            // credited proofs the dispatch guard reads.
             current: (!proof.reviews.is_empty()).then_some(proof),
-            earlier,
+            uncredited,
             refused,
             seen,
         })
-    }
-
-    fn track(&mut self, publishers: &BTreeMap<Seat, Vec<String>>, seat: &Seat) {
-        if let Some(keys) = publishers.get(seat) {
-            self.publishers.insert(seat.clone(), keys.clone());
-        }
     }
 
     pub(crate) async fn prior_scope(
@@ -1179,6 +1207,28 @@ mod tests {
             checkout.main = r.head.clone();
             assert!(!checkout_matches(&ask, &r, Some(&checkout)));
         }
+    }
+
+    // Each proof keeps the registry keys it rests on: the dispatch guard reads
+    // the credited proofs' pins, and a proof leaving credit takes its own.
+    #[test]
+    fn a_proof_keeps_its_own_pins() {
+        let s = crate::testutil::settings();
+        let r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        let mut proof = VerifiedReviews::fixture([(5, r.clone()), (6, r)]);
+        assert!(proof.publishers_current(&s), "no pins: nothing to guard");
+        let original = proof.reviews.get_mut(&6).unwrap();
+        keep_pin(
+            &mut original.pins,
+            &BTreeMap::from([(Seat::new("r3").unwrap(), vec!["key".to_owned()])]),
+            &Seat::new("r3").unwrap(),
+        );
+        assert!(
+            !proof.publishers_current(&s),
+            "a revoked key guards its proof"
+        );
+        proof.reviews.remove(&6);
+        assert!(proof.publishers_current(&s), "and only its proof");
     }
 
     fn fact(
@@ -1321,12 +1371,16 @@ mod tests {
             }
             assert!(!copy_matches(&c, &r), "{change}");
         }
+        // One record per source, whatever order its copies come in.
+        let mut other = copy(&r);
+        other.seq += 1;
         let e = crate::Error::Invalid("/home/someone/hub.creds unreadable".into());
-        let unread = Checked::unread(&[copy(&r), copy(&r)], &e);
+        let unread = Checked::unread(&[copy(&r), other, copy(&r)], &e.to_string());
         assert!(unread.verified.is_none());
-        let [fact] = unread.receipts.as_slice() else {
+        let [fact, next] = unread.receipts.as_slice() else {
             panic!("{:?}", unread.receipts)
         };
+        assert_eq!((fact.seq, next.seq), (copy(&r).seq, copy(&r).seq + 1));
         let ProofFact::Refused(why) = &fact.proof else {
             panic!("{fact:?}")
         };

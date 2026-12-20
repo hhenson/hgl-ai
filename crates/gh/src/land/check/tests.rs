@@ -148,6 +148,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         verified: None,
         receipts: Vec::new(),
         carried: Vec::new(),
+        contributors: BTreeSet::new(),
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
