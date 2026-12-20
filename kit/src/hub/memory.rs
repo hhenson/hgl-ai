@@ -35,7 +35,8 @@ use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
     Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_durable, check_kv_key, check_name, covers, is_host, matches, reply_kind, unit_of,
+    check_durable, check_inbox_filters, check_kv_key, check_name, covers, is_host, matches,
+    reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -102,6 +103,7 @@ pub struct Write {
 
 #[derive(Default)]
 struct Consumer {
+    note_filters: Vec<String>,
     acked: HashSet<u64>,
     taken: HashSet<u64>,
     delivered: HashMap<u64, u64>,
@@ -1094,38 +1096,59 @@ impl Hub for MemoryClient {
             }
             self.check_read(f)?;
         }
-        Ok(self.hub.deliveries(
-            format!("{}\0{durable}", self.identity),
-            vec![EVENTS, NOTES],
-            filters.to_vec(),
-        ))
+        let name = format!("{}\0{durable}", self.identity);
+        let notes: Vec<_> = filters
+            .iter()
+            .filter(|f| stream_of(f) == Some(NOTES))
+            .cloned()
+            .collect();
+        if !notes.is_empty() {
+            self.hub
+                .lock()
+                .consumers
+                .entry(name.clone())
+                .or_default()
+                .note_filters = notes;
+        }
+        Ok(self
+            .hub
+            .deliveries(name, vec![EVENTS, NOTES], filters.to_vec()))
     }
 
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
         check_durable(durable)?;
         let filters = seat.note_filters().map_err(HubError::Invalid)?;
-        let deliveries = self.consume(durable, &filters).await?;
-        let state = self.hub.lock();
+        for f in &filters {
+            self.check_read(f)?;
+        }
+        let name = format!("{}\0{durable}", self.identity);
+        let mut state = self.hub.lock();
+        let State {
+            consumers,
+            messages,
+            ..
+        } = &mut *state;
+        let c = consumers.entry(name.clone()).or_default();
+        if c.note_filters.is_empty() {
+            c.note_filters.clone_from(&filters);
+        } else {
+            check_inbox_filters(durable, &c.note_filters, &filters)?;
+        }
         let mut opened_pending = 0;
         let mut opened_through = 0;
-        if let Some(c) = state
-            .consumers
-            .get(&format!("{}\0{durable}", self.identity))
-        {
-            // A returned note is still pending, even while absent from taken.
-            for m in &state.messages {
-                if c.delivered.contains_key(&m.order) && filters.contains(&m.subject) {
-                    opened_through = m.place.seq;
-                    if !c.acked.contains(&m.order) {
-                        opened_pending += 1;
-                    }
+        // A returned note is still pending, even while absent from taken.
+        for m in messages {
+            if c.delivered.contains_key(&m.order) && filters.contains(&m.subject) {
+                opened_through = m.place.seq;
+                if !c.acked.contains(&m.order) {
+                    opened_pending += 1;
                 }
             }
         }
         Ok(NoteInbox {
             opened_pending,
             opened_through,
-            deliveries,
+            deliveries: self.hub.deliveries(name, vec![NOTES], filters),
         })
     }
 
@@ -1262,6 +1285,23 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn inbox_checks_the_note_filters_of_a_mixed_durable() {
+        let (hub, _) = MemoryHub::scripted();
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let mut filters = seat.note_filters().unwrap();
+        filters.reverse();
+        filters.push("evt.reader.>".into());
+        drop(reader.consume("desk", &filters).await.unwrap());
+        let other = Seat::from_key("control.other").unwrap();
+        assert!(matches!(
+            reader.note_inbox("desk", &other).await,
+            Err(HubError::Invalid(_))
+        ));
+        reader.note_inbox("desk", &seat).await.unwrap();
     }
 
     #[tokio::test]

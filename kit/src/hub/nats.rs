@@ -37,7 +37,7 @@ use async_nats::jetstream::{
     consumer::{AckPolicy, DeliverPolicy, PullConsumer, pull},
     context::Publish,
     kv,
-    stream::{ConsumerError, ConsumerErrorKind},
+    stream::{ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind},
 };
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -50,7 +50,8 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
     Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_durable, check_kv_key, check_name, is_host, is_sender, is_token, reply_kind, unit_of,
+    check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender, is_token,
+    reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -65,6 +66,8 @@ pub const REPLY_PREFIX: &str = "_reply";
 pub const HISTORY: i64 = 5;
 /// A delivery not acknowledged in this time comes again (v2's `INBOX_ACK_WAIT`).
 pub const ACK_WAIT: Duration = Duration::from_secs(300);
+/// Only a seat inbox removes the pending cap on a durable note consumer.
+const INBOX_PENDING: i64 = -1;
 /// Largest message, the encoded JSON, that is sent (v2's `MAX_NOTE_BYTES`).
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Largest document: a message and what a unit keeps beside it, as a held message's
@@ -253,10 +256,70 @@ impl Conn {
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
     }
 
+    async fn consumer_info(
+        &self,
+        stream: &str,
+        name: &str,
+    ) -> Result<Option<jetstream::consumer::Info>> {
+        let subject = format!("{API_PREFIX}.CONSUMER.INFO.{stream}.{name}");
+        let s = self.stream(stream).await?;
+        self.guarded(&subject, async {
+            match s.consumer_info(name).await {
+                Ok(info) => Ok(Some(info)),
+                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(self.failed("reading a consumer", e)),
+            }
+        })
+        .await
+    }
+
+    /// JetStream preserves both the cursor and pending deliveries across
+    /// filter changes. An old raw control name can even encode another seat.
+    /// Check on every open, including Reader::reopen, before any update.
+    async fn open_inbox(&self, name: &str, config: pull::Config) -> Result<PullConsumer> {
+        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
+        let what = format!("opening {NOTES}/{name}");
+        let s = self.stream(NOTES).await?;
+        if let Some(info) = self.consumer_info(NOTES, name).await? {
+            let mut filters = info.config.filter_subjects;
+            if !info.config.filter_subject.is_empty() {
+                filters.push(info.config.filter_subject);
+            }
+            check_inbox_filters(name, &filters, &config.filter_subjects)?;
+            return self
+                .guarded(&subject, async {
+                    s.update_consumer(config)
+                        .await
+                        .map_err(|e| self.failed(&what, e))
+                })
+                .await;
+        }
+        // Even a durable created during a slot wait must never be retargeted.
+        let made = past_the_limit(
+            || s.create_consumer_strict(config.clone()),
+            |e| {
+                matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
+                if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
+            },
+        );
+        self.guarded(&subject, async {
+            Box::pin(made).await.map_err(|e| self.failed(&what, e))
+        })
+        .await
+    }
+
     /// Create or update the consumer `config` on `stream`, guarded on the subject that
     /// creates it, which names its filter: a durable where it has a durable name, else an
     /// ephemeral reader of a new name, waiting out the consumer limit.
     async fn open(&self, stream: &str, config: pull::Config) -> Result<PullConsumer> {
+        if stream == NOTES
+            && config.max_ack_pending == INBOX_PENDING
+            && let Some(name) = config.durable_name.clone()
+        {
+            return Box::pin(self.open_inbox(&name, config)).await;
+        }
         let config = match config.durable_name {
             Some(_) => config,
             None => pull::Config {
@@ -275,7 +338,7 @@ impl Conn {
         let name = name.unwrap_or_default();
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
         let s = self.stream(stream).await?;
-        let made = past_the_limit(|| s.create_consumer(config.clone()));
+        let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
         let made = self.guarded(&subject, async {
             let what = format!("opening {stream}/{name}");
             Box::pin(made).await.map_err(|e| self.failed(&what, e))
@@ -948,6 +1011,8 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
             RequestError => RequestErrorKind::TimedOut | RequestErrorKind::NoResponders,
             PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe,
             ConsumerError => ConsumerErrorKind::TimedOut,
+            jetstream::stream::ConsumerCreateStrictError => ConsumerCreateStrictErrorKind::TimedOut,
+            jetstream::stream::ConsumerUpdateError => jetstream::stream::ConsumerUpdateErrorKind::TimedOut,
             ConsumerInfoError => ConsumerInfoErrorKind::TimedOut | ConsumerInfoErrorKind::NoResponders,
             jetstream::stream::DirectGetError => jetstream::stream::DirectGetErrorKind::TimedOut,
             kv::EntryError => kv::EntryErrorKind::TimedOut,
@@ -961,11 +1026,12 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
 
 /// `create` again after each pause while it is refused at the consumer limit; any other
 /// answer, and the last refusal, is returned (`reader::past_the_limit`).
-async fn past_the_limit<T, F>(
+async fn past_the_limit<T, E: std::fmt::Display, F>(
     mut create: impl FnMut() -> F,
-) -> std::result::Result<T, ConsumerError>
+    at_limit: fn(&E) -> bool,
+) -> std::result::Result<T, E>
 where
-    F: Future<Output = std::result::Result<T, ConsumerError>>,
+    F: Future<Output = std::result::Result<T, E>>,
 {
     for pause in LIMIT_PAUSES_MS {
         match create().await {
@@ -1206,7 +1272,7 @@ impl Hub for NatsHub {
         let mut config = self.durable(durable, seat.note_filters().map_err(HubError::Invalid)?);
         // Any finite cap could hide the answer behind that many held notes.
         // Reader still pulls just one message on demand, including on reopen.
-        config.max_ack_pending = -1;
+        config.max_ack_pending = INBOX_PENDING;
         let reader = self.reader(NOTES, config).await?;
         let info = reader.consumer.cached_info();
         Ok(NoteInbox {
@@ -1234,18 +1300,8 @@ impl Hub for NatsHub {
             return Err(HubError::Invalid(why));
         }
         let name = consumer_name(identity, durable);
-        let subject = format!("{API_PREFIX}.CONSUMER.INFO.{stream}.{name}");
-        let s = self.conn.stream(stream).await?;
-        let read = async {
-            match s.consumer_info(&name).await {
-                Ok(info) => Ok(info.ack_floor.stream_sequence >= place.seq),
-                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => {
-                    Ok(false)
-                }
-                Err(e) => Err(self.conn.failed("reading a consumer", e)),
-            }
-        };
-        self.conn.guarded(&subject, read).await
+        let info = self.conn.consumer_info(stream, &name).await?;
+        Ok(info.is_some_and(|i| i.ack_floor.stream_sequence >= place.seq))
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
@@ -1358,6 +1414,41 @@ mod tests {
     use super::*;
     use futures::FutureExt;
 
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn inbox_reopen_rechecks_the_current_durable() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout =
+            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
+        let hub = server
+            .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let mut config = hub.durable("seat", seat.note_filters().unwrap());
+        config.max_ack_pending = INBOX_PENDING;
+        let mut reader = hub.reader(NOTES, config).await.unwrap();
+        let name = consumer_name(hub.identity(), "seat");
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        stream.delete_consumer(&name).await.unwrap();
+        reader.reopen().await.unwrap();
+        assert_eq!(
+            reader.consumer.cached_info().config.max_ack_pending,
+            INBOX_PENDING
+        );
+        stream.delete_consumer(&name).await.unwrap();
+        let other = Seat::from_key("worker.impl.x.2")
+            .unwrap()
+            .note_filters()
+            .unwrap();
+        drop(hub.consume("seat", &other).await.unwrap());
+        assert!(matches!(reader.reopen().await, Err(HubError::Invalid(_))));
+        let after = stream.consumer_info(&name).await.unwrap();
+        assert_eq!(after.config.filter_subjects, other);
+        assert_eq!(after.config.max_ack_pending, 1);
+    }
+
     fn refusal(code: u64) -> ConsumerError {
         let api = serde_json::from_value(serde_json::json!({
             "code": 400, "err_code": code, "description": "refused"
@@ -1370,11 +1461,14 @@ mod tests {
     async fn run(code: u64, refusals: usize) -> (bool, usize, Duration) {
         let started = tokio::time::Instant::now();
         let mut calls = 0;
-        let answer = past_the_limit(|| {
-            calls += 1;
-            let refused = calls <= refusals;
-            async move { if refused { Err(refusal(code)) } else { Ok(()) } }
-        })
+        let answer = past_the_limit(
+            || {
+                calls += 1;
+                let refused = calls <= refusals;
+                async move { if refused { Err(refusal(code)) } else { Ok(()) } }
+            },
+            at_limit,
+        )
         .await;
         (answer.is_ok(), calls, started.elapsed())
     }

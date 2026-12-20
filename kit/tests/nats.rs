@@ -150,6 +150,85 @@ async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
 }
 
+// The old bridge interpolated the raw control name in both subjects.
+// Changing a durable's filters carries over its pending notes and cursor.
+async fn incompatible_control_inbox(name: &str, pending: bool) {
+    let f = Nats::start().await;
+    let reader = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::Control { name: name.into() };
+    let durable = format!("control-{name}");
+    let filters = [format!("note.{name}"), format!("note.control.{name}")];
+    let mut old = reader.consume(&durable, &filters).await.unwrap();
+    let note = || Draft::new("note.note", json!({}));
+    let sent = if pending {
+        // The raw spelling a_5fb is the encoded key of a different seat, a_b.
+        let other = Seat::from_key("control.a_5fb").unwrap();
+        assert_ne!(seat, other);
+        sender.send_note_to(&other, note()).await.unwrap()
+    } else {
+        // The cursor passes an encoded note that the old filters missed.
+        let missed = sender.send_note_to(&seat, note()).await.unwrap();
+        let legacy = sender.send_note(name, note()).await.unwrap();
+        assert!(missed.place.seq < legacy.place.seq);
+        legacy
+    };
+    let got = old.next().await.unwrap().unwrap();
+    assert_eq!(got.place(), &sent.place);
+    if pending {
+        got.nak(std::time::Duration::ZERO).await.unwrap();
+    } else {
+        got.ack().await.unwrap();
+    }
+    drop(old);
+    let stream = f.hub.admin().get_stream("NOTE").await.unwrap();
+    let consumer = format!("seat-host~{durable}");
+    let before = stream.consumer_info(&consumer).await.unwrap();
+    assert_eq!(before.num_ack_pending, usize::from(pending));
+    assert_eq!(before.delivered.stream_sequence, sent.place.seq);
+    let result = reader.note_inbox(&durable, &seat).await.map(drop);
+    assert!(matches!(result, Err(HubError::Invalid(_))), "{result:?}");
+    let after = stream.consumer_info(&consumer).await.unwrap();
+    assert_eq!(after.config, before.config);
+    assert_eq!(after.delivered, before.delivered);
+    assert_eq!(after.ack_floor, before.ack_floor);
+    assert_eq!(after.num_ack_pending, before.num_ack_pending);
+}
+
+#[tokio::test]
+async fn inbox_refuses_a_foreign_pending_control_note() {
+    incompatible_control_inbox("a_5fb", true).await;
+}
+
+#[tokio::test]
+async fn inbox_refuses_a_control_cursor_past_an_unread_note() {
+    incompatible_control_inbox("c_d", false).await;
+}
+
+#[tokio::test]
+async fn inbox_accepts_the_same_control_subjects_in_reverse_order() {
+    let f = Nats::start().await;
+    let reader = f.connect("seat-host").await;
+    let seat = Seat::from_key("control.desk").unwrap();
+    let mut filters = seat.note_filters().unwrap();
+    filters.reverse();
+    let mut old = reader.consume("control-desk", &filters).await.unwrap();
+    let sent = f
+        .connect("noter")
+        .await
+        .send_note("desk", Draft::new("note.note", json!({})))
+        .await
+        .unwrap();
+    let held = old.next().await.unwrap().unwrap();
+    drop(old);
+    let mut inbox = reader.note_inbox("control-desk", &seat).await.unwrap();
+    assert_eq!(inbox.opened_pending, 1);
+    held.nak(std::time::Duration::ZERO).await.unwrap();
+    let replay = inbox.deliveries.next().await.unwrap().unwrap();
+    assert_eq!((replay.place(), replay.delivered), (&sent.place, 2));
+    replay.ack().await.unwrap();
+}
+
 #[tokio::test]
 async fn only_the_seat_inbox_can_read_ahead_and_its_floor_stops_at_a_gap() {
     let f = Nats::start().await;

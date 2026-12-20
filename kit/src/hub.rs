@@ -48,6 +48,16 @@ fn check_durable(durable: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
+    // Seat::note_filters gives one or two distinct subjects.
+    if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
+        return Err(HubError::Invalid(format!(
+            "note durable {durable} has different recipient filters"
+        )));
+    }
+    Ok(())
+}
+
 /// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
 pub(crate) fn some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
 where
@@ -954,7 +964,8 @@ pub trait Hub: Send + Sync {
 
     /// Open the bridge's durable on exactly this seat's note subjects. Later
     /// notes can arrive with earlier deliveries still outstanding. Use one
-    /// reader per durable and [Delivery::into_acker] for held notes.
+    /// reader per durable and [Delivery::into_acker] for held notes. An
+    /// existing note durable must already have the same set of subjects.
     async fn note_inbox(&self, _durable: &str, _seat: &Seat) -> Result<NoteInbox> {
         Err(HubError::Invalid("note inboxes are unsupported".into()))
     }

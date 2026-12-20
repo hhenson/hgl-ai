@@ -35,7 +35,10 @@ or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
 account and model. `Envelope::recipient` and `Envelope::from_seat` read either form.
 
 For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
-with the same durable and one reader per seat. It uses the seat's exact filters.
+with the same durable and one reader per seat. Opening or reopening refuses
+a durable with different note subjects before updating it. Order is immaterial.
+Changing filters in place would retain old pending deliveries and could skip
+newly matched notes behind the cursor.
 `opened_pending` counts unacknowledged notes when opened and `opened_through`
 gives the delivered stream sequence. Earlier deliveries can still be renewed,
 settled or redelivered. Keep reading even while some are outstanding.
@@ -144,9 +147,11 @@ contents of a named file or carrying other fields such as `control`.
 ## Sources
 
 The note inbox (#2683) adapts v2 at `bbd69a26a`, `crates/bus/src/notes.rs`
-(durable update, opening snapshot and single pull) and
-`crates/bus/tests/live/{notes,priority}.rs` (pending delivery and replay)
-through the kit's existing readers. It omits v2 broadcasts, screen provisioning,
+(opening snapshot and single pull), `configure_inbox` in
+`crates/bus/src/lib.rs` (durable update) and `crates/bus/tests/live/{notes,priority}.rs`
+(pending delivery and replay). V2 preserves an existing cap by default.
+The kit seat inbox explicitly removes it after checking the subjects.
+It omits v2 broadcasts, screen provisioning,
 timed startup barrier and batch drain. Bridge dispatch belongs to #2538.
 
 The usage exit and its closed-stderr test follow v2's `crates/hgl-ai/src/main.rs`
