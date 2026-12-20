@@ -3814,6 +3814,7 @@ async fn log_read(
         Seat::new("w1").unwrap(),
         "lab1",
         &summary.id,
+        None,
         Some(step.into()),
         bytes.map(str::to_string),
     )

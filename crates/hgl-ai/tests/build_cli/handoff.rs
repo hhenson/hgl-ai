@@ -92,6 +92,22 @@ async fn implicit_builder_log_follows_the_job_away_from_local_logs() {
     next.status = BuildStatus::Pass;
     save(&remote, &mut next, b"current");
     store::run_put(&bus, &next).await.unwrap();
+
+    // A second job has returned to the remote builder for attempt 3.
+    // Its disk still names attempt 1, and the local attempt 2 ran no check.
+    let mut returning = job.clone();
+    returning.id = new_build_id();
+    returning.reply_to = reply_seat(&returning.id).unwrap();
+    let mut original = request::queued(&returning, &lane.record());
+    original.status = BuildStatus::Running;
+    original.attempt = Some(1);
+    save(&lane.logs.join(&returning.id), &mut original, b"original");
+    let mut middle = request::handoff(&returning, &builder("source"), &original);
+    middle.status = BuildStatus::Running;
+    store::write_status(&local.with_file_name(&returning.id), &middle).unwrap();
+    let back = request::handoff(&returning, &lane.record(), &middle);
+    assert_eq!(back.attempt, Some(3));
+    store::run_put(&bus, &back).await.unwrap();
     let (stop, rx) = tokio::sync::watch::channel(false);
     let serve = tokio::spawn(hgl_ai_build::log::serve(std::sync::Arc::new(bus), lane, rx));
     for (name, expected) in [
@@ -110,6 +126,16 @@ async fn implicit_builder_log_follows_the_job_away_from_local_logs() {
         .unwrap();
     assert!(explicit.status.success(), "{}", text(&explicit));
     assert_eq!(explicit.stdout, b"old\n");
+    let out = hub.run(&["build", "log", &returning.id, "check"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("build log is unavailable"),
+        "{}",
+        text(&out)
+    );
+    let prior = hub.run(&["build", "log", &returning.id, "attempt-1/check"]);
+    assert!(prior.status.success(), "{}", text(&prior));
+    assert_eq!(prior.stdout, b"original\n");
     stop.send(true).unwrap();
     serve.await.unwrap().unwrap();
 }

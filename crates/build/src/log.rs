@@ -21,6 +21,7 @@ pub(crate) const MAX_STATUS: u64 = 4 << 20;
 #[derive(Serialize, Deserialize)]
 struct Request {
     id: String,
+    expected_attempt: Option<u32>,
     step: Option<String>,
     bytes: Option<String>,
     reply: Seat,
@@ -66,13 +67,14 @@ pub fn read_retained(
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
     let dir = open_file(&open_dir(root).ok()?, run).ok()?;
-    read_saved(&dir, id, host, step, bytes)
+    read_saved(&dir, id, host, None, step, bytes)
 }
 
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
     host: &str,
+    expected_attempt: Option<u32>,
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
@@ -80,7 +82,8 @@ fn read_saved(
         .ok()
         .flatten()
         .map(|record| record.summary)
-        .filter(|s| s.id == id && s.host == host)?;
+        .filter(|s| s.id == id && s.host == host)
+        .filter(|s| expected_attempt.is_none_or(|n| s.attempt == Some(n)))?;
     Some(read_in(dir, &s, step, bytes, false))
 }
 
@@ -245,10 +248,14 @@ pub(crate) fn reserve_attempt(root: &Path, number: u32) -> io::Result<()> {
     std::fs::File::create_new(root.join("attempt-1")).map(drop)
 }
 
-/// A handoff moves the job, while log files stay on their original builder.
-pub fn owner<'a>(summary: &'a Summary, step: Option<&str>) -> &'a str {
+fn numbered_attempt(step: Option<&str>) -> Option<u32> {
     step.and_then(|step| step.split_once('/'))
         .and_then(|(prefix, _)| prefix.strip_prefix("attempt-")?.parse::<u32>().ok())
+}
+
+/// A handoff moves the job, while log files stay on their original builder.
+pub fn owner<'a>(summary: &'a Summary, step: Option<&str>) -> &'a str {
+    numbered_attempt(step)
         .and_then(|n| summary.previous_attempts.iter().find(|a| a.number == n))
         .filter(|a| !a.host.is_empty() && hgl_ai_proto::build::builder_inbox(&a.host).is_ok())
         .map_or(&summary.host, |a| &a.host)
@@ -547,12 +554,16 @@ pub async fn request(
     sender: Seat,
     label: &str,
     id: &str,
+    current_attempt: Option<u32>,
     step: Option<String>,
     bytes: Option<String>,
 ) -> Result<Vec<u8>, String> {
     let reply = reply_seat(&new_build_id()).map_err(|e| e.to_string())?;
     let req = Request {
         id: id.into(),
+        // A returning builder can still have the previous visit on disk.
+        // Explicit attempt paths already select their own retained record.
+        expected_attempt: current_attempt.filter(|_| numbered_attempt(step.as_deref()).is_none()),
         step,
         bytes,
         reply: reply.clone(),
@@ -616,6 +627,7 @@ pub async fn serve(
                         &dir,
                         &req.id,
                         &lane.label,
+                        req.expected_attempt,
                         req.step.as_deref(),
                         req.bytes.as_deref(),
                     )
