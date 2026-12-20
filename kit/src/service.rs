@@ -757,15 +757,30 @@ impl<U: Unit> Runner<U> {
             "doc.{}.request-host.{}.{}",
             self.ctx.unit, m.env.kind, m.env.id
         );
-        let route = match self.ctx.hub.doc_create(&key, to_value(&route)).await {
-            Ok(_) => route,
-            Err(HubError::Conflict { .. }) => self
-                .read::<Route>(&key)
-                .await?
-                .ok_or_else(|| HubError::Invalid(format!("missing {key}")))?,
+        match self.ctx.hub.doc_create(&key, to_value(&route)).await {
+            Ok(_) => return Ok(route.passed.then_some(route.host)),
+            Err(HubError::Conflict { .. }) => {}
             Err(e) => return Err(e),
-        };
-        Ok((route.passed || route.host != here).then_some(route.host))
+        }
+        loop {
+            let (mut route, revision) = self
+                .read_at::<Route>(&key)
+                .await?
+                .ok_or_else(|| HubError::Invalid(format!("missing {key}")))?;
+            if route.passed || !is_host(&route.host) {
+                return Ok(Some(route.host));
+            }
+            if route.host == here {
+                return Ok(None);
+            }
+            // A peer claimed this locally. Commit the switch to its addressed
+            // copy before publishing, so a stop before ack cannot leave both
+            // copies eligible to answer. A racing peer may have switched first.
+            route.passed = true;
+            if self.put_at(&key, &route, revision).await?.is_some() {
+                return Ok(Some(route.host));
+            }
+        }
     }
 
     async fn request(&mut self, d: Delivery) -> Result<()> {

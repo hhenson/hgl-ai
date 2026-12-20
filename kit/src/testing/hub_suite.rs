@@ -435,6 +435,49 @@ async fn the_destination_does_not_answer_the_redelivered_original() {
     b.stop().await.unwrap();
 }
 
+/// A claimed the shared request locally but stopped before replying. B passes
+/// it back to A and stops before acknowledging the original. Deliver the pass
+/// in time and the original after expiry, as two JetStream queues can do.
+#[cfg(test)]
+#[tokio::test]
+async fn a_peer_passing_a_local_claim_preserves_the_answer_after_expiry() {
+    let f = Memory::default();
+    let asker = f.connect("asker").await;
+    let work = Draft::new("req.per-host.work.item", json!({})).id("local");
+    let until = f.clock.now() + chrono::Duration::seconds(30);
+    let ask = asker.request(work.clone(), until);
+    tokio::pin!(ask);
+    let a = start_worker(&f, "per-host.host-a").await;
+    f.hub.cut("reply.per-host.work.item", 0);
+    tokio::select! {
+        stopped = a.join() => assert!(matches!(stopped, Err(HubError::Unreachable { .. }))),
+        r = &mut ask => panic!("answered before the pass: {r:?}"),
+    }
+    f.hub.cut("ack:REQ/1", 0);
+    let b = start_worker(&f, "per-host.host-b").await;
+    assert!(matches!(b.join().await, Err(HubError::Unreachable { .. })));
+
+    // Hold the original while A takes its addressed copy.
+    let peer = f.connect("per-host.host-b").await;
+    let mut shared = peer.requests("per-host").await.unwrap();
+    let original = next(&mut shared).await;
+    assert_eq!(original.delivered, 3);
+    let mut a = start_worker(&f, "per-host.host-a").await;
+    let done = reply(ask.await);
+    assert_eq!(done.env.sender, "per-host.host-a");
+    assert_eq!(done.body["state"], "done");
+    f.clock.set(until + chrono::Duration::seconds(1));
+    original.nak(Duration::ZERO).await.unwrap();
+    let status = a.wait(|s| s.settled.contains(original.place())).await;
+    assert_eq!(status.answered, ["local"]);
+    assert_eq!(f.hub.replies().len(), 1);
+    let again = asker
+        .request(work, f.clock.now() + chrono::Duration::seconds(30))
+        .await;
+    assert_eq!(reply(again), done);
+    a.stop().await.unwrap();
+}
+
 pub async fn a_request_with_no_answer_is_asked_again(f: &dyn Fixture) {
     let asker = f.connect("asker2").await;
     let unit = f.connect("late").await;
