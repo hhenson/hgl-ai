@@ -448,9 +448,10 @@ impl Deploy {
             new.platforms.contains(&hosts[&op.host].platform),
             "unsupported platform"
         );
-        // Names such as note.assign and cmd.seat.run do not encode
-        // ownership. Every instance of a required provider must be ready.
+        // A contract can have alternative providers. Require one to be
+        // installed and check every installed instance for readiness.
         let mut providers = Map::new();
+        let mut missing = Set::new();
         for (name, entry) in &release.units {
             if *name == op.unit {
                 continue;
@@ -462,10 +463,7 @@ impl Deploy {
                 .filter(|c| !new.provides.contains(c) && target.provides.contains(c))
                 .collect();
             if !needs.is_empty() {
-                ensure!(
-                    hosts.values().any(|h| h.units.contains_key(name)),
-                    "missing provider {name}"
-                );
+                missing.extend(needs.iter().copied());
                 providers.insert(name, needs);
             }
         }
@@ -485,6 +483,7 @@ impl Deploy {
                         installed.provides.contains(c),
                         "{name} does not yet provide {c}"
                     );
+                    missing.remove(*c);
                 }
                 for other in std::iter::once(installed).chain(
                     r.prior
@@ -500,6 +499,9 @@ impl Deploy {
                     }
                 }
             }
+        }
+        if let Some(contract) = missing.first() {
+            bail!("missing provider for {contract}");
         }
         Ok(())
     }

@@ -426,8 +426,13 @@ impl Proof<'_> {
                 "wrong packed input {unit} {id}"
             );
             let input = self.work("builder", id).await.map_err(|mut e| {
-                // Only another packaging attempt can choose different inputs.
-                if let Some(r) = e.downcast_mut::<Replaced>() {
+                // Rebuild the input first, even when this tree packs an older
+                // version. Repack only once another complete artifact exists.
+                if let Some(r) = e.downcast_mut::<Replaced>()
+                    && plan
+                        .artifact(unit, version, key, None)
+                        .is_ok_and(|(latest, _)| latest != id)
+                {
                     r.id.clone_from(&op.build);
                 }
                 e
@@ -450,7 +455,13 @@ impl Proof<'_> {
 
     pub async fn check(&self, p: &Plan, rehearsed: bool) -> Result<()> {
         let set = p.release.tester_set()?;
-        for (name, entry) in &p.release.units {
+        // Check the current inputs before their package regardless of unit name.
+        let units = &p.release.units;
+        for (name, entry) in units
+            .iter()
+            .filter(|(name, _)| name.as_str() != "release")
+            .chain(units.get_key_value("release"))
+        {
             for (key, id) in &entry.builds {
                 let op = Operation {
                     unit: name.clone(),

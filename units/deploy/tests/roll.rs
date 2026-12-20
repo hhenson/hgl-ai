@@ -95,9 +95,9 @@ impl Fleet {
             .unwrap();
     }
     async fn seed(&self) {
-        self.seed_with_package(None).await;
+        self.seed_with_package("builder", None).await;
     }
-    async fn seed_with_package(&self, packed: Option<Value>) {
+    async fn seed_with_package(&self, input_unit: &str, packed: Option<Value>) {
         let mut host = Host {
             running_version: "1".into(),
             started_at: BOOT.into(),
@@ -114,7 +114,7 @@ impl Fleet {
         landed["body"]["merge"]["resulting_main"] = json!(MAIN);
         landed["body"]["merge"]["merge_commit"] = json!(MAIN);
         let mut units = vec![
-            ("builder", BUILD, RUN),
+            (input_unit, BUILD, RUN),
             ("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"),
         ];
         if packed.is_some() {
@@ -174,7 +174,7 @@ impl Fleet {
                 b["packed"] = packed.clone().unwrap();
                 let mut list =
                     example("release/file.release.release.v1.examples/ok/with-the-lists");
-                list["release"][0]["platform"][0]["units"] = json!(["builder", "release"]);
+                list["release"][0]["platform"][0]["units"] = json!([input_unit, "release"]);
                 let path = self.dir.path().join(MAIN).join("release/release.toml");
                 std::fs::write(path, toml::to_string(&list).unwrap()).unwrap();
             }
@@ -1182,7 +1182,7 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
     let (f, running) = memory().await;
     let input = "20261218-161002-abcdef";
     let maker = "20261218-161001-aabbcc";
-    f.seed_with_package(Some(
+    f.seed_with_package("builder", Some(
         json!([{"unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":input}]),
     ))
     .await;
@@ -1218,9 +1218,147 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn retry_the_only_packed_artifact_before_repacking() {
+    let (f, running) = memory().await;
+    // "tester" sorts after "release". Its only artifact is also the package input.
+    f.seed_with_package(
+        "tester",
+        Some(json!([{
+            "unit":"tester","version":MAIN,"platform":"linux","arch":"x86_64","build":BUILD
+        }])),
+    )
+    .await;
+    f.rehearse().await;
+    let builder = f.hub("builder");
+    replace(builder, &format!("doc.builder.build.{BUILD}")).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [BUILD]);
+    let replacement = "20261218-191000-abcdef";
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("builder", "req.builder.again", json!({"id":replacement}))
+    );
+    assert_eq!(retry.body["id"], BUILD);
+    assert!(p.retries.is_empty());
+    assert!(p.flight.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_the_packed_version_even_after_the_unit_moves_on() {
+    let (f, running) = memory().await;
+    // The deployment now targets MAIN, but the release tree still packs OLD.
+    let input = "20261218-160001-123456";
+    f.seed_with_package(
+        "tester",
+        Some(json!([{
+            "unit":"tester","version":OLD,"platform":"linux","arch":"x86_64","build":input
+        }])),
+    )
+    .await;
+    let builder = f.hub("builder");
+    let key = format!("doc.builder.build.{input}");
+    let mut old = builder
+        .doc_get(&format!("doc.builder.build.{BUILD}"))
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    old["id"] = json!(input);
+    for field in ["version", "head", "base_sha"] {
+        old[field] = json!(OLD);
+    }
+    builder.doc_create(&key, old.clone()).await.unwrap();
+    old.as_object_mut().unwrap().remove("asked");
+    f.publish("builder", "built", old.clone()).await;
+    replace(builder, &key).await;
+    let p = f.tick().await;
+    assert!(p.blocked.unwrap().contains("wrong packed input"));
+    let hub = f.hub("deploy");
+    let (mut p, rev) = Plan::load(hub).await.unwrap();
+    p.release_inputs
+        .get_mut(MAIN)
+        .unwrap()
+        .insert("tester".into(), OLD.into());
+    p.save(hub, rev).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [input]);
+    let replacement = "20261218-191001-abcdef";
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("builder", "req.builder.again", json!({"id":replacement}))
+    );
+    assert_eq!(retry.body["id"], input);
+    assert!(p.retries.is_empty());
+    old["id"] = json!(replacement);
+    f.publish("builder", "built", old).await;
+    let p = f.tick().await;
+    assert_eq!(
+        p.retries.keys().collect::<Vec<_>>(),
+        ["20261218-161020-123456"]
+    );
+    assert!(p.flight.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consumer_needs_one_installed_alternative_and_all_installed_ones_ready() {
+    let (f, running) = memory().await;
+    f.seed_with_package(
+        "builder",
+        Some(json!([{
+            "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":BUILD
+        }])),
+    )
+    .await;
+    for (version, name, field) in [
+        (MAIN, "builder", "consumes"),
+        (MAIN, "deploy", "provides"),
+        (OLD, "deploy", "provides"),
+        (MAIN, "release", "provides"),
+    ] {
+        let path = f.dir.path().join(version).join(name).join("unit.toml");
+        let orig = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{orig}{field} = ['evt.roles.done.v2']\n")).unwrap();
+    }
+    f.rehearse().await;
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    let units = d.value["units"].as_object_mut().unwrap();
+    let deploy = units.remove("deploy").unwrap();
+    let release = units.remove("release").unwrap();
+    let rev = h
+        .doc_update(HOST, d.value.clone(), d.revision)
+        .await
+        .unwrap();
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.blocked.unwrap().contains("missing provider"));
+    d.value["units"]["deploy"] = deploy;
+    d.value["units"]["release"] = release;
+    h.doc_update(HOST, d.value, rev).await.unwrap();
+    let p = f.tick().await;
+    // Both are installed, but the old release doesn't yet offer the contract.
+    assert_ne!(p.flight.as_ref().unwrap().op().unit, "builder");
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    d.value["units"].as_object_mut().unwrap().remove("release");
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(
+        p.flight.as_ref().map(|f| f.op().unit.as_str()),
+        Some("builder"),
+        "{:?}",
+        p.blocked
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn package_requires_the_whole_platform_list() {
     let (f, running) = memory().await;
-    f.seed_with_package(Some(json!([]))).await;
+    f.seed_with_package("builder", Some(json!([]))).await;
     let p = f.tick().await;
     assert!(
         p.blocked
