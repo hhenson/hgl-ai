@@ -271,11 +271,25 @@ render() {
 loaded() {
     if info=$(launchctl print "system/$label"); then
         [ -f "$plist" ] || exit 1
-        printf '%s\n' "$info" | awk -v path="$plist" -v exe="$program" -v user="$role" '
+        state=$(printf '%s\n' "$info" | awk -v path="$plist" -v exe="$program" -v user="$role" '
             $1=="path" && $3==path { p=1 }
             $1=="program" && $3==exe { e=1 }
             $1=="username" && $3==user { u=1 }
-            END { exit !(p && e && u) }' || exit 1
+            $1=="state" && !seen { seen=1; stopped=($3=="not" && $4=="running") }
+            $1=="pid" && $3+0>0 { pid=1 }
+            END {
+                if (!(p && e && u && seen)) exit 1
+                print ((stopped && !pid) ? "dormant" : "active")
+            }') || exit 1
+        # Removing a request does not stop a running process. Inspect the
+        # role-owned queue as its user, including on a post-bootstrap read.
+        if [ "$state" = active ]; then
+            step="$job active without a valid request"
+            sudo -n -H -u "#$uid" /usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/sh -efu -c '
+                [ "$(id -u)" = "$1" ] && [ ! -L "$2" ] &&
+                    [ -f "$2/ready" ] && [ ! -L "$2/ready" ]
+            ' sh "$uid" "$home/queue-$job" || exit 1
+        fi
         return 0
     else
         status=$?

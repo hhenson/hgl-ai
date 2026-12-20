@@ -148,6 +148,36 @@ echo other > "$state/loaded.$label.builder"
 reject foreign verify
 mv "$state/ours" "$state/loaded.$label.builder"
 
+# A removed request cannot hide a live process. Refuse the mismatch
+# without unloading it, even if launchd still reports only its PID.
+cp "$state/writes" "$state/before"
+for job in builder tester; do
+    record=$state/loaded.$label.$job
+    queue=$parent/b/queue-$job
+    cp "$record" "$state/dormant"
+    if [ "$job" = builder ]; then
+        sed 's/state = not running/state = running/' "$state/dormant" > "$record"
+    fi
+    echo 'pid = 123' >> "$record"
+    cp "$record" "$state/live"
+    touch "$queue/ready"
+    pass verify
+    rm "$queue/ready"
+    reject "$job-running" apply
+    grep -q "^failed $job active without a valid request" "$out" || fail
+    reject "$job-running" verify
+    cmp "$record" "$state/live" || fail
+    cmp "$state/writes" "$state/before" || fail
+    mv "$state/dormant" "$record"
+done
+rm "$state/loaded.$label.builder" "$state/loaded.$label.tester"
+pass apply
+pass verify
+for job in builder tester; do
+    grep -q "^pending $job activation" "$out" || fail
+    grep -q '^state = not running$' "$state/loaded.$label.$job" || fail
+done
+
 # Exercise the README owner transaction in a fresh mock Library. Replace only
 # the outer sudo and temporary directory. The same script must then verify.
 case_name=owner
