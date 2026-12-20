@@ -345,7 +345,9 @@ fn release_pass(cut: &crate::gate::release::Cut, v: &VerdictValue) -> bool {
 }
 
 /// Whether `head` on `main` needs no gate build: every changed path is exempt, and the
-/// change is no release cut (hgl-ai#2441), nor may it be one.
+/// change is no release cut (hgl-ai#2441), nor may it be one, under recipe revision
+/// `recipe` (the active one when `None`).
+#[allow(clippy::too_many_arguments)]
 async fn exempt(
     forge: &impl Forge,
     s: &Settings,
@@ -354,6 +356,7 @@ async fn exempt(
     head: &str,
     main: &str,
     rules: &crate::GateRules,
+    recipe: Option<u64>,
 ) -> Result<bool> {
     let skip = crate::gate::skip_local_verdicts_with_forge(
         forge,
@@ -367,7 +370,10 @@ async fn exempt(
         return Ok(false);
     }
     let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
-    Ok(!crate::gate::release::precedes_exemption(Some(bus), &trees, repo, head, main, None).await)
+    Ok(
+        !crate::gate::release::precedes_exemption(Some(bus), &trees, repo, head, main, recipe)
+            .await,
+    )
 }
 
 pub async fn verify(
@@ -449,18 +455,18 @@ async fn gate_reads(
 }
 
 /// A gate pass names its build. Of `passes`, the first whose run is still recorded, else
-/// the first: verification then names the missing run.
-async fn pass_build(bus: &Bus, passes: &[String], recipe: u64) -> Result<Option<String>> {
-    let ids: Vec<String> = passes
+/// the first: verification then names the missing run. The pass selected, and its build.
+async fn pass_build(bus: &Bus, passes: &[String], recipe: u64) -> Result<Option<(String, String)>> {
+    let ids: Vec<(String, String)> = passes
         .iter()
-        .filter_map(|raw| VerdictValue::parse(raw))
-        .filter(|v| v.recipe == Some(recipe))
-        .filter_map(|v| v.id)
-        .filter(|id| check_build_id(id).is_ok())
+        .filter_map(|raw| Some((raw.clone(), VerdictValue::parse(raw)?)))
+        .filter(|(_, v)| v.recipe == Some(recipe))
+        .filter_map(|(raw, v)| Some((raw, v.id?)))
+        .filter(|(_, id)| check_build_id(id).is_ok())
         .collect();
-    for id in &ids {
+    for (raw, id) in &ids {
         if bus.build_get(&run_key(id)).await?.is_some() {
-            return Ok(Some(id.clone()));
+            return Ok(Some((raw.clone(), id.clone())));
         }
     }
     Ok(ids.into_iter().next())
@@ -502,80 +508,146 @@ pub async fn verify_landing(
     };
     if rules.verdicts.is_empty() {
         let verified = verify_none().await;
-        return finish(forge, bus, repo, pr, head, &main, &tree, &[], verified).await;
-    }
-    if exempt(forge, s, bus, repo, head, &main, &rules).await? {
-        let mut verified = verify_none().await;
-        if let Ok(v) = &mut verified {
-            v.builds
-                .push("gate not needed: every changed path matches verdicts_skip_paths".into());
-        }
-        return finish(forge, bus, repo, pr, head, &main, &tree, &[], verified).await;
-    }
-    let recipe = recipe_revision(bus, repo).await?;
-    let Some(recipe) = recipe else {
-        let why = invalid(format!("no recipe for {repo} on the hub"));
-        return finish(forge, bus, repo, pr, head, &main, &tree, &[], Err(why)).await;
-    };
-    let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
-    let reads = gate_reads(bus, &trees, repo, pr, head, &main, recipe, &rules.verdicts).await?;
-    // Coverage follows the gate's own binding of each required name to its pass, so a
-    // platform alias read through a shared dispatch keeps its name.
-    let mut ids = BTreeSet::new();
-    let mut uncovered = Vec::new();
-    for read in &reads {
-        match pass_build(bus, &read.passes, recipe).await? {
-            Some(id) => {
-                ids.insert(id);
-            }
-            None => uncovered.push(read.name.as_str()),
-        }
-    }
-    let verified = if uncovered.is_empty() {
-        Box::pin(verify_inner(
+        return finish(
             forge,
-            s,
             bus,
             repo,
             pr,
             head,
-            &ids,
-            Some(&ids),
-            false,
+            &main,
+            &tree,
+            &[],
             None,
-            pinned,
-        ))
-        .await
-    } else {
-        Err(invalid(format!(
+            verified,
+        )
+        .await;
+    }
+    // One recipe revision decides the exemption and every pass, and must still be active
+    // when the check ends.
+    let recipe = recipe_revision(bus, repo).await;
+    let recipe = match recipe {
+        Ok(recipe) => recipe,
+        Err(e) => return finish(forge, bus, repo, pr, head, &main, &tree, &[], None, Err(e)).await,
+    };
+    let held = Some(recipe);
+    match exempt(forge, s, bus, repo, head, &main, &rules, recipe).await {
+        Ok(true) => {
+            let mut verified = verify_none().await;
+            if let Ok(v) = &mut verified {
+                v.builds
+                    .push("gate not needed: every changed path matches verdicts_skip_paths".into());
+            }
+            return finish(
+                forge,
+                bus,
+                repo,
+                pr,
+                head,
+                &main,
+                &tree,
+                &[],
+                held,
+                verified,
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(e) => return finish(forge, bus, repo, pr, head, &main, &tree, &[], held, Err(e)).await,
+    }
+    let Some(recipe) = recipe else {
+        let why = invalid(format!("no recipe for {repo} on the hub"));
+        return finish(
+            forge,
+            bus,
+            repo,
+            pr,
+            head,
+            &main,
+            &tree,
+            &[],
+            held,
+            Err(why),
+        )
+        .await;
+    };
+    let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
+    let mut reads = Vec::new();
+    let verified = Box::pin(gated(
+        forge, s, bus, &trees, repo, pr, head, pinned, recipe, &rules, &mut reads,
+    ))
+    .await;
+    finish(
+        forge, bus, repo, pr, head, &main, &tree, &reads, held, verified,
+    )
+    .await
+}
+
+/// The gated landing check under the pinned `main`, tree and recipe. `reads` keeps the
+/// gate's first read for the refusal.
+#[allow(clippy::too_many_arguments)]
+async fn gated(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    trees: &crate::builds::LandingTrees,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    pinned: Option<(&str, &str)>,
+    recipe: u64,
+    rules: &crate::GateRules,
+    reads: &mut Vec<GateRead>,
+) -> Result<Verified> {
+    let main = pinned.map(|(main, _)| main).unwrap_or_default();
+    *reads = gate_reads(bus, trees, repo, pr, head, main, recipe, &rules.verdicts).await?;
+    // Coverage follows the gate's own binding of each required name to its pass, so a
+    // platform alias read through a shared dispatch keeps its name.
+    let mut ids = BTreeSet::new();
+    let mut selected = Vec::new();
+    let mut uncovered = Vec::new();
+    for read in reads.iter() {
+        match pass_build(bus, &read.passes, recipe).await? {
+            Some((raw, id)) => {
+                ids.insert(id);
+                selected.push(raw);
+            }
+            None => uncovered.push(read.name.as_str()),
+        }
+    }
+    if !uncovered.is_empty() {
+        return Err(invalid(format!(
             "no confirmed gate pass for: {}",
             uncovered.join(", ")
-        )))
-    };
-    let verified = match verified {
-        Ok(v) => {
-            // A recipe update or another decision of the gate since the first read means
-            // the passes no longer decide the landing.
-            let now = recipe_revision(bus, repo).await?;
-            let again =
-                gate_reads(bus, &trees, repo, pr, head, &main, recipe, &rules.verdicts).await?;
-            if now != Some(recipe) {
-                Err(invalid(format!(
-                    "recipe changed from r{recipe} during verification"
-                )))
-            } else if again
-                .iter()
-                .zip(&reads)
-                .any(|(a, b)| a.chosen.is_none() || a.chosen != b.chosen)
-            {
-                Err(invalid("the gate's decision changed during verification"))
-            } else {
-                Ok(v)
-            }
-        }
-        Err(e) => Err(e),
-    };
-    finish(forge, bus, repo, pr, head, &main, &tree, &reads, verified).await
+        )));
+    }
+    let verified = Box::pin(verify_inner(
+        forge,
+        s,
+        bus,
+        repo,
+        pr,
+        head,
+        &ids,
+        Some(&ids),
+        false,
+        None,
+        pinned,
+    ))
+    .await?;
+    // Another decision of the gate since the first read, or a selected pass it no longer
+    // offers, means the passes no longer decide the landing.
+    let again = gate_reads(bus, trees, repo, pr, head, main, recipe, &rules.verdicts).await?;
+    let changed = again
+        .iter()
+        .zip(reads.iter())
+        .zip(&selected)
+        .any(|((a, b), pass)| {
+            a.chosen.is_none() || a.chosen != b.chosen || !a.passes.contains(pass)
+        });
+    if changed {
+        return Err(invalid("the gate's decision changed during verification"));
+    }
+    Ok(verified)
 }
 
 async fn recipe_revision(bus: &Bus, repo: &str) -> Result<Option<u64>> {
@@ -585,8 +657,9 @@ async fn recipe_revision(bus: &Bus, repo: &str) -> Result<Option<u64>> {
         .map(|r| r.revision))
 }
 
-/// The landing check's end: `main` must still be the `main` it read, and a refusal names
-/// the tree, the gate's reads and the head's builds.
+/// The landing check's end: `main` must still be the `main` it read and, where it held
+/// one, the hub's active recipe revision the one it read (`held`, the revision or its
+/// absence). A refusal names the tree, the gate's reads and the head's builds.
 #[allow(clippy::too_many_arguments)]
 async fn finish(
     forge: &impl Forge,
@@ -597,13 +670,30 @@ async fn finish(
     main: &str,
     tree: &str,
     reads: &[GateRead],
+    held: Option<Option<u64>>,
     verified: Result<Verified>,
 ) -> Result<Verified> {
     let verified = match verified {
-        Ok(_) if forge.main_head(repo).await? != main => Err(invalid(format!(
-            "main moved during build verification from {main}"
-        ))),
+        Ok(v) => match forge.main_head(repo).await {
+            Ok(now) if now != main => Err(invalid(format!(
+                "main moved during build verification from {main}"
+            ))),
+            Ok(_) => Ok(v),
+            Err(e) => Err(e),
+        },
         other => other,
+    };
+    // Last, after every other read: a recipe activated at any point refuses.
+    let verified = match (verified, held) {
+        (Ok(v), Some(recipe)) => match recipe_revision(bus, repo).await {
+            Ok(now) if now != recipe => Err(invalid(format!(
+                "recipe changed from {} during verification",
+                recipe.map_or("none".into(), |r| format!("r{r}"))
+            ))),
+            Ok(_) => Ok(v),
+            Err(e) => Err(e),
+        },
+        (other, _) => other,
     };
     let why = match verified {
         Err(crate::Error::Invalid(why)) => why,
@@ -703,7 +793,7 @@ async fn verify_inner(
         let main = forge.main_head(repo).await?;
         if builds_none
             && let Some(rules) = gate_rules
-            && !exempt(forge, s, bus, repo, head, &main, rules).await?
+            && !exempt(forge, s, bus, repo, head, &main, rules, None).await?
         {
             return Err(invalid(format!(
                 "refused: {repo}#{pr} requires gate build verdicts on a `Builds:` line (`Builds: none` is accepted only when every changed path matches `verdicts_skip_paths`)"
@@ -831,7 +921,7 @@ async fn verify_inner(
                     && let Some(rules) = gate_rules
                 {
                     foreground_needs_gate =
-                        Some(!exempt(forge, s, bus, repo, head, &main, rules).await?);
+                        Some(!exempt(forge, s, bus, repo, head, &main, rules, None).await?);
                 }
                 let advice = if on_builds_line && foreground_needs_gate == Some(true) {
                     format!("Use `hgl-ai build gate {repo} {pr}` and cite the required gate builds")
@@ -879,7 +969,7 @@ async fn verify_inner(
             .filter(|name| !confirmed.contains(name.as_str()))
             .map(String::as_str)
             .collect();
-        if !missing.is_empty() && !exempt(forge, s, bus, repo, head, &main, rules).await? {
+        if !missing.is_empty() && !exempt(forge, s, bus, repo, head, &main, rules, None).await? {
             let release = release_hint(&cut);
             return Err(invalid(format!(
                 "refused: {repo}#{pr} tree {tree} on main {main} missing gate verdict citations for: {}{release}",
