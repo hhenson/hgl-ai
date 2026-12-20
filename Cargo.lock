@@ -1300,6 +1300,7 @@ dependencies = [
  "async-nats",
  "chrono",
  "clap",
+ "futures",
  "hex",
  "hgl-ai-bridge",
  "hgl-ai-build",
