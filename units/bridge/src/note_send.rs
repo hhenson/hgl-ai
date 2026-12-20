@@ -433,6 +433,7 @@ mod tests {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+    use kit::hub::memory::MemoryHub;
     use kit::testing::player::{Player, UnitToml};
     use std::path::Path;
 
@@ -479,7 +480,7 @@ mod relay_tests {
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
-            first_sends: Default::default(),
+            publications: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -660,23 +661,27 @@ mod relay_tests {
         }
     }
 
+    async fn interrupted_refusal() -> (MemoryHub, Handler, String, String) {
+        let (_, mut handler) = relay("designer");
+        let (hub, _) = MemoryHub::scripted();
+        hub.unit("bridge", "bridge", true);
+        handler.bus.hub = Arc::new(hub.connect("bridge.first"));
+        let mut doc = handler.doc.lock().await;
+        doc.value["serving"] = json!("first");
+        let key = doc.name.clone();
+        drop(doc);
+        hub.cut(&key, 2); // Interrupt rollback of the first denial.
+        let error = handler.send(&question()).await.unwrap_err();
+        let id = error.downcast_ref::<requests::Unknown>().unwrap().0.clone();
+        drop(handler.bus.record(&handler.doc).await.unwrap());
+        (hub, handler, key, id)
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_retry_needs_publication_evidence_after_another_retry_settles() {
         for published in [false, true] {
-            let (_, mut handler) = relay("designer");
-            let (hub, _) = kit::hub::memory::MemoryHub::scripted();
-            hub.unit("bridge", "bridge", true);
-            handler.bus.hub = Arc::new(hub.connect("bridge.first"));
-            let mut doc = handler.doc.lock().await;
-            doc.value["serving"] = json!("first");
-            let key = doc.name.clone();
-            drop(doc);
+            let (hub, handler, key, id) = interrupted_refusal().await;
             let message = question();
-            hub.cut(&key, 2); // Interrupt rollback of the first denial.
-            let first = handler.send(&message).await.unwrap_err();
-            let id = &first.downcast_ref::<requests::Unknown>().unwrap().0;
-            drop(handler.bus.record(&handler.doc).await.unwrap());
-
             let prepare = hub.gate(&format!("get:{key}"));
             let retry = handler.send(&message);
             tokio::pin!(retry);
@@ -686,7 +691,7 @@ mod relay_tests {
             }
             if published {
                 hub.grant("bridge", "evt.roles.>");
-                assert_eq!(handler.send(&message).await.unwrap()["id"], *id);
+                assert_eq!(handler.send(&message).await.unwrap()["id"], id);
             } else {
                 assert_eq!(
                     relay_reply(handler.send(&message).await)["error"],
@@ -696,13 +701,74 @@ mod relay_tests {
             assert!(handler.doc.lock().await.value.get("events").is_none());
             prepare.open();
             if published {
-                assert_eq!(retry.await.unwrap()["id"], *id);
+                assert_eq!(retry.await.unwrap()["id"], id);
             } else {
                 let error = retry.await.unwrap_err();
-                assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, *id);
+                assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
             }
             assert_eq!(hub.stored().len(), usize::from(published));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_publish_phase_cannot_send_after_refusal() {
+        let (hub, handler, key, id) = interrupted_refusal().await;
+        let message = question();
+
+        let read = format!("get:{key}");
+        hub.gate(&read).open(); // The first retry's prepare phase.
+        let publish = hub.gate(&read);
+        let first = handler.send(&message);
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("missed publish phase: {result:?}"),
+            () = publish.reached() => {}
+        }
+        assert_eq!(
+            relay_reply(handler.send(&message).await)["error"],
+            "command refused for this turn"
+        );
+        let refused = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(refused.value["asks"], json!([]));
+        assert!(refused.value.get("events").is_none());
+        hub.grant("bridge", "evt.roles.>");
+        publish.open();
+        let error = first.await.unwrap_err();
+        assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
+        assert!(hub.sent_calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_old_denial_cannot_settle_a_newer_authorization() {
+        let (hub, handler, key, id) = interrupted_refusal().await;
+        let message = question();
+        let read = format!("get:{key}");
+        hub.gate(&read).open(); // The first retry's prepare phase.
+        let first_publish = hub.gate(&read);
+        let first = handler.send(&message);
+        tokio::pin!(first);
+        tokio::select! {
+            result = &mut first => panic!("missed first publish phase: {result:?}"),
+            () = first_publish.reached() => {}
+        }
+
+        hub.gate(&read).open(); // The second retry's prepare phase.
+        let second_publish = hub.gate(&read);
+        let second = handler.send(&message);
+        tokio::pin!(second);
+        tokio::select! {
+            result = &mut second => panic!("missed second publish phase: {result:?}"),
+            () = second_publish.reached() => {}
+        }
+        first_publish.open();
+        let error = first.await.unwrap_err();
+        assert_eq!(error.downcast_ref::<requests::Unknown>().unwrap().0, id);
+        assert_eq!(handler.doc.lock().await.value["asks"][0]["event_id"], id);
+
+        hub.grant("bridge", "evt.roles.>");
+        second_publish.open();
+        assert_eq!(second.await.unwrap()["id"], id);
+        assert_eq!(hub.sent_calls(), vec![("evt.roles.question".into(), id)]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1039,7 +1105,7 @@ mod relay_tests {
         let successor = Bus {
             hub: p.connect("bridge.second"),
             contracts: bus.contracts.clone(),
-            first_sends: Default::default(),
+            publications: Default::default(),
         };
         let mut cfg = handler.cfg.clone();
         cfg.binding["host"] = json!(opts.host);

@@ -162,7 +162,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(
                 Contracts::open(std::slice::from_ref(&path)).unwrap(),
             )),
-            first_sends: Default::default(),
+            publications: Default::default(),
         };
         let (b, c) = (client("second"), client("third"));
         let owner = p.connect("bridge.first");

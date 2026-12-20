@@ -145,10 +145,16 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
         .context("invalid seat")?;
     if let Some(id) = reference["event"].as_str() {
         let owner = reference["owner"].as_str().context("missing owner")?;
-        let prepare = reference["prepare"]
-            .as_bool()
-            .context("missing replay phase")?;
-        let refused = events::Event::at_sender(bus, seat, owner, id, prepare, Some(until)).await?;
+        let revision = if reference["prepare"] == true {
+            None
+        } else {
+            Some(Revision(
+                reference["revision"]
+                    .as_u64()
+                    .context("missing replay revision")?,
+            ))
+        };
+        let refused = events::Event::at_sender(bus, seat, owner, id, revision, Some(until)).await?;
         return Ok(json!({"event":id,"refused":refused}));
     }
     let key = format!("{}{seat}", dispatch::CONTROL);

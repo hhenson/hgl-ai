@@ -56,7 +56,7 @@ impl Options {
 struct Bus {
     hub: Arc<dyn Hub>,
     contracts: Arc<Mutex<Contracts>>,
-    first_sends: Arc<events::FirstSends>,
+    publications: Arc<events::Publications>,
 }
 
 impl Bus {
