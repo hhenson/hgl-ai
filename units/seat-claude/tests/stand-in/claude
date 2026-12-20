@@ -56,11 +56,22 @@ case "${1:-}" in
           tail -f /dev/null </dev/null >/dev/null 2>&1 &
           echo $! >"$CLAUDE_CONFIG_DIR/helper.pid"
         fi
-        echo "Browser didn't open? Use the url below to sign in:"
-        echo "https://claude.ai/oauth/authorize?code=true&state=stand-in"
-        echo "Paste code here if prompted >"
-        read -r code || die "no code"
-        [ "$code" = good-code ] || die "OAuth error: invalid code"
+        if [ -f "$CLAUDE_CONFIG_DIR/device" ]; then
+          echo "Device code: ABCD-EFGH"
+          echo "https://login.example/device"
+        else
+          echo "Browser didn't open? Use the url below to sign in:"
+          if [ -f "$CLAUDE_CONFIG_DIR/pasted" ]; then
+            echo "https://login.example/authorize"
+            expected=pasted-code-0f3a
+          else
+            echo "https://claude.ai/oauth/authorize?code=true&state=stand-in"
+            expected=good-code
+          fi
+          echo "Paste code here if prompted >"
+          read -r code || die "no code"
+          [ "$code" = "$expected" ] || die "OAuth error: invalid code"
+        fi
         umask 077
         echo '{"claudeAiOauth":{"accessToken":"stand-in-access","refreshToken":"stand-in-refresh"}}' \
           >"$CLAUDE_CONFIG_DIR/.credentials.json"
@@ -114,6 +125,26 @@ echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"cl
 if ! signed_in; then
   echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\",\"session_id\":\"$session\"}"
   exit 1
+fi
+
+# Two resumed turns from the contract examples. Check the caller's environment
+# here, where an inherited note kind would turn a probe into an assignment.
+if [ "$resume" = s-9a1 ]; then
+  [ "$HGL_AI_SEAT" = seat-a ] && [ "$HGL_AI_ROLE" = implementor ] &&
+    [ "$HGL_AI_TASK_DIR" = work/demo-12 ] || die "wrong task environment"
+  case ${HGL_AI_NOTE_KIND-unset} in
+    note.assign)
+      echo "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1797620400}}"
+      echo '{"type":"result","is_error":true,"result":"usage limit reached"}'
+      exit 1
+      ;;
+    unset)
+      echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]}}'
+      echo '{"type":"result","is_error":false,"result":"OK","usage":{"input_tokens":15954,"output_tokens":5}}'
+      exit 0
+      ;;
+    *) die "unexpected note kind" ;;
+  esac
 fi
 
 # The turns before this one: how much of the session the CLI was given.

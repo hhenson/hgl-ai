@@ -1,7 +1,7 @@
 # seat-claude
 
-The seat adaptor of Claude Code (design/v3/3-contracts.md, seat adaptors; #2483, slice 1
-of #2395). It provides the nine `cmd.seat.*.v1` commands and consumes nothing:
+The seat adaptor of Claude Code (design/v3/3-contracts.md, seat adaptors; #2483 and
+#2500 of #2395). It provides the nine `cmd.seat.*.v1` commands and consumes nothing:
 
 ```
 seat-claude describe --json
@@ -31,33 +31,37 @@ A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<numb
 It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and links the login's saved
 credentials, so a binding signs in as its login and holds no other binding's session.
 
-## Layout
+## Frame for the next adaptors
 
-- `src/shared/`: the shared half, for the next seat units (#2484-#2486): the
-  process start, `Masker`, `Ended`, the turn's types, the capture, the binding, the
-  login's place, stamps, the unattended launch. About 1155 lines without tests,
-  blank lines or comments; 667 of them are the process start (`proc.rs`).
-- `src/claude/`: the Claude arm: the parser, the command line, the capture, the
-  credential probe, usage, the session files, `run` and `login`.
-- `src/commands.rs`, `src/cli.rs`: the commands, through the kit's `command::run`
-  where they answer with one value. `run` and `login` write their lines through one
-  function, `cli::lines`, on the reader and writer that it is given; the CLI is the
-  host file's `program`, so a test gives a stand-in (#2483 point 8). #2500 replaces
-  that function with the kit's (#2499).
-- `tests/`: the integration tier (`--features integration`): the built program with
-  `tests/stand-in/claude`, which stands in for the CLI, and v2's real-process tests of
-  the process start.
+For #2484, #2485 and #2486, copy these files and change the vendor hooks.
+
+- `src/main.rs`, `src/lib.rs` and `src/cli.rs` connect the process to the kit.
+  `parse_process` supplies the environment and `run_parsed` handles I/O and exits.
+  The login reader waits off the runtime thread for one bounded line.
+- `src/commands.rs` maps contract IDs to words, checks requests and dispatches all
+  nine verbs. `run` and `login` use `command::write_line` before the final result.
+  `command::Usage` gives exit 2 with usage on stderr and empty stdout. The
+  contracts for `run` and `usage` require exit 1 for invalid arguments.
+- `src/shared/` holds process handling, masking, the turn, capture, bindings,
+  logins and stamps. Each CLI starts with the filtered `ctx.env` and the
+  adaptor's overrides. Inherited credentials cannot override the chosen login.
+- `tests/proc.rs`, `tests/seat.rs` and `tests/examples/mod.rs` exercise the
+  process, built program and contracts. Replace `src/claude/`, `fixtures/`
+  and `tests/stand-in/claude` together for the new vendor.
 
 ## Contract tier
 
-Each record that the integration tier makes of the nine commands (`args`, the request,
-the binding and `env` of a run, its `lines`, its `result`, its `exit`) passes its
-schema by the kit's `testing::player::Contracts::check`, and one test reaches each arm
-of each contract that the adaptor can (`every_arm_of_the_nine_contracts_…`).
-`accepts`' `bad-tags` is reached only by tags that the schema refuses, so no record of
-it can pass; its unit test has it. A session of another vendor is `task-only` to
-`accepts` and `not-accepted` to `import`. The one call `testing::contract::command`
-is #2500's, after #2499.
+With `--features integration`, one `testing::contract::command` call plays
+`contracts/seat/` against the stand-in. Each built-program record still passes
+`testing::player::Contracts::check`. The unit test covers `accepts`' `bad-tags`
+because the request schema excludes those tags.
+
+The eleven examples in #2500 each start with their own login and session state.
+`contract::within` compares the record and each ordered line. For `where` the
+test checks the actual absolute directory and compares its login-relative
+display name. The stand-in supports both login methods on both platforms.
+`describe` omits `proven` and `fork` from the comparison until #2450. These
+tests need no real CLI or account.
 
 ## Moved from v2, with their tests
 
@@ -101,10 +105,9 @@ from the credentials that would override a login; a login is placed by its accou
 
 ## Open
 
-- `where` gives an absolute path; the example's `sessions/impl-demo-12.2` is relative.
 - `--capture` writes v2's `Captured` to `<binding dir>/captures/<uuid>.json`, and the
   result line names it as `capture` (#2395). run.v1 names no field for it, and the
-  file is not in the turn's directory: the adaptor reads none of the run's `env`.
+  adaptor keeps the file in the binding directory even when given `HGL_AI_TASK_DIR`.
 - For #2450, on the real CLI: that it refreshes credentials through the link, signs in
   without a terminal, and finds a session moved into its cwd's project for `--resume`.
 - On macOS a login's own directory is not available (v2: login profiles need Linux).

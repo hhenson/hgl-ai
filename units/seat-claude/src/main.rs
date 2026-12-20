@@ -4,7 +4,7 @@ fn main() -> std::process::ExitCode {
     let code = hgl_ai_seat_claude::cli::main(
         &args,
         Box::new(std::io::BufReader::new(std::io::stdin())),
-        &mut std::io::stdout(),
+        &mut hgl_ai_kit::command::raw_stdout(),
         &mut std::io::stderr(),
     );
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))

@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
 
+mod examples;
+
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
 
@@ -220,7 +222,11 @@ fn check_contract(args: &[&str], input: &[u8], out: &Out) {
     if verb == "health" {
         record = result;
     } else {
-        record["result"] = result;
+        if out.code == 2 {
+            assert!(out.stdout.is_empty() && out.stderr.contains("usage"));
+        } else {
+            record["result"] = result;
+        }
         if verb == "run" || verb == "login" {
             record["lines"] = lines.into();
         }
@@ -548,6 +554,15 @@ fn usage_errors_exit_2_with_no_result() {
             .contains("--account")
     );
     // A run has no usage error: it writes a result that cannot start.
+    let long = "x".repeat(600);
+    let out = h.call(&["run", &long], b"");
+    assert_eq!(out.code, 1);
+    assert!(
+        out.result()["ended"]["why"]
+            .as_str()
+            .unwrap()
+            .contains(&long)
+    );
     let out = h.call(&["run", "--bogus"], b"");
     assert_eq!(out.code, 1, "{}", out.stdout);
     assert_eq!(out.lines.len(), 1);
@@ -654,7 +669,12 @@ fn login_signs_a_login_in_by_its_pasted_code() {
     assert_eq!(bad.lines[0]["line"], "code");
     assert_eq!(bad.result()["code"], "refused");
 
-    let out = h.call(&args, b"good-code\n");
+    // An overlong line must be rejected before trimming it to a valid code.
+    let long = format!("good-code{}\n", " ".repeat(4096));
+    let bad = h.call(&args, long.as_bytes());
+    assert_eq!((bad.code, &bad.result()["code"]), (1, &json!("refused")));
+
+    let out = h.call(&args, b"good-code\nunused\n");
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let address = "https://claude.ai/oauth/authorize?code=true&state=stand-in";
     assert_eq!(out.lines[0], json!({"line": "code", "address": address}));
@@ -854,7 +874,7 @@ async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
     let pid = |f: &Path| -> i32 { std::fs::read_to_string(f).unwrap().trim().parse().unwrap() };
     for given_up in [true, false] {
         let h = Host::new();
-        let cfg = Config::load(&h.host_file).unwrap();
+        let cfg = Config::load(&h.host_file, &Default::default()).unwrap();
         let dir = cfg.logins.create("claude-b").unwrap();
         std::fs::write(dir.join("helper"), "").unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
