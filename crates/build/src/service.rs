@@ -1625,6 +1625,13 @@ async fn run_job(
         return JobOutcome::Retry;
     }
     let log_dir = lane.logs.join(&job.id);
+    if moved
+        && log_dir.is_dir()
+        && let Err(e) = crate::log::retain_logs(&log_dir, &job.id, &lane.label, seq)
+    {
+        tracing::warn!("retaining logs for {}: {e}", job.id);
+        return JobOutcome::Retry;
+    }
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
     // A queued cancellation and starting the job compete on one revision.
     // A redelivered abandoned/cancelled job publishes its refusal without running steps.

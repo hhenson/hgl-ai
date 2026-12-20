@@ -108,6 +108,105 @@ async fn redelivered_follower(cancel: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returning_to_the_first_builder_keeps_its_log_outside_the_hub_window() {
+    use hgl_ai_build::request;
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let job = step_job(&r, "20261219-090009-abcdef", "quick");
+    let here = r.lane.record();
+    let mut first = request::queued(&job, &here);
+    first.status = BuildStatus::Running;
+    first.attempt = Some(1);
+    let dir = r.lane.logs.join(&job.id);
+    let mut failed = StepSummary::new("quick", StepStatus::Fail);
+    failed.log = Some(dir.join("quick.log").display().to_string());
+    first.steps.push(failed);
+    r.send_to(&job, "builder-lab2").await;
+    let through = r.last_seq("builder-lab2").await.unwrap();
+    save_requeued(&r, &job, &first, through);
+    std::fs::write(dir.join("quick.log"), b"original").unwrap();
+    let mut away = here.clone();
+    away.label = "lab2".into();
+    let mut second = request::handoff(&job, &away, &first);
+    second.status = BuildStatus::Running;
+    let mut third = request::handoff(&job, &away, &second);
+    third.status = BuildStatus::Running;
+    let returned = request::handoff(&job, &here, &third);
+    assert_eq!(returned.previous_attempts[0].number, 2);
+    let movement = request::BuildMove {
+        through,
+        job: job.clone(),
+        from: Some(away.label),
+        to: Some(here.label),
+    };
+    r.bus
+        .state_put(
+            &request::move_key(&job.id),
+            &serde_json::to_string(&movement).unwrap(),
+        )
+        .await
+        .unwrap();
+    store::run_put(&r.bus, &returned).await.unwrap();
+    r.send(&job).await;
+    let result = r.receipt(&job.id).await;
+    assert_eq!(result.attempt, Some(4));
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.previous_attempts[0].number, 2);
+    assert_eq!(
+        log_read(&r, &result, "attempt-1/quick", None)
+            .await
+            .unwrap(),
+        b"original"
+    );
+    r.halt().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_log_server_prefers_the_matching_drained_checkpoint_after_handoff() {
+    use hgl_ai_build::request;
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    let job = step_job(&r, "20261219-090010-abcdef", "quick");
+    let dir = r.lane.logs.join(&job.id);
+    let mut empty = request::queued(&job, &r.lane.record());
+    empty.status = BuildStatus::Running;
+    empty.attempt = Some(1);
+    save_requeued(&r, &job, &empty, 7);
+    let mut drained = empty.clone();
+    drained.ended_at = Some("20261219T090100Z".into());
+    let mut step = StepSummary::new("quick", StepStatus::Stopped);
+    step.log = Some(dir.join("quick.log").display().to_string());
+    drained.steps.push(step);
+    std::fs::write(dir.join("quick.log"), b"drained").unwrap();
+    let mut checkpoint = serde_json::to_value(&drained).unwrap();
+    checkpoint["delivery"] = 7.into();
+    std::fs::write(dir.join("interrupted.json"), checkpoint.to_string()).unwrap();
+    let mut peer = r.lane.record();
+    peer.label = "lab2".into();
+    let moved = request::handoff(&job, &peer, &drained);
+    store::run_put(&r.bus, &moved).await.unwrap();
+    assert_eq!(
+        log_read(&r, &moved, "attempt-1/quick", None).await.unwrap(),
+        b"drained"
+    );
+    save_requeued(&r, &job, &empty, 8);
+    assert!(log_read(&r, &moved, "quick", None).await.is_err());
+    empty.attempt = Some(2);
+    save_requeued(&r, &job, &empty, 7);
+    assert!(log_read(&r, &moved, "quick", None).await.is_err());
+    empty.attempt = Some(1);
+    empty.status = BuildStatus::Pass;
+    save_requeued(&r, &job, &empty, 7);
+    assert!(log_read(&r, &moved, "quick", None).await.is_err());
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_moved_job_keeps_log_ownership_without_inheriting_a_failure() {
     use hgl_ai_build::{log, request};
     let Some(mut r) = Rig::start().await else {

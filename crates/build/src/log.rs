@@ -12,6 +12,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use crate::parse::xml;
+use crate::store::{self, BuilderResult};
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
@@ -75,12 +76,100 @@ fn read_saved(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
-    let s = read_status(dir)
+    let s = log_record(dir)
         .ok()
         .flatten()
-        .or_else(|| read_summary(dir, crate::store::INTERRUPTED).ok().flatten())
+        .map(|record| record.summary)
         .filter(|s| s.id == id && s.host == host)?;
     Some(read_in(dir, &s, step, bytes, false))
+}
+
+/// The last progress write can fail after the drained checkpoint lands.
+/// Never replace a different delivery, a newer attempt or a final result.
+fn log_record(dir: &std::fs::File) -> io::Result<Option<BuilderResult<Summary>>> {
+    let current = read_json::<BuilderResult<Summary>>(dir, store::STATUS_FILE)?;
+    let Some(backup) = read_json::<BuilderResult<Summary>>(dir, store::INTERRUPTED)
+        .ok()
+        .flatten()
+    else {
+        return Ok(current);
+    };
+    let drained = &backup.summary;
+    if backup.delivery.is_some()
+        && drained.status == hgl_ai_proto::build::BuildStatus::Running
+        && drained.ended_at.is_some()
+        && current.as_ref().is_none_or(|record| {
+            let s = &record.summary;
+            record.delivery == backup.delivery
+                && s.id == drained.id
+                && s.host == drained.host
+                && s.status == hgl_ai_proto::build::BuildStatus::Running
+                && (s.attempt < drained.attempt
+                    || (s.attempt == drained.attempt && s.ended_at.is_none()))
+        })
+    {
+        return Ok(Some(backup));
+    }
+    Ok(current)
+}
+
+/// Use the same checkpoint for direct local reads and the builder log server.
+pub fn local_summary(dir: &Path) -> Option<Summary> {
+    Some(log_record(&open_dir(dir).ok()?).ok()??.summary)
+}
+
+/// A job can return to a builder after its attempts fell out of the hub
+/// window. Save just the locally authorized log names before replacing
+/// that delivery's status. These files live and are pruned with the run.
+#[derive(Serialize, Deserialize)]
+struct LogIndex {
+    id: String,
+    host: String,
+    number: u32,
+    names: std::collections::BTreeSet<String>,
+}
+
+fn index_file(number: u32) -> String {
+    format!("attempt-{number}.logs.json")
+}
+
+pub(crate) fn retain_logs(root: &Path, id: &str, host: &str, delivery: u64) -> io::Result<()> {
+    let Some(record) = log_record(&open_dir(root)?)? else {
+        return Ok(());
+    };
+    let s = record.summary;
+    if record.delivery == Some(delivery) || s.host != host || s.id != id || s.reused.is_some() {
+        return Ok(());
+    }
+    let current = hgl_ai_build_client::summary::attempt(&s, &s.started_at);
+    for a in s.previous_attempts.iter().chain([&current]) {
+        if !a.host.is_empty() && a.host != host {
+            continue;
+        }
+        let path = root.join(index_file(a.number));
+        if path.try_exists()? {
+            continue;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for step in &a.steps {
+            if step.log_bytes.is_some() {
+                names.insert(step.name.clone());
+            }
+            if step.first_log_bytes.is_some() {
+                names.insert(format!("{}@first", step.name));
+            }
+        }
+        if !names.is_empty() {
+            let index = LogIndex {
+                id: id.to_owned(),
+                host: host.to_owned(),
+                number: a.number,
+                names,
+            };
+            store::write_atomic(&path, &serde_json::to_vec(&index)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// The PID file of a legacy foreground build, only if its local status identifies
@@ -211,7 +300,19 @@ fn read_in(
                         s.log_bytes.is_some()
                     }
             });
-        if !single_component(stem) || !(current || prior) {
+        let retained = || {
+            summary.attempt.is_some_and(|n| number < n)
+                && read_json::<LogIndex>(dir, &index_file(number))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|index| {
+                        index.id == summary.id
+                            && index.host == summary.host
+                            && index.number == number
+                            && index.names.contains(name)
+                    })
+        };
+        if !single_component(stem) || !(current || prior || retained()) {
             return Err("file is not named by the build attempt".into());
         }
         format!("{name}.log")
@@ -348,10 +449,13 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
 }
 
 fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
-    read_summary(dir, crate::store::STATUS_FILE)
+    read_json(dir, store::STATUS_FILE)
 }
 
-fn read_summary(dir: &std::fs::File, name: &str) -> io::Result<Option<Summary>> {
+fn read_json<T: serde::de::DeserializeOwned>(
+    dir: &std::fs::File,
+    name: &str,
+) -> io::Result<Option<T>> {
     let Some(file) = optional_file(open_file(dir, Path::new(name)))? else {
         return Ok(None);
     };

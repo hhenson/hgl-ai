@@ -44,7 +44,7 @@ pub async fn cancellable<T>(
         result = &mut execution => (result, None),
     }
 }
-fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -65,10 +65,10 @@ pub fn write_final(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct BuilderResult<S> {
+pub(crate) struct BuilderResult<S> {
     #[serde(flatten)]
-    summary: S,
-    delivery: Option<u64>,
+    pub(crate) summary: S,
+    pub(crate) delivery: Option<u64>,
 }
 
 pub(crate) fn write_builder_final(dir: &Path, s: &Summary, seq: u64) -> std::io::Result<()> {
