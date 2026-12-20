@@ -109,7 +109,15 @@ fn run(
     blocked: &[TaskKey],
     repos: Vec<RepoSlots>,
 ) -> Report {
-    assemble(s, f, held, &blocked.iter().cloned().collect(), repos, false)
+    assemble(
+        s,
+        f,
+        held,
+        &blocked.iter().cloned().collect(),
+        &BTreeMap::new(),
+        repos,
+        false,
+    )
 }
 
 #[test]
@@ -321,7 +329,15 @@ fn intake_seats_narrow_a_repository_and_drain_empties_the_pairs() {
             repo: "hgl-ai".into()
         }]
     );
-    let drain = assemble(&s, &f, &BTreeMap::new(), &BTreeSet::new(), repos(), true);
+    let drain = assemble(
+        &s,
+        &f,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        repos(),
+        true,
+    );
     assert!(drain.pairs.is_empty() && drain.draining);
 }
 
@@ -365,7 +381,15 @@ fn the_tick_note_text_and_json_are_fixed() {
             "pairs": [{"seat": "w1", "repo": "hgl-ai"}],
         })
     );
-    let empty = assemble(&s, &f, &BTreeMap::new(), &BTreeSet::new(), Vec::new(), true);
+    let empty = assemble(
+        &s,
+        &f,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        Vec::new(),
+        true,
+    );
     assert!(
         empty
             .to_string()
@@ -409,29 +433,83 @@ fn only_a_closed_issue_is_closed() {
 }
 
 #[test]
-fn closed_assignments_never_hold_a_seat_but_trees_do() {
-    let s = settings(&["w1", "w2"], &[("hgl-ai", 4)]);
+fn closed_assignments_of_unreconciled_repos_leave_the_seat_idle_but_unpaired() {
+    let s = settings(&["w1", "w2"], &[("a", 4), ("b", 4)]);
     let assigned = |seat: &str, issue: u64| -> Assignment {
         serde_json::from_value(json!({
-            "task": {"repo": "hgl-ai", "issue": issue}, "seat": seat, "seq": issue, "class": null,
+            "task": {"repo": "a", "issue": issue}, "seat": seat, "seq": issue, "class": null,
         }))
         .unwrap()
     };
-    // w1 holds a stale assignment of a closed issue; w2 has a tree of a closed issue.
-    let mut held = held_tasks(
-        &[tree("linux1", "w2", "hgl-ai", 8, false)],
+    // w1 holds a stale assignment of closed a#7; w2 has a tree of closed a#8 and an
+    // assignment of closed a#9.
+    let held = held_tasks(
+        &[tree("linux1", "w2", "a", 8, false)],
         &[assigned("w1", 7), assigned("w2", 9)],
     );
-    let closed = BTreeSet::from([key("hgl-ai", 7), key("hgl-ai", 8), key("hgl-ai", 9)]);
-    without_closed(&mut held, &closed);
+    let closed = BTreeSet::from([key("a", 7), key("a", 8), key("a", 9)]);
+    let (held, unsettled) = settle(&s, held, &closed);
     assert!(!held.contains_key(&seat("w1")));
     let w2: Vec<_> = held[&seat("w2")].iter().map(Held::name).collect();
-    assert_eq!(w2, ["hgl-ai#8"]);
+    assert_eq!(w2, ["a#8"]);
+    // Dispatch still counts both closed assignments while the repository is unreconciled.
+    assert_eq!(
+        unsettled,
+        BTreeMap::from([(seat("w1"), vec!["a#7".to_owned()])])
+    );
 
     let f = fleet(&["w1", "w2"], &[], Vec::new(), Holds::default());
-    let r = run(&s, &f, &held, &[], vec![]);
+    let repos = vec![slots("b", 4, Some(&row(4, 0)), false)];
+    let r = assemble(&s, &f, &held, &BTreeSet::new(), &unsettled, repos, false);
     assert_eq!(names(&r), ["w1"]);
-    assert!(!r.to_string().contains("(assigned)"));
+    assert!(r.pairs.is_empty());
+    assert_eq!(r.unsettled.len(), 1);
+    let text = r.to_string();
+    assert!(!text.contains("(assigned)"));
+    assert!(text.contains("idle but unpaired (closed, not yet reconciled): w1 a#7"));
+    assert!(text.contains("dispatchable now: none"));
+}
+
+#[test]
+fn only_assignments_of_unreconciled_repos_are_looked_up() {
+    let assigned = |seat: &str, repo: &str, issue: u64| -> Assignment {
+        serde_json::from_value(json!({
+            "task": {"repo": repo, "issue": issue}, "seat": seat, "seq": issue, "class": null,
+        }))
+        .unwrap()
+    };
+    // a#7 has no tree but a read row, where a closed task left over is paired with an
+    // open pull request (branch match) and keeps holding; b#4 has no row; a#8 has a tree.
+    let held = held_tasks(
+        &[tree("linux1", "w1", "a", 8, false)],
+        &[
+            assigned("w1", "a", 7),
+            assigned("w1", "b", 4),
+            assigned("w2", "B", 4),
+        ],
+    );
+    let reconciled = BTreeSet::from([hgl_ai_proto::repo_key("a")]);
+    let found = unreconciled(&held, &reconciled);
+    assert_eq!(found, BTreeSet::from([key("b", 4), key("B", 4)]));
+    // Nothing closed to settle: the paired a#7 still limits w1.
+    let s = settings(&["w1", "w2"], &[("a", 4)]);
+    let (held, unsettled) = settle(&s, held, &BTreeSet::new());
+    assert!(unsettled.is_empty());
+    assert_eq!(held[&seat("w1")].len(), 3);
+}
+
+#[test]
+fn a_closed_assignment_that_still_has_room_in_max_active_pairs() {
+    let mut s = settings(&["w1"], &[("a", 4), ("b", 4)]);
+    s.implementor_pool.max_active = 2;
+    let assigned: Assignment = serde_json::from_value(json!({
+        "task": {"repo": "a", "issue": 7}, "seat": "w1", "seq": 7, "class": null,
+    }))
+    .unwrap();
+    let held = held_tasks(&[], &[assigned]);
+    let (held, unsettled) = settle(&s, held, &BTreeSet::from([key("a", 7)]));
+    // One of two slots was taken, so dispatch would not refuse the seat.
+    assert!(held.is_empty() && unsettled.is_empty());
 }
 
 #[test]

@@ -33,6 +33,10 @@ pub struct Report {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parked: Vec<ParkedSeat>,
     pub busy: Vec<BusySeat>,
+    /// Idle seats whose only holds are closed issues of a repository the snapshot has not
+    /// reconciled: dispatch still counts them, so they get no pair until it does.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unsettled: Vec<UnsettledSeat>,
     pub repos: Vec<RepoSlots>,
     pub pairs: Vec<Pair>,
     /// Pairs that paused feature intake alone holds back.
@@ -51,6 +55,12 @@ pub struct ParkedSeat {
     pub seat: Seat,
     pub family: Family,
     pub holds: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct UnsettledSeat {
+    pub seat: Seat,
+    pub closed: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -192,6 +202,7 @@ pub(super) fn assemble(
     fleet: &Fleet,
     held: &BTreeMap<Seat, Vec<Held>>,
     blocked: &BTreeSet<TaskKey>,
+    unsettled: &BTreeMap<Seat, Vec<String>>,
     repos: Vec<RepoSlots>,
     draining: bool,
 ) -> Report {
@@ -235,7 +246,11 @@ pub(super) fn assemble(
     if !draining {
         for repo in repos.iter().filter(|r| r.free > 0) {
             let allowed = s.intake_seats.get(&repo.repo);
-            for seat in idle.iter().map(|i| &i.seat) {
+            for seat in idle
+                .iter()
+                .map(|i| &i.seat)
+                .filter(|seat| !unsettled.contains_key(*seat))
+            {
                 if allowed.is_none_or(|a| a.contains(seat)) {
                     let pair = Pair {
                         seat: seat.clone(),
@@ -250,11 +265,21 @@ pub(super) fn assemble(
             }
         }
     }
+    let unsettled = idle
+        .iter()
+        .filter_map(|i| {
+            unsettled.get(&i.seat).map(|closed| UnsettledSeat {
+                seat: i.seat.clone(),
+                closed: closed.clone(),
+            })
+        })
+        .collect();
     Report {
         draining,
         idle,
         parked,
         busy,
+        unsettled,
         repos,
         pairs,
         withheld,
@@ -283,14 +308,49 @@ fn is_closed(found: Result<Option<IssueSummary>>, issue: u64) -> bool {
         .is_some_and(|item| item.number == issue && item.state == "closed")
 }
 
-/// Drop assignments that have no tree and whose issue is closed (hgl-ai#2597): a stale
-/// snapshot or registration can outlive the issue. A tree's task stays, as `round_limit`
-/// counts it even when its issue is closed with the pull request open.
-fn without_closed(held: &mut BTreeMap<Seat, Vec<Held>>, closed: &BTreeSet<TaskKey>) {
+/// The assignments with no tree whose repository the snapshot did not reconcile, once each.
+/// Where it did, a closed one left over is paired with an open pull request and holds the
+/// seat as `round_limit` counts it, so it needs no lookup.
+fn unreconciled(
+    held: &BTreeMap<Seat, Vec<Held>>,
+    reconciled: &BTreeSet<String>,
+) -> BTreeSet<TaskKey> {
+    held.values()
+        .flatten()
+        .filter(|h| h.assigned_only && !reconciled.contains(&hgl_ai_proto::repo_key(&h.task.repo)))
+        .map(|h| h.task.clone())
+        .collect()
+}
+
+/// Drop assignments that have no tree and whose issue is in `closed` (hgl-ai#2597). Only
+/// repositories the snapshot did not reconcile are looked up: where it did, a closed
+/// assignment left over is paired with an open pull request, which holds the seat as
+/// `round_limit` counts it. Trees stay for the same reason.
+///
+/// Dispatch counts the dropped assignments until a round reconciles them, so the seats they
+/// still limit are returned with them: listed idle, offered no pair.
+fn settle(
+    s: &Settings,
+    mut held: BTreeMap<Seat, Vec<Held>>,
+    closed: &BTreeSet<TaskKey>,
+) -> (BTreeMap<Seat, Vec<Held>>, BTreeMap<Seat, Vec<String>>) {
+    let before = held.clone();
     for list in held.values_mut() {
         list.retain(|h| !(h.assigned_only && closed.contains(&h.task)));
     }
     held.retain(|_, list| !list.is_empty());
+    let mut unsettled = BTreeMap::new();
+    for (seat, tasks) in &before {
+        if limit(s, &before, seat).is_some() && limit(s, &held, seat).is_none() {
+            let names = tasks
+                .iter()
+                .filter(|h| h.assigned_only && closed.contains(&h.task))
+                .map(|h| format!("{}#{}", h.task.repo, h.task.issue))
+                .collect();
+            unsettled.insert(seat.clone(), names);
+        }
+    }
+    (held, unsettled)
 }
 
 /// The trees and assignments the held-task rule reads, each as the observation of its own
@@ -359,23 +419,26 @@ pub async fn read<F: Forge>(
             !snapshot.feature_intake,
         ));
     }
-    let mut held = held_tasks(&observed.trees, &observed.pending);
-    // The snapshot is only as fresh as its last round, so read the forge for each
-    // assignment that has no tree before it can hold a seat.
+    let held = held_tasks(&observed.trees, &observed.pending);
+    // The snapshot is only as fresh as its last round. Where a repository's row was read,
+    // observing it already dropped the closed tasks; elsewhere (no row, no cap) read the
+    // forge for each assignment that has no tree before it can hold a seat.
+    let reconciled: BTreeSet<String> = repos
+        .iter()
+        .filter(|r| r.unread.is_none())
+        .map(|r| hgl_ai_proto::repo_key(&r.repo))
+        .collect();
     let mut closed = BTreeSet::new();
-    for h in held.values().flatten().filter(|h| h.assigned_only) {
-        if closed.contains(&h.task) {
-            continue;
-        }
-        let found = match forge_for(&h.task.repo) {
-            Ok(forge) => forge.issue(&h.task.repo, h.task.issue).await,
+    for task in unreconciled(&held, &reconciled) {
+        let found = match forge_for(&task.repo) {
+            Ok(forge) => forge.issue(&task.repo, task.issue).await,
             Err(e) => Err(e),
         };
-        if is_closed(found, h.task.issue) {
-            closed.insert(h.task.clone());
+        if is_closed(found, task.issue) {
+            closed.insert(task);
         }
     }
-    without_closed(&mut held, &closed);
+    let (held, unsettled) = settle(s, held, &closed);
     // Labels only, and only where they could park a seat: one issue read for each task
     // of a seat whose limit is reached by tree tasks alone.
     let mut blocked = BTreeSet::new();
@@ -393,7 +456,9 @@ pub async fn read<F: Forge>(
             }
         }
     }
-    Ok(assemble(s, &fleet, &held, &blocked, repos, draining))
+    Ok(assemble(
+        s, &fleet, &held, &blocked, &unsettled, repos, draining,
+    ))
 }
 
 impl fmt::Display for Report {
@@ -424,6 +489,18 @@ impl fmt::Display for Report {
                     self.parked
                         .iter()
                         .map(|p| format!("{} ({}) holds {}", p.seat, p.family, p.holds.join(", ")))
+                        .collect()
+                )
+            )?;
+        }
+        if !self.unsettled.is_empty() {
+            writeln!(
+                f,
+                "idle but unpaired (closed, not yet reconciled): {}",
+                list(
+                    self.unsettled
+                        .iter()
+                        .map(|u| format!("{} {}", u.seat, u.closed.join(", ")))
                         .collect()
                 )
             )?;
