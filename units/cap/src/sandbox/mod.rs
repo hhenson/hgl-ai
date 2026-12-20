@@ -270,8 +270,11 @@ fn reviewer_seatbelt_grants_the_checkout_read_only() {
     let (params, tail) = args.split_at(args.iter().position(|arg| *arg == "-p").unwrap());
     let profile = tail[1];
     let mut checkout = false;
-    for pair in params.chunks_exact(2) {
-        let (key, value) = pair[1].split_once('=').unwrap();
+    let (pairs, remainder) = params.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for &[flag, assignment] in pairs {
+        assert_eq!(flag, "-D");
+        let (key, value) = assignment.split_once('=').unwrap();
         let path = Path::new(value);
         assert!(path != root && path != sessions && path != other);
         if path == task {
