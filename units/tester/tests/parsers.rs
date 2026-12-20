@@ -564,6 +564,34 @@ fn incomplete_xml_keeps_completed_failures_across_reports_and_logs() {
 }
 
 #[test]
+fn inline_xml_skips_noise_between_reports_and_checks_each_root() {
+    let prefix = "hello < 2\n<testsuites><testsuite><testcase name='one'/></testsuite></testsuites>\nelapsed < 1s\n";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let read = |log: &str| parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+        let first = read(prefix);
+        assert!(!first.incomplete_xml);
+        assert_eq!(first.tests.len(), 1);
+        for cut in [
+            "<?xml version='1.0'?>",
+            "<testsuite",
+            "<testsuite><testcase name='two'><failure>",
+        ] {
+            let p = read(&format!("{prefix}{cut}"));
+            assert!(p.incomplete_xml, "{cut}");
+            assert_eq!(p.tests.len(), 1);
+        }
+        let case = "<testcase name='two'><failure/></testcase>";
+        let log = format!("{prefix}<?xml version='1.0'?>\n<testsuite>{case}</testsuite> cost < 5");
+        let p = read(&log);
+        assert!(!p.incomplete_xml);
+        assert_eq!(p.tests.len(), 2);
+        let failed = &p.tests[1];
+        assert_eq!(failed.outcome, Outcome::Fail);
+        assert_eq!(at(log.as_bytes(), failed.start, failed.end), case);
+    }
+}
+
+#[test]
 fn junit_from_reports_and_log() {
     for (file, kind) in [
         ("catch2.xml", ParserKind::Catch2),

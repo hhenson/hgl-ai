@@ -8,19 +8,12 @@ use super::{Found, Outcome, Parsed, Severity, TestCase, clip};
 
 pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut p = Parsed::default();
-    // In a log, the report starts at its declaration or its first element.
-    let from = if source.is_some() {
-        0
-    } else {
-        find(xml, b"<?xml")
-            .into_iter()
-            .chain(find(xml, b"<testsuite"))
-            .min()
-            .unwrap_or(xml.len())
-    };
+    let mut r = Reader { b: xml, pos: 0 };
+    if source.is_none() && !r.seek_report() {
+        return p;
+    }
     let mut elements = Vec::new();
     let mut suite = false;
-    let mut r = Reader { b: xml, pos: from };
     let mut case: Option<Case> = None;
     // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
     // far, apart from the case's message (a second failure must not touch the first's).
@@ -110,13 +103,25 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 _ => {}
             },
         }
+        if source.is_none() && suite && elements.is_empty() {
+            // Preserve byte offsets in the joined stream. After the root and
+            // any attached XML comments, ordinary log text is outside XML.
+            while r.b[r.pos..].starts_with(b"<!--") {
+                if r.skip_past(b"-->").is_none() {
+                    p.incomplete_xml = true;
+                    return p;
+                }
+            }
+            if !r.seek_report() {
+                break;
+            }
+            suite = false;
+        }
     }
     // The reader leaves pos at the start of any unterminated token.
     p.incomplete_xml |=
         r.pos != xml.len() || !elements.is_empty() || case.is_some() || in_result.is_some();
-    if !suite && (source.is_some() || from != xml.len()) {
-        p.incomplete_xml = true;
-    }
+    p.incomplete_xml |= !suite;
     if !suite && source.is_some() {
         let mut f = Found::new(Severity::Error, "the report is not JUnit XML", 0, 0);
         f.source = source.map(String::from);
@@ -205,6 +210,21 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Find the next declaration or suite root without tokenizing log noise.
+    fn seek_report(&mut self) -> bool {
+        static START: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
+            regex::bytes::Regex::new(r"(?-u:<\?xml(?:\s|\?|$)|<testsuites?(?:[\s/>]|$))")
+                .expect("JUnit report start")
+        });
+        if let Some(m) = START.find_at(self.b, self.pos) {
+            self.pos = m.start();
+            true
+        } else {
+            self.pos = self.b.len();
+            false
+        }
+    }
+
     fn next(&mut self) -> Option<Tok> {
         loop {
             if self.pos >= self.b.len() {

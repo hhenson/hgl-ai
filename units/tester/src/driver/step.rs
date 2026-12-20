@@ -325,6 +325,27 @@ impl StepContext<'_> {
         }));
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run, 1);
         let result = &mut done.summary;
+        // A successful process exit alone cannot overturn a reported failure.
+        // Only fresh artifacts or this invocation's inline XML reach the parser.
+        if result.status == StepStatus::Pass
+            && matches!(
+                step.parser,
+                crate::ParserKind::Junit | crate::ParserKind::Catch2
+            )
+            && first
+                .parsed
+                .tests
+                .iter()
+                .any(|t| t.outcome == parse::Outcome::Fail)
+            && !done
+                .parsed
+                .tests
+                .iter()
+                .any(|t| t.outcome == parse::Outcome::Pass)
+        {
+            result.status = StepStatus::NotRun;
+            result.reason = Some("retry produced no fresh passing XML test case".into());
+        }
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
         result.cpu_ms = result
@@ -559,6 +580,53 @@ fn packed_suite(
     spec.log_budget = budget;
     let initial = StepSummary::new("suite", StepStatus::Running);
     ctx.execute(step, spec, initial, &cancel, || {}).summary
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn retry_needs_fresh_xml_after_a_reported_failure() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        for (retry, expected) in [
+            (":", StepStatus::NotRun),
+            ("echo '<testsuite/>' >fresh.xml", StepStatus::NotRun),
+            (
+                "echo '<testsuite><testcase name=\"x\"><skipped/></testcase></testsuite>'",
+                StepStatus::NotRun,
+            ),
+            ("echo \"$pass\" >fresh.xml", StepStatus::Pass),
+            ("echo \"$pass\"; echo 'elapsed < 1s' >&2", StepStatus::Pass),
+            (
+                "echo \"$pass\"; echo 'elapsed < 1s' >&2; echo '<testsuite><testcase'",
+                StepStatus::NotRun,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+if test -f report.xml; then
+  pass='<testsuite><testcase name="x"/></testsuite>'
+  {retry}
+else
+  echo '<testsuite><testcase name="x"><failure/></testcase></testsuite>' >report.xml
+fi
+"#
+            );
+            let got = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert_eq!(got.status, expected, "{parser} {retry} {got:?}");
+            assert_eq!(got.flaky, expected == StepStatus::Pass);
+            let first = got.first_attempt.unwrap();
+            assert_eq!(first.exit, Some(0));
+            assert_eq!(first.artifacts.len(), 1);
+            assert!(first.artifacts[0].ends_with("/report.xml"));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]
