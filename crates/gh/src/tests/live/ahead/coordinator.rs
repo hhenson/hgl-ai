@@ -2031,6 +2031,8 @@ async fn a_marked_ready_does_not_join_a_manual_job_on_an_old_base() {
     let mut t = Rig::start(false).await;
     let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
     runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+    // Only an ejected outsider is gated on main alone (hgl-ai#2617).
+    t.eject(&[(9, &t.c)]).await;
     let original = t.ask("9").await;
     git(&t.r.seed, &["checkout", "main"]);
     git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);

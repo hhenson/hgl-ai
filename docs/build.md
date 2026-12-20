@@ -1201,14 +1201,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
-    asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`, except for a head explicitly dropped from the train.
-    A single open draft also checks on `main`.
-    Pin a PR as `PR@HEAD` with `--ahead`. With `ahead` enabled, a pin outside the
-    coordinator's queue is refused without a build unless it is still ejected at that
-    head (readmission) or a lone draft (hgl-ai#2617); a clean PR not yet projected
-    waits for the queue. `build gate REPO PR` and Ready wait too for a PR in
-    `train.order.<repo>`. `--wait` includes queue refreshes and
+    asks for nothing. With `ahead` enabled, landing cars gate only on their stacked
+    base (hgl-ai#2617). Each PR outside the queue, in either form, pinned or not, gets
+    a reason and no build, with two exceptions checked on current `main`: a head still
+    ejected at a gate failure (readmission) and a single open draft. A clean PR not
+    yet projected waits for the queue. A head explicitly dropped from the train is
+    refused. Ready also waits for a PR in `train.order.<repo>`.
+    Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
     time waiting for an eligible builder slot. It checks every 30 s up
     to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
     not run, 3 building, blocked or missing.

@@ -127,9 +127,10 @@ enum Cmd {
     /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
     /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
     Compare(CompareArgs),
-    /// Show local verdicts in the coordinator's landing order. Ask on main for
-    /// pull requests outside the queue (BUILD-15). Exit 0 all
-    /// pass, 1 one failed or did not run, 3 still building or missing.
+    /// Show local verdicts in the coordinator's landing order (BUILD-15). With ahead
+    /// enabled, a pull request outside the queue gets a reason and no build, except a
+    /// head still ejected at a gate failure or a single open draft, which ask on main.
+    /// Exit 0 all pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,

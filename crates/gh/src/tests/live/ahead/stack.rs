@@ -42,9 +42,13 @@ impl Rig {
         panic!("no dispatch for {}", job.id)
     }
 
+    async fn adopt(&self, main: &str) -> VerdictState {
+        self.adopt_result(main).await.unwrap()
+    }
+
     /// A landing on the old main asks for #7's pair and adopts its job.
     /// Like a real landing it reads the forge, so it can restore a retirement.
-    async fn adopt(&self, main: &str) -> VerdictState {
+    async fn adopt_result(&self, main: &str) -> crate::Result<VerdictState> {
         let fx = self.queue_forge(false);
         let builds = controller_builds();
         fx.run(async {
@@ -61,7 +65,6 @@ impl Rig {
                 main,
             )
             .await
-            .unwrap()
         })
         .await
     }
@@ -284,13 +287,11 @@ async fn a_main_move_stops_running_gates_but_a_landing_keeps_them() {
     t.r.stop().await;
 }
 
-#[tokio::test]
-async fn a_main_move_stops_a_ready_gate_the_queue_reused() {
-    let mut t = Rig::start(false).await;
-    let bus = &t.r.b;
+/// A Ready gate for #7 on the current main, which the queue reuses.
+async fn ready_gate(t: &Rig) {
     let ready = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
     crate::builds::verdict_state(
-        Some(bus),
+        Some(&t.r.b),
         Some(&ready),
         "demo",
         7,
@@ -300,13 +301,20 @@ async fn a_main_move_stops_a_ready_gate_the_queue_reused() {
     )
     .await
     .unwrap();
-    // The queue reuses it as its front gate.
+}
+
+#[tokio::test]
+async fn a_main_move_stops_a_lone_ready_gate_the_queue_reused() {
+    let mut t = Rig::start(false).await;
+    ready_gate(&t).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
-    t.review(8, &t.b, Verdict::Clean).await;
     let mut coord = Coordinator::default();
     t.reconcile(&mut coord, false).await.unwrap();
+    // Nothing is missing, so the lone queue records no pair of its own.
+    assert_eq!(t.snapshot().await["active"], false);
+    assert!(t.r.b.state_get("gate.ahead.demo").await.unwrap().is_none());
     let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs.len(), 1);
     assert!(!jobs[0].requester.ends_with(", ahead"));
     t.running(&jobs[0], 1).await;
     t.main = commit_on(&t.r.seed, "main", &t.main, "other.txt", "other");
@@ -316,6 +324,27 @@ async fn a_main_move_stops_a_ready_gate_the_queue_reused() {
         runs::stop_reason(&t.run(&jobs[0]).await),
         Some(reason.as_str())
     );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_main_move_cancels_a_queued_ready_gate_and_stops_a_running_follower() {
+    let mut t = Rig::start(false).await;
+    ready_gate(&t).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert!(!jobs[0].requester.ends_with(", ahead"));
+    t.running(&jobs[1], 1).await;
+    t.main = commit_on(&t.r.seed, "main", &t.main, "other.txt", "other");
+    t.reconcile(&mut coord, false).await.unwrap();
+    let front = t.run(&jobs[0]).await;
+    assert_eq!(front.status, BuildStatus::NotRun);
+    assert_eq!(front.reason.as_deref(), Some(runs::SUPERSEDED));
+    assert!(runs::cancelling(&t.run(&jobs[1]).await));
     t.r.stop().await;
 }
 
@@ -395,5 +424,47 @@ async fn a_stop_lost_with_the_lease_is_retried_on_the_unchanged_main() {
         assert!(runs::cancelling(&t.run(job).await), "{}", job.id);
     }
     assert_eq!(t.snapshot().await["main"], t.main);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_retried_stop_refences_a_restoration_split_across_its_writes() {
+    let mut t = Rig::start(false).await;
+    let (jobs, old) = t.running_stack().await;
+    let pair = t.pair_of(&jobs[0]).await;
+    let bus = &t.r.b;
+    // Interrupt the first stop after its mark, by losing the lease.
+    let barrier = bus.pause_write_fixture(&pair, 0);
+    let name = "lock.gate.ahead.demo";
+    let mut coord = Coordinator::default();
+    let (look, stolen) = tokio::join!(t.reconcile(&mut coord, false), async {
+        barrier.wait().await;
+        let holder = bus.lock_get(name).await.unwrap().unwrap().holder;
+        let stolen = bus.lock_take_over(name, "other", &holder).await.unwrap();
+        barrier.wait().await;
+        stolen
+    });
+    assert!(look.is_err(), "{look:?}");
+    assert!(stolen.release().await.unwrap());
+    let marked: Value =
+        serde_json::from_str(&bus.state_get(&pair).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(marked["retiring"], true);
+    // A landing restores the mark: it rewrites the run, then pauses before
+    // clearing the mark. The retry runs in between.
+    let barrier = bus.pause_write_fixture(&pair, 0);
+    let (adopted, retried) = tokio::join!(t.adopt_result(&old), async {
+        barrier.wait().await;
+        let retried = t.reconcile(&mut coord, false).await;
+        barrier.wait().await;
+        retried
+    });
+    retried.unwrap();
+    adopted.unwrap();
+    // Never both: a landing that owns the job and a stop of that job.
+    let d: Value =
+        serde_json::from_str(&bus.state_get(&pair).await.unwrap().unwrap().value).unwrap();
+    let kept = d["asked"]["id"] == jobs[0].id.as_str() && d["asked_ahead"] != true;
+    let stopped = runs::cancelling(&t.run(&jobs[0]).await);
+    assert!(stopped != kept, "stopped {stopped}, kept {kept}: {d}");
     t.r.stop().await;
 }

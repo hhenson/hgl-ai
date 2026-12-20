@@ -507,12 +507,27 @@ impl Replacement<'_> {
             active
                 .recover_ready(&report.positions, round.candidates.checkout(repo), &trees)
                 .await;
+            // A first or lost snapshot has no main to compare.
+            let superseded_main = !old.main.is_empty() && old.main != next.main;
+            let mut stale = BTreeSet::new();
+            if superseded_main {
+                for pos in old.positions.iter().chain(&old.live_positions) {
+                    for name in old.names.iter().filter(|_| !pos.skip) {
+                        if let Some(platform) = verdict_platform(name) {
+                            let pair = pos.want(repo, name, old.recipe).pair(platform);
+                            if active.building(&pair) {
+                                stale.insert(pair);
+                            }
+                        }
+                    }
+                }
+            }
             let mut refill = Refill {
                 active: &active,
                 missing: BTreeMap::new(),
                 readmitting: false,
-                // A first or lost snapshot has no main to compare.
-                superseded_main: !old.main.is_empty() && old.main != next.main,
+                superseded_main,
+                stale,
             };
             let mut evict = None;
             let limit = cached
@@ -656,6 +671,7 @@ impl Replacement<'_> {
                 || cleanup
                 || available
                 || refill.readmitting
+                || !refill.stale.is_empty()
                 || ((round.recorded || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;

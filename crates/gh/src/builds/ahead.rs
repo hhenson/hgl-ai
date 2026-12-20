@@ -350,6 +350,9 @@ struct Refill<'a> {
     /// Main moved: stop running jobs that left the projection (hgl-ai#2617).
     /// Their trees are on a superseded main and can never be landed.
     superseded_main: bool,
+    /// The previous projection's pairs that still have a live job. A queue
+    /// that never recorded them (a lone reused Ready gate) still retires them.
+    stale: BTreeSet<String>,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -447,7 +450,18 @@ impl Queue {
         }
         // Cancel before forgetting, record before sending. After interruption
         // the next call retries cancellations and resumes each dispatch by ID.
-        let removed = previous.pairs.difference(&pairs).map(|pair| (pair, None));
+        let stale = refill.map(|r| &r.stale);
+        let removed = previous
+            .pairs
+            .iter()
+            .chain(
+                stale
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| !previous.pairs.contains(*p)),
+            )
+            .filter(|pair| !pairs.contains(*pair))
+            .map(|pair| (pair, None));
         let pending = previous
             .running
             .iter()
@@ -721,6 +735,33 @@ async fn cancel_obsolete(
             }
             return Ok(Some(id));
         }
+        if run.status == BuildStatus::Queued
+            && !d.asked_ahead
+            && let (Some(_), Some(attempt)) = (stop, &owned)
+        {
+            // A queued Ready delivery the queue reused. As a Ready
+            // supersession does, fence unsent adoption, then compete with
+            // the builder's claim on exactly the queued revision.
+            if !d.sent {
+                let fenced = Dispatch {
+                    sent: true,
+                    recover_send: true,
+                    ..d.clone()
+                };
+                match super::save_dispatch(bus, pair, &fenced, entry.revision, Some(lock)).await {
+                    Ok(_) => {}
+                    Err(Error::Bus(BusError::Conflict { .. })) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            lock.confirm("cancel obsolete queued Ready build").await?;
+            debug_assert_eq!(attempt.id, id);
+            match store::cancel_queued_revision_for(bus, run, revision, store::SUPERSEDED).await {
+                Ok(_) => return Ok(None),
+                Err(store::StoreError::Bus(BusError::Conflict { .. })) => continue,
+                Err(e) => return Err(store_err(e)),
+            }
+        }
         if run.status != BuildStatus::Queued || !d.asked_ahead {
             return Ok((run.status != BuildStatus::Queued).then_some(id));
         }
@@ -773,16 +814,16 @@ impl Retire<'_> {
         if store::cancelling(run) {
             return Ok(false);
         }
+        // Reacquire even an existing mark from an interrupted stop: a
+        // restoration may have rewritten the run and not yet cleared it.
         let mut fenced = self.dispatch.clone();
-        if !fenced.retiring {
-            fenced.retiring = true;
-            match super::save_dispatch(bus, self.pair, &fenced, self.dispatch_revision, Some(lock))
-                .await
-            {
-                Ok(_) => {}
-                Err(Error::Bus(BusError::Conflict { .. })) => return Ok(true),
-                Err(e) => return Err(e),
-            }
+        fenced.retiring = true;
+        match super::save_dispatch(bus, self.pair, &fenced, self.dispatch_revision, Some(lock))
+            .await
+        {
+            Ok(_) => {}
+            Err(Error::Bus(BusError::Conflict { .. })) => return Ok(true),
+            Err(e) => return Err(e),
         }
         #[cfg(all(test, feature = "integration-tests"))]
         if let Ok(Some(hook)) = AFTER_RETIRING_FENCE.try_with(std::cell::Cell::take) {
