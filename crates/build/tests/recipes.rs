@@ -21,13 +21,57 @@ fn every_recipe_here_validates() {
 }
 
 #[test]
-fn compiler_jobs_leave_room_under_the_kill_limit() {
+fn compiler_job_budgets_follow_the_platform() {
+    use hgl_ai_proto::build::Platform;
     let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
-    for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
-        let step = r.steps.iter().find(|s| s.name == name).unwrap();
-        let budget = step.job_budget_mib.unwrap();
-        assert!((u64::from(budget) << 20) < step.memcap_bytes(), "{name}");
-        assert!(budget >= step.memory_per_job_mib.unwrap(), "{name}");
+    // Per-job MiB, working budget MiB and enforced GiB. Include the tools
+    // that share the build groups and the nightly replacements.
+    let shared = [
+        ("fmt", 128, 256, 2),
+        ("clippy", 512, 6144, 8),
+        ("test", 512, 6144, 8),
+        ("test-full", 512, 6144, 8),
+    ];
+    let linux = [
+        ("runtime-plain", 1024, 10240, 36),
+        ("runtime-plain-test", 128, 1024, 2),
+        ("runtime-sanitize", 1536, 12288, 40),
+        ("runtime-sanitize-test", 256, 1024, 2),
+        ("sdk-plain", 1024, 20480, 36),
+        ("sdk-full", 1024, 20480, 36),
+        ("sdk-sanitize", 1536, 30720, 44),
+        ("sdk-sanitize-full", 1536, 30720, 44),
+        ("build-tool-test", 512, 3072, 4),
+        ("core-cases", 1280, 12288, 16),
+        ("core-doc-examples", 1280, 6144, 8),
+    ];
+    let mac = [
+        ("macos-runtime-plain", 768, 9216, 12),
+        ("macos-runtime-plain-test", 128, 1024, 2),
+        ("macos-runtime-sanitize", 1280, 12800, 16),
+        ("macos-runtime-sanitize-test", 256, 1024, 2),
+        ("macos-sdk-plain", 1280, 15360, 20),
+        ("macos-sdk-full", 1280, 15360, 20),
+        ("macos-core-cases", 1024, 12288, 16),
+        ("macos-sdk-sanitize", 2816, 28160, 36),
+        ("macos-sdk-sanitize-full", 2816, 28160, 36),
+        ("macos-core-cases-sanitize", 2816, 28160, 36),
+    ];
+    for (platform, native) in [
+        (Platform::Linux, &linux[..]),
+        (Platform::Macos, &mac[..]),
+        (Platform::Windows, &[]),
+    ] {
+        let plan = r.plan(platform, None).unwrap();
+        assert_eq!(plan.len(), shared.len() + native.len());
+        for (s, &(name, job, budget, cap)) in plan.iter().zip(shared.iter().chain(native)) {
+            assert_eq!(s.name, name);
+            assert_eq!(s.memory_per_job_mib, Some(job), "{name}");
+            assert_eq!(s.job_budget_mib, Some(budget), "{name}");
+            assert_eq!(s.memcap_gb, Some(cap), "{name}");
+            assert!((u64::from(budget) << 20) < s.memcap_bytes(), "{name}");
+            assert!(budget >= job, "{name}");
+        }
     }
 }
 
@@ -397,14 +441,23 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
     let cargo = root.join("bin/cargo");
     fs::write(
         &cargo,
-        "#!/bin/sh\nprintf '%s' \"$OUTPUT\"\nexit \"$STATUS\"\n",
+        r#"#!/bin/sh
+[ "$CMAKE_BUILD_PARALLEL_LEVEL" = "$EXPECTED_NATIVE_JOBS" ] || exit 91
+case " $* " in
+    *" --test-threads=$EXPECTED_CASES "*) ;;
+    *) exit 92 ;;
+esac
+printf '%s' "$OUTPUT"
+exit "$STATUS"
+"#,
     )
     .unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
-    for (platform, step) in [
-        (Platform::Linux, "sdk-sanitize"),
-        (Platform::Macos, "macos-sdk-sanitize"),
+    for (platform, step, jobs, cases, native_jobs) in [
+        (Platform::Linux, "sdk-sanitize", "24", "8", "3"),
+        (Platform::Macos, "macos-sdk-sanitize", "10", "10", "1"),
+        (Platform::Macos, "macos-sdk-sanitize", "24", "24", "1"),
     ] {
         let run = step_of(&recipe, step).run_for(platform).unwrap();
         let check = |output: &str, status: i32, expected: bool| {
@@ -414,7 +467,9 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
                 .env("HGL_SDK_HGRAPH_SDKS", root)
                 .env("HGL_AI_HGRAPH_TAG", "stub")
                 .env("HGL_SDK_HGRAPH_DEPS", root)
-                .env("CMAKE_BUILD_PARALLEL_LEVEL", "8")
+                .env("CMAKE_BUILD_PARALLEL_LEVEL", jobs)
+                .env("EXPECTED_CASES", cases)
+                .env("EXPECTED_NATIVE_JOBS", native_jobs)
                 .env("TMPDIR", root)
                 .env("OUTPUT", output)
                 .env("STATUS", status.to_string())
@@ -653,7 +708,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
             "{run}"
         );
-        assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
+        assert!(run.contains("cases=$jobs"), "{run}");
         if s.name != sdk_san.name {
             assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
             assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
