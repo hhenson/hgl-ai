@@ -332,19 +332,10 @@ impl StepContext<'_> {
                 step.parser,
                 crate::ParserKind::Junit | crate::ParserKind::Catch2
             )
-            && first
-                .parsed
-                .tests
-                .iter()
-                .any(|t| t.outcome == parse::Outcome::Fail)
-            && !done
-                .parsed
-                .tests
-                .iter()
-                .any(|t| t.outcome == parse::Outcome::Pass)
+            && !first.parsed.xml_failures_covered_by(&done.parsed)
         {
             result.status = StepStatus::NotRun;
-            result.reason = Some("retry produced no fresh passing XML test case".into());
+            result.reason = Some("retry lacks a fresh pass for each failed XML case".into());
         }
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
@@ -592,6 +583,18 @@ fn retry_needs_fresh_xml_after_a_reported_failure() {
         )).unwrap();
         for (retry, expected) in [
             (":", StepStatus::NotRun),
+            (
+                "echo '<testsuite><testcase name=\"y\"/></testsuite>' >fresh.xml",
+                StepStatus::NotRun,
+            ),
+            (
+                "echo '<testsuite name=\"other\"><testcase name=\"x\"/></testsuite>'",
+                StepStatus::NotRun,
+            ),
+            (
+                "echo '<testsuite><testcase classname=\"other.global\" name=\"x\"/></testsuite>'",
+                StepStatus::NotRun,
+            ),
             ("echo '<testsuite/>' >fresh.xml", StepStatus::NotRun),
             (
                 "echo '<testsuite><testcase name=\"x\"><skipped/></testcase></testsuite>'",
@@ -625,6 +628,49 @@ fi
             assert_eq!(first.exit, Some(0));
             assert_eq!(first.artifacts.len(), 1);
             assert!(first.artifacts[0].ends_with("/report.xml"));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn inline_suites_keep_separate_results_and_require_all_failures_to_pass() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'"
+        ))
+        .unwrap();
+        let fail = "<testsuite><testcase name=\"x\"><failure/></testcase></testsuite>";
+        let pass = "<testsuite><testcase name=\"x\"/></testsuite>";
+        let other = "<testsuite><testcase name=\"y\"><failure/></testcase></testsuite>";
+        let both = "<testsuite><testcase name=\"y\"/><testcase name=\"x\"/></testsuite>";
+        for (second, retry, expected) in [
+            (pass, "", StepStatus::Fail),
+            (fail, pass, StepStatus::NotRun),
+            (other, pass, StepStatus::NotRun),
+            (other, both, StepStatus::Pass),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+if test -f ran && test -n '{retry}'; then
+  echo '{retry}'
+else
+  touch ran
+  echo '{fail}'
+  echo 'elapsed < 1s' >&2
+  echo '{second}'
+fi
+"#
+            );
+            let got = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert!(got.first_attempt.is_some(), "{got:?}");
+            assert_eq!(got.status, expected, "{parser} {second} {retry} {got:?}");
+            assert_eq!(got.flaky, expected == StepStatus::Pass);
         }
     }
 }

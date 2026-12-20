@@ -311,7 +311,11 @@ bad='<testsuite><testcase name="password=hiddenname"><failure message="token=hid
 good='<testsuite><testcase name="second"/></testsuite>'
 case "$1" in
 retry)
-    if test -e retry1.xml; then echo "$good" >retry2.xml; else echo "$bad" >retry1.xml; fi ;;
+    if test -e retry1.xml; then
+        echo '<testsuite><testcase name="password=hiddenname"/></testsuite>' >retry2.xml
+    else
+        echo "$bad" >retry1.xml
+    fi ;;
 repeat)
     if test -e repeat.xml && test ! -e retry1.xml; then echo "$good" >repeat.xml; else echo "$bad" >repeat.xml; exit 127; fi ;;
 collision)

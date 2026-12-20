@@ -3,8 +3,51 @@
 //! `--gtest_output=xml` write it. A small reader of its own: elements, attributes, text,
 //! CDATA, comments and entity references; anything else is skipped.
 
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
 use super::xml::unescape;
 use super::{Found, Outcome, Parsed, Severity, TestCase, clip};
+
+/// Keep the raw XML names separate. Display names can collapse distinct
+/// classes, and a retry may write a different file or use stdout.
+/// Extend a fixed-size suite key so each case takes constant space even
+/// with deeply nested suites or long ancestor names.
+fn identity(parent: Option<&[u8; 32]>, names: &[&str]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(parent.unwrap_or(&[0; 32]));
+    for name in names {
+        hash.update((name.len() as u64).to_be_bytes());
+        hash.update(name.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+impl Parsed {
+    pub(crate) fn xml_failures_covered_by(&self, retry: &Self) -> bool {
+        // A single passing occurrence cannot settle several indistinguishable
+        // cases. Where names collide, require the whole group to pass again.
+        let mut needed = HashMap::new();
+        for test in &self.tests {
+            if let Some(id) = test.xml_id.as_ref() {
+                let (count, failed) = needed.entry(id).or_insert((0usize, false));
+                *count += 1;
+                *failed |= test.outcome == Outcome::Fail;
+            }
+        }
+        for test in &retry.tests {
+            if test.outcome == Outcome::Pass
+                && let Some(id) = test.xml_id.as_ref()
+                && let Some((count, _)) = needed.get_mut(id)
+            {
+                *count = count.saturating_sub(1);
+            }
+        }
+        needed
+            .values()
+            .all(|&(count, failed)| !failed || count == 0)
+    }
+}
 
 pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut p = Parsed::default();
@@ -14,6 +57,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     }
     let mut elements = Vec::new();
     let mut suite = false;
+    let mut suites = Vec::new();
     let mut case: Option<Case> = None;
     // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
     // far, apart from the case's message (a second failure must not touch the first's).
@@ -38,9 +82,14 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 start,
                 empty,
             } => match name.as_str() {
+                "testsuite" | "testsuites" if !empty => {
+                    let suite_name = attr(&attrs, "name").unwrap_or_default();
+                    suites.push(identity(suites.last(), &[&name, &suite_name]));
+                }
                 "testcase" => {
                     let n = attr(&attrs, "name").unwrap_or_default();
                     let class = attr(&attrs, "classname").unwrap_or_default();
+                    let id = identity(suites.last(), &[&class, &n]);
                     let full = if class.is_empty() || class.ends_with(".global") || class == n {
                         n
                     } else {
@@ -51,6 +100,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                         Some("notrun" | "skipped" | "disabled")
                     );
                     let c = Case {
+                        id,
                         name: full,
                         outcome: if skipped {
                             Outcome::Skip
@@ -89,6 +139,9 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 }
             }
             Tok::Close { name, end } => match name.as_str() {
+                "testsuite" | "testsuites" => {
+                    suites.pop();
+                }
                 "failure" | "error" | "skipped" => {
                     if let Some((outcome, msg, kind, text)) = in_result.take() {
                         apply(case.as_mut(), outcome, &msg, &kind, &text);
@@ -131,6 +184,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
 }
 
 struct Case {
+    id: [u8; 32],
     name: String,
     outcome: Outcome,
     message: String,
@@ -141,6 +195,7 @@ struct Case {
 impl Case {
     fn finish(self, source: Option<&str>) -> TestCase {
         TestCase {
+            xml_id: Some(self.id),
             name: self.name,
             outcome: self.outcome,
             message: clip(self.message.trim()),

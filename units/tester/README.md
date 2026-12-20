@@ -36,8 +36,10 @@ The tester records program exits separately from launch errors.
 A suite shares 64 MiB of log space across attempts. Lost output makes
 an otherwise passing attempt inconclusive. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
-unreadable or truncated. After a reported failure, a retry needs a
-fresh passing case from an artifact or inline XML to count as flaky.
+unreadable or truncated. A retry needs a fresh pass for each failed XML
+case to count as flaky. Matching uses suite, class and case names.
+Separate XML elements retain their own results and byte ranges even
+when inline reports reuse a case name.
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics identify
 reports by attempt, artifact pattern and filename.

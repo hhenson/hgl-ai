@@ -56,6 +56,7 @@ pub fn parse(log: &[u8]) -> Parsed {
                 format!("{reason} {word}")
             };
             let mut tc = TestCase {
+                xml_id: None,
                 name: c["name"].to_string(),
                 outcome,
                 message: String::new(),

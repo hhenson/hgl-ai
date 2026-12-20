@@ -66,6 +66,7 @@ pub fn parse(log: &[u8]) -> Parsed {
                     })
                 {
                     results.push(TestCase {
+                        xml_id: None,
                         name: name.into(),
                         group: group.clone(),
                         outcome,
@@ -108,6 +109,7 @@ pub fn parse(log: &[u8]) -> Parsed {
                 _ => Outcome::Skip,
             };
             results.push(TestCase {
+                xml_id: None,
                 name: c["name"].to_string(),
                 outcome,
                 message: String::new(),

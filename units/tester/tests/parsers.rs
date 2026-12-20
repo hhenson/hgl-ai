@@ -592,6 +592,34 @@ fn inline_xml_skips_noise_between_reports_and_checks_each_root() {
 }
 
 #[test]
+fn same_named_cases_in_different_xml_suites_keep_both_byte_ranges() {
+    let fail = "<testcase name='x'><failure message='first'/></testcase>";
+    let pass = "<testcase name='x'/>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for xml in [
+            format!("<testsuite>{fail}</testsuite>\nelapsed < 1s\n<testsuite>{pass}</testsuite>"),
+            format!(
+                "<testsuites><testsuite name='a'>{fail}</testsuite><testsuite name='b'>{pass}</testsuite></testsuites>"
+            ),
+        ] {
+            let p = parse(kind, xml.as_bytes(), None, &Reports { files: vec![] });
+            assert!(!p.incomplete_xml);
+            assert_eq!(p.tests.len(), 2);
+            for (test, (expected, snippet)) in p
+                .tests
+                .iter()
+                .zip([(Outcome::Fail, fail), (Outcome::Pass, pass)])
+            {
+                assert_eq!(test.name, "x");
+                assert_eq!(test.outcome, expected);
+                assert!(test.source.is_none());
+                assert_eq!(at(xml.as_bytes(), test.start, test.end), snippet);
+            }
+        }
+    }
+}
+
+#[test]
 fn junit_from_reports_and_log() {
     for (file, kind) in [
         ("catch2.xml", ParserKind::Catch2),

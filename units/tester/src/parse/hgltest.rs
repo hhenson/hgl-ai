@@ -47,6 +47,7 @@ pub fn parse(log: &[u8]) -> Parsed {
                 _ => Outcome::Skip,
             };
             let mut tc = TestCase {
+                xml_id: None,
                 name: format!("{} {}", &c["kind"], c["id"].trim()),
                 outcome,
                 message: String::new(),

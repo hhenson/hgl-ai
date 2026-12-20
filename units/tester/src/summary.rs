@@ -286,6 +286,7 @@ pub(crate) mod tests {
                 p.errors.push(f); // the same again: folded
             }
             p.tests.push(crate::parse::TestCase {
+                xml_id: None,
                 name: format!("t{i}"),
                 outcome: Outcome::Fail,
                 message: "assertion failed\nleft: 1\nright: 2".into(),

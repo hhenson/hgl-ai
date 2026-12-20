@@ -86,6 +86,8 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestCase {
+    /// Stable across changing report paths and inline byte offsets.
+    pub xml_id: Option<[u8; 32]>,
     pub name: String,
     pub outcome: Outcome,
     pub message: String,
@@ -120,8 +122,9 @@ impl Parsed {
     }
 
     /// Fold identical errors and warnings (same file, line, column, code and message)
-    /// into the first, counting them, and keep one result per test (the last): the same
-    /// name in the same binary or report. A name in another binary is another test.
+    /// into the first, counting them. Text logs can repeat the same result,
+    /// so keep the last one per binary. Each XML testcase element is a
+    /// separate observation, identified by its source and byte range.
     pub fn dedupe(&mut self) {
         self.errors = dedupe(std::mem::take(&mut self.errors));
         self.warnings = dedupe(std::mem::take(&mut self.warnings));
@@ -129,6 +132,10 @@ impl Parsed {
         let mut at: HashMap<TestKey, usize> = HashMap::new();
         let mut tests: Vec<TestCase> = Vec::new();
         for t in std::mem::take(&mut self.tests) {
+            if t.xml_id.is_some() {
+                tests.push(t);
+                continue;
+            }
             let k = (t.group.clone(), t.source.clone(), t.name.clone());
             match at.get(&k) {
                 Some(&i) => tests[i] = t,
