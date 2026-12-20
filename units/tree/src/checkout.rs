@@ -1,0 +1,656 @@
+//! The builder's checkout at an exact commit and its copy-on-write build output.
+use super::*;
+/// `source`'s whole tree at `target` (which must not exist) in one `clonefile(2)`,
+/// sharing its blocks: APFS only.
+#[cfg(target_os = "macos")]
+fn clone_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    /// `CLONE_NOFOLLOW`: a link at `source` is cloned as a link, not followed.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let target = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both are valid C strings for the call's duration.
+    if unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), CLONE_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+use crate::place::{Place, User, build_id, invalid, parse, real_dir, user_at};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+struct Delivery {
+    stream_created: Option<i128>,
+    seq: u64,
+}
+#[derive(Deserialize)]
+struct Merge {
+    head: String,
+    base: String,
+}
+#[derive(Deserialize)]
+struct Ask {
+    user: Value,
+    task: Option<TaskKey>,
+    repo: Option<String>,
+    at: Option<String>,
+    merge: Option<Merge>,
+    create: Option<Create>,
+    purpose: Option<String>,
+    from_build: Option<String>,
+}
+
+impl Ask {
+    fn validate(&self, request: &Value, user: &User, copy: bool) -> Result<Option<Delivery>> {
+        // Optional fields stay in the transcript even on paths that do not
+        // use them to select a checkout. Validate before taking a claim.
+        if let Some(seat) = request.get("seat")
+            && !seat.as_str().is_some_and(|name| valid_name(name, true))
+        {
+            return Err(invalid("invalid seat"));
+        }
+        if let Some(repo) = request.get("repo") {
+            check_task_repo(repo.as_str().ok_or_else(|| invalid("invalid repo"))?)?;
+        }
+        if ["at", "merge", "task", "create", "from_build"]
+            .iter()
+            .any(|k| request.get(k).is_some_and(Value::is_null))
+        {
+            return Err(invalid("null tree request field"));
+        }
+        if let Some(at) = &self.at {
+            check_head(at)?
+        }
+        if let Some(m) = &self.merge {
+            check_head(&m.head)?;
+            check_head(&m.base)?;
+            if self.at.is_some() {
+                return Err(invalid("choose either at or merge"));
+            }
+        }
+        if let Some(task) = &self.task {
+            check_task_repo(&task.repo)?;
+            place::number(&task.issue.to_string())?;
+        }
+        if let Some(id) = &self.from_build
+            && !build_id(id)
+        {
+            return Err(invalid("invalid from_build"));
+        }
+        if copy {
+            self.task
+                .as_ref()
+                .ok_or_else(|| invalid("copy needs a task"))?;
+            if self.create.is_some() {
+                return Err(invalid("copy takes at or merge, not create"));
+            }
+            match self.purpose.as_deref() {
+                Some("gate") if self.merge.is_some() && user.build() => {}
+                Some("test" | "debug") => {
+                    if self.merge.is_some() {
+                        // Roles checks the pair against the gate result. Tree
+                        // checks the build id and the evidence available in Git.
+                        if self.from_build.is_none() {
+                            return Err(invalid("gate replay requires from_build"));
+                        }
+                    } else if self.at.is_none() {
+                        return Err(invalid("missing at"));
+                    }
+                }
+                _ => return Err(invalid("expected test, debug or a gate build with merge")),
+            }
+            return Ok(None);
+        }
+        if self.merge.is_some() && !user.build() {
+            return Err(invalid("only builds merge"));
+        }
+        if user.review() && self.at.is_none() {
+            return Err(invalid("a review requires at"));
+        }
+        match request
+            .get("kind")
+            .map(Value::as_str)
+            .unwrap_or(Some("task"))
+        {
+            Some("main")
+                if user.build()
+                    && self.repo.is_some()
+                    && self.task.is_none()
+                    && self.create.is_none()
+                    && request.get("seat").is_none()
+                    && self.merge.is_none() =>
+            {
+                Ok(None)
+            }
+            Some("task")
+                if self.task.is_some()
+                    && self.at.is_some() != self.create.is_some()
+                    && !matches!(self.create, Some(Create::Review { .. })) =>
+            {
+                Self::validate_create(&request["create"])
+            }
+            _ => Err(invalid("invalid make request")),
+        }
+    }
+
+    fn validate_create(create: &Value) -> Result<Option<Delivery>> {
+        for key in ["branch", "base"] {
+            if let Some(v) = create.get(key) {
+                check_branch(
+                    v.as_str()
+                        .ok_or_else(|| invalid("invalid branch or base"))?,
+                )?;
+            }
+        }
+        if let Some(heads) = create.get("verdict_heads") {
+            for head in parse::<Vec<String>>(heads)? {
+                check_head(&head)?;
+            }
+        }
+        if let Some(head) = create.get("head") {
+            check_head(head.as_str().ok_or_else(|| invalid("invalid head"))?)?;
+        }
+        if create.get("title").is_some_and(|v| !v.is_string())
+            || create.get("stamp").is_some_and(|v| !v.is_object())
+            || create
+                .get("delivery")
+                .and_then(|d| d.get("stream_created"))
+                .is_some_and(Value::is_null)
+        {
+            return Err(invalid("invalid create fields"));
+        }
+        create.get("delivery").map(parse).transpose()
+    }
+}
+
+impl Trees {
+    pub(crate) fn take(&self, request: &Value, copy: bool) -> Result<Value> {
+        let mut ask: Ask = parse(request)?;
+        let user = User::read(&ask.user)?;
+        let delivery = ask.validate(request, &user, copy)?;
+        let mut key = if let Some(task) = &ask.task {
+            tree_key(&self.host, &Seat::default(), task, false)
+        } else {
+            let repo = ask.repo.as_deref().unwrap();
+            format!("{}={repo}", self.host)
+        };
+        if copy {
+            key.push('=');
+            key.push_str(ask.purpose.as_ref().unwrap())
+        }
+        let p = Place::parse(self, &key)?;
+        let _held = self.inspect_lock(&p.root)?;
+        if p.task.is_none() && real_dir(&p.retired())? {
+            let _guard = self.lock_clone(&p.repo)?;
+            self.finish_place(&p)?;
+        }
+        if p.removed()? {
+            return Err(TreeError::Refused(
+                "removed",
+                format!("place for {key} removed"),
+            ));
+        }
+        p.check_user(Some(&user))?;
+        let dir = &p.dir;
+        let exists = real_dir(dir)?;
+        if exists {
+            for sub in ["src", "tmp", "build"] {
+                real_dir(&dir.join(sub))?;
+            }
+        }
+        let reused = exists && p.recorded()?;
+        if exists && !reused {
+            self.recover_partial(&p)?;
+        }
+        let mut result = json!({"key":key,"dir":dir,"reused":reused});
+        if let Some(task) = &p.task {
+            // A build or test run can be the first user on this host. Resolve
+            // its branch as for a worker, but leave the checkout movable until
+            // an implementor actually takes the tree.
+            if !copy
+                && ask.merge.is_none()
+                && !matches!(user, User::Turn { .. })
+                && let Some(what) = ask.create.as_ref()
+                && (!reused || p.file(task)?.review)
+            {
+                let branch = self.branch_for(task, what, &request["create"])?;
+                let _guard = self.lock_clone(&task.repo)?;
+                let clone = self.ensure_clone(&task.repo)?;
+                let head = self.branch_start(&clone, what, &branch, &request["create"])?;
+                if matches!(what, Create::PullRequest { .. }) {
+                    result["pushed_pr_head"] = json!(head);
+                }
+                ask.at = Some(head);
+            }
+            let file = if !copy && ask.merge.is_none() && ask.at.is_none() {
+                // Refresh may advance a branch, set its upstream and rewrite
+                // task.json. A build or run must qualify before any of that.
+                let non_turn = !matches!(user, User::Turn { .. });
+                if non_turn && reused {
+                    self.check_worker_input(&p, &p.file(task)?)?;
+                }
+                let made = self.worker(&p, task, &ask, request, delivery)?;
+                result["reused"] = made.reused.into();
+                if non_turn {
+                    self.check_worker_input(&p, &made.file)?;
+                }
+                if let Some(head) = made.pushed_pr_head {
+                    result["pushed_pr_head"] = head.into()
+                }
+                made.file
+            } else {
+                self.checkout(&p, task, &ask, reused)?
+            };
+            result["file"] = json!(file);
+        } else {
+            self.main_tree(&p, ask.at.as_deref(), reused)?;
+        }
+        clean::write_fresh(dir, "user.json", &user)?;
+        Ok(result)
+    }
+
+    fn check_worker_input(&self, place: &Place, file: &TaskFile) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        self.verify_checkout(&place.dir, &place.repo)?;
+        let (_, tips) = self.pushed_heads(&place.dir.join("src"), &place.repo, "")?;
+        self.safe_to_move(&place.dir, file, &tips)?;
+        Ok(())
+    }
+
+    /// No record means a create may have stopped at any point, including
+    /// during seeding. Only gate checkouts are disposable builder scratch.
+    fn recover_partial(&self, place: &Place) -> Result<()> {
+        let _guard = self.lock_clone(&place.repo)?;
+        if place.partial_has_source()? {
+            if place.suffix == Some("gate") {
+                self.verify_checkout(&place.dir, &place.repo)?;
+                return self.remove_dir(&place.dir);
+            }
+            let head = self.clean_head(&place.dir, &place.repo)?;
+            let src = place.dir.join("src");
+            let (_, tips) = self.pushed_heads(&src, &place.repo, "")?;
+            if !self.partial_pushed(&src, &head, &tips)? {
+                return Err(TreeError::BranchBlocked(
+                    "unpushed HEAD in partial tree".into(),
+                ));
+            }
+        }
+        self.remove_dir(&place.dir)
+    }
+
+    /// A stop after a detached merge may leave no task.json to vouch for
+    /// its start. Require both advertised parents and reproduce the tree.
+    pub(crate) fn partial_pushed(&self, src: &Path, head: &str, tips: &[String]) -> Result<bool> {
+        if self.is_pushed(src, head, tips)? {
+            return Ok(true);
+        }
+        let info = self.git.run(
+            src,
+            [
+                "--no-replace-objects",
+                "show",
+                "-s",
+                "--format=%P%n%T%n%ae%n%s",
+                head,
+            ],
+        )?;
+        let lines: Vec<_> = info.lines().collect();
+        let [parents, tree, "tree@example.invalid", subject] = lines.as_slice() else {
+            return Ok(false);
+        };
+        let Some((base, topic)) = parents.split_once(' ') else {
+            return Ok(false);
+        };
+        if check_head(base).is_err()
+            || check_head(topic).is_err()
+            || *subject != format!("Review merge of {} onto {}", &topic[..12], &base[..12])
+            || !self.is_pushed(src, base, tips)?
+            || !self.is_pushed(src, topic, tips)?
+        {
+            return Ok(false);
+        }
+        let merged = self.git.output(
+            src,
+            [
+                "--no-replace-objects",
+                "merge-tree",
+                "--write-tree",
+                base,
+                topic,
+            ],
+        )?;
+        Ok(merged.ok && merged.stdout.trim() == *tree)
+    }
+
+    fn branch_for(&self, task: &TaskKey, what: &Create, create: &Value) -> Result<String> {
+        let branch = match what {
+            Create::Implement { title, .. } => match create.get("branch") {
+                Some(b) => parse(b)?,
+                None => slug::branch_name(
+                    &self.remote.branch_prefix,
+                    task.issue,
+                    &slug::note_slug(title),
+                ),
+            },
+            Create::PullRequest { branch, .. } => branch.clone(),
+            _ => return Err(invalid("invalid create")),
+        };
+        check_branch(&branch)?;
+        Ok(branch)
+    }
+
+    fn branch_start(
+        &self,
+        clone: &Path,
+        what: &Create,
+        branch: &str,
+        create: &Value,
+    ) -> Result<String> {
+        if let Create::PullRequest { verdict_heads, .. } = what {
+            Ok(self.verified_tip(clone, branch, verdict_heads)?.1)
+        } else if self.remote_heads(clone)?.iter().any(|b| b == branch) {
+            Ok(self.fetch_pr_tip(clone, branch)?.1)
+        } else {
+            self.rev(clone, &self.resolve_base(clone, create["base"].as_str())?)
+        }
+    }
+
+    fn worker(
+        &self,
+        p: &Place,
+        task: &TaskKey,
+        ask: &Ask,
+        request: &Value,
+        delivery: Option<Delivery>,
+    ) -> Result<Created> {
+        let what = ask.create.as_ref().unwrap();
+        let create = &request["create"];
+        let branch = self.branch_for(task, what, create)?;
+        if p.dir.join(TASK_FILE).is_file() {
+            let f = p.file(task)?;
+            self.verify_checkout(&p.dir, &task.repo)?;
+            if !f.review
+                && create.get("branch").is_some()
+                && matches!(what, Create::Implement { .. })
+                && f.branch.as_deref() != Some(&branch)
+            {
+                return Err(TreeError::BranchBlocked(
+                    "requested branch differs from the working tree".into(),
+                ));
+            }
+        }
+        let made = self.create_for_checked(
+            &Seat::default(),
+            task,
+            what,
+            delivery.map(|d| (d.stream_created, d.seq)),
+            ImplementBranch::Named(&branch),
+        )?;
+        if made.reused
+            && matches!(what, Create::Implement { .. })
+            && let Refresh::Blocked { why, .. } = self.refresh_branch(&made.dir, &made.file)?
+        {
+            return Err(TreeError::BranchBlocked(why));
+        }
+        Ok(made)
+    }
+
+    pub(crate) fn verify_checkout(&self, dir: &Path, repo: &str) -> Result<()> {
+        let src = dir.join("src");
+        let clone = self.layout.clone_dir(repo)?;
+        if !real_dir(&src)? || !real_dir(&clone)? {
+            return Err(invalid("missing checkout or clone"));
+        }
+        let link = src.join(".git");
+        let pointer = read_regular(&link).map_err(|e| TreeError::io(&link, e))?;
+        let git_dir = Path::new(
+            pointer
+                .trim_end()
+                .strip_prefix("gitdir: ")
+                .ok_or_else(|| invalid("invalid worktree pointer"))?,
+        );
+        if !real_dir(&clone.join("worktrees"))?
+            || git_dir.parent() != Some(clone.join("worktrees").as_path())
+            || !real_dir(git_dir)?
+            || read_regular(&git_dir.join("gitdir"))
+                .ok()
+                .as_deref()
+                .map(str::trim_end)
+                .map(Path::new)
+                != Some(&link)
+        {
+            return Err(invalid("checkout does not belong to its registered clone"));
+        }
+        Ok(())
+    }
+    pub(crate) fn clean_head(&self, dir: &Path, repo: &str) -> Result<String> {
+        self.verify_checkout(dir, repo)?;
+        let src = dir.join("src");
+        let head = self
+            .head_and_state(&src)
+            .map_err(TreeError::BranchBlocked)?;
+        self.checkout_is_clean(&src, &head)
+            .map_err(TreeError::BranchBlocked)?;
+        Ok(head)
+    }
+    pub(crate) fn safe_to_move(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        tips: &[String],
+    ) -> Result<String> {
+        let head = self.clean_head(dir, &file.repo)?;
+        if !self.published(dir, file, &head, tips)? {
+            return Err(TreeError::BranchBlocked(
+                "unpushed commit in checkout or local branch".into(),
+            ));
+        }
+        Ok(head)
+    }
+
+    pub(crate) fn published(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        head: &str,
+        tips: &[String],
+    ) -> Result<bool> {
+        let src = dir.join("src");
+        // A detached merge made here can be reproduced from its two pushed parents.
+        if file.review
+            && head == file.start
+            && let (Some(base), Some(topic)) = (&file.main, &file.head)
+            && base != topic
+            && self
+                .git
+                .run(
+                    &src,
+                    ["--no-replace-objects", "show", "-s", "--format=%P", head],
+                )?
+                .trim()
+                == format!("{base} {topic}")
+        {
+            for oid in [base, topic] {
+                if !self.is_pushed(&src, oid, tips)? {
+                    return Ok(false);
+                }
+            }
+        } else if !self.is_pushed(&src, head, tips)? {
+            return Ok(false);
+        }
+        if let Some(local) = file.local() {
+            check_branch(local)?;
+            let name = format!("refs/heads/{local}");
+            if self.has_ref(&src, &name)? {
+                return self.is_pushed(&src, &self.rev(&src, &name)?, tips);
+            }
+        }
+        Ok(true)
+    }
+
+    fn checkout(&self, p: &Place, task: &TaskKey, ask: &Ask, reused: bool) -> Result<TaskFile> {
+        let _guard = self.lock_clone(&task.repo)?;
+        let clone = self.ensure_clone(&task.repo)?;
+        let (head, base) = if let Some(m) = &ask.merge {
+            (&m.head, &m.base)
+        } else {
+            let at = ask.at.as_ref().ok_or_else(|| invalid("missing head"))?;
+            (at, at)
+        };
+        let replay = ask.merge.is_some() && matches!(p.suffix, Some("test" | "debug"));
+        let (main, tips) =
+            self.pushed_heads(&clone, &task.repo, if replay { "main" } else { "" })?;
+        self.prove_pushed(&clone, head, &tips, "requested head is not pushed")?;
+        if replay {
+            self.prove_pushed(&clone, base, &[main], "gate replay base is not on main")?;
+        } else if base != head {
+            self.prove_pushed(&clone, base, &tips, "requested base is not pushed")?;
+        }
+        let dir = &p.dir;
+        let old = if reused {
+            let f = p.file(task)?;
+            if p.suffix.is_none() && f.branch.is_some() {
+                let current = self.clean_head(dir, &task.repo)?;
+                if ask.merge.is_some() || current != *head {
+                    return Err(TreeError::Refused(
+                        "not-at-head",
+                        format!("the working tree stands at {current}"),
+                    ));
+                }
+                return Ok(f);
+            }
+            if p.suffix == Some("gate") {
+                self.verify_checkout(dir, &task.repo)?;
+                self.git
+                    .run(&dir.join("src"), ["reset", "--hard", "HEAD"])?;
+                self.git.run(&dir.join("src"), ["clean", "-ffdx"])?;
+            } else {
+                self.safe_to_move(dir, &f, &tips)?;
+            }
+            Some(f)
+        } else {
+            None
+        };
+        let seed = if p.suffix.is_some() && !reused {
+            let primary = p.primary(self)?;
+            if let Some(owner) = user_at(&primary.dir)?
+                && owner.build()
+            {
+                return Err(owner.busy(&primary.key));
+            }
+            Some(primary.dir.join("build"))
+        } else {
+            None
+        };
+        mkdir(&dir.join("tmp"))?;
+        let prepare = || {
+            let build = dir.join("build");
+            if let Some(source) = seed.as_deref()
+                && real_dir(source)?
+            {
+                seed_output(source, &build)?;
+            } else {
+                mkdir(&build)?
+            }
+            self.git.run(&clone, ["worktree", "prune"])?;
+            let mut f = self.add_review(
+                &clone,
+                dir,
+                &Seat::default(),
+                task,
+                ReviewOf {
+                    head,
+                    base: Some(base),
+                    stamp: None,
+                },
+            )?;
+            if !f.conflicts.is_empty() {
+                return Err(TreeError::Refused(
+                    "merge-conflict",
+                    "the named commits do not merge".into(),
+                ));
+            }
+            if let Some(old) = old {
+                f.created_at = old.created_at;
+                f.sessions = old.sessions;
+            }
+            write_task(dir, &f)?;
+            Ok(f)
+        };
+        let result = prepare();
+        if result.is_err() && !reused {
+            let _ = self.remove_dir(dir);
+            let _ = self.git.output(&clone, ["worktree", "prune"]);
+        }
+        result
+    }
+
+    fn main_tree(&self, p: &Place, at: Option<&str>, reused: bool) -> Result<()> {
+        let _guard = self.lock_clone(&p.repo)?;
+        let clone = self.ensure_clone(&p.repo)?;
+        let (main, _) = self.pushed_heads(&clone, &p.repo, "main")?;
+        let start = at.unwrap_or(&main);
+        self.prove_pushed(
+            &clone,
+            start,
+            std::slice::from_ref(&main),
+            "commit is not on main",
+        )?;
+        let src = p.dir.join("src");
+        if reused {
+            self.clean_head(&p.dir, &p.repo)?;
+            self.git.run(
+                &src,
+                ["checkout", "--no-overwrite-ignore", "--detach", start],
+            )?;
+        } else {
+            for sub in ["build", "tmp"] {
+                mkdir(&p.dir.join(sub))?
+            }
+            self.git.run(&clone, ["worktree", "prune"])?;
+            self.git.run(
+                &clone,
+                [
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--detach",
+                    src.to_str().ok_or_else(|| invalid("invalid path"))?,
+                    start,
+                ],
+            )?;
+        }
+        if self.rev(&src, "HEAD")? != start {
+            return Err(invalid("main checkout at wrong head"));
+        }
+        Ok(())
+    }
+}
+
+fn seed_output(source: &Path, target: &Path) -> Result<()> {
+    if clone_tree(source, target).is_ok() {
+        return Ok(());
+    }
+    let mut cp = std::process::Command::new("/bin/cp");
+    if cfg!(target_os = "linux") {
+        cp.arg("--reflink=auto");
+    }
+    let status = cp
+        .arg("-R")
+        .arg(source)
+        .arg(target)
+        .status()
+        .map_err(|e| TreeError::io(source, e))?;
+    if !status.success() {
+        return Err(invalid("copying build output failed"));
+    }
+    Ok(())
+}
