@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::{Config, VARIABLE, auth};
-use crate::shared::binding::account_ok;
+use hgl_ai_kit::adaptor::binding::account_ok;
+use hgl_ai_kit::adaptor::{proc, unattended};
 
 /// The most time a sign-in may take, from the start of the CLI.
 pub const TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -98,7 +99,7 @@ pub async fn login(
         .logins
         .checked(account)
         .map_err(|e| local(e.to_string()))?;
-    let base = crate::shared::unattended::command(&cfg.program, &cfg.env)
+    let base = unattended::command(&cfg.program, &cfg.env, super::UNATTENDED)
         .map_err(|e| local(format!("cannot prepare the CLI: {e}")))?;
     let mut cmd = tokio::process::Command::from(base);
     cmd.env(VARIABLE, &dir)
@@ -187,12 +188,12 @@ pub async fn login(
         let _ = child.wait().await;
         // And what is left of its group is gone before the login answers (v2's reap).
         if group.is_some() {
-            let tree = crate::shared::proc::TreeId {
+            let tree = proc::TreeId {
                 marker: None,
                 pgid: group,
             };
             let grace = cfg.limits.kill_grace;
-            crate::shared::proc::reap(&tree, Duration::ZERO, grace).await;
+            proc::reap(&tree, Duration::ZERO, grace).await;
         }
     }
     let (ok, shown) = match done {

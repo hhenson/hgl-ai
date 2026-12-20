@@ -869,8 +869,8 @@ fn every_arm_of_the_nine_contracts_that_the_adaptor_reaches_passes_its_schema() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_sign_in_given_up_or_failed_takes_its_cli_and_group_with_it() {
+    use hgl_ai_kit::adaptor::proc::alive;
     use hgl_ai_seat_claude::claude::{Config, login};
-    use hgl_ai_seat_claude::shared::proc::alive;
     let pid = |f: &Path| -> i32 { std::fs::read_to_string(f).unwrap().trim().parse().unwrap() };
     for given_up in [true, false] {
         let h = Host::new();
