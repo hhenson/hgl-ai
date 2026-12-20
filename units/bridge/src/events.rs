@@ -1,8 +1,15 @@
 //! A role event and its ask are staged in one seat revision. Only the
 //! serving bridge settles the journal, including after a change of host.
 use super::*;
+use kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 use requests::Unknown;
 use sha2::{Digest, Sha256};
+
+// JetStream counts the protocol header and JSON against the bucket limit.
+// The expected revision of the next write can be any u64.
+const CAS_HEADER_BYTES: usize = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
+    + u64::MAX.ilog10() as usize
+    + 1;
 
 #[derive(serde::Serialize, Deserialize, PartialEq)]
 pub(super) struct Event {
@@ -81,9 +88,11 @@ impl Event {
         for old in pending(&doc.value)? {
             if old.operation() == operation {
                 drop(doc);
-                old.replay(bus, record, seat)
+                let refused = old
+                    .replay(bus, record, seat)
                     .await
                     .map_err(|_| old.unknown())?;
+                ensure!(!refused, "event publication refused");
                 return Ok(json!({"id":old.id}));
             }
             if old.about.ask == self.about.ask {
@@ -116,7 +125,7 @@ impl Event {
             place: kit::Place::new(kit::hub::EVENTS, 0),
         };
         ensure!(
-            message.encode().len() <= kit::hub::nats::MAX_MESSAGE_BYTES,
+            message.encode().len() <= MAX_MESSAGE_BYTES,
             "event too large"
         );
         let mut next = doc.value.clone();
@@ -136,6 +145,10 @@ impl Event {
             .as_array_mut()
             .context("invalid pending events")?
             .push(staged);
+        ensure!(
+            serde_json::to_vec(&next)?.len() <= MAX_DOC_BYTES - CAS_HEADER_BYTES,
+            "seat document too large to authorize an event"
+        );
         if let Err(e) = doc.save(bus, next).await {
             if matches!(
                 e.downcast_ref::<kit::HubError>(),
@@ -152,25 +165,25 @@ impl Event {
         if !matches!(self.authorize(bus, &mut doc).await, Ok(true)) {
             return Err(self.unknown().into());
         }
-        // The authorization can commit before takeover while its reply is
-        // still in flight. Confirm the live revision, then check for replay.
+        // A replay of this fresh ID needs either this lock or a takeover
+        // that advances the revision. Check the fence as the last hub read
+        // before publishing, including expiry if the read reply was delayed.
         let live = bus
             .hub
             .doc_get(&doc.name)
             .await
             .map_err(|_| self.unknown())?;
-        if live.map(|live| live.revision) != doc.revision {
+        if !live.is_some_and(|live| {
+            Some(live.revision) == doc.revision
+                && bus.hub.clock().now() - live.created < activity::GAP
+        }) {
             return Err(self.unknown().into());
         }
-        let denied = if self.visible(bus, seat).await.map_err(|_| self.unknown())? {
-            None
-        } else {
-            match bus.hub.publish(draft).await {
-                Ok(receipt) if !receipt.duplicate => None,
-                Err(e @ kit::HubError::Denied { .. }) => Some(e),
-                // Invalid can describe a malformed acknowledgement as well.
-                _ => return Err(self.unknown().into()),
-            }
+        let denied = match bus.hub.publish(draft).await {
+            Ok(receipt) if !receipt.duplicate => None,
+            Err(e @ kit::HubError::Denied { .. }) => Some(e),
+            // Invalid can describe a malformed acknowledgement as well.
+            _ => return Err(self.unknown().into()),
         };
         self.settle(bus, &mut doc, denied.is_some())
             .await
@@ -262,7 +275,9 @@ impl Event {
         Ok(true)
     }
 
-    async fn publish_once(&self, bus: &Bus, seat: &str) -> Result<()> {
+    // Only a denial of the actual publish establishes refusal. A denied lookup
+    // leaves the outcome unknown.
+    async fn publish_once(&self, bus: &Bus, seat: &str) -> Result<bool> {
         ensure!(
             self.sender == bus.hub.identity()
                 && matches!(self.kind.as_str(), "evt.roles.question" | "evt.roles.asked"),
@@ -270,12 +285,15 @@ impl Event {
         );
         bus.check(&format!("{}.v{}", self.kind, self.v), &self.body)?;
         if !self.visible(bus, seat).await? {
-            let receipt = bus.hub.publish(self.draft(seat)).await?;
+            let receipt = match bus.hub.publish(self.draft(seat)).await {
+                Err(kit::HubError::Denied { .. }) => return Ok(true),
+                result => result?,
+            };
             if receipt.duplicate {
                 ensure!(self.visible(bus, seat).await?, "unconfirmed duplicate");
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     // A sender can be offline during closure. Its first read only establishes
@@ -287,7 +305,7 @@ impl Event {
         id: &str,
         prepare: bool,
         until: Option<Time>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = format!("{}{seat}", dispatch::CONTROL);
         let live = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
         ensure!(
@@ -307,12 +325,12 @@ impl Event {
         if !prepare {
             ensure!(row["publishing"] == true, "event not authorized");
             let event: Self = serde_json::from_value(row.clone())?;
-            event.publish_once(bus, seat).await?;
+            return event.publish_once(bus, seat).await;
         }
-        Ok(())
+        Ok(false)
     }
 
-    async fn contact(&self, bus: &Bus, seat: &str, prepare: bool) -> Result<()> {
+    async fn contact(&self, bus: &Bus, seat: &str, prepare: bool) -> Result<bool> {
         if self.sender == bus.hub.identity() {
             let owner = self
                 .sender
@@ -328,32 +346,38 @@ impl Event {
             )
             .await?;
             ensure!(reply["event"] == self.id, "sender unavailable");
-            Ok(())
+            Ok(reply["refused"] == true)
         }
     }
 
-    pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<()> {
+    // A true result means that refusal is durable and the ask can be retried.
+    pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<bool> {
         // Admission can resolve the ask before the replay task starts.
         if !bus.record(record).await?.value["events"]
             .as_array()
             .is_some_and(|events| events.iter().any(|event| event["id"] == self.id))
         {
-            return Ok(());
+            return Ok(false);
         }
-        if !self.visible(bus, seat).await? {
+        let refused = if self.visible(bus, seat).await? {
+            false
+        } else {
             self.contact(bus, seat, true).await?;
             {
                 // Closure can win while the sender reads the draft. The CAS
                 // also fences a lost rollback acknowledgement or a lost lease.
                 let mut doc = bus.record(record).await?;
                 if !self.authorize(bus, &mut doc).await? {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
-            self.contact(bus, seat, false).await?;
-            ensure!(self.visible(bus, seat).await?, "unconfirmed publication");
-        }
+            let denied = self.contact(bus, seat, false).await?;
+            let visible = self.visible(bus, seat).await?;
+            ensure!(visible || denied, "unconfirmed publication");
+            denied && !visible
+        };
         let mut doc = bus.record(record).await?;
-        self.settle(bus, &mut doc, false).await
+        self.settle(bus, &mut doc, refused).await?;
+        Ok(refused)
     }
 }

@@ -892,10 +892,19 @@ mod relay_tests {
         StagingReply,
         AuthorizationReply,
         LiveRead,
+        Rollback,
     }
 
     async fn takeover_during_first_send(at: TakeoverAt) {
-        let (p, mut handler) = relay("designer");
+        let (mut p, mut handler) = relay("designer");
+        let refused = matches!(at, TakeoverAt::Rollback);
+        if refused {
+            // Give the sender its bridge rights without role event publication.
+            (p.hub, p.clock) = kit::hub::memory::MemoryHub::scripted();
+            p.hub.unit("bridge", "bridge", true);
+            p.hub.grant("coordinator", "note.>");
+            handler.bus.hub = p.connect(&p.identity("bridge"));
+        }
         let bus = &handler.bus;
         handler.cfg.binding = json!({"host":kit::testing::player::PLAYED_HOST,
             "account":"login","runtime":"codex","family":"gpt","model":"model-a"});
@@ -946,6 +955,12 @@ mod relay_tests {
                 p.hub.gate(&wrote)
             }
             TakeoverAt::LiveRead => p.hub.gate(&format!("get:{key}")),
+            TakeoverAt::Rollback => {
+                let put = format!("put:{key}");
+                p.hub.gate(&put).open(); // Staging.
+                p.hub.gate(&put).open(); // Authorization.
+                p.hub.gate(&put)
+            }
         };
         let message = json!({"kind":"evt.roles.asked","about":about,
             "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
@@ -985,15 +1000,19 @@ mod relay_tests {
         assert!(!Arc::ptr_eq(&seat.doc, &handler.doc));
         assert!(seat.doc.lock().await.value.get("turn").is_none());
         if authorized {
-            // The original sender can serve replay while the send is still
-            // waiting on its authorization reply.
+            // The original sender can serve replay while the send is paused.
             tokio::select! {
                 result = requests::serve_replays(bus.clone()) => panic!("sender stopped: {result:?}"),
                 result = seat.replays.join_next() => result.unwrap().unwrap().unwrap(),
             }
-            assert!(seat.doc.lock().await.value.get("events").is_none());
-            assert_eq!(seat.doc.lock().await.value["asks"][0]["event_id"], id);
-            assert!(successor.hub.fetch(id).await.unwrap().is_some());
+            let doc = seat.doc.lock().await;
+            assert!(doc.value.get("events").is_none());
+            if refused {
+                assert_eq!(doc.value["asks"], json!([]));
+            } else {
+                assert_eq!(doc.value["asks"][0]["event_id"], id);
+            }
+            assert_eq!(successor.hub.fetch(id).await.unwrap().is_some(), !refused);
         }
         coordinator
             .send_note(
@@ -1033,7 +1052,7 @@ mod relay_tests {
                 .iter()
                 .filter(|(_, sent)| sent == id)
                 .count(),
-            usize::from(authorized),
+            usize::from(authorized && !refused),
             "the old send published retired event {id}"
         );
         assert_eq!(
@@ -1055,6 +1074,11 @@ mod relay_tests {
     #[tokio::test(start_paused = true)]
     async fn a_delayed_live_read_cannot_republish_a_recovered_event() {
         takeover_during_first_send(TakeoverAt::LiveRead).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_successor_recovers_an_interrupted_refusal_and_admits_closure() {
+        takeover_during_first_send(TakeoverAt::Rollback).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1173,6 +1197,53 @@ mod relay_tests {
         );
         assert_eq!(staged["events"][0]["publishing"], false);
         assert_eq!(authorized["events"][0]["publishing"], true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn staging_reserves_room_for_a_wider_authorization_revision() {
+        let (p, handler) = relay("designer");
+        handler.send(&question()).await.unwrap();
+        let staged = &p.hub.writes()[0].value;
+        let mut with_padding = staged.clone();
+        with_padding["padding"] = json!("");
+        let overhead = serde_json::to_vec(&with_padding).unwrap().len();
+        let header = |revision| {
+            format!("NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {revision}\r\n\r\n").len()
+        };
+        let limit = kit::hub::nats::MAX_DOC_BYTES - header(u64::MAX);
+
+        for extra in [0, 1] {
+            let (p, handler) = relay("designer");
+            let mut doc = handler.doc.lock().await;
+            let mut initial = doc.value.clone();
+            initial["padding"] = json!("a".repeat(limit - overhead + extra));
+            doc.save(&handler.bus, initial).await.unwrap();
+            assert_eq!(doc.revision, Some(Revision(1)));
+            drop(doc);
+            for i in 2..100 {
+                handler
+                    .bus
+                    .hub
+                    .doc_create(&format!("doc.bridge.test.{i}"), Value::Null)
+                    .await
+                    .unwrap();
+            }
+            let result = handler.send(&question()).await;
+            let writes = p.hub.writes();
+            if extra == 0 {
+                result.unwrap();
+                assert_eq!(writes[99].revision, Revision(100));
+                assert_eq!(serde_json::to_vec(&writes[99].value).unwrap().len(), limit);
+                let authorized = serde_json::to_vec(&writes[100].value).unwrap().len();
+                assert!(authorized + header(100) <= kit::hub::nats::MAX_DOC_BYTES);
+                assert!(authorized + header(u64::MAX) <= kit::hub::nats::MAX_DOC_BYTES);
+                assert_eq!(p.hub.sent_calls().len(), 1);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("too large"));
+                assert_eq!(writes.len(), 99);
+                assert!(p.hub.sent_calls().is_empty());
+            }
+        }
     }
 
     async fn closure_during_replay(moved: bool) {

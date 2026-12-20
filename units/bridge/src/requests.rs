@@ -148,8 +148,8 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
         let prepare = reference["prepare"]
             .as_bool()
             .context("missing replay phase")?;
-        events::Event::at_sender(bus, seat, owner, id, prepare, Some(until)).await?;
-        return Ok(json!({"event":id}));
+        let refused = events::Event::at_sender(bus, seat, owner, id, prepare, Some(until)).await?;
+        return Ok(json!({"event":id,"refused":refused}));
     }
     let key = format!("{}{seat}", dispatch::CONTROL);
     let record = bus.hub.doc_get(&key).await?.context("missing seat")?.value;

@@ -60,14 +60,16 @@ clears the draft. An answer, task closure or confirmed withdrawal ends
 the ask. An unknown outcome names the ID. An initial denial becomes a
 refusal once rollback is durable.
 
-The staged draft reserves space for `publishing`. The first send sets it
-by revision, then checks that the revision is still current and the event
-is absent before publishing. A successor that claims the seat before
-authorization can admit closure and remove the draft. On replay, the
-holder checks the retained envelope and body. For a missing event, the
-sender checks durable authorization before publishing, using the replay
-mailbox after a move. Admission defers a matching closure once authorized.
-Retired seats finish their events before release without taking new notes.
+The staged draft reserves space for `publishing` and the JetStream revision
+header. The first send sets the flag by revision, then checks the seat's
+revision and lease just before publishing. Replay of the fresh ID requires
+the same record lock or a takeover. A successor that claims the seat before
+authorization can admit closure and remove the draft. On replay, the holder
+checks the retained envelope and body. For a missing event, the sender checks
+durable authorization before publishing, using the replay mailbox after a move.
+Admission defers matching closure until replay confirms publication or a
+definite denial with no retained event. Retired seats finish their events
+before release without taking new notes.
 
 The contract tests use the kit command player and memory hub. The
 manifest names six note kinds and two role events read by ID. The kit
