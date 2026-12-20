@@ -1,0 +1,14 @@
+repo = "hgl-ai"
+unit = "deploy"
+
+[[step]]
+name = "unit"
+run = "tar -xf artifacts/compile/deploy-tests.tar && cd units/deploy && tests/unit && tests/agent && tests/contracts"
+needs = ["tool:tar"]
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "cd units/deploy && tests/roll && tests/command_health && tests/helper && tests/deploy_deadline"
+needs = ["step:unit", "tool:nats-server"]
+time = "20m"
