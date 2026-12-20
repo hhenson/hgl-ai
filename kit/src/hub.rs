@@ -28,7 +28,7 @@ pub mod cred;
 pub mod memory;
 pub mod nats;
 mod seat;
-pub use seat::{Seat, SeatKind, key_token, read_key_token};
+pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
 pub const EVENTS: &str = "EVT";
@@ -76,7 +76,7 @@ pub struct Envelope {
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
-    pub to_parts: Option<Seat>,
+    pub to_parts: Option<EnvelopeSeat>,
     /// A control seat, stamped by the bridge on a role's message.
     #[serde(
         default,
@@ -90,7 +90,7 @@ pub struct Envelope {
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
-    pub seat_parts: Option<Seat>,
+    pub seat_parts: Option<EnvelopeSeat>,
     #[serde(
         default,
         deserialize_with = "some",
@@ -193,14 +193,16 @@ impl Envelope {
     /// Whom a note is for, in either envelope form.
     pub fn recipient(&self) -> Option<Seat> {
         self.to_parts
-            .clone()
+            .as_ref()
+            .map(|parts| parts.seat.clone())
             .or_else(|| self.to.clone().map(|name| Seat::Control { name }))
     }
 
     /// Whose role sent the message. The publishing hub identity is `sender`.
     pub fn from_seat(&self) -> Option<Seat> {
         self.seat_parts
-            .clone()
+            .as_ref()
+            .map(|parts| parts.seat.clone())
             .or_else(|| self.seat.clone().map(|name| Seat::Control { name }))
     }
 
@@ -245,7 +247,7 @@ impl Envelope {
             {
                 return bad(field, v);
             }
-            if let Some(seat) = parts {
+            if let Some(EnvelopeSeat { seat, .. }) = parts {
                 if name.is_some() || matches!(seat, Seat::Control { .. }) {
                     return Err(format!(
                         "env.{field}_parts requires a worker or topic and no {field}"
@@ -253,6 +255,19 @@ impl Envelope {
                 }
                 seat.check()
                     .map_err(|e| format!("env.{field}_parts: {e}"))?;
+            }
+        }
+        if self.to_parts.is_some() && !self.kind.starts_with("note.") {
+            return Err("env.to_parts requires a note".into());
+        }
+        if let Some(parts) = &self.seat_parts {
+            if self.role.is_none() {
+                return Err("env.seat_parts requires a role".into());
+            }
+            if matches!(&parts.seat, Seat::Worker { role, .. } if role == "pin")
+                && (self.account.is_some() || self.model.is_some())
+            {
+                return Err("a pin worker has no account or model".into());
             }
         }
         match (&self.account, &self.model) {
@@ -471,7 +486,7 @@ impl Message {
                 let subject = seat.note_subject().map_err(HubError::Invalid)?;
                 match seat {
                     Seat::Control { name } => self.env.to = Some(name.clone()),
-                    _ => self.env.to_parts = Some(seat.clone()),
+                    _ => self.env.to_parts = Some(seat.clone().into()),
                 }
                 Ok(subject)
             }
@@ -480,6 +495,13 @@ impl Message {
 
     pub(crate) fn decode_on(subject: &str, bytes: &[u8], place: Place) -> Result<Self, String> {
         let mut m = Self::decode(bytes, place)?;
+        if let Some(parts) = &m.env.to_parts {
+            if subject != parts.seat.note_subject()? {
+                return Err("env.to_parts does not match the note subject".into());
+            }
+        } else if subject.starts_with("note.worker.") || subject.starts_with("note.topic.") {
+            return Err("a worker or topic subject requires env.to_parts".into());
+        }
         if let Some(host) = &m.env.host {
             m.env.passed = subject == host_subject(&m.env.kind, host, true);
         }
@@ -620,7 +642,7 @@ impl Draft {
             to: None,
             to_parts: None,
             seat: self.seat,
-            seat_parts: self.seat_parts,
+            seat_parts: self.seat_parts.map(Into::into),
             account: self.account,
             model: self.model,
             role: self.role,
@@ -1067,6 +1089,57 @@ mod tests {
         assert!(matches("note.w1", "note.w1"));
         assert!(!matches("note.w1", "note.w12"));
         assert!(!matches("evt.>", "evt"));
+    }
+
+    #[test]
+    fn seat_extensions_survive_an_aside_without_changing_the_address() {
+        let wire = serde_json::json!({
+            "env": {
+                "id": "a", "kind": "note.assign", "v": 1,
+                "time": "20261218T000000Z", "sender": "bridge", "role": "designer",
+                "to_parts": {"kind":"worker", "role":"impl", "repo":"a.b", "issue":1,
+                             "later":{"x":[1,2]}},
+                "seat_parts": {"kind":"topic", "name":"a_b", "repo":"x", "issue":2,
+                               "later":false}
+            },
+            "body": {}
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let place = Place::new(NOTES, 1);
+        let m = Message::decode_on("note.worker.impl.a_2eb.1", &bytes, place.clone()).unwrap();
+        assert_eq!(
+            m.env.recipient().unwrap(),
+            Seat::from_key("worker.impl.a_2eb.1").unwrap()
+        );
+        assert_eq!(
+            m.env.from_seat().unwrap(),
+            Seat::from_key("topic.a_5fb.x.2").unwrap()
+        );
+        assert_eq!(m.to_json(), wire);
+        let aside = crate::Aside {
+            message: m.to_json(),
+            place,
+            skip: None,
+            unskip: None,
+            extra: Map::new(),
+        };
+        assert_eq!(aside.message().unwrap().to_json(), wire);
+    }
+
+    #[test]
+    fn only_a_note_on_its_own_subject_can_address_a_worker_or_topic() {
+        let place = Place::new(NOTES, 1);
+        let (mut env, body) = Draft::new("note.assign", Value::Null)
+            .stamp("noter", &crate::ScriptedClock::at_epoch());
+        let subject = "note.topic.a.x.1";
+        let bytes = serde_json::to_vec(&serde_json::json!({"env":env,"body":body})).unwrap();
+        assert!(Message::decode_on(subject, &bytes, place.clone()).is_err());
+        env.to_parts = Some(Seat::from_key("topic.a.x.1").unwrap().into());
+        for kind in ["evt.x.y", "req.x.y", "reply.x.y"] {
+            env.kind = kind.into();
+            let bytes = serde_json::to_vec(&serde_json::json!({"env":env,"body":body})).unwrap();
+            assert!(Message::decode(&bytes, place.clone()).is_err(), "{kind}");
+        }
     }
 
     #[test]

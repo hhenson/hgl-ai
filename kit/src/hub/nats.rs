@@ -511,7 +511,7 @@ impl NatsHub {
         };
         let raw = self.conn.stream(stream).await?.get_raw_message(seq).await;
         let raw = raw.map_err(|e| self.conn.failed(&format!("reading {stream}/{seq}"), e))?;
-        Ok(Message::decode(&raw.payload, Place::new(stream, seq)).ok())
+        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, Place::new(stream, seq)).ok())
     }
 
     async fn write(

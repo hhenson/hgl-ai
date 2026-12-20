@@ -4,6 +4,7 @@
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::{is_repo, is_seat, some, token};
 
@@ -72,7 +73,7 @@ impl SeatKind {
 
 /// A seat's identity. Its written name is for people and can name two seats.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase", try_from = "Parts")]
+#[serde(tag = "kind", rename_all = "lowercase", from = "EnvelopeSeat")]
 pub enum Seat {
     Worker {
         role: String,
@@ -89,6 +90,32 @@ pub enum Seat {
     },
 }
 
+/// The envelope keeps future fields when a message is set aside. Only the
+/// defined parts identify the seat, including for equality and key generation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Parts")]
+pub struct EnvelopeSeat {
+    #[serde(flatten)]
+    pub seat: Seat,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+impl From<Seat> for EnvelopeSeat {
+    fn from(seat: Seat) -> Self {
+        Self {
+            seat,
+            extra: Map::new(),
+        }
+    }
+}
+
+impl From<EnvelopeSeat> for Seat {
+    fn from(parts: EnvelopeSeat) -> Self {
+        parts.seat
+    }
+}
+
 // Check all known fields even when forbidden on the given kind. Flatten also
 // requires an object, so a positional array cannot stand for the parts.
 #[derive(Deserialize)]
@@ -103,10 +130,10 @@ struct Parts {
     #[serde(default, deserialize_with = "some")]
     issue: Option<u64>,
     #[serde(flatten)]
-    _other: serde::de::IgnoredAny,
+    extra: Map<String, Value>,
 }
 
-impl TryFrom<Parts> for Seat {
+impl TryFrom<Parts> for EnvelopeSeat {
     type Error = String;
 
     fn try_from(parts: Parts) -> Result<Self, String> {
@@ -117,17 +144,20 @@ impl TryFrom<Parts> for Seat {
             parts.repo,
             parts.issue,
         ) {
-            ("control", Some(name), None, None, None) => Self::Control { name },
+            ("control", Some(name), None, None, None) => Seat::Control { name },
             ("worker", None, Some(role), Some(repo), Some(issue)) => {
-                Self::Worker { role, repo, issue }
+                Seat::Worker { role, repo, issue }
             }
             ("topic", Some(name), None, Some(repo), Some(issue)) => {
-                Self::Topic { name, repo, issue }
+                Seat::Topic { name, repo, issue }
             }
             _ => return Err("wrong fields for seat kind".into()),
         };
         seat.check()?;
-        Ok(seat)
+        Ok(Self {
+            seat,
+            extra: parts.extra,
+        })
     }
 }
 
@@ -185,7 +215,7 @@ impl Seat {
             ["control", name] => Self::Control {
                 name: read_key_token(name)?,
             },
-            ["worker", role, repo, issue] => Self::Worker {
+            ["worker", role, repo, issue] if worker_role(role) => Self::Worker {
                 role: role.to_string(),
                 repo: read_key_token(repo)?,
                 issue: number(issue)?,
@@ -323,6 +353,7 @@ mod tests {
             "topic.a.x_2Ey.1",
             "impl-hgl-ai#2734",
             &format!("worker.review-{}.x.1", "a".repeat(32)),
+            &format!("worker.{}.x.1", "a".repeat(100_000)),
         ] {
             assert!(Seat::from_key(bad).is_err(), "{bad}");
         }

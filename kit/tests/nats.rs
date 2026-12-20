@@ -20,7 +20,7 @@ use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
 use hgl_ai_kit::testing::layout::{LaidOut, Layout};
-use hgl_ai_kit::{Clock, Reply, ScriptedClock, State};
+use hgl_ai_kit::{Clock, Message, Reply, ScriptedClock, State};
 use serde_json::json;
 
 const COMMON: &str = "operator = \"operator\"\n\
@@ -124,6 +124,19 @@ impl Fixture for Nats {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub> {
         let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
         Arc::new(self.hub.connect(identity, clock).await.expect("connects"))
+    }
+
+    async fn inject_note(&self, subject: &str, note: &Message) {
+        let publish = async_nats::jetstream::context::Publish::build()
+            .message_id(&note.env.id)
+            .payload(note.encode().into());
+        self.hub
+            .admin()
+            .send_publish(subject.to_owned(), publish)
+            .await
+            .unwrap()
+            .await
+            .unwrap();
     }
 
     fn clock(&self) -> &ScriptedClock {

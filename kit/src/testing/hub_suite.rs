@@ -23,6 +23,8 @@ use crate::{
 #[async_trait]
 pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
+    /// Store a note under its id without the sender's address checks.
+    async fn inject_note(&self, subject: &str, note: &Message);
     /// The clock that the hub's connections wait on.
     fn clock(&self) -> &ScriptedClock;
 }
@@ -56,6 +58,10 @@ impl Fixture for Memory {
         Arc::new(self.hub.connect(identity))
     }
 
+    async fn inject_note(&self, subject: &str, note: &Message) {
+        self.hub.inject(subject, note.encode());
+    }
+
     fn clock(&self) -> &ScriptedClock {
         &self.clock
     }
@@ -70,6 +76,7 @@ pub async fn run(f: &dyn Fixture) {
     keeps_what_a_durable_acknowledged(f).await;
     Box::pin(delivers_by_parts(f)).await;
     delivers_a_note_to_its_seat(f).await;
+    refuses_a_misaddressed_note(f).await;
     refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
     Box::pin(requests_by_host(f)).await;
@@ -279,7 +286,7 @@ pub async fn delivers_by_parts(f: &dyn Fixture) {
         let got = next(&mut inbox).await;
         let m = got.message.as_ref().unwrap();
         assert_eq!(m.place, t.place);
-        assert_eq!(m.env.to_parts.as_ref(), Some(&topic));
+        assert_eq!(m.env.recipient().as_ref(), Some(&topic));
         assert_eq!(m.env.from_seat().as_ref(), Some(&worker));
         assert_eq!(m.env.seat, None);
         assert_eq!(m.env.role.as_deref(), Some("implementor"));
@@ -310,6 +317,41 @@ pub async fn delivers_by_parts(f: &dyn Fixture) {
     }
 }
 
+pub async fn refuses_a_misaddressed_note(f: &dyn Fixture) {
+    let reader = f.connect("seat-host").await;
+    let worker = Seat::from_key("worker.impl.x.2").unwrap();
+    let filters = worker.note_filters().unwrap();
+    let (mut env, body) = Draft::new("note.assign", json!({})).stamp("noter", f.clock());
+    env.to_parts = Some(Seat::from_key("worker.impl.x.3").unwrap().into());
+    env.check().unwrap();
+    let wrong = Message {
+        env,
+        body,
+        place: Place::new("NOTE", 0),
+    };
+    f.inject_note(&filters[0], &wrong).await;
+    let mut inbox = reader.consume("misaddressed", &filters).await.unwrap();
+    let got = next(&mut inbox).await;
+    assert_eq!(got.message.as_ref().unwrap_err().bytes, wrong.encode());
+    assert_eq!(reader.fetch(&wrong.env.id).await.unwrap(), None);
+    got.ack().await.unwrap();
+
+    // A valid pin stamp carries only the role and seat. Both reads agree.
+    let pin = Seat::from_key("worker.pin.x.2").unwrap();
+    let draft = Draft::new("note.assign", json!({})).from_parts(pin.clone(), "pin");
+    let sent = f
+        .connect("noter")
+        .await
+        .send_note_to(&worker, draft)
+        .await
+        .unwrap();
+    let got = next(&mut inbox).await;
+    let note = got.message.as_ref().unwrap();
+    assert_eq!(note.env.from_seat(), Some(pin));
+    assert_eq!(reader.fetch(&sent.id).await.unwrap().as_ref(), Some(note));
+    got.ack().await.unwrap();
+}
+
 pub async fn refuses_bad_seat_stamps(f: &dyn Fixture) {
     let sender = f.connect("noter").await;
     let worker = Seat::from_key("worker.impl.x.1").unwrap();
@@ -325,7 +367,12 @@ pub async fn refuses_bad_seat_stamps(f: &dyn Fixture) {
     no_model.account = Some("a".into());
     let mut no_account = stamped();
     no_account.model = Some("m".into());
+    let mut no_role = stamped();
+    no_role.role = None;
+    let pin = Seat::from_key("worker.pin.x.1").unwrap();
     for draft in [
+        no_role,
+        note().from_parts(pin, "pin").binding("a", "m"),
         stamped().from_seat("a", "designer"),
         note().from_parts(control.clone(), "designer"),
         note().from_parts(bad.clone(), "implementor"),
@@ -355,7 +402,7 @@ pub async fn refuses_bad_seat_stamps(f: &dyn Fixture) {
     let (mut env, _) = note().stamp("noter", f.clock());
     for (name, parts) in [(Some("a".into()), worker), (None, control), (None, bad)] {
         env.to = name;
-        env.to_parts = Some(parts);
+        env.to_parts = Some(parts.into());
         assert!(env.check().is_err());
         let bytes = serde_json::to_vec(&json!({"env":env, "body":{}})).unwrap();
         assert!(Message::decode(&bytes, Place::new("NOTE", 1)).is_err());
