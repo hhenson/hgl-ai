@@ -15,8 +15,9 @@ pub mod way;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use hub::{
-    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, Hub, HubError, Malformed, Message,
-    Place, Revision, Revisions, SendReceipt,
+    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, Hub, HubError,
+    Malformed, Message, Place, Revision, Revisions, Seat, SeatKind, SendReceipt, key_token,
+    read_key_token,
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{

@@ -34,8 +34,8 @@ use tokio::sync::watch;
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name,
-    covers, is_host, is_seat, matches, reply_kind, unit_of,
+    Message, NOTES, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
+    check_kv_key, check_name, covers, is_host, matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -436,15 +436,15 @@ impl MemoryHub {
     }
 
     /// Store raw bytes on `subject` as if a sender had published them, checking nothing:
-    /// how the player gives a unit an example, `bad` ones included. An event or a note
-    /// that has an id the hub has not stored is fetched by it, as one published is.
+    /// how the player gives a unit an example, `bad` ones included. Index the first
+    /// readable envelope for each event or note id. Delivery and fetch check the subject.
     pub fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
         let stream = stream_of(subject).expect("evt., note. or req.");
         let place = {
             let mut state = self.lock();
             let stored = state.store(subject, bytes, stream, None);
             if stream != REQUESTS
-                && let Ok(m) = stored.decode()
+                && let Ok(m) = Message::decode(&stored.bytes, stored.place.clone())
             {
                 let at = (stored.place.clone(), stored.order);
                 state.ids.entry((stream, m.env.id)).or_insert(at);
@@ -808,6 +808,15 @@ impl MemoryClient {
         Ok(receipt)
     }
 
+    fn note(&self, target: NoteTarget<'_>, note: Draft) -> Result<SendReceipt> {
+        let mut msg = self.message(note);
+        let subject = msg.address_note(target)?;
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.put_once(&subject, NOTES, &mut msg)
+    }
+
     fn message(&self, draft: Draft) -> Message {
         let (env, body) = draft.stamp(&self.identity, self.hub.clock.as_ref());
         Message {
@@ -923,21 +932,11 @@ impl Hub for MemoryClient {
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        let subject = format!("note.{seat}");
-        // `envelope.v1`: a kind `note.<word>`, to a seat.
-        if !crate::hub::is_kind(&note.kind) || !note.kind.starts_with("note.") || !is_seat(seat) {
-            return Err(HubError::Invalid(format!(
-                "a note of kind {:?} to seat {seat:?}",
-                note.kind
-            )));
-        }
-        // A unit that writes a note says so: a grant of `note.>` or of the seat.
-        if !self.hub.lock().may_write(&self.identity, &subject) {
-            return Err(State::denied(&self.identity, &subject));
-        }
-        let mut msg = self.message(note);
-        msg.env.to = Some(seat.to_owned());
-        self.put_once(&subject, NOTES, &mut msg)
+        self.note(NoteTarget::Legacy(seat), note)
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.note(NoteTarget::Seat(seat), note)
     }
 
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {

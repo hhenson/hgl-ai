@@ -11,7 +11,9 @@ use serde_json::json;
 
 use crate::hub::memory::MemoryHub;
 use crate::hub::{Answer, Deliveries, Delivery, Draft, Hub, HubError, Revision, SendReceipt};
-use crate::{Clock, Ctx, Message, Reply, Running, ScriptedClock, Service, Unit};
+use crate::{
+    Clock, Ctx, Message, Place, Reply, Running, ScriptedClock, Seat, SeatKind, Service, Unit,
+};
 
 /// A hub to run the suite on. Its identities have the rights that follow the names, and
 /// these rows: `noter` writes notes; `asker` sends `req.answerer.add`, `asker2`
@@ -21,6 +23,8 @@ use crate::{Clock, Ctx, Message, Reply, Running, ScriptedClock, Service, Unit};
 #[async_trait]
 pub trait Fixture: Send + Sync {
     async fn connect(&self, identity: &str) -> Arc<dyn Hub>;
+    /// Store a note under its id without the sender's address checks.
+    async fn inject_note(&self, subject: &str, note: &Message);
     /// The clock that the hub's connections wait on.
     fn clock(&self) -> &ScriptedClock;
 }
@@ -35,6 +39,7 @@ impl Default for Memory {
     fn default() -> Self {
         let (hub, clock) = MemoryHub::scripted();
         hub.grant("noter", "note.>");
+        hub.reads("seat-host", &["note.>".into()]);
         hub.only("req.answerer.add", &["asker"]);
         hub.only("req.late.x", &["asker2"]);
         hub.only("req.due.x", &["asker3"]);
@@ -53,6 +58,10 @@ impl Fixture for Memory {
         Arc::new(self.hub.connect(identity))
     }
 
+    async fn inject_note(&self, subject: &str, note: &Message) {
+        self.hub.inject(subject, note.encode());
+    }
+
     fn clock(&self) -> &ScriptedClock {
         &self.clock
     }
@@ -65,7 +74,11 @@ pub async fn run(f: &dyn Fixture) {
     gives_each_message_its_place(f).await;
     gives_again_what_is_not_acknowledged(f).await;
     keeps_what_a_durable_acknowledged(f).await;
+    Box::pin(delivers_by_parts(f)).await;
     delivers_a_note_to_its_seat(f).await;
+    refuses_a_misaddressed_note(f).await;
+    checks_explicit_control_recipients(f).await;
+    refuses_bad_seat_stamps(f).await;
     answers_a_request(f).await;
     Box::pin(requests_by_host(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
@@ -196,6 +209,249 @@ pub async fn delivers_a_note_to_its_seat(f: &dyn Fixture) {
         seat.requests("a.b").await,
         Err(HubError::Invalid(_))
     ));
+}
+
+pub async fn delivers_by_parts(f: &dyn Fixture) {
+    let sender = f.connect("noter").await;
+    let reader = f.connect("seat-host").await;
+    let a = Seat::from_key("worker.review-final.x.7").unwrap();
+    let b = Seat::from_key("worker.review.final-x.7").unwrap();
+    assert_eq!(a.written(), b.written());
+    assert_ne!(a.key().unwrap(), b.key().unwrap());
+    let worker = Seat::Worker {
+        role: "impl".into(),
+        repo: "a.b_c".into(),
+        issue: 3,
+    };
+    assert_eq!(worker.key().unwrap(), "worker.impl.a_2eb_5fc.3");
+    assert_eq!(Seat::from_key(&worker.key().unwrap()).unwrap(), worker);
+    let topic = Seat::from_key("topic.seat_5fa.a_2eb_5fc.3").unwrap();
+    let control = Seat::Control {
+        name: "seat_a".into(),
+    };
+    let note = || Draft::new("note.assign", json!({}));
+    let stamped = note()
+        .from_parts(worker.clone(), "implementor")
+        .binding("a_1", "a/B.2:+-");
+    let legacy = sender
+        .send_note("seat_a", note().from_seat("s1", "designer"))
+        .await
+        .unwrap();
+    let current = sender.send_note_to(&control, note()).await.unwrap();
+    let t = sender.send_note_to(&topic, stamped).await.unwrap();
+    let w = sender
+        .send_note_to(&worker, note().from_parts(topic.clone(), "designer"))
+        .await
+        .unwrap();
+    // An intervening note for the other worker must be skipped in each inbox.
+    let first = sender.send_note_to(&a, note()).await.unwrap();
+    let middle = sender.send_note_to(&b, note()).await.unwrap();
+    let last = sender.send_note_to(&a, note()).await.unwrap();
+    let mut one = reader
+        .consume("one", &a.note_filters().unwrap())
+        .await
+        .unwrap();
+    let mut two = reader
+        .consume("two", &b.note_filters().unwrap())
+        .await
+        .unwrap();
+    for (inbox, sent) in [(&mut one, &first), (&mut two, &middle)] {
+        let got = next(inbox).await;
+        assert_eq!(got.place(), &sent.place);
+        got.ack().await.unwrap();
+    }
+    assert_eq!(next(&mut one).await.place(), &last.place);
+
+    let mut workers = reader
+        .consume("workers", &SeatKind::Worker.note_filters())
+        .await
+        .unwrap();
+    for (sent, to) in [(&w, &worker), (&first, &a), (&middle, &b), (&last, &a)] {
+        let got = next(&mut workers).await;
+        let m = got.message.as_ref().unwrap();
+        assert_eq!(m.place, sent.place);
+        assert_eq!(m.env.recipient().as_ref(), Some(to));
+        assert_eq!(m.env.to, None);
+        assert_eq!(got.subject, format!("note.{}", to.key().unwrap()));
+        if to == &worker {
+            assert_eq!(m.env.from_seat().as_ref(), Some(&topic));
+            assert_eq!(m.env.role.as_deref(), Some("designer"));
+        }
+        got.ack().await.unwrap();
+    }
+    for (durable, filters) in [
+        ("topic", topic.note_filters().unwrap()),
+        ("topics", SeatKind::Topic.note_filters()),
+    ] {
+        let mut inbox = reader.consume(durable, &filters).await.unwrap();
+        let got = next(&mut inbox).await;
+        let m = got.message.as_ref().unwrap();
+        assert_eq!(m.place, t.place);
+        assert_eq!(m.env.recipient().as_ref(), Some(&topic));
+        assert_eq!(m.env.from_seat().as_ref(), Some(&worker));
+        assert_eq!(m.env.seat, None);
+        assert_eq!(m.env.role.as_deref(), Some("implementor"));
+        assert_eq!(m.env.account.as_deref(), Some("a_1"));
+        assert_eq!(m.env.model.as_deref(), Some("a/B.2:+-"));
+        got.ack().await.unwrap();
+    }
+    for (durable, filters) in [
+        ("control", control.note_filters().unwrap()),
+        ("controls", SeatKind::Control.note_filters()),
+    ] {
+        let mut inbox = reader.consume(durable, &filters).await.unwrap();
+        for (sent, subject) in [
+            (&legacy, "note.seat_a"),
+            (&current, "note.control.seat_5fa"),
+        ] {
+            let got = next(&mut inbox).await;
+            let m = got.message.as_ref().unwrap();
+            assert_eq!(m.place, sent.place);
+            assert_eq!(got.subject, subject);
+            assert_eq!(m.env.recipient().as_ref(), Some(&control));
+            assert_eq!(m.env.to_parts, None);
+            if subject == "note.seat_a" {
+                assert_eq!(m.env.from_seat(), Some(Seat::Control { name: "s1".into() }));
+            }
+            got.ack().await.unwrap();
+        }
+    }
+}
+
+pub async fn refuses_a_misaddressed_note(f: &dyn Fixture) {
+    let reader = f.connect("seat-host").await;
+    let worker = Seat::from_key("worker.impl.x.2").unwrap();
+    let filters = worker.note_filters().unwrap();
+    let (mut env, body) = Draft::new("note.assign", json!({})).stamp("noter", f.clock());
+    env.to_parts = Some(Seat::from_key("worker.impl.x.3").unwrap().into());
+    env.check().unwrap();
+    let wrong = Message {
+        env,
+        body,
+        place: Place::new("NOTE", 0),
+    };
+    f.inject_note(&filters[0], &wrong).await;
+    let mut inbox = reader.consume("misaddressed", &filters).await.unwrap();
+    let got = next(&mut inbox).await;
+    assert_eq!(got.message.as_ref().unwrap_err().bytes, wrong.encode());
+    assert_eq!(reader.fetch(&wrong.env.id).await.unwrap(), None);
+    got.ack().await.unwrap();
+
+    // A valid pin stamp carries only the role and seat. Both reads agree.
+    let pin = Seat::from_key("worker.pin.x.2").unwrap();
+    let draft = Draft::new("note.assign", json!({})).from_parts(pin.clone(), "pin");
+    let sent = f
+        .connect("noter")
+        .await
+        .send_note_to(&worker, draft)
+        .await
+        .unwrap();
+    let got = next(&mut inbox).await;
+    let note = got.message.as_ref().unwrap();
+    assert_eq!(note.env.from_seat(), Some(pin));
+    assert_eq!(reader.fetch(&sent.id).await.unwrap().as_ref(), Some(note));
+    got.ack().await.unwrap();
+}
+
+pub async fn checks_explicit_control_recipients(f: &dyn Fixture) {
+    let reader = f.connect("seat-host").await;
+    let sender = f.connect("noter").await;
+    let seat = Seat::Control {
+        name: "desk_a".into(),
+    };
+    let filters = seat.note_filters().unwrap();
+    let mut inbox = reader.consume("desk", &filters).await.unwrap();
+    let note = || {
+        let (env, body) = Draft::new("note.assign", json!({})).stamp("noter", f.clock());
+        Message {
+            env,
+            body,
+            place: Place::new("NOTE", 0),
+        }
+    };
+    for subject in &filters {
+        let mut wrong = note();
+        wrong.env.to = Some("desk_b".into());
+        f.inject_note(subject, &wrong).await;
+        let got = next(&mut inbox).await;
+        assert_eq!(got.message.as_ref().unwrap_err().bytes, wrong.encode());
+        assert_eq!(reader.fetch(&wrong.env.id).await.unwrap(), None);
+        // A duplicate proves the ID was indexed even though fetch refused the subject.
+        let retry = Draft::new("note.assign", json!({})).id(wrong.env.id);
+        let receipt = sender.send_note_to(&seat, retry).await.unwrap();
+        assert!(receipt.duplicate);
+        assert_eq!(&receipt.place, got.place());
+        got.ack().await.unwrap();
+    }
+
+    // The bridge also accepts a control note addressed by the subject alone.
+    let implicit = note();
+    f.inject_note("note.control.desk_5fa", &implicit).await;
+    let got = next(&mut inbox).await;
+    let read = got.message.as_ref().unwrap();
+    assert_eq!(read.env, implicit.env);
+    assert_eq!(
+        reader.fetch(&implicit.env.id).await.unwrap().as_ref(),
+        Some(read)
+    );
+    got.ack().await.unwrap();
+}
+
+pub async fn refuses_bad_seat_stamps(f: &dyn Fixture) {
+    let sender = f.connect("noter").await;
+    let worker = Seat::from_key("worker.impl.x.1").unwrap();
+    let control = Seat::from_key("control.a").unwrap();
+    let bad = Seat::Worker {
+        role: "other".into(),
+        repo: "x".into(),
+        issue: 1,
+    };
+    let note = || Draft::new("note.assign", json!({}));
+    let stamped = || note().from_parts(worker.clone(), "implementor");
+    let mut no_model = stamped();
+    no_model.account = Some("a".into());
+    let mut no_account = stamped();
+    no_account.model = Some("m".into());
+    let mut no_role = stamped();
+    no_role.role = None;
+    let pin = Seat::from_key("worker.pin.x.1").unwrap();
+    for draft in [
+        no_role,
+        note().from_parts(pin, "pin").binding("a", "m"),
+        stamped().from_seat("a", "designer"),
+        note().from_parts(control.clone(), "designer"),
+        note().from_parts(bad.clone(), "implementor"),
+        no_model,
+        no_account,
+        stamped().binding("A", "m"),
+        stamped().binding("a", "bad model"),
+        stamped().binding("a".repeat(33), "m"),
+        stamped().binding("a", "m".repeat(129)),
+    ] {
+        let (mut env, body) = draft.clone().stamp("noter", f.clock());
+        env.to = Some("a".into());
+        assert!(env.check().is_err(), "{env:?}");
+        let bytes = serde_json::to_vec(&json!({"env":env, "body":body})).unwrap();
+        assert!(Message::decode(&bytes, Place::new("NOTE", 1)).is_err());
+        let sent = sender.send_note_to(&control, draft).await;
+        assert!(matches!(sent, Err(HubError::Invalid(_))), "{sent:?}");
+    }
+    assert!(matches!(
+        sender.send_note_to(&bad, note()).await,
+        Err(HubError::Invalid(_))
+    ));
+    assert!(matches!(
+        sender.send_note_to(&worker, event("evt.x.y", 1)).await,
+        Err(HubError::Invalid(_))
+    ));
+    let (mut env, _) = note().stamp("noter", f.clock());
+    for (name, parts) in [(Some("a".into()), worker), (None, control), (None, bad)] {
+        env.to = name;
+        env.to_parts = Some(parts.into());
+        assert!(env.check().is_err());
+        let bytes = serde_json::to_vec(&json!({"env":env, "body":{}})).unwrap();
+        assert!(Message::decode(&bytes, Place::new("NOTE", 1)).is_err());
+    }
 }
 
 pub async fn answers_a_request(f: &dyn Fixture) {
@@ -580,6 +836,12 @@ pub async fn refuses_what_the_names_do_not_grant(f: &dyn Fixture) {
     // A note, and a request that no row names: no one sends them.
     assert!(matches!(
         hub.send_note("s1", Draft::new("note.assign", json!({})))
+            .await,
+        Err(HubError::Denied { .. })
+    ));
+    let worker = Seat::from_key("worker.impl.x.1").unwrap();
+    assert!(matches!(
+        hub.send_note_to(&worker, Draft::new("note.assign", json!({})))
             .await,
         Err(HubError::Denied { .. })
     ));
