@@ -538,3 +538,102 @@ async fn contributor_and_finding_originals_keep_their_records() {
         read.text()
     );
 }
+
+/// The routing copy of the original at `seq`, rewritten by `change`.
+async fn copy_of(
+    r: &Rig,
+    seq: u64,
+    change: impl FnOnce(&mut Note, &mut hgl_ai_proto::ReviewReceipt),
+) {
+    let mut copy = original(r, seq).await;
+    copy.recipient = r.s.coord_seat.clone();
+    let mut body = crate::state::parse_receipt(&copy.body).unwrap();
+    change(&mut copy, &mut body);
+    copy.body = serde_json::to_string(&body).unwrap();
+    r.b.send_with_id(&copy, &format!("coord-routing-{seq}"))
+        .await
+        .unwrap();
+}
+
+/// The delivery the gate keeps for `seq`: its sender and verdict.
+async fn gate_keeps(r: &Rig, seq: u64) -> (String, Verdict) {
+    let seen = crate::gate::receipts(&r.lander, &r.s, "alpha", 7)
+        .await
+        .unwrap();
+    let kept: Vec<_> = seen.iter().filter(|s| s.source_seq == seq).collect();
+    let [kept] = kept.as_slice() else {
+        panic!("{seen:?}");
+    };
+    (kept.sender.clone(), kept.receipt.verdict)
+}
+
+// On every author's rule, a source's first eligible delivery decides, as in
+// the gate; a conflicting copy decides nothing and is named on its own. With
+// live Gemini reviewers r3 and r9 on Claude-authored work: a contributor's
+// original is not replaced by a copy naming r9, and a finding is not
+// answered by a clean copy of itself.
+#[tokio::test]
+async fn a_conflicting_copy_never_replaces_its_source_in_the_decision() {
+    for finding in [false, true] {
+        let mut r = Box::pin(Rig::new()).await;
+        Box::pin(shared(&mut r)).await;
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        let mut r9 = host.seats[0].clone();
+        r9.seat = Seat::new("r9").unwrap();
+        host.seats.push(r9);
+        r.b.host_put(&host).await.unwrap();
+        let seq = if finding {
+            let ask = request(&r).await;
+            let at = r.controller.send(&ask).await.unwrap().seq;
+            Box::pin(publish(&r, &ask, at, Verdict::Findings, "finding")).await
+        } else {
+            Box::pin(round_at(&r, &r.fx.repos.base.clone(), "neon")).await
+        };
+        copy_of(&r, seq, |copy, body| {
+            if finding {
+                body.verdict = Verdict::Clean;
+            } else {
+                body.reviewer = Seat::new("r9").unwrap();
+                copy.sender = body.reviewer.clone();
+            }
+        })
+        .await;
+        authored_by(&r, Family::Claude).await;
+        if !finding {
+            let key = crate::authors::key("alpha", 7);
+            let entry = r.b.state_get(&key).await.unwrap().unwrap();
+            r.b.state_update(&key, &format!("{}seat r3\n", entry.value), entry.revision)
+                .await
+                .unwrap();
+        }
+        let verdict = if finding {
+            Verdict::Findings
+        } else {
+            Verdict::Clean
+        };
+        assert_eq!(gate_keeps(&r, seq).await, ("r3".to_owned(), verdict));
+        let read = report(&r).await;
+        let text = read.text();
+        // No credit from the copy: the contributor's clean or the finding
+        // stands, as the gate keeps it.
+        assert_ne!(read.lines[1].status, Status::Holds, "{finding}: {text}");
+        if finding {
+            // Item 4: the finding is not answered without a later clean.
+            assert_ne!(read.lines[3].status, Status::Holds, "{text}");
+        }
+        let copy = if finding { "r3" } else { "r9" };
+        assert!(
+            read.lines[1].record.contains(&format!(
+                "copy of seq {seq} ({copy}): it does not match its original"
+            )),
+            "{finding}: {text}"
+        );
+        let [fact] = read.receipts.as_slice() else {
+            panic!("{finding}: {text}");
+        };
+        assert_eq!(
+            (fact.seat.as_str(), fact.verdict.as_str()),
+            ("r3", verdict.as_str())
+        );
+    }
+}

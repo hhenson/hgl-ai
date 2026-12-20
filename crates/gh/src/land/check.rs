@@ -243,6 +243,11 @@ pub struct Evidence {
     /// leaves them out.
     #[serde(skip)]
     pub refused: Vec<Refused>,
+    /// Later eligible deliveries of a source already in `reviews`. Like
+    /// the gate, they decide nothing (hgl-ai#2588); item 2 names a copy
+    /// that does not match its original.
+    #[serde(skip)]
+    pub copies: Vec<Review>,
     pub signoffs: Vec<Signed>,
     pub objections: Vec<Objection>,
 }
@@ -500,7 +505,7 @@ fn scoped_evidence(
                     });
                 }
                 ReceiptKind::Review if seats.accepts_review(item, &r) => {
-                    entry.reviews.push(Review {
+                    let review = Review {
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
@@ -509,7 +514,14 @@ fn scoped_evidence(
                         head,
                         clean: r.verdict == Verdict::Clean,
                         review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
-                    });
+                    };
+                    // As the gate: the first eligible delivery of a source
+                    // decides. A later copy is kept for its record only.
+                    if entry.reviews.iter().any(|kept| kept.seq == review.seq) {
+                        entry.copies.push(review);
+                    } else {
+                        entry.reviews.push(review);
+                    }
                 }
                 ReceiptKind::Signoff
                     if seats.matches(r.reviewer.as_str(), Role::Architect, r.family)
@@ -2252,8 +2264,13 @@ impl<F: Forge> Gather<'_, F> {
             .as_deref()
             .map(|head| {
                 let refused = evidence.refused.iter().map(Refused::review);
-                let mut all: Vec<Review> =
-                    evidence.reviews.iter().cloned().chain(refused).collect();
+                let mut all: Vec<Review> = evidence
+                    .reviews
+                    .iter()
+                    .chain(&evidence.copies)
+                    .cloned()
+                    .chain(refused)
+                    .collect();
                 all.retain(|r| r.head == head);
                 all
             })
