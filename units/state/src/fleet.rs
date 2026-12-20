@@ -52,7 +52,7 @@ impl Fleet {
         }
         let b = e.b;
         let coordinator = e.kind == "evt.coordinator.decision";
-        if !coordinator && b["state"] == "released" {
+        if e.kind == "evt.bridge.seat" && b["state"] == "released" {
             return false;
         }
         let parts = if coordinator {
@@ -194,7 +194,7 @@ impl Fleet {
                     }
                     _ => {
                         let current = self.current(e);
-                        if current || b["state"] == "released" {
+                        if current || (e.kind == "evt.bridge.seat" && b["state"] == "released") {
                             self.seat(e, out);
                         }
                         if current
@@ -283,7 +283,7 @@ impl Fleet {
             .seats
             .entry(key.clone())
             .or_insert_with(|| json!({"parts":parts}));
-        if b["state"] == "released" {
+        if e.kind == "evt.bridge.seat" && b["state"] == "released" {
             if let Some(p) = s["pending"].as_array_mut() {
                 p.retain(|v| v["host"] != b["host"] || v["number"] != b["binding"]["number"]);
                 emit(s, e, out);
@@ -304,7 +304,7 @@ impl Fleet {
             {
                 return;
             }
-            if b["state"] == "bound"
+            if (e.kind == "evt.bridge.seat" && b["state"] == "bound")
                 || self
                     .bindings
                     .get(&key)
@@ -326,8 +326,11 @@ impl Fleet {
             "host", "role", "family", "model", "effort", "profile", "runtime", "activity", "state",
             "pending",
         ] {
-            if let Some(v) = b.get(k).filter(|v| !v.is_null()) {
-                s[k] = v.clone();
+            let value = e.field(k);
+            if !value.is_null() {
+                s[k] = value.clone();
+            } else if e.kind == "evt.bridge.seat" && k == "profile" {
+                remove(s, &[k]);
             }
         }
         if e.kind == "evt.bridge.turn" {
@@ -369,7 +372,7 @@ impl Fleet {
             if let Some(c) = self.seats.get_mut(&control) {
                 let mut topics = rows(&c["topics"]).to_vec();
                 let task = pick(parts, &["repo", "issue"]);
-                if b["state"] == "cleared" {
+                if e.kind == "evt.bridge.seat" && b["state"] == "cleared" {
                     topics.retain(|x| x["task"] != task);
                 } else if !topics.iter().any(|x| x["task"] == task) {
                     topics.push(json!({"task":task,"since":e.at}));
@@ -436,6 +439,17 @@ impl Fleet {
 
 fn emit(v: &mut Value, e: &Event, out: &mut BTreeMap<String, Value>) {
     v["folded"] = e.folded.clone();
+    // Some bridge fields have a wider domain than their seat equivalent.
+    // Never discard an otherwise complete binding for optional metadata.
+    for field in [
+        "profile", "effort", "activity", "held", "turn", "pending", "waits", "topics",
+    ] {
+        if let Some(value) = v.get(field)
+            && !schema::field("doc.state.seat.v2", field, value)
+        {
+            remove(v, &[field]);
+        }
+    }
     // A decision alone lacks the runtime and family. Wait for the bridge
     // to complete the record, including when replay starts mid-binding.
     if schema::accepts("doc.state.seat.v2", v) {

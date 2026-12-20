@@ -27,7 +27,7 @@ impl Thread {
         );
         match (e.kind, text(&b["kind"])) {
             ("evt.forge.issue", "issue-opened" | "issue-edited")
-                if b["title"].is_string() || b["body"].is_string() =>
+                if b["title"].is_string() || b["body"].is_string() || b["author"].is_string() =>
             {
                 update(&mut self.issue, piece);
             }
@@ -66,7 +66,7 @@ impl Thread {
             _ => return,
         }
         let mut first = t.value();
-        if self.issue.get("author").is_some() {
+        if schema::field("doc.state.thread.v2", "issue_text", &self.issue) {
             first["issue_text"] = self.issue.clone();
         }
         let mut size = bytes(&first);
@@ -160,11 +160,16 @@ fn update(v: &mut Value, piece: Value) {
         return;
     }
     if v.get("revision").is_some() && piece.get("revision").is_none() {
-        if v.get("author").is_none() {
-            extend(
-                v,
-                pick(&piece, &["author", "review", "thread", "path", "line"]),
-            );
+        // A delayed opening fills gaps without replacing edited fields.
+        for key in ["author", "at", "review", "thread", "path", "line"] {
+            if v.get(key).is_none() {
+                extend(v, pick(&piece, &[key]));
+            }
+        }
+        for (key, marker) in [("body", "cut"), ("title", "title_cut")] {
+            if v.get(key).is_none() && piece.get(key).is_some() {
+                extend(v, pick(&piece, &[key, marker]));
+            }
         }
         return;
     }

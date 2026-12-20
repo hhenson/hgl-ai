@@ -28,7 +28,7 @@ impl Drop for Daemon {
 async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     let root = Path::new("../../contracts");
     let layout = Layout::read(root).unwrap();
-    let live = LaidOut::start(&layout, &["state", "forge"]).await;
+    let live = LaidOut::start(&layout, &["state", "forge", "rules"]).await;
     let dir = OwnedDir::new("state").unwrap();
     let credential = dir.path().join("key");
     fs::write(&credential, live.credential("state").render()).unwrap();
@@ -94,4 +94,30 @@ async fn a_backlog_round_writes_the_queue_and_survives_a_restart() {
     assert_eq!(run(&["state", "get", key])["value"], second.value);
     assert_eq!(run(&["status"])["tasks"], json!([second.value]));
     assert_eq!(run(&["status", "hgl-ai#2385"]).as_array().unwrap().len(), 2);
+
+    // JetStream lists keys in lexical order. Exercise the actual executable
+    // with equal creation times and a nonlexical queue_priority.
+    let rules = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    rules
+        .doc_create("doc.rules.rules", json!({"queue_priority":["zed","gamma"]}))
+        .await
+        .unwrap();
+    for repo in ["beta", "alpha", "gamma", "zed"] {
+        let key = format!("doc.state.task.{repo}.2385");
+        let mut changes = state.doc_watch(&key).await.unwrap();
+        let labelled = publish("labelled")
+            .id(format!("label-{repo}"))
+            .about(serde_json::from_value(json!({"repo":repo})).unwrap());
+        let sent = forge.publish(labelled).await.unwrap();
+        let row = changes.next().await.unwrap().unwrap();
+        assert_eq!(row.value["folded"]["place"], sent.place.seq);
+    }
+    let status = run(&["status"]);
+    let repos: Vec<_> = status["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(repos, ["zed", "gamma", "alpha", "beta", "hgl-ai"]);
 }

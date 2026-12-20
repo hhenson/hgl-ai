@@ -5,6 +5,14 @@ task transitions. Run the service with `serve` and the kit's `[state.hub]`
 settings. Read the fleet with `hgl-ai status`, a timeline with
 `hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
 The key may omit `doc.state.`. Use `--json` for structured output.
+Status lists set-aside message IDs and places without their bodies.
+
+The queue follows `doc.rules.v2.queue_priority` within each priority class.
+For equal creation times outside that list, v2 used `github.repos` order.
+The rules contract lacks that order, so ties use repository name and issue
+number. Per hgl-ai#2391, a fresh assign or sendback after landing takes
+a new slot, even when the note names the landed head. This supersedes the
+older slot wording in `doc.state.task.v1`.
 
 ## Source
 
@@ -25,12 +33,17 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 The single writer indexes accepted events under private
 `doc.state.event.<place>` keys. An entry stays pending until the document
 writes succeed. Recovery replays committed entries in order, excluding
-events set aside by state. Unskip restores the original place. A writer
-checks its replay generation, coverage and the document revision before
-replacing a row. A late event may lower the row's last contributing place.
+events set aside by state. The kit retries an unskip at the original place.
+The index records which skip the retry satisfied before acknowledging it.
+A writer checks its generation, replay coverage and the document revision
+before replacing a row. If ownership changes during the index commit, it
+replays before acknowledging. A late event can lower the row's last
+contributing place.
 
-Parts precede their header and the timeline precedes the task. A skip
-can leave an empty first timeline because the kit cannot delete it.
+Parts precede their header and the timeline precedes the task. If skip
+removes the only contributor to an interrupted first write, state clears
+the projection to its required identity fields and marks it withdrawn.
+The CLI hides these keys until the next contribution.
 Closed PRs stay available for historical joins and leave the task's
 current PR selection. The rebuild override restores
 one task, PR, seat, host or unit. Preserve the index with the durable

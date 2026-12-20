@@ -7,7 +7,9 @@ use crate::redact::single_line;
 pub struct Table {
     rows: BTreeMap<(String, u64), Row>,
     replaced: BTreeMap<String, Vec<Value>>,
-    pub links: BTreeMap<(String, u64), Task>,
+    links: BTreeMap<(String, u64), Task>,
+    history: BTreeMap<((String, u64), String), Task>,
+    closed: BTreeSet<(String, u64)>,
     pub orphans: BTreeSet<(String, u64)>,
 }
 #[derive(Default)]
@@ -15,7 +17,6 @@ struct Row {
     doc: Value,
     opened: u64,
     authoritative: bool,
-    closed: bool,
     items: Vec<Value>,
     active: Option<Value>,
     wait: Option<Value>,
@@ -44,7 +45,11 @@ impl Table {
         if let Some(h) = e.head() {
             if names_head(forge_action(e)) {
                 heads.insert(key.clone(), h.to_owned());
-            } else if heads.get(&key).is_some_and(|current| current != h) {
+            }
+            if let Some(t) = e.task().filter(|t| t.repo == key.0) {
+                self.history.entry((key.clone(), h.into())).or_insert(t);
+            }
+            if heads.get(&key).is_some_and(|current| current != h) {
                 return;
             }
         }
@@ -54,8 +59,11 @@ impl Table {
     }
     pub fn task_prs(&self, t: &Task) -> Option<Value> {
         self.rows
-            .values()
-            .filter(|r| !r.closed && Task::read(&r.doc["task"]).as_ref() == Some(t))
+            .iter()
+            .filter(|(key, r)| {
+                !self.closed.contains(*key) && Task::read(&r.doc["task"]).as_ref() == Some(t)
+            })
+            .map(|(_, r)| r)
             .max_by_key(|r| r.opened)
             .map(|r| pick(&r.doc, &["number", "head"]))
     }
@@ -63,6 +71,9 @@ impl Table {
     // and head can change its review and landing state.
     pub fn current(&self, t: &Task, e: &Event) -> bool {
         let Some(key) = e.pr() else { return true };
+        if self.closed.contains(&key) && e.kind != "evt.lander.landed" {
+            return false;
+        }
         let Some(row) = self.rows.get(&key) else {
             return true;
         };
@@ -106,12 +117,28 @@ impl Table {
         let closes = matches!(action, "pull-request-closed" | "pull-request-merged")
             || e.kind == "evt.lander.landed";
         let authoritative = names_head(action);
+        let historical = head
+            .and_then(|h| self.history.get(&(key.clone(), h.into())))
+            .cloned();
+        let was_closed = self.closed.contains(&key);
+        if opens {
+            self.closed.remove(&key);
+        }
+        if was_closed && !opens && !closes {
+            if !self.links.contains_key(&key) {
+                self.orphans.insert(key.clone());
+            }
+            return historical.or_else(|| self.links.get(&key).cloned());
+        }
         if let Some(row) = self.rows.get(&key) {
             let stale = head.is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"));
-            if stale || (row.closed && !opens && !closes) {
-                return self.links.get(&key).cloned();
+            if stale {
+                return historical.or_else(|| self.links.get(&key).cloned());
             }
+        }
+        if closes {
+            self.closed.insert(key.clone());
         }
         if let Some(t) = e.task().filter(|t| t.repo == repo) {
             self.links.insert(key.clone(), t);
@@ -122,7 +149,7 @@ impl Table {
         }
         if let Some(head) = head {
             let row = self.rows.entry(key.clone()).or_default();
-            if row.doc["head"] != head || (opens && row.closed) {
+            if row.doc["head"] != head || (opens && was_closed) {
                 let opened = if row.opened == 0 || opens {
                     e.msg.place.seq
                 } else {
@@ -137,13 +164,15 @@ impl Table {
             row.authoritative |= authoritative;
         }
         let Some(row) = self.rows.get_mut(&key) else {
-            return task;
+            return historical.or(task);
         };
         if let Some(t) = &task {
             row.doc["task"] = t.value();
         }
+        if opens {
+            remove(&mut row.doc, &["closed", "landed"]);
+        }
         if closes {
-            row.closed = true;
             row.doc["closed"] = json!(true);
             row.items.clear();
             row.wait = None;
@@ -177,7 +206,7 @@ impl Table {
             _ => {}
         }
         row.publish(e, replaced, out);
-        task
+        historical.or(task)
     }
 }
 impl Row {

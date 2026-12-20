@@ -69,6 +69,10 @@ async fn projections_satisfy_their_own_schemas() {
                     optional["body"]["base_sha"] = json!("c".repeat(40));
                     events.push((file.clone(), optional));
                 }
+                if file.ends_with("evt.bridge.seat.v1.examples/ok/bound.json") {
+                    events.push((file.clone(), event.clone()));
+                    event["body"]["profile"] = json!("work_1");
+                }
                 if id == "evt.bridge.host.v1" {
                     events.push((file.clone(), event.clone()));
                     event["body"]["power"] = json!({"state":"sleeping"});
@@ -91,6 +95,21 @@ async fn projections_satisfy_their_own_schemas() {
             "{}",
             file.display()
         );
+        if file.ends_with("evt.bridge.seat.v1.examples/ok/bound.json") {
+            let doc = c
+                .hub
+                .doc_get("doc.state.seat.worker.impl.demo.12")
+                .await
+                .unwrap()
+                .expect("bound seat");
+            assert_eq!(
+                doc.value["binding"]["number"],
+                v["body"]["binding"]["number"]
+            );
+            if v["body"]["profile"] == "work_1" {
+                assert!(doc.value.get("profile").is_none());
+            }
+        }
         for name in c.hub.doc_keys("doc.state.").await.unwrap() {
             let kind = name.split('.').nth(2).unwrap();
             if kind == "event" {

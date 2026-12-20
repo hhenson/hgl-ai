@@ -129,6 +129,7 @@ impl<'a> Event<'a> {
                 self.field("task"),
                 self.field("seat"),
                 self.field("worker"),
+                self.field("reviewer"),
                 &self.field("binding")["worker"],
                 self.field("target"),
                 &self.field("ready_authors")["task"],
@@ -226,13 +227,16 @@ impl<'a> Event<'a> {
                         "evt.forge.issue" => !pr,
                         "evt.forge.comment" => !pr || self.about["pr"] == b["number"],
                         "evt.forge.review" => pr && self.head().is_some(),
+                        "evt.forge.pr" if b["kind"] == "pull-request-synchronized" => {
+                            pr && self.head().is_some()
+                        }
                         _ => pr,
                     }
             }
             "evt.bridge.host" => rows(&b["trees"])
                 .iter()
                 .all(|tree| valid_tree(text(&b["host"]), tree)),
-            "evt.bridge.turn" => valid_turn(b),
+            "evt.bridge.turn" => valid_turn(b) && admitted_notes(self).is_some(),
             "evt.bridge.seat" => {
                 b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
             }
@@ -277,19 +281,51 @@ fn valid_turn(b: &Value) -> bool {
     if b["override"].is_string() || b["from_turn"].is_string() || b["phase"] == "round-end-done" {
         return false;
     }
-    let cause = &b["note"];
-    cause.is_null()
-        || notes.iter().any(|n| {
-            ["seq", "kind", "from"]
-                .iter()
-                .all(|k| cause[k].is_null() || n[k].is_null() || cause[k] == n[k])
-        })
+    true
+}
+
+// An admission names the note by id. The cause and trigger can supply
+// missing NOTE evidence, but must agree on both identity and task.
+fn admitted_notes(e: &Event) -> Option<Vec<Value>> {
+    let b = e.b;
+    let mut notes: Vec<_> = rows(&b["notes"])
+        .iter()
+        .map(|n| pick(n, &["id", "seq", "kind", "from"]))
+        .collect();
+    let task = e.task();
+    let causes = b.get("note").map(|note| (note, false)).into_iter();
+    for (source, trigger) in causes.chain(rows(&b["trigger"]).iter().map(|item| (item, true))) {
+        if trigger
+            && let Some(t) = &task
+            && (source["repo"].as_str().is_some_and(|r| r != t.repo)
+                || source["issue"].as_u64().is_some_and(|n| n != t.issue)
+                || Task::read(&source["to"]).is_some_and(|other| other != *t))
+        {
+            return None;
+        }
+        let index = notes
+            .iter()
+            .position(|n| n["seq"] == source["seq"])
+            .or_else(|| (notes.len() == 1 && notes[0]["seq"].is_null()).then_some(0))?;
+        let note = &mut notes[index];
+        for key in ["seq", "kind", "from"] {
+            if !note[key].is_null() && !source[key].is_null() && note[key] != source[key] {
+                return None;
+            }
+        }
+        extend(note, pick(source, &["seq", "kind", "from"]));
+        if trigger {
+            extend(note, pick(source, &["to", "at"]));
+        }
+    }
+    Some(notes)
 }
 
 #[derive(Default)]
 struct Picture {
     through: u64,
     writer: u64,
+    retry_after: Option<u64>,
     ids: BTreeMap<String, u64>,
     docs: BTreeMap<String, Value>,
     dirty: BTreeSet<String>,
@@ -316,10 +352,27 @@ impl Picture {
         if e.kind.ends_with(".override")
             && e.b["way"] == "skip"
             && e.b["outcome"] == "done"
-            && let Some(seq) = self.ids.get(text(&e.b["item"]["id"]))
-            && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
+            && let Some(id) = e.b["item"]["id"]
+                .as_str()
+                .filter(|s| hgl_ai_kit::hub::is_id(s))
         {
-            self.fleet.skip(e, *seq, wire(&doc.value).clone());
+            if let Some(seq) = self.ids.get(id)
+                && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
+            {
+                self.fleet.skip(e, *seq, wire(&doc.value).clone());
+            } else if e.unit == "state"
+                && let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await?
+            {
+                // A skip may follow failure of the very first index write.
+                let aside: hgl_ai_kit::way::Aside = serde_json::from_value(doc.value)?;
+                ensure!(
+                    aside.message().map_err(anyhow::Error::msg)?.env.id == id
+                        && aside.place.stream == EVENTS
+                        && aside.place.seq > 0,
+                    "invalid state aside"
+                );
+                self.fleet.skip(e, aside.place.seq, aside.message);
+            }
         }
         let mut tasks = self.fleet.fold(e, &mut changes);
         if let Some(t) = e.task() {
@@ -401,13 +454,14 @@ fn disposition(msg: &Message) -> Option<(&str, bool)> {
 }
 
 const WRITER: &str = "doc.state.event.writer";
+async fn owns(hub: &dyn Hub, writer: u64) -> Result<bool> {
+    Ok(hub
+        .doc_get(WRITER)
+        .await?
+        .is_some_and(|d| d.revision.0 == writer))
+}
 async fn check_writer(hub: &dyn Hub, writer: u64) -> Result<()> {
-    ensure!(
-        hub.doc_get(WRITER)
-            .await?
-            .is_some_and(|d| d.revision.0 == writer),
-        "another writer took over replay"
-    );
+    ensure!(owns(hub, writer).await?, "another writer took over replay");
     Ok(())
 }
 
@@ -428,7 +482,7 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
     keys.sort();
     let mut history = Vec::new();
     let mut decisions = BTreeMap::new();
-    let mut excluded = Vec::new();
+    let mut excluded = BTreeMap::new();
     for key in keys.into_iter().filter(|k| k != WRITER) {
         let seq = key.rsplit('.').next().unwrap().parse()?;
         let doc = hub.doc_get(&key).await?.context("missing event")?;
@@ -443,16 +497,25 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
             .unwrap_or_else(|| utc_stamp(doc.created));
         let applied = doc.value["pending"] != true || Some(seq) == delivering;
         if applied && let Some((id, take)) = disposition(&msg) {
-            decisions.insert(id.to_owned(), take);
+            decisions.insert(id.to_owned(), (take, seq, msg.env.id.clone()));
         }
-        history.push((at, msg, applied));
+        history.push((at, msg, applied, doc.value["retried_after"].as_u64()));
     }
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
     let mut heads = BTreeMap::new();
-    for (at, msg, applied) in &mut history {
-        if let Some(take) = decisions.get(&msg.env.id) {
-            *applied = *take;
+    for (at, msg, applied, retried) in &mut history {
+        if let Some((take, skip, id)) = decisions.get(&msg.env.id) {
+            // The kit gives the original to handle before recording unskip.
+            // A successful retry must also survive a restart in that gap.
+            let retry = delivering == Some(msg.place.seq);
+            *applied = *take || retry || *retried == Some(*skip);
+            if !take && retry {
+                picture.retry_after = Some(*skip);
+            }
+            if !*applied {
+                excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
+            }
         }
         if !*applied {
             continue;
@@ -460,49 +523,65 @@ async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
         let event = Event::new(msg, at.clone());
         picture.table.discover(&event, &mut heads);
     }
-    for (at, msg, applied) in history {
+    for (at, msg, applied, _) in history {
         if applied {
             picture.fold(hub, &Event::new(&msg, at)).await?;
         } else {
             // Keep the original wire available for the unit's aside.
             picture.through = msg.place.seq;
             picture.ids.insert(msg.env.id.clone(), msg.place.seq);
-            if decisions.get(&msg.env.id) == Some(&false) {
-                excluded.push(msg);
-            }
         }
     }
-    // A cut can leave the first timeline visible without its task. A key
-    // with an earlier contributor is already repaired by the normal fold.
-    // The kit has no delete, so empty a skipped first write in place.
-    for msg in excluded {
-        let Some(folded) = picture
-            .docs
-            .get("doc.state.unit.state")
-            .map(|v| v["folded"].clone())
-        else {
-            continue;
-        };
-        let event = Event::new(&msg, String::new());
-        let Some(t) = event.task() else { continue };
-        for kind in ["timeline", "task"] {
-            let key = format!("doc.state.{kind}.{}", t.key());
+    if !excluded.is_empty() {
+        repair_partial(hub, &mut picture, &excluded).await?;
+    }
+    Ok(picture)
+}
+
+// Replay already replaces keys that still have contributors. A failed
+// first write can leave any family (including continuation parts) behind.
+// Without hub deletion retain only the required identity, mark it withdrawn
+// and hide it from readers until it has a real contributor again.
+async fn repair_partial(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    excluded: &BTreeMap<String, Value>,
+) -> Result<()> {
+    for kind in ["thread", "timeline", "task", "pr", "seat", "host", "unit"] {
+        for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
             if picture.docs.contains_key(&key) {
                 continue;
             }
-            if let Some(old) = hub.doc_get(&key).await?
-                && old.value["folded"]["id"] == msg.env.id
-            {
-                let mut value = t.value();
-                value["folded"] = folded.clone();
-                if kind == "timeline" {
-                    value["rows"] = json!([]);
-                }
-                picture.publish(key, value);
+            let Some(old) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            let Some(folded) = excluded.get(text(&old.value["folded"]["id"])) else {
+                continue;
+            };
+            let mut v = pick(
+                &old.value,
+                match kind {
+                    "host" => &["host"],
+                    "unit" => &["unit"],
+                    "pr" => &["repo", "number", "head"],
+                    "seat" => &[
+                        "parts", "role", "runtime", "model", "family", "binding", "task",
+                    ],
+                    _ => &["repo", "issue", "part"],
+                },
+            );
+            match kind {
+                "timeline" => v["rows"] = json!([]),
+                "pr" => v["closed"] = json!(true),
+                "seat" => v["state"] = json!("cleared"),
+                _ => {}
             }
+            v["withdrawn"] = json!(true);
+            v["folded"] = folded.clone();
+            picture.publish(key, v);
         }
     }
-    Ok(picture)
+    Ok(())
 }
 
 // v2 tasks::keep and coord::publish. Publish the timeline before its task,
@@ -557,7 +636,18 @@ impl Projector {
             *wire(&saved.value) == msg.to_json(),
             "EVT place reused by a different event"
         );
-        let e = Event::new(msg, utc_stamp(saved.created));
+        let e = Event::new(
+            msg,
+            saved.value["at"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| utc_stamp(saved.created)),
+        );
+        if let Some(previous) = slot.as_ref()
+            && !owns(hub, previous.writer).await?
+        {
+            *slot = None;
+        }
         let mut picture = match slot.take() {
             Some(mut p)
                 if created
@@ -572,14 +662,22 @@ impl Projector {
             _ => restore(hub, Some(msg.place.seq)).await?,
         };
         publish(hub, &mut picture).await?;
-        if saved.value["pending"] == true {
+        let retry = picture.retry_after.take();
+        if saved.value["pending"] == true || retry.is_some() {
             check_writer(hub, picture.writer).await?;
             hub.doc_update(
                 &key,
-                json!({"message":msg.to_json(),"at":e.at}),
+                json!({"message":msg.to_json(),"at":e.at,"retried_after":retry}),
                 saved.revision,
             )
             .await?;
+        }
+        // A successor can have scanned our pending entry while its
+        // commit was in flight and restored the pre-delivery picture.
+        if !owns(hub, picture.writer).await? {
+            picture = restore(hub, None).await?;
+            publish(hub, &mut picture).await?;
+            check_writer(hub, picture.writer).await?;
         }
         *slot = Some(picture);
         Ok(())

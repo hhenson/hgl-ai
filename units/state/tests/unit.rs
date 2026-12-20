@@ -385,7 +385,7 @@ async fn a_task_counts_once_from_assignment_through_rework_and_landing() {
         "evt.coordinator.decision.v2",
         "v3-sendback-to-a-bound-worker",
     );
-    resend["env"]["about"] = json!({"repo":"demo","issue":12});
+    resend["env"]["about"] = example("evt.roles.ready.v1", "ready")["env"]["about"].clone();
     resend["body"]["worker"] = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
     apply(&p, &c, resend, 6).await;
     assert_eq!(get(&c, key).await["slot"]["seq"], 121186);
@@ -445,7 +445,7 @@ async fn late_push_can_lower_the_last_contributing_place_but_an_old_writer_canno
     assert_eq!(corrected["folded"]["place"], 2);
     assert_eq!(corrected["head"], push["env"]["about"]["head"]);
     let newer = msg(status.clone(), 4);
-    assert!(matches!(a.handle(&c, &newer).await, Handled::Stuck(_)));
+    assert_eq!(a.handle(&c, &newer).await, Handled::Done);
     assert_eq!(get(&c, key).await, corrected);
     apply(&Projector::default(), &c, status, 4).await;
     assert_eq!(get(&c, key).await, corrected);
@@ -799,4 +799,356 @@ async fn partial_issue_edits_only_replace_their_own_cut_marker() {
     assert_eq!(t["issue_text"]["revision"], body["body"]["revision"]);
     assert_eq!(t["issue_text"]["title"], title["body"]["title"]);
     assert!(t["issue_text"].get("cut").is_none());
+}
+
+#[tokio::test]
+async fn a_commit_during_takeover_replays_before_acknowledgement() {
+    let (bus, c) = context();
+    let a = Projector::default();
+    let b = Projector::default();
+    let mut label = example("evt.forge.issue.v1", "labelled");
+    label["body"]["number"] = json!(2399);
+    apply(&a, &c, label, 1).await;
+    let gate = bus.gate("put:doc.state.event.00000000000000000002");
+    let key = "task.hgl-ai.2399";
+    let other = example("evt.forge.pr.v1", "read");
+    tokio::join!(
+        apply(&a, &c, example("evt.coordinator.decision.v2", "assign"), 2),
+        async {
+            gate.reached().await;
+            assert_eq!(get(&c, key).await["slot"]["seq"], 88010);
+            apply(&b, &c, other.clone(), 3).await;
+            gate.open();
+        }
+    );
+    assert_eq!(get(&c, key).await["slot"]["seq"], 88010);
+    apply(&b, &c, other, 4).await;
+    assert_eq!(get(&c, key).await["slot"]["seq"], 88010);
+}
+
+fn skip_first() -> Value {
+    let mut skip = example("override-record.v1", "skip-done");
+    skip["body"]["item"]["id"] = json!("event-1");
+    skip["body"]["aside"] = json!("event-1");
+    skip
+}
+
+#[tokio::test]
+async fn unskip_must_apply_before_the_kit_can_report_success() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    let key = "doc.state.task.hgl-ai.2399";
+    let m = msg(example("evt.coordinator.decision.v2", "assign"), 1);
+    bus.cut(key, 0);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    apply(&p, &c, skip_first(), 2).await;
+    bus.cut(key, 0);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    apply(&p, &c, example("evt.forge.pr.v1", "read"), 3).await;
+    assert!(c.hub.doc_get(key).await.unwrap().is_none());
+    assert_eq!(get(&c, "unit.state").await["aside"][0]["place"]["seq"], 1);
+    assert_eq!(p.handle(&c, &m).await, Handled::Done);
+    let before = get(&c, key.strip_prefix("doc.state.").unwrap()).await;
+    assert_eq!(before["slot"]["seq"], 88010);
+    let restarted = Projector::default();
+    apply(&restarted, &c, example("evt.forge.pr.v1", "read"), 4).await;
+    assert_eq!(get(&c, "task.hgl-ai.2399").await, before);
+    let mut unskip = skip_first();
+    unskip["body"]["way"] = json!("unskip");
+    unskip["body"]["request"] = json!("give-again");
+    apply(&restarted, &c, unskip, 5).await;
+    assert!(get(&c, "unit.state").await.get("aside").is_none());
+    assert_eq!(
+        get(&c, "timeline.hgl-ai.2399").await["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn skipped_first_opening_does_not_leak_partial_text() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    bus.cut("doc.state.task.demo.17", 0);
+    let m = msg(example("evt.forge.issue.v1", "opened-with-text"), 1);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    assert!(get(&c, "thread.demo.17").await["issue_text"].is_object());
+    apply(&p, &c, skip_first(), 2).await;
+    apply(
+        &Projector::default(),
+        &c,
+        example("evt.forge.pr.v1", "read"),
+        3,
+    )
+    .await;
+    assert!(get(&c, "thread.demo.17").await.get("issue_text").is_none());
+    assert!(
+        command::run(
+            c.hub.as_ref(),
+            &["state".into(), "get".into(), "thread.demo.17".into()]
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(p.handle(&c, &m).await, Handled::Done);
+    assert!(get(&c, "thread.demo.17").await["issue_text"].is_object());
+}
+
+#[tokio::test]
+async fn status_lists_kit_aside_even_when_the_index_write_failed() {
+    let (bus, c) = context();
+    let p = Projector::default();
+    let m = msg(example("evt.coordinator.decision.v2", "assign"), 1);
+    bus.cut("doc.state.event.00000000000000000001", 0);
+    assert!(matches!(p.handle(&c, &m).await, Handled::Stuck(_)));
+    let skip = skip_first();
+    c.hub
+        .doc_create(
+            "doc.state.aside.event-1",
+            json!({"message":m.to_json(),"place":m.place,"skip":skip["body"]["request"]}),
+        )
+        .await
+        .unwrap();
+    apply(&p, &c, skip.clone(), 2).await;
+    assert_eq!(
+        get(&c, "unit.state").await["aside"][0]["message"],
+        m.to_json()
+    );
+    let args = ["status".into()];
+    let status = command::run(c.hub.as_ref(), &args).await.unwrap();
+    assert!(status.text.contains("event-1"));
+    assert_eq!(status.value["aside"][0]["place"]["seq"], 1);
+    assert!(!status.value.to_string().contains("coordinator-20261218"));
+    assert_eq!(p.handle(&c, &m).await, Handled::Done);
+    let mut given = skip;
+    given["body"]["way"] = json!("unskip");
+    given["body"]["request"] = json!("retry");
+    apply(&p, &c, given, 3).await;
+    assert_eq!(
+        command::run(c.hub.as_ref(), &args).await.unwrap().value["aside"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn incomplete_openings_and_edits_backfill_only_missing_text() {
+    for edit_first in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut opening = example("evt.forge.issue.v1", "opened-with-text");
+        let mut edit = example("evt.forge.issue.v1", "edited-with-text");
+        edit["body"].as_object_mut().unwrap().remove("title");
+        let first = if edit_first {
+            edit.clone()
+        } else {
+            let mut incomplete = opening.clone();
+            incomplete["body"].as_object_mut().unwrap().remove("title");
+            incomplete
+        };
+        apply(&p, &c, first, 1).await;
+        let key = "thread.demo.17";
+        assert!(get(&c, key).await.get("issue_text").is_none());
+        if edit_first {
+            opening["body"]["cut"] = json!(300000);
+        }
+        apply(&p, &c, opening.clone(), 2).await;
+        let restored = get(&c, key).await;
+        let issue = &restored["issue_text"];
+        assert_eq!(issue["title"], opening["body"]["title"]);
+        assert_eq!(issue["author"], opening["body"]["author"]);
+        if edit_first {
+            assert_eq!(issue["body"], edit["body"]["body"]);
+            assert_eq!(issue["revision"], edit["body"]["revision"]);
+            assert!(issue.get("cut").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn turn_cause_supplies_optional_kind_and_undeclared_release_is_inert() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut started = example("evt.bridge.turn.v2", "started");
+    started["body"]["state"] = json!("released");
+    started["body"]["notes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    apply(&p, &c, started, 1).await;
+    let row = get(&c, "task.demo.12").await;
+    assert_eq!(row["slot"]["seq"], 115923);
+    assert_eq!(row["state"]["name"], "CODING");
+    assert_eq!(get(&c, "seat.worker.impl.demo.12").await["state"], "busy");
+    for (key, val) in [
+        ("seq", json!(23)),
+        ("issue", json!(17)),
+        ("repo", json!("other")),
+        ("kind", json!("review")),
+    ] {
+        let mut end = example("evt.bridge.turn.v2", "ended");
+        end["body"]["trigger"][0][key] = val;
+        assert!(
+            matches!(p.handle(&c, &msg(end, 2)).await, Handled::Refused(_)),
+            "{key}"
+        );
+    }
+    assert!(
+        c.hub
+            .doc_get("doc.state.event.00000000000000000002")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn delayed_first_link_recovers_history_without_moving_the_forge_head() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let review = example("evt.forge.review.v1", "changes-with-text");
+    apply(&p, &c, review, 1).await;
+    let mut push = example("evt.forge.pr.v1", "synchronized");
+    push["env"]["about"] = json!({"repo":"demo","pr":18,"head":"b".repeat(40)});
+    apply(&p, &c, push, 2).await;
+    let a = "a".repeat(40);
+    let late = ready(18, &a);
+    apply(&p, &c, late.clone(), 3).await;
+    assert_eq!(get(&c, "pr.demo.18").await["head"], "b".repeat(40));
+    assert_eq!(get(&c, "timeline.demo.17").await["rows"][0]["place"], 1);
+    assert_eq!(get(&c, "thread.demo.17").await["reviews"][0]["head"], a);
+    assert!(get(&c, "task.demo.17").await.get("waits").is_none());
+    let before = picture(&c).await;
+    apply(&Projector::default(), &c, late, 3).await;
+    assert_eq!(picture(&c).await, before);
+}
+
+#[tokio::test]
+async fn a_headless_close_survives_until_reopen_and_a_push_requires_a_head() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut event = example("evt.forge.pr.v1", "synchronized");
+    event["env"]["about"] = json!({"repo":"demo","pr":18});
+    assert!(matches!(
+        p.handle(&c, &msg(event.clone(), 1)).await,
+        Handled::Refused(_)
+    ));
+    event["body"] = json!({"kind":"pull-request-closed","closed_at":"2026-12-19T10:00:00Z"});
+    apply(&p, &c, event.clone(), 1).await;
+    apply(&p, &c, ready(18, &"a".repeat(40)), 2).await;
+    let row = get(&c, "task.demo.17").await;
+    assert!(row.get("pr").is_none() && row.get("waits").is_none());
+    event["body"] = json!({"kind":"pull-request-opened"});
+    event["env"]["about"]["head"] = json!("b".repeat(40));
+    apply(&p, &c, event, 3).await;
+    assert_eq!(get(&c, "task.demo.17").await["pr"]["head"], "b".repeat(40));
+}
+
+#[tokio::test]
+async fn build_completion_retires_the_old_head_progress() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let done = example("evt.builder.built.v1", "gate-pass-fresh");
+    let mut progress = example("evt.builder.progress.v1", "step-starts");
+    progress["env"]["about"] = done["env"]["about"].clone();
+    progress["env"]["about"]["issue"] = json!(2448);
+    progress["env"]["about"]["pr"] = json!(2420);
+    progress["body"]["work"]["id"] = done["body"]["id"].clone();
+    apply(&p, &c, progress, 1).await;
+    let mut push = example("evt.forge.pr.v1", "synchronized");
+    push["env"]["about"]["pr"] = json!(2420);
+    apply(&p, &c, push.clone(), 2).await;
+    let key = "task.hgl-ai.2448";
+    assert_eq!(get(&c, key).await["state"]["name"], "BUILDING");
+    let mut done = done;
+    done["env"]["about"]["pr"] = json!(2420);
+    apply(&p, &c, done, 3).await;
+    let task = get(&c, key).await;
+    assert_eq!(task["pr"]["head"], push["env"]["about"]["head"]);
+    assert!(task.get("progress").is_none());
+    assert_ne!(task["state"]["name"], "BUILDING");
+}
+
+#[tokio::test]
+async fn only_the_matching_reviewer_retires_a_review_wait() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut note = example("evt.bridge.note.v1", "taken");
+    note["env"]["about"] = json!({"repo":"x","issue":7});
+    note["body"]["task"] = note["env"]["about"].clone();
+    note["body"]["seat"] = json!({"kind":"worker","role":"review","repo":"x","issue":7});
+    apply(&p, &c, note, 1).await;
+    let mut receipt = example("evt.roles.receipt.v2", "v3-review-final-of-x");
+    receipt["body"]["reviewer"]["issue"] = json!(77);
+    assert!(matches!(
+        p.handle(&c, &msg(receipt.clone(), 2)).await,
+        Handled::Refused(_)
+    ));
+    receipt["body"]["reviewer"]["issue"] = json!(7);
+    apply(&p, &c, receipt.clone(), 2).await;
+    assert_eq!(get(&c, "task.x.7").await["state"]["for"], "review");
+    receipt["body"]["reviewer"]["role"] = json!("review");
+    apply(&p, &c, receipt, 3).await;
+    assert_eq!(get(&c, "task.x.7").await["state"]["name"], "QUEUED");
+}
+
+#[tokio::test]
+async fn settling_the_owing_turn_after_rebind_keeps_the_new_binding() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(
+        &p,
+        &c,
+        example("evt.bridge.turn.v2", "failed-round-end-owed"),
+        1,
+    )
+    .await;
+    let mut bound = example("evt.bridge.seat.v1", "bound");
+    bound["body"]["host"] = json!("host-a");
+    bound["body"]["binding"]["host"] = json!("host-a");
+    apply(&p, &c, bound, 2).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "push");
+    let seat = get(&c, "seat.worker.impl.demo.12").await;
+    apply(&p, &c, example("evt.bridge.turn.v2", "round-end-done"), 3).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "turn");
+    assert_eq!(get(&c, "seat.worker.impl.demo.12").await, seat);
+}
+
+#[tokio::test]
+async fn status_orders_queue_by_rules_instant_and_fallback_repo_then_number() {
+    use hgl_ai_kit::Hub;
+    let (bus, c) = context();
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"queue_priority":["zed","gamma"]}))
+        .await
+        .unwrap();
+    let p = Projector::default();
+    for (seq, (repo, issue, ms)) in [
+        ("beta", 10, ""),
+        ("alpha", 2, ".500"),
+        ("zed", 8, ".500"),
+        ("alpha", 11, ".000000"),
+        ("alpha", 3, ""),
+        ("gamma", 9, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = example("evt.forge.issue.v1", "labelled");
+        event["env"]["about"]["repo"] = json!(repo);
+        event["body"]["number"] = json!(issue);
+        event["body"]["created_at"] = json!(format!("2026-01-01T10:00:00{ms}Z"));
+        apply(&p, &c, event, 1 + seq as u64).await;
+    }
+    let status = command::run(c.hub.as_ref(), &["status".into()])
+        .await
+        .unwrap();
+    let ids: Vec<_> = status.value["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["issue"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [8, 9, 3, 11, 10, 2]);
 }

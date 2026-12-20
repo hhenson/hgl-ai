@@ -43,6 +43,7 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
     let doc = hub
         .doc_get(&format!("doc.state.{name}"))
         .await?
+        .filter(|d| d.value["withdrawn"] != true)
         .context("no such document")?;
     let root = if name.starts_with("timeline.") && name.split('.').count() == 4 {
         let (root, n) = name.rsplit_once('.').unwrap();
@@ -67,16 +68,9 @@ async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
     }
     Ok(doc)
 }
-// v2 forge/backlog.rs order and prioritise. Stable order leaves ties
-// in the repository order, then the numeric issue order.
+// doc.rules.v2 supplies queue_priority but not v2's github.repos list.
+// Use repository name for otherwise equal, unranked creation instants.
 fn prioritise(tasks: &mut [Value], first: &[Value]) {
-    // Stable input order supplies the configured repository order for
-    // repositories outside queue_priority, then the numeric issue order.
-    let mut order = BTreeMap::new();
-    for task in tasks.iter() {
-        let next = order.len();
-        order.entry(text(&task["repo"]).to_owned()).or_insert(next);
-    }
     let rank = |repo: &Value| first.iter().position(|f| f == repo).unwrap_or(first.len());
     tasks.sort_by_key(|v| {
         (
@@ -84,7 +78,7 @@ fn prioritise(tasks: &mut [Value], first: &[Value]) {
             !v["priority"].as_bool().unwrap_or(false),
             rank(&v["repo"]),
             chrono::DateTime::parse_from_rfc3339(text(&v["queue"]["created_at"])).ok(),
-            order[text(&v["repo"])],
+            text(&v["repo"]).to_owned(),
             v["issue"].as_u64(),
         )
     });
@@ -92,7 +86,9 @@ fn prioritise(tasks: &mut [Value], first: &[Value]) {
 async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
     let mut values = Vec::new();
     for name in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
-        if let Some(doc) = hub.doc_get(&name).await? {
+        if let Some(doc) = hub.doc_get(&name).await?
+            && doc.value["withdrawn"] != true
+        {
             values.push(doc.value);
         }
     }
@@ -183,7 +179,28 @@ pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
             for h in &hosts {
                 writeln!(lines, "{}", host_line(h, &seats))?;
             }
-            let mut result = json!({"tasks":tasks,"hosts":hosts,"seats":seats});
+            // The full wire stays in the unit document. Status lists
+            // identifiers and positions only, never a note or event body.
+            let mut aside = Vec::new();
+            for unit in all(hub, "unit").await? {
+                for item in rows(&unit["aside"]) {
+                    let id = &item["message"]["env"]["id"];
+                    let place = &item["place"];
+                    writeln!(
+                        lines,
+                        "{} set aside {} at {}/{}",
+                        single_line(text(&unit["unit"]), 128),
+                        single_line(text(id), 256),
+                        single_line(text(&place["stream"]), 48),
+                        place["seq"]
+                    )?;
+                    let mut shown = pick(item, &["place", "since", "skip"]);
+                    shown["unit"] = unit["unit"].clone();
+                    shown["id"] = id.clone();
+                    aside.push(shown);
+                }
+            }
+            let mut result = json!({"tasks":tasks,"hosts":hosts,"seats":seats,"aside":aside});
             sanitize(&mut result);
             Ok(Done::new(result, lines))
         }
@@ -331,13 +348,6 @@ mod tests {
         queue = original;
         prioritise(&mut queue, &[]);
         assert_eq!(numbers(&queue), [105, 8, 101, 3, 21, 107]);
-    }
-    #[test]
-    fn queue_compares_instants_then_input_repository_order() {
-        let mut tasks=[("alpha",2,".500"),("zed",4,""),("beta",1,".000"),("zed",3,".000000")]
-            .map(|(repo,issue,ms)|json!({"repo":repo,"issue":issue,"queue":{"created_at":format!("2026-01-01T10:00:00{ms}Z")}}));
-        prioritise(&mut tasks, &[]);
-        assert_eq!(tasks.map(|v| v["issue"].as_u64().unwrap()), [3, 4, 1, 2]);
     }
     #[test]
     fn joined_seats_count_for_upgrade_and_reserved_seats_never_implement() {
