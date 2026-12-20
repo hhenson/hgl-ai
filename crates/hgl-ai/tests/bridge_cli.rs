@@ -13,6 +13,8 @@ use std::time::Duration;
 #[cfg(feature = "integration-tests")]
 use std::time::Instant;
 
+use async_nats::jetstream::{self, kv};
+use futures::StreamExt;
 use hgl_ai_config::Config;
 #[cfg(feature = "integration-tests")]
 use hgl_ai_config::{Binding, SeatConfig};
@@ -874,6 +876,37 @@ impl Drop for Daemon {
     }
 }
 
+/// Arm before spawning the bridge. Startup can publish several partial seat lists
+/// and can refresh the trees before the last seat is advertised.
+async fn watch_bucket(js: &jetstream::Context, bucket: &str) -> kv::Watch {
+    js.get_key_value(bucket)
+        .await
+        .unwrap()
+        .watch_all()
+        .await
+        .unwrap()
+}
+
+async fn wait_for_update(
+    mut changes: kv::Watch,
+    what: &str,
+    secs: u64,
+    log: &dyn Fn() -> String,
+    mut ready: impl AsyncFnMut() -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        while let Some(change) = changes.next().await {
+            change.unwrap();
+            if ready().await {
+                return;
+            }
+        }
+        panic!("watch ended waiting for {what}\n{}", log());
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}\n{}", log()));
+}
+
 #[cfg(feature = "integration-tests")]
 fn until(what: &str, secs: u64, log: &dyn Fn() -> String, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -1392,6 +1425,12 @@ fn bridge_command_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Comm
 #[cfg(feature = "integration-tests")]
 fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
     Daemon(bridge_command_with(root, dir, p, args).spawn().unwrap())
+}
+
+fn start_isolated_bridge(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    let mut bridge = bridge_command_with(root, dir, p, args);
+    isolate_runtime(&mut bridge, dir);
+    Daemon(bridge.spawn().unwrap())
 }
 
 /// SIGTERM the bridge and wait for its clean exit.
@@ -2326,7 +2365,8 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         let Some(hub) = Hub::start_conf(root, conf, String::new()) else {
             panic!("the integration tier needs nats-server on PATH");
         };
-        let admin = Bus::connect_with(&hub.url, parse_credential(&admin_cred).unwrap())
+        let credential = parse_credential(&admin_cred).unwrap().unwrap();
+        let admin = Bus::connect_with(&hub.url, Some(credential.clone()))
             .await
             .unwrap();
         admin.provision().await.unwrap();
@@ -2441,18 +2481,26 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         cfg.controller.credential_file = Some(root.join("missing.cred").display().to_string());
         cfg.save(&cfg_path).unwrap();
         let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
-        let worker_bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "w1"]);
-        let end = Instant::now() + Duration::from_secs(15);
-        while !admin
-            .hosts()
+        let prefix = credential.inbox_prefix().unwrap();
+        let Credential::Nkey { seed, .. } = credential else {
+            unreachable!()
+        };
+        let client = async_nats::ConnectOptions::with_nkey(seed)
+            .custom_inbox_prefix(prefix)
+            .connect(&hub.url)
             .await
-            .unwrap()
-            .iter()
-            .any(|h| h.seats.iter().any(|s| s.seat.as_str() == "w1"))
-        {
-            assert!(Instant::now() < end, "non-headless seat failed: {}", log());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+            .unwrap();
+        let hosts = watch_bucket(&jetstream::new(client), hgl_ai_proto::KV_HOSTS).await;
+        let worker_bridge = start_isolated_bridge(root, &dir, &cfg_path, &["--seat", "w1"]);
+        wait_for_update(hosts, "the non-headless seat", 15, &log, async || {
+            admin
+                .hosts()
+                .await
+                .unwrap()
+                .iter()
+                .any(|h| h.host == cfg.host && h.seats.iter().any(|s| s.seat.as_str() == "w1"))
+        })
+        .await;
         stop_bridge(worker_bridge, &log);
 
         // 5. Configure the dedicated controller-bridge credential.
@@ -2492,7 +2540,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .await
             .unwrap();
 
-        let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+        let bridge = start_isolated_bridge(root, &dir, &cfg_path, &["--seat", "claude"]);
         until("forged record ignored and note ran", 25, &log, || {
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("forged release must not drop me"))
@@ -2551,7 +2599,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .inbox_release_update(&controller, &legit, rev)
             .await
             .unwrap();
-        let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+        let bridge = start_isolated_bridge(root, &dir, &cfg_path, &["--seat", "claude"]);
         let end = Instant::now() + Duration::from_secs(20);
         while !authority
             .inbox_release_get(&controller)
@@ -2667,7 +2715,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
     let prompts = codex_home(&dir).join("prompts");
     fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
     let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
-    let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+    let bridge = start_isolated_bridge(root, &dir, &cfg_path, &["--seat", "claude"]);
     until(
         "unsigned record ignored on shared-token hub",
         25,
@@ -2736,7 +2784,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         .inbox_release_update(&controller, &legit, rev)
         .await
         .unwrap();
-    let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+    let bridge = start_isolated_bridge(root, &dir, &cfg_path, &["--seat", "claude"]);
     let end = Instant::now() + Duration::from_secs(20);
     while !signed_bus
         .inbox_release_get(&controller)
