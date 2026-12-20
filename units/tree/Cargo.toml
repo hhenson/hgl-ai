@@ -29,3 +29,6 @@ hex = "0.4"
 thiserror = "2"
 tracing = "0.1"
 tempfile = "3"
+
+[dev-dependencies]
+toml = "0.8"

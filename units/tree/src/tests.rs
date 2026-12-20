@@ -100,10 +100,11 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     };
 
     // Stop the first attempt after the fast-forward and upstream change.
-    let tmp = made.dir.join("task.json.tmp");
-    std::fs::create_dir(&tmp).unwrap();
+    let tmp = made.dir.join("tmp");
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::write(&tmp, "block the temporary directory").unwrap();
     assert!(
-        matches!(e.trees.create(&worker, &task, &pr), Err(TreeError::Io { path, .. }) if path == tmp)
+        matches!(e.trees.create(&worker, &task, &pr), Err(TreeError::Invalid(reason)) if reason.contains("not the bridge's directory"))
     );
     assert_eq!(read_task(&made.dir).unwrap(), made.file);
     assert_eq!(
@@ -117,7 +118,7 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
             .trim(),
         format!("refs/remotes/origin/{branch}")
     );
-    std::fs::remove_dir(tmp).unwrap();
+    std::fs::remove_file(tmp).unwrap();
 
     let restart = || {
         let remote = Remote {
@@ -3288,15 +3289,16 @@ fn adoption_retries_after_interrupted_task_record_write() {
     let head = commit(&e.git, &src, "new", "new", "new");
     e.git.run(&src, ["push", "origin", branch]).unwrap();
     let before = read_task(&c.dir).unwrap();
-    let tmp = c.dir.join("task.json.tmp");
-    std::fs::create_dir(&tmp).unwrap();
+    let tmp = c.dir.join("tmp");
+    std::fs::remove_dir(&tmp).unwrap();
+    std::fs::write(&tmp, "block the temporary directory").unwrap();
     assert!(
         e.trees
             .adopt_branch(&c.dir, &mut c.file, branch, &head)
             .is_err()
     );
     assert_eq!(read_task(&c.dir).unwrap(), before);
-    std::fs::remove_dir(tmp).unwrap();
+    std::fs::remove_file(tmp).unwrap();
     let mut restarted = read_task(&c.dir).unwrap();
     assert!(
         e.trees

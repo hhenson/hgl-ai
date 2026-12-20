@@ -12,8 +12,15 @@ parser = "cargo"
 time = "10m"
 
 [[step]]
+name = "contracts"
+run = "tests/contracts --format=json"
+parser = "cargo"
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
 name = "integration"
 run = "tests/integration --format=json"
 parser = "cargo"
-needs = ["step:unit"]
+needs = ["tool:git", "step:contracts"]
 time = "20m"

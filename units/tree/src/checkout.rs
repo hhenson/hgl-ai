@@ -73,14 +73,8 @@ impl Ask {
             self.task
                 .as_ref()
                 .ok_or_else(|| invalid("copy needs a task"))?;
-            if let Some(create) = &self.create {
-                let Create::Review { head, .. } = create else {
-                    return Err(invalid("invalid copy create"));
-                };
-                check_head(head)?;
-                if self.at.is_some() || self.merge.is_some() {
-                    return Err(invalid("copy names its commit only once"));
-                }
+            if self.create.is_some() {
+                return Err(invalid("copy takes at or merge, not create"));
             }
             match self.purpose.as_deref() {
                 Some("gate") if self.merge.is_some() && user.build() => {}
@@ -91,7 +85,7 @@ impl Ask {
                         if self.from_build.is_none() {
                             return Err(invalid("gate replay requires from_build"));
                         }
-                    } else if self.at.is_none() && self.create.is_none() {
+                    } else if self.at.is_none() {
                         return Err(invalid("missing at"));
                     }
                 }
@@ -186,6 +180,7 @@ impl Trees {
             }
             let file = if !copy && ask.merge.is_none() && ask.at.is_none() {
                 let made = self.worker(&p, task, &ask, request)?;
+                result["reused"] = made.reused.into();
                 if !matches!(user, User::Turn { .. }) {
                     // A role may need its unpaid round end. A build or run can
                     // only use clean, pushed input, including on a retry.
@@ -249,38 +244,11 @@ impl Trees {
         let create = &request["create"];
         let delivery: Option<Delivery> = create.get("delivery").map(parse).transpose()?;
         let branch = self.branch_for(task, what, create)?;
-        if real_dir(&p.dir)? {
-            if !real_dir(&p.dir.join("src"))? {
-                return Err(invalid("missing task checkout"));
-            }
+        if p.dir.join(TASK_FILE).is_file() {
             let f = p.file(task)?;
             self.verify_checkout(&p.dir, &task.repo)?;
-            if f.review {
-                // A read-only host has become a working host. Keep build output.
-                let _guard = self.lock_clone(&task.repo)?;
-                let clone = self.ensure_clone(&task.repo)?;
-                let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
-                self.safe_to_move(&p.dir, &f, &tips)?;
-                let src = p.dir.join("src");
-                let target = self.branch_start(&clone, what, &branch, create)?;
-                self.git.run(
-                    &src,
-                    [
-                        "checkout",
-                        "--no-overwrite-ignore",
-                        "--no-track",
-                        "-b",
-                        &branch,
-                        &target,
-                    ],
-                )?;
-                let mut f = f;
-                f.review = false;
-                f.head = None;
-                f.branch = Some(branch.clone());
-                f.start = self.rev(&src, "HEAD")?;
-                publish(&p.dir.join(TASK_FILE), &f)?;
-            } else if create.get("branch").is_some()
+            if !f.review
+                && create.get("branch").is_some()
                 && matches!(what, Create::Implement { .. })
                 && f.branch.as_deref() != Some(&branch)
             {
@@ -404,14 +372,7 @@ impl Trees {
         let (head, base) = if let Some(m) = &ask.merge {
             (&m.head, &m.base)
         } else {
-            let at = ask
-                .at
-                .as_ref()
-                .or(match &ask.create {
-                    Some(Create::Review { head, .. }) => Some(head),
-                    _ => None,
-                })
-                .ok_or_else(|| invalid("missing head"))?;
+            let at = ask.at.as_ref().ok_or_else(|| invalid("missing head"))?;
             (at, at)
         };
         let replay = ask.merge.is_some() && matches!(p.suffix, Some("test" | "debug"));
@@ -473,10 +434,6 @@ impl Trees {
                 mkdir(&build)?
             }
             self.git.run(&clone, ["worktree", "prune"])?;
-            let stamp = match &ask.create {
-                Some(Create::Review { stamp, .. }) => stamp.as_ref(),
-                _ => None,
-            };
             let mut f = self.add_review(
                 &clone,
                 dir,
@@ -485,7 +442,7 @@ impl Trees {
                 ReviewOf {
                     head,
                     base: Some(base),
-                    stamp,
+                    stamp: None,
                 },
             )?;
             if !f.conflicts.is_empty() {

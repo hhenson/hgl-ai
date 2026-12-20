@@ -60,3 +60,23 @@ fn command_examples() {
         );
     }
 }
+
+#[test]
+fn release_tests_run_the_contracts_before_real_git() {
+    let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
+    let steps = recipe["step"].as_array().unwrap();
+    let step = |name: &str| steps.iter().find(|step| step["name"] == name).unwrap();
+    let contracts = step("contracts");
+    assert_eq!(contracts["run"], "tests/contracts --format=json");
+    assert!(
+        contracts["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "step:unit")
+    );
+    let needs = step("integration")["needs"].as_array().unwrap();
+    for required in ["tool:git", "step:contracts"] {
+        assert!(needs.iter().any(|n| n == required), "{required}");
+    }
+}

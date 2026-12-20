@@ -213,11 +213,16 @@ impl Trees {
         };
         // A clean removal that stopped here (hgl-ai#538) resumes through its own gates first:
         // live again, or finished, or the create is refused with nothing removed.
+        let mut converting = None;
         if std::fs::symlink_metadata(&dir).is_ok() {
             let at = self.layout.confine_existing(&dir)?;
-            self.check_before_replace(&at, seat, task, review)?;
+            // A v3 read-only checkout and its future worker share one directory.
+            if seat.absent() && !review && at.join(TASK_FILE).is_file() {
+                converting = Some(read_task(&at)?).filter(|file| file.review);
+            }
+            self.check_before_replace(&at, seat, task, review || converting.is_some())?;
         }
-        if dir.join(TASK_FILE).is_file() {
+        if converting.is_none() && dir.join(TASK_FILE).is_file() {
             if review {
                 return Err(TreeError::Exists(dir));
             }
@@ -240,27 +245,40 @@ impl Trees {
             Some((clone, ..)) => clone.clone(),
             None => self.ensure_clone(&task.repo)?,
         };
-        if dir.join(REMOVING_FILE).is_file() {
-            // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
-            // removal is finished first. Refused again, nothing is made.
-            let dir = self.layout.confine_existing(&dir)?;
-            self.remove_locked(seat, task, review, &dir)
-                .map_err(|e| TreeError::Invalid(format!("finishing an earlier removal: {e}")))?;
-        }
-        if std::fs::symlink_metadata(&dir).is_ok() {
-            // A partial tree from an interrupted create: removed only while it holds nothing
-            // but what a create makes (hgl-ai#538); anything else keeps it, and no tree is made.
-            if let Err(why) = clean::only_bridge_entries(&dir, &clean::BRIDGE_ENTRIES) {
-                return Err(TreeError::Invalid(format!(
-                    "{}: a partial tree holds {why}; the directory is kept",
-                    dir.display()
-                )));
+        if let Some(file) = &converting {
+            let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
+            self.safe_to_move(&dir, file, &tips)?;
+        } else {
+            if dir.join(REMOVING_FILE).is_file() {
+                // A removal that stopped part way (hgl-ai#89): the directory is no tree, and its
+                // removal is finished first. Refused again, nothing is made.
+                let dir = self.layout.confine_existing(&dir)?;
+                self.remove_locked(seat, task, review, &dir).map_err(|e| {
+                    TreeError::Invalid(format!("finishing an earlier removal: {e}"))
+                })?;
             }
-            self.remove_dir(&dir)?;
-        }
-        self.git.run(&clone, ["worktree", "prune"])?;
-        for sub in ["tmp", "build"] {
-            mkdir(&dir.join(sub))?;
+            if std::fs::symlink_metadata(&dir).is_ok() {
+                // A partial tree from an interrupted create: removed only while it holds nothing
+                // but what a create makes (hgl-ai#538); anything else keeps it, and no tree is made.
+                if let Err(why) = clean::only_bridge_entries(&dir, &clean::BRIDGE_ENTRIES) {
+                    return Err(TreeError::Invalid(format!(
+                        "{}: a partial tree holds {why}; the directory is kept",
+                        dir.display()
+                    )));
+                }
+                // A missing v3 record alone is never evidence that src is disposable.
+                let src = dir.join("src");
+                if seat.absent() && place::real_dir(&src)? && !read_dir(&src)?.is_empty() {
+                    let head = self.clean_head(&dir, &task.repo)?;
+                    let (_, tips) = self.pushed_heads(&clone, &task.repo, "")?;
+                    self.prove_pushed(&clone, &head, &tips, "unpushed HEAD in partial tree")?;
+                }
+                self.remove_dir(&dir)?;
+            }
+            self.git.run(&clone, ["worktree", "prune"])?;
+            for sub in ["tmp", "build"] {
+                mkdir(&dir.join(sub))?;
+            }
         }
         let made = match what {
             Create::Implement { base, .. } => {
@@ -296,12 +314,18 @@ impl Trees {
         };
         let mut file = match made {
             Ok(f) => f,
+            Err(e) if converting.is_some() => return Err(e),
             Err(e) => {
                 let _ = self.remove_dir(&dir);
                 let _ = self.git.run(&clone, ["worktree", "prune"]);
                 return Err(e);
             }
         };
+        let reused = converting.is_some();
+        if let Some(old) = converting {
+            file.created_at = old.created_at;
+            file.sessions = old.sessions;
+        }
         file.seq = seq.map(|(_, n)| n);
         file.notes_stream = seq.and_then(|(stream, _)| stream);
         file.created_stream = file.notes_stream;
@@ -311,7 +335,7 @@ impl Trees {
             dir,
             file,
             record,
-            reused: false,
+            reused,
             pushed_pr_head: pr.map(|(_, _, _, pushed)| pushed),
         })
     }
@@ -359,7 +383,7 @@ impl Trees {
         } else {
             base_ref.as_str()
         };
-        let own = match self.live_tree_of(clone, &task.repo, &branch, None)? {
+        let own = match self.live_tree_of(clone, &task.repo, &branch, Some(dir))? {
             Some(other) => {
                 let own = if seat.absent() {
                     format!("{branch}@{}", task.issue)
@@ -402,16 +426,25 @@ impl Trees {
             // So a plain `git push` never targets the base branch.
             "--no-track"
         };
-        let args: [&std::ffi::OsStr; 7] = [
-            "worktree".as_ref(),
-            "add".as_ref(),
-            track.as_ref(),
-            "-B".as_ref(),
-            own.as_ref(),
-            src.as_os_str(),
-            from.as_ref(),
-        ];
-        self.git.run(clone, args)?;
+        if src.join(".git").is_file() {
+            // Conversion or retry after checkout. Keep the worktree and its
+            // output. The same branch selection and salvage apply as on add.
+            self.git.run(
+                &src,
+                ["checkout", "--no-overwrite-ignore", track, "-B", &own, from],
+            )?;
+        } else {
+            let args: [&std::ffi::OsStr; 7] = [
+                "worktree".as_ref(),
+                "add".as_ref(),
+                track.as_ref(),
+                "-B".as_ref(),
+                own.as_ref(),
+                src.as_os_str(),
+                from.as_ref(),
+            ];
+            self.git.run(clone, args)?;
+        }
         if let ImplementBranch::PullRequest { tracking, .. } = source {
             self.git
                 .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
@@ -2004,20 +2037,7 @@ fn read_task_file(p: &Path) -> Result<TaskFile> {
 
 /// Write `task.json` atomically.
 pub fn write_task(dir: &Path, f: &TaskFile) -> Result<()> {
-    let p = dir.join(TASK_FILE);
-    let tmp = dir.join(format!("{TASK_FILE}.tmp"));
-    let text = serde_json::to_string_pretty(f).map_err(|source| TreeError::Json {
-        path: p.clone(),
-        source,
-    })?;
-    use std::io::Write as _;
-    let mut out = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| TreeError::io(&tmp, e))?;
-    writeln!(out, "{text}").map_err(|e| TreeError::io(&tmp, e))?;
-    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+    clean::write_fresh(dir, TASK_FILE, f)
 }
 
 /// Bytes under `p`, not following symlinks; unreadable entries count as 0.

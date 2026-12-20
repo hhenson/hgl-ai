@@ -670,7 +670,7 @@ impl Trees {
 /// Write `value` as JSON to `dir/name`, atomically, through a temporary file made fresh in
 /// the bridge's `tmp/` (created exclusively: never an existing name opened, nothing of
 /// anyone's truncated) and renamed into place.
-fn write_fresh<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
+pub(super) fn write_fresh<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     use std::io::Write;
     let p = dir.join(name);
     let text = serde_json::to_string_pretty(value).map_err(|source| TreeError::Json {
@@ -686,19 +686,12 @@ fn write_fresh<T: serde::Serialize>(dir: &Path, name: &str, value: &T) -> Result
             tmp.display()
         )));
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let fresh = tmp.join(format!(".{name}.{}.{nanos}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&fresh)
-        .map_err(|e| TreeError::io(&fresh, e))?;
-    f.write_all((text + "\n").as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| TreeError::io(&fresh, e))?;
-    std::fs::rename(&fresh, &p).map_err(|e| TreeError::io(&p, e))
+    let mut fresh = tempfile::NamedTempFile::new_in(&tmp).map_err(|e| TreeError::io(&tmp, e))?;
+    writeln!(fresh, "{text}")
+        .and_then(|()| fresh.as_file().sync_all())
+        .map_err(|e| TreeError::io(fresh.path(), e))?;
+    fresh.persist(&p).map_err(|e| TreeError::io(&p, e.error))?;
+    Ok(())
 }
 
 /// Whether every entry of `dir` is one of `allowed`, of its type. `Err` is why not.

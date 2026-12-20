@@ -158,7 +158,11 @@ fn one_place_across_turns_and_builds() {
     f.git
         .run(&root.join("src"), ["push", "origin", "new-name"])
         .unwrap();
+    // A previous writer stopped before renaming its private file.
+    let stale = root.join("task.json.tmp");
+    fs::write(&stale, "incomplete").unwrap();
     f.ok(&["set-branch", KEY, "new-name"], Value::Null);
+    assert_eq!(fs::read_to_string(stale).unwrap(), "incomplete");
     assert_eq!(
         f.ok(&["list", "--local"], Value::Null)[0]["branch"],
         "new-name"
@@ -309,8 +313,48 @@ fn only_the_implementors_host_pins_reviews_to_the_working_head() {
     assert_eq!(dir(&f.ok(&["make"], review.clone())), path);
     assert_eq!(f.head(&path), f.base);
     f.free(KEY, turn("review"));
+    // Stop after branch checkout but before publishing the worker record.
+    let src = path.join("src");
+    f.git
+        .run(&src, ["checkout", "--no-track", "-b", "topic", &f.head])
+        .unwrap();
+    let mut old: Value =
+        serde_json::from_slice(&fs::read(path.join("task.json")).unwrap()).unwrap();
+    old["stamp"] = json!({"round":1});
+    old["earlier_fetched"] = true.into();
+    old["conflicts"] = json!(["stale"]);
+    old["sessions"] = json!({"runtime":"saved"});
+    fs::write(path.join("task.json"), old.to_string()).unwrap();
     req["user"] = turn("impl");
-    let worker = f.ok(&["make"], req);
+    req["create"]["delivery"] = json!({"seq":7,"stream_created":81});
+    let worker = f.ok(&["make"], req.clone());
+    let file = &worker["file"];
+    assert_eq!(file["review"], false);
+    assert_eq!(file["base"], "origin/main");
+    assert_eq!(file["main"], f.base);
+    assert_eq!(file["start"], f.head);
+    assert_eq!(file["seq"], 7);
+    assert_eq!(file["notes_stream"], 81);
+    assert_eq!(file["created_stream"], 81);
+    assert_eq!(file["sessions"], old["sessions"]);
+    for name in [
+        "head",
+        "stamp",
+        "earlier_fetched",
+        "conflicts",
+        "local_branch",
+    ] {
+        assert!(file.get(name).is_none(), "{file}");
+    }
+    assert_eq!(
+        f.git
+            .run(&src, ["rev-parse", "--symbolic-full-name", "@{u}"])
+            .unwrap()
+            .trim(),
+        "refs/remotes/origin/topic"
+    );
+    req["create"]["delivery"]["seq"] = 8.into();
+    assert_eq!(f.ok(&["make"], req)["file"]["seq"], 7);
     assert_eq!(dir(&worker), path);
     assert_eq!(worker["file"]["branch"], "topic");
     assert_eq!(f.head(&path), f.head);
@@ -319,6 +363,89 @@ fn only_the_implementors_host_pins_reviews_to_the_working_head() {
     f.err(&["make"], review, "not-at-head");
     assert_eq!(f.head(&path), f.head);
     f.ok(&["remove", KEY], Value::Null);
+}
+
+#[test]
+fn conversion_respects_a_live_branch_and_salvages_a_leftover() {
+    let f = Fixture::new();
+    let mut req = make();
+    req["create"]["branch"] = "topic".into();
+    let first = dir(&f.ok(&["make"], req.clone()));
+    let review = json!({"task":{"repo":"demo","issue":13},"at":f.base,"user":turn("review")});
+    let second = dir(&f.ok(&["make"], review));
+    f.free("host-a=demo=13", turn("review"));
+    let src = second.join("src");
+    let leftover = commit(&f.git, &src, "draft", "private", "leftover");
+    f.git.run(&src, ["branch", "topic@13", &leftover]).unwrap();
+    f.git.run(&src, ["checkout", "--detach", &f.base]).unwrap();
+    req["task"]["issue"] = 13.into();
+    req["user"]["seat"]["issue"] = 13.into();
+    let worker = f.ok(&["make"], req);
+    assert_eq!(worker["file"]["local_branch"], "topic@13");
+    assert_eq!(worker["file"]["branch"], "topic");
+    assert_eq!(worker["file"]["seq"], 3);
+    assert_eq!(f.head(&first), f.head);
+    assert_eq!(f.head(&second), f.head);
+    assert_eq!(
+        f.git
+            .run(&src, ["rev-parse", "--symbolic-full-name", "@{u}"])
+            .unwrap()
+            .trim(),
+        "refs/remotes/origin/topic"
+    );
+    let bundle = fs::read_dir(f.root.join("work/salvage"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "bundle"))
+        .unwrap();
+    let heads = f
+        .git
+        .run(&src, ["bundle", "list-heads", bundle.to_str().unwrap()])
+        .unwrap();
+    assert!(heads.contains(&leftover));
+}
+
+#[test]
+fn worker_make_recovers_only_an_interrupted_create() {
+    let f = Fixture::new();
+    let dir = f.root.join("work/.tasks/demo#12/demo#12");
+    for sub in ["tmp", "build"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    let foreign = dir.join("handoff.md");
+    fs::write(&foreign, "keep").unwrap();
+    f.err(&["make"], make(), "bad-request");
+    assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep");
+    fs::remove_file(foreign).unwrap();
+    assert_eq!(f.ok(&["make"], make())["reused"], false);
+    f.free(KEY, turn("impl"));
+    let record = dir.join("task.json");
+    fs::write(&record, "broken").unwrap();
+    assert_ne!(f.call(&["make"], make()).0, 0);
+    assert_eq!(fs::read_to_string(&record).unwrap(), "broken");
+    fs::remove_file(&record).unwrap();
+    let draft = dir.join("src/draft");
+    fs::write(&draft, "keep").unwrap();
+    assert_ne!(f.call(&["make"], make()).0, 0);
+    assert_eq!(fs::read_to_string(&draft).unwrap(), "keep");
+    fs::remove_file(draft).unwrap();
+    let retry = f.ok(&["make"], make());
+    assert_eq!(retry["reused"], false);
+    assert_eq!(retry["file"]["seq"], 3);
+    assert_eq!(f.head(&dir), f.base);
+}
+
+#[test]
+fn copy_does_not_accept_a_legacy_review_as_its_commit() {
+    let f = Fixture::new();
+    for purpose in ["test", "debug"] {
+        let mut req = json!({"purpose":purpose,"task":task(),"user":turn(purpose),
+            "create":{"kind":"review","head":f.head,"base":"main"}});
+        f.err(&["copy"], req.clone(), "bad-request");
+        req["at"] = json!(f.head);
+        f.err(&["copy"], req, "bad-request");
+    }
+    assert_eq!(f.ok(&["list"], Value::Null), json!([]));
 }
 
 #[test]
