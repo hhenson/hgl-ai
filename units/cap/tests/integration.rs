@@ -523,6 +523,120 @@ if (echo forbidden > login/sessions/other/out) 2>/dev/null; then exit 15; fi
 }
 
 #[test]
+fn codex_reads_only_the_login_linked_from_the_selected_session() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [
+        "task",
+        "test",
+        "login/sessions/mine",
+        "login/sessions/other",
+    ] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    for name in [
+        "task/source",
+        "login/auth.json",
+        "login/.credentials.json",
+        "login/service.key",
+        "login/sessions/other/auth.json",
+        "private",
+    ] {
+        fs::write(root.join(name), format!("{name}\n")).unwrap();
+    }
+    let session = root.join("login/sessions/mine");
+    symlink(
+        root.join("login/.credentials.json"),
+        session.join(".credentials.json"),
+    )
+    .unwrap();
+    let seat = root.join("seat-codex");
+    fs::write(
+        &seat,
+        r#"#!/bin/sh
+set -e
+cat task/source
+echo ok > login/sessions/mine/state
+if [ "$PROFILE" = reviewer ]; then
+    if (echo forbidden > task/source) 2>/dev/null; then exit 11; fi
+    if (echo forbidden > task/out) 2>/dev/null; then exit 12; fi
+else
+    echo ok > task/out
+fi
+if [ "$LINK" = selected ]; then
+    cat login/sessions/mine/auth.json
+    cmp login/auth.json login/sessions/mine/auth.json
+    if (echo forbidden > login/sessions/mine/auth.json) 2>/dev/null; then exit 13; fi
+else
+    if cat login/auth.json 2>/dev/null; then exit 14; fi
+    if cat login/sessions/mine/auth.json 2>/dev/null; then exit 15; fi
+fi
+for file in private login/service.key login/.credentials.json login/sessions/other/auth.json; do
+    if cat "$file" 2>/dev/null; then exit 16; fi
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = session.join("auth.json");
+    for (kind, target) in [
+        ("selected", "login/auth.json"),
+        ("substituted", "login/sessions/other/auth.json"),
+    ] {
+        symlink(root.join(target), &link).unwrap();
+        for (profile, tree) in [
+            ("implementor", &["--writable", "task"][..]),
+            ("reviewer", &[]),
+            ("reviewer", &["--writable", "test"]),
+        ] {
+            let args = [
+                &["1G", "--profile", profile],
+                tree,
+                &[
+                    "--writable",
+                    "login/sessions/mine",
+                    "--",
+                    "./seat-codex",
+                    "run",
+                    "--cwd",
+                    "task",
+                ],
+            ]
+            .concat();
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("PROFILE", profile)
+                .env("LINK", kind)
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                let expected = if kind == "selected" {
+                    "task/source\nlogin/auth.json\n"
+                } else {
+                    "task/source\n"
+                };
+                assert_eq!(out.stdout, expected.as_bytes());
+                if profile == "implementor" {
+                    fs::remove_file(root.join("task/out")).unwrap();
+                }
+            }
+            assert!(!root.join("task/out").exists());
+            assert_eq!(
+                fs::read_to_string(root.join("task/source")).unwrap(),
+                "task/source\n"
+            );
+        }
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
 fn stop_is_forwarded_and_reported_once() {
     let args = ["1G", "--", "sh", "-c", "echo ready; exec cat"];
     let mut child = cap(&args)

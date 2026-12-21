@@ -475,6 +475,17 @@ impl Launch {
         self.profile.push_str(&format!("(allow {ops} (subpath (param \"{name}\")))\n(allow file-read-metadata (path-ancestors (param \"{name}\")))\n"));
     }
 
+    /// Match only the checked login path, without resolving a replacement link.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn grant_login_file(&mut self, path: &Path) {
+        self.params
+            .push(("LOGIN_FILE".into(), path.as_os_str().into()));
+        self.profile.push_str(
+            "(allow file-read* (literal (param \"LOGIN_FILE\")))\n\
+             (allow file-read-metadata (path-ancestors (param \"LOGIN_FILE\")))\n",
+        );
+    }
+
     /// Open a directory itself and stat its entries, without reading any entry's
     /// data: a seat opens its configuration directory for the shared client-relabel
     /// lock and stats the journal beside the file (hgl-ai#843). `file-read-data` on

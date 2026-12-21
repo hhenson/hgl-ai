@@ -21,6 +21,18 @@ pub(super) struct Rules {
     scratch: tempfile::TempDir,
 }
 
+// Pin the regular file itself. A replacement link must not redirect the grant.
+pub(super) fn open_login_file(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular login file"));
+    }
+    Ok(file)
+}
+
 impl Rules {
     pub(super) fn new(opts: &LaunchOptions) -> io::Result<Self> {
         let attr = landlock_ruleset_attr {
@@ -92,6 +104,9 @@ impl Rules {
         for path in opts.read.iter().chain(&opts.host) {
             rules.grant(path, READ)?;
         }
+        if let Some(path) = &opts.credential {
+            rules.grant_fd(&open_login_file(path)?, LANDLOCK_ACCESS_FS_READ_FILE)?;
+        }
         for (index, path) in opts.writable.iter().enumerate() {
             let checkout = opts.role == Role::Fetch && index == 0;
             rules.grant_dir(path, if checkout { READ } else { ALL })?;
@@ -117,6 +132,10 @@ impl Rules {
         } else {
             access & !LANDLOCK_ACCESS_FS_READ_DIR
         };
+        self.grant_fd(&file, rights)
+    }
+
+    fn grant_fd(&self, file: &File, rights: u32) -> io::Result<()> {
         let rule = landlock_path_beneath_attr {
             allowed_access: rights.into(),
             parent_fd: file.as_raw_fd(),
