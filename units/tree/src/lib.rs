@@ -2145,6 +2145,7 @@ pub mod testing {
 }
 
 #[cfg(all(test, feature = "integration"))]
+#[path = "tests.rs"]
 mod integration;
 #[cfg(all(test, feature = "integration"))]
 mod legacy_fixture;

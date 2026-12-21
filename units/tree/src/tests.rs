@@ -5,6 +5,7 @@ use super::testing::{commit, git, remote};
 use super::*;
 
 #[cfg(target_os = "linux")]
+#[path = "tests/podman.rs"]
 mod podman;
 
 struct Env {
