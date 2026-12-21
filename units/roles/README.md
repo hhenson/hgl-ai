@@ -56,24 +56,32 @@ The bridge publishes it and the forge posts it. No task round end runs.
 The coordinator's `note.landed` or `note.closed` for a worker starts its
 last turn. The note comes alone, names the task by repository and issue
 (a landing's PR number is its own) and the coordinator as sender. A
-control seat, another task or another sender is refused. The turn runs
-no model or seat adaptor and starts no checkout. A pin worker's binding
-names its host alone.
+`to_parts` recipient must be this worker; it conflicts with a `to`. A
+control seat, another task or recipient, or another sender is refused,
+as is a handoff record that a turn would refuse. The turn runs no model
+or seat adaptor and starts no checkout. Implementors, reviewers and pin
+workers close from the task's tree, a debugger and a test writer from
+their own tree of the place. A pin worker's binding names its host and
+number alone.
 
 An owed round end, in the request or the handoff record, fails the turn
 and keeps the place: a closing note cannot erase it. Otherwise the role
-asks `hgl-ai tree remove HOST=REPO=ISSUE --json` on the bound host, never
-with `--salvage`. A removal, or a place already `gone`, gives
-`place_removed` true. A refusal such as `in-use` or `not-on-forge`, or
-an answer for another place, fails the turn with `place_removed` false.
+asks `hgl-ai tree remove HOST=REPO=ISSUE --json` on the bound host for
+the whole place, never with `--salvage`. A removal, or a place already
+`gone`, gives `place_removed` true. A refusal such as `in-use` or
+`not-on-forge`, or an answer outside `cmd.tree.remove.v2`, fails the turn
+with `place_removed` false. A turn-level end stops tree and fails the
+turn with `controller-ended`; a replay then answers `gone`.
 
-Only a removed place sends the model part's layer lines: one checked
-`note.distil` to the architect control seat per layer with a line, in
-the order core, project, role. Each keeps the record's order and
-`rests_on`, and a repeated line goes once. A project note names the
-task's repository, a role note the worker's role, and none names an
-issue. A refused turn sends none, so a retry sends each line once. The
-bridge publishes, forgets and clears (#2489).
+The turn returns the model part's layer lines as checked `note.distil`
+drafts to the architect control seat, one per layer with a line, in the
+order core, project, role. Each keeps the record's order and `rests_on`,
+and a repeated line goes once. A project note names the task's
+repository, a role note the worker's role, and none names an issue. A
+failed close returns them too, since a builder or tester may remove the
+place later and no worker turn follow (workflow 5). Only a busy turn,
+which comes again, returns none. The bridge publishes once, forgets and
+clears (#2489).
 
 ## Source
 

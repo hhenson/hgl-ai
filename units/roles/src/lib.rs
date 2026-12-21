@@ -261,7 +261,16 @@ impl hgl_ai_kit::command::Command for Roles<'_> {
                 );
             }
             if let Some(c) = &closing {
-                let result = rt.block_on(close::turn(&env, c));
+                // No model runs, but a turn-level end still applies.
+                let result = rt.block_on(async {
+                    let (tx, rx) = tokio::sync::mpsc::channel(8);
+                    let turn = close::turn(&env, c, rx);
+                    tokio::pin!(turn);
+                    tokio::select! {
+                        done = &mut turn => done,
+                        () = soft_limit::input(input, self.input_fd, tx) => turn.await,
+                    }
+                });
                 return Ok(hgl_ai_kit::command::Done::new(result, ""));
             }
             let j = j.expect("a task turn");

@@ -4,7 +4,7 @@
 //! context layer to the architect seat and has tree remove the task's place.
 use crate::{
     Env,
-    job::{id, matches, turn_id},
+    job::{check_handoff, id, matches, turn_id},
     redact::single_line,
 };
 use anyhow::{Result, ensure};
@@ -50,16 +50,26 @@ impl Closing {
         let worker = seat["role"].as_str().unwrap_or_default();
         let repo = seat["repo"].as_str().unwrap_or_default();
         let issue = seat["issue"].as_u64().unwrap_or_default();
+        let host = v["binding"]["host"].as_str().unwrap_or_default();
+        // A debugger and a test writer work in their own tree of the place
+        // (#2408); every other worker in the task's tree.
+        let suffix = match (role, worker) {
+            ("implementor", "impl") | ("pin-updater", "pin") => Some(None),
+            ("reviewer", w) if matches(w, r"^review(-[a-z][a-z0-9-]{0,30})?$") => Some(None),
+            ("debugger", "debug") => Some(Some("debug")),
+            ("test-writer", "test") => Some(Some("test")),
+            _ => None,
+        };
+        let tree = |s: &str| json!(format!("{host}={repo}={issue}={s}"));
         // A control seat's closing turn runs its model; that is not this turn.
         ensure!(
             seat["kind"] == "worker"
                 && seat.get("name").is_none()
-                && ((role == "implementor" && worker == "impl")
-                    || (role == "reviewer"
-                        && matches(worker, r"^review(-[a-z][a-z0-9-]{0,30})?$"))
-                    || (role == "pin-updater" && worker == "pin"))
+                && suffix.is_some_and(|s| match s {
+                    None => target.get("tree").is_none(),
+                    Some(s) => target.get("tree") == Some(&tree(s)),
+                })
                 && target["kind"] == "tree"
-                && target.get("tree").is_none()
                 && target["repo"] == seat["repo"]
                 && target["issue"] == seat["issue"]
                 && matches(repo, r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$")
@@ -68,10 +78,12 @@ impl Closing {
         );
         let b = &v["binding"];
         let fits = if role == "pin-updater" {
-            // A pin worker's binding names a host alone (review 11006, 6).
-            ["account", "model", "session", "runtime", "family", "level"]
-                .iter()
-                .all(|k| b.get(*k).is_none())
+            // A pin worker's binding names a host alone (review 11006, 6):
+            // no login, model or option of a run.
+            b.as_object().is_some_and(|o| {
+                o.keys()
+                    .all(|k| matches!(k.as_str(), "host" | "number" | "index"))
+            })
         } else {
             text(&b["account"], r"^[a-z0-9][a-z0-9_-]{0,31}$")
                 && text(&b["family"], r"^[a-z][a-z0-9-]{0,22}$")
@@ -108,6 +120,11 @@ impl Closing {
                 && env["id"].as_str().is_some_and(id)
                 && env["v"] == 1
                 && env["sender"] == "coordinator"
+                // The recipient, where the envelope names one by its parts,
+                // is this worker. A legacy `to` alone names its seat.
+                && env
+                    .get("to_parts")
+                    .is_none_or(|t| t == seat && env.get("to").is_none())
                 && about["repo"] == repo
                 && about["issue"] == issue
                 && about
@@ -124,17 +141,8 @@ impl Closing {
         let handoff = v.get("handoff").filter(|h| !h.is_null()).cloned();
         let mut unpaid = v.get("owed").is_some_and(|o| !o.is_null());
         if let Some(h) = &handoff {
-            let role_part = &h["record"]["role"];
-            ensure!(
-                h["revision"].is_u64()
-                    && role_part["turn"].as_str().is_some_and(turn_id)
-                    && role_part.get("owed").is_none_or(Value::is_boolean)
-                    && h["record"]
-                        .get("model")
-                        .is_none_or(|m| m["turn"].as_str().is_some_and(turn_id)),
-                "bad handoff record"
-            );
-            unpaid |= role_part["owed"] == true;
+            check_handoff(h)?;
+            unpaid |= h["record"]["role"]["owed"] == true;
             lines(h)?;
         }
         Ok(Self {
@@ -142,7 +150,7 @@ impl Closing {
             role: role.into(),
             repo: repo.into(),
             issue,
-            host: b["host"].as_str().unwrap().into(),
+            host: host.into(),
             handoff,
             unpaid,
         })
@@ -182,14 +190,31 @@ impl Closing {
             .collect()
     }
 
-    fn failed(&self, why: &str) -> Value {
+    /// A failed closing turn keeps the place and still returns the checked
+    /// drafts: a later worker turn may never come (workflow 5). The bridge
+    /// publishes each once.
+    fn failed(&self, why: &str, ending: Option<Value>) -> Value {
         let why = single_line(why, 512);
+        let ending = ending.unwrap_or_else(|| json!({"kind":"crashed","why":why}));
         json!({
             "outcome":"failed",
             "place_removed":false,
-            "messages":[],
-            "failure":{"turn_id":self.turn_id,"task":{"repo":self.repo,"issue":self.issue},"why":why,"ending":{"kind":"crashed","why":why}},
+            "messages":self.distil(),
+            "failure":{"turn_id":self.turn_id,"task":{"repo":self.repo,"issue":self.issue},"why":why,"ending":ending},
         })
+    }
+
+    /// A turn-level end for this turn (cmd.roles.turn.v2 `control.in`).
+    /// No warning was given, so a warning-scoped answer applies to nothing.
+    fn ended(&self, answer: &Value) -> Option<String> {
+        let reason = answer["reason"]
+            .as_str()
+            .filter(|r| (1..=512).contains(&r.chars().count()))?;
+        (answer["turn"] == self.turn_id.as_str()
+            && answer.get("v").is_none_or(|v| v == 1)
+            && answer.get("warning").is_none()
+            && answer["decision"]["action"] == "end")
+            .then(|| single_line(reason, 512))
     }
 }
 
@@ -220,63 +245,102 @@ fn lines(h: &Value) -> Result<Vec<(String, String, String)>> {
         .collect()
 }
 
-/// The place's removal as tree answers it: removed, or why it stays.
-pub(crate) fn removal(key: &str, ok: bool, v: &Value) -> std::result::Result<(), String> {
-    if ok {
-        let ours = v["key"] == key
-            && v.get("trees").is_none_or(|t| {
-                t.as_array().is_some_and(|a| {
-                    a.iter().all(|t| {
-                        t.as_str()
-                            .and_then(|t| t.strip_prefix(key))
-                            .is_some_and(|s| matches!(s, "=test" | "=debug" | "=gate"))
-                    })
-                })
-            });
-        return if ours {
-            Ok(())
-        } else {
-            Err("tree removed a place other than the task's".into())
-        };
-    }
-    // A removal already done is safe to replay: the place is gone.
-    if v["code"] == "gone" {
-        return Ok(());
-    }
-    let code = v["code"].as_str().unwrap_or("failed");
-    let error = v["error"].as_str().unwrap_or("no reason");
-    Err(format!(
-        "tree remove {}: {}",
-        single_line(code, 40),
-        single_line(error, 400)
-    ))
+fn optional(v: &Value, key: &str, ok: impl Fn(&Value) -> bool) -> bool {
+    v.get(key).is_none_or(ok)
 }
 
-pub async fn turn(env: &Env, c: &Closing) -> Value {
+/// The place's removal as tree answers it (cmd.tree.remove.v2): removed,
+/// or why it stays. An answer outside the contract removes nothing.
+pub(crate) fn removal(key: &str, exit: Option<i32>, v: &Value) -> std::result::Result<(), String> {
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    let text_or_null = |v: &Value| v.is_null() || v.is_string();
+    match exit {
+        Some(0) => {
+            let ours = v["key"] == key
+                && text(&v["dir"])
+                && v["freed_bytes"].is_u64()
+                && v["deregistered"].is_boolean()
+                && optional(v, "branch", text_or_null)
+                && optional(v, "local_branch", text_or_null)
+                // No `--salvage`, so no path (#2609).
+                && optional(v, "salvage", Value::is_null)
+                && optional(v, "marked", |m| m == true)
+                && optional(v, "trees", |t| {
+                    t.as_array().is_some_and(|a| {
+                        a.iter().all(|t| {
+                            t.as_str()
+                                .and_then(|t| t.strip_prefix(key))
+                                .is_some_and(|s| matches!(s, "=test" | "=debug" | "=gate"))
+                        })
+                    })
+                });
+            if ours {
+                Ok(())
+            } else {
+                Err("tree remove: not a removal of the task's place".into())
+            }
+        }
+        Some(1 | 3 | 10) if text(&v["error"]) && optional(v, "code", text) => {
+            // A removal already done is safe to replay: the place is gone.
+            if v["code"] == "gone" {
+                return Ok(());
+            }
+            Err(format!(
+                "tree remove {}: {}",
+                single_line(v["code"].as_str().unwrap_or("failed"), 40),
+                single_line(v["error"].as_str().unwrap(), 400)
+            ))
+        }
+        _ => Err(format!(
+            "tree remove: an answer outside its contract (exit {})",
+            exit.map_or("none".into(), |c| c.to_string())
+        )),
+    }
+}
+
+pub async fn turn(env: &Env, c: &Closing, mut replies: crate::soft_limit::Replies) -> Value {
     // A closing note cannot erase an unpaid round end: the bridge runs the
     // owed round end alone first, and then this note again.
     if c.unpaid {
-        return c.failed("an owed round end must be paid before the place is removed");
+        return c.failed(
+            "an owed round end must be paid before the place is removed",
+            None,
+        );
     }
     let key = c.key();
-    // Fence this account's own turns on the task, as a turn does.
+    // Fence this account's own turns on the task, as a turn does. A
+    // deferred turn comes again, with the same drafts.
     let _claim = match crate::turn::claim_lock(env, &key) {
         Ok(lock) => lock,
         Err(e) if e.to_string() == "in-use" => {
             return json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
         }
-        Err(e) => return c.failed(&e.to_string()),
+        Err(e) => return c.failed(&e.to_string(), None),
     };
     // Never `--salvage`: work not on the forge keeps the place (#2609).
-    let answer = crate::launch::remove(env, &key).await;
+    // The place is the task's whole place, by its unsuffixed key.
+    let remove = crate::launch::remove(env, &key);
+    tokio::pin!(remove);
+    let answer = loop {
+        tokio::select! {
+            biased;
+            answer = &mut remove => break answer,
+            Some(line) = replies.recv() => {
+                // An applied end drops the command, which kills tree. Its
+                // removal is whole or none; a replay answers `gone`.
+                if let Some(reason) = c.ended(&line) {
+                    let ending = json!({"kind":"controller-ended","reason":reason});
+                    return c.failed(&format!("controller ended: {reason}"), Some(ending));
+                }
+            }
+        }
+    };
     match answer
         .map_err(|e| e.to_string())
-        .and_then(|(ok, v)| removal(&key, ok, &v))
+        .and_then(|(exit, v)| removal(&key, exit, &v))
     {
         Ok(()) => json!({"outcome":"clean","place_removed":true,"messages":c.distil()}),
-        // A refused removal keeps the place and sends nothing, so a retry
-        // after the refusal clears sends each layer line once.
-        Err(why) => c.failed(&why),
+        Err(why) => c.failed(&why, None),
     }
 }
 
@@ -447,17 +511,174 @@ mod tests {
     fn only_the_tasks_own_place_or_one_gone_is_removed() {
         let key = "host-a=demo=12";
         let ok = json!({"key":key,"dir":"d","freed_bytes":0,"deregistered":true,"trees":["host-a=demo=12=test"],"marked":true});
-        assert!(removal(key, true, &ok).is_ok());
+        assert!(removal(key, Some(0), &ok).is_ok());
         let mut other = ok.clone();
         other["key"] = json!("host-a=demo=13");
-        assert!(removal(key, true, &other).is_err());
+        assert!(removal(key, Some(0), &other).is_err());
         let mut foreign = ok.clone();
         foreign["trees"] = json!(["host-a=demo=123=test"]);
-        assert!(removal(key, true, &foreign).is_err());
-        assert!(removal(key, false, &json!({"code":"gone","error":"x"})).is_ok());
+        assert!(removal(key, Some(0), &foreign).is_err());
+        assert!(removal(key, Some(1), &json!({"code":"gone","error":"x"})).is_ok());
         for code in ["in-use", "not-on-forge"] {
-            let why = removal(key, false, &json!({"code":code,"error":"held"})).unwrap_err();
+            let why = removal(key, Some(1), &json!({"code":code,"error":"held"})).unwrap_err();
             assert_eq!(why, format!("tree remove {code}: held"));
         }
+    }
+
+    #[test]
+    fn an_answer_outside_the_tree_contract_removes_nothing() {
+        let key = "host-a=demo=12";
+        let ok = json!({"key":key,"dir":"d","freed_bytes":0,"deregistered":true});
+        assert!(removal(key, Some(0), &ok).is_ok());
+        let mut bad = vec![json!({"key":key})];
+        for (field, value) in [
+            ("marked", json!(false)),
+            ("salvage", json!("salvage/demo-12.patch")),
+            ("freed_bytes", json!(-1)),
+            ("dir", json!("")),
+            ("deregistered", json!("yes")),
+            ("branch", json!(1)),
+        ] {
+            let mut v = ok.clone();
+            v[field] = value;
+            bad.push(v);
+        }
+        for v in &bad {
+            assert!(removal(key, Some(0), v).is_err(), "{v}");
+        }
+        // A gone without its required error, a usage exit or a signal.
+        assert!(removal(key, Some(1), &json!({"code":"gone"})).is_err());
+        assert!(removal(key, Some(1), &json!({"code":"","error":"x"})).is_err());
+        assert!(removal(key, Some(2), &json!({"code":"gone","error":"x"})).is_err());
+        assert!(removal(key, None, &json!({"code":"gone","error":"x"})).is_err());
+        assert!(removal(key, Some(1), &ok).is_err());
+    }
+
+    #[test]
+    fn the_recipient_by_its_parts_is_this_worker() {
+        let to = |parts: Value| {
+            let mut v = landed();
+            let env = &mut v["notes"][0]["note"]["env"];
+            env.as_object_mut().unwrap().remove("to");
+            env["to_parts"] = parts;
+            Closing::parse(&v)
+        };
+        let me = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        assert!(to(me.clone()).is_ok());
+        for other in [
+            json!({"kind":"worker","role":"review","repo":"demo","issue":12}),
+            json!({"kind":"worker","role":"impl","repo":"demo","issue":13}),
+            json!({"kind":"worker","role":"impl","repo":"other","issue":12}),
+            json!({"kind":"topic","name":"architect","repo":"demo","issue":12}),
+        ] {
+            assert!(to(other.clone()).is_err(), "{other}");
+        }
+        // Both forms at once conflict.
+        let mut v = landed();
+        v["notes"][0]["note"]["env"]["to_parts"] = me;
+        assert!(Closing::parse(&v).is_err());
+    }
+
+    #[test]
+    fn a_debugger_and_a_test_writer_close_from_their_own_tree() {
+        for (role, worker, suffix) in [
+            ("debugger", "debug", "debug"),
+            ("test-writer", "test", "test"),
+        ] {
+            let mut v = landed();
+            v["role"] = json!(role);
+            v["seat"]["role"] = json!(worker);
+            assert!(Closing::parse(&v).is_err(), "{role} without its tree");
+            v["target"]["tree"] = json!(format!("host-b=demo=12={suffix}"));
+            let c = Closing::parse(&v).unwrap();
+            // The whole place goes, by its unsuffixed key.
+            assert_eq!(c.key(), "host-b=demo=12");
+            v["handoff"]["record"]["model"]["layer"] = json!([layer("role", "r")]);
+            assert_eq!(
+                Closing::parse(&v).unwrap().distil()[0]["body"]["role"],
+                role
+            );
+            let other = if suffix == "test" { "debug" } else { "test" };
+            for tree in [
+                format!("host-b=demo=12={other}"),
+                format!("host-a=demo=12={suffix}"),
+                format!("host-b=demo=13={suffix}"),
+            ] {
+                v["target"]["tree"] = json!(tree);
+                assert!(Closing::parse(&v).is_err(), "{role} {tree}");
+            }
+        }
+        let mut v = landed();
+        v["target"]["tree"] = json!("host-b=demo=12=debug");
+        assert!(Closing::parse(&v).is_err(), "implementor in a debug tree");
+    }
+
+    #[test]
+    fn the_handoff_is_checked_as_a_turn_checks_it() {
+        for (path, value) in [
+            ("head", None),
+            ("head", Some(json!("main"))),
+            ("commits", Some(json!(["x"]))),
+            ("asked", Some(json!(["bad id"]))),
+            ("owed", Some(json!("yes"))),
+        ] {
+            let mut v = landed();
+            let role = v["handoff"]["record"]["role"].as_object_mut().unwrap();
+            match value {
+                None => {
+                    role.remove(path);
+                }
+                Some(value) => {
+                    role.insert(path.into(), value);
+                }
+            }
+            assert!(Closing::parse(&v).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_pin_binding_has_no_login_or_run_option() {
+        let mut pin = landed();
+        pin["seat"]["role"] = json!("pin");
+        pin["role"] = json!("pin-updater");
+        pin["binding"] = json!({"number":1,"host":"host-b","index":0});
+        assert!(Closing::parse(&pin).is_ok());
+        for (k, v) in [
+            ("profile", json!("login-b")),
+            ("effort", json!("high")),
+            ("account", json!("claude-b")),
+            ("session", json!("s")),
+        ] {
+            let mut bad = pin.clone();
+            bad["binding"][k] = v;
+            assert!(Closing::parse(&bad).is_err(), "{k}");
+        }
+    }
+
+    #[test]
+    fn only_an_unscoped_end_for_this_turn_applies() {
+        let c = Closing::parse(&landed()).unwrap();
+        let end = json!({"v":1,"turn":c.turn_id,"decision":{"action":"end"},"reason":"stop"});
+        assert_eq!(c.ended(&end).as_deref(), Some("stop"));
+        for (k, v) in [
+            ("turn", json!("20261219T110000Z-other")),
+            ("warning", json!("soft-limit-abc")),
+            ("v", json!(2)),
+            ("reason", json!("")),
+            ("decision", json!({"action":"go-on","after_secs":5})),
+        ] {
+            let mut other = end.clone();
+            other[k] = v;
+            assert!(c.ended(&other).is_none(), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_failed_close_keeps_the_place_and_its_drafts() {
+        let c = Closing::parse(&landed()).unwrap();
+        let r = c.failed("tree remove in-use: held", None);
+        assert_eq!(r["place_removed"], false);
+        assert_eq!(r["messages"], json!(c.distil()));
+        assert_eq!(r["failure"]["ending"]["kind"], "crashed");
     }
 }

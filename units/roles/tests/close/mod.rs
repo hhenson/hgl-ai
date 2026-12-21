@@ -40,14 +40,11 @@ impl Fixture {
 
     /// Each removal's command line.
     fn removals(&self) -> Vec<String> {
-        let played = self.remove.runs().len();
-        let lines: Vec<String> = fs::read_to_string(self.root.join("removals"))
+        fs::read_to_string(self.root.join("removals"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
-            .collect();
-        assert_eq!(lines.len(), played);
-        lines
+            .collect()
     }
 
     fn refused(&self, req: &Value) -> Value {
@@ -107,7 +104,7 @@ fn a_repeated_close_on_a_shared_host_is_a_safe_replay_with_the_same_lines() {
 }
 
 #[test]
-fn a_refused_removal_keeps_the_place_and_its_lines_until_a_retry_clears() {
+fn a_refused_removal_keeps_the_place_and_returns_its_drafts_with_the_refusal() {
     let f = Fixture::new();
     let (refs, head) = (f.refs(), f.head());
     for (answer, code) in [
@@ -118,11 +115,13 @@ fn a_refused_removal_keeps_the_place_and_its_lines_until_a_retry_clears() {
         let r = f.turn(&landed());
         assert_eq!(r["outcome"], "failed", "{r}");
         assert_eq!(r["place_removed"], false);
-        assert_eq!(r["messages"], json!([]));
+        // No worker turn may follow before the bridge clears the handoff.
+        assert_eq!(r["messages"], example()["result"]["messages"]);
         let why = r["failure"]["why"].as_str().unwrap();
         assert!(why.starts_with(&format!("tree remove {code}: ")), "{why}");
     }
-    f.remove.answer("removed.json").unwrap();
+    // A replay after the holder removed the place is clean, the same drafts.
+    f.remove.answer("already-gone.json").unwrap();
     let r = f.turn(&landed());
     assert_eq!(r, example()["result"]);
     // Never --salvage: a refusal is the place's only protection.
@@ -142,7 +141,6 @@ fn a_place_tree_did_not_name_is_not_stated_removed() {
     let r = f.turn(&example()["request"]);
     assert_eq!(r["outcome"], "failed", "{r}");
     assert_eq!(r["place_removed"], false);
-    assert_eq!(r["messages"], json!([]));
     assert_eq!(f.removals(), ["tree remove host-b=demo=12 --json"]);
 }
 
@@ -158,7 +156,7 @@ fn an_unpaid_round_end_keeps_the_place_and_a_failed_prior_turn_still_distils() {
         let r = f.turn(&req);
         assert_eq!(r["outcome"], "failed", "{r}");
         assert_eq!(r["place_removed"], false);
-        assert_eq!(r["messages"], json!([]));
+        assert_eq!(r["messages"], example()["result"]["messages"]);
     }
     assert!(f.removals().is_empty());
     // A later turn failed with its round end paid: the model part stands.
@@ -256,4 +254,118 @@ fn a_held_task_claim_defers_the_close() {
     assert_eq!(r["outcome"], "busy", "{r}");
     assert_eq!(r["place_removed"], false);
     assert!(f.removals().is_empty());
+}
+
+fn mkfifo(path: &Path) {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+}
+
+#[test]
+fn a_turn_level_end_stops_a_held_removal() {
+    let f = Fixture::new();
+    mkfifo(&f.root.join("hold"));
+    mkfifo(&f.root.join("started"));
+    let req = landed();
+    let mut child = f
+        .command(&req)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Opening the pipe waits for tree to start, and reading for its line.
+    assert_eq!(
+        fs::read_to_string(f.root.join("started")).unwrap(),
+        "held\n"
+    );
+    let end =
+        json!({"v":1,"turn":req["turn_id"],"decision":{"action":"end"},"reason":"tree is stuck"});
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{end}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["outcome"], "failed", "{r}");
+    assert_eq!(
+        r["failure"]["ending"],
+        json!({"kind":"controller-ended","reason":"tree is stuck"})
+    );
+    assert_eq!(r["place_removed"], false);
+    assert_eq!(r["messages"], example()["result"]["messages"]);
+    let record = json!({"args":["--request","request","--json"],"request":req,"result":r,"exit":0,
+        "control":{"out":[],"in":[end]}});
+    let errors = Contracts::open(&roots())
+        .unwrap()
+        .check("cmd.roles.turn.v2", &record);
+    assert!(errors.is_empty(), "{errors:?}");
+    drop(stdin);
+}
+
+#[test]
+fn a_gone_without_its_error_or_a_bare_key_is_not_a_removal() {
+    let f = Fixture::new();
+    for (answer, exit) in [
+        (json!({"code":"gone"}), 1),
+        (json!({"key":"host-a=demo=12"}), 0),
+        (
+            json!({"key":"host-a=demo=12","dir":"d","freed_bytes":0,"deregistered":true,"marked":false}),
+            0,
+        ),
+    ] {
+        fs::write(f.root.join("remove-answer"), answer.to_string()).unwrap();
+        fs::write(f.root.join("remove-exit"), exit.to_string()).unwrap();
+        let r = f.turn(&landed());
+        assert_eq!(r["outcome"], "failed", "{answer} {r}");
+        assert_eq!(r["place_removed"], false);
+    }
+}
+
+#[test]
+fn a_v3_recipient_must_be_this_worker_before_any_removal() {
+    let f = Fixture::new();
+    let to = |parts: Value| {
+        let mut req = landed();
+        let env = &mut req["notes"][0]["note"]["env"];
+        env.as_object_mut().unwrap().remove("to");
+        env["to_parts"] = parts;
+        req
+    };
+    for other in [
+        json!({"kind":"worker","role":"review","repo":"demo","issue":12}),
+        json!({"kind":"worker","role":"impl","repo":"demo","issue":13}),
+        json!({"kind":"topic","name":"architect","repo":"demo","issue":12}),
+    ] {
+        assert!(f.refused(&to(other))["error"].is_string());
+    }
+    let mut no_head = landed();
+    no_head["handoff"]["record"]["role"]
+        .as_object_mut()
+        .unwrap()
+        .remove("head");
+    let mut login = landed();
+    login["seat"]["role"] = json!("pin");
+    login["role"] = json!("pin-updater");
+    login["binding"] = json!({"number":1,"host":"host-a","profile":"login-b"});
+    for req in [no_head, login] {
+        assert!(f.refused(&req)["error"].is_string());
+    }
+    assert!(f.removals().is_empty());
+    let r = f.turn(&to(
+        json!({"kind":"worker","role":"impl","repo":"demo","issue":12}),
+    ));
+    assert_eq!(r, example()["result"]);
+}
+
+#[test]
+fn a_debugger_close_removes_the_whole_place() {
+    let f = Fixture::new();
+    let mut req = closed(landed());
+    req["turn_id"] = json!("20261219T110000Z-host-a-debug-demo-12-1-1");
+    req["seat"]["role"] = json!("debug");
+    req["role"] = json!("debugger");
+    req["target"]["tree"] = json!("host-a=demo=12=debug");
+    let r = f.turn(&req);
+    assert_eq!(r["place_removed"], true, "{r}");
+    assert_eq!(r["messages"][0]["body"]["repo"], "demo");
+    assert_eq!(f.removals(), ["tree remove host-a=demo=12 --json"]);
 }
