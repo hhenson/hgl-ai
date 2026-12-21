@@ -1,0 +1,23 @@
+{
+  "review": {
+    "rule": [
+      {
+        "id": "all",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "first",
+                "proof": [
+                  "trust"
+                ],
+                "main": "current"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

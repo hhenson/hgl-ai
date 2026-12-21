@@ -1,0 +1,165 @@
+{
+  "review": {
+    "reviewers": {
+      "neon": {
+        "model": [
+          "gemini-*-neon*"
+        ]
+      },
+      "sol": {
+        "model": [
+          "gpt-*-sol"
+        ]
+      },
+      "astra-high": {
+        "model": [
+          "gpt-*-astra"
+        ],
+        "effort": [
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    "rule": [
+      {
+        "id": "gpt-only-complex",
+        "when": {
+          "authors_within": [
+            "gpt"
+          ],
+          "class": [
+            "complex",
+            "unknown"
+          ]
+        },
+        "path": [
+          {
+            "id": "neon",
+            "stage": [
+              {
+                "id": "first",
+                "reviewer": "neon",
+                "proof": [
+                  "sender",
+                  "key",
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "current",
+                "after_findings": true
+              }
+            ]
+          },
+          {
+            "id": "sol-then-astra",
+            "stage": [
+              {
+                "id": "first",
+                "reviewer": "sol",
+                "proof": [
+                  "sender",
+                  "key",
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "current",
+                "after_findings": true
+              },
+              {
+                "id": "final",
+                "reviewer": "astra-high",
+                "proof": [
+                  "sender",
+                  "key",
+                  "bridge"
+                ],
+                "after": [
+                  "first"
+                ],
+                "seat_not_in": [
+                  "contributors",
+                  "stage:first"
+                ],
+                "main": "current",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "gpt-only",
+        "when": {
+          "authors_within": [
+            "gpt"
+          ]
+        },
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "first",
+                "reviewer": {
+                  "model": [
+                    "gemini-*-neon*",
+                    "gpt-*-sol"
+                  ]
+                },
+                "proof": [
+                  "sender",
+                  "key",
+                  "bridge"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "current",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "other-family",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": [
+                  "sender",
+                  "key",
+                  "bridge",
+                  "stamp"
+                ],
+                "family_not_in": [
+                  "authors",
+                  "signers"
+                ],
+                "seat_not_in": [
+                  "contributors"
+                ],
+                "main": "any",
+                "carry": [
+                  "merge",
+                  "same-patch",
+                  "generated",
+                  "delta"
+                ],
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

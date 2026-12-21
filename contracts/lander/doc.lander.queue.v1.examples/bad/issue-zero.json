@@ -1,0 +1,14 @@
+{
+  "repo": "demo",
+  "asks": [
+    {
+      "repo": "demo",
+      "issue": 0,
+      "pr": 34,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+      "asked_at": "20261219T101300Z",
+      "revision": 1,
+      "request": "land-demo-34-1"
+    }
+  ]
+}
