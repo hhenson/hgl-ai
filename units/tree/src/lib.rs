@@ -2145,11 +2145,27 @@ pub mod testing {
 }
 
 #[cfg(all(test, feature = "integration"))]
+mod integration;
+#[cfg(all(test, feature = "integration"))]
 mod legacy_fixture;
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, feature = "integration"))]
 use legacy_fixture::Naming;
 
 #[cfg(test)]
 mod scripted;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_lock_probe_uses_age_fallback() {
+        use std::time::Duration;
+        let failed = || Err(std::io::Error::other("spawn failed"));
+        assert!(held_open_or_age(failed(), None));
+        assert!(held_open_or_age(failed(), Some(Duration::from_secs(3599))));
+        assert!(!held_open_or_age(failed(), Some(Duration::from_secs(3600))));
+        assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
+        assert!(!held_open_or_age(Ok(false), None));
+    }
+}

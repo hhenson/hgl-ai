@@ -4,13 +4,14 @@
 repo = "hgl-ai"
 unit = "tree"
 
-# The library's tests. The release build has the integration feature, so they include
-# its cases with real Git and, on Linux, rootless podman.
+# The release build has the integration feature. The library's cases with real Git or
+# processes are in its modules `integration`: these filters run each case in one step.
+
+# No real time, no process, no hub.
 [[step]]
 name = "unit"
-run = "tests/hgl_ai_tree"
+run = "tests/hgl_ai_tree --skip integration::"
 parser = "cargo"
-needs = ["tool:git"]
 time = "10m"
 
 [[step]]
@@ -20,10 +21,26 @@ parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
 
+[[step]]
+name = "integration-library"
+run = "tests/hgl_ai_tree integration:: --skip integration::podman::"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"
+
 # The built program, bin/tree, with local Git repositories.
 [[step]]
 name = "integration"
 run = "tests/integration"
 parser = "cargo"
 needs = ["tool:git", "step:contracts"]
+time = "20m"
+
+# Storage owned by subordinate UIDs, which only Linux has.
+[[step]]
+name = "integration-podman"
+run = "tests/hgl_ai_tree integration::podman::"
+platforms = ["linux"]
+parser = "cargo"
+needs = ["tool:git", "tool:podman", "step:contracts"]
 time = "20m"

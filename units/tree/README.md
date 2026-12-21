@@ -48,4 +48,6 @@ feature exercises the binary with isolated local Git repositories.
 `tests.toml` runs `tests/hgl_ai_tree`, `tests/contracts` and `tests/integration`
 from an extracted pack, with `bin/tree` beside `tests/`. The test programs embed
 the contracts (`build.rs`), `unit.toml` and the Git wrapper, so they need no
-checkout or compiler. They need Git, and on Linux rootless podman.
+checkout or compiler. Library cases that start a process belong in a module named
+`integration`, and those that need podman in `integration::podman`: the steps
+select them by these names.

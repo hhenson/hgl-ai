@@ -69,32 +69,37 @@ fn command_examples() {
 }
 
 #[test]
-fn release_tests_run_the_contracts_before_the_program() {
+fn release_tests_run_each_tier_with_its_tools() {
     let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
-    let steps = recipe["step"].as_array().unwrap();
     // Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
-    let runs: Vec<_> = steps
-        .iter()
-        .map(|step| {
-            (
-                step["name"].as_str().unwrap(),
-                step["run"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        runs,
-        [
-            ("unit", "tests/hgl_ai_tree"),
-            ("contracts", "tests/contracts"),
-            ("integration", "tests/integration"),
-        ]
-    );
-    for (step, needs) in [
-        (0, &["tool:git"][..]),
-        (1, &["step:unit"]),
-        (2, &["tool:git", "step:contracts"]),
-    ] {
-        assert_eq!(steps[step]["needs"], serde_json::json!(needs));
+    // The three filters of the library select every case once.
+    let expected = [
+        ("unit", "tests/hgl_ai_tree --skip integration::", &[][..]),
+        ("contracts", "tests/contracts", &["step:unit"]),
+        (
+            "integration-library",
+            "tests/hgl_ai_tree integration:: --skip integration::podman::",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "integration",
+            "tests/integration",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "integration-podman",
+            "tests/hgl_ai_tree integration::podman::",
+            &["tool:git", "tool:podman", "step:contracts"],
+        ),
+    ];
+    let steps = recipe["step"].as_array().unwrap();
+    assert_eq!(steps.len(), expected.len());
+    for (step, (name, run, needs)) in steps.iter().zip(expected) {
+        assert_eq!(step["name"], name);
+        assert_eq!(step["run"], run, "{name}");
+        let found = step["needs"].as_array().cloned().unwrap_or_default();
+        assert_eq!(found, needs, "{name}");
+        let linux = (name == "integration-podman").then(|| serde_json::json!(["linux"]));
+        assert_eq!(step.get("platforms"), linux.as_ref(), "{name}");
     }
 }
