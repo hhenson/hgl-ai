@@ -1,0 +1,211 @@
+//! Writer evidence must survive restarts, handoffs and reordered delivery.
+use super::*;
+
+fn pin_handoff(case: &str, stationary: bool) -> Vec<Message> {
+    let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
+    start.env.seat = None;
+    start.env.role = None;
+    let mut end = writer(8);
+    for m in [&mut start, &mut end] {
+        m.body["id"] = json!("20261219T083000Z-pin");
+        m.body["seat"]["role"] = json!("pin");
+        m.body["role"] = json!("pin-updater");
+        m.body["family"] = Value::Null;
+        for field in ["model", "account", "runtime"] {
+            m.body.as_object_mut().unwrap().remove(field);
+        }
+        if stationary {
+            m.body["start_head"] = json!(HEAD);
+        }
+    }
+    let mut implementation = writer(10);
+    implementation.body["family"] = json!("gpt");
+    if !stationary {
+        end.body["end_head"] = json!(NEXT);
+        implementation.body["start_head"] = json!(NEXT);
+        implementation.body["from_turn"] = json!(end.env.id);
+    }
+    let mut done = event("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 9);
+    for field in ["id", "family", "seat", "end_head"] {
+        done.body[field] = end.body[field].clone();
+    }
+    done.body["from_turn"] = json!(end.env.id);
+    match case {
+        "start-account" => start.body["account"] = json!("claude-a"),
+        "end-account" => end.body["account"] = json!("claude-a"),
+        "envelope" => {
+            end.env.model = Some("model-a".into());
+            end.env.account = Some("claude-a".into());
+        }
+        "model-family" => {
+            for m in [&mut start, &mut end] {
+                m.body["model"] = json!("model-a");
+                m.body["family"] = json!("gpt");
+            }
+        }
+        "role" => {
+            for m in [&mut start, &mut end] {
+                m.body["role"] = json!("implementor");
+            }
+        }
+        "recovered" | "done-account" => {
+            end.body["forge_has"] = json!(false);
+            if case == "done-account" {
+                done.body["account"] = json!("claude-a");
+            }
+        }
+        "direct" => (),
+        _ => unreachable!(),
+    }
+    let mut turns = vec![start, end];
+    if matches!(case, "recovered" | "done-account") {
+        turns.push(done);
+    }
+    turns.push(implementation);
+    turns
+}
+
+#[tokio::test]
+async fn a_pin_handoff_requires_a_host_only_pin_updater() {
+    for case in [
+        "direct",
+        "recovered",
+        "start-account",
+        "end-account",
+        "done-account",
+        "envelope",
+        "model-family",
+        "role",
+    ] {
+        for stationary in [false, true] {
+            for reverse in [false, true] {
+                let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+                let answering = p.answer_requests(&unit).await;
+                let mut turns = pin_handoff(case, stationary);
+                if reverse {
+                    turns.reverse();
+                }
+                for m in &turns {
+                    play(&ctx, m).await;
+                }
+                play(&ctx, &ready(11, HEAD, Some(40))).await;
+                play(&ctx, &changed(12)).await;
+                let valid = matches!(case, "direct" | "recovered");
+                let choice = one(&ctx).await.choice;
+                assert_eq!(
+                    choice.is_ok(),
+                    valid,
+                    "{case} {stationary} {reverse}: {choice:?}"
+                );
+                if let Ok(c) = choice {
+                    assert_eq!(c.writers, ["gpt".into()].into());
+                }
+                assert_eq!(asks(&p).len(), usize::from(valid), "{case}");
+                assert!(answering.findings().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_zero_head_even_outside_the_selected_link_survives_recovery_as_a_conflict() {
+    for (index, field) in [
+        (0, "end_head"),
+        (2, "start_head"),
+        (2, "carried"),
+        (3, "carried"),
+    ] {
+        let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let turns = pin_handoff("recovered", false);
+        let mut bad = turns[index].clone();
+        bad.body[field] = json!("0".repeat(40));
+        for (i, turn) in turns.iter().enumerate().rev() {
+            play(&ctx, if index == i { &bad } else { turn }).await;
+        }
+        play(&ctx, &ready(11, HEAD, Some(40))).await;
+        assert!(asks(&p).is_empty(), "{index} {field}");
+        play(&ctx, &turns[index]).await;
+        play(&ctx, &changed(12)).await;
+        assert!(
+            one(&ctx).await.choice.unwrap_err().contains("conflict"),
+            "{index} {field}"
+        );
+        assert!(asks(&p).is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_starts() {
+    for archive in [false, true] {
+        let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut first = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
+        first.body["model"] = json!("model-a");
+        first.body["family"] = json!("gpt");
+        first.body["carried"] = first.body["start_head"].clone();
+        first.body["wrote"] = json!(["previous"]);
+        first.env.id = first.body["id"].as_str().unwrap().to_owned();
+        let mut end = writer(8);
+        end.body["family"] = json!("gpt");
+        let mut next = first.clone();
+        next.env.id = "20261219T080000Z-other".into();
+        next.body["id"] = json!(next.env.id);
+        next.body["start_head"] = json!(HEAD);
+        next.body.as_object_mut().unwrap().remove("carried");
+        next.body.as_object_mut().unwrap().remove("wrote");
+        let mut last = end.clone();
+        last.env.id = "other-end".into();
+        last.body["id"] = next.body["id"].clone();
+        last.body["start_head"] = json!(HEAD);
+        if archive {
+            first.env.id = "separate-start-event".into();
+        }
+        for turn in [&mut first, &mut end, &mut next, &mut last] {
+            inject(&p, turn);
+        }
+        for turn in [&last, &next, &end, &first] {
+            play(&ctx, turn).await;
+        }
+        let key = if archive {
+            labels(&p, &ctx, 20, "demo", 13, "ordinary").await;
+            "doc.coordinator.task.demo.12"
+        } else {
+            "doc.coordinator.pool"
+        };
+        revise(&p, "coordinator", key, |doc| {
+            let row = doc["row"].as_object_mut().unwrap();
+            row.remove("proofs");
+            row.remove("routing");
+            let writers = row.get_mut("review").unwrap()["writers"]
+                .as_object_mut()
+                .unwrap();
+            assert!(writers.remove("first_worker").is_some());
+        })
+        .await;
+        play(&ctx, &ready(21, HEAD, Some(40))).await;
+        if archive {
+            // Only the later start can be fetched by its turn ID. A partial
+            // ordering cannot prove the root. Restore the separate EVT index
+            // after rotating back to the archive and retry on rules alone.
+            assert!(asks(&p).is_empty());
+            labels(&p, &ctx, 22, "demo", 13, "ordinary").await;
+            let rows = [&first, &next]
+                .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}));
+            let doc = json!({
+                "repo":"demo","issue":12,"rows":rows,"folded":{"id":next.env.id,"place":next.place.seq}
+            });
+            p.connect("state")
+                .doc_create("doc.state.timeline.demo.12", doc)
+                .await
+                .unwrap();
+            assert!(one(&ctx).await.choice.is_ok());
+        }
+        play(&ctx, &changed(23)).await;
+        let c = one(&ctx).await.choice.unwrap();
+        assert_eq!(c.writers, ["gpt".into(), "previous".into()].into());
+        assert_eq!(asks(&p).len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}

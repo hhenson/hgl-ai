@@ -56,6 +56,18 @@ async fn setup_with_main(
     architect: bool,
     main: Option<&str>,
 ) -> (Player, UnitToml, Ctx, Message) {
+    let mut w = writer(3);
+    w.body["family"] = json!("gpt");
+    setup_candidate(day, neon, architect, main, Some(w)).await
+}
+
+async fn setup_candidate(
+    day: u8,
+    neon: bool,
+    architect: bool,
+    main: Option<&str>,
+    initial: Option<Message>,
+) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup().await;
     revise(&p,"rules","doc.rules.rules",|r|{
         r["tasks_in_hand"]=json!(0);
@@ -81,9 +93,9 @@ async fn setup_with_main(
     }).await;
     labels(&p, &ctx, 1, "demo", 12, "sensitive").await;
     play(&ctx, &pr(2, "unlabelled", HEAD, None)).await;
-    let mut w = writer(3);
-    w.body["family"] = json!("gpt");
-    play(&ctx, &w).await;
+    if let Some(w) = initial {
+        play(&ctx, &w).await;
+    }
     if let Some(main) = main {
         play(&ctx, &status(4, main)).await;
     }
@@ -994,3 +1006,6 @@ mod recovery;
 
 #[path = "routing/originals.rs"]
 mod originals;
+
+#[path = "routing/writers.rs"]
+mod writers;

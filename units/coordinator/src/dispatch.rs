@@ -167,23 +167,25 @@ impl Row {
 
 impl Journal {
     async fn load(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Revision>)> {
-        match crate::evidence::recover::<Self>(hub, KEY).await? {
+        let (mut journal, revision) = match crate::evidence::recover::<Self>(hub, KEY).await? {
             Some((mut journal, revision)) => {
                 if journal.row.task != *task {
                     journal.row.archive(hub, revision).await?;
                     journal.row = Row::read(hub, task).await?;
                 }
-                Ok((journal, Some(revision)))
+                (journal, Some(revision))
             }
-            None => Ok((
+            None => (
                 Self {
                     reservations: Vec::new(),
                     reserved_asks: Vec::new(),
                     row: Row::read(hub, task).await?,
                 },
                 None,
-            )),
-        }
+            ),
+        };
+        journal.row.review.writers.recover_first(hub, task).await?;
+        Ok((journal, revision))
     }
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
@@ -334,6 +336,9 @@ impl Dispatch {
             if row.task != rows[0].task {
                 rows.push(row);
             }
+        }
+        for row in &mut rows {
+            row.review.writers.recover_first(hub, &row.task).await?;
         }
         ensure!(
             hub.doc_get(KEY)

@@ -240,3 +240,34 @@ async fn the_original_finding_cutoff_survives_the_switch_to_december_19() {
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_checkout_has_one_full_answer_even_if_the_round_display_is_identical() {
+    for change in ["none", "limitations", "envelope", "evidence"] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        first.body["evidence"] = json!(format!("{} A", "x".repeat(1200)));
+        play(&ctx, &first).await;
+        let final_note = asks(&p)[1].clone();
+        first.place.seq = 42;
+        first.env.id = "another-answer".into();
+        match change {
+            "limitations" => first.body["limitations"] = json!("limited coverage"),
+            "envelope" => first.env.about.as_mut().unwrap().step = Some("different".into()),
+            "evidence" => first.body["evidence"] = json!(format!("{} B", "x".repeat(1200))),
+            _ => (),
+        }
+        play(&ctx, &first).await;
+        play(&ctx, &receipt(&final_note, 43, CARBON, "clean")).await;
+        play(&ctx, &changed(44)).await;
+        assert_eq!(
+            decisions(&p, "escalate").len(),
+            usize::from(change != "none"),
+            "{change}"
+        );
+        assert_eq!(asks(&p).len(), 2);
+        assert!(answering.findings().is_empty());
+    }
+}

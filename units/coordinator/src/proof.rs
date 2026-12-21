@@ -54,8 +54,8 @@ pub(crate) struct Seen {
     main: String,
     // Absent only for a targeted finding with an unverified stamp.
     reviewer: Option<Seat>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    unverified_finding: Option<String>,
+    #[serde(default, alias = "unverified_finding")]
+    original: String,
     model: String,
     family: String,
     effort: Option<String>,
@@ -205,16 +205,11 @@ impl Seen {
             Err(why) => anyhow::bail!(why),
         };
         let verified = reviewer.is_some();
-        // A bad stamp gives us no trusted checkout key. Match #2410's
-        // fixed envelope and complete body without retaining raw evidence.
-        let unverified_finding = if verified {
-            None
-        } else {
-            let mut stamp = m.env.fixed();
-            stamp["id"] = Value::Null;
-            let bytes = serde_json::to_vec(&(stamp, b))?;
-            Some(format!("{:x}", Sha256::digest(bytes)))
-        };
+        // Compare complete checkout answers, including fields omitted from
+        // the round display. A bad stamp has only this key for duplicates.
+        let mut stamp = m.env.fixed();
+        stamp["id"] = Value::Null;
+        let bytes = serde_json::to_vec(&(stamp, b))?;
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             seq: m.place.seq,
@@ -223,7 +218,7 @@ impl Seen {
             head: head.into(),
             main: text("main"),
             reviewer,
-            unverified_finding,
+            original: format!("{:x}", Sha256::digest(bytes)),
             model: text("model"),
             family: text("family"),
             effort: b["receipt_effort"]
@@ -420,8 +415,9 @@ impl Proofs {
             }
             // Keep the earliest EVT place even when revocation excludes
             // that original and a later copy carries a new event ID.
-            if let Some(key) = &s.unverified_finding
-                && !unverified_findings.insert(key)
+            if s.reviewer.is_none()
+                && !s.original.is_empty()
+                && !unverified_findings.insert(&s.original)
             {
                 continue;
             }
@@ -472,10 +468,8 @@ impl Proofs {
             {
                 continue;
             }
-            if let Some(previous) = answered.insert(s.request, s) {
-                let mut copy = s.clone();
-                copy.seq = previous.seq;
-                if &copy != previous {
+            if let Some(previous) = answered.insert(s.request, &s.original) {
+                if previous.is_empty() || previous != &s.original {
                     conflict |= here && request.visit >= after;
                 }
                 continue;

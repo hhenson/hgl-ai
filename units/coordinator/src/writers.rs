@@ -1,6 +1,6 @@
 //! Workflow 3. Keep only the bridge's link evidence, never notes or actions.
 use crate::{Rules, Task, worker::valid_family};
-use hgl_ai_kit::Message;
+use hgl_ai_kit::{Hub, Message, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +34,94 @@ struct Link {
     task: Option<Task>,
 }
 
+// Check every supplied head even when another phase supplies the link.
+// A pin adds a contributor but no family. Validate before projecting the
+// link, since neither the account nor the envelope is kept in the row.
+fn invalid_stamp(m: &Message) -> bool {
+    let b = &m.body;
+    if ["start_head", "end_head", "carried"].iter().any(|field| {
+        b.get(field)
+            .is_some_and(|v| !v.as_str().is_some_and(crate::events::commit))
+    }) {
+        return true;
+    }
+    b["seat"]["role"] == "pin"
+        && (b["seat"]["kind"] != "worker"
+            || (b["phase"] != "round-end-done" && b["role"] != "pin-updater")
+            || !b.get("family").is_some_and(Value::is_null)
+            || b.get("account").is_some()
+            || b.get("model").is_some()
+            || m.env.account.is_some()
+            || m.env.model.is_some())
+}
+
 impl Writers {
+    // Slice 2 stored starts by turn ID without their EVT places. Resolve
+    // all worker starts before choosing the earliest. A missing original
+    // must not turn a later start into proof of a carried root.
+    pub async fn recover_first(&mut self, hub: &dyn Hub, task: &Task) -> anyhow::Result<()> {
+        if self.first_worker.is_some() || self.conflict {
+            return Ok(());
+        }
+        let mut missing: BTreeSet<_> = self
+            .starts
+            .iter()
+            .filter(|(_, start)| start.seat["kind"] == "worker")
+            .map(|(id, _)| id.clone())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut first = None;
+        let mut consider = |m: &Message, missing: &mut BTreeSet<String>| -> anyhow::Result<()> {
+            let Some(id) = m.body["id"].as_str() else {
+                return Ok(());
+            };
+            if !missing.contains(id)
+                || m.place.stream != hub::EVENTS
+                || m.place.seq == 0
+                || m.body["phase"] != "started"
+                || m.body["can_write"] != true
+                || !matches!(crate::events::fact(m), Ok(crate::events::Fact::Turn(t)) if t == *task)
+            {
+                return Ok(());
+            }
+            if invalid_stamp(m)
+                || serde_json::from_value::<Link>(m.body.clone())? != self.starts[id]
+            {
+                self.conflict = true;
+            }
+            missing.remove(id);
+            if first.as_ref().is_none_or(|(at, _)| m.place.seq < *at) {
+                first = Some((m.place.seq, id.to_owned()));
+            }
+            Ok(())
+        };
+        // Bridge starts normally use the turn ID as the event ID. For a
+        // separate event ID the task timeline indexes the retained event.
+        for id in missing.clone() {
+            if let Some(m) = hub.fetch(&id).await? {
+                consider(&m, &mut missing)?;
+            }
+        }
+        if !missing.is_empty() {
+            for (id, place) in crate::timeline::turns(hub, task).await? {
+                if let Some(m) = hub.fetch(&id).await?
+                    && m.place.seq == place
+                {
+                    consider(&m, &mut missing)?;
+                }
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            self.first_worker = first;
+        }
+        Ok(())
+    }
+
     pub fn contributors(&self) -> Result<BTreeSet<String>, String> {
         use hgl_ai_kit::Seat;
         self.ends
@@ -67,15 +154,18 @@ impl Writers {
 
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
+        if (b["can_write"] == true || b["phase"] == "round-end-done") && invalid_stamp(m) {
+            return Ok(!std::mem::replace(&mut self.conflict, true));
+        }
         // A skipped delivery can put the first worker start after later
         // turns in this fold. Keep the original EVT order for carried work.
         let earlier = b["can_write"] == true
             && b["phase"] == "started"
             && b["seat"]["kind"] == "worker"
-            && self
-                .first_worker
-                .as_ref()
-                .is_none_or(|(at, _)| m.place.seq < *at);
+            && self.first_worker.as_ref().map_or_else(
+                || !self.starts.values().any(|s| s.seat["kind"] == "worker"),
+                |(at, _)| m.place.seq < *at,
+            );
         if earlier {
             self.first_worker = Some((m.place.seq, b["id"].as_str().unwrap().into()));
         }
@@ -196,7 +286,13 @@ impl Writers {
                 (None, None) => (),
                 _ => return Err("incomplete carried authors"),
             }
-            if turn.seat["role"] == "pin" && turn.family.is_none() && turn.model.is_none() {
+            if turn.seat["role"] == "pin" {
+                if turn.role.as_deref() != Some("pin-updater")
+                    || turn.family.is_some()
+                    || turn.model.is_some()
+                {
+                    return Err("conflicting pin evidence");
+                }
                 continue;
             }
             let family = turn

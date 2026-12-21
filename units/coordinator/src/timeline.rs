@@ -18,21 +18,35 @@ struct Part {
     folded: Fold,
 }
 
-async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Part> {
+async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Option<Part>> {
     let mut key = format!("doc.state.timeline.{}", task.key());
     if number > 1 {
         key.push_str(&format!(".{number}"));
     }
-    let doc = hub
-        .doc_get(&key)
-        .await?
-        .context("waiting for task timeline")?;
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(None);
+    };
     let part: Part = serde_json::from_value(doc.value)?;
     ensure!(
         part.task == *task && part.part.unwrap_or(1) == number,
         "wrong timeline part"
     );
-    Ok(part)
+    Ok(Some(part))
+}
+
+async fn read_parts(hub: &dyn Hub, task: &Task) -> Result<Option<Vec<Part>>> {
+    let Some(first) = read_part(hub, task, 1).await? else {
+        return Ok(None);
+    };
+    let count = first.parts.unwrap_or(1);
+    let mut parts = vec![first];
+    for number in 2..=count {
+        let Some(part) = read_part(hub, task, number).await? else {
+            return Ok(None);
+        };
+        parts.push(part);
+    }
+    Ok(Some(parts))
 }
 
 #[derive(Deserialize)]
@@ -46,6 +60,20 @@ struct Event {
     place: u64,
     id: String,
     kind: String,
+}
+
+pub(crate) async fn turns(hub: &dyn Hub, task: &Task) -> Result<Vec<(String, u64)>> {
+    let Some(parts) = read_parts(hub, task).await? else {
+        return Ok(Vec::new());
+    };
+    let mut turns: Vec<_> = parts
+        .into_iter()
+        .flat_map(|p| p.rows)
+        .filter(|e| e.kind == "evt.bridge.turn")
+        .map(|e| (e.id, e.place))
+        .collect();
+    turns.sort_by_key(|(_, at)| *at);
+    Ok(turns)
 }
 
 pub(crate) struct Label {
@@ -65,12 +93,9 @@ pub(crate) async fn labels(
     if anchor == through {
         return Ok(Vec::new());
     }
-    let first = read_part(hub, task, 1).await?;
-    let count = first.parts.unwrap_or(1);
-    let mut parts = vec![first];
-    for number in 2..=count {
-        parts.push(read_part(hub, task, number).await?);
-    }
+    let parts = read_parts(hub, task)
+        .await?
+        .context("waiting for task timeline")?;
     ensure!(
         parts.iter().any(|p| p.folded.place > through.0
             || (p.folded.place == through.0 && p.folded.id == through.1)),
