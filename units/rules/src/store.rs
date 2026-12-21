@@ -325,22 +325,14 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
             bail!("rules changed outside the journal")
         }
-        let mut repairing = false;
+        let mut legacy = false;
         if base.0 != 0 && (journal.is_some() || old.get("review").is_some()) {
             let archive = h.doc_get(&revision_key(base.0)).await?;
-            if journal.is_some()
+            legacy = journal.is_some()
                 && archive
                     .as_ref()
-                    .is_some_and(|a| legacy_review(base.0, &old, a))
-            {
-                match input {
-                    Input::Initialize => return Ok(Reply::done()),
-                    Input::Request(m) if edit::owner(m) && m.body["key"] == "review" => {
-                        repairing = true;
-                    }
-                    _ => bail!("owner must replace or remove unverified legacy review"),
-                }
-            } else {
+                    .is_some_and(|a| legacy_review(base.0, &old, a));
+            if !legacy {
                 check_archive(base.0, &old, archive.as_ref())?;
             }
         }
@@ -391,6 +383,9 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 else {
                     return Ok(Reply::done());
                 };
+                // Only an actual expiry would carry unverified review into
+                // a new revision. A no-op tick must not stall later events.
+                ensure!(!legacy, "hold expiry needs owner repair of legacy review");
                 let id = ended.id;
                 let reason = format!("until {}", ended.until.as_ref().unwrap());
                 holds.remove(|h| h.id == id);
@@ -402,6 +397,10 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 )
             }
             Input::Request(m) => {
+                ensure!(
+                    !legacy || (edit::owner(m) && m.body["key"] == "review"),
+                    "owner must replace or remove unverified legacy review"
+                );
                 if let Some(saved) = h.doc_get(&receipt(&m.env.id)).await? {
                     ensure!(
                         saved.value["fingerprint"] == fingerprint,
@@ -423,7 +422,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 // unchanged even when the caller's snapshot is stale.
                 if let Some(expected) = m.body["if_revision"].as_u64()
                     && base.0 != expected
-                    && (repairing
+                    && (legacy
                         || m.body.get("key").is_none()
                         || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
                 {
@@ -446,7 +445,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             validate::document(h, &document, &old, &event).await?;
         }
         // Reaffirming identical legacy rows still needs a new checked revision.
-        if !repairing && document == old && event.get("reverted_to").is_none() {
+        if !legacy && document == old && event.get("reverted_to").is_none() {
             let result = json!({"state":"unchanged","revision":base});
             let id = event["request"].as_str().context("missing request id")?;
             if let Some(reply) =

@@ -93,7 +93,11 @@ async fn startup_refuses_a_legacy_review_plan_before_and_after_the_bucket_write(
 async fn operator_can_replace_settled_legacy_review_after_startup() {
     use hgl_ai_rules::{RULES, command::run, runbook::revision_key, start};
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
-    let live = LaidOut::start(&layout, &["rules", "operator", "lander"]).await;
+    let live = LaidOut::start(
+        &layout,
+        &["rules", "operator", "lander", "scheduler", "bridge.host-a"],
+    )
+    .await;
     let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
     let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
     let reader = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
@@ -112,9 +116,40 @@ async fn operator_can_replace_settled_legacy_review_after_startup() {
         .doc_create("doc.rules.journal", json!({"current":base}))
         .await
         .unwrap();
-    let running = start(Arc::new(writer)).await.unwrap();
+    let mut running = start(Arc::new(writer)).await.unwrap();
     let show = ["rules".into(), "show".into()];
     assert!(run(&reader, &show, None).await.is_err());
+
+    // A tick with nothing to expire must let the next bridge report through
+    // while review is still unproved.
+    let scheduler = live.connect("scheduler", Arc::new(UtcClock)).await.unwrap();
+    let bridge = live
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let mut login = operator
+        .doc_watch("doc.rules.login.host-a.claude-a")
+        .await
+        .unwrap();
+    let tick = example("scheduler/evt.scheduler.tick.v1.examples/ok/slot");
+    scheduler
+        .publish(Draft::new("evt.scheduler.tick", tick["body"].clone()))
+        .await
+        .unwrap();
+    let report = example("bridge/evt.bridge.account.v1.examples/ok/spent");
+    bridge
+        .publish(Draft::new("evt.bridge.account", report["body"].clone()))
+        .await
+        .unwrap();
+    tokio::select! {
+        change = login.next() => assert_eq!(change.unwrap().unwrap().value["signed_in"], true),
+        status = running.wait(|s| s.stuck.is_some()) => panic!("consumer stalled: {:?}", status.stuck),
+    }
+    let before = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(before.revision, base);
+    assert_eq!(before.value, old);
+    assert!(run(&reader, &show, None).await.is_err());
+
     let valid = example("rules/doc.rules.v2.examples/ok/review-2026-12-19");
     let body = json!({"key":"review","value":valid["review"],"by":"op",
         "reason":"replace legacy policy","if_revision":base});

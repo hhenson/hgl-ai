@@ -353,7 +353,8 @@ async fn settled_legacy_review_requires_a_fresh_whole_policy_owner_write() {
         let (bus, ctx) = fixture();
         let h = ctx.hub.as_ref();
         let reader = bus.connect("coordinator");
-        let initial = json!({"tasks_in_hand":3,"review":dec14()});
+        let initial =
+            json!({"tasks_in_hand":3,"review":dec14(),"dispatch_hold":fleet()["dispatch_hold"]});
         let n = h.doc_create(RULES, initial.clone()).await.unwrap();
         let archive = json!({"document":initial,"event":{
             "revision":n,"request":"old","by":"op","reason":"adjust","keys":["review"],
@@ -367,6 +368,15 @@ async fn settled_legacy_review_requires_a_fresh_whole_policy_owner_write() {
         store::apply(h, store::Input::Initialize).await.unwrap();
         let before = reader.doc_get(RULES).await.unwrap().unwrap();
         assert_eq!(before.revision, n);
+        assert!(!proved(&reader, &before).await);
+        // The hold is still active at the first tick. An actual expiry
+        // must wait for repair instead of certifying the legacy rows.
+        let due = hgl_ai_kit::clock::parse_stamp("20261218T180000Z").unwrap();
+        store::expire(h, due - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(store::expire(h, due).await.is_err());
+        assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
         assert!(!proved(&reader, &before).await);
         refuse(&ctx, &controller(set("remove", "review", Value::Null))).await;
         refuse(&ctx, &controller(set("count", "tasks_in_hand", json!(5)))).await;
@@ -392,6 +402,14 @@ async fn settled_legacy_review_requires_a_fresh_whole_policy_owner_write() {
         assert_eq!(h.doc_get(&key).await.unwrap().unwrap().value, archive);
         assert!(Rules.request(&ctx, &repair).await.repeated);
         assert_eq!(bus.stored().len(), 1);
+        store::expire(h, due).await.unwrap();
+        assert_eq!(
+            current(&ctx).await["dispatch_hold"]["holds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
 

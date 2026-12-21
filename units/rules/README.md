@@ -58,7 +58,9 @@ owner authority. Older plans without review on either side can still finish.
 With a settled legacy revision and matching archive, the service starts
 but leaves review unproved. An owner can set the whole `review` section
 again or remove it with null. Even identical rows get a fresh validated
-revision. The old revision stays unproved. Other edits wait for repair.
+revision. The old revision stays unproved. Other edits and due hold
+expirations wait for repair. Ticks with nothing to expire let subsequent
+account reports through.
 
 ## Source
 
