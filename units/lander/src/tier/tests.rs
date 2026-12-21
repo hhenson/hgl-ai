@@ -421,3 +421,126 @@ fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
         );
     }
 }
+
+mod visits {
+    use super::*;
+
+    fn initial() -> (Target<'static>, Vec<Message>) {
+        let (t, mut events) = fixture();
+        events[2].body["kind"] = json!("pull-request-synchronized");
+        events[2].body["push"] = json!(71);
+        events[3].body["unresolved"] = json!(0);
+        events[3].env.about.as_mut().unwrap().issue = Some(t.issue);
+        (t, events)
+    }
+
+    // Stop at each publication. Restart from the original places even when
+    // the delivery order is reversed.
+    fn check(t: Target<'_>, events: &[Message], eligible: bool) {
+        let gate = Gate::read(
+            &json!({"github":{"gate":{"demo":{
+            "tier3_paths":[], "tiers":{"2":{"review_receipt":false},"3":{"review_receipt":true}}
+        }}}, "landing":{"overriders":[]}}),
+            "demo",
+        )
+        .unwrap();
+        let mut replay = events.to_vec();
+        for _ in 0..2 {
+            let decision =
+                facts::labels(t, &replay).and_then(|l| gate.assess(&paths(["src/a"]), &l));
+            if eligible {
+                assert_eq!(
+                    decision.unwrap(),
+                    Assessment {
+                        tier: 2,
+                        review_receipt: false,
+                        bar: None
+                    }
+                );
+            } else {
+                assert!(
+                    decision.is_err(),
+                    "unexpected waiver after {} events: {decision:?}",
+                    events.len()
+                );
+            }
+            replay.reverse();
+        }
+    }
+
+    #[test]
+    fn same_sha_new_push_needs_another_read_even_without_an_intervening_head() {
+        for labels_changed in [false, true] {
+            let (t, mut events) = initial();
+            check(t, &events, true);
+            if labels_changed {
+                next(&mut events, 1).env.about.as_mut().unwrap().head = Some("b".repeat(40));
+                next(&mut events, 1);
+                check(t, &events, false);
+            }
+            push(&mut events, t.head, 73);
+            check(t, &events, false);
+            let mut old = events[3].clone();
+            old.place.seq = events.len() as u64 + 1;
+            events.push(old);
+            check(t, &events, false);
+            next(&mut events, 3).body["draft"] = json!(true);
+            check(t, &events, false);
+            next(&mut events, 3);
+            check(t, &events, true);
+            // A supplemental binding for this very push does not move it.
+            push(&mut events, t.head, 73);
+            check(t, &events, true);
+        }
+    }
+
+    #[test]
+    fn an_unknown_push_head_cannot_restore_a_prior_visit() {
+        let (t, mut events) = initial();
+        push(&mut events, t.head, 72);
+        events.last_mut().unwrap().env.about.as_mut().unwrap().head = None;
+        next(&mut events, 3);
+        push(&mut events, t.head, 71);
+        check(t, &events, false);
+        push(&mut events, t.head, 73);
+        next(&mut events, 3);
+        check(t, &events, true);
+    }
+
+    #[test]
+    fn read_only_excursion_cannot_reinstate_the_old_push() {
+        let (t, mut events) = initial();
+        next(&mut events, 3).env.about.as_mut().unwrap().head = Some("b".repeat(40));
+        next(&mut events, 3);
+        check(t, &events, false);
+        push(&mut events, t.head, 71);
+        check(t, &events, false);
+        next(&mut events, 3);
+        check(t, &events, false);
+    }
+
+    #[test]
+    fn only_a_later_push_can_establish_the_return() {
+        for read_first in [false, true] {
+            let (t, mut events) = initial();
+            push(&mut events, &"b".repeat(40), 72);
+            let mut open = events.clone();
+            next(&mut open, 2).body =
+                json!({"kind":"pull-request-opened","whole":true,"files":["src/a"]});
+            next(&mut open, 3);
+            check(t, &open, false);
+            if read_first {
+                next(&mut events, 3);
+            } else {
+                push(&mut events, t.head, 73);
+            }
+            check(t, &events, false);
+            if read_first {
+                push(&mut events, t.head, 73);
+            } else {
+                next(&mut events, 3);
+            }
+            check(t, &events, true);
+        }
+    }
+}

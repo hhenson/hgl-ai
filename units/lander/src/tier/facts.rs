@@ -38,11 +38,21 @@ fn names(m: &Message, schema_id: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum Visit {
+    #[default]
+    Initial,
+    Established,
+    AwaitingPush,
+}
+
 #[derive(Default)]
 struct Pull<'a> {
+    head: Option<&'a str>,
+    visit: Visit,
+    last_push: u64,
     comparison: Option<&'a Message>,
     read: Option<&'a Message>,
-    push: Option<(u64, &'a str)>,
 }
 
 impl<'a> Pull<'a> {
@@ -51,41 +61,53 @@ impl<'a> Pull<'a> {
         self.read = None;
     }
 
-    fn observe(&mut self, t: Target<'_>, m: &'a Message) -> Result<()> {
+    fn observe(&mut self, m: &'a Message) -> Result<()> {
+        let head = m.env.about.as_ref().and_then(|a| a.head.as_deref());
+        // Even a label change may be the only observation of an intervening
+        // head. Only a later numbered push can establish the next visit.
+        if let Some(head) = head
+            && self.head.replace(head).is_some_and(|old| old != head)
+        {
+            self.invalidate();
+            self.visit = Visit::AwaitingPush;
+        }
         let kind = m.body["kind"].as_str();
         match kind {
             Some("pull-request-closed" | "pull-request-merged") => anyhow::bail!("PR closed"),
             Some("pull-request-edited") => self.invalidate(),
-            Some("pull-request-opened" | "pull-request-synchronized" | "pull-request-read") => {
-                // A new or returning head needs both observations again, in
-                // either order. Never combine two different visits to one SHA.
-                let Some(head) = m.env.about.as_ref().and_then(|a| a.head.as_deref()) else {
+            Some("pull-request-labelled") => {}
+            Some("pull-request-synchronized") => {
+                let push = m.body["push"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .context("missing push number")?;
+                if head.is_none() {
+                    self.invalidate();
+                    self.last_push = self.last_push.max(push);
+                    self.visit = Visit::AwaitingPush;
+                    return Ok(());
+                }
+                if push < self.last_push
+                    || (push == self.last_push && self.visit == Visit::AwaitingPush)
+                {
                     self.invalidate();
                     return Ok(());
-                };
-                if kind == Some("pull-request-synchronized") {
-                    let push = m.body["push"]
-                        .as_u64()
-                        .filter(|n| *n > 0)
-                        .context("missing push number")?;
-                    // A redelivery with a new event id still cannot make an
-                    // old push the comparison for a returning head.
-                    if self
-                        .push
-                        .is_some_and(|(prev, sha)| push < prev || (push == prev && sha != head))
-                    {
-                        self.invalidate();
-                        return Ok(());
-                    }
-                    self.push = Some((push, head));
                 }
-                if head != t.head {
-                    self.invalidate();
-                } else if kind == Some("pull-request-read") {
-                    self.read = Some(m);
-                } else {
-                    self.comparison = Some(m);
+                // A read can come first on initial observation or after a
+                // visible move. On the same SHA a new push is the first proof
+                // of a different visit, so any preceding read is ambiguous.
+                if push > self.last_push && self.visit == Visit::Established {
+                    self.read = None;
                 }
+                self.last_push = push;
+                self.visit = Visit::Established;
+                self.comparison = Some(m);
+            }
+            _ if head.is_none() => self.invalidate(),
+            Some("pull-request-read") => self.read = Some(m),
+            Some("pull-request-opened") if self.visit != Visit::AwaitingPush => {
+                self.visit = Visit::Established;
+                self.comparison = Some(m);
             }
             _ => {}
         }
@@ -93,6 +115,11 @@ impl<'a> Pull<'a> {
     }
 
     fn eligible(self, t: Target<'_>) -> Result<()> {
+        ensure!(self.head == Some(t.head), "stale PR head");
+        ensure!(
+            self.visit != Visit::AwaitingPush,
+            "missing push for PR head change"
+        );
         let comparison = self.comparison.context("missing current PR comparison")?;
         ensure!(
             comparison.env.about.as_ref().and_then(|a| a.issue) == Some(t.issue),
@@ -150,7 +177,7 @@ pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
                 .replace(names(m, "evt.forge.pr.v1")?);
             label_head = a.head.as_deref();
         }
-        pull.observe(t, m)?;
+        pull.observe(m)?;
     }
     pull.eligible(t)?;
     ensure!(

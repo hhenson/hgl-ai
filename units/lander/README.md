@@ -20,13 +20,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
-- `crates/gh/src/tier.rs` supplies landing tier and label precedence. Pair the
-  complete, task-bound comparison with a current non-draft read. Recompute both
-  names of a rename from Git. Reopen the landing file on every check. The owner
-  supplies `tier3_paths` explicitly, including an empty list. Ordinary paths
-  stay at tier 2 pending shared settings (#2924). No small-fix discount.
-  Replay the complete EVT prefix to retain `risk-high` separately on task and
-  PR. A v1 snapshot cannot prove owner removal. A gap blocks the decision.
+- `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
+  the task-bound comparison with a non-draft read for the same visit to the
+  head. A return requires a newer push (#2791). Recompute both names of a
+  rename from Git. Reopen the landing file on every check. The owner supplies
+  `tier3_paths` explicitly, including an empty list. No small-fix discount.
   The Git mark guards against takeover. The service must hold the repository
   lease (#2480) through the final check and dispatch.
 - `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
@@ -35,3 +33,15 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
   Pair each statement with its original using the work and artifact checks
   from `units/deploy/src/proof.rs`. Read both build event versions.
+
+## Tier limits before live use
+
+- Paths outside configured prefixes currently contribute tier 2 (#2924).
+  Recorded origins, new sensitive files and `tier3_new_exceptions` still need
+  the rest of v2's path checks. A tier 2 waiver can be wrong for those files.
+- The reader retains `risk-high` independently on the bound task and PR.
+  Other closing issues and owner removal need forge evidence (#2392).
+- Simulated peers replay EVT from place 1 through the current observation.
+  Missing places refuse. A missing tail is invisible to the fold. The hub
+  retains events for 14 days, so the first expired place blocks replay.
+  Live use needs retained history and proof of catch-up (#2392).
