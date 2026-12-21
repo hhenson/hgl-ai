@@ -1517,8 +1517,15 @@ async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
 
 #[tokio::test]
 async fn owner_wait_ignores_a_secondary_result_for_a_closed_pr() {
-    let a = "a".repeat(40);
-    for close_place in [3, 6] {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for (opened, close_place, numbered) in [
+        (true, Some(4), false),
+        (true, Some(4), true),
+        (true, Some(7), false),
+        (true, Some(7), true),
+        (true, None, false),
+        (false, None, false),
+    ] {
         let (_, c) = context();
         let p = Projector::default();
         let mut block = park();
@@ -1528,31 +1535,76 @@ async fn owner_wait_ignores_a_secondary_result_for_a_closed_pr() {
         second["body"]["note"] = json!("note-0008-7c1e");
         first["env"]["about"]["ask"] = json!("first");
         start["env"]["about"] = first["env"]["about"].clone();
-        second["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":a,"ask":"second"});
+        second["env"]["about"] = json!({"repo":"demo","issue":12,"head":b,"ask":"second"});
+        if numbered {
+            second["env"]["about"]["pr"] = json!(18);
+        }
         for turn in [&mut start, &mut end] {
             turn["body"]["notes"].as_array_mut().unwrap().push(json!({
                 "id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"
             }));
         }
-        let mut events = vec![
-            forge_pr_at("opened", &a),
-            ready_for(12, &a),
-            block,
-            first,
-            second,
-            start,
-        ];
+        let mut events = Vec::new();
+        if opened {
+            events.extend([
+                forge_pr_at("opened", &a),
+                ready_for(12, &a),
+                forge_pr_at("synchronized", &b),
+            ]);
+        }
+        events.extend([block, first, second, start]);
         // Close before delivery or between delivery and admission.
-        events.insert(close_place - 1, close_at(&a));
+        if let Some(place) = close_place {
+            events.insert(place - 1, close_at(&b));
+        }
+        let end_place = events.len() as u64 + 1;
         for (i, event) in events.into_iter().enumerate() {
             apply(&p, &c, event, i as u64 + 1).await;
         }
         assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+        let mut states = Vec::new();
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), end_place).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task.get("pr").is_some(), opened && close_place.is_none());
+            states.push(task["state"].clone());
+        }
+        assert_eq!(states[0], states[1]);
+        if close_place.is_some() {
+            assert_eq!(states[0]["for"], "owner");
+        } else {
+            assert_eq!(states[0]["name"], "QUEUED");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_checks_a_head_supplied_only_by_the_result_turn() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for closed in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut block = park();
+        block["env"]["about"]["ask"] = json!("test-request");
+        let [taken, mut start, end] = worker_turn("test", "tester");
+        start["env"]["about"] = json!({"repo":"demo","issue":12,"head":b,"ask":"test-request"});
+        apply(&p, &c, forge_pr_at("opened", &a), 1).await;
+        apply(&p, &c, ready_for(12, &a), 2).await;
+        apply(&p, &c, forge_pr_at("synchronized", &b), 3).await;
+        if closed {
+            apply(&p, &c, close_at(&b), 4).await;
+        }
+        apply(&p, &c, block, 5).await;
+        apply(&p, &c, taken, 6).await;
+        apply(&p, &c, start, 7).await;
         for handler in [&p, &Projector::default()] {
             apply(handler, &c, end.clone(), 8).await;
             let task = get(&c, "task.demo.12").await;
-            assert!(task.get("pr").is_none());
-            assert_eq!(task["state"]["for"], "owner");
+            if closed {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            }
         }
     }
 }

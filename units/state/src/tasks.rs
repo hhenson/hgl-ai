@@ -135,15 +135,6 @@ impl NoteTarget {
         self.ask = self.ask.take().or_else(|| ask.map(str::to_owned));
         true
     }
-
-    fn matches(&self, t: &Task, table: &Table, selected: Option<&Value>) -> bool {
-        self.pr.is_none_or(|n| table.accepts_pr(t, n, selected))
-            && self
-                .head
-                .as_deref()
-                .zip(selected)
-                .is_none_or(|(h, pr)| pr["head"] == h)
-    }
 }
 
 // The decision, delivery and admission can describe the same work.
@@ -431,19 +422,21 @@ impl Work {
             None => Some((place, NoteTarget::default())),
         }
     }
-    // An assignment or turn may name the head without the PR number.
-    fn matches_head(&self, e: &Event) -> bool {
-        e.head()
-            .zip(self.row["pr"]["head"].as_str())
-            .is_none_or(|(given, selected)| given == selected)
+    // A head without a PR number can identify work before the first PR.
+    // After that, a supplied head must match the selected open PR.
+    fn matches_head(&self, head: Option<&str>) -> bool {
+        !self.had_pr || head.is_none_or(|h| self.row["pr"]["head"] == h)
+    }
+    fn matches_note(&self, t: &Task, table: &Table, target: &NoteTarget) -> bool {
+        self.matches_head(target.head.as_deref())
+            && target
+                .pr
+                .is_none_or(|n| table.accepts_pr(t, n, self.row.get("pr")))
     }
     // A task can receive task-only decisions before its first PR. Losing
     // the selection on closure must not make old PR work task-only again.
     fn requires_target(&self, kind: &str) -> bool {
         self.had_pr && matches!(kind, "sendback" | "review" | "signoff")
-    }
-    fn confirms_target(&self, head: Option<&str>) -> bool {
-        head.is_some_and(|h| self.row["pr"]["head"] == h)
     }
     fn ready(&mut self, place: u64) {
         self.unblock(place);
@@ -478,9 +471,10 @@ impl Work {
             "block" | "park" | "escalate" => self.block(e, text(&b["reason"])),
             "unblock" => self.unblock(place),
             action if directed(action) => {
-                let current = current && self.matches_head(e);
-                let confirmed =
-                    current && (!self.requires_target(action) || self.confirms_target(e.head()));
+                let head = e.head();
+                let confirmed = current
+                    && self.matches_head(head)
+                    && (!self.requires_target(action) || head.is_some());
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -521,7 +515,7 @@ impl Work {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
-        let current = current && self.matches_head(e);
+        let current = current && self.matches_head(e.head());
         for n in &e.admitted {
             let recipient = n["to"]
                 .as_str()
@@ -535,7 +529,7 @@ impl Work {
             // Match each note now, but keep its original position relative to a park.
             if b["phase"] == "started"
                 && let Some((origin, target)) = self.take_origin(note, e.msg.place.seq)
-                && target.matches(t, table, self.row.get("pr"))
+                && self.matches_note(t, table, &target)
             {
                 let worker = b["seat"]["kind"] == "worker";
                 // The turn envelope's target and request belong only to its
@@ -545,9 +539,7 @@ impl Work {
                 match kind {
                     _ if primary && !current => {}
                     _ if self.requires_target(kind) => {
-                        if self.confirms_target(target.head.as_deref())
-                            || (primary && self.confirms_target(e.head()))
-                        {
+                        if target.head.is_some() || (primary && e.head().is_some()) {
                             self.unblock(origin);
                         } else {
                             unconfirmed = Some(origin);
