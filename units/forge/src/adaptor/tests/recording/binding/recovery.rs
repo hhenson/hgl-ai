@@ -91,6 +91,62 @@ async fn created_number_survives_failed_list_and_constrains_recovery() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn ready_requires_one_exact_branch_among_prefix_matches() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let service = start(&bus, &state);
+    let exact = json!({"ref":"refs/heads/tasks/demo-12","object":{"type":"commit","sha":HEAD}});
+    let sibling = json!({"ref":"refs/heads/tasks/demo-120","object":{"type":"commit","sha":HEAD}});
+    for reply in [
+        (404, json!(null)),
+        (200, json!([sibling])),
+        (200, json!([exact, exact])),
+    ] {
+        state.lock().unwrap().task_refs = Some(reply);
+        assert!(matches!(
+            apply(&service, &ready_note(&service)).await,
+            Handled::Refused(_)
+        ));
+        assert_eq!(state.lock().unwrap().posts, 0);
+    }
+    state.lock().unwrap().task_refs = Some((503, json!(null)));
+    assert!(matches!(
+        apply(&service, &ready_note(&service)).await,
+        Handled::Stuck(_)
+    ));
+    state.lock().unwrap().task_refs = Some((200, json!([sibling, exact])));
+    assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleted_forks_do_not_reserve_an_owned_branch() {
+    let (bus, _) = MemoryHub::scripted();
+    let mut fork = pull(39, BRANCH);
+    fork["state"] = json!("closed");
+    fork["head"]["repo"] = json!({});
+    let state = Arc::new(StdMutex::new(Forge {
+        pulls: vec![fork],
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    assert!(matches!(
+        apply(&service, &ready_note(&service)).await,
+        Handled::Stuck(_)
+    ));
+    {
+        let mut f = state.lock().unwrap();
+        assert_eq!(f.posts, 0);
+        f.pulls[0]["head"]["repo"] = Value::Null;
+        let mut missing = pull(38, BRANCH);
+        missing["head"].as_object_mut().unwrap().remove("repo");
+        f.pulls.push(missing);
+    }
+    assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
 // v2 forgejo_2b_branch_pulls B1-B3. Ready searches all states.
 #[tokio::test(start_paused = true)]
 async fn branch_lookup_needs_every_page_before_creation() {

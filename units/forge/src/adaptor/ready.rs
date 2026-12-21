@@ -257,15 +257,14 @@ enum Attempt {
     Unskip,
 }
 
-// A committed unskip must settle before the kit records its outcome.
-// The kit renews the lease while this runs and stops polling on lease loss.
-// Use only its fenced hub, including after an ambiguous commit reply.
-async fn finish_unskip(hub: &dyn Hub, key: &str, request: &str) -> Result<bool> {
+// The kit treats an error returned by an unskip as a final refusal.
+// Keep the lease while identifying the delivery and any committed batch.
+// The kit cancels the handler if its fenced hub loses that lease.
+async fn lookup(hub: &dyn Hub, key: &str) -> Option<hgl_ai_kit::Doc> {
     loop {
-        match record::completed(hub, key, request).await {
-            Ok(done) => return Ok(done),
-            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) => super::read::backoff(hub).await,
-            Err(status) => return Err(publication_error(status)),
+        match hub.doc_get(key).await {
+            Ok(doc) => return doc,
+            Err(_) => super::read::backoff(hub).await,
         }
     }
 }
@@ -297,7 +296,10 @@ async fn apply(
     };
     let key = format!("doc.forge.binding.{}", digest(&(name, issue)));
     let full = repo.full(name);
-    let saved = hub.doc_get(&key).await.map_err(|_| retry())?;
+    let saved = match attempt {
+        Attempt::Unskip => lookup(hub, &key).await,
+        Attempt::Delivery => hub.doc_get(&key).await.map_err(|_| retry())?,
+    };
     let (mut intent, revision) = match saved {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
@@ -341,20 +343,28 @@ async fn apply(
     };
     if let Some(pr) = intent.pr {
         let pending = record::key(name, pr);
-        let _guard = ingress.lock(&pending).await;
         if attempt == Attempt::Unskip {
             // A worker may already have committed the original delivery.
             // Resume either batch without reading a newer forge snapshot.
-            if finish_unskip(hub, &pending, &request).await?
-                || finish_unskip(hub, &pending, &format!("ready:{}", work.id)).await?
+            if ingress
+                .finish_request(hub, &pending, &request)
+                .await
+                .map_err(publication_error)?
+                || ingress
+                    .finish_request(hub, &pending, &format!("ready:{}", work.id))
+                    .await
+                    .map_err(publication_error)?
             {
                 return Ok(());
             }
-        } else if record::completed(hub, &pending, &request)
-            .await
-            .map_err(|_| retry())?
-        {
-            return Ok(());
+        } else {
+            let _guard = ingress.lock(&pending).await;
+            if record::completed(hub, &pending, &request)
+                .await
+                .map_err(|_| retry())?
+            {
+                return Ok(());
+            }
         }
     }
 
@@ -439,7 +449,7 @@ async fn apply(
     // A webhook may already have published the unbound PR. Serialize
     // this fresh, supplemental snapshot with webhook and startup reads.
     let pending = record::key(name, number);
-    let _guard = ingress.lock(&pending).await;
+    let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number, &base).await?;
     if intent.pr.is_none() {
@@ -455,9 +465,13 @@ async fn apply(
         .map_err(|_| retry())?;
     events.first_mut().ok_or_else(retry)?.binding = Some(Binding { issue, files });
     let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
+    drop(guard);
     if attempt == Attempt::Unskip
         && result == Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
-        && finish_unskip(hub, &pending, &request).await?
+        && ingress
+            .finish_request(hub, &pending, &request)
+            .await
+            .map_err(publication_error)?
     {
         return Ok(());
     }

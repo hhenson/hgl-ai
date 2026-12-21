@@ -1,9 +1,13 @@
+mod fault;
 use super::*;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{Answer, Running};
 
 async fn serve(ingress: &Arc<Ingress>) -> Running {
-    let hub = ingress.hub.clone();
+    serve_with(ingress, ingress.hub.clone()).await
+}
+
+async fn serve_with(ingress: &Arc<Ingress>, hub: Arc<dyn Hub>) -> Running {
     let now = hub.clock().now();
     Service::new(ROLE, "test", hub)
         .boot(now, None)
@@ -182,15 +186,28 @@ async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
     let restart = async {
         let first = committed.next().await.unwrap().unwrap();
         assert_eq!(first.value["request"], "unskip:blocked");
-        clock.advance(chrono::Duration::seconds(30));
-        assert!(running.join().await.is_err());
-        let restarted = start(&bus, &state);
-        restarted.reconcile().await.unwrap();
+        // Both initial publishes failed. During backoff the original
+        // attempt must release its stripe for the webhook to see 423.
         let opened = signed(
             "pull_request",
             json!({"repository":{"full_name":REPO},"action":"opened","pull_request":{"number":40}}),
         );
-        assert_eq!(delivery(&restarted, opened).await, Err(StatusCode::LOCKED));
+        assert!(ingress.lock(&pending).now_or_never().is_some());
+        assert_eq!(delivery(&ingress, opened).await, Err(StatusCode::LOCKED));
+        clock.advance(chrono::Duration::seconds(30));
+        assert!(running.join().await.is_err());
+
+        // The branch advances during downtime. There is no webhook for B.
+        {
+            let mut f = state.lock().unwrap();
+            f.head = NEXT;
+            f.pulls[1]["head"]["sha"] = json!(NEXT);
+        }
+        let restarted = start(&bus, &state);
+        let deferred = restarted.reconcile().await.unwrap();
+        assert_eq!(deferred.len(), 1);
+        let (repo, number) = deferred[0];
+        assert_eq!(number, 40);
         assert_eq!(
             hub.doc_get(&pending).await.unwrap().unwrap().revision,
             first.revision
@@ -203,7 +220,38 @@ async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
 
         // The same override takes over only after expiry and retry.
         clock.advance(chrono::Duration::seconds(61));
-        serve(&restarted).await
+        let faults = Arc::new(fault::FailReads {
+            hub: hub.clone(),
+            reads: Default::default(),
+            failed: Default::default(),
+        });
+        let takeover = bus.gate(&format!("wrote:{aside}"));
+        let mut second = serve_with(&restarted, faults.clone()).await;
+        takeover.reached().await;
+        let names = [
+            aside.to_owned(),
+            "doc.forge.deferred.blocked".into(),
+            format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12))),
+        ];
+        faults.reads.lock().unwrap().extend(names.clone());
+        bus.cut("evt.forge.pr", 0);
+        let retry = async {
+            takeover.open();
+            for name in names {
+                tokio::select! {
+                    ()=faults.failed.notified()=>(),
+                    status=second.wait(|s| !s.answered.is_empty())=>panic!("override ended before retrying {name}: {status:?}"),
+                }
+                clock.advance(chrono::Duration::seconds(1));
+            }
+            // On takeover, a failed publish also releases the stripe
+            // during backoff. No webhook arrives after the head moves.
+            faults.failed.notified().await;
+            assert!(restarted.lock(&pending).now_or_never().is_some());
+            clock.advance(chrono::Duration::seconds(1));
+        };
+        tokio::join!(retry, restarted.refresh(repo, number));
+        second
     };
     let (reply, second) = tokio::join!(ask(&bus, "unskip"), restart);
     assert_eq!(reply["state"], "done");
@@ -220,12 +268,20 @@ async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
             .value
             .is_null()
     );
+    let snapshots = bus
+        .stored()
+        .into_iter()
+        .filter(|m| m.subject == "evt.forge.pr")
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.body["kind"] == "pull-request-opened")
+        .map(|m| (m.env.about.unwrap().head.unwrap(), m.body["whole"].clone()))
+        .collect::<Vec<_>>();
     assert_eq!(
-        bus.stored()
-            .iter()
-            .filter(|m| m.subject == "evt.forge.pr")
-            .count(),
-        2
+        snapshots,
+        [
+            (HEAD.to_owned(), json!(true)),
+            (NEXT.to_owned(), Value::Null)
+        ]
     );
     assert_eq!(state.lock().unwrap().posts, 1);
 }

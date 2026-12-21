@@ -228,9 +228,10 @@ impl ForgejoForge {
             if entries.len() > count {
                 return Err(incomplete("more tree entries than total_count"));
             }
-            // A partial page is fine only if the total promises more entries.
+            // Forgejo compares this page's size with the whole tree, so
+            // even the last page of a multi-page listing can be truncated.
             if let Some(flag) = v.get("truncated")
-                && (!flag.is_boolean() || (flag == true && entries.len() == count))
+                && (!flag.is_boolean() || (flag == true && list.len() == count))
             {
                 return Err(incomplete("inconsistent tree truncation"));
             }

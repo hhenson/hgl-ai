@@ -18,17 +18,23 @@ impl Ready<'_> {
         let suffix = format!("heads/{branch}");
         let rows = self
             .repo
-            .get(
+            .get_opt(
                 "branch ref",
                 &format!("{}/git/refs/{suffix}", self.api()?),
                 MAX_JSON,
             )
             .await
-            .map_err(|_| retry())?;
-        let Some([row]) = rows.as_array().map(Vec::as_slice) else {
-            return Err(refuse());
-        };
-        if row["ref"] != format!("refs/{suffix}") || row["object"]["type"] != "commit" {
+            .map_err(|_| retry())?
+            .ok_or_else(refuse)?;
+        // Forgejo returns a prefix search, even for a full branch name.
+        let name = format!("refs/{suffix}");
+        let mut exact = rows
+            .as_array()
+            .ok_or_else(retry)?
+            .iter()
+            .filter(|row| row["ref"] == name);
+        let row = exact.next().ok_or_else(refuse)?;
+        if exact.next().is_some() || row["object"]["type"] != "commit" {
             return Err(refuse());
         }
         sha_at(row, "/object/sha")
@@ -77,9 +83,14 @@ impl Ready<'_> {
             if pull["head"]["ref"].as_str().ok_or_else(retry)? != self.assignment.branch {
                 continue;
             }
-            if !pull["head"]["repo"]["full_name"]
+            // A deleted fork can leave its branch name in the PR history.
+            let repo = &pull["head"]["repo"];
+            if repo.is_null() {
+                continue;
+            }
+            if !repo["full_name"]
                 .as_str()
-                .ok_or_else(refuse)?
+                .ok_or_else(retry)?
                 .eq_ignore_ascii_case(&full)
             {
                 continue;

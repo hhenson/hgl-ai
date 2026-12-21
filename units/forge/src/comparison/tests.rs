@@ -57,7 +57,7 @@ fn tree_url(sha: &str, page: usize, recursive: bool) -> String {
 
 fn tree(sha: &str, page: usize, total: usize, entries: &[(&str, &str, &str, &str)]) -> String {
     json!({
-        "sha": sha, "page": page, "total_count": total, "truncated": false,
+        "sha": sha, "page": page, "total_count": total, "truncated": entries.len() < total,
         "tree": entries.iter().map(|(path, mode, kind, id)| json!({"path": path, "mode": mode, "type": kind, "sha": id})).collect::<Vec<_>>()
     })
     .to_string()
@@ -192,7 +192,8 @@ async fn malformed_parent_or_entry_prevents_a_whole_comparison() {
 async fn tree_pages_must_complete_without_repeating_directories() {
     let dir = ("docs", "040000", "tree", MAIN);
     let file = ("docs/a.md", "100644", "blob", HEAD);
-    let first = tree(MAIN, 1, 3, &[dir, file]).replace("\"truncated\":false", "\"truncated\":true");
+    // Forgejo reports truncated on both pages, including the final one.
+    let first = tree(MAIN, 1, 3, &[dir, file]);
     let pages = || comparison().ok(&tree_url(MAIN, 1, true), &first);
     for bad in [tree(MAIN, 2, 3, &[]), tree(MAIN, 2, 3, &[dir])] {
         let fx = forgejo(pages().ok(&tree_url(MAIN, 2, true), &bad));

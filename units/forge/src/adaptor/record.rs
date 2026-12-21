@@ -619,6 +619,30 @@ pub(super) fn unskip_request(id: &str) -> String {
     format!("{UNSKIP}{id}")
 }
 
+// A watch starts at the current revision, including a receipt written
+// between these reads. The receipt can survive a lost final cursor clear.
+pub(super) async fn wait_for_unskip(hub: &dyn Hub, key: &str) -> Outcome<()> {
+    use futures::StreamExt;
+    if let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)?
+        && let Some(request) = doc.value["request"].as_str()
+        && request.starts_with(UNSKIP)
+    {
+        let mut receipts = hub
+            .doc_watch(&read_key(request))
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let receipt = receipts
+            .next()
+            .await
+            .ok_or(UNAVAILABLE)?
+            .map_err(|_| UNAVAILABLE)?;
+        if receipt.value != key {
+            return Err(BAD);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);

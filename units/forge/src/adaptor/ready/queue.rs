@@ -4,7 +4,7 @@
 //! worker advances its cursor after publication, refusal or a kit skip.
 use super::{
     Assignment, Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest,
-    refuse, retry,
+    lookup, refuse, retry,
 };
 use crate::adaptor::read::backoff;
 use futures::StreamExt;
@@ -64,10 +64,7 @@ pub(in crate::adaptor) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &M
 async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
     // A kit unskip must finish inline under its fenced hub. It must
     // never turn into another queued delivery, even with a backlog.
-    let aside = hub
-        .doc_get(&format!("doc.forge.aside.{}", msg.env.id))
-        .await
-        .map_err(|_| retry())?;
+    let aside = lookup(hub, &format!("doc.forge.aside.{}", msg.env.id)).await;
     let Some((row, work)) = checked(ingress, msg)? else {
         return if aside.is_some() {
             Err(refuse())
@@ -80,7 +77,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         if aside.place != msg.place || aside.unskip.is_none() {
             return Err(refuse());
         }
-        if let Some(saved) = hub.doc_get(&source(&work.id)).await.map_err(|_| retry())?
+        if let Some(saved) = lookup(hub, &source(&work.id)).await
             && saved.value["assignment"] != work.assignment
         {
             return Err(refuse());

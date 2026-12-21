@@ -177,18 +177,29 @@ impl Receiver {
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
         let service = async move {
-            ingress.reconcile().await?;
+            use futures::stream::{FuturesUnordered, StreamExt};
+            let mut refresh = ingress
+                .reconcile()
+                .await?
+                .into_iter()
+                .map(|(repo, number)| ingress.refresh(repo, number))
+                .collect::<FuturesUnordered<_>>();
             let mut workers = ready::workers(&ingress);
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
                 .consume(&[ready::SUBJECT])
                 .ways(&["read"])
-                .start(read::Reader(ingress))
+                .start(read::Reader(ingress.clone()))
                 .await?;
-            tokio::select! {
-                result = running.join() => result?,
-                Some(result) = workers.join_next() => {
-                    result?;
-                    anyhow::bail!("forge Ready worker stopped");
+            let service = running.join();
+            tokio::pin!(service);
+            loop {
+                tokio::select! {
+                    result = &mut service => break result?,
+                    Some(()) = refresh.next() => (),
+                    Some(result) = workers.join_next() => {
+                        result?;
+                        anyhow::bail!("forge Ready worker stopped");
+                    }
                 }
             }
             Ok::<_, anyhow::Error>(())

@@ -81,8 +81,11 @@ same revision. After the kit sets the record aside and marks it termed,
 the next item can proceed. An `unskip` retries the original inline under
 the kit lease and must finish publication before reporting success.
 On lease loss, startup leaves that batch for the redelivered override.
-Until it finishes, other deliveries for that PR receive HTTP 423 so
-they cannot publish the leased snapshot or overtake it.
+Takeover retries the reads that identify the committed work under the
+new lease. Publication retries release the PR lock during backoff so
+other deliveries for that PR can receive HTTP 423. For each open item
+blocked during startup, the adaptor watches for the completion receipt
+and reads the current state again before publishing any changes.
 
 A fresh PR snapshot carries the issue, PR and head together, with
 `files` and `whole`. A prior webhook stays in the stream. The snapshot

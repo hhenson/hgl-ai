@@ -49,6 +49,7 @@ struct Forge {
     capped: bool,
     unavailable: bool,
     main: &'static str,
+    task_refs: Option<(u16, Value)>,
     omit: Option<&'static str>,
     head: &'static str,
     move_during_compare: bool,
@@ -73,6 +74,7 @@ impl Default for Forge {
             capped: false,
             unavailable: false,
             main: BASE,
+            task_refs: None,
             omit: None,
             head: HEAD,
             move_during_compare: false,
@@ -127,7 +129,8 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         assert_eq!(req.method, Method::Get);
         let value = match path {
             "issues/12" => f.issue.clone(),
-            "issues?state=open&limit=50" => json!([]),
+            "issues?state=open&limit=50" => json!([{"number":40}]),
+            "issues/40" => json!({"number":40,"pull_request":{}}),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
             }
@@ -142,13 +145,18 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
             "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
-            "git/refs/heads/main" | "git/refs/heads/tasks/demo-12" => {
-                let sha = if path.ends_with("/main") {
-                    f.main
-                } else {
-                    head
-                };
-                json!([{"ref":&path[4..],"object":{"type":"commit","sha":sha}}])
+            "git/refs/heads/main" if f.task_refs.is_some() => json!([
+                {"ref":"refs/heads/main","object":{"type":"commit","sha":f.main}},
+                {"ref":"refs/heads/main-next","object":{"type":"commit","sha":NEXT}}
+            ]),
+            "git/refs/heads/main" => {
+                json!([{"ref":&path[4..],"object":{"type":"commit","sha":f.main}}])
+            }
+            "git/refs/heads/tasks/demo-12" => {
+                if let Some((status, refs)) = &f.task_refs {
+                    return Ok(Reply::new(*status, refs.to_string()));
+                }
+                json!([{"ref":&path[4..],"object":{"type":"commit","sha":head}}])
             }
             _ if path.starts_with("commits?") && f.unavailable => return Ok(Reply::new(503, "")),
             _ if path.starts_with("commits?") && f.capped => {

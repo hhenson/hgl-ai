@@ -45,19 +45,7 @@ impl Unit for Reader {
             Ok(()) => true,
             Err(StatusCode::SERVICE_UNAVAILABLE) => {
                 let key = record::key(&repo.repo, number);
-                loop {
-                    let result = {
-                        let _guard = self.0.lock(&key).await;
-                        record::completed(hub, &key, id).await
-                    };
-                    match result {
-                        Err(StatusCode::SERVICE_UNAVAILABLE) => {
-                            tracing::warn!(number, "retrying committed forge read");
-                            backoff(hub).await;
-                        }
-                        other => break other.unwrap_or(false),
-                    }
-                }
+                self.0.finish_request(hub, &key, id).await.unwrap_or(false)
             }
             Err(_) => false,
         };
@@ -77,7 +65,29 @@ pub(super) async fn backoff(hub: &dyn Hub) {
 }
 
 impl Ingress {
-    pub(super) async fn reconcile(&self) -> Result<()> {
+    // Use the caller's hub (fenced for unskip) for every attempt.
+    // Only hold the shared PR stripe while inspecting or advancing the
+    // batch. A concurrent webhook must be able to see the locked cursor.
+    pub(super) async fn finish_request(
+        &self,
+        hub: &dyn Hub,
+        key: &str,
+        id: &str,
+    ) -> std::result::Result<bool, StatusCode> {
+        loop {
+            let outcome = {
+                let _guard = self.lock(key).await;
+                record::completed(hub, key, id).await
+            };
+            match outcome {
+                Err(StatusCode::SERVICE_UNAVAILABLE) => backoff(hub).await,
+                other => return other,
+            }
+        }
+    }
+
+    pub(super) async fn reconcile(&self) -> Result<Vec<(&ForgejoForge, u64)>> {
+        let mut deferred = Vec::new();
         let hub = self.hub.as_ref();
         for key in hub
             .doc_keys(record::PENDING)
@@ -115,7 +125,8 @@ impl Ingress {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| invalid("invalid open issue number"))?;
                 match self.read(hub, repo, number, None).await {
-                    Ok(()) | Err(StatusCode::LOCKED) => {}
+                    Ok(()) => (),
+                    Err(StatusCode::LOCKED) => deferred.push((repo, number)),
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }
@@ -123,7 +134,28 @@ impl Ingress {
                 }
             }
         }
-        Ok(())
+        Ok(deferred)
+    }
+
+    // Only the identity is deferred. The startup snapshot can itself
+    // be stale by the time the kit has recovered the prior unskip.
+    pub(super) async fn refresh(&self, repo: &ForgejoForge, number: u64) {
+        let hub = self.hub.as_ref();
+        let key = record::key(&repo.repo, number);
+        loop {
+            if record::wait_for_unskip(hub, &key).await.is_ok() {
+                match self.read(hub, repo, number, None).await {
+                    Ok(()) => return,
+                    Err(StatusCode::LOCKED) => continue,
+                    Err(StatusCode::PAYLOAD_TOO_LARGE) => {
+                        tracing::error!(number, "forge snapshot exceeds the hub message limit");
+                        return;
+                    }
+                    Err(_) => (),
+                }
+            }
+            backoff(hub).await;
+        }
     }
 
     pub(super) async fn lock(&self, key: &str) -> tokio::sync::MutexGuard<'_, ()> {
