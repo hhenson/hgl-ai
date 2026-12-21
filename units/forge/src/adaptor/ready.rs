@@ -125,6 +125,9 @@ struct Intent {
     #[serde(default)]
     created: Option<u64>,
     pr: Option<u64>,
+    // Exact refs seen before an uncertain POST could be reconciled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tips: Vec<String>,
 }
 
 impl Intent {
@@ -133,6 +136,16 @@ impl Intent {
             "Refs #{}\n\n<!-- forge-task-{} -->",
             self.issue, self.marker
         )
+    }
+
+    async fn replay_tips(&self, hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> Result<()> {
+        for (index, head) in self.tips.iter().enumerate() {
+            let observation = record::Observation::Claim { head, index };
+            record::observe_cursor(hub, repo, pr, observation)
+                .await
+                .map_err(|_| retry())?;
+        }
+        Ok(())
     }
 }
 
@@ -355,7 +368,7 @@ async fn apply(
         Attempt::Unskip => lookup(hub, &key).await?,
         Attempt::Delivery => hub.doc_get(&key).await.map_err(|_| retry())?,
     };
-    let (mut intent, revision) = match saved {
+    let (mut intent, mut revision) = match saved {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
             if intent.repository != full
@@ -384,6 +397,7 @@ async fn apply(
                 unsent: true,
                 created: None,
                 pr: None,
+                tips: Vec::new(),
             },
             None,
         ),
@@ -393,11 +407,20 @@ async fn apply(
         return Err(refuse());
     }
     let request = attempt.request(&work.id);
-    // A lost POST response leaves a claim but no PR number. Recover
-    // ownership before reading the ref, since even a stale Ready may
-    // be the only witness to a move. Recheck the PR after comparison.
+    // Save exact tips on the claim before PR discovery can fail.
+    // They affect a PR only after ownership verification.
     let known = intent.pr.or(intent.created);
     let tracking = if !intent.unsent && known.is_none() {
+        let tip = row.branch_tip(repo).await?;
+        if intent.tips.last() != Some(&tip) {
+            intent.tips.push(tip);
+            let prior = revision.ok_or_else(retry)?;
+            revision = Some(
+                hub.doc_update(&key, json!(intent), prior)
+                    .await
+                    .map_err(|_| retry())?,
+            );
+        }
         let pr = ready.branch_pr().await?.ok_or_else(retry)?;
         if pr == issue || work.pr.is_some_and(|p| p != pr) {
             return Err(refuse());
@@ -418,7 +441,14 @@ async fn apply(
         }
         record::resume(hub, &pending).await.map_err(|_| retry())?;
         if known.is_none() {
-            ready.current(&intent, pr).await?;
+            let pull = ready.current(&intent, pr).await?;
+            intent.replay_tips(hub, repo, pr).await?;
+            let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
+            if intent.tips.last().map(String::as_str) != Some(indexed) {
+                record::observe_cursor(hub, repo, pr, record::Observation::Index(indexed))
+                    .await
+                    .map_err(|_| retry())?;
+            }
         }
         ready.live(Some((hub, pr))).await?
     } else {
@@ -508,11 +538,17 @@ async fn apply(
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
-    // The PR index can trail either exact ref read. Only use the PR
-    // snapshot once it agrees with both, never as an intervening move.
+    // A different SHA may be an intervening update, even when both
+    // exact reads agree. Preserve it before the second read can fail.
+    let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
+    if indexed != head {
+        record::observe_cursor(hub, repo, number, record::Observation::Index(indexed))
+            .await
+            .map_err(|_| retry())?;
+    }
     if ready.live(Some((hub, number))).await? != base
         || pull["base"]["sha"] != base
-        || pull["head"]["sha"] != head
+        || indexed != head
     {
         return Err(retry());
     }
@@ -520,11 +556,12 @@ async fn apply(
         pull: &pull,
         assigned: true,
     };
-    let (moved, progress) = record::observe_cursor(hub, name, number, observation)
+    let (moved, progress) = record::observe_cursor(hub, repo, number, observation)
         .await
         .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
+        intent.tips.clear();
         hub.doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| retry())?;

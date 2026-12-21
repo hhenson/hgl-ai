@@ -55,17 +55,9 @@ pub(super) async fn prove_current(
     let mut tip = initial;
     let mut visits = 0;
     let mut pending = progress.moves.as_slice();
-    // A legacy cursor can outlive its opening event. With no known
-    // predecessor or push position, the first observed ref may still
-    // be the opening itself. Match it there once, keeping it in the
-    // visit history so a later return remains ambiguous.
-    if progress.through == 0
-        && progress.gap_start.is_none()
-        && let Some((first, rest)) = pending.split_first()
-        && first == &tip
-    {
-        pending = rest;
-    }
+    // A legacy cursor may name a later publication than the original
+    // opening. Never count the opening itself as a pending ref move.
+    let mut indexed = progress.indexed.clone();
     for (action, (id, target)) in updates.iter().zip(targets) {
         tip = transition(action, &tip)?;
         if target.as_ref().is_some_and(|head| head != &tip) {
@@ -74,6 +66,7 @@ pub(super) async fn prove_current(
         // The ref transition supplies the target even if the timeline
         // range was empty. It still counts as a visit in the gap.
         if *id > progress.through {
+            indexed.remove(&tip);
             if pull["head"]["sha"] == tip {
                 visits += 1;
             }
@@ -87,7 +80,7 @@ pub(super) async fn prove_current(
     if pull["head"]["sha"] != tip {
         return Err(UPSTREAM);
     }
-    if !pending.is_empty() || !progress.identifies_visit(&tip, visits) {
+    if !indexed.is_empty() || !pending.is_empty() || !progress.identifies_visit(&tip, visits) {
         return Ok(None);
     }
     Ok(Some(updates.len() as u64))

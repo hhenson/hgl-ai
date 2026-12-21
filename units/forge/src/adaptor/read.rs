@@ -326,18 +326,18 @@ impl Ingress {
             // Ready. Keep the exact tip and retry the entire snapshot
             // before exposing a head or a thread count for the old tip.
             if let Some(row) = assignment {
+                row.replay_claim(hub, repo, number, &item)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
                 let tip = row
                     .branch_tip(repo)
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 if head != tip {
-                    record::observe_cursor(
-                        hub,
-                        &repo.repo,
-                        number,
-                        record::Observation::Branch(&tip),
-                    )
-                    .await?;
+                    record::observe_cursor(hub, repo, number, record::Observation::Branch(&tip))
+                        .await?;
+                    record::observe_cursor(hub, repo, number, record::Observation::Index(head))
+                        .await?;
                     return Err(StatusCode::BAD_GATEWAY);
                 }
             }
@@ -345,7 +345,7 @@ impl Ingress {
                 pull: &item,
                 assigned: assignment.is_some(),
             };
-            record::observe_cursor(hub, &repo.repo, number, observation).await?;
+            record::observe_cursor(hub, repo, number, observation).await?;
         }
         Ok(item)
     }

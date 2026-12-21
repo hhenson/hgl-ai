@@ -114,6 +114,13 @@ pub(super) async fn observe(
 pub(super) struct Progress {
     pub through: u64,
     pub moves: Vec<String>,
+    /// A disagreeing PR index can lag or lead a ref read. Require
+    /// evidence of these heads without guessing their order.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub indexed: BTreeSet<String>,
+    /// Number of pre-discovery branch observations already applied.
+    #[serde(default)]
+    pub claimed: usize,
     /// Lower bound on post-opening ref updates at the published head.
     #[serde(default)]
     pub updates: u64,
@@ -134,6 +141,10 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    pub fn has_gap(&self) -> bool {
+        !self.moves.is_empty() || !self.indexed.is_empty()
+    }
+
     // Forgejo exposes a live SHA but no ref generation. If that SHA
     // already occurs in the unresolved moves, a hook and both histories
     // can agree on the wrong visit, however many times we read them.
@@ -141,7 +152,7 @@ impl Progress {
     // Ready or hook has observed it ahead of snapshot publication.
     fn identifies_visit(&self, head: &str, visits: usize) -> bool {
         let Some((last, earlier)) = self.moves.split_last() else {
-            return true;
+            return self.indexed.is_empty() || visits == 1;
         };
         visits == 1
             && last == head
@@ -299,7 +310,7 @@ async fn pushes(
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
     };
-    if last <= progress.through || !progress.moves.is_empty() {
+    if last <= progress.through || progress.has_gap() {
         return Err(UPSTREAM);
     }
     // An empty range carries no target. A signed hook uses a live branch

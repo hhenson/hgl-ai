@@ -568,6 +568,124 @@ async fn unbound_opening_keeps_the_first_deferred_move_across_restart() {
 const RETURN: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
 #[tokio::test(start_paused = true)]
+async fn a_disagreeing_index_can_be_a_newer_visit_between_exact_reads() {
+    let (bus, state, ingress) = opened().await;
+    let b = at(&ingress, &state, NEXT);
+    // B82 and B84 are indistinguishable at the ref endpoint. Only the
+    // PR snapshot witnesses C83, and neither history includes it yet.
+    state.lock().unwrap().pulls[1]["head"]["sha"] = json!(RETURN);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, NEXT);
+    histories(&state, 82);
+    let before = bus.stored().len();
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    assert_eq!(bus.stored().len(), before);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 82));
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates.extend([RETURN, NEXT]);
+        f.timeline
+            .as_array_mut()
+            .unwrap()
+            .extend([push(83, RETURN), push(84, NEXT)]);
+    }
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 84).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_can_explain_an_unseen_index_head_before_the_exact_tip() {
+    let (bus, state, ingress) = opened().await;
+    let b = at(&ingress, &state, NEXT);
+    state.lock().unwrap().pulls[1]["head"]["sha"] = json!(RETURN);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    // Both histories now explain the mismatch as C82 followed by B83.
+    // Requiring B -> C -> B would manufacture a second visit to B.
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, NEXT);
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates = vec![RETURN, NEXT];
+        f.timeline = json!([push(81, HEAD), push(82, RETURN), push(83, NEXT)]);
+    }
+    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.last().unwrap().body["push"], 83);
+    assert_eq!(events.last().unwrap().body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_legacy_return_is_not_the_original_opening() {
+    let (bus, state, ingress) = opened().await;
+    // The last published head is B83, even though both histories end
+    // at D82. Its expired cursor no longer contains the head.
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates = vec![RETURN];
+        f.timeline = json!([push(81, HEAD), push(82, RETURN)]);
+    }
+    at(&ingress, &state, NEXT);
+    ingress.reconcile().await.unwrap();
+    legacy_cursor(&ingress, true).await;
+    let a = at(&ingress, &state, HEAD);
+    state.lock().unwrap().unavailable = true;
+    assert!(matches!(apply(&ingress, &a).await, Handled::Stuck(_)));
+    state.lock().unwrap().unavailable = false;
+    let restarted = start(&bus, &state);
+    let d = at(&restarted, &state, RETURN);
+    let before = bus.stored().len();
+    assert!(matches!(apply(&restarted, &d).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates.extend([NEXT, HEAD, RETURN]);
+        f.timeline.as_array_mut().unwrap().extend([
+            push(83, NEXT),
+            push(84, HEAD),
+            push(85, RETURN),
+        ]);
+    }
+    recover_on_distinct_head(&bus, &state, &restarted, &d, 85).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_pr_discovery_preserves_the_tip_after_lost_create() {
+    failed_discovery(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_hook_replays_the_tip_saved_before_pr_discovery() {
+    failed_discovery(true).await;
+}
+
+async fn failed_discovery(hook_first: bool) {
+    let (bus, state, ingress) = unbound_opening().await;
+    let c = at(&ingress, &state, RETURN);
+    let delayed = sync_hook(&state);
+    at(&ingress, &state, NEXT);
+    state.lock().unwrap().fail_after_post = true;
+    assert!(matches!(apply(&ingress, &c).await, Handled::Stuck(_)));
+    state.lock().unwrap().fail_after_post = false;
+    if hook_first {
+        let restarted = start(&bus, &state);
+        at(&restarted, &state, RETURN);
+        {
+            let mut f = state.lock().unwrap();
+            f.timeline = json!([push(81, HEAD), push(82, RETURN)]);
+            f.ref_updates = vec![RETURN];
+        }
+        delivery(&restarted, delayed).await.unwrap();
+        assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 82));
+    }
+    reject_old_push(bus, state.clone(), false).await;
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn ready_does_not_count_a_lagging_pr_as_two_more_moves() {
     lagging_index(false).await;
 }

@@ -518,7 +518,7 @@ impl Record {
                     let pr = self.about.pr.ok_or(BAD)?;
                     let progress = order::progress(prior)?;
                     // Leave the resolving hook eligible for publication.
-                    if progress.moves.is_empty() && !progress.needs_sync {
+                    if !progress.has_gap() && !progress.needs_sync {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
                     let (position, length) = sync::activity_position(repo, pr, pull).await?;

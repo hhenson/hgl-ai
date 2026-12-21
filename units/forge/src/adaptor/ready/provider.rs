@@ -12,6 +12,32 @@ impl Assignment {
     pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
         tip(repo, &self.branch).await
     }
+
+    // A scan or sync may recover this PR before the next Ready attempt.
+    // Only import the claim's observations after verifying its marker.
+    pub(in crate::adaptor) async fn replay_claim(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+        pull: &Value,
+    ) -> Result<()> {
+        let key = super::binding_key(&self.repo, self.issue);
+        let Some(doc) = hub.doc_get(&key).await.map_err(|_| retry())? else {
+            return Ok(());
+        };
+        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+        if !intent.tips.is_empty()
+            && intent.pr.is_none()
+            && intent.repository == repo.full(&self.repo)
+            && intent.issue == self.issue
+            && intent.writer_id == self.writer_id
+            && intent.matches(number, pull)
+        {
+            intent.replay_tips(hub, repo, number).await?;
+        }
+        Ok(())
+    }
 }
 
 async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
@@ -67,7 +93,7 @@ impl Ready<'_> {
         let base = tip(self.repo, self.base).await?;
         let tip = row.branch_tip(self.repo).await?;
         if let Some((hub, pr)) = tracking {
-            record::observe_cursor(hub, &row.repo, pr, record::Observation::Branch(&tip))
+            record::observe_cursor(hub, self.repo, pr, record::Observation::Branch(&tip))
                 .await
                 .map_err(|_| retry())?;
         }
@@ -177,24 +203,25 @@ impl Ready<'_> {
             .pr_value(&self.assignment.repo, number, MAX_JSON)
             .await
             .map_err(|_| retry())?;
-        for side in ["head", "base"] {
-            if !pull[side]["repo"]["full_name"]
-                .as_str()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&intent.repository))
-            {
-                return Err(refuse());
-            }
-        }
-        if pull["number"] != number
-            || pull["state"] != "open"
-            || pull["merged"] != false
-            || pull["user"]["id"] != intent.writer_id
-            || pull["head"]["ref"] != intent.branch
-            || pull["base"]["ref"] != intent.base
-            || (intent.pr.is_none() && pull["body"] != intent.body())
-        {
+        if !intent.matches(number, &pull) {
             return Err(refuse());
         }
         Ok(pull)
+    }
+}
+
+impl Intent {
+    fn matches(&self, number: u64, pull: &Value) -> bool {
+        ["head", "base"].iter().all(|side| {
+            pull[*side]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&self.repository))
+        }) && pull["number"] == number
+            && pull["state"] == "open"
+            && pull["merged"] == false
+            && pull["user"]["id"] == self.writer_id
+            && pull["head"]["ref"] == self.branch
+            && pull["base"]["ref"] == self.base
+            && (self.pr.is_some() || pull["body"] == self.body())
     }
 }

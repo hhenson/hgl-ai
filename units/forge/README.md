@@ -113,20 +113,25 @@ saves both the timeline position and the branch update count.
 
 Both histories can lag the live branch. Tracking starts on the assigned
 branch even if a scan or hook published the opening before the first
-binding. After a lost create reply, Ready verifies the PR number,
-writer and marker before checking the branch. It saves exact task
-branch tips under the PR lock before comparison and on the final
-check, including a tip that supersedes the request. For assigned
-branches, scans and webhooks also check the exact ref. A PR snapshot
-that disagrees with the ref waits for retry without recording a move
-back to the indexed head.
+binding. After a lost create reply, Ready saves exact task branch tips
+on the create claim before listing PRs. Once the repository, branch,
+writer and marker match, Ready, scans and hooks can replay those tips
+under the PR lock. Each cursor update saves the replay position too.
+Ready checks the branch again before comparison and on the final
+check, including a tip that supersedes the request.
+
+For assigned branches, scans and webhooks also check the exact ref.
+A PR snapshot that disagrees with the ref waits for retry. Previously
+observed heads can explain a lagging index. An unexplained head must
+appear in the verified histories before binding, even after restart.
+The index alone cannot establish the order of the visits.
 
 For an older cursor, the adaptor recovers the published head
 from its opening event or a matching snapshot digest and stores it
 with the first observation. An expired event with a different digest
-still requires a verified push. If the first observation matches the
-opening in the activity feed, it can account for that position once.
-Later moves still require post-opening updates in order.
+still requires a verified push. The adaptor checks the digest before
+comparison can fail. The original opening in the activity feed cannot
+identify the head of a later expired cursor.
 
 A published head change raises the minimum update count by at least one
 and records any moves missing from the timeline. Only updates through

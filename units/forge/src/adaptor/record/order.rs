@@ -62,6 +62,8 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
 
 pub(in crate::adaptor) enum Observation<'a> {
     Branch(&'a str),
+    Index(&'a str),
+    Claim { head: &'a str, index: usize },
     Snapshot { pull: &'a Value, assigned: bool },
 }
 
@@ -72,12 +74,14 @@ pub(in crate::adaptor) enum Observation<'a> {
 // A different head must account for the missed observation in order.
 pub(in crate::adaptor) async fn observe_cursor(
     hub: &dyn Hub,
-    repo: &str,
+    repo: &ForgejoForge,
     pr: u64,
     observation: Observation<'_>,
 ) -> Outcome<(bool, sync::Progress)> {
     let (head, pull, assigned) = match observation {
-        Observation::Branch(head) => (head, None, true),
+        Observation::Branch(head) | Observation::Index(head) | Observation::Claim { head, .. } => {
+            (head, None, true)
+        }
         Observation::Snapshot { pull, assigned } => (
             crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
             Some(pull),
@@ -85,7 +89,7 @@ pub(in crate::adaptor) async fn observe_cursor(
         ),
     };
     let about = About {
-        repo: Some(repo.into()),
+        repo: Some(repo.repo.clone()),
         pr: Some(pr),
         head: Some(head.into()),
         ..Default::default()
@@ -98,12 +102,46 @@ pub(in crate::adaptor) async fn observe_cursor(
         return Ok((false, sync::Progress::default()));
     }
     let mut seen = progress(&cursor.value)?;
+    // Commit each imported tip and its position in the same cursor
+    // write. Replay after a failed write or a scan cannot invent moves.
+    if let Observation::Claim { index, .. } = observation {
+        if index < seen.claimed {
+            return Ok((false, seen));
+        }
+        if index != seen.claimed || !crate::fact::exact_commit(head) {
+            return Err(BAD);
+        }
+        seen.claimed += 1;
+    }
     let tracked = cursor.value.get("progress").is_some();
     if !tracked && !assigned {
         return Ok((false, seen));
     }
     let legacy = cursor.value.get("open_head").is_none();
-    if legacy && let Some(previous) = legacy_head(hub, &cursor.value, &about, pull).await? {
+    let mut recovered = None;
+    if legacy {
+        recovered = legacy_head(hub, &cursor.value, &about, pull).await?;
+        // After a failed comparison this snapshot may never be seen
+        // again. Only the stored digest can anchor an expired event.
+        if recovered.is_none()
+            && matches!(observation, Observation::Branch(_))
+            && let Ok(snapshot) = repo.pr_value(&repo.repo, pr, crate::MAX_JSON).await
+            && snapshot["number"] == pr
+            && snapshot["state"] == "open"
+            && let Some(indexed) = crate::sha_at(&snapshot, "/head/sha")
+        {
+            let candidate = About {
+                head: Some(indexed.into()),
+                ..about
+            };
+            if cursor.value["value"] == open_value(&candidate, &snapshot) {
+                recovered = candidate.head;
+            } else if indexed != head {
+                seen.indexed.insert(indexed.to_owned());
+            }
+        }
+    }
+    if let Some(previous) = recovered {
         // A ref alone cannot match the opening digest. The PR read can
         // still prove that this provisional observation was unchanged.
         if cursor.value["observed_head"] == previous {
@@ -125,8 +163,19 @@ pub(in crate::adaptor) async fn observe_cursor(
         .map(|_| crate::sha_at(&cursor.value, "/observed_head").ok_or(BAD))
         .transpose()?;
     let last = seen.moves.last().map(String::as_str).or(first).or(previous);
-    if last == Some(head) {
-        if tracked && !legacy {
+    if matches!(observation, Observation::Index(_)) {
+        // Previously observed heads already explain index lag. For an
+        // unseen SHA, neither a lag nor a newer visit is established.
+        if !moved
+            || first == Some(head)
+            || seen.gap_start.as_deref() == Some(head)
+            || seen.moves.iter().any(|h| h == head)
+            || !seen.indexed.insert(head.to_owned())
+        {
+            return Ok((moved, seen));
+        }
+    } else if last == Some(head) {
+        if tracked && !legacy && !matches!(observation, Observation::Claim { .. }) {
             return Ok((moved, seen));
         }
     } else if seen.moves.is_empty() && first.is_none() {
@@ -184,8 +233,8 @@ impl Record {
                 // A live read may already have counted this intermediate
                 // push in its activity position before its timeline row
                 // arrived. Follow the current snapshot without rewinding.
-                stale = !moved || seen.live || seen.needs_sync || !seen.moves.is_empty();
-            } else if !seen.moves.is_empty() || seen.needs_sync {
+                stale = !moved || seen.live || seen.needs_sync || seen.has_gap();
+            } else if seen.has_gap() || seen.needs_sync {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
                     (Some(id), updates) if id == push => self.observed_updates = updates,
@@ -263,6 +312,7 @@ impl Record {
         if let Some(push) = self.position() {
             seen.through = push;
             seen.moves.clear();
+            seen.indexed.clear();
             seen.gap_start = None;
         } else if let Some(head) = self.about.head.as_ref()
             && let Some(old) = crate::sha_at(previous, "/open_head")
