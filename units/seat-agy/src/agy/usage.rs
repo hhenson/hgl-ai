@@ -287,13 +287,27 @@ pub struct Sources<'a> {
     pub timeout: Duration,
 }
 
-/// `usage`: the login's record. A login with no saved credentials is not signed in,
-/// before any CLI starts.
-pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<UsageRecord, Skipped> {
-    if !super::auth::present(src.dir) {
+/// Resolve the active layout before asking for models or usage.
+pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Skipped> {
+    if super::auth::active(cfg)
+        .await
+        .map_err(|e| {
+            if e.not_installed {
+                Skipped::new("CLI is not installed")
+            } else {
+                Skipped::new(&e.why)
+            }
+        })?
+        .is_none()
+    {
         return Err(Skipped::new("not signed in"));
     }
-
+    let src = &Sources {
+        agy: &cfg.program,
+        env: &cfg.env,
+        dir: &cfg.home.join(super::auth::NATIVE),
+        timeout: cfg.usage_timeout,
+    };
     probe(src).await?;
     let (success, bytes) = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
     let result: serde_json::Value = serde_json::from_slice(&bytes)
@@ -312,7 +326,7 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
     Ok(UsageRecord {
         runtime: "agy",
         account: account_fingerprint(&account),
-        host: host.to_string(),
+        host: cfg.host.clone(),
         plan: None,
         observed_at: utc_stamp(now),
         collected_at: utc_stamp(now),

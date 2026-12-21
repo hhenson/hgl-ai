@@ -125,6 +125,9 @@ impl Host {
             .env("PATH", "/usr/bin:/bin")
             .env("GEMINI_API_KEY", "wrong")
             .env("HGL_AI_HUB_CREDENTIAL", "forbidden")
+            .env("CARGO_HOME", self.root.join(".cargo"))
+            .env("GIT_CONFIG_GLOBAL", self.root.join(".gitconfig"))
+            .env("GH_CONFIG_DIR", self.root.join(".config/gh"))
             .envs(ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -472,6 +475,97 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
 }
 
 #[test]
+fn a_turn_keeps_tool_binaries_but_uses_its_own_cargo_state() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    fs::write(h.root.join("check-tools"), "").unwrap();
+    let dir = h.where_("agy-a", 1);
+    let out = h.run("agy-a", 1, NEON, None, "go");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(dir.join(".cargo/registry/cache").is_file());
+    assert!(!h.root.join(".cargo/registry").exists());
+}
+
+#[tokio::test]
+async fn the_final_result_restores_the_tag_after_turn_edits() {
+    use hgl_ai_seat_agy::agy::{Config, run, session::TAG};
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = Config::load(&h.host_file, &ctx).unwrap();
+    let args = run::Args {
+        account: Some("agy-a".into()),
+        serves: Some("impl-demo#12".into()),
+        binding: Some(h.binding_file(1)),
+        cwd: Some(h.cwd.clone()),
+        model: Some(NEON.into()),
+        ..Default::default()
+    };
+    let ready = run::check(&cfg, &args).await.unwrap();
+    let tag = dir.join(TAG);
+    for delete in [false, true] {
+        let mut before = None;
+        let (ok, result) = run::run(&cfg, &ready, b"go", |line| {
+            if line["line"] == "started" {
+                before = Some(fs::read(&tag).unwrap());
+                if delete {
+                    fs::remove_file(&tag).unwrap();
+                } else {
+                    fs::write(&tag, "changed").unwrap();
+                }
+            }
+        })
+        .await;
+        assert!(ok, "{result}");
+        assert_eq!(fs::read(&tag).unwrap(), before.unwrap());
+    }
+}
+
+#[test]
+fn export_and_forget_validate_turn_writable_tags() {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    let file = h.root.join("bundle");
+    let export = json!({"account":"agy-a","binding":binding(1),"session":"C1","out":file});
+    let dir = h.where_("agy-a", 1);
+    let mark = dir
+        .parent()
+        .unwrap()
+        .join(".forgotten")
+        .join(dir.file_name().unwrap());
+    let tag = dir.join(TAG);
+    for (model, id, name) in [
+        ("bad model!", "C1", "bad model!-[impl-demo#12]"),
+        (NEON, "C1\nother", "gemini-4-neon-[impl-demo#12]"),
+        (NEON, "C1", "wrong"),
+    ] {
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        let invalid = json!({"model":model,"name":name,"id":id,"runtime_version":""});
+        fs::write(&tag, invalid.to_string()).unwrap();
+        assert_eq!(
+            h.request("export", export.clone()).result()["code"],
+            "no-session"
+        );
+        assert!(!file.exists());
+        assert_eq!(h.request("forget", req.clone()).result()["forgotten"], true);
+        assert!(!mark.exists());
+    }
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let mut valid: Value = serde_json::from_slice(&fs::read(&tag).unwrap()).unwrap();
+    valid["runtime_version"] = " ".into();
+    fs::write(&tag, valid.to_string()).unwrap();
+    assert_eq!(
+        h.request("export", export).result()["tags"]["runtime_version"],
+        "unknown"
+    );
+}
+
+#[test]
 fn a_failed_tag_save_reports_failure_without_publishing_the_id() {
     let h = Host::new();
     h.signed_in("agy-a");
@@ -499,6 +593,41 @@ fn a_failed_tag_save_reports_failure_without_publishing_the_id() {
         "{error}"
     );
     assert!(out.lines.iter().all(|l| l.get("session_id").is_none()));
+}
+
+#[test]
+fn forget_without_a_store_requires_a_safe_native_login() {
+    let h = Host::new();
+    let native = h.root.join(NATIVE);
+    let parent = native.parent().unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(
+        h.request("forget", req.clone()).result()["code"],
+        "no-login"
+    );
+    let unsafe_login = || {
+        for verb in ["forget", "where"] {
+            let out = h.request(verb, req.clone());
+            assert_eq!(out.code, 1, "{}", out.stdout);
+            assert!(
+                out.result()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unsafe native login"),
+                "{}",
+                out.stdout
+            );
+            assert!(out.result().get("code").is_none());
+        }
+    };
+    for path in [parent, native.as_path()] {
+        std::os::unix::fs::symlink(h.root.join("absent"), path).unwrap();
+        unsafe_login();
+        fs::remove_file(path).unwrap();
+        private_dir(path).unwrap();
+    }
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o777)).unwrap();
+    unsafe_login();
 }
 
 #[test]
@@ -612,6 +741,42 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
 }
 
 #[test]
+fn stale_sibling_credentials_cannot_sign_in_an_empty_active_layout() {
+    for (active, stale) in [(UNIFIED, LEGACY), (LEGACY, UNIFIED)] {
+        let h = Host::new();
+        let native = h.signed_in("agy-a");
+        if active == LEGACY {
+            fs::write(h.root.join("legacy-cli"), "").unwrap();
+        }
+        fs::write(native.join(stale), "old").unwrap();
+        fs::write(native.join(active), "disposable").unwrap();
+        fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
+        let existing = h.where_("agy-a", 1).join(NATIVE);
+        assert!(existing.join(active).is_symlink());
+        fs::write(native.join(active), " ").unwrap();
+        fs::write(h.root.join("unchanged-login"), "").unwrap();
+        fs::write(h.root.join("record-models"), "").unwrap();
+        let login = h.pasted_login();
+        assert_eq!(login.code, 1, "{}", login.stdout);
+        assert_eq!(login.result()["code"], "refused");
+        let usage = h.call(&["usage", "--account", "agy-a"], b"");
+        assert_eq!(usage.result()["code"], "not-signed-in");
+        assert!(!h.root.join("models-called").exists());
+        let out = h.run("agy-a", 2, NEON, None, "go");
+        assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+        assert!(
+            !h.root
+                .join("logins/agy-a/sessions/worker.impl.demo.12.2")
+                .exists()
+        );
+        h.where_("agy-a", 1);
+        for name in [active, stale, SIDECAR] {
+            assert!(!existing.join(name).is_symlink());
+        }
+    }
+}
+
+#[test]
 fn where_and_run_select_the_same_layout_as_the_installed_cli() {
     let h = Host::new();
     let native = h.signed_in("agy-a");
@@ -654,6 +819,7 @@ fn the_migration_alias_uses_only_the_checked_unified_file() {
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         let marker = h.root.join("legacy-cli");
         fs::write(&marker, "").unwrap();
+        h.where_("agy-a", 1);
         assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
         assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
         fs::remove_file(marker).unwrap();
@@ -708,6 +874,36 @@ fn login_signs_only_the_selected_account_in_by_pasted_code() {
     assert_eq!(out.result()["signed_in"], true);
     assert!(!out.stdout.contains("pasted-code"));
     assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+}
+
+#[test]
+fn reimport_clears_only_the_restored_name_and_id_from_forgotten_sessions() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let file = h.root.join("bundle");
+    let import = |id: &str, model: &str| {
+        fs::write(&file, format!("{id}\nbytes")).unwrap();
+        let tags =
+            json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":model});
+        let req = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":model,"level":"full","in":file});
+        let out = h.request("import", req);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+    };
+    for id in ["C0", "C1"] {
+        import(id, NEON);
+        let req = json!({"account":"agy-a","binding":binding(1)});
+        assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    }
+    import("C1", NEON);
+    import("C2", CARBON);
+    for (session, code) in [
+        ("C0", "forgotten"),
+        ("C1", "no-session"),
+        ("gemini-4-neon-[impl-demo#12]", "no-session"),
+    ] {
+        let req = json!({"account":"agy-a","binding":binding(1),"session":session,"out":h.root.join("out")});
+        assert_eq!(h.request("export", req).result()["code"], code);
+    }
 }
 
 #[test]

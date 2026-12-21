@@ -2,7 +2,7 @@
 //! The vendor file layout and handover levels await #2450 on the real CLI.
 use super::auth;
 use hgl_ai_kit::adaptor::{
-    binding::Binding,
+    binding::{Binding, model_ok},
     login::{self, private_dir},
     stamp::sha256_hex,
 };
@@ -88,7 +88,7 @@ fn binding_path(login: &Path, path: PathBuf) -> io::Result<PathBuf> {
     local(login, path.strip_prefix(login).unwrap())
 }
 
-fn directory(login: &Path, b: &Binding) -> io::Result<PathBuf> {
+pub(super) fn directory(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     binding_path(login, login::binding_dir(login, b))
 }
 
@@ -99,22 +99,62 @@ pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+fn binding_link(target: &Path, native: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    match target.join(name).read_link() {
+        Ok(path)
+            if path.as_os_str() == native.join(name).as_os_str()
+                || (name == auth::LEGACY && path.as_os_str() == auth::UNIFIED) =>
+        {
+            Ok(Some(path))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => Err(io::Error::other("unexpected login in binding")),
+    }
+}
+
+/// Under Seatbelt, where has selected the layout before cap grants reads.
+/// Inspect links in the binding only. Even metadata on native siblings
+/// may be denied. Open the pinned regular files directly with O_NOFOLLOW.
+pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'static str>> {
+    let target = local(dir, Path::new(auth::NATIVE))?;
+    let unified = binding_link(&target, native, auth::UNIFIED)?;
+    let legacy = binding_link(&target, native, auth::LEGACY)?;
+    let sidecar = binding_link(&target, native, auth::SIDECAR)?;
+    let (name, source) = match (unified, legacy, sidecar) {
+        (None, None, None) => return Ok(None),
+        (Some(file), None, sidecar) => {
+            if sidecar.is_some_and(|p| auth::read(&p).is_none()) {
+                return Err(io::Error::other("unreadable login sidecar"));
+            }
+            (auth::UNIFIED, file)
+        }
+        (None, Some(file), None) if file.is_absolute() => (auth::LEGACY, file),
+        (Some(file), Some(alias), None) if alias == Path::new(auth::UNIFIED) => {
+            (auth::LEGACY, file)
+        }
+        _ => return Err(io::Error::other("invalid login links in binding")),
+    };
+    if !auth::nonblank(&source) {
+        return Err(io::Error::other("binding is not signed in"));
+    }
+    Ok(Some(name))
+}
+
 /// Agy uses HOME for both login and sessions (#2453). Only fixed files
 /// under the original home can supply the login. Never follow a changed link.
-pub fn link_login(home: &Path, dir: &Path, version: Option<&str>) -> io::Result<()> {
+pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()> {
     let native = home.join(auth::NATIVE);
     if !auth::safe_login(&native) {
         return Err(io::Error::other("unsafe native login"));
     }
-    let token = auth::token(&native, version)?;
-    let alias = token == auth::LEGACY && auth::migration_alias(&native);
+    let alias = token == Some(auth::LEGACY) && auth::migration_alias(&native);
     let target = local(dir, Path::new(auth::NATIVE))?;
     for name in auth::AGY_TOKEN_FILES.into_iter().chain([auth::SIDECAR]) {
         let src = native.join(name);
         let dst = target.join(name);
-        let wanted = name == token
+        let wanted = Some(name) == token
             || (name == auth::UNIFIED && alias)
-            || (name == auth::SIDECAR && token == auth::UNIFIED && src.exists());
+            || (name == auth::SIDECAR && token == Some(auth::UNIFIED) && src.exists());
         // Reproduce the migration alias locally. Only regular native files
         // ever receive absolute links (and a read grant from cap).
         let link = if alias && name == auth::LEGACY {
@@ -125,11 +165,7 @@ pub fn link_login(home: &Path, dir: &Path, version: Option<&str>) -> io::Result<
         if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
             return Err(io::Error::other("unsafe login file"));
         }
-        if dst.symlink_metadata().is_ok() {
-            let old = dst.read_link()?;
-            if old != src && !(name == auth::LEGACY && old == Path::new(auth::UNIFIED)) {
-                return Err(io::Error::other("unexpected login in binding"));
-            }
+        if let Some(old) = binding_link(&target, &native, name)? {
             if wanted && old == link {
                 continue;
             }
@@ -173,8 +209,12 @@ fn publish_bundle(out: &Path, mut source: impl Read) -> io::Result<()> {
     Ok(())
 }
 
-pub fn read_tag(dir: &Path) -> Option<Tag> {
-    serde_json::from_slice(&read(&dir.join(TAG), MAX_TAG).ok()?).ok()
+// Turn-writable data must be checked before export or copying anything
+// into the account's forgotten-session records.
+fn read_tag(dir: &Path, b: &Binding) -> Option<Tag> {
+    let tag: Tag = serde_json::from_slice(&read(&dir.join(TAG), MAX_TAG).ok()?).ok()?;
+    (model_ok(&tag.model) && id_ok(&tag.id) && tag.name == b.session_name(&tag.model))
+        .then_some(tag)
 }
 
 fn encode_tag(tag: &Tag) -> io::Result<Vec<u8>> {
@@ -200,10 +240,9 @@ fn conversation(dir: &Path, id: &str) -> io::Result<PathBuf> {
 }
 
 fn selected(dir: &Path, b: &Binding, session: &str) -> Result<Tag, Refusal> {
-    read_tag(dir)
+    read_tag(dir, b)
         .filter(|t| {
-            t.name == b.session_name(&t.model)
-                && (t.id == session || t.name == session)
+            (t.id == session || t.name == session)
                 && conversation(dir, &t.id).is_ok_and(|p| {
                     p.symlink_metadata()
                         .is_ok_and(|m| m.is_file() && m.nlink() == 1 && m.len() > 0)
@@ -254,6 +293,7 @@ pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Ex
         runtime_version: tag
             .runtime_version
             .clone()
+            .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "unknown".into()),
         tag,
         sha256: sha256_hex(&bytes),
@@ -327,7 +367,24 @@ pub fn import(
         .and_then(|file| write(&file, &data))
         .and_then(|()| write(&dir.join(TAG), &encoded))
         .map_err(|e| Refusal::io("saving conversation", e))?;
+    clear_forgotten(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
     Ok(tag)
+}
+
+// Reimport restores this id and name, leaving other entries intact.
+fn clear_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
+    let mark = binding_path(login, login::forgotten_mark(login, b))?;
+    let text = match fs::read_to_string(&mark) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let kept: String = text
+        .lines()
+        .filter(|l| *l != tag.name && *l != tag.id)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    write(&mark, kept.as_bytes())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -346,7 +403,7 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     }
-    let tag = read_tag(&dir);
+    let tag = read_tag(&dir, b);
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     if let Some(parent) = mark.parent() {
         private_dir(parent)?;

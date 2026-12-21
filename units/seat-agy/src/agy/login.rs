@@ -211,7 +211,7 @@ pub async fn login(
         Some(r) => r?,
         None => return Err(failed("timed-out", "the sign-in was not done in time")),
     };
-    if !ok || !auth::safe_login(&dir) || !auth::present(&dir) {
+    if !ok || !auth::safe_login(&dir) || !matches!(auth::active(cfg).await, Ok(Some(_))) {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
     Ok(json!({"account": account, "signed_in": true, "code": shown}))

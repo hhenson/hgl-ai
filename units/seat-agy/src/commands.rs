@@ -168,7 +168,9 @@ impl SeatAgy<'_> {
         let cfg = self
             .config(ctx)
             .map_err(|e| cannot_start(format!("{e:#}")))?;
-        let ready = run::check(&cfg, &args).map_err(cannot_start)?;
+        let ready = runtime(run::check(&cfg, &args))
+            .map_err(|e| cannot_start(format!("the runtime: {e}")))?
+            .map_err(cannot_start)?;
         let mut prompt = Vec::new();
         stdin
             .take(run::MAX_PROMPT as u64 + 1)
@@ -412,7 +414,11 @@ fn store_of(cfg: &Config, account: &str, missing: &str) -> anyhow::Result<Option
     // A successful native login does not itself create a binding store.
     match cfg.logins.checked(account) {
         Ok(dir) => Ok(Some(dir)),
-        Err(LoginError::Missing(_)) => Ok(None),
+        Err(LoginError::Missing(_)) => {
+            cfg.check_login(account)
+                .map_err(|e| login_error(e, account, Some(missing)))?;
+            Ok(None)
+        }
         Err(e) => Err(login_error(e, account, Some(missing))),
     }
 }
@@ -434,14 +440,7 @@ fn str_of<'a>(req: &'a Value, k: &str) -> &'a str {
 
 fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
     login_of(cfg, account, Some("no-login"))?;
-    let login = cfg.home.join(crate::agy::auth::NATIVE);
-    let src = crate::agy::usage::Sources {
-        agy: &cfg.program,
-        env: &cfg.env,
-        dir: &login,
-        timeout: cfg.usage_timeout,
-    };
-    let got = runtime(crate::agy::usage::collect(&src, &cfg.host, account))?;
+    let got = runtime(crate::agy::usage::collect(cfg, account))?;
     match got {
         Ok(record) => Ok(serde_json::to_value(record)?),
         Err(s) if s.code == Some("not-signed-in") => Err(refuse(
@@ -568,16 +567,9 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
-    let native = cfg.home.join(crate::agy::auth::NATIVE);
-    if crate::agy::auth::present(&native) {
-        let version = if crate::agy::auth::both_layouts(&native) {
-            Some(runtime(crate::agy::version(cfg))?.map_err(|e| refuse(None, e.why))?)
-        } else {
-            None
-        };
-        session::link_login(&cfg.home, &dir, version.as_deref())
-            .map_err(|e| refuse(None, format!("binding login: {e}")))?;
-    }
+    let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
+    session::link_login(&cfg.home, &dir, token)
+        .map_err(|e| refuse(None, format!("binding login: {e}")))?;
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 

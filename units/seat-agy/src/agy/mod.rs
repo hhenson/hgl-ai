@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use hgl_ai_kit::adaptor::login::Logins;
+use hgl_ai_kit::adaptor::login::{LoginError, Logins};
 use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
 use hgl_ai_kit::adaptor::unattended;
 
@@ -42,6 +42,9 @@ const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
         "HGL_AI_HUB_CREDENTIAL",
         "HGL_AI_FORGE_TOKEN",
         "XDG_CONFIG_HOME",
+        "CARGO_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GH_CONFIG_DIR",
     ],
     exclude_prefixes: &[
         "ANTIGRAVITY_",
@@ -106,21 +109,25 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn checked(
-        &self,
-        account: &str,
-    ) -> Result<PathBuf, hgl_ai_kit::adaptor::login::LoginError> {
-        use hgl_ai_kit::adaptor::login::LoginError;
+    pub fn native(&self, account: &str) -> Result<PathBuf, LoginError> {
         if self.account.as_deref() != Some(account) {
             return Err(LoginError::Missing(self.logins.dir(account)));
         }
         let native = self.home.join(auth::NATIVE);
-        if !native.exists() {
-            return Err(LoginError::Missing(native));
-        }
+        auth::check_dirs(&native)?;
+        Ok(native)
+    }
+
+    pub fn check_login(&self, account: &str) -> Result<(), LoginError> {
+        let native = self.native(account)?;
         if !auth::safe_login(&native) {
             return Err(LoginError::Unusable("unsafe native login"));
         }
+        Ok(())
+    }
+
+    pub fn checked(&self, account: &str) -> Result<PathBuf, LoginError> {
+        self.check_login(account)?;
         match self.logins.checked(account) {
             Err(LoginError::Missing(_)) => {
                 self.logins
@@ -310,6 +317,9 @@ mod tests {
             "HGL_AI_HUB_CREDENTIAL",
             "ANTIGRAVITY_CONFIG_REL_DIR",
             "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "CARGO_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GH_CONFIG_DIR",
         ] {
             assert!(!LOGIN_ENV.allows(key.as_ref()));
         }

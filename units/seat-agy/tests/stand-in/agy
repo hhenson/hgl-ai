@@ -4,6 +4,7 @@ set -eu
 umask 077
 test "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = 1
 test -z "${GEMINI_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
+test -z "${CARGO_HOME+x}${GIT_CONFIG_GLOBAL+x}${GH_CONFIG_DIR+x}"
 dir=$HOME/.gemini/antigravity-cli
 token=$dir/antigravity-oauth-token-unified
 version=1.6.1
@@ -18,7 +19,9 @@ case "$1" in
     echo 'Open https://login.example/authorize' >&2
     IFS= read -r code
     test "$code" = pasted-code-0f3a
-    echo disposable > "$token"
+    if ! test -f "$HOME/unchanged-login"; then
+        echo disposable > "$token"
+    fi
     if test -f "$HOME/verbose-login"; then
         # More than the address search limit on each pipe, with no newlines.
         awk 'BEGIN { for (i=0; i<32768; i++) printf "%064d", i }'
@@ -28,6 +31,9 @@ case "$1" in
 esac
 test "$AGY_CLI_NONINTERACTIVE_HEADLESS" = 1
 test "$AGY_CLI_INTERACTIVE_HEADLESS" = 0
+if test "$1" = models && test -f "$HOME/record-models"; then
+    touch "$HOME/models-called"
+fi
 test "$(cat "$token")" = disposable
 case "$1" in
   models) echo fixture-model; exit 0 ;;
@@ -38,6 +44,12 @@ case "$1" in
 esac
 test "$1 $2 $3 $4 $5" = '--input-format stream-json --output-format stream-json --model'
 test -L "$token"
+if test -f "${0%/*}/check-tools"; then
+    test "$RUSTUP_HOME" = "${0%/*}/.rustup"
+    case ":$PATH:" in *":${0%/*}/.cargo/bin:"*) ;; *) exit 9 ;; esac
+    mkdir -p "$HOME/.cargo/registry"
+    echo cache > "$HOME/.cargo/registry/cache"
+fi
 shift 6
 id=C1
 if test "$1" = --conversation; then

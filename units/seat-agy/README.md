@@ -19,6 +19,8 @@ the user’s `.gemini/antigravity-cli`. The adaptor checks ownership, file type 
 write permissions. When both layouts exist the CLI version selects the legacy
 token before 1.6 and unified from 1.6 onward. Only the #2458 migration link
 from the legacy name to the same directory’s checked unified file is allowed.
+A blank active token leaves the binding signed out even if the other file
+still holds an old token.
 
 `where` prepares `<logins>/<account>/sessions/<binding>`. Keys with uppercase
 letters use `case-` plus the key’s lowercase SHA-256 digest so case-insensitive
@@ -26,10 +28,13 @@ storage separates both homes and forgotten-session records. Only that directory
 becomes HOME for a turn, including its `models` preflight. It links the
 selected native token and its optional unified session file. Cap needs the
 checked file reads in #2730 before confined deployment. A denied read stops
-the turn. On macOS a positive Seatbelt check enables the v2 vendor override
+the turn. Under Seatbelt the turn validates the prepared links and reads
+only their pinned native files. On macOS a positive Seatbelt check enables the v2 vendor override
 `--sandbox=false` for the confined turn. A capture stays in this directory
 and the result gives its path. Export and forget can reach the configured
 account’s existing sessions after the native login is removed.
+Cargo’s executable path and the Rust toolchain stay available. Cargo state,
+Git configuration and GitHub CLI configuration follow the binding home.
 
 ## Source and proof
 

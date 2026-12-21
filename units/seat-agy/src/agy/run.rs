@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::command::{TurnInput, command};
 use super::parser::Parser;
 use super::session::{self, Tag};
-use super::{Config, SECRET_KEYS, UNATTENDED};
+use super::{Config, SECRET_KEYS, UNATTENDED, auth};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
 use hgl_ai_kit::adaptor::login::{LoginError, private_dir};
@@ -87,6 +87,8 @@ impl Args {
 #[derive(Debug, Clone)]
 pub struct Ready {
     pub login: PathBuf,
+    pinned: Option<&'static str>,
+    version: Option<String>,
     pub binding: Binding,
     pub cwd: PathBuf,
     pub model: String,
@@ -96,8 +98,13 @@ pub struct Ready {
     pub capture: bool,
 }
 
-/// The checks before any process starts; `Err` is why the run cannot start.
-pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
+/// Validate all arguments before any CLI probe. Only coexisting native
+/// layouts need a version probe before preparing a new binding.
+pub async fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
+    check_with_policy(cfg, a, super::command::seatbelt()).await
+}
+
+async fn check_with_policy(cfg: &Config, a: &Args, seatbelt: bool) -> Result<Ready, String> {
     let account = a
         .account
         .as_deref()
@@ -130,16 +137,42 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         .ok()
         .filter(|d| d.is_dir())
         .ok_or_else(|| format!("--cwd {}: no such directory", cwd.display()))?;
-    let login = match cfg.checked(account) {
-        Ok(d) => d,
-        Err(LoginError::Missing(_)) => return Err(format!("no login for the account {account}")),
-        Err(e) => return Err(format!("the login of {account}: {e}")),
+    let login_error = |e| match e {
+        LoginError::Missing(_) => format!("no login for the account {account}"),
+        e => format!("the login of {account}: {e}"),
     };
-    if !super::auth::present(&cfg.home.join(super::auth::NATIVE)) {
-        return Err(format!("the login of {account} is not signed in"));
+    let native = cfg.native(account).map_err(login_error)?;
+    let login = match cfg.logins.checked(account) {
+        Err(LoginError::Missing(_)) => cfg.checked(account),
+        result => result,
+    }
+    .map_err(login_error)?;
+    let dir = session::directory(&login, &binding).map_err(|e| e.to_string())?;
+    let pinned = if seatbelt {
+        session::prepared_login(&native, &dir).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let mut version = None;
+    if pinned.is_none() {
+        if !auth::safe_login(&native) {
+            return Err("unsafe native login".into());
+        }
+        if auth::both_layouts(&native) {
+            let parent = if dir.is_dir() { &dir } else { &login };
+            version = Some(probe_version(cfg, parent).await?);
+        }
+        if auth::token(&native, version.as_deref())
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("the login of {account} is not signed in"));
+        }
     }
     Ok(Ready {
         login,
+        pinned,
+        version,
         binding,
         cwd,
         model: model.into(),
@@ -170,6 +203,39 @@ pub fn cannot_start(why: &str) -> Value {
     m.insert("result_ok".into(), Value::Null);
     m.insert("ended".into(), ended(&Ended::CannotStart(why.into())));
     Value::Object(m)
+}
+
+// Probe before trusting old binding contents, with an empty disposable HOME.
+async fn probe_version(cfg: &Config, parent: &Path) -> Result<String, String> {
+    let empty =
+        tempfile::tempdir_in(parent).map_err(|e| format!("version probe directory: {e}"))?;
+    let mut confined = cfg.clone();
+    confined.env.retain(|(key, _)| key != "HOME");
+    confined.env.push(("HOME".into(), empty.path().into()));
+    super::version(&confined).await.map_err(|e| e.why)
+}
+
+fn verify_login(
+    cfg: &Config,
+    dir: &Path,
+    version: Option<&str>,
+    pinned: Option<&str>,
+) -> std::io::Result<()> {
+    let native = cfg.home.join(auth::NATIVE);
+    if let Some(name) = pinned {
+        auth::check_dirs(&native).map_err(|e| std::io::Error::other(e.to_string()))?;
+        if session::prepared_login(&native, dir)? != Some(name)
+            || auth::for_version(version)? != name
+        {
+            return Err(std::io::Error::other(
+                "binding login changed, refresh with where",
+            ));
+        }
+        return Ok(());
+    }
+    let name = auth::token(&native, version)?
+        .ok_or_else(|| std::io::Error::other("login is not signed in"))?;
+    session::link_login(&cfg.home, dir, Some(name))
 }
 
 /// Send progress as it arrives and return the success flag and final result to the kit.
@@ -210,36 +276,19 @@ pub async fn run(
         writable: &r.writable,
     };
     let mut spec = command(&cfg.program, &input, &cfg.env);
-    // Preserve the tool locations that otherwise move with HOME (#2453).
-    for (key, path) in [
-        ("CARGO_HOME", ".cargo"),
-        ("RUSTUP_HOME", ".rustup"),
-        ("GIT_CONFIG_GLOBAL", ".gitconfig"),
-        ("GH_CONFIG_DIR", ".config/gh"),
-    ] {
-        if !spec.env.iter().any(|(k, _)| k == key) {
-            spec.env.push((key.into(), cfg.home.join(path).into()));
-        }
+    // command() kept the Cargo binaries on PATH. Only the toolchain stays
+    // under the original home. Cargo state and Git config follow the binding.
+    if !spec.env.iter().any(|(k, _)| k == "RUSTUP_HOME") {
+        spec.env
+            .push(("RUSTUP_HOME".into(), cfg.home.join(".rustup").into()));
     }
     spec.env.retain(|(key, _)| key != "HOME");
-    // The layout depends on the CLI version. Don't run even --version with
-    // an old binding's login links before link_login has checked them.
-    let version = match tempfile::tempdir_in(&dir) {
-        Ok(empty) => {
-            let mut confined = cfg.clone();
-            confined.env = spec.env.clone();
-            confined.env.push(("HOME".into(), empty.path().into()));
-            super::version(&confined).await.ok()
-        }
-        Err(e) => {
-            return (
-                false,
-                cannot_start(&format!("version probe directory: {e}")),
-            );
-        }
+    let version = match &r.version {
+        Some(v) => Some(v.clone()),
+        None => probe_version(cfg, &dir).await.ok(),
     };
     spec.env.push(("HOME".into(), dir.clone().into()));
-    if let Err(e) = session::link_login(&cfg.home, &dir, version.as_deref()) {
+    if let Err(e) = verify_login(cfg, &dir, version.as_deref(), r.pinned) {
         return (false, cannot_start(&format!("binding login: {e}")));
     }
     let src = super::usage::Sources {
@@ -256,7 +305,8 @@ pub async fn run(
 
     // The tag names the session that this binding continues next. It is written before
     // `started` goes out, so that a run ended from outside (cap) after it still leaves
-    // its session named for export, --resume and forget; again at the end if it changed.
+    // its session named for export, --resume and forget. Restore it after reaping
+    // because the turn had write access to the binding throughout.
 
     let tag_of = |id: &str| Tag {
         name: r.binding.session_name(&r.model),
@@ -264,7 +314,8 @@ pub async fn run(
         model: r.model.clone(),
         runtime_version: version.clone(),
     };
-    let mut written = Ok(None);
+    let mut started = false;
+    let mut saved = Ok(());
 
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
@@ -273,12 +324,13 @@ pub async fn run(
     let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
         parser.line(line);
         super::capture::line(&mut capture, line);
-        if matches!(written, Ok(None))
+        if !started
+            && saved.is_ok()
             && let Some(id) = parser.session_id()
         {
-            let tag = tag_of(id);
-            written = session::write_tag(&dir, &tag).map(|()| Some(tag));
-            if written.is_ok() {
+            saved = session::write_tag(&dir, &tag_of(id));
+            if saved.is_ok() {
+                started = true;
                 out(&json!({"line": "started", "session_id": id}));
             }
         }
@@ -306,15 +358,12 @@ pub async fn run(
     if limit.is_none() && (parsed.quota || parsed.rate_limit) {
         out(&json!({"line":"limit","quota":parsed.quota,"rate_limit":parsed.rate_limit}));
     }
-    if let Ok(saved) = &written
+    if saved.is_ok()
         && let Some(id) = &parsed.session_id
     {
-        let tag = tag_of(id);
-        if saved.as_ref() != Some(&tag) {
-            written = session::write_tag(&dir, &tag).map(|()| Some(tag));
-        }
+        saved = session::write_tag(&dir, &tag_of(id));
     }
-    if let Err(e) = written {
+    if let Err(e) = saved {
         parsed.session_id = None;
         parsed.result_ok = Some(false);
         // Keep the persistence failure visible even with a full vendor error.
@@ -441,12 +490,12 @@ mod tests {
 
     /// Item 23 of the #2416 ruling: a run without `--account`, `--serves` or its binding
     /// is refused before any process starts.
-    #[test]
-    fn a_run_without_its_account_serves_or_binding_is_refused() {
+    #[tokio::test]
+    async fn a_run_without_its_account_serves_or_binding_is_refused() {
         let d = tempfile::tempdir().unwrap();
         let (cfg, binding) = setup(d.path());
         let all = full(d.path(), &binding);
-        let ready = check(&cfg, &Args::parse(&all).unwrap()).unwrap();
+        let ready = check(&cfg, &Args::parse(&all).unwrap()).await.unwrap();
         assert_eq!(ready.binding.written(), "impl-demo#12");
         for (flag, why) in [
             ("--account", "run needs --account"),
@@ -456,7 +505,7 @@ mod tests {
             let i = all.iter().position(|a| a == flag).unwrap();
             let mut less = all.clone();
             less.drain(i..i + 2);
-            let err = check(&cfg, &Args::parse(&less).unwrap()).unwrap_err();
+            let err = check(&cfg, &Args::parse(&less).unwrap()).await.unwrap_err();
             assert!(err.starts_with(why), "{flag}: {err}");
         }
         // A binding that is not one, another's serves, a control seat alone.
@@ -465,6 +514,7 @@ mod tests {
         other[i + 1] = "impl-demo#13".into();
         assert!(
             check(&cfg, &Args::parse(&other).unwrap())
+                .await
                 .unwrap_err()
                 .contains("not the binding's")
         );
@@ -473,14 +523,14 @@ mod tests {
             r#"{"seat":{"kind":"control","name":"controller"},"number":1}"#,
         )
         .unwrap();
-        let err = check(&cfg, &Args::parse(&all).unwrap()).unwrap_err();
+        let err = check(&cfg, &Args::parse(&all).unwrap()).await.unwrap_err();
         assert!(err.contains("a control seat alone"), "{err}");
         std::fs::write(&binding, "not json").unwrap();
-        assert!(check(&cfg, &Args::parse(&all).unwrap()).is_err());
+        assert!(check(&cfg, &Args::parse(&all).unwrap()).await.is_err());
     }
 
-    #[test]
-    fn a_login_that_is_missing_or_signed_out_cannot_run() {
+    #[tokio::test]
+    async fn a_login_that_is_missing_or_signed_out_cannot_run() {
         let d = tempfile::tempdir().unwrap();
         let (cfg, binding) = setup(d.path());
         let mut a = full(d.path(), &binding);
@@ -488,6 +538,7 @@ mod tests {
         a[i] = "agy-b".into();
         assert!(
             check(&cfg, &Args::parse(&a).unwrap())
+                .await
                 .unwrap_err()
                 .contains("no login")
         );
@@ -497,7 +548,9 @@ mod tests {
                 .join("antigravity-oauth-token-unified"),
         )
         .unwrap();
-        let err = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap()).unwrap_err();
+        let err = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap())
+            .await
+            .unwrap_err();
         assert!(err.contains("not signed in"), "{err}");
     }
 
@@ -509,7 +562,7 @@ mod tests {
         let (cfg, binding) = setup(d.path());
         let mut a = full(d.path(), &binding);
         a.extend(["--resume".to_string(), "../elsewhere".to_string()]);
-        let ready = check(&cfg, &Args::parse(&a).unwrap()).unwrap();
+        let ready = check(&cfg, &Args::parse(&a).unwrap()).await.unwrap();
         let mut lines = Vec::new();
         let (ok, result) = run(&cfg, &ready, b"go on", |v| lines.push(v.clone())).await;
         assert!(!ok);
@@ -522,5 +575,39 @@ mod tests {
         );
         let dir = hgl_ai_kit::adaptor::login::binding_dir(&ready.login, &ready.binding);
         assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn prepared_seatbelt_turn_needs_only_the_pinned_regular_file() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        for (name, version) in [(auth::UNIFIED, "1.6.1"), (auth::LEGACY, "1.5.29")] {
+            let d = tempfile::tempdir().unwrap();
+            let (cfg, file) = setup(d.path());
+            let args = Args::parse(&full(d.path(), &file)).unwrap();
+            let native = cfg.home.join(auth::NATIVE);
+            symlink(auth::UNIFIED, native.join(auth::LEGACY)).unwrap();
+            let dir = session::prepare(
+                &cfg.checked("agy-a").unwrap(),
+                &read_binding(&file).unwrap(),
+            )
+            .unwrap();
+            session::link_login(&cfg.home, &dir, Some(name)).unwrap();
+
+            // Make a full native scan fail. Neither the legacy name nor
+            // the unlinked sidecar is part of the single-file grant.
+            fs::remove_file(native.join(auth::LEGACY)).unwrap();
+            fs::create_dir(native.join(auth::LEGACY)).unwrap();
+            fs::create_dir(native.join(auth::SIDECAR)).unwrap();
+            assert!(!auth::safe_login(&native));
+            let ready = check_with_policy(&cfg, &args, true).await.unwrap();
+            assert_eq!(ready.pinned, Some(name));
+            verify_login(&cfg, &dir, Some(version), ready.pinned).unwrap();
+            let link = dir.join(auth::NATIVE).join(auth::UNIFIED);
+            fs::remove_file(&link).unwrap();
+            symlink(&file, &link).unwrap();
+            assert!(verify_login(&cfg, &dir, Some(version), ready.pinned).is_err());
+            assert!(check_with_policy(&cfg, &args, true).await.is_err());
+        }
     }
 }
