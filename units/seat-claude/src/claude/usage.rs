@@ -381,9 +381,9 @@ async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped>
 mod tests {
     use super::*;
 
-    fn fixture(name: &str) -> String {
-        std::fs::read_to_string(format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
-    }
+    const USAGE: &str = include_str!("../../fixtures/claude-usage.txt");
+    const SESSION: &str = include_str!("../../fixtures/claude-usage-session.synthetic.txt");
+    const AUTH: &str = include_str!("../../fixtures/claude-auth.json");
 
     fn at(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn claude_captured() {
-        let p = claude_usage(&fixture("claude-usage.txt"), at("2026-11-27T17:58:00Z"));
+        let p = claude_usage(USAGE, at("2026-11-27T17:58:00Z"));
         // Dec 4, 10am in Asia/Dubai (UTC+4) is 06:00 UTC.
         assert_eq!(
             p.buckets,
@@ -428,10 +428,7 @@ mod tests {
 
     #[test]
     fn claude_session_and_a_line_that_does_not_parse() {
-        let p = claude_usage(
-            &fixture("claude-usage-session.synthetic.txt"),
-            at("2026-11-27T17:58:00Z"),
-        );
+        let p = claude_usage(SESSION, at("2026-11-27T17:58:00Z"));
         // 3pm Dubai today (11:00 UTC) has passed at 17:58 UTC: tomorrow's.
         assert_eq!(
             p.buckets,
@@ -489,7 +486,7 @@ mod tests {
 
     #[test]
     fn claude_logins() {
-        let l = claude_login(&fixture("claude-auth.json")).unwrap();
+        let l = claude_login(AUTH).unwrap();
         assert_eq!(
             l,
             Login {

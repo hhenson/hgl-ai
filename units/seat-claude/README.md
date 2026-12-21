@@ -49,7 +49,8 @@ For #2484, #2485 and #2486, copy these files and change the vendor hooks.
   secret names and unattended settings. Each CLI starts with the filtered
   `ctx.env` and the adaptor's overrides. Inherited credentials cannot override
   the chosen login.
-- `kit/tests/proc.rs` exercises process handling. `tests/seat.rs` and
+- `kit/tests/proc.rs` exercises process handling, here as the test target `proc`
+  (Cargo.toml). `tests/seat.rs` and
   `tests/examples/mod.rs` exercise the built program and contracts.
   Replace `src/claude/`, `fixtures/` and `tests/stand-in/claude` together for
   the new vendor.
@@ -67,6 +68,13 @@ test checks the actual absolute directory and compares its login-relative
 display name. The stand-in supports both login methods on both platforms.
 `describe` omits `proven` and `fork` from the comparison until #2450. These
 tests need no real CLI or account.
+
+## Release tests
+
+`tests.toml` runs three Cargo targets from an extracted pack: `tests/hgl_ai_seat_claude`,
+`tests/proc` and `tests/seat`, with `bin/seat-claude` beside `tests/`. The test programs
+embed the contracts (`build.rs`), `unit.toml`, the fixtures and the stand-in
+(`tests/support/mod.rs`), so they need no checkout, compiler or login.
 
 ## Moved from v2, with their tests
 
