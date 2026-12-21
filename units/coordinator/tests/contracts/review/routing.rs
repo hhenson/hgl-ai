@@ -289,14 +289,16 @@ async fn empty_history_allows_the_first_request_but_a_checkout_cannot_prove_main
 }
 
 #[tokio::test]
-async fn a_writer_cannot_take_sol_even_if_the_model_matches_the_december_14_selector() {
-    for issued in [false, true] {
-        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+async fn a_writer_cannot_take_sol_even_if_the_model_matches_the_dated_selector() {
+    for (day, issued) in [(14, false), (14, true), (19, false), (19, true)] {
+        let (p, unit, ctx, m) = setup_route(day, false, false).await;
         let answering = p.answer_requests(&unit).await;
         if issued {
             play(&ctx, &m).await;
-            bound_astra(&p).await;
-            play(&ctx, &effort(40, "high")).await;
+            if day == 14 {
+                bound_astra(&p).await;
+                play(&ctx, &effort(40, "high")).await;
+            }
         }
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["models"][SOL]["family"] = json!("gpt")
@@ -456,6 +458,69 @@ fn played(lose_ack: bool) -> Dispatch {
     Dispatch {
         notes: Arc::new(PlayedController { lose_ack }),
         ..service()
+    }
+}
+
+#[tokio::test]
+async fn changing_effort_diagnostics_keep_one_escalation_until_the_stage_changes() {
+    for pending in [false, true] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        bound_astra(&p).await;
+        let sol = receipt(&asks(&p)[0], 41, SOL, "clean");
+        for event in [sol, effort(42, "low"), effort(43, "high")] {
+            for _ in 0..2 {
+                let d = if pending && event.place.seq < 43 {
+                    service()
+                } else {
+                    played(false)
+                };
+                assert_eq!(d.handle(&ctx, &event).await, Handled::Done);
+                assert_eq!(
+                    decisions(&p, "escalate").len(),
+                    1,
+                    "event {}",
+                    event.place.seq
+                );
+                assert_eq!(
+                    all(&p, "note.escalate").len(),
+                    usize::from(!pending || event.place.seq == 43)
+                );
+            }
+        }
+        let original = decisions(&p, "escalate")[0].clone();
+        let note = &all(&p, "note.escalate")[0];
+        assert_eq!(
+            note.env.about.as_ref().unwrap().step.as_ref(),
+            Some(&original.env.id)
+        );
+        assert!(note.body["text"].as_str().unwrap().contains("stage final"));
+        assert!(all(&p, "note.assign").is_empty());
+        assert_eq!(asks(&p).len(), 1);
+        // A fresh binding with a consistent observation resolves the wait.
+        let mut high = effort(44, "high");
+        high.body["binding"]["number"] = json!(2);
+        let worker: Seat = serde_json::from_value(high.body["seat"].clone()).unwrap();
+        revise(
+            &p,
+            "bridge.host-b",
+            &format!("doc.bridge.seat.{}", worker.key().unwrap()),
+            |d| {
+                d["bindings"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(high.body["binding"].clone());
+            },
+        )
+        .await;
+        play(&ctx, &high).await;
+        assert_eq!(asks(&p).len(), 2);
+        assert_eq!(
+            decisions(&p, "review")[1].body["supersedes"],
+            original.env.id
+        );
+        assert!(answering.findings().is_empty());
     }
 }
 
@@ -840,8 +905,7 @@ async fn first_bind_wins_while_a_refused_retry_is_being_voided() {
     assert_eq!(asks(&p).len(), 1);
 }
 
-#[tokio::test]
-async fn delayed_handoff_waits_for_the_right_turn_then_binds_once() {
+async fn refused_handoff() -> (Player, UnitToml, Ctx, Message, Message) {
     let (p, unit, ctx, m) = setup_route(19, true, false).await;
     let d = service();
     let (result, req) = tokio::join!(d.handle(&ctx, &m), async {
@@ -860,6 +924,12 @@ async fn delayed_handoff_waits_for_the_right_turn_then_binds_once() {
         req
     });
     assert_eq!(result, Handled::Done);
+    (p, unit, ctx, m, req)
+}
+
+#[tokio::test]
+async fn delayed_handoff_waits_for_the_right_turn_then_binds_once() {
+    let (p, unit, ctx, m, req) = refused_handoff().await;
     play(&ctx, &m).await;
     let mut end = writer(8);
     end.body["can_write"] = json!(false);
@@ -902,3 +972,6 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
     );
     assert!(answering.findings().is_empty());
 }
+
+#[path = "routing/recovery.rs"]
+mod recovery;

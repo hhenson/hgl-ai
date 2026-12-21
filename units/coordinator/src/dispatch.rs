@@ -758,16 +758,24 @@ impl Dispatch {
             } else {
                 self.save_main(hub, m).await?
             };
+            // Release the landed task's reservations first so waiting
+            // candidates see the newly available account on this event.
+            let closing = fact.task().cloned();
+            if let Some(task) = &closing {
+                let result = self.fold(hub, m, fact, task.clone(), None).await?;
+                if !matches!(result, Handled::Done) {
+                    return Ok(result);
+                }
+                self.route(hub, task, m.place.seq).await?;
+            }
             for input in self.review_inputs(hub).await? {
-                if repo.as_ref().is_none_or(|r| r == &input.task.repo)
-                    && fact.task() != Some(&input.task)
+                if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
+                    && closing.as_ref() != Some(&input.task)
                 {
                     self.route(hub, &input.task, m.place.seq).await?;
                 }
             }
-            if matches!(fact, Fact::Rules | Fact::Main) {
-                return Ok(Handled::Done);
-            }
+            return Ok(Handled::Done);
         }
         let (task, initial) = if let Fact::Pull(o) = &fact {
             match o.stage(hub).await? {
@@ -852,9 +860,7 @@ impl Dispatch {
                 false
             }
             Fact::Turn(task) => {
-                if row.routing.waiting.as_ref().is_some_and(|w| w.completed(m)) {
-                    row.routing.waiting = None
-                }
+                row.routing.complete_turn(m);
                 changed = row.review.writers.record(m)?;
                 let mut snapshot = Snapshot::default();
                 snapshot.record_turn(&m.body)?;

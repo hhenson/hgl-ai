@@ -22,7 +22,18 @@ enum Delivery {
 pub(super) struct Routing {
     review: Option<Order>,
     signoff: Option<Order>,
-    pub(super) waiting: Option<Waiting>,
+    waiting: Option<Waiting>,
+    #[serde(default)]
+    blocked: Option<(Revision, Intent)>,
+}
+
+impl Routing {
+    pub(super) fn complete_turn(&mut self, m: &Message) {
+        if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
+            self.waiting = None;
+            self.blocked = None;
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -32,9 +43,18 @@ struct Intent {
     action: String,
     recipient: Option<Seat>,
     reason: String,
+    #[serde(default)]
+    missing: Option<Missing>,
     reviewer: Option<(Worker, Binding)>,
     stamp: Option<Value>,
     answered: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Missing {
+    rule: String,
+    path: String,
+    stage: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,6 +85,7 @@ impl Intent {
             action: action.into(),
             recipient,
             reason,
+            missing: None,
             reviewer: None,
             stamp: None,
             answered: None,
@@ -81,6 +102,22 @@ impl Intent {
 }
 
 impl Order {
+    fn matches(&self, want: &Intent, revision: Revision) -> bool {
+        let old = &self.intent;
+        if old.action != "escalate" {
+            return old == want;
+        }
+        // The diagnostic may evolve as evidence arrives. Replay the
+        // original decision and note until this missing step changes.
+        self.revision == revision
+            && old.action == want.action
+            && old.pr == want.pr
+            && old.head == want.head
+            && old.recipient == want.recipient
+            && old.missing == want.missing
+            && (old.missing.is_some() || old.reason == want.reason)
+    }
+
     fn step(&self) -> Option<Bind<'_>> {
         let (worker, binding) = self.intent.reviewer.as_ref()?;
         self.bind.then(|| Bind {
@@ -160,7 +197,10 @@ fn plan_item(
         return Ok(None);
     }
     let judgement = judge(Ok(doc), &checked.change, &checked.receipts);
-    let Outcome::Stage { rule, .. } = &judgement.outcome else {
+    let Outcome::Stage {
+        rule, path, stage, ..
+    } = &judgement.outcome
+    else {
         return if judgement.holds() {
             Ok(None)
         } else {
@@ -193,14 +233,14 @@ fn plan_item(
             let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
                 let model = b.model.as_deref().ok_or("no reviewer model")?;
                 let family = pool.rules.family(model)?;
-                let login = b.account.as_ref().ok_or("no reviewer account")?;
+                b.account.as_ref().ok_or("no reviewer account")?;
                 let prospective = Receipt {
                     seq: u64::MAX,
                     seat: key.clone(),
                     family: family.into(),
                     model: model.into(),
                     effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                    runtime: KnownFact::Known(pool.rules.accounts[login].runtime.clone()),
+                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
                     proof: ProofFact::Proven {
                         kind: Proof::Bridge,
                         note: None,
@@ -223,6 +263,15 @@ fn plan_item(
             Ok(Some(ask))
         },
     )
+    .or_else(|why| {
+        let mut pass = Intent::escalate(c, pool.rules, why);
+        pass.missing = Some(Missing {
+            rule: rule.clone(),
+            path: path.clone(),
+            stage: stage.clone(),
+        });
+        Ok(Some(pass))
+    })
 }
 
 fn main_key(repo: &str) -> Result<String> {
@@ -338,28 +387,46 @@ impl Dispatch {
                 &j.row.routing.review
             }
             .clone();
-            let same = old.as_ref().map(|o| &o.intent) == want.as_ref();
+            let same = match (&old, &want) {
+                (Some(o), Some(i)) => o.matches(i, rules_doc.revision),
+                (None, None) => true,
+                _ => false,
+            };
             if same && old.as_ref().is_none_or(|o| o.sent) {
                 if !architect && want.is_none() && j.row.routing.waiting.take().is_some() {
+                    j.row.routing.blocked = None;
                     j.save(hub, Some(rev)).await?;
                 }
                 continue;
             }
             if !architect
                 && old.is_none()
-                && j.row.routing.waiting.as_ref().is_some_and(|wait| {
-                    want.as_ref()
-                        .and_then(|i| i.reviewer.as_ref())
-                        .is_some_and(|(w, _)| wait.worker == *w)
-                })
+                && j.row.routing.waiting.is_some()
+                && j.row
+                    .routing
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|(r, i)| *r == rules_doc.revision && Some(i) == want.as_ref())
             {
                 continue;
             }
             if !architect && !same {
-                j.row.routing.waiting = None
+                j.row.routing.waiting = None;
+                j.row.routing.blocked = None;
             }
             let order = if same {
-                old.unwrap()
+                let mut order = old.unwrap();
+                // An unpublished pick can be authorized again under the new
+                // revision. Preserve its id for any in-flight bridge bind.
+                if order.revision != rules_doc.revision && hub.fetch(&order.id).await?.is_none() {
+                    order.revision = rules_doc.revision;
+                    if architect {
+                        j.row.routing.signoff = Some(order.clone());
+                    } else {
+                        j.row.routing.review = Some(order.clone());
+                    }
+                }
+                order
             } else {
                 if let Some(previous) = &old
                     && !previous.sent
@@ -430,7 +497,12 @@ impl Dispatch {
             match done {
                 Delivery::Sent => slot.as_mut().unwrap().sent = true,
                 Delivery::Pending => continue,
-                Delivery::Refused => *slot = None,
+                Delivery::Refused => {
+                    *slot = None;
+                    if j.row.routing.waiting.is_some() {
+                        j.row.routing.blocked = Some((order.revision, order.intent));
+                    }
+                }
             }
             rev = j.save(hub, Some(rev)).await?;
         }

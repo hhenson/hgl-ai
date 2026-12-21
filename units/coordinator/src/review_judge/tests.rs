@@ -810,3 +810,45 @@ fn glob_diagnostics_are_bounded_redacted_and_one_line() {
     exact.model = glob.into();
     assert!(line(&text, 1, &gpt_change(), &[exact, carbon(2, "r8")]).starts_with("holds"));
 }
+
+#[test]
+fn prospective_final_can_use_an_older_first_from_another_family() {
+    let policy = doc(
+        r#"
+[[rule]]
+id = "r"
+[[rule.path]]
+id = "p"
+[[rule.path.stage]]
+id = "first"
+proof = ["bridge"]
+main = "any"
+[[rule.path.stage]]
+id = "final"
+reviewer = {model = ["*-carbon"]}
+proof = ["bridge"]
+main = "any"
+family_not_in = ["stage:first"]
+"#,
+        1,
+    );
+    let c = gpt_change();
+    let receipts = [
+        rc(1, "older", "other", "model-a", Proof::Bridge),
+        neon(2, "newer"),
+    ];
+    let j = judge(Ok(&policy), &c, &receipts);
+    let final_review = carbon(3, "final");
+    let selected = alternatives_for(&policy, &c, &receipts, &j, |_, stage, refuses| {
+        assert_eq!(stage, 1);
+        assert!(refuses(&carbon(3, "older")).is_some());
+        refuses(&final_review).map_or(Ok(()), Err)
+    });
+    assert_eq!(selected, Ok(()));
+    let mut all = receipts.to_vec();
+    all.push(final_review);
+    let Outcome::Holds { stages, .. } = judge(Ok(&policy), &c, &all).outcome else {
+        panic!("should hold")
+    };
+    assert_eq!(stages[0].seq, 1);
+}

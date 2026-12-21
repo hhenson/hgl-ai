@@ -615,8 +615,16 @@ impl<'a> Search<'a> {
     /// Fill the stages from `taken.len()` to `end`, each with the latest receipt that
     /// fits and leaves the later stages satisfiable. One original takes one stage.
     fn assign(&mut self, taken: &mut Vec<usize>) -> bool {
+        self.assign_when(taken, &|_, _| true)
+    }
+
+    fn assign_when(
+        &mut self,
+        taken: &mut Vec<usize>,
+        accepts: &impl Fn(&Self, &[usize]) -> bool,
+    ) -> bool {
         if taken.len() == self.end {
-            return true;
+            return accepts(self, taken);
         }
         let (fits, _) = self.fits(taken);
         for i in fits {
@@ -626,7 +634,7 @@ impl<'a> Search<'a> {
             }
             self.budget -= 1;
             taken.push(i);
-            if self.feasible(taken) && self.assign(taken) {
+            if self.feasible(taken) && self.assign_when(taken, accepts) {
                 return true;
             }
             taken.pop();
@@ -814,7 +822,7 @@ pub(crate) fn alternatives_for<T>(
     change: &Change,
     receipts: &[Receipt],
     judgement: &Judgement,
-    mut pick: impl FnMut(&Path, usize, &dyn Fn(&Receipt) -> Option<String>) -> Result<T, String>,
+    mut pick: impl FnMut(&Path, usize, &mut dyn FnMut(&Receipt) -> Option<String>) -> Result<T, String>,
 ) -> Result<T, String> {
     let Outcome::Stage { rule, path, .. } = &judgement.outcome else {
         return Err(judgement.to_string());
@@ -839,13 +847,32 @@ pub(crate) fn alternatives_for<T>(
         };
         let index = attempt.taken.len();
         let stage = &p.stage[index];
-        let refuses = |r: &Receipt| {
-            if attempt.taken.iter().any(|&i| receipts[i].seat == r.seat) {
-                return Some("worker already took an earlier stage".into());
+        let mut refuses = |r: &Receipt| {
+            let reason = |s: &Search<'_>, taken: &[usize]| {
+                if taken.iter().any(|&i| receipts[i].seat == r.seat) {
+                    return Some("worker already took an earlier stage".into());
+                }
+                s.refuses(stage, r, Some(taken))
+            };
+            let why = reason(&search, &attempt.taken)?;
+            // A different assignment of the same length can satisfy a seat
+            // or family exclusion. All offers share this path's budget.
+            if index > 0
+                && search.refuses(stage, r, None).is_none()
+                && search.assign_when(&mut Vec::new(), &|s, t| reason(s, t).is_none())
+            {
+                return None;
             }
-            search.refuses(stage, r, Some(&attempt.taken))
+            Some(why)
         };
-        match pick(p, index, &refuses) {
+        let result = pick(p, index, &mut refuses);
+        if search.cut {
+            return Err(format!(
+                "rule {} path {} stage {}: review search limit reached",
+                rule.id, p.id, stage.id
+            ));
+        }
+        match result {
             Ok(selected) => return Ok(selected),
             Err(why) => attempts.push(format!(
                 "path {} stage {}: {}",

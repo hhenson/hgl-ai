@@ -119,6 +119,57 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
 }
 
 impl Seen {
+    // The bridge resolves a tier from its host configuration. Check the
+    // authenticated resolution against the seat's placement and any pins.
+    fn architect(&self, rules: &crate::Rules, name: &str) -> bool {
+        let Some(host) = self.sender.strip_prefix("bridge.") else {
+            return false;
+        };
+        let mut architects = rules
+            .seat
+            .iter()
+            .filter(|a| a.role.as_deref() == Some("architect"));
+        let Some(a) = architects.next() else {
+            return false;
+        };
+        if architects.next().is_some()
+            || a.name != name
+            || a.family.as_ref().is_some_and(|f| f != &self.family)
+            || rules
+                .models
+                .get(&self.model)
+                .is_some_and(|m| m.family != self.family)
+            || !matches!((&a.model, &a.tier), (Some(_), None) | (None, Some(_)))
+            || a.model.as_ref().is_some_and(|m| m != &self.model)
+        {
+            return false;
+        }
+        let login = if let Some(login) = &a.account {
+            if !rules
+                .accounts
+                .get(login)
+                .is_some_and(|account| account.host == host)
+            {
+                return false;
+            }
+            login
+        } else {
+            if a.runtime.is_none()
+                || !rules
+                    .fleet
+                    .bridge_hosts
+                    .get(host)
+                    .is_some_and(|seats| seats.contains(&a.name))
+            {
+                return false;
+            }
+            a.profile.as_ref().unwrap_or(&a.name)
+        };
+        self.account
+            .as_ref()
+            .is_none_or(|provided| provided == login)
+    }
+
     pub fn read(m: &Message, task: &Task) -> anyhow::Result<Self> {
         use anyhow::{Context, ensure};
         let b = &m.body;
@@ -219,6 +270,26 @@ impl Proofs {
     pub fn seat(&mut self, m: &Message, worker: &Worker, history: Option<&crate::History>) {
         // A proposed number cannot become evidence later when a bind writes.
         let v = &m.body;
+        // Activity does not change a binding. A release is for one
+        // particular copy, often the predecessor on another host.
+        let current = history.and_then(|h| h.current.as_ref());
+        let relevant = match v["state"].as_str() {
+            Some("released") => current.is_some_and(|b| {
+                v["binding"]["number"] == b.number
+                    && v["binding"]["host"] == b.host
+                    && v["host"] == b.host
+            }),
+            Some("bound") => current.is_none_or(|b| {
+                v["binding"]["number"]
+                    .as_u64()
+                    .is_some_and(|n| n >= b.number)
+            }),
+            Some("cleared") => true,
+            _ => false,
+        };
+        if !relevant {
+            return;
+        }
         let observation = history.and_then(|history| {
             let b = history.current.as_ref()?;
             if history.cleared
@@ -247,7 +318,7 @@ impl Proofs {
             })
         });
         let record = self.observed.entry(worker.role.clone()).or_default();
-        // The last event controls availability, but an older contradictory
+        // The last relevant event controls availability. An older contradictory
         // observation still disqualifies this binding on delayed delivery.
         if let Some(old) = &mut record.evidence
             && let Some(new) = &observation
@@ -315,10 +386,7 @@ impl Proofs {
         let mut proofs: Vec<_> = self.seen.values().collect();
         proofs.sort_by_key(|s| s.seq);
         for s in proofs {
-            if s.pr != c.pr
-                || settings.revoked(&s.sender, s.seq)
-                || rules.family(&s.model).ok() != Some(s.family.as_str())
-            {
+            if s.pr != c.pr || settings.revoked(&s.sender, s.seq) {
                 continue;
             }
             let here = s.head == c.head && s.seq > after;
@@ -327,23 +395,7 @@ impl Proofs {
                 continue;
             }
             if let Seat::Control { name } = &s.reviewer {
-                if here
-                    && s.base.is_none()
-                    && rules.seat.iter().any(|a| {
-                        &a.name == name
-                            && a.role.as_deref() == Some("architect")
-                            && a.model.as_ref() == Some(&s.model)
-                            && a.account
-                                .as_ref()
-                                .and_then(|login| rules.accounts.get(login))
-                                .is_some_and(|account| {
-                                    s.sender.strip_prefix("bridge.") == Some(&account.host)
-                                })
-                            && s.account
-                                .as_ref()
-                                .is_none_or(|login| a.account.as_ref() == Some(login))
-                    })
-                {
+                if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
                 }
                 continue;
@@ -362,7 +414,7 @@ impl Proofs {
                 || b.account != s.account
                 || b.model.as_ref() != Some(&s.model)
                 || s.sender.strip_prefix("bridge.") != Some(&b.host)
-                || c.writers.contains(&s.family)
+                || rules.family(&s.model).ok() != Some(s.family.as_str())
                 || s.base.is_some()
             {
                 continue;
@@ -390,9 +442,15 @@ impl Proofs {
                     .map_or_else(|| Fact::Unknown("not recorded".into()), Fact::Known),
                 runtime: Fact::Unknown("not recorded by receipt".into()),
                 verdict: s.verdict.clone(),
-                proof: ProofFact::Proven {
-                    kind: Proof::Bridge,
-                    note: None,
+                // A later writing turn revokes stage credit, while the
+                // original finding still sets the cutoff and round history.
+                proof: if c.writers.contains(&s.family) {
+                    ProofFact::Refused("reviewer's family wrote the change".into())
+                } else {
+                    ProofFact::Proven {
+                        kind: Proof::Bridge,
+                        note: None,
+                    }
                 },
                 main: if Some(s.main.as_str()) == main {
                     MainFact::Current

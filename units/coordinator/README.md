@@ -105,21 +105,25 @@ table tests use #2410's port of the three proto review modules at
 
 Each candidate has separate review and architect orders. Judge authenticated
 receipts against the retained rules revision, try the closest path's first
-miss, then the remaining paths in policy order. Apply stage constraints
-and writer independence before preferences. The first worker is `review`,
+miss, then the remaining paths in policy order. Try other equally long
+prefixes within the path's search budget. Apply stage constraints and
+writer independence before preferences. A writer's authenticated findings
+still count for the next round. The first worker is `review`,
 later workers are `review-<stage>`. Preserve an eligible binding across
 rounds. The pool records the order before binding, then the decision
 precedes the note. Replay checks both IDs.
 
 A missing route records one `escalate` decision for the controller with
-the rule, stage and constraint. Live delivery stays pending until #2947
+the rule, stage and constraint. Changes to the explanation keep the same
+step under that head and policy. Live delivery stays pending until #2947
 and its readers land. A played recipient checks the note and lost reply.
 An assignment would change task admission.
 
 Receipts must match the sent request and its historical binding. Only
 the original receipt supplies its effort. Effort-constrained selection
 requires a bound seat event corroborated by bridge history. A fresh binding
-cannot satisfy an effort constraint until #2948.
+cannot satisfy an effort constraint until #2948. Runtime selectors wait
+for runtime evidence that receipt readers can authenticate.
 
 Lander status and landing events supply the observed main. The first
 request can precede this evidence. Current and disjoint proofs wait for

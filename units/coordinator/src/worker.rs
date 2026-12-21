@@ -64,6 +64,8 @@ pub struct Fleet {
     prefer: Vec<Preference>,
     #[serde(default)]
     pub open_prs: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub bridge_hosts: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,8 +105,12 @@ pub struct Offer {
     pub accounts: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
 pub struct Control {
+    pub tier: Option<String>,
+    pub profile: Option<String>,
+    pub family: Option<String>,
+    pub runtime: Option<String>,
     pub role: Option<String>,
     pub name: String,
     pub account: Option<String>,
@@ -421,7 +427,7 @@ impl Pool<'_> {
         &self,
         w: &Worker,
         class: Complexity,
-        eligible: impl Fn(&Binding) -> Result<(), String>,
+        mut eligible: impl FnMut(&Binding) -> Result<(), String>,
     ) -> Result<Binding, String> {
         let current = self
             .snapshot
