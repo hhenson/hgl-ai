@@ -453,6 +453,47 @@ async fn an_explicit_pull_request_trigger_can_match_the_gate_plan() {
 }
 
 #[tokio::test]
+async fn unnamed_iterate_triggers_can_produce_the_same_gate_work() {
+    let mut refused = Vec::new();
+    for trigger in ["workflow_dispatch", "nightly", "release_tag"] {
+        let mut g = iterate_producer();
+        g.maker["asked"]["request"]["body"]["worktree_trigger"] = json!(trigger);
+        if let Err(error) = g.pass().await {
+            refused.push((trigger, error));
+        }
+        g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
+        assert!(g.pass().await.is_err(), "{trigger} named build subset");
+        g.maker["asked"]["request"]["body"]
+            .as_object_mut()
+            .unwrap()
+            .remove("steps");
+        g.run["asked"]["event"]["steps"] = json!(["unit"]);
+        assert!(g.pass().await.is_err(), "{trigger} partial release tests");
+    }
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+#[tokio::test]
+async fn iterate_reuse_requires_the_same_trigger_exclusions() {
+    for trigger in ["workflow_dispatch", "nightly", "release_tag"] {
+        let mut g = iterate_producer();
+        g.maker["asked"]["request"]["body"]["worktree_trigger"] = json!(trigger);
+        for d in [&mut g.build, &mut g.built.body, &mut g.maker] {
+            d["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"publish","status":"skipped","trigger_skip":"main-only"}));
+        }
+        g.pass().await.unwrap();
+        g.maker["steps"][1] = json!({"name":"publish","status":"pass"});
+        assert!(g.pass().await.is_err(), "{trigger} ran an excluded step");
+        g.maker["steps"][1] =
+            json!({"name":"publish","status":"skipped","trigger_skip":"trigger-mismatch"});
+        assert!(g.pass().await.is_err(), "{trigger} changed the exclusion");
+    }
+}
+
+#[tokio::test]
 async fn iterate_test_handoff_does_not_select_build_steps_or_replace_release_tests() {
     let mut g = iterate_producer();
     let handoff = json!({"steps":["unit"],"times":3});

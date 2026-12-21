@@ -126,20 +126,17 @@ fn build_plan(job: &Value, d: &Value) -> bool {
         return false;
     }
     if d["purpose"] == "iterate" {
-        // Identity::of compares the effective trigger exclusions (checked
-        // in steps), and an omitted trigger defaults to pull_request.
+        // The request schema validates the trigger. Like builder Identity::of,
+        // compare its actual exclusions in work() via the recorded step rows.
         // A named test handoff only selects a subsequent tester run.
-        return job
-            .get("worktree_trigger")
-            .is_none_or(|v| v == "full" || v.get("pull_request").is_some())
-            && [job, d].iter().all(|v| {
-                v.get("test").is_none_or(|test| {
-                    test.get("release").is_none()
-                        && test["steps"]
-                            .as_array()
-                            .is_some_and(|steps| !steps.is_empty())
-                })
-            });
+        return [job, d].iter().all(|v| {
+            v.get("test").is_none_or(|test| {
+                test.get("release").is_none()
+                    && test["steps"]
+                        .as_array()
+                        .is_some_and(|steps| !steps.is_empty())
+            })
+        });
     }
     let full = match string(&d["purpose"]) {
         "gate" | "ready" => job.get("full").is_none_or(|v| v == true),
