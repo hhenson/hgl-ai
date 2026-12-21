@@ -50,7 +50,7 @@
     ],
     "revoked": [
       {
-        "identity": "bridge-linux192",
+        "identity": "bridge.host-a",
         "through_seq": "48210"
       }
     ]
