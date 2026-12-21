@@ -513,11 +513,12 @@ impl Table {
             && let Some(heads) = self.pending_ready.get_mut(&key)
         {
             if authoritative {
-                // A headless reopen leaves the choice pending. A headed
-                // confirmation settles the old head, leaving unseen
-                // pushes eligible for a later confirmation.
+                // A read can lag a provisional head. Retire a displaced
+                // head's pending Ready events only if Forge had confirmed it.
                 let candidates = heads.remove(h);
-                if let Some(old) = self.rows.get(&key) {
+                if let Some(old) = self.rows.get(&key)
+                    && old.authoritative
+                {
                     heads.remove(text(&old.doc["head"]));
                 }
                 e.confirmed_ready =

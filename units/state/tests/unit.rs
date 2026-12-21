@@ -1864,6 +1864,31 @@ async fn owner_wait_keeps_another_tasks_pending_ready_across_a_provisional_head_
     assert_confirmed_ready(events, push, 12, true).await;
 }
 
+#[tokio::test]
+async fn owner_wait_keeps_ready_when_a_forge_read_displaces_a_provisional_head() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for competing in [false, true] {
+        for parked_first in [true, false] {
+            let mut events = vec![ready_for(12, &a), findings_at(&a)];
+            let mut pending = [park(), head_only_ready(12, &b)];
+            if !parked_first {
+                pending.reverse();
+            }
+            events.extend(pending);
+            if competing {
+                events.push(ready_for(17, &b));
+            }
+            // Forge still sees A when it first reads the PR. B arrives later.
+            let mut read = forge_pr_at("read", &a);
+            read["env"]["about"]["issue"] = json!(12);
+            events.push(read);
+            let mut push = forge_pr_at("synchronized", &b);
+            push["env"]["about"]["issue"] = json!(12);
+            assert_confirmed_ready(events, push, 12, parked_first).await;
+        }
+    }
+}
+
 async fn assert_confirmed_ready(events: Vec<Value>, push: Value, issue: u64, parked_first: bool) {
     let (_, ctx) = context();
     let p = Projector::default();
