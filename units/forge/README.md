@@ -53,8 +53,11 @@ even a closed PR spends the branch. The comparison cases cover range
 parents and recursive trees. Merge commit verification, status, review
 threads and root-only reads are outside this slice.
 
-Only the creator of the `doc.forge.binding.*` claim can POST. A returned
-number is saved before the next read. After a lost reply or restart, the
+Only the holder of the `doc.forge.binding.*` claim can POST. After taking
+the claim by revision, it checks the issue, base and branch again. A
+failed check restores the unsent state by revision so another Ready can
+try. Once the POST starts the claim stays spent. The adaptor saves any
+returned number before the next read. After a lost reply or restart, the
 adaptor reconciles by branch, writer, marker, any saved number and current
 PR fields. An empty list cannot rule out an in-flight write. A crash after
 claiming but before sending therefore needs operator investigation and
@@ -64,11 +67,19 @@ the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree. Branchless Ready can refresh
 an established association only.
 
-A transient failure hands the checked routing fields to a per-task FIFO
-in `doc.forge.retry.*` before the kit acknowledges the delivery. Each
-worker resumes at its saved cursor and rechecks the assignment and live
-refs. A lagging PR can catch up while its branch still matches. A newer
-branch head supersedes the old Ready. Other tasks continue independently.
+Exhausting the page limit on a fixed commit range refuses the comparison.
+On a transient failure the adaptor saves the whole event and its place in
+`doc.forge.deferred.*` and appends its routing fields to a per-task FIFO
+in `doc.forge.retry.*` before acknowledgement. Health reports the ID at
+the front of each pending queue. Other tasks continue independently.
+
+Once the hub confirms settlement, the worker rechecks the assignment
+and live refs. A lagging PR can catch up while its branch still matches.
+A newer branch head supersedes the old Ready. Persistent failures use
+the kit's `doc.forge.stuck.*` states. A retry and `skip` compete for the
+same revision. After the kit sets the record aside and marks it termed,
+the next item can proceed. An `unskip` retries the original inline under
+the kit lease and must finish publication before reporting success.
 
 A fresh PR snapshot carries the issue, PR and head together, with
 `files` and `whole`. A prior webhook stays in the stream. The snapshot

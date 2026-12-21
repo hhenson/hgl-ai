@@ -10,6 +10,10 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 
 #[async_trait::async_trait]
 impl Unit for Reader {
+    async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        super::ready::checks(&self.0, ctx.hub.as_ref()).await
+    }
+
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> hgl_ai_kit::Handled {
         super::ready::handle(&self.0, ctx.hub.as_ref(), msg).await
     }

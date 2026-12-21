@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 mod provider;
 mod queue;
-pub(super) use queue::{handle, workers};
+pub(super) use queue::{checks, handle, workers};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
@@ -33,6 +33,8 @@ pub struct Assignment {
     writer_id: u64,
     #[serde(skip)]
     wake: std::sync::Arc<tokio::sync::Notify>,
+    #[serde(skip)]
+    serial: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 fn branch_ok(branch: &str) -> bool {
@@ -103,6 +105,10 @@ struct Intent {
     base: String,
     writer_id: u64,
     marker: String,
+    // A missing flag (including an older claim) is uncertain. Only a
+    // writer that has not attempted the POST may restore this proof.
+    #[serde(default)]
+    unsent: bool,
     // A 201 supplies a constraint, not yet a verified binding.
     #[serde(default)]
     created: Option<u64>,
@@ -246,6 +252,7 @@ fn publication_error(status: axum::http::StatusCode) -> Handled {
 }
 
 async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) -> Result<()> {
+    let _task = row.serial.lock().await;
     if work.assignment != assignment_id(ingress, row) {
         return Err(refuse());
     }
@@ -292,6 +299,7 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) 
                 base: ready.base.into(),
                 writer_id: row.writer_id,
                 marker: new_id(),
+                unsent: true,
                 created: None,
                 pr: None,
             },
@@ -319,6 +327,9 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) 
         .compare_files(name, &base, head)
         .await
         .map_err(|err| match err {
+            crate::Error::PageLimit(_) => {
+                Handled::Refused("Ready comparison exceeds the page limit".into())
+            }
             crate::Error::IncompleteComparison(_)
             | crate::Error::Invalid(_)
             | crate::Error::ResponseTooLarge => {
@@ -334,19 +345,42 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) 
 
     let existing = ready.branch_pr().await?;
     let (number, revision) = match revision {
-        // Only the successful creator of the claim may POST. A restart
-        // cannot distinguish a pre-send crash from an in-flight request.
-        // Even an empty all-states listing cannot prove non-creation.
-        Some(r) => (existing.ok_or_else(retry)?, r),
-        None => {
-            if existing.is_some() || work.pr.is_some() {
+        // An empty all-states listing cannot prove non-creation.
+        Some(r) if !intent.unsent => (existing.ok_or_else(retry)?, r),
+        prior => {
+            if existing.is_some()
+                || work.pr.is_some()
+                || intent.created.is_some()
+                || intent.pr.is_some()
+            {
                 return Err(refuse());
             }
             ready.check_create(&intent, &base).await?;
+            let available = match prior {
+                Some(revision) => revision,
+                None => hub
+                    .doc_create(&key, json!(intent))
+                    .await
+                    .map_err(|_| retry())?,
+            };
+            intent.unsent = false;
             let claim = hub
-                .doc_create(&key, json!(intent))
+                .doc_update(&key, json!(intent), available)
                 .await
                 .map_err(|_| retry())?;
+            // The claim may have waited behind other hub writes. Check
+            // the live evidence again with no hub round trip before POST.
+            let checked = ready
+                .live()
+                .await
+                .and_then(|now| if now == base { Ok(()) } else { Err(retry()) });
+            if let Err(reason) = checked {
+                intent.unsent = true;
+                hub.doc_update(&key, json!(intent), claim)
+                    .await
+                    .map_err(|_| retry())?;
+                return Err(reason);
+            }
             let (created, head_matches) = ready.open(&intent).await?;
             intent.created = Some(created);
             let saved = hub

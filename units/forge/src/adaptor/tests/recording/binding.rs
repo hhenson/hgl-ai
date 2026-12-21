@@ -46,6 +46,9 @@ struct Forge {
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    capped: bool,
+    unavailable: bool,
+    main: &'static str,
     omit: Option<&'static str>,
     head: &'static str,
     move_during_compare: bool,
@@ -67,6 +70,9 @@ impl Default for Forge {
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            capped: false,
+            unavailable: false,
+            main: BASE,
             omit: None,
             head: HEAD,
             move_during_compare: false,
@@ -136,8 +142,26 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
             "git/refs/heads/main" | "git/refs/heads/tasks/demo-12" => {
-                let sha = if path.ends_with("/main") { BASE } else { head };
+                let sha = if path.ends_with("/main") {
+                    f.main
+                } else {
+                    head
+                };
                 json!([{"ref":&path[4..],"object":{"type":"commit","sha":sha}}])
+            }
+            _ if path.starts_with("commits?") && f.unavailable => return Ok(Reply::new(503, "")),
+            _ if path.starts_with("commits?") && f.capped => {
+                let page = path
+                    .split("&page=")
+                    .nth(1)
+                    .unwrap_or("1")
+                    .parse::<usize>()
+                    .unwrap();
+                let commits = (0..50)
+                    .map(|i| json!({"sha":format!("{:040x}",page*50+i),"parents":[{"sha":BASE}]}))
+                    .collect::<Vec<_>>();
+                return Ok(Reply::new(200, json!(commits).to_string())
+                    .with_header("x-total-count", "50001"));
             }
             _ if path.starts_with("commits?") && f.criss_cross => {
                 if path.contains("&limit=1&") {
@@ -409,4 +433,7 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
     }
 }
 
+mod claim;
 mod recovery;
+
+mod skip;

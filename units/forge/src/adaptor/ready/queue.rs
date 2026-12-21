@@ -1,12 +1,13 @@
 //! The kit has one consumer cursor. Hand off transient failures to a
 //! durable FIFO for the assigned task before releasing that cursor.
 //! The single kit producer appends immutable slots. A task's single
-//! worker advances its cursor only after the result is durable or refused.
+//! worker advances its cursor after publication, refusal or a kit skip.
 use super::{
-    Assignment, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest, retry,
+    Assignment, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest, refuse, retry,
 };
 use crate::adaptor::read::backoff;
-use hgl_ai_kit::Revision;
+use futures::StreamExt;
+use hgl_ai_kit::{Aside, Check, Revision};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::task::JoinSet;
@@ -60,9 +61,31 @@ pub(in crate::adaptor) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &M
 }
 
 async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
+    // A kit unskip must finish inline under its fenced hub. It must
+    // never turn into another queued delivery, even with a backlog.
+    let aside = hub
+        .doc_get(&format!("doc.forge.aside.{}", msg.env.id))
+        .await
+        .map_err(|_| retry())?;
     let Some((row, work)) = checked(ingress, msg)? else {
-        return Ok(());
+        return if aside.is_some() {
+            Err(refuse())
+        } else {
+            Ok(())
+        };
     };
+    if let Some(doc) = aside {
+        let aside: Aside = serde_json::from_value(doc.value).map_err(|_| refuse())?;
+        if aside.place != msg.place || aside.unskip.is_none() {
+            return Err(refuse());
+        }
+        if let Some(saved) = hub.doc_get(&source(&work.id)).await.map_err(|_| retry())?
+            && saved.value["assignment"] != work.assignment
+        {
+            return Err(refuse());
+        }
+        return apply(ingress, hub, row, &work).await;
+    }
     let mut cursor = Cursor::load(hub, row).await?;
     let mut pending = cursor.front(hub).await?;
     if pending.is_none() {
@@ -80,6 +103,17 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         cursor.next += 1;
         pending = cursor.front(hub).await?;
     }
+    // Keep the whole original at its place for skip, independently of
+    // the event retention window. A lost write reply is safe to replay.
+    let name = source(&work.id);
+    let original = json!({"assignment":work.assignment,"message":msg.to_json(),"place":msg.place});
+    match hub.doc_get(&name).await.map_err(|_| retry())? {
+        Some(saved) if saved.value != original => return Err(refuse()),
+        Some(_) => (),
+        None => {
+            hub.doc_create(&name, original).await.map_err(|_| retry())?;
+        }
+    }
     let slot = format!("{}.{}", cursor.key, cursor.next);
     hub.doc_create(&slot, json!(work))
         .await
@@ -88,19 +122,132 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     Ok(())
 }
 
+fn source(id: &str) -> String {
+    format!("doc.forge.deferred.{id}")
+}
+
+enum Front {
+    Settled,
+    Retry,
+}
+
+// Cooperate with the kit's documented doc.<unit>.stuck protocol
+// (kit/README.md). Only after settlement of the original delivery does
+// this FIFO become the consumer. The kit alone owns the aside, the
+// override receipt and the transition from aside to termed. A retry and
+// a skip compete for the same stuck revision.
+async fn run_front(ingress: &Ingress, row: &Assignment, work: &Work) -> Result<Front> {
+    let hub = ingress.hub.as_ref();
+    let original = hub
+        .doc_get(&source(&work.id))
+        .await
+        .map_err(|_| retry())?
+        .ok_or_else(retry)?
+        .value;
+    let place = serde_json::from_value(original["place"].clone()).map_err(|_| retry())?;
+    if !hub
+        .settled(hub.identity(), crate::adaptor::ROLE, &place)
+        .await
+        .map_err(|_| retry())?
+    {
+        return Err(retry());
+    }
+    let key = format!("doc.forge.stuck.{}", work.id);
+    let mut held = json!({
+        "place": place,
+        "message": original["message"],
+        "consumer": hub.identity(),
+        "hold": "trying",
+        "why": "retrying deferred Ready"
+    });
+    let taken = match hub.doc_get(&key).await.map_err(|_| retry())? {
+        None => None,
+        Some(doc) => {
+            if doc.value["place"] != held["place"] || doc.value["consumer"] != hub.identity() {
+                return Err(retry());
+            }
+            match doc.value["hold"].as_str() {
+                Some("termed") => return Ok(Front::Settled),
+                Some("aside") => return Err(retry()),
+                // A past marker can also be from a kit retry of the
+                // original handoff. Replaying uses the original Ready ID.
+                Some("trying" | "stuck" | "past") => Some(
+                    hub.doc_update(&key, held.clone(), doc.revision)
+                        .await
+                        .map_err(|_| retry())?,
+                ),
+                _ => return Err(retry()),
+            }
+        }
+    };
+    let outcome = apply(ingress, hub, row, work).await;
+    if let Err(Handled::Stuck(why)) = outcome {
+        held["hold"] = json!("stuck");
+        held["why"] = json!(why);
+        match taken {
+            Some(r) => hub.doc_update(&key, held, r).await,
+            None => hub.doc_create(&key, held).await,
+        }
+        .map_err(|_| retry())?;
+        // A skip releases the next item without waiting for retry time.
+        let mut watch = hub.doc_watch(&key).await.map_err(|_| retry())?;
+        let termed = async {
+            while let Some(Ok(doc)) = watch.next().await {
+                if doc.value["hold"] == "termed" {
+                    return Ok(Front::Settled);
+                }
+            }
+            Err(retry())
+        };
+        return tokio::select! {
+            done = termed => done,
+            () = backoff(hub) => Ok(Front::Retry),
+        };
+    }
+    if let Err(Handled::Refused(reason)) = outcome {
+        tracing::warn!(repo=%row.repo,issue=row.issue,%reason,"deferred Ready refused");
+    }
+    if let Some(r) = taken {
+        held["hold"] = json!("past");
+        hub.doc_update(&key, held, r).await.map_err(|_| retry())?;
+    }
+    Ok(Front::Settled)
+}
+
+pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for row in &ingress.ready {
+        let name = format!("ready-{}-{}", row.repo, row.issue);
+        let front = async { Cursor::load(hub, row).await?.front(hub).await }.await;
+        match front {
+            Ok(None) => (),
+            Ok(Some(work)) => checks.push(Check::fail(
+                name,
+                format!("Ready {} is pending", work.id),
+                format!(
+                    "repair the forge or use override forge skip for {}",
+                    work.id
+                ),
+            )),
+            Err(_) => checks.push(Check::fail(
+                name,
+                "cannot read pending Ready",
+                "check hub access",
+            )),
+        }
+    }
+    checks
+}
+
 async fn drain_one(ingress: &Ingress, row: &Assignment) -> Result<bool> {
     let hub = ingress.hub.as_ref();
     let cursor = Cursor::load(hub, row).await?;
     let Some(work) = cursor.front(hub).await? else {
         return Ok(false);
     };
-    match apply(ingress, hub, row, &work).await {
-        Err(Handled::Refused(reason)) => {
-            tracing::warn!(repo=%row.repo,issue=row.issue,%reason,"deferred Ready refused")
-        }
-        other => other?,
+    if let Front::Settled = run_front(ingress, row, &work).await? {
+        cursor.advance(hub).await?;
     }
-    cursor.advance(hub).await?;
     Ok(true)
 }
 

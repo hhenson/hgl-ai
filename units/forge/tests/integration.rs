@@ -137,7 +137,8 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                     .to_string()
             }),
         );
-    let router = ready::routes(router);
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = ready::routes(router, unavailable.clone());
     let bridge = hub
         .connect("bridge.host-a", Arc::new(UtcClock))
         .await
@@ -264,6 +265,8 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                     204
                 );
                 assert_eq!(next(&mut events, "comment").await.body["body"], "two");
+                let forge = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
+                ready::repair(&bridge, &operator, &forge, &mut events, &unavailable).await;
             }
         };
         tokio::select! {
