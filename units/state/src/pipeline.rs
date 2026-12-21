@@ -11,7 +11,7 @@ pub struct Table {
     replacement_only: BTreeMap<(String, u64), Row>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
-    pending_ready: BTreeMap<(String, u64), BTreeMap<String, PendingReady>>,
+    pending_ready: BTreeMap<(String, u64), BTreeMap<String, ReadyCandidates>>,
     first_link: BTreeMap<(String, u64), Task>,
     first_head_link: BTreeMap<((String, u64), String), Task>,
     review_tasks: BTreeMap<((String, u64), u64), Task>,
@@ -20,6 +20,33 @@ pub struct Table {
     lifecycle: BTreeMap<(String, u64), Lifecycle>,
     orphans: BTreeSet<(String, u64)>,
     unresolved_heads: BTreeSet<((String, u64), String)>,
+}
+// One PR head can have a pending Ready from each task that owned the PR
+// before Forge confirmed the push. The PR key already identifies the repo.
+#[derive(Default)]
+struct ReadyCandidates {
+    by_issue: BTreeMap<u64, PendingReady>,
+}
+impl ReadyCandidates {
+    fn record(&mut self, ready: PendingReady) {
+        // A head-only Ready cannot replace this task's explicit PR link
+        // or move its position past a newer park.
+        let issue = ready.task.issue;
+        if !ready.numbered && self.by_issue.get(&issue).is_some_and(|r| r.numbered) {
+            return;
+        }
+        self.by_issue.insert(issue, ready);
+    }
+    fn confirm(mut self, named: Option<Task>, linked: Option<&Task>) -> Option<PendingReady> {
+        if let Some(task) = named {
+            return self.by_issue.remove(&task.issue);
+        }
+        // Without a Forge issue, only a numbered Ready can change the link.
+        self.by_issue
+            .into_values()
+            .filter(|r| r.numbered || Some(&r.task) == linked)
+            .max_by_key(|r| (r.numbered, r.place))
+    }
 }
 // A PR can open and close before there is a live head to publish.
 enum Lifecycle {
@@ -367,20 +394,16 @@ impl Table {
         {
             return;
         }
-        let heads = self.pending_ready.entry(key).or_default();
-        // Only another numbered Ready can replace an explicit PR link
-        // and its position relative to a park. Otherwise the latest wins.
-        if !numbered && heads.get(h).is_some_and(|ready| ready.numbered) {
-            return;
-        }
-        heads.insert(
-            h.into(),
-            PendingReady {
+        self.pending_ready
+            .entry(key)
+            .or_default()
+            .entry(h.into())
+            .or_default()
+            .record(PendingReady {
                 task,
                 place: e.msg.place.seq,
                 numbered,
-            },
-        );
+            });
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
@@ -493,15 +516,21 @@ impl Table {
                 // A headless reopen leaves the choice pending. A headed
                 // confirmation settles the old head, leaving unseen
                 // pushes eligible for a later confirmation.
-                e.confirmed_ready = heads
-                    .remove(h)
-                    .filter(|ready| e.task().is_none_or(|named| named == ready.task));
+                let candidates = heads.remove(h);
                 if let Some(old) = self.rows.get(&key) {
                     heads.remove(text(&old.doc["head"]));
                 }
-            } else if e.kind == "evt.roles.ready" {
-                // A newer Ready for the same head already took effect.
-                heads.remove(h);
+                e.confirmed_ready =
+                    candidates.and_then(|pending| pending.confirm(e.task(), self.link(&key)));
+            } else if e.kind == "evt.roles.ready"
+                && let Some(task) = e.task()
+                && let Some(pending) = heads.get_mut(h)
+            {
+                // Only this task's Ready took effect on the provisional head.
+                pending.by_issue.remove(&task.issue);
+                if pending.by_issue.is_empty() {
+                    heads.remove(h);
+                }
             }
         }
         let head = e.head();

@@ -1782,6 +1782,123 @@ async fn owner_wait_keeps_the_numbered_ready_link_and_place_after_head_only_read
 }
 
 #[tokio::test]
+async fn owner_wait_recovers_head_only_ready_after_a_temporary_takeover() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for competing in [false, true] {
+        for parked_first in [true, false] {
+            let mut events = vec![forge_pr_at("opened", &a), ready_for(12, &a)];
+            let mut pending = [park(), head_only_ready(12, &b)];
+            if !parked_first {
+                pending.reverse();
+            }
+            events.extend(pending);
+            events.push(ready_for(17, &a));
+            if competing {
+                events.push(head_only_ready(17, &b));
+            }
+            let mut restore = forge_pr_at("read", &a);
+            restore["env"]["about"]["issue"] = json!(12);
+            events.push(restore);
+            assert_confirmed_ready(events, forge_pr_at("synchronized", &b), 12, parked_first).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_uses_the_named_tasks_ready_despite_another_numbered_ready() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for competing in [false, true] {
+        for parked_first in [true, false] {
+            let mut events = vec![forge_pr_at("opened", &a), ready_for(12, &a)];
+            if competing {
+                events.push(ready_for(12, &b));
+            }
+            events.push(ready_for(17, &a));
+            let mut block = park();
+            block["env"]["about"]["issue"] = json!(17);
+            let mut pending = [block, head_only_ready(17, &b)];
+            if !parked_first {
+                pending.reverse();
+            }
+            events.extend(pending);
+            let mut push = forge_pr_at("synchronized", &b);
+            push["env"]["about"]["issue"] = json!(17);
+            assert_confirmed_ready(events, push, 17, parked_first).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_selects_the_latest_numbered_ready_unless_forge_names_the_task() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for named in [false, true] {
+        let issue = if named { 17 } else { 12 };
+        let mut block = park();
+        block["env"]["about"]["issue"] = json!(issue);
+        let events = vec![
+            forge_pr_at("opened", &a),
+            ready_for(17, &a),
+            block,
+            ready_for(17, &b),
+            ready_for(12, &b),
+        ];
+        let mut push = forge_pr_at("synchronized", &b);
+        if named {
+            push["env"]["about"]["issue"] = json!(issue);
+        }
+        assert_confirmed_ready(events, push, issue, true).await;
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_keeps_another_tasks_pending_ready_across_a_provisional_head_move() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let events = vec![
+        ready_for(12, &a),
+        park(),
+        head_only_ready(12, &b),
+        ready_for(17, &b),
+    ];
+    let mut push = forge_pr_at("synchronized", &b);
+    push["env"]["about"]["issue"] = json!(12);
+    assert_confirmed_ready(events, push, 12, true).await;
+}
+
+async fn assert_confirmed_ready(events: Vec<Value>, push: Value, issue: u64, parked_first: bool) {
+    let (_, ctx) = context();
+    let p = Projector::default();
+    let place = events.len() as u64 + 1;
+    for (i, event) in events.into_iter().enumerate() {
+        apply(&p, &ctx, event, i as u64 + 1).await;
+    }
+    let key = format!("task.demo.{issue}");
+    let mut states = Vec::new();
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &ctx, push.clone(), place).await;
+        assert_eq!(get(&ctx, "pr.demo.18").await["task"]["issue"], issue);
+        let task = get(&ctx, &key).await;
+        assert_eq!(task["pr"]["head"], push["env"]["about"]["head"]);
+        states.push(task["state"].clone());
+    }
+    assert_eq!(states[0], states[1]);
+    assert_eq!(states[0]["for"], "review");
+
+    // A review wait takes precedence over an owner wait. Settle review
+    // to check ordering against this task's original Ready.
+    let mut receipt = findings_at(push["env"]["about"]["head"].as_str().unwrap());
+    receipt["env"]["about"]["issue"] = json!(issue);
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &ctx, receipt.clone(), place + 1).await;
+        let task = get(&ctx, &key).await;
+        if parked_first {
+            assert_eq!(task["state"]["name"], "QUEUED");
+        } else {
+            assert_eq!(task["state"]["for"], "owner");
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_wait_accepts_head_only_ready_before_the_first_pr() {
     let (_, ctx) = context();
     let p = Projector::default();
