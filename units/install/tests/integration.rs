@@ -1,6 +1,8 @@
 #![cfg(feature = "integration")]
 #[path = "integration/backup.rs"]
 mod backup;
+#[path = "integration/forge.rs"]
+mod forge;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

@@ -1,13 +1,26 @@
 //! Offline side of v2's Forgejo and hub backup. Retain the existing forge.
 //! Accept an operator-supplied dump and a cold snapshot, never stop a live
 //! process or import into an installed instance.
+pub mod adopt;
 pub mod backup;
+mod ini;
 pub mod rights;
+mod service;
 mod store;
 use anyhow::{Result, ensure};
 use rights::{ForgeRole, PROBES};
 use serde::Deserialize;
 use std::path::Path;
+
+// Go's net/url rejects malformed percent escapes in paths. The WHATWG
+// URL parser alone preserves them, so check the original spelling.
+fn valid_escapes(value: &str) -> bool {
+    value.split('%').skip(1).all(|part| {
+        part.as_bytes()
+            .get(..2)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    })
+}
 
 pub(crate) fn check_established(store: &Path) -> Result<()> {
     let root = store.join("jetstream/HUB/streams");
