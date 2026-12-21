@@ -133,3 +133,11 @@ reads from its `unit.toml`.
 **Identities.** A unit has one hub identity, or, where it runs on every work host,
 one for each host, such as `bridge.<host>`. `sender` names it, and the hub checks
 it.
+
+A request can name the host whose instance it is for. One that names a host goes
+to that instance and to no other. One that names none goes to one instance,
+whichever takes it first. Where that instance finds that the work is another
+host's, it passes the request on, whole and under its id, with that host named,
+and the instance that it is for answers. A request is answered once, by the
+instance that acts. No unit builds a subject for this, and no asker has to know
+the hosts.

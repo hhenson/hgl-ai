@@ -1,0 +1,10 @@
+{
+  "id": "req-log-102",
+  "kind": "req.builder.log",
+  "v": 1,
+  "time": "20261218T164200Z",
+  "sender": "operator",
+  "host": "Lab1",
+  "until": "20261218T164700Z",
+  "reply": "_INBOX.operator.102"
+}

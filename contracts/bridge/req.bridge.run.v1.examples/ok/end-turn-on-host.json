@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "req-2105-7c1e",
+    "kind": "req.bridge.run",
+    "v": 1,
+    "time": "20261219T123000Z",
+    "sender": "coordinator",
+    "host": "host-a",
+    "until": "20261219T123500Z",
+    "reply": "_INBOX.coordinator.2105"
+  },
+  "body": {
+    "turn": "20261219T120000Z-host-a-impl-demo-21-1-1",
+    "decision": {
+      "action": "end"
+    },
+    "reason": "the task was cancelled"
+  }
+}
