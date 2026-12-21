@@ -37,6 +37,37 @@ fn counts(bus: &MemoryHub) -> Vec<(String, Value)> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn bot_findings_block_the_review_head_even_when_forgejo_blames_an_earlier_commit() {
+    let mut current = pr();
+    current["head"]["sha"] = json!(B);
+    let bot = json!({"id":3,"login":"advisory","is_bot":true});
+    let reviews = json!([{"id":10,"user":bot,"state":"COMMENT","commit_id":B,"comments_count":1}]);
+    for priority in ["P0", "P1"] {
+        let (bus, _) = MemoryHub::scripted();
+        // Forgejo 15 blames a.rs on the first commit. The bot reviewed the second.
+        let comments = json!([{"id":9,"user":bot,"body":format!("![{priority} Badge](url)"),
+            "path":"a.rs","position":2,"original_position":0,
+            "original_commit_id":"","commit_id":HEAD}]);
+        let ingress = scripted(
+            &bus,
+            Scripted::new(API)
+                .ok(PR, &current.to_string())
+                .page(LIST, &reviews.to_string(), 1, None)
+                .ok(COMMENTS, &comments.to_string()),
+        );
+        let payload = json!({"action":"reviewed","pull_request":current,"sender":bot,
+            "review":{"type":"pull_request_review_comment","id":10,"commit_id":B}});
+        delivery(&ingress, signed("pull_request_comment", payload))
+            .await
+            .unwrap();
+        assert_eq!(
+            counts(&bus),
+            [(B.into(), json!({"kind":"review-threads","blocking":1}))]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn delayed_review_and_current_head_recover_together_without_rereading() {
     let (bus, _) = MemoryHub::scripted();
     let mut current = pr();

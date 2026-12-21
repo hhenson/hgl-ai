@@ -87,7 +87,7 @@ impl Counts {
 
     // A matching login alone cannot exempt a human finding. Forgejo
     // normally supplies no bot flag, so those openers always block.
-    fn add(&mut self, first: &Value, configured: &str) -> Result<()> {
+    fn add(&mut self, first: &Value, review_id: u64, configured: &str) -> Result<()> {
         let user = &first["user"];
         let bot = user["is_bot"] == true || user["type"] == "Bot";
         let login = user["login"].as_str().unwrap_or_default();
@@ -101,10 +101,14 @@ impl Counts {
         let body = first["body"].as_str().ok_or_else(incomplete)?;
         let title = body.lines().next().unwrap_or_default();
         if title.contains("![P0 Badge](") || title.contains("![P1 Badge](") {
+            // Forgejo 15 puts the line's blame commit on the comment.
+            // Only use it if the opener's review omits its commit.
+            let review = self.reviews.get(&review_id).ok_or_else(incomplete)?;
+            let fallback = review.get("commit_id").unwrap_or(&first["commit_id"]);
             let commit = first["original_commit_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .or_else(|| first["commit_id"].as_str())
+                .or_else(|| fallback.as_str())
                 .ok_or_else(incomplete)?
                 .to_ascii_lowercase();
             if !exact_commit(&commit) {
@@ -178,16 +182,16 @@ async fn read(
     let mut first = BTreeMap::new();
     let mut budget = MAX_LIST;
     for review in repo.list(WHAT, &path).await? {
-        let id = review["id"]
+        let review_id = review["id"]
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or_else(incomplete)?;
         let count = review["comments_count"].as_u64().ok_or_else(incomplete)?;
-        result.reviews.insert(id, review);
+        result.reviews.insert(review_id, review);
         if count == 0 {
             continue;
         }
-        let url = repo.url(&format!("{path}/{id}/comments"));
+        let url = repo.url(&format!("{path}/{review_id}/comments"));
         let reply = repo
             .fetch(&url, http::JSON, MAX_JSON.min(budget), WHAT)
             .await?
@@ -213,15 +217,15 @@ async fn read(
             // Replies in other reviews share the path and signed line.
             // Neither review order nor array order proves who opened it.
             let key = location(&row)?;
-            if first.get(&key).is_none_or(|(prior, _)| id < *prior) {
-                first.insert(key, (id, row));
+            if first.get(&key).is_none_or(|(prior, _, _)| id < *prior) {
+                first.insert(key, (id, row, review_id));
             }
         }
     }
     // Only a v3 resolution record can close a conversation. Forgejo's
     // resolver and v2 dispositions provide no such evidence.
-    for (_, opener) in first.into_values() {
-        result.add(&opener, configured)?;
+    for (_, opener, review_id) in first.into_values() {
+        result.add(&opener, review_id, configured)?;
     }
     Ok(result)
 }
