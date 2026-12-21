@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod order;
-pub(super) use order::{Observation, observe_cursor};
+pub(super) use order::{Observation, begin_claim, observe_cursor};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -250,6 +250,15 @@ async fn draft(
     let state = field.map(|field| State {
         key: state_key(&about, &field),
         close_id: event.close_id,
+        open_revision: if matches!(
+            event.forge,
+            PullRequestOpened | PullRequestSynchronized { .. }
+        ) && pull["head"]["sha"].as_str() == about.head.as_deref()
+        {
+            pull["updated_at"].as_str().and_then(timestamp)
+        } else {
+            None
+        },
         value: match event.forge {
             // A review already states the count at its own head.
             Review { blocking, .. } | ReviewThreads { blocking } => digest(&(blocking, &about)),
@@ -329,6 +338,8 @@ struct State {
     value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     close_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_revision: Option<String>,
 }
 
 pub(super) const PENDING: &str = "doc.forge.pending.";
@@ -388,6 +399,9 @@ impl Record {
         let mut cursor = json!({"value":state.value,"id":self.id});
         if self.body["kind"] == "pull-request-opened" || self.is_push() {
             cursor["open_head"] = json!(self.about.head);
+            if let Some(revision) = &state.open_revision {
+                cursor["open_revision"] = json!(revision);
+            }
         } else if self.body["kind"] == "pull-request-closed" {
             cursor["closed_head"] = json!(self.about.head);
             cursor["closed_at"] = self.body["closed_at"].clone();
@@ -504,6 +518,10 @@ impl Record {
                         .doc_get(&state.key)
                         .await
                         .map_err(|_| UNAVAILABLE)?
+                        // Claim replay can have saved progress before the
+                        // first publication. Only a prior event affects
+                        // snapshot identity. Finish still reads the progress.
+                        .filter(|d| d.value["unpublished"] != true)
                         .map(|d| (d.value, Some(d.revision))),
                 };
                 // Ready already supplied both positions from one checked

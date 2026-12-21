@@ -331,7 +331,7 @@ fn actor(value: &Value) -> Option<i64> {
     value["id"].as_i64().filter(|id| *id != 0)
 }
 
-fn date(value: &Value) -> Option<DateTime<FixedOffset>> {
+pub(super) fn date(value: &Value) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value.as_str()?).ok()
 }
 

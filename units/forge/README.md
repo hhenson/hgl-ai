@@ -113,17 +113,21 @@ saves both the timeline position and the branch update count.
 
 Both histories can lag the live branch. Tracking starts on the assigned
 branch even if a scan or hook published the opening before the first
-binding. After a lost create reply, Ready saves exact task branch tips
-on the create claim before listing PRs. Once the repository, branch,
-writer and marker match, Ready, scans and hooks can replay those tips
-under the PR lock. Each cursor update saves the replay position too.
+binding. Until the PR is verified, Ready saves exact task branch tips
+on the create claim before listing PRs, even if the create reply supplied
+a number. Once the repository, branch, writer and marker match, Ready,
+scans and hooks can replay those tips under the PR lock. Each cursor
+update saves the replay position too. Before the first publication the
+cursor holds observations only. A scan that publishes the first opening
+keeps any unverified moves pending.
 Ready checks the branch again before comparison and on the final
 check, including a tip that supersedes the request.
 
 For assigned branches, scans and webhooks also check the exact ref.
-A PR snapshot that disagrees with the ref waits for retry. Previously
-observed heads can explain a lagging index. An unexplained head must
-appear in the verified histories before binding, even after restart.
+A PR snapshot that disagrees with the ref waits for retry. A known head
+can explain a lagging index, but a newer PR revision at that same head
+can indicate a return. Such a head must appear in the verified updates
+after the saved position before binding, even after restart.
 The index alone cannot establish the order of the visits.
 
 For an older cursor, the adaptor recovers the published head

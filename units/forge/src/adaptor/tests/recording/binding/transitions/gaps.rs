@@ -1,4 +1,5 @@
 use super::*;
+mod first;
 
 // The same payload and REST responses also describe an unseen later
 // cycle. Recovery requires a head with a single, distinct transition.
@@ -539,7 +540,7 @@ async fn first_deferred_ready_keeps_the_missing_move_across_restart() {
     deferred_move(bus, state, ingress).await;
 }
 
-async fn unbound_opening() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
+async fn lost_create() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {
         lose_reply: true,
@@ -550,6 +551,11 @@ async fn unbound_opening() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
         apply(&ingress, &ready_note(&ingress)).await,
         Handled::Stuck(_)
     ));
+    (bus, state, ingress)
+}
+
+async fn unbound_opening() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
+    let (bus, state, ingress) = lost_create().await;
     ingress.reconcile().await.unwrap();
     let events = snapshots(&bus);
     assert_eq!(events.len(), 1);

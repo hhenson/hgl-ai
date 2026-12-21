@@ -27,8 +27,9 @@ impl Assignment {
             return Ok(());
         };
         let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
-        if !intent.tips.is_empty()
+        if !intent.unsent
             && intent.pr.is_none()
+            && intent.created.is_none_or(|pr| pr == number)
             && intent.repository == repo.full(&self.repo)
             && intent.issue == self.issue
             && intent.writer_id == self.writer_id

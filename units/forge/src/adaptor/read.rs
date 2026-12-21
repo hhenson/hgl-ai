@@ -336,7 +336,7 @@ impl Ingress {
                 if head != tip {
                     record::observe_cursor(hub, repo, number, record::Observation::Branch(&tip))
                         .await?;
-                    record::observe_cursor(hub, repo, number, record::Observation::Index(head))
+                    record::observe_cursor(hub, repo, number, record::Observation::Index(&item))
                         .await?;
                     return Err(StatusCode::BAD_GATEWAY);
                 }

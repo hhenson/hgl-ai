@@ -60,9 +60,31 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
+// A verified create can precede the first opening. Track exact tips
+// here until publication, without manufacturing an event or a receipt.
+// All callers hold the PR lock and have drained the pending batch.
+pub(in crate::adaptor) async fn begin_claim(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+    create_head: Option<&str>,
+) -> Outcome<()> {
+    let about = About {
+        repo: Some(repo.repo.clone()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let key = state_key(&about, "open");
+    if hub.doc_get(&key).await.map_err(lookup_error)?.is_none() {
+        let cursor = json!({"unpublished":true, "create_head":create_head});
+        put(hub, &key, cursor, None).await?;
+    }
+    Ok(())
+}
+
 pub(in crate::adaptor) enum Observation<'a> {
     Branch(&'a str),
-    Index(&'a str),
+    Index(&'a Value),
     Claim { head: &'a str, index: usize },
     Snapshot { pull: &'a Value, assigned: bool },
 }
@@ -79,9 +101,12 @@ pub(in crate::adaptor) async fn observe_cursor(
     observation: Observation<'_>,
 ) -> Outcome<(bool, sync::Progress)> {
     let (head, pull, assigned) = match observation {
-        Observation::Branch(head) | Observation::Index(head) | Observation::Claim { head, .. } => {
-            (head, None, true)
-        }
+        Observation::Branch(head) | Observation::Claim { head, .. } => (head, None, true),
+        Observation::Index(pull) => (
+            crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
+            Some(pull),
+            true,
+        ),
         Observation::Snapshot { pull, assigned } => (
             crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
             Some(pull),
@@ -95,13 +120,17 @@ pub(in crate::adaptor) async fn observe_cursor(
         ..Default::default()
     };
     let key = state_key(&about, "open");
-    let Some(mut cursor) = hub.doc_get(&key).await.map_err(lookup_error)? else {
+    let Some(doc) = hub.doc_get(&key).await.map_err(lookup_error)? else {
+        if matches!(observation, Observation::Claim { .. }) {
+            return Err(UNAVAILABLE);
+        }
         return Ok((false, sync::Progress::default()));
     };
-    if cursor.value.get("closed_head").is_some() {
+    let mut cursor = doc.value;
+    if cursor.get("closed_head").is_some() {
         return Ok((false, sync::Progress::default()));
     }
-    let mut seen = progress(&cursor.value)?;
+    let mut seen = progress(&cursor)?;
     // Commit each imported tip and its position in the same cursor
     // write. Replay after a failed write or a scan cannot invent moves.
     if let Observation::Claim { index, .. } = observation {
@@ -113,14 +142,15 @@ pub(in crate::adaptor) async fn observe_cursor(
         }
         seen.claimed += 1;
     }
-    let tracked = cursor.value.get("progress").is_some();
+    let tracked = cursor.get("progress").is_some();
     if !tracked && !assigned {
         return Ok((false, seen));
     }
-    let legacy = cursor.value.get("open_head").is_none();
+    let unpublished = cursor["unpublished"] == true;
+    let legacy = !unpublished && cursor.get("open_head").is_none();
     let mut recovered = None;
     if legacy {
-        recovered = legacy_head(hub, &cursor.value, &about, pull).await?;
+        recovered = legacy_head(hub, &cursor, &about, pull).await?;
         // After a failed comparison this snapshot may never be seen
         // again. Only the stored digest can anchor an expired event.
         if recovered.is_none()
@@ -132,9 +162,9 @@ pub(in crate::adaptor) async fn observe_cursor(
         {
             let candidate = About {
                 head: Some(indexed.into()),
-                ..about
+                ..about.clone()
             };
-            if cursor.value["value"] == open_value(&candidate, &snapshot) {
+            if cursor["value"] == open_value(&candidate, &snapshot) {
                 recovered = candidate.head;
             } else if indexed != head {
                 seen.indexed.insert(indexed.to_owned());
@@ -144,34 +174,46 @@ pub(in crate::adaptor) async fn observe_cursor(
     if let Some(previous) = recovered {
         // A ref alone cannot match the opening digest. The PR read can
         // still prove that this provisional observation was unchanged.
-        if cursor.value["observed_head"] == previous {
-            cursor
-                .value
-                .as_object_mut()
-                .ok_or(BAD)?
-                .remove("observed_head");
+        if cursor["observed_head"] == previous {
+            cursor.as_object_mut().ok_or(BAD)?.remove("observed_head");
         }
-        cursor.value["open_head"] = json!(previous);
+        cursor["open_head"] = json!(previous);
     }
     // With an expired event and a different digest we still need an
     // unused push. Never install the new observation as the old head.
-    let previous = crate::sha_at(&cursor.value, "/open_head");
-    let moved = previous != Some(head);
+    let previous = crate::sha_at(
+        &cursor,
+        if unpublished {
+            "/create_head"
+        } else {
+            "/open_head"
+        },
+    );
+    let moved = !unpublished && previous != Some(head);
     let first = cursor
-        .value
         .get("observed_head")
-        .map(|_| crate::sha_at(&cursor.value, "/observed_head").ok_or(BAD))
+        .map(|_| crate::sha_at(&cursor, "/observed_head").ok_or(BAD))
         .transpose()?;
     let last = seen.moves.last().map(String::as_str).or(first).or(previous);
-    if matches!(observation, Observation::Index(_)) {
-        // Previously observed heads already explain index lag. For an
-        // unseen SHA, neither a lag nor a newer visit is established.
-        if !moved
+    if let Observation::Index(item) = observation {
+        // An older indexed revision can repeat a known head. A newer
+        // one may witness a return between two identical exact reads.
+        let known = previous == Some(head)
             || first == Some(head)
             || seen.gap_start.as_deref() == Some(head)
-            || seen.moves.iter().any(|h| h == head)
-            || !seen.indexed.insert(head.to_owned())
-        {
+            || seen.moves.iter().any(|h| h == head);
+        let newer = match (
+            sync::date(&cursor["open_revision"]),
+            sync::date(&item["updated_at"]),
+        ) {
+            (Some(published), Some(indexed)) => indexed > published,
+            _ => {
+                !unpublished
+                    && previous == Some(head)
+                    && cursor["value"] != open_value(&about, item)
+            }
+        };
+        if (known && !newer) || !seen.indexed.insert(head.to_owned()) {
             return Ok((moved, seen));
         }
     } else if last == Some(head) {
@@ -179,25 +221,19 @@ pub(in crate::adaptor) async fn observe_cursor(
             return Ok((moved, seen));
         }
     } else if seen.moves.is_empty() && first.is_none() {
-        cursor.value["observed_head"] = json!(head);
+        cursor["observed_head"] = json!(head);
     } else {
         if let Some(first) = first {
             seen.gap_start = previous.map(str::to_owned);
             seen.moves.push(first.to_owned());
-            cursor
-                .value
-                .as_object_mut()
-                .ok_or(BAD)?
-                .remove("observed_head");
+            cursor.as_object_mut().ok_or(BAD)?.remove("observed_head");
         }
         seen.moves.push(head.to_owned());
     }
     // An opening from a scan or hook can precede the first binding.
     // Subsequent scans and hooks must retain its observations too.
-    cursor.value["progress"] = json!(seen);
-    hub.doc_update(&key, cursor.value, cursor.revision)
-        .await
-        .map_err(|_| UNAVAILABLE)?;
+    cursor["progress"] = json!(seen);
+    put(hub, &key, cursor, Some(doc.revision)).await?;
     Ok((moved, seen))
 }
 
@@ -315,7 +351,10 @@ impl Record {
             seen.indexed.clear();
             seen.gap_start = None;
         } else if let Some(head) = self.about.head.as_ref()
+            // A scan may first publish the very tip recovered from
+            // the claim. Keep that move pending until it is proved.
             && let Some(old) = crate::sha_at(previous, "/open_head")
+                .or_else(|| crate::sha_at(previous, "/create_head"))
             && old != head
         {
             if seen.moves.is_empty() {

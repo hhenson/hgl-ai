@@ -125,6 +125,9 @@ struct Intent {
     #[serde(default)]
     created: Option<u64>,
     pr: Option<u64>,
+    // The checked branch at POST time precedes any recovered claim tips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    create_head: Option<String>,
     // Exact refs seen before an uncertain POST could be reconciled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tips: Vec<String>,
@@ -139,6 +142,9 @@ impl Intent {
     }
 
     async fn replay_tips(&self, hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> Result<()> {
+        record::begin_claim(hub, repo, pr, self.create_head.as_deref())
+            .await
+            .map_err(|_| retry())?;
         for (index, head) in self.tips.iter().enumerate() {
             let observation = record::Observation::Claim { head, index };
             record::observe_cursor(hub, repo, pr, observation)
@@ -397,6 +403,7 @@ async fn apply(
                 unsent: true,
                 created: None,
                 pr: None,
+                create_head: None,
                 tips: Vec::new(),
             },
             None,
@@ -410,7 +417,7 @@ async fn apply(
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
     let known = intent.pr.or(intent.created);
-    let tracking = if !intent.unsent && known.is_none() {
+    let tracking = if !intent.unsent && intent.pr.is_none() {
         let tip = row.branch_tip(repo).await?;
         if intent.tips.last() != Some(&tip) {
             intent.tips.push(tip);
@@ -422,7 +429,7 @@ async fn apply(
             );
         }
         let pr = ready.branch_pr().await?.ok_or_else(retry)?;
-        if pr == issue || work.pr.is_some_and(|p| p != pr) {
+        if pr == issue || known.or(work.pr).is_some_and(|p| p != pr) {
             return Err(refuse());
         }
         Some(pr)
@@ -440,12 +447,12 @@ async fn apply(
             return Ok(());
         }
         record::resume(hub, &pending).await.map_err(|_| retry())?;
-        if known.is_none() {
+        if intent.pr.is_none() {
             let pull = ready.current(&intent, pr).await?;
             intent.replay_tips(hub, repo, pr).await?;
             let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
             if intent.tips.last().map(String::as_str) != Some(indexed) {
-                record::observe_cursor(hub, repo, pr, record::Observation::Index(indexed))
+                record::observe_cursor(hub, repo, pr, record::Observation::Index(&pull))
                     .await
                     .map_err(|_| retry())?;
             }
@@ -496,6 +503,7 @@ async fn apply(
                     .map_err(|_| retry())?,
             };
             intent.unsent = false;
+            intent.create_head = Some(head.into());
             let claim = hub
                 .doc_update(&key, json!(intent), available)
                 .await
@@ -538,11 +546,14 @@ async fn apply(
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
+    if tracking.is_none() {
+        intent.replay_tips(hub, repo, number).await?;
+    }
     // A different SHA may be an intervening update, even when both
     // exact reads agree. Preserve it before the second read can fail.
     let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
     if indexed != head {
-        record::observe_cursor(hub, repo, number, record::Observation::Index(indexed))
+        record::observe_cursor(hub, repo, number, record::Observation::Index(&pull))
             .await
             .map_err(|_| retry())?;
     }
