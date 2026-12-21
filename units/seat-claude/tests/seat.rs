@@ -6,17 +6,20 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
 
 mod examples;
+mod support;
 
 const OPUS: &str = "claude-opus-5-5";
 const SONNET: &str = "claude-sonnet-5-5";
 
 struct Host {
     _dir: tempfile::TempDir,
+    data: Arc<support::Data>,
     root: PathBuf,
     host_file: PathBuf,
     cwd: PathBuf,
@@ -40,14 +43,14 @@ impl Host {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/stand-in/claude");
+        let data = support::Data::shared();
         let host_file = root.join("host.toml");
         std::fs::write(
             &host_file,
             format!(
                 "[seat-claude]\nlogins = \"{}\"\nprogram = \"{}\"\nhost = \"test-host\"\n",
                 root.join("logins").display(),
-                stand_in.display()
+                data.stand_in().display()
             ),
         )
         .unwrap();
@@ -55,6 +58,7 @@ impl Host {
         std::fs::create_dir_all(&cwd).unwrap();
         Host {
             _dir: dir,
+            data,
             root,
             host_file,
             cwd,
@@ -79,7 +83,7 @@ impl Host {
 
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
     fn call(&self, args: &[&str], input: &[u8]) -> Out {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_seat-claude"))
+        let mut child = Command::new(support::binary())
             .args(args)
             .arg("--host-file")
             .arg(&self.host_file)
@@ -92,9 +96,14 @@ impl Host {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input).unwrap();
+        let sent = stdin.write_all(input);
         drop(stdin);
         let out = child.wait_with_output().unwrap();
+        // A refused call may exit without reading its input. Its exit is still checked.
+        if let Err(e) = sent {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(matches!(out.status.code(), Some(1 | 2)), "{out:?}");
+        }
         let stdout = String::from_utf8(out.stdout).unwrap();
         let lines = stdout
             .lines()
@@ -106,7 +115,7 @@ impl Host {
             stdout,
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         };
-        check_contract(args, input, &out);
+        check_contract(&self.data, args, input, &out);
         out
     }
 
@@ -200,7 +209,7 @@ const ENV: [(&str, &str); 3] = [
 /// The contract tier (#2483, Done when), on what the program wrote: each call of a
 /// seat command, as its contract's record (`args`, what the run was given, its `lines`,
 /// its `result`, its `exit`), passes the schema by the kit's `Contracts::check`.
-fn check_contract(args: &[&str], input: &[u8], out: &Out) {
+fn check_contract(data: &support::Data, args: &[&str], input: &[u8], out: &Out) {
     let verb = args[0];
     let commands = [
         "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
@@ -249,8 +258,7 @@ fn check_contract(args: &[&str], input: &[u8], out: &Out) {
             }
         }
     }
-    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
-    let mut contracts = Contracts::open(&[contracts]).unwrap();
+    let mut contracts = Contracts::open(&data.contracts()).unwrap();
     let errors = contracts.check(&id, &record);
     assert!(errors.is_empty(), "{id}: {record}: {errors:?}");
 }
@@ -952,7 +960,7 @@ fn a_run_ended_from_outside_after_started_leaves_its_session_named() {
     let h = Host::new();
     h.signed_in("claude-a");
     let binding_file = h.binding_file(1);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_seat-claude"))
+    let mut child = Command::new(support::binary())
         .args([
             "run",
             "--account",

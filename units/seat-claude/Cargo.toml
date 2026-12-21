@@ -14,6 +14,11 @@ publish = false
 name = "seat-claude"
 path = "src/main.rs"
 
+# The kit's process cases (#2605), run here from this unit's pack too.
+[[test]]
+name = "proc"
+path = "../../kit/tests/proc.rs"
+
 [features]
 # The integration tier: the built program with a stand-in for the `claude` CLI.
 integration = []

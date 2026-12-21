@@ -1,7 +1,7 @@
 //! The kit plays every complete input. Separately, prepare the state of the
 //! examples this adaptor reproduces and compare the records it actually wrote.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hgl_ai_kit::adaptor::login::private_dir;
 use hgl_ai_kit::command::{self, Command as _};
@@ -10,20 +10,10 @@ use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_seat_claude::commands::{SeatClaude, VERBS};
 use serde_json::{Value, json};
 
-use super::Host;
-
-const UNIT: &str = env!("CARGO_MANIFEST_DIR");
-
-fn roots() -> [PathBuf; 3] {
-    let root = Path::new(UNIT).join("../../contracts");
-    [contract::common(), root.join("seat"), root.join("bridge")]
-}
+use super::{Host, support};
 
 fn adaptor(host: &Host) -> SeatClaude<'static> {
-    SeatClaude::stand_in(
-        &Path::new(UNIT).join("tests/stand-in/claude"),
-        &host.root.join("logins"),
-    )
+    SeatClaude::stand_in(&host.data.stand_in(), &host.root.join("logins"))
 }
 
 #[test]
@@ -33,7 +23,7 @@ fn seat_contracts() {
     for verb in VERBS {
         assert_eq!(cmd.words(&format!("cmd.seat.{verb}.v1")), [*verb]);
     }
-    contract::command(&roots(), &Path::new(UNIT).join("unit.toml"), &cmd).assert_clean();
+    contract::command(&host.data.contracts(), &host.data.unit_toml(), &cmd).assert_clean();
 }
 
 fn prepare(host: &Host, verb: &str, name: &str) {
@@ -146,7 +136,8 @@ fn play(host: &Host, verb: &str, ex: &Value) -> Value {
 
 #[test]
 fn reproduces_the_adaptors_examples() {
-    let mut contracts = Contracts::open(&roots()).unwrap();
+    let data = support::Data::shared();
+    let mut contracts = Contracts::open(&data.contracts()).unwrap();
     for (verb, name) in [
         ("run", "claude-quota"),
         ("run", "probe-no-note"),
