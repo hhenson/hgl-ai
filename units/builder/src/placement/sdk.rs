@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     build::{BuildStatus, Summary, Trigger},
-    recipe::{Need, Recipe},
+    recipe::{Need, Recipe, RecipeError, Step},
     request::{missing_hgraph_tag, missing_sdk},
 };
 
@@ -14,7 +14,42 @@ pub struct Plan {
     pub measurement: bool,
     pub arch: Option<String>,
     pub without: Option<String>,
+    /// SDK-free checks the lane generates for this request, separate from
+    /// any recipe declarations that happen to use the same names.
+    pub generated_checks: Vec<String>,
+    /// Only one recipe was available to check omission approvals.
+    pub pending_omissions: bool,
 }
+
+impl Plan {
+    pub(crate) fn declared_steps<'a>(
+        &self,
+        recipe: &'a Recipe,
+        platform: Platform,
+        arch: Option<&str>,
+    ) -> Result<Vec<&'a Step>, RecipeError> {
+        let Some(only) = &self.steps else {
+            return recipe.plan(platform, None);
+        };
+        if !only.iter().any(|name| self.generated_checks.contains(name)) {
+            return recipe.plan(platform, Some(only));
+        }
+        // A generated name is valid without a declaration. Where a declared
+        // step does apply, keep its CPU and SDK requirements in the plan.
+        let names: Vec<_> = only
+            .iter()
+            .filter(|name| {
+                !self.generated_checks.contains(name)
+                    || recipe.steps.iter().any(|step| {
+                        step.name == name.as_str() && step.applies(platform) && step.on_arch(arch)
+                    })
+            })
+            .cloned()
+            .collect();
+        recipe.plan(platform, Some(&names))
+    }
+}
+
 pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
     b.provisions.contains("hgraph-sdks")
         || b.hgraph_sdk_tags
@@ -39,19 +74,34 @@ pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
 /// refuses needs nothing: the builder refuses the job itself.
 pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
     use crate::build::StepSelection;
-    let Ok(steps) = recipe.plan(platform, job.steps.as_deref()) else {
+    let Ok(steps) = job.declared_steps(recipe, platform, job.arch.as_deref()) else {
         return SdkNeeds::default();
     };
     let steps: Vec<_> = steps
         .into_iter()
-        .filter(|s| s.on_arch(job.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .filter(|s| s.on_arch(job.arch.as_deref()))
         .collect();
     let trigger = job.trigger.clone();
     let keys =
         |trigger: &crate::client::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
+            // The upper bound includes steps whose omission still needs
+            // confirmation. Prefer their SDKs without requiring them.
+            let include_pending = job.pending_omissions && paths == StepSelection::Matched;
+            // Match driver::drive. Dependencies have already selected
+            // their prerequisites when an omission takes effect.
             crate::client::selection::plan_by(steps.clone(), trigger, |_| paths)
                 .into_iter()
-                .filter(|(_, plan)| !plan.is_skipped())
+                .filter(|(s, plan)| {
+                    !plan.is_skipped()
+                        && job.without.as_ref() != Some(&s.name)
+                        && (include_pending
+                            || !crate::lane::omitted(
+                                &recipe.left_out,
+                                s,
+                                platform,
+                                job.arch.as_deref(),
+                            ))
+                })
                 .flat_map(|(step, _)| step.needs())
                 .filter_map(|need| match need {
                     Need::Sdk(name) => Some(name),
@@ -61,12 +111,12 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
         };
     let mut hard = keys(&trigger, StepSelection::Unrelated);
     let mut maybe = keys(&trigger, StepSelection::Matched);
-    // A pull request that changes a release path runs the nightly's steps (hgl-ai#2441),
-    // which the sender cannot tell: either plan may run, so only what both need is hard.
+    // Only a PR with a comparison base can switch to the nightly on a
+    // release path change (hgl-ai#2441). See selection::plan_release.
     if recipe.release.is_some()
         && matches!(
             trigger,
-            crate::client::selection::Trigger::PullRequest { .. }
+            crate::client::selection::Trigger::PullRequest { base: Some(_), .. }
         )
     {
         let nightly = crate::client::selection::Trigger::Nightly;
@@ -80,7 +130,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
 }
 /// Automatic placement needs a nonempty plan. Include every potentially
 /// matched path, but not steps excluded by the trigger.
-fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
+pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     use crate::build::StepSelection;
     if job.arch.is_some() && job.arch != b.arch {
         return false;
@@ -88,21 +138,38 @@ fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     if job.measurement && !b.measurement_jobs {
         return false;
     }
-    let Ok(steps) = recipe.plan(b.platform, job.steps.as_deref()) else {
+    let Ok(steps) = job.declared_steps(recipe, b.platform, b.arch.as_deref()) else {
         return false;
     };
     let trigger = job.trigger.clone();
+    if job.steps.is_some() && steps.iter().any(|s| !s.on_arch(b.arch.as_deref())) {
+        return false;
+    }
+    // The lane requires an applicable unit step before adding checks.
+    if !job.generated_checks.is_empty()
+        && !recipe
+            .steps
+            .iter()
+            .any(|s| s.applies(b.platform) && s.on_arch(b.arch.as_deref()))
+    {
+        return false;
+    }
+    let mut any = !job.generated_checks.is_empty();
     let steps = steps
         .into_iter()
-        .filter(|s| s.on_arch(b.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .filter(|s| s.on_arch(b.arch.as_deref()))
         .collect();
     let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
-    let mut any = false;
     for (step, selected) in plan {
         if selected.is_skipped() {
             continue;
         }
         any = true;
+        if job.without.as_ref() == Some(&step.name)
+            || crate::lane::omitted(&recipe.left_out, step, b.platform, b.arch.as_deref())
+        {
+            continue;
+        }
         if step
             .needs()
             .iter()
@@ -153,6 +220,19 @@ pub fn least_loaded<'a>(
     job: &Plan,
     change: Option<&ChangeSlot>,
 ) -> Option<&'a BuilderRecord> {
+    ranked(builders, Some(recipe), job, change)
+}
+
+pub(crate) fn can_serve(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
+    coverage(recipe, job, b).is_some()
+}
+
+pub(crate) fn ranked<'a>(
+    builders: &'a [BuilderRecord],
+    recipe: Option<&Recipe>,
+    job: &Plan,
+    change: Option<&ChangeSlot>,
+) -> Option<&'a BuilderRecord> {
     builders
         .iter()
         .filter(|b| {
@@ -160,7 +240,11 @@ pub fn least_loaded<'a>(
                 && b.reachable
                 && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
         })
-        .filter_map(|b| coverage(recipe, job, b).map(|sdk| (b, sdk)))
+        .filter_map(|b| {
+            recipe
+                .map_or(Some(Coverage::Unknown), |r| coverage(r, job, b))
+                .map(|sdk| (b, sdk))
+        })
         .min_by_key(|(b, sdk)| {
             (
                 b.state == "draining",

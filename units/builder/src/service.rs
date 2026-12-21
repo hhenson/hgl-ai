@@ -23,10 +23,12 @@ use std::{
 };
 mod admin;
 pub use admin::Admin;
+mod inventory;
 mod landing;
 mod owner;
 mod progress;
 mod queue;
+mod routing;
 #[cfg(test)]
 mod tests;
 type Bus = Arc<dyn Hub>;
@@ -40,6 +42,21 @@ fn judged(r: &Value) -> bool {
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
 }
+const MISSING_INPUT: &str = "release input unavailable";
+
+// No work exists to bind these retries to the reporting host. Reapply
+// the original ask, including any host, tree or artifact constraint.
+fn place_retry(r: &Value) -> bool {
+    let b = asked_body(&r["asked"]);
+    r["not_run_cause"] == "no-builder"
+        || (r["status"] == "not-run"
+            && r["unit"] == "release"
+            && r["reason"] == MISSING_INPUT
+            && b["host"].is_null()
+            && b["tree"].is_null()
+            && b["for"].is_null()
+            && r["replaces"].is_null())
+}
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
         .as_str()
@@ -48,6 +65,13 @@ fn work(r: &Value) -> &str {
 async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     crate::build::check_build_id(id)?;
     h.doc_get(&key(id)).await?.context("unknown build")
+}
+pub(crate) async fn saved_host(h: &dyn Hub, id: &str, follow: bool) -> Result<String> {
+    let mut row = get(h, id).await?;
+    if follow && work(&row.value) != id {
+        row = get(h, work(&row.value)).await?;
+    }
+    Ok(field(&row.value, "host")?.to_owned())
 }
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
@@ -128,6 +152,24 @@ impl Unit for Builder {
             vec![Check::ok("executor", &lane.cfg.host)]
         }
     }
+    async fn request_host(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+    ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        // Bad asks must reach request() for a refusal. A hub read failure,
+        // however, must leave the shared delivery unclaimed for retry.
+        if self.check(m).is_err() {
+            return Ok(None);
+        }
+        match self.jobs.route(ctx.hub.as_ref(), m).await {
+            Ok(host) => Ok(host),
+            Err(e) => match e.downcast::<HubError>() {
+                Ok(err) => Err(err),
+                Err(_) => Ok(None),
+            },
+        }
+    }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {
             return Reply::refused(e.to_string());
@@ -166,6 +208,8 @@ pub struct Worker {
     slots: Arc<tokio::sync::Semaphore>,
     main_tree: Arc<tokio::sync::Semaphore>,
     task_trees: TreeLocks,
+    unsubmitted: Arc<Mutex<BTreeSet<String>>>,
+    retry_landing: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
@@ -182,6 +226,8 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             task_trees: Default::default(),
             main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
+            unsubmitted: Default::default(),
+            retry_landing: Default::default(),
             cleanup: Default::default(),
             shutdown: Cancel::default(),
         }
@@ -217,17 +263,21 @@ impl Worker {
             ..Reply::accepted()
         };
         match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.dispatch(h, id.into()),
+            Ok(_) if r["status"] == "queued" => self.dispatch(h, id.into()),
+            Ok(_) => publish(h.as_ref(), &r).await?,
             Err(HubError::Conflict { .. }) => {
                 let old = get(h.as_ref(), id).await?;
                 ensure!(
-                    request::same_ask(&old.value["asked"], &r["asked"])
+                    old.value["host"] == self.lane.cfg.host
+                        && request::same_ask(&old.value["asked"], &r["asked"])
                         && old.value["without"] == r["without"]
                         && old.value["replaces"] == r["replaces"],
                     "build id is already taken"
                 );
                 if old.value["status"] == "queued" {
                     self.dispatch(h, id.into());
+                } else if old.value["status"] == "not-run" {
+                    publish(h.as_ref(), &old.value).await?;
                 }
                 reply.repeated = true;
             }
@@ -246,7 +296,7 @@ impl Worker {
         tokio::spawn(async move {
             if let Err(error) = worker.run_job(h.clone(), &id, &cancel).await {
                 tracing::warn!(%id,%error,"builder could not finish");
-                if let Err(e) = worker.recover(h.as_ref(), &id, &error.to_string()).await {
+                if let Err(e) = worker.recover(h.as_ref(), &id, Some(error)).await {
                     tracing::error!(%id,%e,"publication needs recovery");
                 }
             }
@@ -323,7 +373,7 @@ impl Worker {
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
-        if d.value["status"] != "queued" {
+        if d.value["host"] != self.lane.cfg.host || d.value["status"] != "queued" {
             return Ok(());
         }
         let tree_lock = self.tree_lock(&d.value);
@@ -341,23 +391,8 @@ impl Worker {
             || b["arch"].as_str().is_some_and(|a| a != self.lane.arch)
             || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {
-            if !b["platform"].is_null() {
-                r["platform"] = b["platform"].clone();
-            }
-            let b = asked_body(&r["asked"]);
-            if let Some(a) = b["arch"].as_str() {
-                r["arch"] = a.into();
-            } else {
-                // v3's advertised defaults where only the OS was requested.
-                r["arch"] = if r["platform"] == "macos" {
-                    "aarch64"
-                } else {
-                    "x86_64"
-                }
-                .into();
-            }
-            r["not_run_cause"] = "no-builder".into();
-            return finish(h.as_ref(), d, Some("no eligible builder")).await;
+            unsupported(h.as_ref(), r);
+            return finish(h.as_ref(), d, None).await;
         }
         ensure!(!cancel.is_cancelled(), "ended");
         if let Some(id) = r["for"].as_str() {
@@ -379,7 +414,7 @@ impl Worker {
         {
             r["fingerprint"] = proof["fingerprint"].clone();
             r["work_key"] = proof["work_key"].clone();
-            return Self::complete(h.as_ref(), d, summary, cancel).await;
+            return self.complete(h.as_ref(), d, summary, cancel).await;
         }
         if r["purpose"] == "gate" {
             r["gate_place"] = records(h.as_ref())
@@ -476,9 +511,15 @@ impl Worker {
             self.free(&tree_key, id).await?;
         }
         r.as_object_mut().unwrap().remove("taking_tree");
-        Self::complete(h.as_ref(), d, summary, cancel).await
+        self.complete(h.as_ref(), d, summary, cancel).await
     }
-    async fn complete(h: &dyn Hub, mut d: Doc, summary: Summary, cancel: &Cancel) -> Result<()> {
+    async fn complete(
+        &self,
+        h: &dyn Hub,
+        mut d: Doc,
+        summary: Summary,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let r = &mut d.value;
         let mut portable = crate::summary::bounded(&summary);
         portable.started_at = field(r, "started_at")?.to_owned();
@@ -490,6 +531,9 @@ impl Worker {
             .extend(portable.as_object().unwrap().clone());
         if cancel.is_cancelled() {
             return finish(h, d, Some("ended")).await;
+        }
+        if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
+            r["package_present"] = self.has_package(work(r)).into();
         }
         if r["status"] == "pass"
             && let Some(t) = request::handoff(asked_body(&r["asked"]))
@@ -526,6 +570,9 @@ impl Worker {
         }
     }
     pub async fn reconcile_runs(&self, h: Bus) -> Result<()> {
+        if h.host().is_some() {
+            self.share_placements(h.as_ref(), None).await?;
+        }
         for name in h.doc_keys(PREFIX).await? {
             let Some(d) = h.doc_get(&name).await? else {
                 continue;
@@ -534,6 +581,10 @@ impl Worker {
                 continue;
             }
             let id = field(&d.value, "id")?;
+            if h.host().is_some() && d.value["status"] == "pass" && d.value["purpose"] == "artifact"
+            {
+                self.refresh_presence(h.as_ref(), id).await?;
+            }
             if let Some(next) = d.value["replaced"]["by"].as_str()
                 && h.doc_get(&key(next)).await?.is_none()
             {
@@ -543,13 +594,19 @@ impl Worker {
             if d.value["status"] == "queued" {
                 self.dispatch(h.clone(), id.into());
             } else {
-                self.recover(h.as_ref(), id, "builder restarted").await?;
+                self.recover(h.as_ref(), id, None).await?;
             }
+        }
+        if h.host().is_some() {
+            self.resume_artifacts(h.clone(), true).await?;
+            // Recovery may have finished a build without waking its peers.
+            owner::replace(h.as_ref(), landing::WAKE, json!({})).await?;
         }
         self.resume_landings(h.as_ref()).await
     }
-    async fn recover(&self, h: &dyn Hub, id: &str, why: &str) -> Result<()> {
+    async fn recover(&self, h: &dyn Hub, id: &str, error: Option<anyhow::Error>) -> Result<()> {
         let mut d = get(h, id).await?;
+        ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
             if d.value
                 .as_object_mut()
@@ -561,7 +618,15 @@ impl Worker {
                 let user = id.to_owned();
                 tokio::task::spawn_blocking(move || lane.free_owned(&user)).await??;
             }
-            finish(h, d, Some(why)).await
+            // Checkout can be the first time we see the requested steps.
+            if let Some(error) = error {
+                if error.is::<crate::lane::InvalidSteps>() {
+                    d.value["not_run_cause"] = "invalid-request".into();
+                }
+                finish(h, d, Some(&error.to_string())).await
+            } else {
+                finish(h, d, Some("builder restarted")).await
+            }
         } else {
             publish(h, &d.value).await
         }
@@ -699,6 +764,31 @@ async fn admit_while(
     }
 }
 
+// Unsupported requests have a durable answer but consume no queue or tree slot.
+fn unsupported(h: &dyn Hub, r: &mut Value) {
+    let b = asked_body(&r["asked"]);
+    let os = b.get("platform").unwrap_or(&r["platform"]).clone();
+    let cpu = b["arch"]
+        .as_str()
+        .unwrap_or(if os == "macos" { "aarch64" } else { "x86_64" })
+        .to_owned();
+    r["platform"] = os;
+    r["arch"] = cpu.into();
+    not_run(h, r, "no eligible builder", Some("no-builder"));
+}
+
+fn not_run(h: &dyn Hub, r: &mut Value, reason: &str, cause: Option<&str>) {
+    if let Some(test) = asked_body(&r["asked"]).get("test").cloned() {
+        r["test"] = test;
+    }
+    r["status"] = "not-run".into();
+    if let Some(cause) = cause {
+        r["not_run_cause"] = cause.into();
+    }
+    r["reason"] = crate::redact::single_line(reason, 240).into();
+    r["ended_at"] = utc_stamp(h.clock().now()).into();
+}
+
 async fn finish(h: &dyn Hub, mut d: Doc, why: Option<&str>) -> Result<()> {
     if let Some(reason) = why {
         let r = &mut d.value;
@@ -751,6 +841,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "published",
         "artifact_source",
+        "package_present",
         "landing",
         "fingerprint",
         "replaced",
@@ -808,7 +899,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
-fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a str>> {
+pub(crate) fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a str>> {
     let mut seen = BTreeSet::new();
     let mut units = Vec::new();
     for release in list["release"].as_array().context("missing release list")? {
@@ -827,7 +918,7 @@ fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a st
                 .filter_map(Value::as_str)
             {
                 if unit != "release" && seen.insert(unit) {
-                    ensure!(crate::recipe::name_ok(unit), "invalid release unit");
+                    ensure!(crate::recipe::unit_ok(unit), "invalid release unit");
                     units.push(unit);
                 }
             }
@@ -836,12 +927,40 @@ fn release_units<'a>(list: &'a Value, os: &str, arch: &str) -> Result<Vec<&'a st
     Ok(units)
 }
 
+// The passer can inspect saved records on all hosts. The destination
+// additionally checks the actual directory before accepting the input.
+fn package_available(
+    rows: &[Value],
+    v: &Value,
+    target: &Value,
+    host: &str,
+    os: &str,
+    arch: &str,
+) -> bool {
+    let usable = |r: &Value| {
+        r["repo"] == target["repo"]
+            && r["unit"] == v["unit"]
+            && r["host"] == host
+            && r["platform"] == os
+            && r["arch"] == arch
+            && r["status"] == "pass"
+            && r["without"].is_null()
+            && r["replaced"].is_null()
+            && r["removed"] != true
+    };
+    v["purpose"] == "artifact"
+        && usable(v)
+        && work(v) != target["id"]
+        && (v["id"] == work(v) || rows.iter().any(|w| w["id"] == work(v) && usable(w)))
+}
+
 impl Worker {
     async fn resolve_packages(&self, h: &dyn Hub, job: &mut Prepared, r: &Value) -> Result<()> {
         let list = self
             .lane
             .git(&job.ws.src, &["show", "HEAD:units/release/release.toml"])?;
         let list: Value = toml::from_str(&list)?;
+        self.refresh_inputs(h, r).await?;
         let rows = records(h).await?;
         let mut packed = Vec::new();
         let mut builds = BTreeSet::new();
@@ -853,32 +972,12 @@ impl Worker {
                 .iter()
                 .rev()
                 .find(|v| {
-                    v["repo"] == r["repo"]
-                        && v["unit"] == unit
+                    v["unit"] == unit
                         && v["version"] == version
-                        && v["platform"] == os
-                        && v["arch"] == arch
-                        && v["host"] == self.lane.cfg.host
-                        && v["purpose"] == "artifact"
-                        && v["status"] == "pass"
-                        && v["without"].is_null()
-                        && v["replaced"].is_null()
-                        && v["removed"] != true
-                        && rows.iter().any(|w| {
-                            w["id"] == work(v)
-                                && w["host"] == self.lane.cfg.host
-                                && self.lane.cfg.root.join("artifacts").join(work(v)).is_dir()
-                                && w["id"] != r["id"]
-                                && w["unit"] == unit
-                                && w["platform"] == os
-                                && w["arch"] == arch
-                                && w["status"] == "pass"
-                                && w["without"].is_null()
-                                && w["replaced"].is_null()
-                                && w["removed"] != true
-                        })
+                        && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
+                        && self.lane.cfg.root.join("artifacts").join(work(v)).is_dir()
                 })
-                .context("release input unavailable")?;
+                .context(MISSING_INPUT)?;
             ensure!(
                 self.lane
                     .cfg
@@ -957,8 +1056,18 @@ impl Worker {
         let id = next_id(m, way);
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let mut leader = get(h.as_ref(), work(old)).await?;
-        if !old["without"].is_null() {
+        ensure!(
+            leader.value["host"] == self.lane.cfg.host || (way == "again" && place_retry(old)),
+            "different builder"
+        );
+        if way == "without" {
+            r["without"] = field(&m.body, "value")?.into();
+        } else if !old["without"].is_null() {
             r["without"] = old["without"].clone();
+        }
+        if h.doc_get(&key(&id)).await?.is_none() {
+            self.validate_local(h.as_ref(), &r["asked"], r["without"].as_str())
+                .await?;
         }
         if way == "again" {
             if old["replaces"].is_string() {
@@ -1003,7 +1112,6 @@ impl Worker {
                         ),
                     "unknown step"
                 );
-                r["without"] = step.into();
             }
             _ => ensure!(
                 !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
@@ -1063,10 +1171,20 @@ impl Worker {
 
 impl Worker {
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
+        self.check_identity(h.as_ref())?;
         match m.env.kind.as_str() {
             "req.builder.run" => {
                 let id = field(&m.body, "id")?;
-                let r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                let mut r = self.initial(h.as_ref(), id, json!({"request":m.to_json()}));
+                if h.host().is_some() {
+                    if h.doc_get(&key(id)).await?.is_some() {
+                        return self.submit(h, r).await;
+                    }
+                    self.admit_request(h.as_ref(), m, &mut r).await?;
+                    if !pending(&r) {
+                        return self.submit(h, r).await;
+                    }
+                }
                 if let Some(tree) = m.body["tree"].as_str() {
                     ensure!(
                         tree.split('=').next() == Some(&self.lane.cfg.host),
@@ -1084,6 +1202,7 @@ impl Worker {
         }
     }
     async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+        self.check_identity(h.as_ref())?;
         let b = &m.body;
         if m.env.kind == "evt.lander.landed" {
             let main = field(&b["merge"], "resulting_main")?;
@@ -1091,7 +1210,12 @@ impl Worker {
             let repo = change.repo.as_deref().context("no repository")?;
             let issue = change.issue.or(change.pr).context("no landing task")?;
             let mut builds = Vec::new();
-            for unit in b["units"].as_array().context("no units")? {
+            let mut units: Vec<_> = b["units"].as_array().context("no units")?.iter().collect();
+            if h.host().is_some() {
+                // Register all producers before their release, in either delivery order.
+                units.sort_by_key(|u| u["unit"] == "release");
+            }
+            for unit in units {
                 let name = field(unit, "unit")?;
                 for platform in unit["platforms"]
                     .as_array()
@@ -1102,13 +1226,14 @@ impl Worker {
                     let (os, arch) = platform.split_once('-').context("bad platform")?;
                     let id = next_id(m, &format!("{name}-{platform}"));
                     let body = json!({"repo":repo,"id":id,"unit":name,"head":main,"purpose":"artifact","platform":os,"arch":if arch=="arm64"{"aarch64"}else{arch}});
-                    let mut r = self.initial(
-                        h.as_ref(),
-                        &id,
-                        json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}}),
-                    );
-                    r["landing"] = issue.into();
-                    self.submit(h.clone(), r).await?;
+                    let asked = json!({"event":{"kind":m.env.kind,"id":m.env.id,"body":body}});
+                    if h.host().is_some() {
+                        self.place_artifact(h.clone(), &id, issue, asked).await?;
+                    } else {
+                        let mut r = self.initial(h.as_ref(), &id, asked);
+                        r["landing"] = issue.into();
+                        self.submit(h.clone(), r).await?;
+                    }
                     builds.push(id);
                 }
             }
@@ -1130,6 +1255,7 @@ impl Worker {
         Ok(())
     }
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
+        self.check_identity(h.as_ref())?;
         let item = &m.body["item"];
         let mut change = Changed::default();
         match ov.way.as_str() {
@@ -1157,12 +1283,25 @@ impl Worker {
                 return Ok(changed);
             }
             "recipe" => {
+                ensure!(
+                    item.get("host").is_none() || item["host"] == self.lane.cfg.host,
+                    "different recipe host"
+                );
+                if let Some(here) = h.host() {
+                    ensure!(
+                        m.env.host.as_deref() == Some(here),
+                        "address recipe activation to a builder host"
+                    );
+                }
                 let unit = field(item, "id")?;
                 let admin = self.admin.clone();
                 let unit = unit.to_owned();
                 let name = unit.clone();
                 let _guard = self.main_tree.acquire().await?;
                 tokio::task::spawn_blocking(move || admin.refresh(&name)).await??;
+                if h.host().is_some() {
+                    self.share_placements(h.as_ref(), Some(&unit)).await?;
+                }
                 change.after = Some(json!({"unit":unit}));
             }
             way => {

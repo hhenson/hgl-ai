@@ -1,0 +1,254 @@
+//! Races between an old decision and another host's revision.
+use super::*;
+
+async fn linux_worker(site: &Site, local: &str, remote: &str) -> Worker {
+    let mut cfg = site.worker.lane.cfg.clone();
+    let peer = cfg.peers.values_mut().next().unwrap();
+    peer.platform = Platform::Linux;
+    peer.arch = "x86_64".into();
+    peer.sdks.insert(remote.into());
+    let mut lane = Lane::for_shell(cfg).await.unwrap();
+    lane.arch = "x86_64".into();
+    lane.exec = Arc::new(
+        Local::new(
+            lane.cfg.root.clone(),
+            [(local.to_owned(), "fixture".to_owned())].into(),
+            Default::default(),
+        )
+        .on_platform(Platform::Linux),
+    );
+    Worker::new(lane)
+}
+
+#[tokio::test(start_paused = true)]
+async fn superseded_revision_can_neither_enqueue_nor_publish_no_builder() {
+    for unsupported in [false, true] {
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let old = linux_worker(&a, "one", "two").await;
+        let next = linux_worker(&b, "two", "one").await;
+        a.control(if unsupported { "retired" } else { "draining" })
+            .await;
+        b.control("retired").await;
+        let mut event = landed(&"a".repeat(40));
+        event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+        let id = next_id(&event, "demo-linux-x86_64");
+        let claim = format!("doc.builder.artifact-owner.{id}");
+        let before_commit = memory.gate(&format!("put:{claim}"));
+        let first = old.handle(a.h.clone(), &event);
+        tokio::pin!(first);
+        assert!(first.as_mut().now_or_never().is_none());
+        before_commit.reached().await;
+        a.control("retired").await;
+        b.control("draining").await;
+        let after_move = memory.gate(&format!("wrote:{claim}"));
+        let second = next.handle(b.h.clone(), &event);
+        tokio::pin!(second);
+        assert!(second.as_mut().now_or_never().is_none());
+        after_move.reached().await;
+        before_commit.open();
+        first.await.unwrap();
+        assert!(a.h.doc_get(&key(&id)).await.unwrap().is_none());
+        assert_eq!(
+            a.h.doc_get(&claim).await.unwrap().unwrap().value["host"],
+            MAC
+        );
+        assert!(old.active.lock().unwrap().is_empty());
+        after_move.open();
+        second.await.unwrap();
+        let row = get(a.h.as_ref(), &id).await.unwrap().value;
+        assert_eq!(row["host"], MAC);
+        assert_eq!(row["status"], "queued");
+        assert_eq!(
+            memory
+                .writes()
+                .iter()
+                .filter(|w| w.name == key(&id))
+                .count(),
+            1
+        );
+        next.quiesce();
+        next.drained().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_consumer_uses_peers_exact_revision_for_sdk_placement() {
+    let (memory, _) = fleet();
+    let a = Site::new(&memory, LINUX).await;
+    let b = Site::new(&memory, MAC).await;
+    let old = linux_worker(&a, "one", "two").await;
+    let current = linux_worker(&b, "two", "one").await;
+    a.control("draining").await;
+    fs::write(
+        old.lane.cfg.root.join("placement/demo"),
+        format!("{RECIPE}needs=['sdk:two']\n"),
+    )
+    .unwrap();
+    let dir = current.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("demo"), format!("{RECIPE}needs=['sdk:one']\n")).unwrap();
+    current.reconcile_runs(b.h.clone()).await.unwrap();
+    let mut body = ready(FIRST).body;
+    body["purpose"] = "artifact".into();
+    body.as_object_mut().unwrap().remove("issue");
+    let op = memory.connect("operator");
+    let ask = op.request(
+        Draft::new("req.builder.run", body).v(2),
+        op.clock().now() + chrono::Duration::seconds(30),
+    );
+    tokio::pin!(ask);
+    assert!(ask.as_mut().now_or_never().is_none());
+    let request = memory.stored().last().unwrap().decode().unwrap();
+    for (worker, site) in [(&old, &a), (&current, &b)] {
+        assert_eq!(
+            worker
+                .route(site.h.as_ref(), &request)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(LINUX)
+        );
+    }
+    old.request(a.h.clone(), &request).await.unwrap();
+    assert_eq!(
+        get(a.h.as_ref(), FIRST).await.unwrap().value["status"],
+        "queued"
+    );
+    old.quiesce();
+    old.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn omitting_the_sole_step_keeps_the_generated_artifact_checks() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let dir = site
+        .worker
+        .lane
+        .cfg
+        .root
+        .join("placement")
+        .join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("demo"),
+        format!(
+            "{}needs=['sdk:compiler']\n",
+            RECIPE.replace("repo='demo'", "repo='hgl-ai'")
+        ),
+    )
+    .unwrap();
+    let mut body = ready(FIRST).body;
+    body["repo"] = "hgl-ai".into();
+    body["purpose"] = "artifact".into();
+    let mut old = site
+        .worker
+        .initial(site.h.as_ref(), FIRST, json!({"event":{"body":body}}));
+    old["status"] = "not-run".into();
+    old["planned"] = json!([
+        "checks-contracts",
+        "checks-units",
+        "checks-literals",
+        "lint"
+    ]);
+    site.h.doc_create(&key(FIRST), old.clone()).await.unwrap();
+    assert!(
+        site.worker
+            .validate_local(site.h.as_ref(), &old["asked"], None)
+            .await
+            .is_err()
+    );
+    let mut msg = landed(&"a".repeat(40));
+    msg.body = json!({"value":"lint"});
+    let result = site
+        .worker
+        .again(site.h.clone(), &msg, &old, "without")
+        .await
+        .unwrap();
+    let value = result.value.unwrap();
+    let retry = get(site.h.as_ref(), field(&value, "id").unwrap())
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(retry["status"], "queued");
+    assert_eq!(retry["without"], "lint");
+    site.worker.quiesce();
+    site.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_cannot_submit_for_a_returning_owner() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let mac = Site::new(&memory, MAC).await;
+    let mut event = landed(&"a".repeat(40));
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    let id = next_id(&event, "demo-linux-x86_64");
+    mac.worker.handle(mac.h.clone(), &event).await.unwrap();
+    linux.control("handover").await;
+    let read = memory.gate("get:doc.builder.control.host-a");
+    let (replayed, ()) = tokio::join!(mac.worker.handle(mac.h.clone(), &event), async {
+        read.reached().await;
+        linux.control("draining").await;
+        read.open();
+    });
+    replayed.unwrap();
+    let name = format!("doc.builder.artifact-owner.{id}");
+    let claim = mac.h.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(claim["host"], LINUX);
+    assert!(claim["submission"].is_null());
+    assert!(mac.h.doc_get(&key(&id)).await.unwrap().is_none());
+    linux.worker.handle(linux.h.clone(), &event).await.unwrap();
+    assert_eq!(
+        get(linux.h.as_ref(), &id).await.unwrap().value["host"],
+        LINUX
+    );
+    linux.worker.quiesce();
+    linux.worker.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_checks_the_submission_and_dispatches_a_lost_create_reply_once() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    site.control("draining").await;
+    let mut event = landed(&"a".repeat(40));
+    event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+    let id = next_id(&event, "demo-linux-x86_64");
+    let name = format!("doc.builder.artifact-owner.{id}");
+    memory.cut(&key(&id), 0);
+    assert!(site.worker.handle(site.h.clone(), &event).await.is_err());
+    let h = site.h.as_ref();
+    let good = h.doc_get(&name).await.unwrap().unwrap().value;
+    let mut bad = good.clone();
+    bad["submission"]["host"] = MAC.into();
+    owner::replace(h, &name, bad).await.unwrap();
+    assert!(site.worker.handle(site.h.clone(), &event).await.is_err());
+    assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+    owner::replace(h, &name, good.clone()).await.unwrap();
+    // Reproduce a write accepted by the hub but never acknowledged.
+    h.doc_create(&key(&id), good["submission"].clone())
+        .await
+        .unwrap();
+    assert!(site.worker.active.lock().unwrap().is_empty());
+    site.worker
+        .resume_artifacts(site.h.clone(), false)
+        .await
+        .unwrap();
+    assert!(site.worker.active.lock().unwrap().contains_key(&id));
+    site.worker.handle(site.h.clone(), &event).await.unwrap();
+    assert_eq!(site.worker.active.lock().unwrap().len(), 1);
+    assert_eq!(
+        memory
+            .writes()
+            .iter()
+            .filter(|d| d.name == key(&id))
+            .count(),
+        1
+    );
+    site.worker.quiesce();
+    site.worker.drained().await;
+}

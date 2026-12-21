@@ -12,6 +12,31 @@ use crate::{
 fn job() -> Plan {
     Plan::default()
 }
+
+#[test]
+fn an_omission_cannot_enable_a_trigger_excluded_platform() {
+    let mut recipe = Recipe::parse(
+        "repo='demo'\n[[step]]\nname='publish'\non=['release']\npackage='demo'\nrun='true'\n",
+    )
+    .unwrap();
+    let host = builder("worker", 0, Some(&[]));
+    let mut plan = Plan {
+        trigger: Trigger::PullRequest {
+            base: None,
+            full: false,
+        },
+        without: Some("publish".into()),
+        ..Default::default()
+    };
+    assert!(!runnable(&recipe, &plan, &host));
+    plan.without = None;
+    recipe
+        .left_out
+        .push(serde_json::json!({"what":"package","package":"demo"}));
+    assert!(!runnable(&recipe, &plan, &host));
+    plan.trigger = Trigger::ReleaseTag;
+    assert!(runnable(&recipe, &plan, &host));
+}
 fn queued(host: &str) -> Summary {
     serde_json::from_value(serde_json::json!({"v":1,"id":"20261211-043446-ddf991","repo":"demo","host":host,"platform":"macos","executor":"local","status":"queued","started_at":"20261211T043446Z","steps":[],"log_dir":""})).unwrap()
 }
@@ -303,10 +328,14 @@ fn a_release_declaration_makes_only_what_both_plans_need_hard_for_a_pull_request
     let needs = sdk_needs(&plain, Platform::Linux, &j);
     assert_eq!(needs.hard, keys(&["common", "pr-sdk"]));
     assert!(needs.soft.is_empty());
-    // The cut runs the nightly instead: the PR-only SDK is no hard need, the nightly's
-    // is a soft one, and a lane with what both need can serve.
     let release =
         Recipe::parse(&text("[release]\npaths = [\"docs\"]\nsteps = [\"full\"]\n")).unwrap();
+    assert_eq!(sdk_needs(&release, Platform::Linux, &j), needs);
+    // With a base the cut can run the nightly instead.
+    j.trigger = Trigger::PullRequest {
+        base: Some("a".repeat(40)),
+        full: false,
+    };
     let needs = sdk_needs(&release, Platform::Linux, &j);
     assert_eq!(needs.hard, keys(&["common"]));
     assert_eq!(needs.soft, keys(&["nightly-sdk", "pr-sdk"]));
@@ -316,7 +345,7 @@ fn a_release_declaration_makes_only_what_both_plans_need_hard_for_a_pull_request
 /// reason it might not run.
 #[test]
 fn a_step_a_running_step_needs_is_required() {
-    let r = Recipe::parse(
+    let mut r = Recipe::parse(
         r#"
 repo = "demo"
 [[step]]
@@ -341,6 +370,13 @@ needs = ["step:smoke"]
         base: None,
         full: false,
     };
+    assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
+    j.without = Some("smoke".into());
+    assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
+    j.without = None;
+    r.steps[1].package = Some("sample".into());
+    r.left_out
+        .push(serde_json::json!({"what":"package","package":"sample"}));
     assert_eq!(sdk_needs(&r, Platform::Macos, &j), needs(&["runtime"], &[]));
 }
 /// A missing-SDK result is retried on another builder that advertises the key; not

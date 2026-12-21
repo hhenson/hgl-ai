@@ -1,0 +1,259 @@
+//! Share immutable placement data at activation and startup. Request
+//! routing only reads these documents and the local installation.
+use super::*;
+use std::fs;
+
+pub(super) struct PlacementData {
+    pub recipe: Option<crate::Recipe>,
+    pub packages: Value,
+    pub pending_omissions: bool,
+}
+
+fn name(head: &str, unit: &str) -> String {
+    format!("doc.builder.placement.{head}.{unit}")
+}
+
+fn optional(path: &std::path::Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Worker {
+    pub(super) fn has_package(&self, id: &str) -> bool {
+        crate::build::check_build_id(id).is_ok()
+            && self.lane.cfg.root.join("artifacts").join(id).is_dir()
+    }
+
+    // A pass alone is not evidence that its files survived a restart.
+    // Recheck the execution's directory even for an attached artifact.
+    pub(super) async fn refresh_presence(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        loop {
+            let mut d = get(h, id).await?;
+            ensure!(d.value["host"] == self.lane.cfg.host, "foreign artifact");
+            let present = self.has_package(work(&d.value));
+            if d.value["package_present"] == present {
+                return Ok(());
+            }
+            d.value["package_present"] = present.into();
+            match h.doc_update(&d.name, d.value, d.revision).await {
+                Ok(_) => return Ok(()),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    // Admission and preparation can repair a stale directory report.
+    // The shared placement hook itself must stay read-only.
+    pub(super) async fn refresh_inputs(&self, h: &dyn Hub, b: &Value) -> Result<()> {
+        if h.host().is_some() && (b["unit"] == "release" || b["purpose"] == "artifact") {
+            for row in records(h).await? {
+                if row["host"] == self.lane.cfg.host
+                    && row["repo"] == b["repo"]
+                    && row["purpose"] == "artifact"
+                    && row["status"] == "pass"
+                    && row["removed"] != true
+                    && row["package_present"] != self.has_package(work(&row))
+                {
+                    self.refresh_presence(h, field(&row, "id")?).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn share_placements(&self, h: &dyn Hub, only: Option<&str>) -> Result<()> {
+        let root = self.lane.cfg.root.join("placement");
+        if !root.is_dir() {
+            return Ok(());
+        }
+        for dir in fs::read_dir(root)? {
+            let dir = dir?;
+            let head = dir.file_name().to_string_lossy().into_owned();
+            if crate::check_head(&head).is_err() || !dir.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(dir.path())? {
+                let entry = entry?;
+                let unit = entry.file_name().to_string_lossy().into_owned();
+                if !crate::recipe::unit_ok(&unit)
+                    || only.is_some_and(|u| u != unit)
+                    || !entry.file_type()?.is_file()
+                {
+                    continue;
+                }
+                let key = name(&head, &unit);
+                if h.doc_get(&key).await?.is_some() {
+                    continue;
+                }
+                let mut value = json!({"recipe":fs::read_to_string(entry.path())?});
+                if unit == "release" {
+                    let Some(packages) = optional(&dir.path().join("packages.json"))? else {
+                        continue;
+                    };
+                    value["packages"] = serde_json::from_str(&packages)?;
+                }
+                match h.doc_create(&key, value).await {
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn exact_recipe(
+        &self,
+        h: &dyn Hub,
+        repo: &str,
+        unit: &str,
+        head: &str,
+    ) -> Result<Option<crate::Recipe>> {
+        crate::check_head(head)?;
+        let path = self.lane.cfg.root.join("placement").join(head).join(unit);
+        let text = if let Some(text) = optional(&path)? {
+            Some(text)
+        } else if let Some(d) = h.doc_get(&name(head, unit)).await? {
+            Some(field(&d.value, "recipe")?.to_owned())
+        } else if let Some(src) = self.lane.cfg.placement_sources.get(repo) {
+            let lane = self.lane.clone();
+            let src = src.clone();
+            let path = format!("{head}:units/{unit}/recipe.toml");
+            // The object store is a hint. Only checkout can reject the
+            // candidate. Keep errors from activated snapshots and hub reads.
+            let candidate = tokio::task::spawn_blocking(move || {
+                let out = lane.exec.git(&src, &["show", &path]).ok()?;
+                if !out.ok {
+                    return None;
+                }
+                crate::Recipe::parse(&out.stdout).ok()
+            })
+            .await?;
+            return Ok(candidate.filter(|r| r.unit.as_deref() == Some(unit) && r.repo == repo));
+        } else {
+            None
+        };
+        Ok(text.as_deref().map(crate::Recipe::parse).transpose()?)
+    }
+
+    pub(super) async fn package_snapshot(&self, h: &dyn Hub, head: &str) -> Result<Option<Value>> {
+        crate::check_head(head)?;
+        let path = self
+            .lane
+            .cfg
+            .root
+            .join("placement")
+            .join(head)
+            .join("packages.json");
+        if let Some(index) = optional(&path)? {
+            return Ok(Some(serde_json::from_str(&index)?));
+        }
+        Ok(h.doc_get(&name(head, "release"))
+            .await?
+            .map(|d| d.value["packages"].clone()))
+    }
+
+    pub(super) async fn placement_data(&self, h: &dyn Hub, b: &Value) -> Result<PlacementData> {
+        let unit = field(b, "unit")?;
+        ensure!(crate::recipe::unit_ok(unit), "bad unit");
+        let repo = field(b, "repo")?;
+        let head = field(b, "head")?;
+        crate::check_head(head)?;
+        let purpose = field(b, "purpose")?;
+        let root = self.lane.cfg.root.join("placement");
+        let main = || -> Result<Option<crate::Recipe>> {
+            Ok(optional(&root.join(unit))?
+                .as_deref()
+                .map(crate::Recipe::parse)
+                .transpose()?)
+        };
+        let base = b["base"].as_str().filter(|_| purpose == "gate");
+        let mut recipe = match purpose {
+            "gate" => {
+                self.exact_recipe(h, repo, unit, base.context("missing gate base")?)
+                    .await?
+            }
+            "iterate" | "custom" | "artifact" | "release" => {
+                self.exact_recipe(h, repo, unit, head).await?
+            }
+            _ => Some(main()?.context("missing installed placement recipe")?),
+        };
+        let source = self.lane.cfg.placement_sources.get(repo);
+        let check_omissions = recipe.as_ref().is_some_and(|r| !r.left_out.is_empty());
+        let mut packages = Value::Null;
+        let mut merged = None;
+        if let Some(base) = base.filter(|base| *base != head)
+            && (unit == "release" || check_omissions)
+            && let Some(src) = source
+        {
+            let lane = self.lane.clone();
+            let (src, base, head, name) = (
+                src.clone(),
+                base.to_owned(),
+                head.to_owned(),
+                unit.to_owned(),
+            );
+            // A conflict, a bad candidate or a missing object belongs to
+            // checkout. Keep routing by the known base and platform.
+            match tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &name))
+                .await?
+            {
+                Ok((candidate, versions)) => {
+                    if candidate.unit.as_deref() == Some(unit) && candidate.repo == repo {
+                        merged = Some(candidate);
+                        packages = versions;
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "deferring gate comparison to checkout"),
+            }
+        }
+
+        let mut pending_omissions = false;
+        if let Some(r) = &mut recipe {
+            ensure!(
+                r.unit.as_deref() == Some(unit) && r.repo == repo,
+                "wrong placement recipe"
+            );
+            // The lane requires the same approval on main and the candidate.
+            // A missing copy leaves the decision to checkout. A known
+            // disagreement makes the step mandatory here too.
+            if check_omissions && !matches!(purpose, "artifact" | "release") {
+                let other = match purpose {
+                    "iterate" | "custom" => main()?,
+                    "gate" if base != Some(head) => merged,
+                    _ => self.exact_recipe(h, repo, unit, head).await?,
+                };
+                if let Some(other) = other {
+                    r.left_out.retain(|o| {
+                        other.unit == r.unit && other.repo == r.repo && other.left_out.contains(o)
+                    });
+                } else {
+                    pending_omissions = true;
+                }
+            }
+        }
+        if (unit == "release" || purpose == "artifact") && !base.is_some_and(|base| base != head) {
+            if let Some(index) = self.package_snapshot(h, head).await? {
+                packages = index;
+            } else if let Some(src) = source {
+                let lane = self.lane.clone();
+                let src = src.clone();
+                let head = head.to_owned();
+                match tokio::task::spawn_blocking(move || lane.package_versions(&src, &head))
+                    .await?
+                {
+                    Ok(versions) => packages = versions,
+                    Err(error) => tracing::debug!(%error, "deferring package lookup to checkout"),
+                }
+            }
+        }
+        Ok(PlacementData {
+            recipe,
+            packages,
+            pending_omissions,
+        })
+    }
+}

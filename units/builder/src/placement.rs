@@ -1,4 +1,4 @@
-//! v2 placement policy. Host forwarding is a separate slice after #2544.
+//! v2 placement policy, shared by request routing and landed artifacts.
 pub mod sdk;
 #[cfg(test)]
 mod sdk_tests;
@@ -101,7 +101,7 @@ pub fn choose(
             !b.ready(),
             !change.is_some_and(|slot| b.change_slots.contains(slot)),
             !b.reachable,
-            b.busy * 1000 / b.slots.max(1),
+            u64::from(b.busy) * 1000 / u64::from(b.slots.max(1)),
             b.label.clone(),
         )
     });

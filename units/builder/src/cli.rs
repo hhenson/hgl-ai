@@ -3,7 +3,7 @@
 use crate::{
     build::{Summary, check_build_id, new_build_id},
     lane::{Lane, Settings},
-    service::{Builder, Worker, records},
+    service::{Builder, Worker, records, saved_host},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -215,6 +215,7 @@ fn override_body(args: &[String]) -> Result<Value> {
     }
     while let [flag, value, rest @ ..] = tail {
         match flag.as_str() {
+            "--host" if way == "recipe" => b["item"]["host"] = value.clone().into(),
             "--reason" => b["reason"] = value.clone().into(),
             "--value" => b["value"] = value.clone().into(),
             _ => bail!("unexpected option {flag}"),
@@ -227,18 +228,40 @@ fn override_body(args: &[String]) -> Result<Value> {
     );
     Ok(b)
 }
+async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
+    let item = &body["item"];
+    let id = item["id"].as_str().context("missing override item")?;
+    let host = match body["way"].as_str() {
+        Some("tree-remove") => id
+            .split_once('=')
+            .context("expected place key")?
+            .0
+            .to_owned(),
+        Some("end") => saved_host(h, id, false).await?,
+        Some("fresh" | "without") => saved_host(h, id, true).await?,
+        Some("recipe") if item["host"].is_string() => item["host"].as_str().unwrap().to_owned(),
+        _ => return Ok(None),
+    };
+    ensure!(
+        hgl_ai_kit::hub::is_host(&host) && (item["host"].is_null() || item["host"] == host),
+        "invalid override host"
+    );
+    Ok(Some(host))
+}
 async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
     let (cmd, request) = if cmd == "recipe" {
-        let [activate, unit] = args else {
-            bail!("recipe activate UNIT")
+        let [activate, unit, rest @ ..] = args else {
+            bail!("recipe activate UNIT [--host HOST]")
         };
-        ensure!(activate == "activate", "recipe activate UNIT");
-        (
-            "override",
-            Some(
-                json!({"way":"recipe","item":{"id":unit},"reason":"operator requested activation of the landed recipe"}),
-            ),
-        )
+        ensure!(activate == "activate", "recipe activate UNIT [--host HOST]");
+        let mut body = json!({"way":"recipe","item":{"id":unit},
+            "reason":"operator requested activation of the landed recipe"});
+        match rest {
+            [] => {}
+            [flag, host] if flag == "--host" => body["item"]["host"] = host.clone().into(),
+            _ => bail!("recipe activate UNIT [--host HOST]"),
+        }
+        ("override", Some(body))
     } else if cmd == "override" && !args.is_empty() {
         ("override", Some(override_body(args)?))
     } else {
@@ -331,7 +354,12 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             } else {
                 1
             };
-            let draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
+            let mut draft = Draft::new(format!("req.builder.{cmd}"), b).v(version);
+            if cmd == "override"
+                && let Some(host) = override_host(h, &draft.body).await?
+            {
+                draft = draft.host(host);
+            }
             let reply = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
@@ -413,6 +441,68 @@ mod tests {
                 builder.doc_get(key).await.unwrap().unwrap().value["state"],
                 state
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operator_requests_are_addressed_before_publication() {
+        use futures::FutureExt;
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let mut layout: Value =
+            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+        layout["per_host"] = true.into();
+        hub.rights(&layout);
+        hub.only("req.builder.override", &["operator"]);
+        let builder = hub.connect("builder.host-a");
+        let op = hub.connect("operator");
+        let source = "20261218-160000-7a6b5c";
+        let copy = "20261218-160000-7a6b5d";
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{source}"),
+                json!({"id":source,"host":"host-a"}),
+            )
+            .await
+            .unwrap();
+        builder
+            .doc_create(
+                &format!("doc.builder.build.{copy}"),
+                json!({"id":copy,"host":"host-b","reused":{"from":source}}),
+            )
+            .await
+            .unwrap();
+        for (cmd, args, host) in [
+            (
+                "override",
+                vec!["tree-remove", "host-b=demo=12", "--reason", "done"],
+                "host-b",
+            ),
+            ("override", vec!["end", copy, "--reason", "stop"], "host-b"),
+            (
+                "override",
+                vec!["fresh", copy, "--reason", "rerun"],
+                "host-a",
+            ),
+            (
+                "override",
+                vec!["without", copy, "lint", "--reason", "omit"],
+                "host-a",
+            ),
+            (
+                "recipe",
+                vec!["activate", "demo", "--host", "host-b"],
+                "host-b",
+            ),
+            (
+                "override",
+                vec!["recipe", "demo", "--host", "host-a", "--reason", "update"],
+                "host-a",
+            ),
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            assert!(client(&op, cmd, &args, None).now_or_never().is_none());
+            let request = hub.stored().last().unwrap().decode().unwrap();
+            assert_eq!(request.env.host.as_deref(), Some(host));
         }
     }
 

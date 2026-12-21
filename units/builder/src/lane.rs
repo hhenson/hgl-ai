@@ -1,5 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
+mod placement;
 mod site;
 use crate::{
     Recipe,
@@ -28,6 +29,8 @@ use std::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
     pub host: String,
+    #[serde(default)]
+    pub peers: BTreeMap<String, Peer>,
     pub root: PathBuf,
     pub contracts: PathBuf,
     pub tree: PathBuf,
@@ -41,10 +44,23 @@ pub struct Settings {
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub git_urls: BTreeMap<String, String>,
+    // Optional read-only Git object stores on the executor, by repository.
+    #[serde(default)]
+    pub placement_sources: BTreeMap<String, String>,
     #[serde(default)]
     pub remote: Option<Remote>,
     #[serde(default)]
     pub resources: crate::config::Builder,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub platform: Platform,
+    pub arch: String,
+    #[serde(default)]
+    pub sdks: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub slots: u32,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct Remote {
@@ -100,6 +116,62 @@ fn clean(p: &Path) -> bool {
             )
         })
 }
+pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static str> {
+    let main = matches!(purpose, "artifact" | "release");
+    ["change", "contracts", "units", "literals"]
+        .into_iter()
+        .filter(move |check| !main || *check != "change")
+}
+
+pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
+    step.name.starts_with("checks-")
+}
+
+pub(crate) fn add_checks(
+    recipe: &mut Recipe,
+    purpose: &str,
+    main: &str,
+    checks: &str,
+) -> Result<()> {
+    let mut steps = Vec::new();
+    for check in generated_checks(purpose) {
+        let base = if matches!(check, "change" | "contracts") {
+            format!(" --base {main}")
+        } else {
+            String::new()
+        };
+        let run = format!("{checks} {check}{base}");
+        steps.push(serde_json::from_value(
+            json!({"name":format!("checks-{check}"),"run":run}),
+        )?);
+    }
+    ensure!(
+        !recipe.steps.iter().any(reserved_check),
+        "reserved check name"
+    );
+    steps.append(&mut recipe.steps);
+    recipe.steps = steps;
+    Ok(())
+}
+
+// The caller has intersected the decisions on main and in the candidate.
+pub(crate) fn omitted(
+    decisions: &[Value],
+    step: &crate::recipe::Step,
+    platform: Platform,
+    arch: Option<&str>,
+) -> bool {
+    decisions.iter().any(|o| {
+        (o["platform"].is_null() || o["platform"] == platform.as_str())
+            && (o["arch"].is_null() || o["arch"].as_str() == arch)
+            && match o["what"].as_str() {
+                Some("target") => step.target.as_deref().is_some_and(|v| o["target"] == v),
+                Some("package") => step.package.as_deref().is_some_and(|v| o["package"] == v),
+                _ => false,
+            }
+    })
+}
+
 pub fn digest(input: &[u8]) -> u64 {
     u64::from_be_bytes(Sha256::digest(input)[..8].try_into().unwrap()) >> 1
 }
@@ -115,6 +187,10 @@ pub(crate) fn task_issue(r: &Value) -> Option<u64> {
     }
     .filter(|&n| n > 0)
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct InvalidSteps(crate::recipe::RecipeError);
 
 pub struct Prepared {
     pub checked_base: String,
@@ -150,6 +226,15 @@ impl Lane {
             regex::Regex::new("^[a-z0-9][a-z0-9-]{0,23}$")?.is_match(&cfg.host),
             "bad host"
         );
+        for (host, peer) in &cfg.peers {
+            ensure!(
+                host != &cfg.host
+                    && hgl_ai_kit::hub::is_host(host)
+                    && host.len() <= 24
+                    && crate::recipe::arch_ok(&peer.arch),
+                "invalid builder peer"
+            );
+        }
         fs::create_dir_all(&cfg.root)?;
         let mut arch = std::env::consts::ARCH.to_owned();
         let mut admission = None;
@@ -478,6 +563,10 @@ impl Lane {
     }
 
     pub(crate) fn version(&self, src: &str, dir: &str) -> Result<String> {
+        self.version_at(src, dir, "HEAD")
+    }
+
+    pub(crate) fn version_at(&self, src: &str, dir: &str, rev: &str) -> Result<String> {
         let version = self.git(
             src,
             &[
@@ -486,7 +575,7 @@ impl Lane {
                 "-m",
                 "-1",
                 "--format=%H",
-                "HEAD",
+                rev,
                 "--",
                 dir,
             ],
@@ -582,8 +671,11 @@ impl Lane {
             &fetched_main
         };
         let landed = self.landed_recipe(&ws.src, unit, main, false)?;
+        let candidate = self.read_recipe(&ws, unit, "HEAD")?;
+        ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        let omissions = candidate.left_out.clone();
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
-            self.read_recipe(&ws, unit, "HEAD")?
+            candidate
         } else {
             landed.clone()
         };
@@ -593,17 +685,12 @@ impl Lane {
         if let Some(rev) = b["recipe_rev"].as_u64() {
             ensure!(rev == recipe_rev, "stale recipe");
         }
-        let omissions = self.read_recipe(&ws, unit, "HEAD")?.left_out;
         let platform = self.exec.platform();
-        let left_out: Vec<_> = recipe
+        let decisions: Vec<_> = recipe
             .left_out
             .iter()
-            .filter(|o| {
-                landed.left_out.contains(o)
-                    && omissions.contains(o)
-                    && (o["platform"].is_null() || o["platform"] == platform.as_str())
-                    && (o["arch"].is_null() || o["arch"] == self.arch)
-            })
+            .filter(|o| landed.left_out.contains(o) && omissions.contains(o))
+            .cloned()
             .collect();
         // Platform applicability belongs to the landing settings. An
         // approved target/package omission remains a step in the receipt.
@@ -613,13 +700,7 @@ impl Lane {
         let left_out: std::collections::BTreeSet<_> = recipe
             .steps
             .iter()
-            .filter(|s| {
-                left_out.iter().any(|o| match o["what"].as_str() {
-                    Some("target") => s.target.as_deref().is_some_and(|v| o["target"] == v),
-                    Some("package") => s.package.as_deref().is_some_and(|v| o["package"] == v),
-                    _ => false,
-                })
-            })
+            .filter(|s| omitted(&decisions, s, platform, Some(&self.arch)))
             .map(|s| s.name.clone())
             .collect();
         let without = record["without"].as_str();
@@ -628,6 +709,12 @@ impl Lane {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
             step.cwd = format!("{dir}/{}", step.cwd);
             step.paths = None;
+        }
+        if recipe.steps.is_empty() && b["steps"].is_array() {
+            return Err(InvalidSteps(crate::recipe::RecipeError::Invalid(
+                "no requested step runs on this platform".into(),
+            ))
+            .into());
         }
         ensure!(!recipe.steps.is_empty(), "no build steps for platform");
         // Checks read the whole candidate tree, including other units,
@@ -696,27 +783,7 @@ impl Lane {
         }
         if repo == "hgl-ai" {
             let checks = self.exec.step_dialect().quote(self.checks()?);
-            let mut steps = Vec::new();
-            for check in ["change", "contracts", "units", "literals"] {
-                if check == "change" && matches!(purpose, "artifact" | "release") {
-                    continue;
-                }
-                let base = if matches!(check, "change" | "contracts") {
-                    format!(" --base {main}")
-                } else {
-                    String::new()
-                };
-                let run = format!("{checks} {check}{base}");
-                steps.push(serde_json::from_value(
-                    json!({"name":format!("checks-{check}"),"run":run}),
-                )?);
-            }
-            ensure!(
-                !recipe.steps.iter().any(|s| s.name.starts_with("checks-")),
-                "reserved check name"
-            );
-            steps.append(&mut recipe.steps);
-            recipe.steps = steps;
+            add_checks(&mut recipe, purpose, main, &checks)?;
         }
         let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         if let Some(mut only) = only {
@@ -725,11 +792,11 @@ impl Lane {
                     recipe
                         .steps
                         .iter()
-                        .filter(|s| s.name.starts_with("checks-"))
+                        .filter(|s| reserved_check(s))
                         .map(|s| s.name.clone()),
                 );
             }
-            recipe.plan(platform, Some(&only))?;
+            recipe.plan(platform, Some(&only)).map_err(InvalidSteps)?;
             recipe.steps.retain(|s| only.contains(&s.name));
         }
         let identity = Identity::of(b, &inputs, &recipe, &lane, without, &packed);
@@ -888,7 +955,9 @@ impl Lane {
             )?;
             let src = &format!("{}/src", self.checkout_dir(&result)?);
             self.fetch_main(src, "hgl-ai")?;
-            self.landed_recipe(src, unit, "origin/main", true)?;
+            let head = self.git(src, &["rev-parse", "origin/main"])?;
+            crate::check_head(&head)?;
+            self.landed_recipe(src, unit, &head, true)?;
             Ok(())
         })();
         self.free_owned(&id)?;
@@ -911,6 +980,20 @@ impl Lane {
         };
         let r = Recipe::parse(&text)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
+        if refresh {
+            let placement = self.cfg.root.join("placement");
+            crate::check_head(rev)?;
+            if unit == "release" {
+                let versions = self.package_versions(src, rev)?;
+                self.install(
+                    &placement.join(rev),
+                    "packages.json",
+                    &serde_json::to_vec(&versions)?,
+                )?;
+            }
+            self.install(&placement.join(rev), unit, text.as_bytes())?;
+            self.install(&placement, unit, text.as_bytes())?;
+        }
         Ok(r)
     }
 }
