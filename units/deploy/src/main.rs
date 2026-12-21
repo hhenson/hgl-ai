@@ -57,6 +57,9 @@ async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
             serve(hub, &options, &utc_stamp(boot)).await?;
             std::process::exit(upgrade::EXIT_RESTART);
         }
+        ["deploy", "recover", id, "--reason", reason] => {
+            options.recover(hub.as_ref(), id, reason).await
+        }
         _ => command(hub.as_ref(), args).await,
     }
 }

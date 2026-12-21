@@ -78,6 +78,18 @@ pub async fn request(env: &Env, program: &str, words: &[&str], request: &Value) 
     Ok(value)
 }
 
+/// `hgl-ai tree remove PLACE --json`: its exit code, and its result.
+pub async fn remove(env: &Env, key: &str) -> Result<(Option<i32>, Value)> {
+    let out = command(env, "hgl-ai")?
+        .args(["tree", "remove", key, "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .context("running hgl-ai")?;
+    let value = serde_json::from_slice(&out.stdout).context("bad tree remove response")?;
+    Ok((out.status.code(), value))
+}
+
 fn path(value: &Value) -> Result<PathBuf> {
     let dir = value["dir"]
         .as_str()

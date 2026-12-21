@@ -7,6 +7,7 @@ pub mod adaptor;
 pub mod clock;
 pub mod command;
 pub mod hub;
+pub mod lease;
 pub mod log;
 pub mod service;
 pub mod settings;
@@ -18,6 +19,9 @@ pub use hub::{
     About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, Hub, HubError,
     Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat, SeatKind, SendReceipt,
     key_token, read_key_token,
+};
+pub use lease::{
+    Lease, LeaseError, LockRecord, fenced_write, lock_acquire, lock_get, lock_take_over,
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{
