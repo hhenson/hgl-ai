@@ -1,7 +1,7 @@
 //! Open land asks. A request id replaces the retained note's stream and sequence.
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Hub, Message, Revision,
+    About, Message,
     clock::{Time, compact},
     hub,
 };
@@ -15,6 +15,8 @@ const OVERDUE_AFTER: u64 = 30 * 60;
 pub struct LandAsk {
     pub repo: String,
     pub pr: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
     pub head: String,
     #[serde(with = "compact")]
     pub asked_at: Time,
@@ -47,7 +49,7 @@ pub enum Withdrawal {
     Reconcile,
 }
 
-fn key(repo: &str) -> Result<String> {
+pub(crate) fn key(repo: &str) -> Result<String> {
     ensure!(hub::is_repo(repo), "invalid queue repository");
     Ok(format!(
         "doc.lander.dispatch.{}",
@@ -68,11 +70,15 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
         .context("missing queue entries")?
         .iter()
         .map(|row| {
-            ensure!(row.is_object(), "invalid queue entry shape");
+            ensure!(
+                row.is_object() && row.get("issue").is_none_or(Value::is_u64),
+                "invalid queue entry shape"
+            );
             let a = LandAsk::deserialize(row)?;
             ensure!(
                 a.repo == repo
                     && a.pr > 0
+                    && a.issue.is_none_or(|i| i > 0 && i != a.pr)
                     && prs.insert(a.pr)
                     && hub::is_head(&a.head)
                     && hub::is_id(&a.request)
@@ -107,6 +113,21 @@ pub struct PendingLandAsk<'a> {
 }
 
 impl LandAsk {
+    pub fn task(&self) -> u64 {
+        self.issue.unwrap_or(self.pr)
+    }
+
+    /// Preserve the same binding on gate requests and the landed event.
+    pub fn about(&self) -> About {
+        About {
+            repo: Some(self.repo.clone()),
+            pr: Some(self.pr),
+            issue: self.issue,
+            head: Some(self.head.clone()),
+            ..Default::default()
+        }
+    }
+
     fn bump(&mut self) -> Result<()> {
         self.revision = self
             .revision
@@ -161,25 +182,6 @@ impl Queue {
         })
     }
 
-    pub async fn load(h: &dyn Hub, repo: &str) -> Result<(Self, Revision)> {
-        match h.doc_get(&key(repo)?).await? {
-            Some(d) => Ok((Self::restore(repo, &d.value)?, d.revision)),
-            None => Ok((Self::new(repo)?, Revision(0))),
-        }
-    }
-
-    /// Commit the entire transition before acting on it. On conflict reload
-    /// and reconcile the winning state, including any accepted drop.
-    pub async fn save(&self, h: &dyn Hub, expected: Revision) -> Result<Revision> {
-        let name = key(&self.repo)?;
-        let value = serde_json::to_value(self)?;
-        Ok(if expected.0 == 0 {
-            h.doc_create(&name, value).await?
-        } else {
-            h.doc_update(&name, value, expected).await?
-        })
-    }
-
     fn display_order(&self) -> Vec<&LandAsk> {
         let mut sorted: Vec<_> = self.asks.iter().collect();
         sorted.sort_by_key(|a| (a.asked_at, a.pr));
@@ -221,11 +223,11 @@ impl Queue {
         ensure!(about.repo.as_ref() == Some(&self.repo), "wrong repository");
         let pr = about.pr.context("missing PR")?;
         let head = about.head.as_ref().context("missing head")?;
-        // Until the queue contract can retain the task, never lose it on restart.
-        ensure!(
-            about.issue.is_none_or(|issue| issue == pr),
-            "queue cannot retain a distinct task yet"
-        );
+        let issue = about.issue.filter(|i| *i != pr);
+        ensure!(pr > 0 && issue != Some(0), "invalid task binding");
+        if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
+            ensure!(current.issue == issue, "task binding changed");
+        }
         ensure!(
             !self.asks.iter().any(|a| a.under_way),
             "settle the pending push first"
@@ -239,6 +241,7 @@ impl Queue {
         self.asks.push(LandAsk {
             repo: self.repo.clone(),
             pr,
+            issue,
             head: head.clone(),
             asked_at: Time::from_timestamp(intake.timestamp(), 0)
                 .expect("whole second of valid intake"),

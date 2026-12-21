@@ -4,7 +4,7 @@ use hgl_ai_lander::tier::{Assessment, Bar};
 use serde_json::json;
 use std::fs;
 
-fn events(t: Target<'_>) -> Vec<Message> {
+pub(super) fn events(t: Target<'_>) -> Vec<Message> {
     let decode = |bytes: &[u8], seq| Message::decode(bytes, Place::new("EVT", seq)).unwrap();
     let issue = decode(
         include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json"),

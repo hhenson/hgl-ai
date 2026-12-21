@@ -731,7 +731,7 @@ pub struct PolicyDoc {
 impl PolicyDoc {
     const RULES: &'static str = "doc.rules.rules";
 
-    pub async fn read(hub: &dyn Hub, section: &str) -> Result<Self, String> {
+    pub async fn read(hub: &dyn Hub) -> Result<Self, String> {
         let current = hub
             .doc_get(Self::RULES)
             .await
@@ -741,11 +741,10 @@ impl PolicyDoc {
         Ok(Self::retained(
             &current,
             kept.as_ref().ok().and_then(Option::as_ref),
-            section,
         ))
     }
 
-    fn retained(current: &Doc, kept: Option<&Doc>, section: &str) -> Self {
+    fn retained(current: &Doc, kept: Option<&Doc>) -> Self {
         let revision = current.revision.0;
         let rows = (|| {
             let kept = kept.ok_or("no retained rules revision")?;
@@ -757,7 +756,10 @@ impl PolicyDoc {
             {
                 return Err("rules differ from retained revision".into());
             }
-            Policy::decode(current.value.get(section).ok_or("review rows missing")?)
+            if !crate::schema::accepts("doc.rules.v2", &current.value) {
+                return Err("invalid rules document".into());
+            }
+            Policy::decode(current.value.get("review").ok_or("review rows missing")?)
         })();
         Self { revision, rows }
     }
@@ -793,7 +795,7 @@ mod retained_tests {
             name: PolicyDoc::RULES.into(),
             revision: Revision(7),
             created: Time::UNIX_EPOCH,
-            value: json!({"fixture":toml::from_str::<toml::Table>(DEC19).unwrap()}),
+            value: json!({"review":toml::from_str::<toml::Table>(DEC19).unwrap()}),
         }
     }
 
@@ -818,7 +820,7 @@ mod retained_tests {
     #[test]
     fn retained_json_rejects_positional_or_null_selectors_before_decoding() {
         let d = document();
-        assert!(PolicyDoc::retained(&d, Some(&d), "fixture").rows().is_ok());
+        assert!(PolicyDoc::retained(&d, Some(&d)).rows().is_ok());
         for (path, bad) in [
             ("/rule/0/path/0/stage/0/reviewer", json!([])),
             ("/rule/0/path/0/stage/0/reviewer", json!(null)),
@@ -833,8 +835,27 @@ mod retained_tests {
             ("/reviewers/first/model", json!([])),
         ] {
             let mut d = d.clone();
-            *d.value["fixture"].pointer_mut(path).unwrap() = bad;
-            rejected(&PolicyDoc::retained(&d, Some(&d), "fixture"));
+            *d.value["review"].pointer_mut(path).unwrap() = bad;
+            rejected(&PolicyDoc::retained(&d, Some(&d)));
+        }
+    }
+
+    #[test]
+    fn malformed_review_contracts_cannot_authorize_a_push() {
+        for body in [
+            include_str!(
+                "../../../contracts/rules/doc.rules.v2.examples/bad/review-invalid-proof.json"
+            ),
+            include_str!(
+                "../../../contracts/rules/doc.rules.v2.examples/bad/review-missing-main.json"
+            ),
+            include_str!(
+                "../../../contracts/rules/doc.rules.v2.examples/bad/review-missing-stage.json"
+            ),
+        ] {
+            let mut d = document();
+            d.value = serde_json::from_str(body).unwrap();
+            rejected(&PolicyDoc::retained(&d, Some(&d)));
         }
     }
 
@@ -862,7 +883,7 @@ mod retained_tests {
     #[test]
     fn retained_revision_must_match_whole_rules_document_name_and_revision() {
         let d = document();
-        rejected(&PolicyDoc::retained(&d, None, "fixture"));
+        rejected(&PolicyDoc::retained(&d, None));
         for change in [
             |k: &mut Doc| k.revision = Revision(6),
             |k: &mut Doc| k.name = "doc.rules.other".into(),
@@ -870,7 +891,7 @@ mod retained_tests {
         ] {
             let mut kept = d.clone();
             change(&mut kept);
-            rejected(&PolicyDoc::retained(&d, Some(&kept), "fixture"));
+            rejected(&PolicyDoc::retained(&d, Some(&kept)));
         }
     }
 
@@ -878,19 +899,19 @@ mod retained_tests {
     async fn only_public_rules_revisions_are_needed() {
         let (hub, _) = MemoryHub::scripted();
         let reader = hub.connect("lander");
-        assert!(PolicyDoc::read(&reader, "fixture").await.is_err());
+        assert!(PolicyDoc::read(&reader).await.is_err());
         let writer = hub.connect("rules");
         let rev = writer
             .doc_create(PolicyDoc::RULES, document().value)
             .await
             .unwrap();
-        let doc = PolicyDoc::read(&reader, "fixture").await.unwrap();
+        let doc = PolicyDoc::read(&reader).await.unwrap();
         assert_eq!(doc.revision(), rev.0);
         assert!(doc.rows().is_ok());
         writer
             .doc_update(PolicyDoc::RULES, json!({}), rev)
             .await
             .unwrap();
-        rejected(&PolicyDoc::read(&reader, "fixture").await.unwrap());
+        rejected(&PolicyDoc::read(&reader).await.unwrap());
     }
 }

@@ -158,25 +158,43 @@ async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_lander::{
     evidence::{Checked, Target},
-    journal::Journal,
-    queue::LandAsk,
+    journal::{Gate, Journal, Work},
+    queue::Withdrawal,
     review_facts::MainFact,
     review_judge::judge,
     review_policy::PolicyDoc,
 };
 
-fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked<'_>) {
-    let ask = LandAsk {
-        repo: "demo".into(),
-        pr: 34,
-        head: r.staged.head.clone(),
-        asked_at: Time::UNIX_EPOCH,
-        request: "ask-34".into(),
-        revision: 2,
-        under_way: true,
-    };
-    use hgl_ai_kit::{Message, Place};
-    use serde_json::json;
+use hgl_ai_kit::{Hub, Message, Place};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+struct Peers {
+    events: Vec<Message>,
+    settings: tempfile::NamedTempFile,
+    work: std::collections::BTreeMap<String, Work>,
+}
+impl Peers {
+    fn gate(&self) -> Gate<'_> {
+        Gate {
+            events: &self.events,
+            settings: self.settings.path(),
+            scope: &["base", "change"],
+            unit: "demo",
+            work: &self.work,
+            revoked: &|_, _| false,
+        }
+    }
+}
+async fn dispatch_inputs<'a>(r: &'a Rig, hub: &MemoryHub) -> Result<(Message, Checked<'a>, Peers)> {
+    let mut ask = Message::decode(
+        include_bytes!(
+            "../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+        ),
+        Place::new("REQ", 1),
+    )
+    .unwrap();
+    ask.env.about.as_mut().unwrap().head = Some(r.staged.head.clone());
     let mut writer = Message::decode(
         include_bytes!("../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/ended.json"),
         Place::new("EVT", 5),
@@ -184,21 +202,17 @@ fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked<'_>) {
     .unwrap();
     let mut review = Message::decode(
         include_bytes!("../../../contracts/roles/evt.roles.receipt.v2.examples/ok/findings.json"),
-        Place::new("EVT", 41),
+        Place::new("EVT", 6),
     )
     .unwrap();
-    writer.env.about.as_mut().unwrap().issue = Some(34);
-    writer.body["seat"]["issue"] = json!(34);
-    writer.body["task"]["issue"] = json!(34);
-    writer.body["target"]["issue"] = json!(34);
     writer.body["family"] = json!("gpt");
     writer.body["start_head"] = json!(r.staged.main);
     writer.body["end_head"] = json!(r.staged.head);
     let about = review.env.about.as_mut().unwrap();
-    about.issue = Some(34);
+    about.issue = Some(12);
     about.pr = Some(34);
     about.head = Some(r.staged.head.clone());
-    let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":34});
+    let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":12});
     review.env.seat = None;
     review.env.account = Some("review-a".into());
     review.env.model = Some("gemini-4-neon".into());
@@ -209,86 +223,178 @@ fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked<'_>) {
     let t = Target {
         repo: "demo",
         pr: 34,
-        issue: 34,
+        issue: 12,
         head: &r.staged.head,
         main: &r.staged.main,
     };
+    let mut events = tier::events(t);
+    for m in &mut events {
+        m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    }
+    events[0].body["number"] = json!(12);
+    events[2].body["files"] = json!(["base", "change"]);
+    events.extend([writer, review]);
+    let mut built = Message::decode(
+        include_bytes!("../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
+        Place::new("EVT", 7),
+    )
+    .unwrap();
+    built.env.about = ask.env.about.clone();
+    let mut run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/tester/doc.tester.run.v2.examples/ok/gate.json"
+    ))?;
+    for d in [&mut built.body, &mut run] {
+        d["head"] = json!(r.staged.head);
+        d["base_sha"] = json!(r.staged.main);
+        d["tree"] = json!(r.staged.tree);
+    }
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
+    ))?;
+    request["env"]["about"] = json!(ask.env.about);
+    for k in ["id", "repo", "unit", "head"] {
+        request["body"][k] = built.body[k].clone();
+    }
+    request["body"]["base"] = json!(r.staged.main);
+    request["body"]["issue"] = json!(34);
+    let mut build = built.body.clone();
+    build["asked"] = json!({"request":request});
+    let mut tested = built.clone();
+    tested.env.id = "verdict".into();
+    tested.env.sender = "tester".into();
+    tested.env.kind = "evt.tester.verdict".into();
+    tested.env.v = 1;
+    tested.place.seq = 8;
+    tested.body = run.clone();
+    tested.body.as_object_mut().unwrap().remove("asked");
+    tested.body["word"] = json!("pass");
+    for (sender, kind, d) in [("builder", "build", build), ("tester", "run", run)] {
+        let key = format!("doc.{sender}.{kind}.{}", d["id"].as_str().unwrap());
+        hub.connect(sender).doc_create(&key, d).await?;
+    }
+    events.extend([built, tested]);
     let facts = Checked::check(
         t,
-        &[writer, review],
+        &events,
         |s| s == r.staged.main,
         |_| unreachable!(),
         |_, _| false,
     )
     .unwrap();
-    (ask, facts)
+    let settings = tempfile::NamedTempFile::new()?;
+    std::fs::write(
+        settings.path(),
+        "[landing]\noverriders=[]\n[github.gate.demo]\ntier3_paths=[]\n[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n",
+    )?;
+    let work = [(
+        "linux-x86_64".into(),
+        Work {
+            build: 7,
+            verdict: 8,
+            build_recipe: 41,
+            test_recipe: 7,
+            packed: std::collections::BTreeMap::new(),
+        },
+    )]
+    .into();
+    Ok((
+        ask,
+        facts,
+        Peers {
+            settings,
+            events,
+            work,
+        },
+    ))
+}
+
+const KEY: &str = "doc.lander.dispatch.demo";
+const TTL: chrono::Duration = chrono::Duration::seconds(60);
+const DEC14: &str =
+    include_str!("../../../contracts/rules/doc.rules.v2.examples/ok/review-2026-12-14.json");
+const DEC19: &str =
+    include_str!("../../../contracts/rules/doc.rules.v2.examples/ok/review-2026-12-19.json");
+
+async fn reject_corrupt(mut value: Value) -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = Arc::new(hub.connect("lander"));
+    value.as_object_mut().unwrap().remove("_lease");
+    h.doc_create(KEY, value).await?;
+    assert!(Journal::acquire(h, "demo", "restart", TTL).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]
 async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Result<()> {
-    let (hub, _) = MemoryHub::scripted();
-    let h = hub.connect("lander");
+    let (hub, clock) = MemoryHub::scripted();
+    let h = Arc::new(hub.connect("lander"));
     let r = Rig::new().await?;
-    let (ask, facts) = dispatch_inputs(&r);
-    use hgl_ai_kit::Hub;
+    let (mut msg, facts, peers) = dispatch_inputs(&r, &hub).await?;
     let rules = hub.connect("rules");
-    let fixture =
-        |text: &str| serde_json::json!({"fixture":toml::from_str::<toml::Table>(text).unwrap()});
     let rev = rules
-        .doc_create(
-            "doc.rules.rules",
-            fixture(include_str!("../src/review_policy/2026-12-14.toml")),
-        )
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
         .await?;
-    let old = PolicyDoc::read(&h, "fixture").await.unwrap();
+    let old = PolicyDoc::read(h.as_ref()).await.unwrap();
     let check = judge(Ok(&old), &facts.change, &facts.receipts);
-    assert!(check.holds());
+    assert!(check.holds(), "{check}");
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
     let mut stale = r.staged.clone();
     stale.main = "f".repeat(40);
     assert!(
-        Journal::prepare(&h, ask.clone(), stale, r.mark.clone(), Ok(&old), &facts)
+        journal
+            .dispatch(
+                &r.remote,
+                stale,
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(8)
+            )
             .await
             .is_err()
     );
-    assert!(Journal::reload(&h, "demo").await?.is_none());
-    let saved = Journal::prepare(
-        &h,
-        ask.clone(),
-        r.staged.clone(),
-        r.mark.clone(),
-        Ok(&old),
-        &facts,
-    )
-    .await?;
-    assert_eq!(saved.record().review, check);
-    let key = "doc.lander.journal.demo";
-    let doc = h.doc_get(key).await?.unwrap();
-    for fake in [&r.staged.main, &r.staged.head] {
-        let (hub, _) = MemoryHub::scripted();
-        let other = hub.connect("lander");
-        let mut corrupt = doc.value.clone();
-        corrupt["staged"]["merge"] = serde_json::json!(fake);
-        other.doc_create(key, corrupt).await?;
-        assert!(Journal::reload(&other, "demo").await.is_err());
-    }
-    assert!(
-        Journal::prepare(
-            &h,
-            ask.clone(),
+    assert!(journal.record().is_none());
+    assert!(!journal.queue().asks()[0].under_way);
+    journal
+        .dispatch(
+            &r.remote,
             r.staged.clone(),
             r.mark.clone(),
-            Ok(&old),
-            &facts
+            &peers.gate(),
+            async || Ok(8),
         )
-        .await
-        .is_err()
+        .await?;
+    assert!(
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(8)
+            )
+            .await
+            .is_err()
     );
-    r.remote.push_ref_fenced(&r.staged, &r.mark).await?;
-    drop(saved);
-    use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal};
-    use serde_json::json;
+    let saved = journal.record().unwrap();
+    assert_eq!(saved.review, check);
+    let id = saved.landed_id();
+    let doc = h.doc_get(KEY).await?.unwrap();
+    for (path, bad) in [
+        ("/attempt/staged/merge", json!(r.staged.main)),
+        ("/attempt/staged/merge", json!(r.staged.head)),
+        ("/attempt/unit/platforms", json!([])),
+        ("/attempt/unit/platforms", json!(["other"])),
+        ("/attempt/ask/issue", json!(99)),
+        ("/asks/0/revision", json!(1)),
+        ("/attempt", Value::Null),
+    ] {
+        let mut corrupt = doc.value.clone();
+        *corrupt.pointer_mut(path).unwrap() = bad;
+        reject_corrupt(corrupt).await?;
+    }
     // A real push took place, but that cannot make a broken decision valid.
-    let stage = &doc.value["review"]["outcome"]["holds"]["stages"][0];
+    let stage = &doc.value["attempt"]["review"]["outcome"]["holds"]["stages"][0];
     let mut repeated_seq = stage.clone();
     repeated_seq["stage"] = json!("another");
     let mut repeated_stage = stage.clone();
@@ -305,57 +411,121 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
         ("/outcome/holds/stages/0/family", json!("")),
         ("/outcome/holds/stages/0/model", json!("")),
     ] {
-        let (hub, _) = MemoryHub::scripted();
-        let other = hub.connect("lander");
         let mut corrupt = doc.value.clone();
-        *corrupt["review"].pointer_mut(path).unwrap() = bad;
-        other.doc_create(key, corrupt).await?;
-        assert!(Journal::reload(&other, "demo").await.is_err(), "{path}");
+        *corrupt["attempt"]["review"].pointer_mut(path).unwrap() = bad;
+        reject_corrupt(corrupt).await?;
     }
-    let mut active = Queue::restore(
-        "demo",
-        &json!({
-            "repo":"demo","asks":[ask],"through":1,"dropping":null
-        }),
-    )?;
+
+    let ask = &saved.ask;
     let item =
         json!({"id":ask.request,"at":ask.revision,"head":ask.head,"pr":ask.pr,"repo":ask.repo});
-    assert_eq!(active.withdraw(&item)?, Withdrawal::Reconcile);
-    active.save(&h, hgl_ai_kit::Revision(0)).await?;
+    assert_eq!(journal.withdraw(&item).await?, Withdrawal::Reconcile);
     let next = rules
-        .doc_update(
-            "doc.rules.rules",
-            fixture(include_str!("../src/review_policy/2026-12-19.toml")),
-            rev,
-        )
+        .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, rev)
         .await?;
-    let new = PolicyDoc::read(&h, "fixture").await.unwrap();
+    let new = PolicyDoc::read(h.as_ref()).await.unwrap();
     assert_eq!(new.revision(), next.0);
     let current = judge(Ok(&new), &facts.change, &facts.receipts);
     assert!(!current.holds());
+    clock.advance(TTL);
     let restarted = r.restart().await?;
-    let mut first = Journal::reload(&h, "demo").await?.unwrap();
-    assert_eq!(first.recover(&h, &restarted).await?.unwrap().review, check);
-    let mut again = Journal::reload(&h, "demo").await?.unwrap();
-    assert_eq!(again.recover(&h, &restarted).await?.unwrap().review, check);
-    let (mut active, rev) = Queue::load(&h, "demo").await?;
+    let mut second = Journal::acquire(h.clone(), "demo", "second", TTL).await?;
+    assert!(journal.finish(&r.remote).await.is_err());
+    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
+    assert_eq!(second.recover(&restarted).await?.unwrap().review, check);
+    assert!(h.fetch(&id).await?.is_none());
+    // Cut the settlement after both refreshes and publication.
+    hub.cut(KEY, 2);
+    assert!(second.finish(&restarted).await.is_err());
+    let event = h.fetch(&id).await?.unwrap();
+    assert_eq!(event.env.about, msg.env.about);
+    assert_eq!(event.body["review"]["revision"], rev.0);
+    assert_eq!(event.body["review"]["stages"][0]["seat"]["issue"], 12);
     assert_eq!(
-        active.settle(&again.record().ask, true)?,
-        Settlement::Landed
+        event.body["units"],
+        json!([{"unit":"demo","platforms":["linux-x86_64"]}])
     );
-    active.save(&h, rev).await?;
-    assert!(Queue::load(&h, "demo").await?.0.asks().is_empty());
-    again.finish(&h).await?;
-    assert!(first.finish(&h).await.is_err());
-    let mut finished = Journal::reload(&h, "demo").await?.unwrap();
-    assert!(finished.recover(&h, &restarted).await?.is_none());
-    let refusal = Journal::prepare(&h, ask, r.staged.clone(), r.mark.clone(), Ok(&new), &facts)
+    assert!(second.queue().asks()[0].under_way);
+    clock.advance(TTL);
+    let mut again = Journal::acquire(h.clone(), "demo", "third", TTL).await?;
+    hub.cut("evt.lander.landed", 0);
+    again.finish(&restarted).await?;
+    assert_eq!(h.fetch(&id).await?.unwrap().place, event.place);
+    assert!(again.queue().asks().is_empty());
+    assert!(again.recover(&restarted).await?.is_none());
+    msg.env.id = "retry".into();
+    msg.place.seq += 1;
+    again.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let refusal = again
+        .dispatch(
+            &restarted,
+            r.staged.clone(),
+            r.mark.clone(),
+            &peers.gate(),
+            async || Ok(8),
+        )
         .await
-        .err()
-        .unwrap()
+        .unwrap_err()
         .to_string();
     assert_eq!(refusal, current.to_string());
     assert!(refusal.contains(&format!("policy r{next}")) && refusal.contains("final missing"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = Arc::new(hub.connect("lander"));
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let r = Rig::new().await?;
+    let (mut msg, _, peers) = dispatch_inputs(&r, &hub).await?;
+    let mut journal = Journal::acquire(h.clone(), "demo", "one", TTL).await?;
+    msg.env.about.as_mut().unwrap().issue = None;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    assert!(
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(8)
+            )
+            .await
+            .is_err()
+    );
+    assert!(journal.record().is_none());
+    journal
+        .withdraw(&json!({"repo":"demo","pr":34,"head":r.staged.head,"at":1,"id":msg.env.id}))
+        .await?;
+    msg.env.about.as_mut().unwrap().issue = Some(12);
+    msg.env.id = "bound".into();
+    msg.place.seq += 1;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    hub.cut(KEY, 2);
+    assert!(
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(8)
+            )
+            .await
+            .is_err()
+    );
+    let id = journal.record().unwrap().landed_id();
+    clock.advance(TTL);
+    let mut next = Journal::acquire(h.clone(), "demo", "two", TTL).await?;
+    assert!(next.recover(&r.restart().await?).await?.is_none());
+    assert!(!next.queue().asks()[0].under_way);
+    assert_eq!(next.queue().asks()[0].revision, 3);
+    assert!(journal.recover(&r.remote).await.is_err());
+    assert!(h.fetch(&id).await?.is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     Ok(())
 }
 
@@ -417,3 +587,60 @@ async fn main_disjoint_global_overlap_shared_then_reverted_and_renamed() -> Resu
 
 #[path = "integration/tier.rs"]
 mod tier;
+
+#[tokio::test]
+async fn changed_evidence_after_save_requires_reconciliation_without_a_push() -> Result<()> {
+    for change in ["tail", "work", "rules", "settings", "takeover"] {
+        let (hub, clock) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (msg, _, peers) = dispatch_inputs(&r, &hub).await?;
+        let h = Arc::new(hub.connect("lander"));
+        let rules = hub.connect("rules");
+        let rev = rules
+            .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+            .await?;
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+        let first = std::cell::Cell::new(true);
+        let position = async || {
+            if !first.replace(false) {
+                match change {
+                    "tail" => return Ok(9),
+                    "rules" => {
+                        rules
+                            .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, rev)
+                            .await?;
+                    }
+                    "settings" => std::fs::write(peers.settings.path(), "")?,
+                    "takeover" => clock.advance(TTL),
+                    _ => {
+                        let key = "doc.builder.build.20261220-070100-ab0005";
+                        let builder = hub.connect("builder");
+                        let mut doc = builder.doc_get(key).await?.unwrap();
+                        doc.value["status"] = json!("failed");
+                        builder.doc_update(key, doc.value, doc.revision).await?;
+                    }
+                }
+            }
+            Ok(8)
+        };
+        let result = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                position,
+            )
+            .await;
+        assert!(result.is_err(), "{change}");
+        assert!(journal.record().is_some(), "{change}");
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+        clock.advance(TTL);
+        let mut next = Journal::acquire(h, "demo", "second", TTL).await?;
+        assert!(next.recover(&r.restart().await?).await?.is_none());
+        assert!(!next.queue().asks()[0].under_way);
+    }
+    Ok(())
+}

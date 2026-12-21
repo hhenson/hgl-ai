@@ -1,0 +1,145 @@
+//! Recreate the event after a restart solely from the saved attempt.
+use super::{Outcome, Record};
+use anyhow::{Result, ensure};
+use hgl_ai_kit::{Draft, hub::Seat};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+impl Record {
+    pub fn landed_id(&self) -> String {
+        let key = format!("{}\0{}\0{}", self.ask.repo, self.ask.pr, self.staged.merge);
+        let digest = format!("{:x}", Sha256::digest(key));
+        format!("merged-{}", &digest[..24])
+    }
+
+    pub(super) fn landed(&self) -> Result<Draft> {
+        let Outcome::Holds { rule, path, stages } = &self.review.outcome else {
+            anyhow::bail!("missing saved judgement")
+        };
+        let mut taken = Vec::with_capacity(stages.len());
+        for t in stages {
+            let seat = Seat::from_key(&t.seat).map_err(anyhow::Error::msg)?;
+            ensure!(
+                matches!(&seat,Seat::Worker{role,repo,issue} if
+                    (role=="review" || role.starts_with("review-")) &&
+                    *repo==self.ask.repo && *issue==self.ask.task())
+                    && t.proof == crate::review_facts::Proof::Bridge,
+                "invalid saved reviewer"
+            );
+            let mut stage = serde_json::to_value(t)?;
+            stage["seat"] = json!(seat);
+            taken.push(stage);
+        }
+        let platforms = &self.unit.platforms;
+        ensure!(
+            !platforms.is_empty()
+                && platforms
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == platforms.len(),
+            "invalid gate platforms"
+        );
+        let s = &self.staged;
+        let body = json!({
+            "merge": {
+                "merge_commit":s.merge,
+                "resulting_main":s.merge,
+                "previous_main":s.main
+            },
+            "units":[self.unit],
+            "mark":"rules",
+            "review":{
+                "revision":self.review.revision,
+                "rule":rule,
+                "path":path,
+                "stages":taken
+            }
+        });
+        ensure!(
+            crate::schema::accepts("evt.lander.landed.v1", &body),
+            "invalid landed event"
+        );
+        Ok(Draft::new("evt.lander.landed", body)
+            .id(self.landed_id())
+            .about(self.ask.about()))
+    }
+}
+
+#[test]
+fn original_receipts_match_the_two_stage_contract() -> Result<()> {
+    use super::{GateUnit, LandAsk, Staged, State};
+    use crate::{
+        review_facts::{Carry, Proof},
+        review_judge::{Judgement, Taken},
+    };
+    use hgl_ai_kit::{Message, Place, Time};
+    let expected = Message::decode(
+        include_bytes!(
+            "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/review-two-stages.json"
+        ),
+        Place::new("EVT", 60),
+    )
+    .unwrap();
+    let stage = |stage: &str, seq, role: &str, model: &str| Taken {
+        stage: stage.into(),
+        seq,
+        seat: Seat::Worker {
+            role: role.into(),
+            repo: "demo".into(),
+            issue: 12,
+        }
+        .key()
+        .unwrap(),
+        family: "gemini".into(),
+        model: model.into(),
+        proof: Proof::Bridge,
+        carry: Carry::Exact,
+    };
+    let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
+    let record = Record {
+        ask: LandAsk {
+            repo: "demo".into(),
+            pr: 34,
+            head: head.clone(),
+            issue: Some(12),
+            asked_at: Time::UNIX_EPOCH,
+            request: "land".into(),
+            revision: 2,
+            under_way: true,
+        },
+        staged: Staged {
+            pr: 34,
+            main: expected.body["merge"]["previous_main"]
+                .as_str()
+                .unwrap()
+                .into(),
+            head,
+            tree: "b".repeat(40),
+            merge: "0a".repeat(20),
+        },
+        mark: "c".repeat(40),
+        state: State::Landed,
+        unit: GateUnit {
+            unit: "contracts".into(),
+            platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
+        },
+        review: Judgement {
+            revision: Some(17),
+            outcome: Outcome::Holds {
+                rule: "gpt-only".into(),
+                path: "first-then-carbon".into(),
+                stages: vec![
+                    stage("first", 41, "review", "gemini-4-neon"),
+                    stage("final", 53, "review-final", "gemini-4-carbon"),
+                ],
+            },
+        },
+    };
+    record.validate("demo")?;
+    let draft = record.landed()?;
+    assert_eq!(draft.id, Some(expected.env.id));
+    assert_eq!(draft.about, expected.env.about);
+    assert_eq!(draft.body, expected.body);
+    Ok(())
+}

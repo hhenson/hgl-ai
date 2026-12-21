@@ -1,12 +1,14 @@
 # Lander
 
-Port in progress for #2410. No runnable service until the contract and lease changes land.
+Port in progress for #2410. Library and integration tests with simulated peers. No runnable service yet.
 
 Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
 - `crates/gh/src/land/queue.rs` supplies the fold, order and age of pending asks.
-  Private dispatch state keeps REQ order and an exact active drop until reconciliation.
-  The queue document and pending display sort by intake time and PR.
+  The private dispatch document holds REQ order, the task binding, any
+  active drop and the saved attempt under one kit lease (#2480). Only
+  fenced writes advance that state. The public projection and pending
+  display sort by intake time and PR. Tests supply intake pending #2915.
 - `crates/proto/src/review_{facts,policy,judge}.rs` supply the judgement and dated
   fixtures. Check the rules document against its retained hub revision.
   The TOML policy reader runs in tests only.
@@ -28,16 +30,26 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   follows `units/forge/src/adaptor/ready.rs`. Reopen the landing file on every
   check. The owner supplies
   `tier3_paths` explicitly, including an empty list. No small-fix discount.
-  The Git mark guards against takeover. The service must hold the repository
-  lease (#2480) through the final check and dispatch.
+  The Git mark fences delayed pushes across repository lease changes.
 - `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
   record validation, revision checks and the outstanding push obligation.
-  The stored attempt includes the success under the rules that allowed it.
+  Dispatch checks the same evidence before and after the fenced save.
+  Recovery publishes the original review and task (#2607) with v2's
+  merge event ID before settling the queue. A conflicting event blocks
+  settlement.
 - `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
   Pair each statement with its original using the work and artifact checks
   from `units/deploy/src/proof.rs`. Read both build event versions.
 
-## Tier limits before live use
+## Limits before live use
+
+- The dispatch tests use a single unit with explicit verdicts, exact heads,
+  current main and a required review. They refuse a separate signoff bar
+  or omitted platforms. Simulated peers supply recipe revisions, gate
+  event places and revocations pending the protected file change (#2645).
+  The tests use bare Git and MemoryHub. Service requests, public document
+  publication, the remaining prerequisites, overrides and live Forgejo
+  and JetStream proof are outstanding.
 
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need

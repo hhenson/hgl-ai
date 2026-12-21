@@ -218,26 +218,21 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
     }
 }
 
-#[tokio::test]
-async fn active_drop_survives_restart_and_racing_settlement() {
+#[test]
+fn active_drop_survives_restart_and_racing_settlement() {
     for landed in [true, false] {
-        let (hub, _) = MemoryHub::scripted();
-        let h = hub.connect("lander");
         let mut q = queue();
         let front = q.asks()[0].clone();
         let mut item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":front.revision-1});
         assert!(q.withdraw(&item).is_err());
-        let rev = q.save(&h, hgl_ai_kit::Revision(0)).await.unwrap();
         let mut stale = q.clone();
         item["at"] = json!(front.revision);
         assert_eq!(q.withdraw(&item).unwrap(), Withdrawal::Reconcile);
         let mut corrupt = json!(q);
         corrupt["dropping"]["revision"] = json!(front.revision + 1);
         assert!(Queue::restore(&front.repo, &corrupt).is_err());
-        q.save(&h, rev).await.unwrap();
         assert_eq!(stale.settle(&front, false).unwrap(), Settlement::Retry);
-        assert!(stale.save(&h, rev).await.is_err());
-        let (mut restarted, rev) = Queue::load(&h, &front.repo).await.unwrap();
+        let mut restarted = Queue::restore(&front.repo, &json!(q)).unwrap();
         assert_eq!(restarted.asks()[0], front);
         assert!(restarted.begin(&front).is_err());
         assert_eq!(
@@ -248,8 +243,7 @@ async fn active_drop_survives_restart_and_racing_settlement() {
                 Settlement::Dropped
             }
         );
-        restarted.save(&h, rev).await.unwrap();
-        let (mut after, _) = Queue::load(&h, &front.repo).await.unwrap();
+        let mut after = Queue::restore(&front.repo, &json!(restarted)).unwrap();
         assert_eq!(after.asks().len(), 1);
         assert!(after.settle(&front, landed).is_err());
         assert!(after.withdraw(&item).is_err());
@@ -261,18 +255,24 @@ async fn active_drop_survives_restart_and_racing_settlement() {
 async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
     let (hub, _) = MemoryHub::scripted();
     let h = hub.connect("lander");
-    let mut q = Queue::new("hgl-ai").unwrap();
+    let h = std::sync::Arc::new(h);
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl)
+        .await
+        .unwrap();
     let mut m = request();
     for (seq, pr, when) in [(10, 50, "20261219T120000Z"), (11, 12, "20261217T120000Z")] {
         m.env.id = format!("ask-{pr}");
         m.env.about.as_mut().unwrap().pr = Some(pr);
         m.place.seq = seq;
         m.env.time = parse_stamp(when).unwrap();
-        q.apply(&m, intake()).unwrap();
+        journal.enqueue(&m, intake()).await.unwrap();
     }
-    q.begin(&q.asks()[0].clone()).unwrap();
-    q.save(&h, hgl_ai_kit::Revision(0)).await.unwrap();
-    let (mut restarted, _) = Queue::load(&h, "hgl-ai").await.unwrap();
+    assert!(journal.release().await.unwrap());
+    let next = Journal::acquire(h, "hgl-ai", "second", ttl).await.unwrap();
+    let mut restarted = next.queue().clone();
+    let q = restarted.clone();
+    restarted.begin(&q.asks()[0]).unwrap();
     assert_eq!(restarted.asks()[0].pr, 50);
     assert_eq!(restarted.asks()[1].pr, 12);
     let doc = restarted.document();
@@ -283,7 +283,9 @@ async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
     let pending = restarted.pending(parse_stamp("20261218T204001Z").unwrap());
     assert_eq!(pending[0].entry.pr, 12);
     assert!(pending.iter().all(|p| p.age_seconds == 1801 && p.overdue));
-    restarted.settle(&q.asks()[0], true).unwrap();
+    restarted
+        .settle(&restarted.asks()[0].clone(), true)
+        .unwrap();
     m.place.seq = 9;
     m.env.id = "older".into();
     assert!(restarted.apply(&m, intake()).is_err());
@@ -425,4 +427,59 @@ async fn nightly_selector_never_proves_a_gate_even_with_the_good_records() {
             "{path}"
         );
     }
+}
+
+use hgl_ai_lander::journal::Journal;
+
+#[tokio::test]
+async fn lease_takeover_preserves_task_and_fences_an_old_holder() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut first = Journal::acquire(h.clone(), "demo", "first", ttl).await?;
+    assert!(
+        Journal::acquire(h.clone(), "demo", "second", ttl)
+            .await
+            .is_err()
+    );
+    let mut m = Message::decode(
+        include_bytes!(
+            "../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator-task.json"
+        ),
+        Place::new("REQ", 7),
+    )
+    .unwrap();
+    let time = parse_stamp("20261219T101300Z").unwrap();
+    first.enqueue(&m, time).await?;
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/doc.lander.queue.v1.examples/ok/coordinator-task.json"
+    ))?;
+    assert_eq!(first.queue().document(), expected);
+    clock.advance(ttl);
+    let mut second = Journal::acquire(h, "demo", "second", ttl).await?;
+    let ask = &second.queue().asks()[0];
+    assert_eq!(ask.task(), 12);
+    assert_eq!(ask.about(), m.env.about.clone().unwrap());
+    let item = json!({"repo":"demo","pr":34,"head":ask.head,"id":ask.request,"at":1});
+    assert!(first.withdraw(&item).await.is_err());
+    assert!(first.refresh().await.is_err());
+    assert!(!first.release().await?);
+    m.env.id = "again".into();
+    m.place.seq += 1;
+    for issue in [None, Some(34), Some(13), Some(0)] {
+        m.env.about.as_mut().unwrap().issue = issue;
+        assert!(second.enqueue(&m, time).await.is_err());
+    }
+    for invalid in [json!(0), json!(null), json!(34)] {
+        let mut bad = expected.clone();
+        bad["asks"][0]["issue"] = invalid;
+        assert!(read_document("demo", &bad).is_err());
+    }
+    assert_eq!(second.queue().document(), expected);
+    assert_eq!(second.withdraw(&item).await?, Withdrawal::Removed);
+    m.env.about.as_mut().unwrap().issue = Some(34);
+    second.enqueue(&m, time).await?;
+    assert_eq!(second.queue().asks()[0].task(), 34);
+    assert!(second.queue().document()["asks"][0].get("issue").is_none());
+    Ok(())
 }

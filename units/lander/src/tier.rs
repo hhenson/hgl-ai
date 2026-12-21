@@ -165,7 +165,7 @@ fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
 }
 
 impl Remotes {
-    async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<String> {
+    pub(crate) async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<String> {
         let pull = pull_ref(t.pr);
         let refs = self
             .ws
