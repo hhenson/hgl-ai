@@ -481,7 +481,9 @@ impl Proof<'_> {
                     .doc(self.hub, &key, "doc.builder.build.v2")
                     .await?;
                 for row in package.value["packed"].as_array().into_iter().flatten() {
-                    let input = string(&row["build"]);
+                    let Some(input) = self.packed_artifact(p, row).await? else {
+                        continue;
+                    };
                     // Once a replacement exists, packed() requests a repack.
                     // Until then even a retry of this input can need a retry.
                     if p.artifact(
@@ -494,7 +496,7 @@ impl Proof<'_> {
                     {
                         continue;
                     }
-                    include_chain(input);
+                    include_chain(&input);
                 }
             }
         }
