@@ -817,12 +817,11 @@ pub(crate) fn drive_started<const WIDTH: usize>(
         recipe.named_patterns().as_deref(),
         recipe.release.as_ref().map(|r| r.globs()).as_deref(),
     );
-    // Only the driver knows that base resolution is complete. A worktree or
-    // other unbased iteration cannot compare. Explicit checks and verdicts
-    // still run the guard so a missing or invalid base fails the build.
+    // Only an unbased iteration can skip a guard without a fallback.
+    // Explicit checks and verdicts always run the guard.
     if opts.unbased_iteration(ws) {
         for (step, plan) in &mut planned {
-            if step.requires_base() && !plan.is_skipped() {
+            if step.skip_without_base() && !plan.is_skipped() {
                 plan.selection = None;
                 plan.trigger_skip = Some(hgl_ai_proto::build::TriggerSkip::TriggerMismatch);
             }

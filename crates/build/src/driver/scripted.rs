@@ -571,6 +571,26 @@ fn projected_gate_steps_compare_against_the_prepared_base() {
 }
 
 #[test]
+fn unbased_iterations_still_run_gates_with_a_fallback() {
+    let mut recipe = Recipe::parse(include_str!("../../../../recipes/hgl-ai.toml")).unwrap();
+    recipe
+        .steps
+        .retain(|s| matches!(s.name.as_str(), "structure" | "v3" | "v3-hub"));
+    assert!(recipe.steps.iter().all(|s| s.requires_base()));
+    let mut build = Build::from_recipe(recipe);
+    build.opts.trigger = Trigger::PullRequest {
+        base: None,
+        full: false,
+    };
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(!step.env.iter().any(|(k, _)| k == "HGL_AI_STRUCTURE_BASE"));
+        pass()
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(statuses(&done.summary), [StepStatus::Pass; 3]);
+}
+
+#[test]
 fn a_marked_step_gets_the_prepared_base_or_the_local_pr_base() {
     let mut build = Build::new(&[("compare", &[])]);
     let env = &mut build.recipe.steps[0].env;
