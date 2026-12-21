@@ -16,8 +16,12 @@ hgl-ai hold list
 
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3. The owner channels
-are console, slack and operator. Only they may change `seat` or
-`fleet.bridge_hosts`, including by replacement or revert. Deploy can set
+are console, slack and operator. Only they may change `runbook`, `seat`,
+`context`, `screen_rules`, an account's host, user or runtime,
+`fleet.bridge_hosts` or `fleet.owner_only`. The controller may not name
+those keys. Its field edits, replacements and reverts must leave their
+effective values unchanged: absent, null and empty are equal, bridge seats
+are sets, and an absent `owner_only` is the default list. Deploy can set
 a roll-back pin and manage its own restart holds. A bridge stamps the
 controller role. Holds expire on scheduler ticks.
 
