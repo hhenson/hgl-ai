@@ -166,7 +166,7 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
-fn typed(doc: &Value) -> Result<()> {
+pub fn typed(doc: &Value) -> Result<()> {
     ensure!(
         schema::accepts("doc.rules.v2", doc),
         "invalid doc.rules.v2 value"

@@ -45,12 +45,13 @@ pub fn authorize(m: &Message) -> Result<()> {
         sender
             if sender.strip_prefix("bridge.").is_some_and(hub::is_host)
                 && m.env.role.as_deref() == Some("controller")
-                && m.env.seat.is_some() =>
+                && matches!(
+                    m.env.from_seat(),
+                    Some(hub::Seat::Control { .. } | hub::Seat::Topic { .. })
+                ) =>
         {
             ensure!(
-                key != "seat"
-                    && !key.starts_with("fleet.bridge_hosts.")
-                    && !(key == "fleet" && b["value"].get("bridge_hosts").is_some()),
+                key != "seat" && !key.starts_with("fleet.bridge_hosts."),
                 "only the owner can set seat or fleet.bridge_hosts"
             );
         }
@@ -183,6 +184,18 @@ fn write(doc: &mut Value, key: &str, value: &Value, deploy: bool) -> Result<()> 
     Ok(())
 }
 
+/// Whole-fleet replacements and reverts may carry owner fields through unchanged.
+pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
+    if m.env.sender.starts_with("bridge.") {
+        ensure!(
+            old.get("seat") == doc.get("seat")
+                && old["fleet"].get("bridge_hosts") == doc["fleet"].get("bridge_hosts"),
+            "only the owner can change seat or fleet.bridge_hosts"
+        );
+    }
+    Ok(())
+}
+
 /// The event lacks only the revision, which is assigned by the bucket.
 pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value, Value)> {
     let b = &m.body;
@@ -190,13 +203,6 @@ pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value,
     let mut doc = reverted.unwrap_or_else(|| old.clone());
     if let Some(k) = key {
         write(&mut doc, k, &b["value"], m.env.sender == "deploy")?;
-    }
-    if m.env.sender.starts_with("bridge.") {
-        ensure!(
-            old["seat"] == doc["seat"]
-                && old["fleet"]["bridge_hosts"] == doc["fleet"]["bridge_hosts"],
-            "only the owner can change seat or fleet.bridge_hosts"
-        );
     }
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
     if let Some(t) = b.get("thread") {

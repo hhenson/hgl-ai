@@ -204,7 +204,12 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
     let mut fingerprint = String::new();
     if let Input::Request(m) = input {
         edit::authorize(m)?;
-        let identity = json!([m.env.sender, m.env.seat, m.env.role, m.body]);
+        // Preserve existing receipt fingerprints for senders using a plain seat.
+        let seat = match &m.env.seat_parts {
+            Some(parts) => json!(parts),
+            None => json!(m.env.seat),
+        };
+        let identity = json!([m.env.sender, seat, m.env.role, m.body]);
         fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
     }
     for _ in 0..ATTEMPTS {
@@ -315,12 +320,22 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     );
                     return Ok(Reply::value(saved.value["result"].clone()).repeated());
                 }
+                let plan = match m.body["revert"].as_u64() {
+                    Some(n) => at(h, n)
+                        .await
+                        .and_then(|doc| edit::plan(&old, m, Some(doc))),
+                    None => edit::plan(&old, m, None),
+                };
+                // Check owner fields before recording even a stale result.
+                if let Ok((next, _)) = &plan {
+                    edit::authorize_change(m, &old, next)?;
+                }
                 // v2 CapsWrite: a retry which has already converged is
                 // unchanged even when the caller's snapshot is stale.
                 if let Some(expected) = m.body["if_revision"].as_u64()
                     && base.0 != expected
                     && !(m.body.get("key").is_some()
-                        && edit::plan(&old, m, None).is_ok_and(|(next, _)| next == old))
+                        && plan.as_ref().is_ok_and(|(next, _)| next == &old))
                 {
                     let result =
                         json!({"state":"stale","stale":{"expected":expected,"current":base}});
@@ -331,14 +346,15 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     }
                     continue;
                 }
-                let revert = match m.body["revert"].as_u64() {
-                    Some(n) => Some(at(h, n).await?),
-                    None => None,
-                };
-                edit::plan(&old, m, revert)?
+                plan?
             }
         };
-        validate::document(h, &document, &old, &event).await?;
+        if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
+            // Restoring committed state neither enrolls accounts nor activates rules.
+            validate::typed(&document)?;
+        } else {
+            validate::document(h, &document, &old, &event).await?;
+        }
         if document == old && event.get("reverted_to").is_none() {
             let result = json!({"state":"unchanged","revision":base});
             let id = event["request"].as_str().context("missing request id")?;

@@ -5,11 +5,14 @@ use serde_json::{Value, json};
 
 fn fixture() -> (MemoryHub, Ctx) {
     let (h, _) = MemoryHub::scripted();
-    let ctx = Ctx {
+    let ctx = context(&h);
+    (h, ctx)
+}
+fn context(h: &MemoryHub) -> Ctx {
+    Ctx {
         unit: "rules".into(),
         hub: Arc::new(h.connect("rules")),
-    };
-    (h, ctx)
+    }
 }
 fn message(sender: &str, id: &str, body: Value) -> Message {
     let (env, body) = Draft::new("req.rules.set", body)
@@ -146,8 +149,22 @@ async fn owner_only_across_replacement_removal_and_revert() {
     let before = ok(&ctx, &controller(set("init", "tasks_in_hand", json!(1)))).await;
     let row = set("hosts", "fleet.bridge_hosts.build-a", json!(["ctrl"]));
     refuse(&ctx, &controller(row.clone())).await;
+    let hosts = json!({"bridge_hosts":{"build-a":["ctrl"]},"feature_intake":true});
+    refuse(&ctx, &controller(set("add", "fleet", hosts.clone()))).await;
     ok(&ctx, &row).await;
-    for m in [
+    let mut update = controller(set("update", "fleet", hosts.clone()));
+    ok(&ctx, &update).await;
+    assert_eq!(current(&ctx).await["fleet"], hosts);
+    update.env.id = "stale".into();
+    update.body["if_revision"] = before["revision"].clone();
+    update.body["value"]["feature_intake"] = json!(false);
+    assert_eq!(ok(&ctx, &update).await["state"], "stale");
+    for mut m in [
+        set(
+            "change",
+            "fleet",
+            json!({"bridge_hosts":{"build-a":["other"]}}),
+        ),
         set("replace", "fleet", json!({})),
         set("drop", "fleet", Value::Null),
         set("seat", "seat", json!([])),
@@ -157,6 +174,8 @@ async fn owner_only_across_replacement_removal_and_revert() {
             json!({"by":"owner","reason":"undo","revert":before["revision"]}),
         ),
     ] {
+        refuse(&ctx, &controller(m.clone())).await;
+        m.body["if_revision"] = before["revision"].clone();
         refuse(&ctx, &controller(m)).await;
     }
     let mut m = controller(set("role", "tasks_in_hand", json!(5)));
@@ -164,6 +183,37 @@ async fn owner_only_across_replacement_removal_and_revert() {
     refuse(&ctx, &m).await;
     m.env.sender = "other".into();
     m.env.role = Some("controller".into());
+    refuse(&ctx, &m).await;
+}
+
+#[tokio::test]
+async fn controller_topics_are_distinct_request_senders() {
+    let (_, ctx) = fixture();
+    let mut m = controller(set("topic", "tasks_in_hand", json!(2)));
+    m.env.seat = None;
+    refuse(&ctx, &m).await;
+    m.env.seat_parts = Some(
+        hub::Seat::Worker {
+            role: "implementor".into(),
+            repo: "demo".into(),
+            issue: 1,
+        }
+        .into(),
+    );
+    refuse(&ctx, &m).await;
+    let topic = |issue| {
+        hub::Seat::Topic {
+            name: "control".into(),
+            repo: "demo".into(),
+            issue,
+        }
+        .into()
+    };
+    m.env.seat_parts = Some(topic(1));
+    m.env.check().unwrap();
+    ok(&ctx, &m).await;
+    assert!(Rules.request(&ctx, &m).await.repeated);
+    m.env.seat_parts = Some(topic(2));
     refuse(&ctx, &m).await;
 }
 
@@ -752,6 +802,10 @@ async fn a_missing_current_key_resumes_after_the_newest_archive() {
     let (_, ctx) = fixture();
     ok(&ctx, &set("first", "tasks_in_hand", json!(2))).await;
     ok(&ctx, &set("second", "tasks_in_hand", json!(3))).await;
+    recover_latest(&ctx).await;
+}
+
+async fn recover_latest(ctx: &Ctx) {
     let h = ctx.hub.as_ref();
     let before = h.doc_get(RULES).await.unwrap().unwrap();
     h.doc_delete(RULES, before.revision).await.unwrap();
@@ -763,4 +817,60 @@ async fn a_missing_current_key_resumes_after_the_newest_archive() {
         store::log(h).await.unwrap().last().unwrap()["reverted_to"],
         before.revision.0
     );
+}
+
+#[tokio::test]
+async fn recovery_still_refuses_a_malformed_archive() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    h.doc_create(
+        &runbook::revision_key(42),
+        json!({"document":{"tasks_in_hand":"invalid"}}),
+    )
+    .await
+    .unwrap();
+    assert!(store::apply(h, store::Input::Initialize).await.is_err());
+    assert!(h.doc_get(RULES).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn recovery_keeps_an_account_even_without_a_live_login() {
+    let (_, ctx) = fixture();
+    let report = login("a", 1, true);
+    let row = json!({"user":report.body["user"],"host":"host-a","runtime":"claude"});
+    assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
+    ok(&ctx, &set("add", "accounts.a", row.clone())).await;
+    let mut gone = login("a", 2, true);
+    gone.body["signed_in"] = json!(false);
+    gone.body.as_object_mut().unwrap().remove("host");
+    assert_eq!(Rules.handle(&ctx, &gone).await, Handled::Done);
+    recover_latest(&ctx).await;
+    let keys = ctx.hub.doc_keys("doc.rules.login.").await.unwrap();
+    let key = &keys[0];
+    let login = ctx.hub.doc_get(key).await.unwrap().unwrap();
+    ctx.hub.doc_delete(key, login.revision).await.unwrap();
+    recover_latest(&ctx).await;
+    refuse(&ctx, &set("again", "accounts.a", row)).await;
+    ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+}
+
+#[tokio::test]
+async fn recovery_keeps_an_expired_act_rule_but_a_requested_revert_cannot_reactivate_it() {
+    let (bus, clock) = MemoryHub::scripted();
+    let ctx = context(&bus);
+    let mut row = fleet()["screen_rules"]["r1"].clone();
+    row["mode"] = json!("act");
+    row["act_thread"] = json!("q-1234abcd");
+    let mut m = set("authorize", "screen_rules.r1", row.clone());
+    m.body["thread"] = row["act_thread"].clone();
+    let active = ok(&ctx, &m).await;
+    clock.set(hgl_ai_kit::clock::parse_stamp(row["expires"].as_str().unwrap()).unwrap());
+    recover_latest(&ctx).await;
+    ok(&ctx, &set("clear", "screen_rules.r1", Value::Null)).await;
+    let undo = message(
+        "operator",
+        "undo",
+        json!({"by":"owner","reason":"undo","revert":active["revision"]}),
+    );
+    refuse(&ctx, &undo).await;
 }
