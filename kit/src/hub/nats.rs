@@ -42,8 +42,8 @@ use async_nats::jetstream::{
     },
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use sha2::Digest;
 
@@ -1487,6 +1487,17 @@ impl Hub for NatsHub {
         let reader = self.reader(&format!("KV_{bucket}"), config).await?;
         let name = name.to_owned();
         Ok(pulled(reader)
+            // doc_delete publishes PURGE. Keep skipping raw DEL and server
+            // markers so a watch waiting for a lost row sees its restoration.
+            .try_filter(|m| {
+                let headers = m.headers.as_ref();
+                std::future::ready(
+                    is_put(headers)
+                        || headers
+                            .and_then(|h| h.get("KV-Operation"))
+                            .is_some_and(|op| op.as_str() == "PURGE"),
+                )
+            })
             .map(move |m| {
                 let m = m?;
                 let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
@@ -1530,6 +1541,29 @@ impl Hub for NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_watch_skips_a_raw_kv_delete_but_reports_a_document_purge() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout =
+            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let name = "doc.state.row";
+        let first = hub.doc_create(name, Value::from(1)).await.unwrap();
+        let mut watch = hub.doc_watch(name).await.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap().revision, first);
+        store.delete("row").await.unwrap();
+        let restored = hub.doc_create(name, Value::from(1)).await.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap().revision, restored);
+        hub.doc_delete(name, restored).await.unwrap();
+        assert!(watch.next().await.unwrap().unwrap().is_deleted());
+    }
 
     #[cfg(feature = "integration")]
     #[tokio::test]
