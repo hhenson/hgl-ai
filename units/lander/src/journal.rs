@@ -52,6 +52,8 @@ impl Record {
                 && a.pr == s.pr
                 && a.head == s.head
                 && s.main != s.head
+                && s.merge != s.main
+                && s.merge != s.head
                 && [&s.merge, &s.main, &s.head, &s.tree, &self.mark]
                     .iter()
                     .all(|id| hub::is_head(id) && id.bytes().any(|b| b != b'0'))
@@ -77,6 +79,12 @@ impl Journal {
         let Some(doc) = h.doc_get(&key(repo)?).await? else {
             return Ok(None);
         };
+        ensure!(
+            doc.value.is_object()
+                && doc.value["ask"].is_object()
+                && doc.value["staged"].is_object(),
+            "invalid journal shape"
+        );
         let record: Record = serde_json::from_value(doc.value)?;
         record.validate(repo)?;
         Ok(Some(Self {
@@ -159,6 +167,11 @@ impl Journal {
             let (_, landed) = remote.resume(&self.record.staged).await?;
             self.save(h, if landed { State::Landed } else { State::Missed })
                 .await?;
+        } else if self.record.state == State::Landed {
+            ensure!(
+                remote.on_primary(&self.record.staged).await?,
+                "saved landing missing from primary"
+            );
         }
         Ok((self.record.state == State::Landed).then_some(&self.record))
     }

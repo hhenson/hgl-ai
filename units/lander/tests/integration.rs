@@ -114,6 +114,26 @@ async fn lost_push_fenced_before_read_rejects_the_late_move_whole() -> Result<()
 }
 
 #[tokio::test]
+async fn recovery_verifies_both_parents_in_order_and_tree_before_mirroring() -> Result<()> {
+    let r = Rig::new().await?;
+    let mut invalid = r.staged.clone();
+    invalid.merge.clone_from(&invalid.main);
+    assert!(r.restart().await?.resume(&invalid).await.is_err());
+    let mark = r.remote.advance_mark().await?;
+    r.remote.push_ref_fenced(&r.staged, &mark).await?;
+    let mut wrong = r.staged.clone();
+    std::mem::swap(&mut wrong.head, &mut wrong.main);
+    assert!(r.restart().await?.resume(&wrong).await.is_err());
+    wrong = r.staged.clone();
+    wrong.tree = r.primary.tree_of(&wrong.main).await?;
+    assert_ne!(wrong.tree, r.staged.tree);
+    assert!(r.restart().await?.resume(&wrong).await.is_err());
+    assert_eq!(r.remote.ws.remote_ref(&r.remote.mirror, MAIN).await?, None);
+    assert!(r.restart().await?.resume(&r.staged).await?.1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
     for changed in [MAIN, "refs/pull/34/head"] {
         let r = Rig::new().await?;
@@ -241,6 +261,16 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     )
     .await?;
     assert_eq!(saved.record().review, check);
+    let key = "doc.lander.journal.demo";
+    let doc = h.doc_get(key).await?.unwrap();
+    for fake in [&r.staged.main, &r.staged.head] {
+        let (hub, _) = MemoryHub::scripted();
+        let other = hub.connect("lander");
+        let mut corrupt = doc.value.clone();
+        corrupt["staged"]["merge"] = serde_json::json!(fake);
+        other.doc_create(key, corrupt).await?;
+        assert!(Journal::reload(&other, "demo").await.is_err());
+    }
     assert!(
         Journal::prepare(
             &h,
@@ -255,6 +285,18 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     );
     r.remote.push_ref_fenced(&r.staged, &r.mark).await?;
     drop(saved);
+    use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal};
+    use serde_json::json;
+    let mut active = Queue::restore(
+        "demo",
+        &json!({
+            "repo":"demo","asks":[ask],"through":1,"dropping":null
+        }),
+    )?;
+    let item =
+        json!({"id":ask.request,"at":ask.revision,"head":ask.head,"pr":ask.pr,"repo":ask.repo});
+    assert_eq!(active.withdraw(&item)?, Withdrawal::Reconcile);
+    active.save(&h, hgl_ai_kit::Revision(0)).await?;
     let next = rules
         .doc_update(
             "doc.rules.rules",
@@ -271,6 +313,13 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     assert_eq!(first.recover(&h, &restarted).await?.unwrap().review, check);
     let mut again = Journal::reload(&h, "demo").await?.unwrap();
     assert_eq!(again.recover(&h, &restarted).await?.unwrap().review, check);
+    let (mut active, rev) = Queue::load(&h, "demo").await?;
+    assert_eq!(
+        active.settle(&again.record().ask, true)?,
+        Settlement::Landed
+    );
+    active.save(&h, rev).await?;
+    assert!(Queue::load(&h, "demo").await?.0.asks().is_empty());
     again.finish(&h).await?;
     assert!(first.finish(&h).await.is_err());
     let mut finished = Journal::reload(&h, "demo").await?.unwrap();

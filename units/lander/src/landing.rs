@@ -160,12 +160,7 @@ impl Remotes {
                 && staged.pr > 0,
             "invalid attempt"
         );
-        ensure!(
-            self.ws.parents_of(&staged.merge).await?
-                == [staged.main.as_str(), staged.head.as_str()]
-                && self.ws.tree_of(&staged.merge).await? == staged.tree,
-            "staged merge changed"
-        );
+        self.verify_merge(staged).await?;
         let next = self.next_mark(expected_mark).await?;
         let target_lease = format!("--force-with-lease={MAIN}:{}", staged.main);
         let epoch_lease = format!("--force-with-lease={MARK}:{expected_mark}");
@@ -203,20 +198,38 @@ impl Remotes {
     /// advanced main. No mirror or hub read can settle a primary move.
     pub async fn resume(&self, staged: &Staged) -> Result<(String, bool)> {
         let new_mark = self.advance_mark().await?;
-        let main = self
-            .ws
-            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
-            .await?
-            .context("main is absent")?;
-        ensure!(hub::is_head(&staged.merge), "invalid staged merge");
-        let landed = self.ws.is_ancestor(&staged.merge, &main).await?;
+        let landed = self.on_primary(staged).await?;
         if landed {
             self.advance_mirror(&staged.merge).await?;
         }
         Ok((new_mark, landed))
     }
 
-    pub async fn advance_mirror(&self, merge: &str) -> Result<()> {
+    async fn verify_merge(&self, staged: &Staged) -> Result<()> {
+        ensure!(
+            self.ws.parents_of(&staged.merge).await?
+                == [staged.main.as_str(), staged.head.as_str()]
+                && self.ws.tree_of(&staged.merge).await? == staged.tree,
+            "staged merge changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn on_primary(&self, staged: &Staged) -> Result<bool> {
+        let main = self
+            .ws
+            .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
+            .await?
+            .context("main is absent")?;
+        ensure!(hub::is_head(&staged.merge), "invalid staged merge");
+        if !self.ws.is_ancestor(&staged.merge, &main).await? {
+            return Ok(false);
+        }
+        self.verify_merge(staged).await?;
+        Ok(true)
+    }
+
+    async fn advance_mirror(&self, merge: &str) -> Result<()> {
         let shown = self
             .ws
             .fetch_ref_history(&self.mirror, MAIN, "refs/hgl/mirror")
