@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "envelope.v1: the value of `env` in every message on the hub (contracts/README.md). The kit stamps it; the bridge stamps `seat` and `role`. From v2's `Event` and `Note` (crates/proto): `id`, `kind` and `v` are in both; `time` is `Event.at` and `Note.created_at`; `sender` is `Event.by` and `Note.sender`; `to` is `Note.recipient`; `about` holds `repo`, `issue` (`Note.issue`, `EventTask.issue`), `pr` and `head` (`Note.head`, `Event.commit`). The kit maps them. Each pattern is v2's check of that field.",
+  "description": "envelope.v1: the value of `env` in every message on the hub (contracts/README.md). The kit stamps it. The bridge stamps `seat` or `seat_parts` and `role`. From v2's `Event` and `Note` (crates/proto): `id`, `kind` and `v` are in both; `time` is `Event.at` and `Note.created_at`; `sender` is `Event.by` and `Note.sender`; `to` is `Note.recipient`; `about` holds `repo`, `issue` (`Note.issue`, `EventTask.issue`), `pr` and `head` (`Note.head`, `Event.commit`). The kit maps them. A control seat is named by its name, a worker or topic by its parts. v3 adds `to_parts` and `seat_parts` from `seat-parts.v1` and the sending worker's `account` and `model` from `req.bridge.bind`.",
   "type": "object",
   "required": [
     "id",
@@ -76,19 +76,89 @@
       }
     },
     "to": {
-      "description": "A note: the seat it is for.",
+      "description": "A note for a control seat gives its name here. A note for a worker or a control seat's topic gives its parts in `to_parts`.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
     },
+    "to_parts": {
+      "description": "The worker or topic a note is for, in the two forms of `seat-parts.v1` used here. Kept inline so a reader of common/ alone can check them.",
+      "type": "object",
+      "required": [
+        "kind",
+        "repo",
+        "issue"
+      ],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 18446744073709551615
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "worker"
+            },
+            "role": {
+              "type": "string",
+              "pattern": "^(impl|review|debug|test|pin|review-[a-z][a-z0-9-]{0,30})$"
+            },
+            "name": {
+              "enum": []
+            }
+          },
+          "required": [
+            "role"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "topic"
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+            },
+            "role": {
+              "enum": []
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      ]
+    },
     "seat": {
-      "description": "A role's message: the seat it is from. The bridge stamps it.",
+      "description": "For a role's message from a control seat the bridge stamps its name here. For a worker or a control seat's topic it stamps the parts in `seat_parts`.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "seat_parts": {
+      "description": "The worker or topic a role's message is from. The bridge stamps it together with `role`.",
+      "$ref": "#/properties/to_parts"
     },
     "role": {
       "description": "A role's message: the role of that seat. The bridge stamps it.",
       "type": "string",
       "pattern": "^[a-z][a-z-]{0,31}$"
+    },
+    "account": {
+      "description": "The sending worker's account in `req.bridge.bind`. It comes with `model`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "model": {
+      "description": "The sending worker's model in `req.bridge.bind`. The pin updater's worker has neither account nor model.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._:/+-]{1,128}$"
     },
     "until": {
       "description": "A request: the time until which its sender waits for the reply. A unit that takes the request later, before its first write for it, refuses it as late.",
@@ -101,5 +171,79 @@
       "minLength": 1,
       "maxLength": 256
     }
-  }
+  },
+  "oneOf": [
+    {
+      "description": "Every envelope matches this branch. Each further match rules it out."
+    },
+    {
+      "required": [
+        "to",
+        "to_parts"
+      ]
+    },
+    {
+      "description": "Only notes can carry `to_parts`.",
+      "required": [
+        "to_parts"
+      ],
+      "properties": {
+        "kind": {
+          "pattern": "^(evt|req|reply)\\."
+        }
+      }
+    },
+    {
+      "required": [
+        "seat",
+        "seat_parts"
+      ]
+    },
+    {
+      "description": "A worker or topic stamp without the outer role.",
+      "required": [
+        "seat_parts"
+      ],
+      "properties": {
+        "role": {
+          "enum": []
+        }
+      }
+    },
+    {
+      "description": "The pin updater's worker cannot carry an account and model.",
+      "required": [
+        "seat_parts",
+        "account",
+        "model"
+      ],
+      "properties": {
+        "seat_parts": {
+          "required": [
+            "role"
+          ],
+          "properties": {
+            "role": {
+              "const": "pin"
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "Only half of a worker's binding.",
+      "oneOf": [
+        {
+          "required": [
+            "account"
+          ]
+        },
+        {
+          "required": [
+            "model"
+          ]
+        }
+      ]
+    }
+  ]
 }

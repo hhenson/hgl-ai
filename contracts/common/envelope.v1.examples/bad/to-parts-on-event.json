@@ -1,0 +1,13 @@
+{
+  "id": "01JFKC00000000000000000015",
+  "kind": "evt.roles.ready",
+  "v": 1,
+  "time": "20261218T163356Z",
+  "sender": "coordinator",
+  "to_parts": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "demo",
+    "issue": 7
+  }
+}
