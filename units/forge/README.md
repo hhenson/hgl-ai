@@ -1,6 +1,6 @@
 # Forge adaptor
 
-Webhook and Ready slices of #2392. Copied from v2 at
+Webhook, Ready and review thread slices of #2392. Copied from v2 at
 `96f595fd1f04a002f9e6fa3b825232375ef8ba10`:
 
 - `crates/forge/src/forge/forgejo/adaptor`, `merge_event`, their tests
@@ -9,6 +9,9 @@ Webhook and Ready slices of #2392. Copied from v2 at
   `forgejo/reads.rs` branch lookup and `forgejo/write.rs` PR creation,
   with cases from `crates/gh/src/forge/tests/forgejo.rs`,
   `forgejo/two_b.rs` and `crates/forge/src/forge/write/conformance.rs`
+- `forgejo.rs` code comments, line conversations and review threads,
+  `crates/gh/src/gate.rs` unresolved counts and their cases from
+  `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -50,8 +53,8 @@ changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
 refused before creation. The v2 branch cases use all states here because
 even a closed PR spends the branch. The comparison cases cover range
-parents and recursive trees. Merge commit verification, status, review
-threads and root-only reads are outside this slice.
+parents and recursive trees. Merge commit verification, statuses
+and root-only reads are outside this slice.
 
 Only the holder of the `doc.forge.binding.*` claim can POST. After taking
 the claim by revision, it checks the issue, base and branch again. A
@@ -134,8 +137,29 @@ encoded limits and `cut` records the original byte length. For bodies of
 data gets HTTP 413.
 Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 
-Thread counts remain unknown until the thread reader lands. Other outbound
-records, reviews, status and closure remain on #2392.
+## Blocking review threads
+
+Subscribe to `pull_request_review`, `pull_request_comment`,
+`pull_request` and `pull_request_sync`. The adaptor reads all reviews
+and each nonempty review's inline comments. Replies share a path and
+signed line across reviews. The lowest comment ID opens the conversation.
+A matching login alone cannot exempt a human finding. With provider proof
+of bot identity, the configured bot's first-line P0 and P1 badges block
+at the original commit, falling back to the comment commit. Disabling
+the bot exempts only proven bots. Other conversations block at every head.
+
+Every `evt.forge.review` states `blocking` for its exact head. Incomplete
+reads, including missing pages and inconsistent comment counts, yield
+`null`. A review carries its own count. Thread changes, new heads, Ready,
+startup and explicit PR reads refresh the current count with
+`review-threads`. Replaying a review can refresh a changed count without
+repeating the verdict. Use `read` to refresh an unknown count.
+
+Forgejo's resolver and v2 dispositions cannot close a v3 conversation.
+All threads remain open pending v3 resolution records (#2752).
+Discussion URLs and replies are outside the count contract. Operator
+actions, outbound recording, review submission, statuses and closure
+remain on #2392.
 
 `cargo test --locked` runs the unit and contract tests. With
 `--features integration` the integration binary also tests the HTTP transport

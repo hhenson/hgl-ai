@@ -598,6 +598,7 @@ async fn review_by_id_reads_the_exact_record_or_refuses_a_replacement() {
         event.forge,
         ForgeFact::Review {
             review: 42,
+            blocking: None,
             verdict: ReviewVerdict::Approved
         }
     );
@@ -650,6 +651,7 @@ async fn review_without_id_reconciles_visible_records_after_deletion_and_replace
     for (event, (review, commit)) in events.iter().zip([(43, LATER), (44, HEAD)]) {
         let fact = ForgeFact::Review {
             review,
+            blocking: None,
             verdict: ReviewVerdict::Approved,
         };
         let expected = fact
@@ -693,6 +695,7 @@ async fn review_verdicts_and_bot_exclusion() {
             event.forge,
             ForgeFact::Review {
                 review: 42,
+                blocking: None,
                 verdict
             }
         );

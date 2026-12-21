@@ -31,6 +31,7 @@ mod record;
 mod normalize;
 mod review;
 mod sync;
+mod threads;
 use normalize::Delivery;
 
 pub const ROLE: &str = "forge";
@@ -355,12 +356,16 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
             return Ok(());
         }
     }
-    let (delivery, payload, mut events) = delivery.current(ingress, repo, number, payload).await?;
-    events.extend(
-        ingress
-            .observations(repo, delivery, &payload, Some(&ingress.subscriptions))
-            .await?,
-    );
+    let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
+    let events = ingress
+        .observations(
+            repo,
+            delivery,
+            &payload,
+            Some(&ingress.subscriptions),
+            pushes,
+        )
+        .await?;
     record::publish(ingress.hub.as_ref(), repo, events, &payload, None).await
 }
 

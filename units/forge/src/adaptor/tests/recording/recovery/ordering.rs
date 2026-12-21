@@ -506,6 +506,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
         let script = Scripted::new(API)
             .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
             .ok(PR, &local(HEAD).to_string())
+            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(HEAD).to_string())
@@ -535,7 +536,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
             .stored()
             .into_iter()
             .map(|s| s.decode().unwrap())
-            .filter(|m| m.body["kind"] != "pull-request-labelled")
+            .filter(|m| m.env.kind == "evt.forge.pr" && m.body["kind"] != "pull-request-labelled")
             .collect::<Vec<_>>();
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].body["push"], 17);
@@ -547,6 +548,17 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
             .map(|m| m.env.about.as_ref().unwrap().head.as_deref().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(heads, [HEAD, B, HEAD]);
+        let thread_heads = bus
+            .stored()
+            .into_iter()
+            .filter(|s| s.subject == "evt.forge.review")
+            .map(|s| {
+                let msg = s.decode().unwrap();
+                assert_eq!(msg.body["blocking"], 0);
+                msg.env.about.unwrap().head.unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(thread_heads, [HEAD, B, HEAD]);
     }
 }
 

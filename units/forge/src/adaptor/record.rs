@@ -178,8 +178,6 @@ async fn draft(
             matches!(event.forge, CommentEdited { .. }),
         ),
         Review { .. } => {
-            // Never infer a clean head from a review alone.
-            body["blocking"] = Value::Null;
             if let Some(row) = event.review {
                 details(&mut body, &row, false);
                 if row["body"].is_null() {
@@ -211,6 +209,7 @@ async fn draft(
     // A replay matches the last observation of a mutable field. A later
     // return to that value, even within the same second, is a new fact.
     let field = match event.forge {
+        Review { .. } | ReviewThreads { .. } => Some("threads".to_owned()),
         IssueLabelled { .. } | PullRequestLabelled { .. } => Some("labels".to_owned()),
         // A proved push on a now-closed PR is historical. Give it its
         // timeline receipt without replacing the close or merge cursor.
@@ -238,6 +237,8 @@ async fn draft(
         key: state_key(&about, &field),
         close_id: event.close_id,
         value: match event.forge {
+            // A review already states the count at its own head.
+            Review { blocking, .. } | ReviewThreads { blocking } => digest(&(blocking, &about)),
             // Ordinary closes have a timeline ID even when timestamps
             // coincide. A merge outside main can close the PR only once.
             PullRequestClosed { .. } if event.close_id.is_some() => {
@@ -457,10 +458,10 @@ impl Record {
         explicit: bool,
         staged: &mut BTreeMap<String, Value>,
     ) -> Outcome<bool> {
-        // Push IDs are immutable timeline identities. On open PRs they
-        // advance the cursor before the live snapshot in the same batch.
-        let push = self.is_push();
-        if (push || self.state.is_none())
+        // Both immutable records also advance a mutable cursor. A replay
+        // must leave that cursor alone and let the current snapshot follow.
+        let immutable = self.is_push() || self.body["kind"] == "review";
+        if (immutable || self.state.is_none())
             && hub
                 .doc_get(&self.receipt())
                 .await
@@ -470,7 +471,7 @@ impl Record {
             return Ok(false);
         }
         if let Some(state) = &self.state {
-            if !push {
+            if !immutable {
                 let last = match staged.get(&state.key) {
                     Some(value) => Some(value.clone()),
                     None => hub
@@ -725,9 +726,28 @@ pub(super) async fn publish(
             event.forge,
             ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }
         );
+        let blocking = event.push_blocking;
         let mut record = draft(hub, repo, event, payload, read).await?;
         if record.prepare(hub, read.is_some(), &mut staged).await? {
-            batch.push(record);
+            // A delayed sync can introduce a different head immediately
+            // before the live snapshot. Only publish its count for a new
+            // push. Replaying the delivery must not rewind either cursor.
+            let intermediate = record.is_push()
+                && payload["pull_request"]["state"] == "open"
+                && crate::sha_at(&payload["pull_request"], "/head/sha")
+                    != record.about.head.as_deref();
+            if intermediate {
+                let fact = ForgeFact::ReviewThreads { blocking }
+                    .into_event(&repo.repo, Some(number), record.about.head.as_deref())
+                    .map_err(|_| BAD)?;
+                batch.push(record);
+                let mut threads = draft(hub, repo, fact, payload, read).await?;
+                if threads.prepare(hub, false, &mut staged).await? {
+                    batch.push(threads);
+                }
+            } else {
+                batch.push(record);
+            }
         } else if terminal {
             terminal_seen = true;
         }

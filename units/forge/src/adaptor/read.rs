@@ -255,7 +255,9 @@ impl Ingress {
         }
         let mut payload = json!({"action":action,"number":number,"repository":{"full_name":repo.full(&repo.repo)}});
         payload[if pull { "pull_request" } else { "issue" }] = item;
-        let facts = self.observations(repo, kind, &payload, None).await?;
+        let facts = self
+            .observations(repo, kind, &payload, None, vec![])
+            .await?;
         Ok((facts, payload))
     }
 
@@ -268,21 +270,25 @@ impl Ingress {
         kind: Delivery,
         payload: &Value,
         subscriptions: Option<&[String]>,
+        mut facts: Vec<Event>,
     ) -> std::result::Result<Vec<Event>, StatusCode> {
         let normalize = |delivery: Delivery| {
             delivery.normalize(repo, &self.main_branch, &self.review_bot, payload)
         };
-        let mut facts = normalize(kind).await?;
-        let label = match kind {
-            Delivery::Issue => Delivery::IssueLabel,
-            Delivery::PullRequest => Delivery::PullLabel,
-            _ => return Ok(facts),
-        };
+        facts.extend(normalize(kind).await?);
         if matches!(payload["action"].as_str(), Some("opened" | "reopened"))
-            && subscriptions.is_none_or(|subs| label.in_scope(None, subs))
+            && matches!(kind, Delivery::Issue | Delivery::PullRequest)
         {
-            facts.extend(normalize(label).await?);
+            let label = if matches!(kind, Delivery::Issue) {
+                Delivery::IssueLabel
+            } else {
+                Delivery::PullLabel
+            };
+            if subscriptions.is_none_or(|subs| label.in_scope(None, subs)) {
+                facts.extend(normalize(label).await?);
+            }
         }
+        super::threads::observe(repo, kind, payload, &self.review_bot, &mut facts).await?;
         Ok(facts)
     }
 }

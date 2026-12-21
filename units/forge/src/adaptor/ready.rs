@@ -486,7 +486,7 @@ async fn apply(
     }
     let payload = json!({"action":"opened","pull_request":pull});
     let mut events = ingress
-        .observations(repo, Delivery::PullRequest, &payload, None)
+        .observations(repo, Delivery::PullRequest, &payload, None, vec![])
         .await
         .map_err(|_| retry())?;
     events.first_mut().ok_or_else(retry)?.binding = Some(Binding { issue, files });

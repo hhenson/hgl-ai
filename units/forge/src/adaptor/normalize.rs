@@ -18,6 +18,7 @@ pub(super) enum Delivery {
     PullLabel,
     Comment { pull: bool },
     Review(ReviewVerdict),
+    Threads,
     Push,
     PullRequest,
     Sync,
@@ -49,6 +50,7 @@ impl Delivery {
                 | "pull_request_approved"
                 | "pull_request_rejected"
                 | "pull_request_comment"
+                | "pull_request_review_comment"
                 | "push"
                 | "pull_request"
         )
@@ -67,6 +69,10 @@ impl Delivery {
             ("pull_request_approved", "reviewed") => Self::Review(ReviewVerdict::Approved),
             ("pull_request_rejected", "reviewed") => Self::Review(ReviewVerdict::ChangesRequested),
             ("pull_request_comment", "reviewed") => Self::Review(ReviewVerdict::Commented),
+            (
+                "pull_request_comment" | "pull_request_review_comment",
+                "created" | "edited" | "deleted",
+            ) => Self::Threads,
             ("push", _) => Self::Push,
             ("pull_request", "label_updated" | "label_cleared") => Self::PullLabel,
             ("pull_request", "opened" | "reopened" | "edited" | "closed") => Self::PullRequest,
@@ -78,6 +84,7 @@ impl Delivery {
     pub(super) fn number(self, payload: &Value) -> Result<u64, StatusCode> {
         let item = match self {
             Self::Issue | Self::IssueLabel | Self::Comment { .. } => &payload["issue"],
+            Self::Threads if !payload["pull_request"].is_object() => &payload["issue"],
             _ => &payload["pull_request"],
         };
         number(item, payload)
@@ -93,6 +100,7 @@ impl Delivery {
             Self::Review(ReviewVerdict::Approved) => "pull_request_review_approved",
             Self::Review(ReviewVerdict::ChangesRequested) => "pull_request_review_rejected",
             Self::Review(ReviewVerdict::Commented) => "pull_request_review_comment",
+            Self::Threads => "pull_request_review_comment",
             Self::Push => "push",
             Self::PullRequest => "pull_request",
             Self::Sync => "pull_request_sync",
@@ -103,7 +111,9 @@ impl Delivery {
         let expected = self.event_type();
         event_type.is_none_or(|actual| actual == expected)
             && subscriptions.iter().any(|sub| {
-                sub == expected || (matches!(self, Self::Review(_)) && sub == "pull_request_review")
+                sub == expected
+                    || (matches!(self, Self::Review(_) | Self::Threads)
+                        && sub == "pull_request_review")
             })
     }
 
@@ -158,13 +168,18 @@ impl Delivery {
                         repo,
                         Some(number),
                         Some(&commit),
-                        ForgeFact::Review { review, verdict },
+                        ForgeFact::Review {
+                            review,
+                            verdict,
+                            blocking: None,
+                        },
                     )?;
                     observed.review = Some(row);
                     Ok(observed)
                 })
                 .collect();
             }
+            Self::Threads => return Ok(Vec::new()),
             Self::Push => {
                 let after = string(&payload["after"])?;
                 if after == "0000000000000000000000000000000000000000" {
