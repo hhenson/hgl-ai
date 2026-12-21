@@ -103,6 +103,9 @@ an opening for a new PR or a supplement at the same head. A head move
 requires a synchronized event with the latest verified timeline push ID.
 Ready and signed webhooks share the push receipt. A return to an older
 head needs a new push ID. If the timeline lags the live PR, Ready retries.
+When a live read moves a bound PR, the adaptor saves the verified push
+position or records the head change until the timeline shows it. Ready
+checks those changes in order before binding the next push.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 
@@ -115,10 +118,10 @@ on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
 Comment edits supersede creation and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
-the signed revision followed by the current PR if it differs. If a close
-or merge is already on the stream, a late push goes only in its durable
-`doc.forge.seen.*` receipt, with the timeline ID and original head.
-Publishing a v1 sync there would move the head after closure. For an
+the signed revision followed by the current PR if it differs. If a later
+push, close or merge is already on the stream, a late push goes only in
+its durable `doc.forge.seen.*` receipt, with the timeline ID and original
+head. Publishing a v1 sync there would restore an obsolete head. For an
 unmerged PR, the close timeline ID distinguishes closures that share a
 `closed_at` timestamp. The adaptor reads `refs/pull/N/head` on first
 observation of a closed PR and reuses the recorded head for that closure.

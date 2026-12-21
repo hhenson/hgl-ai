@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use crate::fact::exact_commit;
 use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::super::{ForgejoForge, MAX_JSON, MAX_LIST};
@@ -95,7 +95,23 @@ pub(super) async fn observe(
     payload: &Value,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let sender = actor(&payload["sender"]).ok_or(BAD)?;
-    pushes(repo, pr, &payload["pull_request"], Some(sender)).await
+    pushes(
+        repo,
+        pr,
+        &payload["pull_request"],
+        Some(sender),
+        &Progress::default(),
+    )
+    .await
+}
+
+// A snapshot can expose a head before the push webhook or even its
+// timeline row. Require each such move in order before accepting the
+// next Ready transition. The initial opening does not require a row.
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Progress {
+    pub through: u64,
+    pub moves: Vec<String>,
 }
 
 // Ready has a verified live PR, not a signed push sender. Require the
@@ -104,8 +120,12 @@ pub(super) async fn current_push(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
+    progress: &Progress,
 ) -> Result<u64, StatusCode> {
-    let (push, _) = pushes(repo, pr, pull, None).await?.pop().ok_or(UPSTREAM)?;
+    let (push, _) = pushes(repo, pr, pull, None, progress)
+        .await?
+        .pop()
+        .ok_or(UPSTREAM)?;
     Ok(push)
 }
 
@@ -114,6 +134,7 @@ async fn pushes(
     pr: u64,
     pull: &Value,
     sender: Option<i64>,
+    progress: &Progress,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
@@ -128,6 +149,7 @@ async fn pushes(
     let mut latest = None;
     let mut latest_exact = None;
     let mut latest_omitted = None;
+    let mut pending = progress.moves.as_slice();
     for row in timeline.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {
             continue;
@@ -156,6 +178,12 @@ async fn pushes(
         if push.is_force_push && push.commit_ids.len() != 2 {
             return Err(UPSTREAM);
         }
+        if row_id > progress.through
+            && let Some((next, rest)) = pending.split_first()
+            && push.commit_ids.last() == Some(next)
+        {
+            pending = rest;
+        }
         latest = Some((
             row_id,
             push.commit_ids.last().is_some_and(|commit| commit == head),
@@ -182,6 +210,9 @@ async fn pushes(
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
     };
+    if last <= progress.through || !pending.is_empty() {
+        return Err(UPSTREAM);
+    }
     // Ready already verified the order across all authors and the
     // exact target of the last row. Only a signed delivery is ambiguous.
     if sender.is_some() && latest_omitted >= latest_exact {

@@ -155,3 +155,107 @@ async fn expired_legacy_opening_distinguishes_a_supplement_from_a_move() {
         assert_eq!(events[1].body["whole"], true);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn unseen_older_push_cannot_follow_a_newer_published_push() {
+    const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    for repeated in [false, true] {
+        let (bus, state, ingress) = opened().await;
+        let next = at(&ingress, &state, NEXT);
+        let delayed = sync_hook(&state);
+        let mut rows = vec![push(81, HEAD), push(82, NEXT)];
+        if repeated {
+            // The signed revision for 84 also matches the unseen row 82.
+            rows.extend([push(83, HEAD), push(84, NEXT)]);
+            state.lock().unwrap().timeline = json!(rows);
+            assert_eq!(apply(&ingress, &next).await, Handled::Done);
+        }
+        let (id, head) = if repeated { (85, HEAD) } else { (83, THIRD) };
+        let mut later = push(id, head);
+        later["user"]["id"] = json!(9);
+        rows.push(later);
+        state.lock().unwrap().timeline = json!(rows);
+        let moved = at(&ingress, &state, head);
+        // Lose the order write after the event and its receipt. The
+        // pending batch must finish that write before the next handler.
+        let key = format!(
+            "doc.forge.last.{}",
+            crate::fact::digest(&("demo", None::<u64>, 40, "push"))
+        );
+        bus.cut(&key, 0);
+        assert!(matches!(apply(&ingress, &moved).await, Handled::Stuck(_)));
+        let ingress = start(&bus, &state);
+        assert_eq!(apply(&ingress, &moved).await, Handled::Done);
+        assert_eq!(snapshots(&bus).last().unwrap().body["push"], id);
+        // A same-head supplement must not erase provider order.
+        assert_eq!(
+            apply(&ingress, &at(&ingress, &state, head)).await,
+            Handled::Done
+        );
+        let before = bus.stored().len();
+        let restarted = start(&bus, &state);
+        delivery(&restarted, delayed).await.unwrap();
+        assert_eq!(bus.stored().len(), before, "repeated={repeated}");
+        assert!(
+            bus.writes()
+                .iter()
+                .any(|w| w.value["historical_push"] == 82)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_reads_without_push_receipts_still_require_a_new_return() {
+    for earlier_visit in [false, true] {
+        live_return(earlier_visit).await;
+    }
+}
+
+async fn live_return(earlier_visit: bool) {
+    let (bus, state, ingress) = opened().await;
+    let mut rows = vec![push(81, HEAD), push(82, NEXT)];
+    if earlier_visit {
+        // Even a complete older B/A pair cannot stand in for the pair
+        // we are about to observe at the tip.
+        rows.extend([push(83, HEAD), push(84, NEXT)]);
+    }
+    state.lock().unwrap().timeline = json!(rows);
+    for head in [NEXT, HEAD] {
+        at(&ingress, &state, head);
+        ingress.reconcile().await.unwrap();
+    }
+    let before = bus.stored().len();
+    let restarted = start(&bus, &state);
+    let again = at(&restarted, &state, NEXT);
+    assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    let id = if earlier_visit { 86 } else { 84 };
+    rows.extend([push(id - 1, HEAD), push(id, NEXT)]);
+    state.lock().unwrap().timeline = json!(rows);
+    assert_eq!(apply(&restarted, &again).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].body["push"], id);
+    assert_eq!(events[3].body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lagging_timeline_must_account_for_intervening_live_moves_in_order() {
+    let (bus, state, ingress) = opened().await;
+    state.lock().unwrap().timeline = json!([]);
+    for head in [NEXT, HEAD] {
+        at(&ingress, &state, head);
+        ingress.reconcile().await.unwrap();
+    }
+    let again = at(&ingress, &state, NEXT);
+    state.lock().unwrap().timeline = json!([push(81, HEAD), push(82, NEXT)]);
+    assert!(matches!(apply(&ingress, &again).await, Handled::Stuck(_)));
+    state.lock().unwrap().timeline = json!([
+        push(81, HEAD),
+        push(82, NEXT),
+        push(83, HEAD),
+        push(84, NEXT)
+    ]);
+    assert_eq!(apply(&ingress, &again).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 84);
+}

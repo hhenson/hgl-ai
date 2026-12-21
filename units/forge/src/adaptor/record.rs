@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod order;
+pub(super) use order::ready_progress;
+
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
@@ -83,6 +86,8 @@ struct Record {
     state: Option<State>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     historical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_push: Option<u64>,
     kind: String,
     id: String,
     about: About,
@@ -266,6 +271,7 @@ async fn draft(
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
         historical: false,
+        observed_push: None,
         body,
         about,
         id: format!("forge-{id}"),
@@ -278,57 +284,6 @@ fn state_key(about: &About, field: &str) -> String {
         "doc.forge.last.{}",
         digest(&(&about.repo, about.issue, about.pr, field))
     )
-}
-
-// Read under the PR lock after draining pending publication. A saved
-// creation intent alone does not prove an opening reached the stream.
-pub(super) async fn requires_push(
-    hub: &dyn Hub,
-    repo: &str,
-    pr: u64,
-    pull: &Value,
-) -> Outcome<bool> {
-    let head = crate::sha_at(pull, "/head/sha").ok_or(BAD)?;
-    let about = About {
-        repo: Some(repo.into()),
-        pr: Some(pr),
-        head: Some(head.into()),
-        ..Default::default()
-    };
-    let Some(last) = hub
-        .doc_get(&state_key(&about, "open"))
-        .await
-        .map_err(lookup_error)?
-    else {
-        return Ok(false);
-    };
-    let cursor = last.value;
-    if cursor.get("closed_head").is_some() {
-        return Ok(false);
-    }
-    if let Some(previous) = crate::sha_at(&cursor, "/open_head") {
-        return Ok(previous != head);
-    }
-    // An unchanged startup scan can leave a legacy cursor in place
-    // beyond stream retention. Its digest still proves an exact match.
-    if cursor["value"] == open_value(&about, pull) {
-        return Ok(false);
-    }
-    let id = cursor["id"].as_str().ok_or(BAD)?;
-    let Some(event) = hub.fetch(id).await.map_err(lookup_error)? else {
-        // A different snapshot alone cannot prove a move. Require a
-        // verified, unused timeline push before publishing the binding.
-        return Ok(true);
-    };
-    let previous = event.env.about.ok_or(BAD)?;
-    if event.env.sender != "forge"
-        || event.env.kind != "evt.forge.pr"
-        || previous.repo != about.repo
-        || previous.pr != about.pr
-    {
-        return Err(BAD);
-    }
-    Ok(previous.head.as_deref().ok_or(BAD)? != head)
 }
 
 // Provider comment IDs are permanent. The delete receipt is a tombstone,
@@ -405,6 +360,7 @@ pub(super) fn check_binding(
     Record {
         state: None,
         historical: false,
+        observed_push: None,
         kind: "evt.forge.pr".into(),
         id: format!("forge-{}", digest(&head)),
         about: About {
@@ -507,6 +463,8 @@ impl Record {
     async fn prepare(
         &mut self,
         hub: &dyn Hub,
+        repo: &ForgejoForge,
+        pull: &Value,
         explicit: bool,
         staged: &mut BTreeMap<String, Value>,
     ) -> Outcome<bool> {
@@ -526,6 +484,9 @@ impl Record {
                 return Err(UNAVAILABLE);
             }
             return Ok(false);
+        }
+        if self.is_push() {
+            self.stage_push(hub, staged).await?;
         }
         if let Some(state) = &self.state {
             if !immutable {
@@ -551,6 +512,20 @@ impl Record {
                                 .map_err(|_| UNAVAILABLE)?;
                         }
                         return Ok(false);
+                    }
+                    // A live read may be the only observation of this
+                    // visit. Pin its timeline position in the committed
+                    // batch so recovery never consults a later timeline.
+                    if self.body["kind"] == "pull-request-opened"
+                        && revision.is_some()
+                        && last.get("progress").is_some()
+                        && last["open_head"] != pull["head"]["sha"]
+                    {
+                        let prior = order::progress(&last)?;
+                        self.observed_push =
+                            sync::current_push(repo, self.about.pr.ok_or(BAD)?, pull, &prior)
+                                .await
+                                .ok();
                     }
                     self.id = format!("forge-{}", digest(&(&self.id, &state.value, &last["id"])));
                 } else {
@@ -599,9 +574,15 @@ impl Record {
                 .await
                 .map_err(|_| UNAVAILABLE)?;
         }
+        self.finish_order(hub).await?;
         if let Some(state) = &self.state {
-            let value = self.cursor(state);
-            match hub.doc_get(&state.key).await.map_err(lookup_error)? {
+            let mut value = self.cursor(state);
+            let last = hub.doc_get(&state.key).await.map_err(lookup_error)?;
+            if self.is_push() || self.body["kind"] == "pull-request-opened" {
+                let previous = last.as_ref().map(|d| &d.value).unwrap_or(&Value::Null);
+                self.advance_progress(previous, &mut value)?;
+            }
+            match last {
                 Some(doc) if doc.value == value => return Ok(()),
                 Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
                 None => hub.doc_create(&state.key, value).await,
@@ -795,7 +776,16 @@ pub(super) async fn publish(
         );
         let blocking = event.push_blocking;
         let mut record = draft(hub, repo, event, payload, read).await?;
-        if !record.prepare(hub, read.is_some(), &mut staged).await? {
+        if !record
+            .prepare(
+                hub,
+                repo,
+                &payload["pull_request"],
+                read.is_some(),
+                &mut staged,
+            )
+            .await?
+        {
             if terminal {
                 // Only delayed pushes and their counts precede a closure.
                 // If it was already visible, keep just the push receipts.
@@ -806,14 +796,16 @@ pub(super) async fn publish(
             }
             continue;
         }
-        if record.is_push() {
+        if record.is_push() && !record.historical {
             // Every new timeline push exposes a head, even immediately
             // before a close. Stage its count first, never on replay.
             let fact = ForgeFact::ReviewThreads { blocking }
                 .into_event(&repo.repo, Some(number), record.about.head.as_deref())
                 .map_err(|_| BAD)?;
             let mut threads = draft(hub, repo, fact, payload, read).await?;
-            threads.prepare(hub, true, &mut staged).await?;
+            threads
+                .prepare(hub, repo, &payload["pull_request"], true, &mut staged)
+                .await?;
             batch.push(threads);
         }
         batch.push(record);

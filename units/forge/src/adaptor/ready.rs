@@ -484,11 +484,11 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    let fact = if record::requires_push(hub, name, number, &pull)
+    let fact = if let Some(progress) = record::ready_progress(hub, name, number, &pull)
         .await
         .map_err(|_| retry())?
     {
-        let push = sync::current_push(repo, number, &pull)
+        let push = sync::current_push(repo, number, &pull, &progress)
             .await
             .map_err(|_| retry())?;
         ForgeFact::PullRequestSynchronized { push }
