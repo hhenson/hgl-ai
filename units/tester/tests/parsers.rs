@@ -762,6 +762,88 @@ fn processing_instructions_cannot_supply_xml_cases() {
 }
 
 #[test]
+fn inline_suites_must_be_document_roots() {
+    let suite = "<testsuite><testcase name='x'/></testsuite>";
+    let broken = "<testcase name='real'><failure/></testcase>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let read = |log: &str| parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+        for nested in [
+            format!("<diagnostic>{suite}</diagnostic>"),
+            format!(
+                "<d:message attr='>'>\n<example><testsuites>{suite}</testsuites></example>\n</d:message>"
+            ),
+            format!("<outer><inner/>\n<!-- </outer> --><?hint </outer>?>{suite}</outer>"),
+            format!("<outer><![CDATA[</outer>]]>{suite}</outer>"),
+        ] {
+            let p = read(&nested);
+            assert!(p.incomplete_xml && p.tests.is_empty(), "{nested}");
+            let log = format!("{nested}<testsuite>{broken}</testsuite>");
+            let recovered = read(&log);
+            assert!(recovered.incomplete_xml);
+            assert_eq!(recovered.tests.len(), 1);
+            let t = &recovered.tests[0];
+            assert_eq!(t.outcome, Outcome::Fail);
+            assert_eq!(at(log.as_bytes(), t.start, t.end), broken);
+        }
+        let p = read(&format!("<message key='>'><detail/></message>{suite}"));
+        assert!(!p.incomplete_xml);
+        assert_eq!(p.tests.len(), 1);
+        for wrapper in [
+            format!("<diagnostic>{suite}"),
+            format!("<diagnostic>{suite}</other>"),
+            format!("<diagnostic><testsuite>{broken}</testsuite></diagnostic>"),
+            format!(
+                "<testsuite><system-out><testsuite>{broken}</testsuite></system-out></testsuite>"
+            ),
+        ] {
+            let p = read(&wrapper);
+            assert!(p.incomplete_xml && p.tests.is_empty(), "{wrapper}");
+        }
+    }
+}
+
+#[test]
+fn prior_errors_do_not_change_standalone_metadata_boundaries() {
+    let fake = "<testsuite><testcase name='example'><failure/></testcase></testsuite>";
+    let ok = "<testsuite><testcase name='ok'/></testsuite>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for (start, end) in [("<!--", "-->"), ("<?hint", "?>"), ("<![CDATA[", "]]>")] {
+            for prefix in [
+                "diagnostic: expected \"",
+                "log: <?fragment",
+                "log: <!--",
+                "log: <![CDATA[",
+            ] {
+                let log = format!("{prefix}\n{start}\n{fake}\n{end}\n{ok}");
+                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+                assert!(p.incomplete_xml, "{log}");
+                assert!(p.tests.is_empty(), "{log} {:?}", p.tests);
+            }
+        }
+    }
+}
+
+#[test]
+fn terminated_diagnostic_metadata_keeps_following_failure_on_same_line() {
+    let broken = "<testcase name='broken'><failure/></testcase>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for span in [
+            "<?example <literal>?>",
+            "<![CDATA[<literal>]]>",
+            "<? <literal>?>",
+        ] {
+            let log = format!("diagnostic: {span} <testsuite>{broken}</testsuite>");
+            let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+            assert!(p.incomplete_xml, "{log}");
+            assert_eq!(p.tests.len(), 1, "{log}");
+            let t = &p.tests[0];
+            assert_eq!(t.outcome, Outcome::Fail);
+            assert_eq!(at(log.as_bytes(), t.start, t.end), broken);
+        }
+    }
+}
+
+#[test]
 fn ambiguous_log_metadata_cannot_hide_a_failure() {
     let ok = "<testsuite><testcase name='ok'/></testsuite>";
     let failure = "<testcase name='broken'><failure/></testcase>";

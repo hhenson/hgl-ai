@@ -65,6 +65,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
         } else {
             0
         },
+        ends: Ends::default(),
     };
     if source.is_none() && !r.seek_report(&mut p.incomplete_xml) {
         return p;
@@ -96,10 +97,16 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
         // cannot hide a failure from a completed case.
         match &tok {
             Tok::Open { name, empty, .. } => {
-                // Cases under arbitrary diagnostic elements cannot provide
-                // retry evidence. Every enclosing element must be a suite.
-                if name == "testcase" && elements.len() != parents.len() {
+                // Only suites can enclose a suite or case. Keep diagnostic
+                // examples out of both the failure list and retry evidence.
+                if matches!(name.as_str(), "testsuite" | "testsuites" | "testcase")
+                    && elements.len() != parents.len()
+                {
                     p.incomplete_xml = true;
+                    if !empty && !r.skip_element(name.clone(), &mut p.incomplete_xml) {
+                        break;
+                    }
+                    continue;
                 }
                 suite |= matches!(name.as_str(), "testsuite" | "testsuites");
                 if !empty {
@@ -304,12 +311,23 @@ enum Tok {
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
+    ends: Ends,
+}
+
+/// Cache the next terminator (or EOF) for each kind. Recovery from
+/// repeated broken openers must not keep searching the same suffix.
+#[derive(Default)]
+struct Ends {
+    comment: usize,
+    instruction: usize,
+    cdata: usize,
 }
 
 enum Metadata<'a> {
     Declaration,
     Opaque,
     Cdata(&'a [u8]),
+    Invalid,
     Unsupported,
 }
 
@@ -329,14 +347,15 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 b'<' if rest.starts_with(b"<!") || rest.starts_with(b"<?") => {
-                    // After a framing error, bound recovery to one line at
-                    // a time so repeated broken openers cannot rescan EOF.
-                    match self.metadata(mixed || *incomplete) {
+                    // Only the current prefix determines the token's extent.
+                    // Prior errors affect the verdict, never tokenization.
+                    match self.metadata(mixed) {
                         Some(Metadata::Declaration) => {
                             *incomplete |= declaration;
                             declaration = true;
                         }
                         Some(Metadata::Opaque | Metadata::Cdata(_)) => {}
+                        Some(Metadata::Invalid) => *incomplete = true,
                         Some(Metadata::Unsupported) => {
                             // No safe resynchronization point inside an
                             // unknown declaration or DTD internal subset.
@@ -356,12 +375,58 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 b'<' if suite_root(rest) => return true,
+                b'<' if element_start(rest) => {
+                    // Check the candidate's ancestors from the outermost
+                    // element, including across line and attribute boundaries.
+                    match self.next() {
+                        Some(Tok::Open { name, empty, .. }) => {
+                            *incomplete |= name == "testcase";
+                            if !empty && !self.skip_element(name, incomplete) {
+                                *incomplete = true;
+                                break;
+                            }
+                            mixed = false;
+                        }
+                        Some(_) => *incomplete = true,
+                        None => {
+                            *incomplete = true;
+                            self.pos += 1;
+                        }
+                    }
+                    continue;
+                }
                 _ => mixed |= !byte.is_ascii_whitespace(),
             }
             self.pos += 1;
         }
         *incomplete |= declaration;
         self.pos = self.b.len();
+        false
+    }
+
+    /// Consume a foreign subtree with the same tokenizer used for reports.
+    /// A nested suite makes the evidence ambiguous, even if its cases pass.
+    fn skip_element(&mut self, root: String, incomplete: &mut bool) -> bool {
+        let mut stack = vec![root];
+        while let Some(token) = self.next() {
+            match token {
+                Tok::Open { name, empty, .. } => {
+                    *incomplete |= matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
+                    if !empty {
+                        stack.push(name);
+                    }
+                }
+                Tok::Close { name, .. } => {
+                    if stack.pop().as_ref() != Some(&name) {
+                        return false;
+                    }
+                    if stack.is_empty() {
+                        return true;
+                    }
+                }
+                Tok::Text(_) => {}
+            }
+        }
         false
     }
 
@@ -380,47 +445,53 @@ impl<'a> Reader<'a> {
     /// prefix limits *every* opaque span to the rest of its line.
     fn metadata(&mut self, single_line: bool) -> Option<Metadata<'a>> {
         let rest = &self.b[self.pos..];
-        let (body, end): (_, &[u8]) = if let Some(body) = rest.strip_prefix(b"<!--") {
-            (body, b"-->")
+        let (body, end, cached): (_, &[u8], _) = if let Some(body) = rest.strip_prefix(b"<!--") {
+            (body, b"-->", &mut self.ends.comment)
         } else if let Some(body) = rest.strip_prefix(b"<?") {
-            (body, b"?>")
+            (body, b"?>", &mut self.ends.instruction)
         } else if let Some(body) = rest.strip_prefix(b"<![CDATA[") {
-            (body, b"]]>")
+            (body, b"]]>", &mut self.ends.cdata)
         } else {
             return Some(Metadata::Unsupported);
         };
-        let n = body
-            .windows(end.len())
-            .take_while(|w| !single_line || !matches!(w[0], b'\r' | b'\n'))
-            .position(|w| w == end)?;
-        let content = &body[..n];
+        let start = self.b.len() - body.len();
+        if *cached < start {
+            *cached = find(body, end).map_or(self.b.len(), |offset| start + offset);
+        }
+        let content = &self.b[start..*cached];
+        if *cached == self.b.len()
+            || single_line && content.iter().any(|b| matches!(b, b'\r' | b'\n'))
+        {
+            return None;
+        }
         // In ordinary log text a PI or CDATA delimiter can itself be
         // diagnostic text. Never let it mask markup as complete evidence,
         // even when another fragment supplies a terminator on this line.
-        if single_line && end != b"-->" && content.contains(&b'<') {
-            return None;
-        }
         let token = match end {
             b"-->" => {
                 // Tolerate flags like --gtest_output in plain text only.
                 if content.contains(&b'<') && find(content, b"--").is_some() {
-                    return None;
+                    // A nested opener can own the terminator. Recover
+                    // intervening report lines instead of skipping them.
+                    if content.iter().any(|b| matches!(b, b'\r' | b'\n')) {
+                        return None;
+                    }
+                    Metadata::Invalid
+                } else {
+                    Metadata::Opaque
                 }
-                Metadata::Opaque
             }
+            _ if single_line && content.contains(&b'<') => Metadata::Invalid,
             b"?>" => {
                 let target = content.split(u8::is_ascii_whitespace).next()?;
                 if target.is_empty()
                     || target
                         .iter()
                         .any(|b| matches!(b, b'<' | b'>' | b'?' | b'\'' | b'"'))
+                    || (target == b"xml" && content.iter().any(|b| matches!(b, b'<' | b'>')))
                 {
-                    return None;
-                }
-                if target == b"xml" {
-                    if content.iter().any(|b| matches!(b, b'<' | b'>')) {
-                        return None;
-                    }
+                    Metadata::Invalid
+                } else if target == b"xml" {
                     Metadata::Declaration
                 } else {
                     Metadata::Opaque
@@ -428,7 +499,7 @@ impl<'a> Reader<'a> {
             }
             _ => Metadata::Cdata(content),
         };
-        self.pos += rest.len() - body.len() + n + end.len();
+        self.pos = *cached + end.len();
         Some(token)
     }
 
@@ -457,7 +528,12 @@ impl<'a> Reader<'a> {
             }
             let rest = &self.b[self.pos..];
             if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
+                let start = self.pos;
                 match self.metadata(false)? {
+                    Metadata::Invalid => {
+                        self.pos = start;
+                        return None;
+                    }
                     Metadata::Unsupported => return None,
                     Metadata::Cdata(text) => {
                         return Some(Tok::Text(String::from_utf8_lossy(text).into_owned()));
@@ -523,6 +599,14 @@ impl<'a> Reader<'a> {
         }
         None
     }
+}
+
+/// A possible XML name or closing tag, excluding log text such as "elapsed < 1s".
+fn element_start(rest: &[u8]) -> bool {
+    matches!(
+        rest.get(1),
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':' | b'/' | 128..=255)
+    )
 }
 
 fn suite_root(rest: &[u8]) -> bool {

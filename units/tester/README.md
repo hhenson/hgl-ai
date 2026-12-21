@@ -50,13 +50,16 @@ passing retry with ambiguous evidence is inconclusive. Separate XML
 elements retain their own results and byte ranges.
 
 A saved XML report must have one suite root. Inline reports may appear
-between log messages. Standalone XML comments, processing instructions
-and CDATA can span lines. After ordinary log text, those spans and
+between log messages. A suite inside a diagnostic element makes the
+evidence incomplete and contributes no cases. Standalone XML comments,
+processing instructions and CDATA can span lines. After ordinary log text, those spans and
 diagnostic quotes must close on the same line. A processing instruction
 or CDATA span in such a message cannot safely hide markup. Ambiguous
-framing makes the evidence incomplete. The tester can still report failures found
-on later lines. It stops reading a source at a DTD or other unsupported
-declaration and never expands declared entities.
+framing makes the evidence incomplete. The tester resumes after a known
+terminator to report independent failures, even on the same line. Earlier
+errors leave later standalone spans opaque. The tester stops reading a
+source at a DTD or other unsupported declaration and never expands
+declared entities.
 
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use

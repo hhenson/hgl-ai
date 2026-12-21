@@ -755,6 +755,48 @@ echo '<testsuite><testcase name="saved"/></testsuite>' >report.xml
 
 #[cfg(all(test, feature = "integration"))]
 #[test]
+fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'"
+        ))
+        .unwrap();
+        for (output, expected) in [
+            (
+                r#"diagnostic: expected "
+<!--
+<testsuite><testcase name='example'><failure/></testcase></testsuite>
+-->
+<testsuite><testcase name='ok'/></testsuite>"#,
+                StepStatus::NotRun,
+            ),
+            (
+                "diagnostic: <?example <literal>?> <testsuite><testcase name='broken'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
+        ] {
+            let script = format!("#!/bin/sh\ncat <<'END'\n{output}\nEND\n");
+            let dir = tempfile::tempdir().unwrap();
+            let done = packed_completion(
+                dir.path().canonicalize().unwrap(),
+                &recipe,
+                &script,
+                1,
+                crate::exec::launch::PIPED_LOG_BYTES,
+            );
+            assert_eq!(done.summary.status, expected, "{parser} {output}");
+            assert!(!done.summary.flaky);
+            if expected == StepStatus::Fail {
+                assert_eq!(done.parsed.tests[0].name, "broken");
+            } else {
+                assert!(done.parsed.tests.is_empty());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
 fn leading_xml_example_does_not_invalidate_a_packed_pass() {
     let script = r#"#!/bin/sh
 echo '<!-- Example: <testsuite> -->'
@@ -924,6 +966,11 @@ fn retry_needs_fresh_xml_after_a_reported_failure() {
                 StepStatus::NotRun,
             ),
             ("echo '<testsuite/>' >fresh.xml", StepStatus::NotRun),
+            (
+                r#"echo "<diagnostic>$pass</diagnostic>""#,
+                StepStatus::NotRun,
+            ),
+            (r#"echo "<diagnostic/>$pass""#, StepStatus::Pass),
             (
                 r#"echo 'diagnostic: expected "'
                    echo "$pass"
