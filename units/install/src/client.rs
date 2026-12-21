@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    hub::{cred::Credential, is_host, new_id},
+    hub::{cred::Credential, is_head, is_host, new_id},
     testing::player::UnitToml,
 };
 #[cfg(all(test, feature = "integration"))]
@@ -31,7 +31,11 @@ pub struct Stage {
     machine: String,
     user: String,
     endpoint: String,
+    #[serde(default)]
     program: BTreeMap<String, Program>,
+    /// Landing commit, then `<unit>/unit.toml` or `release/release.toml`.
+    #[serde(default)]
+    manifests: BTreeMap<String, BTreeMap<String, Policy>>,
     landing: Option<Policy>,
     tree: Option<Tree>,
     #[serde(default)]
@@ -245,6 +249,28 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     Ok(())
 }
 
+fn platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos-arm64"
+    } else if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+fn unit_manifest(text: &str) -> Result<UnitToml> {
+    let value: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+    ensure!(
+        crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
+        "invalid unit contract"
+    );
+    value
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid manifest"))
+}
+
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
     if role == "deploy-agent" { role } else { unit }
 }
@@ -455,7 +481,10 @@ impl Host {
                         .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))),
             "invalid hub endpoint"
         );
-        ensure!(!s.program.is_empty(), "no reviewed programs");
+        ensure!(
+            !s.program.is_empty() || !s.manifests.is_empty(),
+            "no reviewed programs or manifests"
+        );
         let mut settings = if self.tables.contains_key("install") {
             let old = self.settings()?;
             ensure!(
@@ -512,17 +541,11 @@ impl Host {
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
+        // Agents check these when their launchers are added below.
+        bundle.manifests(self, &s.manifests)?;
         for (role, input) in &s.program {
             let manifest = fs::read_to_string(&input.manifest)?;
-            let value: toml::Table =
-                toml::from_str(&manifest).map_err(|_| anyhow::anyhow!("invalid manifest"))?;
-            ensure!(
-                crate::reader::accepts("file.unit.v1", &serde_json::to_value(&value)?),
-                "invalid unit contract"
-            );
-            let unit: UnitToml = value
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid manifest"))?;
+            let unit = unit_manifest(&manifest)?;
             let name = unit.name.as_str();
             ensure!(
                 is_host(name) && !name.starts_with(|c: char| c.is_ascii_digit()),
@@ -538,15 +561,8 @@ impl Host {
                     ),
                 "unknown unit"
             );
-            let platform = if cfg!(target_os = "macos") {
-                "macos-arm64"
-            } else if cfg!(target_arch = "aarch64") {
-                "linux-arm64"
-            } else {
-                "linux-x86_64"
-            };
             ensure!(
-                !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform),
+                !unit.job.is_empty() && unit.platforms.iter().any(|p| p == platform()),
                 "unsupported program"
             );
             let service = account.is_some_and(|u| u.identity.is_some());
@@ -695,7 +711,7 @@ impl Host {
         }
         bundle.install(self, &mut settings)?;
         self.save(&settings)?;
-        report!("staged reviewed programs, activation remains separate");
+        report!("staged reviewed inputs, activation remains separate");
         Ok(())
     }
 }

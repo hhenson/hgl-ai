@@ -328,6 +328,177 @@ fn pinned_no_arg_entrypoints_are_idempotent_and_do_not_enable_any_job() {
     assert!(!run(&f.home, &args, &stage).status.success());
 }
 
+struct Archive<'a>(&'a Fixture);
+impl Archive<'_> {
+    fn unit(name: &str) -> String {
+        format!(
+            "name='{name}'\njob='played'\nplatforms=['linux-x86_64','linux-arm64','macos-arm64']\n"
+        )
+    }
+    // One reviewed file of a version, as profile text.
+    fn entry(&self, name: &str, text: &str) -> String {
+        let sha = format!("{:x}", Sha256::digest(text));
+        let path = self.0.home.join(format!("reviewed-{sha}"));
+        write(&path, text);
+        format!("\"{name}\"={{path='{}',sha256='{sha}'}}\n", path.display())
+    }
+    fn profile(&self, version: &str, entries: &str) -> String {
+        format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n[manifests.\"{version}\"]\n{entries}",
+            self.0.user,
+            identity("uname", "-n")
+        )
+    }
+    fn stage(&self, profile: &str) -> Result<(), String> {
+        let out = run(&self.0.home, &["install", "stage"], profile);
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8(out.stderr).unwrap())
+        }
+    }
+}
+
+#[test]
+fn archived_manifests_are_reviewed_versioned_and_never_replaced() {
+    let f = Fixture::new();
+    let a = Archive(&f);
+    let root = f.base.join("manifests");
+    let version = "a".repeat(40);
+    let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+    let release = a.entry("release/unit.toml", &Archive::unit("release"));
+    for (version, entries, error) in [
+        ("main", tree.clone(), "invalid manifest version"),
+        ("../up", tree.clone(), "invalid manifest version"),
+        (&version[1..], tree.clone(), "invalid manifest version"),
+        (&version, String::new(), "invalid manifest version"),
+        (
+            &version,
+            tree.replace("tree/unit", "cap/unit"),
+            "does not match its unit",
+        ),
+        (
+            &version,
+            tree.replace("tree/unit", "../tree/unit"),
+            "does not match its unit",
+        ),
+        (
+            &version,
+            tree.replace("sha256='", "sha256='0"),
+            "digest mismatch",
+        ),
+        (
+            &version,
+            a.entry("tree/unit.toml", "name='tree'\n"),
+            "invalid unit contract",
+        ),
+        (&version, release.clone(), "manifest and list together"),
+        (
+            &version,
+            release.clone() + &a.entry("release/release.toml", "release=1\n"),
+            "invalid release list",
+        ),
+    ] {
+        let e = a.stage(&a.profile(version, &entries)).unwrap_err();
+        assert!(e.contains(error), "{error}: {e}");
+        assert!(!root.exists());
+    }
+
+    let list: toml::Table = serde_json::from_str(include_str!(
+        "../../../contracts/release/file.release.release.v1.examples/ok/with-the-lists.json"
+    ))
+    .unwrap();
+    let list = toml::to_string(&list).unwrap();
+    let all = tree.clone() + &release + &a.entry("release/release.toml", &list);
+    let profile = a.profile(&version, &all);
+    a.stage(&profile).unwrap();
+    let file = root.join(&version).join("tree/unit.toml");
+    let before = file.metadata().unwrap();
+    assert_eq!(before.mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(&file).unwrap(), Archive::unit("tree"));
+    assert_eq!(
+        fs::read_to_string(root.join(&version).join("release/release.toml")).unwrap(),
+        list
+    );
+    a.stage(&profile).unwrap();
+    assert_eq!(before.ino(), file.metadata().unwrap().ino());
+
+    // Another version is added beside it. A staged version never changes.
+    let next = a.entry(
+        "tree/unit.toml",
+        &(Archive::unit("tree") + "commands=['tree']\n"),
+    );
+    a.stage(&a.profile(&"b".repeat(40), &next)).unwrap();
+    let e = a.stage(&a.profile(&version, &next)).unwrap_err();
+    assert!(e.contains("staged artifact changed"), "{e}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), Archive::unit("tree"));
+    write(&file, "changed");
+    assert!(a.stage(&profile).unwrap_err().contains("artifact drift"));
+}
+
+// macOS refuses the deploy agent until it has its own issuance (#2777).
+#[cfg(target_os = "linux")]
+#[test]
+fn deploy_agent_starts_with_its_archived_manifests() {
+    let f = Fixture::new();
+    let a = Archive(&f);
+    write(
+        &f.home
+            .join(".config/systemd/user/hgl-v3-deploy-agent.service"),
+        &include_str!("bridge.service")
+            .replace(
+                "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n",
+                "",
+            )
+            .replace("bridge", "deploy-agent"),
+    );
+    let script = r#"#!/bin/sh
+set -eu
+[ "$*" = agent ]
+root=$(sed -n 's/^manifests = "\(.*\)"$/\1/p' "$HGL_AI_HOST_FILE")
+[ -n "$root" ] || { echo "no manifest location" >&2; exit 1; }
+cat "$root/$VERSION/tree/unit.toml"
+"#;
+    let agent = f
+        .stage("deploy", script)
+        .replace("[program.'deploy']", "[program.deploy-agent]")
+        + "[program.deploy-agent.settings]\nrepo='example'\n[program.deploy-agent.settings.agent.units.tree]\nservice=false\n";
+    let e = a.stage(&agent).unwrap_err();
+    assert!(e.contains("manifest for tree"), "{e}");
+    assert!(!f.base.join("bin/deploy-agent").exists());
+
+    let version = "a".repeat(40);
+    let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+    a.stage(&(agent.clone() + &format!("[manifests.{version}]\n{tree}")))
+        .unwrap();
+    let start = |version: &str| {
+        Command::new(f.base.join("bin/deploy-agent"))
+            .env_clear()
+            .env("VERSION", version)
+            .output()
+            .unwrap()
+    };
+    let out = start(&version);
+    ok(&out);
+    assert_eq!(out.stdout, Archive::unit("tree").as_bytes());
+    // A version nobody staged stays unavailable until it is added.
+    let next = "b".repeat(40);
+    assert!(!start(&next).status.success());
+    a.stage(&a.profile(&next, &tree)).unwrap();
+    ok(&start(&next));
+    // The agent's own retry needs no archive in the profile.
+    a.stage(&agent).unwrap();
+    let config = f.base.join("services/deploy-agent.toml");
+    let deploy: toml::Table = hgl_ai_kit::settings::load_from(&config, "deploy").unwrap();
+    assert!(
+        deploy["credential"]
+            .as_str()
+            .unwrap()
+            .ends_with("/deploy-agent.cred")
+    );
+    assert!(!deploy.contains_key("signer"));
+}
+
 #[test]
 fn login_is_private_before_registration_and_doctor_keeps_failing_checks() {
     let f = Fixture::new();

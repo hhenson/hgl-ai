@@ -12,6 +12,18 @@ enum Input {
 #[derive(Default)]
 pub(super) struct Bundle(BTreeMap<PathBuf, Input>);
 
+const MANIFESTS: &str = "manifests";
+const RELEASE_LIST: &str = "release/release.toml";
+
+fn reviewed(policy: &Policy, what: &str) -> Result<String> {
+    let bytes = image(&policy.path, false)?;
+    ensure!(
+        bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
+        "{what} digest mismatch"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid {what}"))
+}
+
 fn arg(path: &Path) -> Result<String> {
     Ok(shell_quote(path.to_str().context("bad launch path")?))
 }
@@ -174,15 +186,83 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
 
     pub(super) fn skill(&mut self, host: &Host, name: &str, policy: &Policy) -> Result<()> {
         ensure!(is_host(name), "invalid skill name");
-        let bytes = image(&policy.path, false)?;
-        ensure!(
-            bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
-            "skill digest mismatch"
-        );
         self.add(
             host.commands().join("skills").join(name).join("SKILL.md"),
-            Input::Text(String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid skill"))?),
+            Input::Text(reviewed(policy, "skill")?),
         )
+    }
+
+    // Deploy resolves an order's version to `<commit>/<unit>/unit.toml` and a
+    // package's inputs to `<commit>/release/release.toml` below one root.
+    pub(super) fn manifests(
+        &mut self,
+        host: &Host,
+        versions: &BTreeMap<String, BTreeMap<String, Policy>>,
+    ) -> Result<()> {
+        for (version, files) in versions {
+            ensure!(
+                is_head(version) && !files.is_empty(),
+                "invalid manifest version"
+            );
+            ensure!(
+                files.contains_key("release/unit.toml") == files.contains_key(RELEASE_LIST),
+                "stage the release manifest and list together"
+            );
+            for (name, policy) in files {
+                let text = reviewed(policy, "manifest")?;
+                if name == RELEASE_LIST {
+                    let list: toml::Table = toml::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("invalid release list"))?;
+                    ensure!(
+                        crate::reader::accepts(
+                            "file.release.release.v1",
+                            &serde_json::to_value(list)?
+                        ),
+                        "invalid release list"
+                    );
+                } else {
+                    ensure!(
+                        *name == format!("{}/unit.toml", unit_manifest(&text)?.name),
+                        "manifest does not match its unit"
+                    );
+                }
+                self.add(
+                    host.base.join(MANIFESTS).join(version).join(name),
+                    Input::Text(text),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    // Look at this input and at versions staged before it.
+    fn archived(&self, host: &Host, settings: &Settings, unit: &str) -> Result<bool> {
+        let root = host.base.join(MANIFESTS);
+        let staged = settings.files.keys().map(|key| host.home.join(key));
+        for path in self.0.keys().cloned().chain(staged) {
+            let dir = path.parent().and_then(Path::file_name);
+            if !path.starts_with(&root)
+                || !path.ends_with("unit.toml")
+                || dir.is_none_or(|name| name != unit)
+            {
+                continue;
+            }
+            let text = match self.0.get(&path) {
+                Some(Input::Text(text)) => text.clone(),
+                _ => host
+                    .managed
+                    .read(&path)?
+                    .context("missing staged manifest")?,
+            };
+            if unit_manifest(&text)?
+                .platforms
+                .iter()
+                .any(|p| p == platform())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn service(
@@ -253,8 +333,24 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
                 )?;
                 set("hub", s.endpoint.clone().into())?;
                 set("credential", credential.display().to_string().into())?;
+                set(
+                    "manifests",
+                    host.base.join(MANIFESTS).display().to_string().into(),
+                )?;
                 if role == "deploy-agent" {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
+                    let units = p
+                        .settings
+                        .get("agent")
+                        .and_then(|v| v.get("units"))
+                        .and_then(|v| v.as_table());
+                    for unit in units.into_iter().flat_map(|t| t.keys()) {
+                        ensure!(
+                            self.archived(host, settings, unit)?,
+                            "no archived {} manifest for {unit}",
+                            platform()
+                        );
+                    }
                     " agent"
                 } else {
                     " serve"
@@ -539,6 +635,113 @@ pub(crate) mod fixtures {
     #[test]
     fn zero_arg_workers_get_distinct_hub_settings_and_direct_tools() -> Result<()> {
         stage_workers(&crate::hub::contracts()?)?;
+        Ok(())
+    }
+
+    // A seat home without a hub, as on a remote host. The played agent reads
+    // its settings and the versioned manifest at the paths deploy uses.
+    #[test]
+    fn remote_agent_reads_the_staged_manifest_for_its_exact_version() -> Result<()> {
+        let dir = OwnedDir::new("remote-agent")?;
+        let host = shared_host(&dir)?;
+        let home = &host.home;
+        let input = |name: &str, text: &str| -> Result<Policy> {
+            let path = home.join(name);
+            fs::write(&path, text)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(Policy {
+                path,
+                sha256: digest(text.as_bytes()),
+            })
+        };
+        let manifest = |platform: &str| format!("name='tree'\njob='x'\nplatforms=['{platform}']\n");
+        let code = r#"#!/bin/sh
+set -eu
+[ "$*" = agent ]
+root=$(sed -n 's/^manifests = "\(.*\)"$/\1/p' "$HGL_AI_HOST_FILE")
+[ -n "$root" ] || { echo "no manifest location" >&2; exit 1; }
+cat "$root/$VERSION/tree/unit.toml"
+"#;
+        let entry = input("played-agent", code)?;
+        let agent = |settings: &str| -> Result<Program> {
+            Ok(Program {
+                path: entry.path.clone(),
+                manifest: "unit.toml".into(),
+                sha256: entry.sha256.clone(),
+                settings: toml::from_str(settings)?,
+            })
+        };
+        let s: Stage = toml::from_str(
+            "host='two'\nmachine='test'\nuser='worker'\nendpoint='nats://127.0.0.1:4222'\n",
+        )?;
+        let good = input("good", &manifest(platform()))?;
+        let foreign = input("foreign", &manifest("windows-x86_64"))?;
+        let version = "a".repeat(40);
+        let archive = |policy: &Policy| {
+            BTreeMap::from([(
+                version.clone(),
+                BTreeMap::from([("tree/unit.toml".to_owned(), policy.clone())]),
+            )])
+        };
+        let profile = "repo='example'\n[agent.units.tree]\nservice=false\n";
+        let mut settings = Settings::default();
+        let mut stage = |bundle: &mut Bundle, text: &str| -> Result<()> {
+            bundle.service(
+                &host,
+                &s,
+                "deploy-agent",
+                "deploy",
+                &agent(text)?,
+                &mut settings,
+            )
+        };
+        // Neither a missing manifest nor one for another platform will do.
+        let mut refused = |bundle: &mut Bundle, text: &str, reason: &str| {
+            let e = stage(bundle, text).unwrap_err().to_string();
+            assert!(e.contains(reason), "{reason}: {e}");
+        };
+        refused(&mut Bundle::default(), profile, "manifest for tree");
+        let mut bundle = Bundle::default();
+        bundle.manifests(&host, &archive(&foreign))?;
+        refused(&mut bundle, profile, "manifest for tree");
+        for (setting, reason) in [
+            ("signer='/key'\n", "agent cannot sign"),
+            ("manifests='/elsewhere'\n", "reserved service setting"),
+        ] {
+            let mut bundle = Bundle::default();
+            bundle.manifests(&host, &archive(&good))?;
+            refused(&mut bundle, &format!("{setting}{profile}"), reason);
+        }
+        let mut bundle = Bundle::default();
+        bundle.manifests(&host, &archive(&good))?;
+        stage(&mut bundle, profile)?;
+        bundle.install(&host, &mut settings)?;
+
+        let cfg: toml::Table = toml::from_str(&fs::read_to_string(
+            home.join("services/deploy-agent.toml"),
+        )?)?;
+        assert_eq!(cfg["deploy"]["host"].as_str(), Some("two"));
+        assert_eq!(
+            cfg["deploy"]["credential"].as_str(),
+            home.join("credentials/deploy-agent.cred").to_str()
+        );
+        let run = |version: &str| {
+            Command::new(home.join("bin/deploy-agent"))
+                .env_clear()
+                .env("VERSION", version)
+                .output()
+        };
+        let out = run(&version)?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout)?, manifest(platform()));
+        assert!(!run(&"b".repeat(40))?.status.success());
+        // A later stage finds versions already in place.
+        assert!(Bundle::default().archived(&host, &settings, "tree")?);
+        assert!(!Bundle::default().archived(&host, &settings, "cap")?);
         Ok(())
     }
 
