@@ -77,9 +77,8 @@ struct Build {
     work: String,
 }
 
-// The builder can publish a not-run after its retry has already finished.
-// Keep the judged work past settlement. Only a fresh replacement can
-// reopen it, irrespective of timestamps or the spelling of the IDs.
+// Either producer can publish a not-run after its retry has finished.
+// Keep judged work past settlement so only a fresh replacement can reopen it.
 #[derive(Default)]
 struct Attempts {
     build: Option<Build>,
@@ -104,12 +103,21 @@ impl Attempts {
             .build
             .as_ref()
             .is_some_and(|build| b["build"] != build.id)
+            || b["replaces"]
+                .as_str()
+                .is_some_and(|id| self.replaced.contains(id))
         {
             return false;
         }
         match pending {
             Some(p) => p.wait["on"] == "test" && p.custom == (b["kind"] == "custom"),
-            None => self.verdict.as_ref().is_some_and(|id| b["replaces"] == *id),
+            // Tester again drops replaces. A verdict on the same build
+            // can supersede the old verdict before the intervening fresh
+            // not-run arrives. An unlinked not-run cannot do that.
+            None => self.verdict.as_ref().is_some_and(|id| {
+                b["replaces"] == *id
+                    || (e.kind == "evt.tester.verdict" && b["replaces"].is_null() && work.id != *id)
+            }),
         }
     }
 
@@ -140,9 +148,37 @@ impl Attempts {
                     work: id.into(),
                 });
             }
+            if let Some(old) = self.verdict.take() {
+                self.replaced.insert(old);
+            }
             self.verdict =
                 (e.kind == "evt.tester.verdict").then(|| pipeline::ResultWork::read(e).id);
         }
+    }
+}
+
+struct TestRun {
+    seat: Option<String>,
+    task: Option<Task>,
+    ask: Option<String>,
+    build: Option<String>,
+}
+
+struct TestAdmission {
+    seat: String,
+    place: u64,
+    applied: bool,
+}
+
+impl TestRun {
+    fn matches(&self, request: &Request, attempts: &Attempts) -> bool {
+        self.seat.as_ref() == Some(&request.seat)
+            && self.task == request.task
+            && self.ask.as_ref().is_none_or(|ask| ask == &request.ask)
+            && attempts
+                .build
+                .as_ref()
+                .is_none_or(|b| self.build.as_ref() == Some(&b.id))
     }
 }
 
@@ -150,7 +186,8 @@ impl Attempts {
 pub(super) struct Requests {
     by_seat: BTreeMap<String, Vec<Pending>>,
     attempts: BTreeMap<Request, Attempts>,
-    admitted_tests: BTreeSet<String>,
+    test_notes: BTreeMap<String, TestRun>,
+    admissions: BTreeMap<String, TestAdmission>,
 }
 
 impl Requests {
@@ -177,18 +214,68 @@ impl Requests {
         self.by_seat.remove(seat);
     }
 
+    pub fn started(&mut self, e: &Event) {
+        let b = e.b;
+        if matches!(text(&b["kind"]), "named" | "custom")
+            && e.msg.env.sender.split('.').next() == Some("tester")
+        {
+            // Tester publishes note.test with this stable envelope ID.
+            // The ended event has counts but no build or asker.
+            self.test_notes.insert(
+                format!("test-{}", text(&b["run"])),
+                TestRun {
+                    seat: serde_json::from_value::<Seat>(b["asker"].clone())
+                        .ok()
+                        .and_then(|s| s.key().ok()),
+                    task: e.task(),
+                    ask: e.about["ask"].as_str().map(str::to_owned),
+                    build: b["build"].as_str().map(str::to_owned),
+                },
+            );
+        }
+    }
+
     pub fn admit(&mut self, seat: &str, e: &Event) {
         let task = e.task();
         for note in &e.admitted {
-            // A restart can first reveal an admission at turn end. A
-            // repeated admission must never settle a later handoff.
-            if note["kind"] == "test"
-                && self.admitted_tests.insert(text(&note["id"]).into())
-                && let Some(waits) = self.by_seat.get_mut(seat)
-            {
-                waits.retain(|p| {
-                    !p.custom || p.request.task != task || note["ask"] != p.request.ask
+            if note["kind"] != "test" {
+                continue;
+            }
+            // The end may supply the first ask. It can only answer a
+            // wait that already existed at the first admission.
+            let id = text(&note["id"]);
+            let first = self
+                .admissions
+                .entry(id.into())
+                .or_insert_with(|| TestAdmission {
+                    seat: seat.into(),
+                    place: e.msg.place.seq,
+                    applied: false,
                 });
+            if first.applied || first.seat != seat {
+                continue;
+            }
+            let Some(waits) = self.by_seat.get_mut(seat) else {
+                continue;
+            };
+            let Some(i) = waits.iter().position(|p| {
+                p.custom
+                    && p.place < first.place
+                    && p.request.task == task
+                    && note["ask"] == p.request.ask
+            }) else {
+                continue;
+            };
+            // After fresh, the same ask covers multiple builds.
+            // A late first admission needs positive build evidence.
+            let request = &waits[i].request;
+            let attempts = &self.attempts[request];
+            if self.test_notes.get(id).map_or_else(
+                || attempts.replaced.is_empty(),
+                |run| run.matches(request, attempts),
+            ) {
+                waits.remove(i);
+                first.applied = true;
             }
         }
     }

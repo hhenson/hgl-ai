@@ -37,8 +37,10 @@ correlates a result with its ask, within that seat and task.
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
 Replay retains the other asks. A release verdict ends its test wait.
-Named and custom tests need a matching admitted test note. A helper's
-done does not deliver the report to its requester.
+Named and custom tests need a matching admitted test note. After a fresh
+build, the ask alone is ambiguous. State joins the tester's `test-<run>`
+note ID to the run start and keeps the wait without matching build evidence.
+A helper's done does not deliver the report to its requester.
 
 ## Recovery and limits
 

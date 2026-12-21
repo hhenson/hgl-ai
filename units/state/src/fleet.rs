@@ -259,6 +259,7 @@ impl Fleet {
                     }
                 }
             }
+            "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
             | "evt.builder.built"
