@@ -145,7 +145,8 @@ async fn malformed_review_is_refused_on_set_and_revert() {
         ));
         h.doc_create(
             &revision_key(n),
-            json!({"event":event,"document":{"review":rows},"review_checked":true}),
+            json!({"event":event,"document":{"review":rows},"review_checked":true,
+                "verb":"set","request":"valid"}),
         )
         .await
         .unwrap();
@@ -202,7 +203,8 @@ async fn review_publication_waits_for_the_archive_and_replays_once() {
         .unwrap();
     assert_eq!(
         archived.value,
-        json!({"document":doc.value,"event":event.body,"review_checked":true})
+        json!({"document":doc.value,"event":event.body,"review_checked":true,
+            "verb":"set","request":"policy"})
     );
     assert_eq!(event.body["thread"], edit.body["thread"]);
     assert_eq!(bus.stored().len(), 1);
@@ -268,7 +270,7 @@ async fn public_read_requires_attribution_and_a_consistent_decision_line() {
     // Same stamp, verb, key and reason. Only the revision differs.
     let previous = store::log(h).await.unwrap().remove(0);
     let mut revision = archive.revision;
-    for field in ["by", "line", "blank", "reason", "keys"] {
+    for field in ["by", "line", "verb", "blank", "reason", "keys"] {
         let mut damaged = archive.value.clone();
         let event = &mut damaged["event"];
         match field {
@@ -276,6 +278,14 @@ async fn public_read_requires_attribution_and_a_consistent_decision_line() {
                 event.as_object_mut().unwrap().remove("by");
             }
             "line" => event["line"] = previous["line"].clone(),
+            "verb" => {
+                event["line"] = json!(
+                    event["line"]
+                        .as_str()
+                        .unwrap()
+                        .replace("rules set ", "rules unset ")
+                )
+            }
             "blank" => event["by"] = json!(" "),
             "reason" => event["reason"] = json!("different"),
             _ => event["keys"] = json!(["tasks_in_hand"]),
@@ -284,6 +294,104 @@ async fn public_read_requires_attribution_and_a_consistent_decision_line() {
         revision = h.doc_update(&key, damaged, revision).await.unwrap();
         assert!(!proved(&reader, &doc).await, "{field}");
         assert!(store::at(h, doc.revision.0).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn checked_history_distinguishes_unset_requested_revert_and_recovery() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let reader = bus.connect("lander");
+    let first = ok(&ctx, &set("policy", "review", dec14())).await;
+    ok(&ctx, &controller(set("count", "tasks_in_hand", json!(4)))).await;
+    ok(
+        &ctx,
+        &controller(set("unset", "tasks_in_hand", Value::Null)),
+    )
+    .await;
+    let unset = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &unset).await);
+    assert!(unset.value.get("tasks_in_hand").is_none());
+    assert_eq!(
+        store::log(h).await.unwrap().last().unwrap()["request"],
+        "unset"
+    );
+
+    recover_latest(&ctx).await;
+    let recovered = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &recovered).await);
+    let automatic = store::log(h).await.unwrap().pop().unwrap();
+    assert!(automatic.get("request").is_none());
+    assert_eq!(automatic["reverted_to"], unset.revision.0);
+
+    // Matching the automatic author's text cannot turn a requested revert
+    // into recovery if the event loses its request id.
+    let mut undo = revert("undo", &first["revision"]);
+    undo.body["by"] = automatic["by"].clone();
+    undo.body["reason"] = automatic["reason"].clone();
+    ok(&ctx, &undo).await;
+    let reverted = reader.doc_get(RULES).await.unwrap().unwrap();
+    assert!(proved(&reader, &reverted).await);
+    let key = revision_key(reverted.revision.0);
+    let mut archive = h.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!(
+        archive.value["event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("request"),
+        Some(json!("undo"))
+    );
+    h.doc_update(&key, archive.value, archive.revision)
+        .await
+        .unwrap();
+    assert!(!proved(&reader, &reverted).await);
+}
+
+#[tokio::test]
+async fn settled_legacy_review_requires_a_fresh_whole_policy_owner_write() {
+    for replacement in [dec19(), dec14(), Value::Null] {
+        let (bus, ctx) = fixture();
+        let h = ctx.hub.as_ref();
+        let reader = bus.connect("coordinator");
+        let initial = json!({"tasks_in_hand":3,"review":dec14()});
+        let n = h.doc_create(RULES, initial.clone()).await.unwrap();
+        let archive = json!({"document":initial,"event":{
+            "revision":n,"request":"old","by":"op","reason":"adjust","keys":["review"],
+            "stamp":"20261218T000000Z","line":format!("20261218T000000Z rules set review (revision {n}): adjust")
+        }});
+        let key = revision_key(n.0);
+        h.doc_create(&key, archive.clone()).await.unwrap();
+        h.doc_create("doc.rules.journal", json!({"current":n}))
+            .await
+            .unwrap();
+        store::apply(h, store::Input::Initialize).await.unwrap();
+        let before = reader.doc_get(RULES).await.unwrap().unwrap();
+        assert_eq!(before.revision, n);
+        assert!(!proved(&reader, &before).await);
+        refuse(&ctx, &controller(set("remove", "review", Value::Null))).await;
+        refuse(&ctx, &controller(set("count", "tasks_in_hand", json!(5)))).await;
+        refuse(&ctx, &set("unrelated", "tasks_in_hand", json!(5))).await;
+        refuse(&ctx, &set("partial", "review.reviewers.any", json!({}))).await;
+        refuse(&ctx, &set("bad", "review", json!({"rule":[]}))).await;
+        let mut stale = set("stale", "review", replacement.clone());
+        stale.body["if_revision"] = json!(0);
+        assert_eq!(ok(&ctx, &stale).await["state"], "stale");
+        assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
+        let repair = from("console", set("repair", "review", replacement.clone()));
+        let reply = ok(&ctx, &repair).await;
+        assert_eq!(reply["state"], "changed");
+        let now = reader.doc_get(RULES).await.unwrap().unwrap();
+        assert!(now.revision > n);
+        assert_eq!(now.value["tasks_in_hand"], 3);
+        assert_eq!(
+            now.value.get("review"),
+            (!replacement.is_null()).then_some(&replacement)
+        );
+        assert_eq!(proved(&reader, &now).await, !replacement.is_null());
+        assert!(store::at(h, n.0).await.is_err());
+        assert_eq!(h.doc_get(&key).await.unwrap().unwrap().value, archive);
+        assert!(Rules.request(&ctx, &repair).await.repeated);
+        assert_eq!(bus.stored().len(), 1);
     }
 }
 

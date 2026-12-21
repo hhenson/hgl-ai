@@ -90,6 +90,50 @@ async fn startup_refuses_a_legacy_review_plan_before_and_after_the_bucket_write(
 }
 
 #[tokio::test]
+async fn operator_can_replace_settled_legacy_review_after_startup() {
+    use hgl_ai_rules::{RULES, command::run, runbook::revision_key, start};
+    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let live = LaidOut::start(&layout, &["rules", "operator", "lander"]).await;
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+    let reader = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
+    // Empty rules passed the previous writer's shape check.
+    let old = json!({"review":{"rule":[]}});
+    let base = writer.doc_create(RULES, old.clone()).await.unwrap();
+    let archive = json!({"document":old,"event":{
+        "revision":base,"request":"old","by":"op","reason":"adjust","keys":["review"],
+        "stamp":"20261218T000000Z","line":format!("20261218T000000Z rules set review (revision {base}): adjust")
+    }});
+    writer
+        .doc_create(&revision_key(base.0), archive)
+        .await
+        .unwrap();
+    writer
+        .doc_create("doc.rules.journal", json!({"current":base}))
+        .await
+        .unwrap();
+    let running = start(Arc::new(writer)).await.unwrap();
+    let show = ["rules".into(), "show".into()];
+    assert!(run(&reader, &show, None).await.is_err());
+    let valid = example("rules/doc.rules.v2.examples/ok/review-2026-12-19");
+    let body = json!({"key":"review","value":valid["review"],"by":"op",
+        "reason":"replace legacy policy","if_revision":base});
+    let reply = run(&operator, &["rules".into(), "set".into()], Some(&body))
+        .await
+        .unwrap();
+    assert_eq!(reply.value["state"], "changed");
+    published(&reader, &reply.value, &valid).await;
+    let history = [
+        "rules".into(),
+        "show".into(),
+        "--revision".into(),
+        base.to_string(),
+    ];
+    assert!(run(&reader, &history, None).await.is_err());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn hold_commands_and_review_history() {
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
     let live = LaidOut::start(
@@ -334,13 +378,22 @@ async fn hold_commands_and_review_history() {
     let key = hgl_ai_rules::runbook::revision_key(rev);
     let archive = writer.doc_get(&key).await.unwrap().unwrap();
     let mut revision = archive.revision;
-    for defect in ["by", "line", "document"] {
+    for defect in ["by", "line", "request", "document"] {
         let mut damaged = archive.value.clone();
         match defect {
             "by" => {
                 damaged["event"].as_object_mut().unwrap().remove("by");
             }
             "line" => damaged["event"]["line"] = previous["line"].clone(),
+            "request" => {
+                assert!(
+                    damaged["event"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("request")
+                        .is_some()
+                );
+            }
             _ => damaged["document"]["review"] = second["review"].clone(),
         }
         revision = writer.doc_update(&key, damaged, revision).await.unwrap();

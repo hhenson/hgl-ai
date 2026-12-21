@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const JOURNAL: &str = "doc.rules.journal";
+const RECOVERY_REASON: &str = "recover missing rules";
 pub enum Input<'a> {
     Initialize,
     Request(&'a Message),
@@ -77,18 +78,21 @@ fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> 
         // The contract permits older events without by or line. This
         // writer always supplies both, even for expiry and recovery.
         edit::check_attribution(event)?;
-        let verbs: &[&str] = if event.get("reverted_to").is_some() {
-            &["revert"]
-        } else if event.get("request").is_some() {
-            // The event does not include the request's value.
-            &["set", "unset"]
-        } else {
-            &["ended"]
+        let verb = kept["verb"].as_str().context("missing review verb")?;
+        let origin_matches = match (verb, event.get("request"), event.get("reverted_to")) {
+            ("set" | "unset", Some(_), None) | ("revert", Some(_), Some(_)) => true,
+            ("revert", None, Some(_)) => {
+                event["by"] == "rules" && event["reason"] == RECOVERY_REASON
+            }
+            ("ended", None, None) => event["by"] == "rules",
+            _ => false,
         };
         ensure!(
-            verbs
-                .iter()
-                .any(|verb| event["line"] == decision_line(event, verb, Revision(n))),
+            origin_matches && kept.get("request") == Some(&event["request"]),
+            "inconsistent review origin"
+        );
+        ensure!(
+            event["line"] == decision_line(event, verb, Revision(n)),
             "inconsistent review decision line"
         );
     }
@@ -97,6 +101,20 @@ fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> 
         "revision differs from archive"
     );
     Ok(())
+}
+
+// The base writer stored exactly the document and event. Recognize that
+// shape only for repair of a settled head, never as proof for any reader.
+fn legacy_review(n: u64, document: &Value, archive: &Doc) -> bool {
+    let kept = &archive.value;
+    let event = &kept["event"];
+    document.get("review").is_some()
+        && kept.as_object().is_some_and(|fields| fields.len() == 2)
+        && kept["document"] == *document
+        && event["revision"] == n
+        && schema::accepts("evt.rules.changed.v1", event)
+        && edit::check_attribution(event).is_ok()
+        && event["line"].is_string()
 }
 
 // The public current read checks the independent archive even after the
@@ -195,6 +213,10 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revis
     let mut archive = json!({"document":plan.document,"event":event});
     if plan.document.get("review").is_some() {
         archive["review_checked"] = json!(plan.review_checked);
+        archive["verb"] = verb;
+        // Explicit null distinguishes automatic recovery or expiry from
+        // an edit whose request id was lost from the retained event.
+        archive["request"] = event["request"].clone();
     }
     let new_archive = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
@@ -303,9 +325,24 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
             bail!("rules changed outside the journal")
         }
+        let mut repairing = false;
         if base.0 != 0 && (journal.is_some() || old.get("review").is_some()) {
             let archive = h.doc_get(&revision_key(base.0)).await?;
-            check_archive(base.0, &old, archive.as_ref())?;
+            if journal.is_some()
+                && archive
+                    .as_ref()
+                    .is_some_and(|a| legacy_review(base.0, &old, a))
+            {
+                match input {
+                    Input::Initialize => return Ok(Reply::done()),
+                    Input::Request(m) if edit::owner(m) && m.body["key"] == "review" => {
+                        repairing = true;
+                    }
+                    _ => bail!("owner must replace or remove unverified legacy review"),
+                }
+            } else {
+                check_archive(base.0, &old, archive.as_ref())?;
+            }
         }
         let mut stamp = utc_stamp(h.clock().now());
         let (document, mut event) = match input {
@@ -334,7 +371,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                         .context("invalid archive")?
                         .keys()
                         .collect::<Vec<_>>();
-                    let event = json!({"verb":"revert","keys":keys,"by":"rules","reason":"recover missing rules","reverted_to":n});
+                    let event = json!({"verb":"revert","keys":keys,"by":"rules","reason":RECOVERY_REASON,"reverted_to":n});
                     (restored, event)
                 } else {
                     let initial: Value = serde_json::from_str(include_str!("defaults.json"))?;
@@ -386,8 +423,9 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 // unchanged even when the caller's snapshot is stale.
                 if let Some(expected) = m.body["if_revision"].as_u64()
                     && base.0 != expected
-                    && !(m.body.get("key").is_some()
-                        && plan.as_ref().is_ok_and(|(next, _)| next == &old))
+                    && (repairing
+                        || m.body.get("key").is_none()
+                        || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
                 {
                     let result =
                         json!({"state":"stale","stale":{"expected":expected,"current":base}});
@@ -407,7 +445,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         } else {
             validate::document(h, &document, &old, &event).await?;
         }
-        if document == old && event.get("reverted_to").is_none() {
+        // Reaffirming identical legacy rows still needs a new checked revision.
+        if !repairing && document == old && event.get("reverted_to").is_none() {
             let result = json!({"state":"unchanged","revision":base});
             let id = event["request"].as_str().context("missing request id")?;
             if let Some(reply) =

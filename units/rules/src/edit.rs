@@ -22,7 +22,7 @@ pub fn check_reason(reason: &str) -> Result<()> {
 }
 
 /// The owner channels: console, slack and the operator's command line.
-fn owner(m: &Message) -> bool {
+pub fn owner(m: &Message) -> bool {
     matches!(m.env.sender.as_str(), "operator" | "console" | "slack")
 }
 

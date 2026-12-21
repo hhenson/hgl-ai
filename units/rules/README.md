@@ -44,15 +44,21 @@ success, the same `revision`, an identical `document` and present
 `review` rows. The command validates the rows and checks the entire
 snapshot against the immutable archive. It requires the writer's check,
 attribution and a decision line matching the retained `evt.rules.changed.v1`
-body and revision. This works after the live notification expires.
+body and revision. The archive keeps the actual verb and request ID
+separately. An automatic recovery has a null request ID. This works
+after the live notification expires.
 Missing, unreadable or inconsistent evidence leaves required review
 unproved. Repeat before dispatch and judge again if N changed.
 
 Only the rules writer records `review_checked` after authorization and
 validation. Startup stops on a legacy pending plan that adds, carries or
 removes review, even after the bucket write. Its author text cannot prove
-owner authority. An archive containing review without the check also
-fails closed. Older plans without review on either side can still finish.
+owner authority. Older plans without review on either side can still finish.
+
+With a settled legacy revision and matching archive, the service starts
+but leaves review unproved. An owner can set the whole `review` section
+again or remove it with null. Even identical rows get a fresh validated
+revision. The old revision stays unproved. Other edits wait for repair.
 
 ## Source
 
