@@ -70,12 +70,11 @@ pub(super) async fn prove_first_push(
 // Open periods have one row per update, including empty ranges. Only
 // between periods can activity lack a row. Match entire contiguous runs,
 // leaving enough edges for every later run. The final run must end at
-// the live tip. Earlier runs can take their earliest complete match
-// because the following closed interval can absorb any extra edges.
+// the live tip, including when it already contains a published push.
 fn positions(
     tips: &[String],
     targets: &[Target],
-    verified: Option<(u64, u64)>,
+    progress: &super::Progress,
 ) -> Result<Vec<usize>, StatusCode> {
     let updates = tips.len() - 1;
     let mut positions = Vec::with_capacity(targets.len());
@@ -83,7 +82,12 @@ fn positions(
     for run in targets.chunk_by(|_, next| !next.after_reopen) {
         let remaining = targets.len() - positions.len();
         let latest = updates.checked_sub(remaining).ok_or(UPSTREAM)?;
-        let first = if remaining == run.len() {
+        // A hook or scan can publish a timeline ID before its activity
+        // position is verified. Locate the earliest complete match for
+        // a published run independently of the live tip. The final
+        // length check then rejects activity beyond that match until
+        // the missing timeline rows arrive.
+        let first = if remaining == run.len() && run[0].id > progress.through {
             latest
         } else {
             consumed
@@ -95,7 +99,8 @@ fn positions(
                     let edge = start + offset;
                     row.before.as_ref().is_none_or(|sha| sha == &tips[edge])
                         && row.head.as_ref().is_none_or(|sha| sha == &tips[edge + 1])
-                        && verified
+                        && progress
+                            .verified_position
                             .is_none_or(|(id, count)| row.id != id || count == (edge + 1) as u64)
                 })
             })
@@ -145,7 +150,7 @@ pub(super) async fn prove_current(
     if pull["head"]["sha"] != *tip {
         return Err(UPSTREAM);
     }
-    let positions = positions(&tips, targets, progress.verified_position)?;
+    let positions = positions(&tips, targets, progress)?;
     let mut remaining = targets.iter().zip(positions).peekable();
     let mut visits = 0;
     let mut pending = progress.moves.as_slice();
