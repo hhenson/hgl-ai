@@ -762,16 +762,39 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     passing peaks for this repository and step on the lane plus
     `step_peak_margin_percent` (default 10%). The history term stops at the
     enforced step cap. Without either estimate it
-    reserves the step's kill limit, `memcap_gb`. The pool charges the larger
-    of the reservation and live cgroup RSS until completion. Only expected
-    growth above RSS reduces `MemAvailable`. Admission reads local and peer
-    RSS before and after `MemAvailable` and credits the smaller observation.
+    reserves the step's kill limit, `memcap_gb`. Once it runs, the pool charges
+    a step its live cgroup RSS plus the growth still expected: how far the
+    reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904). A
+    step past its peak holds little more than its RSS in the pool.
+    `MemAvailable` less the reserve stays the safety limit: it still pays each
+    step's regrowth up to its whole reservation, since a step past one peak
+    can reach another while a competing grant runs or a retry relaunches. A
+    step without both RSS reads around the `MemAvailable` sample (no slice
+    yet, or a failed read) gets no RSS credit and no peak discount: both pay
+    the larger of its reservation, the most it was seen to hold and any read
+    that succeeded, which also counts toward that most. Admission
+    reads local and peer RSS before and after `MemAvailable`.
     Smaller requests may pass a blocked step until it has waited
     `step_backfill_seconds` (default 120). If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
     It rejoins at the tail when eligible again, retaining time already
     spent waiting toward the backfill bound. Other ready steps keep
     their positions and deadlines.
+    While a running build's first ready step waits, its record's `admission`
+    names the step, what holds it (`memory-pool`, `mem-available`,
+    `backfill`, or `paused` during a handover, a peer's whole-pool hold or a
+    cleanup), its request, the
+    pool's size, charged and resident bytes, what `MemAvailable` allows, and
+    the idle cores, which size jobs but never hold a step. A figure the check
+    did not measure is left out and the line says so: a failed gate or
+    sample, no `MemAvailable` reading (macOS gives the pool limit), idle cores
+    before the first tick delta or from a fixed CPU share, or steps whose RSS
+    was not read. A peer's protective whole-pool remainder counts as neither a
+    step nor usage.
+    `build status` shows it as a `waiting:` line. The record is rewritten when
+    the step or reason changes, or a figure moves by 4 GiB. A record that is no
+    longer running (finished, cancelled, or stopped by orphan recovery) and a
+    recovered checkpoint carry no wait.
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. For Windows
     payloads sent on stdin, both offset and duration start at the bootstrap

@@ -216,6 +216,7 @@ pub(crate) mod tests {
             tests: Tests::default(),
             warnings_total: 0,
             warnings: BTreeMap::new(),
+            admission: None,
         }
     }
 

@@ -557,6 +557,7 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
         tests: Tests::default(),
         warnings_total: 0,
         warnings: Default::default(),
+        admission: None,
     }
 }
 
