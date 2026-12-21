@@ -650,6 +650,105 @@ done
 }
 
 #[test]
+fn each_seat_run_reads_the_host_file_its_kit_options_name() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in ["task", "host", ".config/hgl-ai", "login/sessions/mine"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let default = ".config/hgl-ai/host.toml";
+    let explicit = "host/explicit.toml";
+    // The kit takes a value even when it looks like a flag.
+    for name in [
+        "binding.json",
+        "task/source",
+        default,
+        explicit,
+        "--binding",
+    ] {
+        fs::write(root.join(name), format!("{name}\n")).unwrap();
+    }
+    let script = r#"#!/bin/sh
+set -eu
+for file in $READS; do cat -- "$file"; done
+for file in $DENIED; do
+    if cat -- "$file" 2>/dev/null; then exit 11; fi
+done
+"#;
+    let unit = ["--binding", "binding.json", "--cwd", "task"];
+    let cases: [(&[&str], &str, &str); 6] = [
+        (
+            &["--host-file", explicit, "run"],
+            "binding.json task/source host/explicit.toml",
+            default,
+        ),
+        (
+            &["--host-file=host/explicit.toml", "run"],
+            "binding.json task/source host/explicit.toml",
+            default,
+        ),
+        (
+            &["--json", "run", "--host-file", explicit],
+            "binding.json task/source host/explicit.toml",
+            default,
+        ),
+        (
+            &["--host-file", "--binding", "run"],
+            "binding.json task/source --binding",
+            "host/explicit.toml .config/hgl-ai/host.toml",
+        ),
+        (
+            &["--request", "--cwd", "run"],
+            "binding.json task/source .config/hgl-ai/host.toml",
+            "host/explicit.toml --binding",
+        ),
+        (
+            &["--request=--cwd", "--host-file", "--binding", "run"],
+            "binding.json task/source --binding",
+            "host/explicit.toml .config/hgl-ai/host.toml",
+        ),
+    ];
+    for adaptor in ["seat-agy", "seat-codex", "seat-claude"] {
+        let seat = root.join(adaptor);
+        fs::write(&seat, script).unwrap();
+        fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+        let program = format!("./{adaptor}");
+        for (kit, reads, denied) in cases {
+            let args = [
+                &[
+                    "1G",
+                    "--profile",
+                    "reviewer",
+                    "--writable",
+                    "login/sessions/mine",
+                    "--",
+                    program.as_str(),
+                ][..],
+                kit,
+                &unit,
+            ]
+            .concat();
+            let out = cap(&args)
+                .current_dir(&root)
+                .env("HOME", &root)
+                .env_remove("HGL_AI_HOST_FILE")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("READS", reads)
+                .env("DENIED", denied)
+                .output()
+                .unwrap();
+            if checked_sandbox_run(&args, &out) {
+                let expected: String = reads.split(' ').map(|f| format!("{f}\n")).collect();
+                assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{args:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn stop_is_forwarded_and_reported_once() {
     let args = ["1G", "--", "sh", "-c", "echo ready; exec cat"];
     let mut child = cap(&args)
