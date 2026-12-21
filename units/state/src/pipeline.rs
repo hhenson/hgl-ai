@@ -289,6 +289,12 @@ impl Table {
             .max_by_key(|(place, _)| *place)
             .map(|(_, doc)| doc)
     }
+    // A PR may acquire its first head on the close itself. Such a PR
+    // belongs to its linked task even though it was never selectable.
+    pub fn closed_for(&self, t: &Task, e: &Event) -> bool {
+        let Some(key) = e.pr() else { return false };
+        self.closed(&key) && self.link(&key) == Some(t)
+    }
     // Before first selection, a headless result can wait for its own PR.
     // Once selected, only that PR may supply a task's work waits.
     pub fn accepts_pr(&self, t: &Task, number: u64, selected: Option<&Value>) -> bool {

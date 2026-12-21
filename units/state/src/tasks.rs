@@ -868,8 +868,11 @@ impl Work {
         }
         ("QUEUED", "", "")
     }
-    fn update_pr(&mut self, t: &Task, table: &Table) -> bool {
+    fn update_pr(&mut self, t: &Task, e: &Event, table: &Table) -> bool {
         let current = table.task_pr(t);
+        if !self.had_pr {
+            self.had_pr = current.is_some() || table.closed_for(t, e);
+        }
         let prior_count = self.waiting.len();
         self.waiting.retain(|key, _| match key {
             Wait::Work { work, pr, .. } => {
@@ -901,7 +904,6 @@ impl Work {
             remove(&mut self.row, &["pr", "round"]);
         }
         if let Some(pr) = pr {
-            self.had_pr = true;
             self.row["pr"] = pr;
         }
         true
@@ -916,7 +918,7 @@ impl Work {
         table: &Table,
         out: &mut BTreeMap<String, Value>,
     ) {
-        if self.update_pr(t, table) {
+        if self.update_pr(t, e, table) {
             self.publish(t, e, fleet, false, out);
         }
     }
@@ -931,7 +933,7 @@ impl Work {
         if self.row.is_null() {
             self.row = t.value();
         }
-        self.update_pr(t, table);
+        self.update_pr(t, e, table);
         let current = table.current(t, e);
         if current
             && let Some(ready) = &e.confirmed_ready

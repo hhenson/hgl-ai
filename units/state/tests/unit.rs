@@ -1515,6 +1515,104 @@ async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
     }
 }
 
+fn coalesced_test_results(head: &str, numbered: bool) -> [Value; 5] {
+    let mut block = park();
+    block["env"]["about"]["ask"] = json!("second");
+    let [mut first, mut start, mut end] = worker_turn("test", "tester");
+    let mut second = first.clone();
+    second["body"]["note"] = json!("note-0008-7c1e");
+    first["env"]["about"]["ask"] = json!("first");
+    start["env"]["about"] = first["env"]["about"].clone();
+    second["env"]["about"] = json!({"repo":"demo","issue":12,"head":head,"ask":"second"});
+    if numbered {
+        second["env"]["about"]["pr"] = json!(18);
+    }
+    for turn in [&mut start, &mut end] {
+        turn["body"]["notes"].as_array_mut().unwrap().push(json!({
+            "id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"
+        }));
+    }
+    [block, first, second, start, end]
+}
+
+#[tokio::test]
+async fn owner_wait_checks_a_pr_whose_first_head_arrives_on_close() {
+    let (b, c) = ("b".repeat(40), "c".repeat(40));
+    for (link_place, numbered, next_pr) in [
+        (2, false, None),
+        (2, true, None),
+        (1, false, None),
+        (3, false, None),
+        (2, false, Some((19, &c))),
+        (2, false, Some((18, &b))),
+    ] {
+        let (_, ctx) = context();
+        let p = Projector::default();
+        let mut open = forge_pr_at("opened", &b);
+        open["env"]["about"].as_object_mut().unwrap().remove("head");
+        let mut link = example("evt.tester.run.v1", "custom-ended");
+        link["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18});
+        link["body"]["task"] = json!({"repo":"demo","issue":12});
+        let mut events = vec![open, close_at(&b)];
+        events.insert(link_place - 1, link);
+        for (i, event) in events.into_iter().enumerate() {
+            apply(&p, &ctx, event, i as u64 + 1).await;
+        }
+        let pr = get(&ctx, "pr.demo.18").await;
+        assert_eq!(pr["task"]["issue"], 12);
+        assert_eq!(pr["head"], b);
+        assert_eq!(pr["closed"], true);
+        assert!(get(&ctx, "task.demo.12").await.get("pr").is_none());
+        if let Some((number, head)) = next_pr {
+            let mut next = forge_pr_at("opened", head);
+            next["env"]["about"] = json!({"repo":"demo","issue":12,"pr":number,"head":head});
+            apply(&p, &ctx, next, 4).await;
+        }
+        let [block, first, second, start, end] = coalesced_test_results(&b, numbered);
+        for (i, event) in [block, first, second, start].into_iter().enumerate() {
+            apply(&p, &ctx, event, i as u64 + 5).await;
+        }
+        assert_eq!(get(&ctx, "task.demo.12").await["state"]["name"], "CODING");
+        let mut states = Vec::new();
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &ctx, end.clone(), 9).await;
+            let task = get(&ctx, "task.demo.12").await;
+            assert_eq!(task["pr"]["number"].as_u64(), next_pr.map(|(n, _)| n));
+            states.push(task["state"].clone());
+        }
+        assert_eq!(states[0], states[1]);
+        if next_pr == Some((18, &b)) {
+            assert_eq!(states[0]["name"], "QUEUED");
+        } else {
+            assert_eq!(states[0]["for"], "owner");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_before_a_tasks_first_pr_ignores_another_tasks_closure() {
+    let b = "b".repeat(40);
+    for kind in ["sendback", "review", "signoff"] {
+        for decision_first in [true, false] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let [taken, start, end] = worker_turn(kind, "coordinator");
+            let mut route = decision(kind, 115923);
+            route["body"]["note"]["id"] = taken["body"]["note"].clone();
+            let mut events = vec![park(), ready_for(17, &b), close_at(&b), taken, start, end];
+            events.insert(if decision_first { 3 } else { 6 }, route);
+            let last = events.pop().unwrap();
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &c, event, i as u64 + 1).await;
+            }
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, last.clone(), 7).await;
+                assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn owner_wait_ignores_a_secondary_result_for_a_closed_pr() {
     let (a, b) = ("a".repeat(40), "b".repeat(40));
@@ -1528,22 +1626,7 @@ async fn owner_wait_ignores_a_secondary_result_for_a_closed_pr() {
     ] {
         let (_, c) = context();
         let p = Projector::default();
-        let mut block = park();
-        block["env"]["about"]["ask"] = json!("second");
-        let [mut first, mut start, mut end] = worker_turn("test", "tester");
-        let mut second = first.clone();
-        second["body"]["note"] = json!("note-0008-7c1e");
-        first["env"]["about"]["ask"] = json!("first");
-        start["env"]["about"] = first["env"]["about"].clone();
-        second["env"]["about"] = json!({"repo":"demo","issue":12,"head":b,"ask":"second"});
-        if numbered {
-            second["env"]["about"]["pr"] = json!(18);
-        }
-        for turn in [&mut start, &mut end] {
-            turn["body"]["notes"].as_array_mut().unwrap().push(json!({
-                "id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"
-            }));
-        }
+        let [block, first, second, start, end] = coalesced_test_results(&b, numbered);
         let mut events = Vec::new();
         if opened {
             events.extend([
