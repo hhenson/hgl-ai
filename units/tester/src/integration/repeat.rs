@@ -6,6 +6,7 @@ use std::sync::Arc;
 mod cut;
 mod overrides;
 mod replay;
+mod requests;
 mod unskip;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
@@ -293,12 +294,7 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let h = p.connect("tester");
     let (built, server) = pack(&p).await;
-    let mut original = fixture(&p, "req.tester.run.v1", "custom.json");
-    original["env"]["about"] = built["env"]["about"].clone();
-    original["body"]["repo"] = "demo".into();
-    original["body"]["build"] = built["body"]["id"].clone();
-    original["body"]["steps"] = json!(["unit"]);
-    original["body"]["times"] = 1.into();
+    let original = requests::custom(&p, &built);
     let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&original))
         .await
         .unwrap();
@@ -313,8 +309,23 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     .unwrap();
     let mut req = fixture(&p, "req.tester.again.v1", "coordinator.json");
     req["body"]["id"] = old["id"].clone();
-    let (w, mut service) = start(&p, &e, dir.path()).await;
-    let first = ask(&mut p, &mut service, "req.tester.again.v1", &req).await;
+    let cut = cut::Cut::new(h.clone());
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let binding = format!("doc.tester.again.{}", req["env"]["id"].as_str().unwrap());
+    drop(cut.hold_create_reply(&binding));
+    cut.fail_next_read(&binding);
+    let place = p.give_raw("req.tester.again.v1", &req).unwrap();
+    requests::interrupted(&mut service, &cut, &place).await;
+    assert!(events(&p, "evt.tester.run").is_empty());
+    // The binding committed, but the first attempt to queue the run does not.
+    let key = "doc.tester.run.20261218-164107-5c9956";
+    p.hub.cut(key, 0);
+    p.clock.advance(chrono::Duration::seconds(1));
+    cut.create_failed.notified().await;
+    assert!(h.doc_get(key).await.unwrap().is_none());
+    assert!(!service.status().settled.contains(&place));
+    p.clock.advance(chrono::Duration::seconds(1));
+    let first = answer(&p, &mut service, &req, 0, place).await;
     assert_eq!(first.state, State::Accepted, "{first:?}");
     assert!(!first.repeated);
     assert_eq!(first.value, Some(json!({"id":"20261218-164107-5c9956"})));

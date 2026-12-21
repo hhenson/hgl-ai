@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::StreamExt;
 use hgl_ai_kit::{
     About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
@@ -148,7 +147,7 @@ impl Unit for Tester {
             return Reply::refused(e.to_string());
         }
         self.jobs
-            .request(ctx.hub.clone(), m)
+            .request(ctx.hub.as_ref(), m)
             .await
             .unwrap_or_else(|e| Reply::refused(e.to_string()))
     }
@@ -206,6 +205,7 @@ mod progress;
 mod publish;
 #[cfg(all(test, feature = "integration"))]
 mod recovery_tests;
+mod request;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
@@ -248,6 +248,20 @@ async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     id: &str,
     operation: impl Fn() -> F,
 ) -> Result<T> {
+    retry_until(h, id, None, operation).await
+}
+
+async fn retry_until<T, F: Future<Output = Result<T>>>(
+    h: &dyn Hub,
+    id: &str,
+    until: Option<hgl_ai_kit::Time>,
+    operation: impl Fn() -> F,
+) -> Result<T> {
+    let clock = h.clock();
+    ensure!(
+        until.is_none_or(|t| clock.now() < t),
+        "late: request expired"
+    );
     let attempt = || async {
         match operation().await {
             Err(e)
@@ -265,9 +279,15 @@ async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
         Ok(result) => result,
         Err(e) => {
             tracing::warn!(%id, %e, "delivery needs recovery");
-            let clock = h.clock();
             let start = clock.now();
-            retry_on_clock(clock, start, id, std::future::pending(), attempt).await
+            let expired = async {
+                match until {
+                    Some(end) => clock.until(end).await,
+                    None => std::future::pending().await,
+                }
+                bail!("late: request expired")
+            };
+            retry_on_clock(clock.clone(), start, id, expired, attempt).await
         }
     }
 }
@@ -435,17 +455,16 @@ impl Worker {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        let event =
-            r["asked"]["event"].is_object() && r["replaces"].is_null() && r["retry_of"].is_null();
+        // A committed replacement has its own reservation and recovery loop.
+        let delivery = r["replaces"].is_null();
         let queued = match h.doc_create(&key(id), r.clone()).await {
             Ok(_) => true,
-            // A lost create reply can otherwise leave an unskip refused
-            // with a committed run. Require the same proof as redelivery.
+            // A lost create reply needs the same proof as redelivery.
             Err(e)
                 if matches!(e, HubError::Conflict { .. })
-                    || (event && matches!(e, HubError::Unreachable { .. })) =>
+                    || (delivery && matches!(e, HubError::Unreachable { .. })) =>
             {
-                let saved = if event {
+                let saved = if delivery {
                     // Keep the successful read and dispatch under intake,
                     // but never hold it across a hub-clock retry wait.
                     drop(reserved);
@@ -818,56 +837,6 @@ impl Worker {
         Ok(json!({"id":id}))
     }
 
-    async fn again(&self, h: Bus, m: &Message, old: &Value) -> Result<Reply> {
-        let leader = get(h.as_ref(), work(old)).await?;
-        ensure!(
-            !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
-            "run is still in force"
-        );
-        // The delivery time, deadline and reply inbox can all change.
-        // Bind the first run id before creating any executable work.
-        let name = format!("doc.tester.again.{}", m.env.id);
-        let ask = json!({"env":m.env.fixed(),"body":m.body});
-        let proposed = next_id(m, "again");
-        let id = match h.doc_create(&name, json!({"id":proposed,"ask":ask})).await {
-            Ok(_) => proposed,
-            Err(HubError::Conflict { .. }) => {
-                let first = h.doc_get(&name).await?.context("missing retry binding")?;
-                ensure!(first.value["ask"] == ask, "request id names another retry");
-                field(&first.value, "id")?.to_owned()
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let mut r = plan::repeat(h.as_ref(), &id, old);
-        r["retry_of"] = old["id"].clone();
-        r["retry_request"] = m.env.id.clone().into();
-        self.submit(h.as_ref(), r).await
-    }
-    async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
-        match m.env.kind.as_str() {
-            "req.tester.run" => {
-                let r = plan::request(h.as_ref(), &self.lane.cfg.host, m).await?;
-                self.submit(h.as_ref(), r).await
-            }
-            "req.tester.again" => {
-                let d = get(h.as_ref(), field(&m.body, "id")?).await?;
-                self.again(h, m, &d.value).await
-            }
-            "req.tester.log" => {
-                let d = get(h.as_ref(), field(&m.body, "id")?).await?;
-                let leader = get(h.as_ref(), work(&d.value)).await?.value;
-                ensure!(leader["host"] == self.lane.cfg.host, "wrong log host");
-                if leader["gone"] == true {
-                    return Ok(Reply::value(
-                        json!({"gone":"with-task","task":task(&leader)}),
-                    ));
-                }
-                let bytes = self.lane.log(field(&leader, "id")?, &m.body)?;
-                Ok(Reply::value(json!({"data":STANDARD.encode(bytes)})))
-            }
-            _ => bail!("unknown request"),
-        }
-    }
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
         let d = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
@@ -1004,14 +973,14 @@ mod tests {
         let mut renewed = first.clone();
         renewed.env.time += chrono::Duration::seconds(1);
         let (a, b) = tokio::join!(
-            w.request(hub.clone(), &first),
-            w.request(hub.clone(), &renewed)
+            w.request(hub.as_ref(), &first),
+            w.request(hub.as_ref(), &renewed)
         );
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!(a.value, b.value);
         assert_ne!(a.repeated, b.repeated);
         renewed.env.sender = "deploy".into();
-        let err = w.request(hub.clone(), &renewed).await.unwrap_err();
+        let err = w.request(hub.as_ref(), &renewed).await.unwrap_err();
         assert_eq!(err.to_string(), "request id names another retry");
         assert_eq!(records(hub.as_ref()).await.unwrap().len(), 2);
     }

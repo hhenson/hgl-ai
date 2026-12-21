@@ -44,9 +44,12 @@ same `--thread THREAD` if supplied. For a request file, retry with
 `test override --request FILE --id ID` using the unchanged file.
 Run `test override` alone to list the available ways offline.
 
-The first `again` delivery binds the request ID, fixed envelope and body
-to one retry ID in a private hub document. Renewing the timestamp, deadline
-or reply inbox returns that same run.
+For `run`, `again` and `log`, the tester retries transient hub reads on
+the hub clock until the request deadline. Before queuing work, `run` and
+`again` bind the request ID, fixed envelope and body to one run ID in a
+private hub document. After a lost acknowledgement the tester checks the
+saved value. A committed binding lets submission finish past the deadline.
+Renewing the timestamp, deadline or reply inbox returns that same run.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending

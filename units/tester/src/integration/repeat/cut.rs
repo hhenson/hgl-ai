@@ -14,6 +14,7 @@ pub(super) struct Cut {
     create_reply: Mutex<Option<(String, oneshot::Receiver<()>)>>,
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
+    pub create_failed: Notify,
 }
 
 impl Cut {
@@ -23,6 +24,7 @@ impl Cut {
             create_reply: Mutex::default(),
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
+            create_failed: Notify::new(),
         })
     }
 
@@ -126,7 +128,11 @@ impl Hub for Cut {
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        let revision = self.hub.doc_create(name, value).await?;
+        let revision = self.hub.doc_create(name, value).await.inspect_err(|e| {
+            if matches!(e, HubError::Unreachable { .. }) {
+                self.create_failed.notify_one();
+            }
+        })?;
         let held = self
             .create_reply
             .lock()

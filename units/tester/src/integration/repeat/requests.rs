@@ -1,0 +1,137 @@
+//! Request recovery through the kit's reply and settlement boundary.
+use super::*;
+use chrono::Duration;
+
+const RUN: &str = "req.tester.run.v1";
+const LOG: &str = "req.tester.log.v1";
+
+pub(super) fn custom(p: &Player, built: &Value) -> Value {
+    let mut req = fixture(p, RUN, "custom.json");
+    req["env"]["about"] = built["env"]["about"].clone();
+    req["body"]["repo"] = "demo".into();
+    req["body"]["build"] = built["body"]["id"].clone();
+    req["body"]["steps"] = json!(["unit"]);
+    req["body"]["times"] = 1.into();
+    req
+}
+
+pub(super) async fn interrupted(service: &mut Running, cut: &cut::Cut, place: &Place) {
+    tokio::select! {
+        _ = cut.read_failed.notified() => {}
+        _ = service.wait(|s| s.settled.contains(place)) => panic!("settled before recovery"),
+    }
+    assert!(!service.status().settled.contains(place));
+}
+
+#[tokio::test]
+async fn run_recovers_lost_build_read_and_ambiguous_create_once() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let cut = cut::Cut::new(h.clone());
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let mut req = custom(&p, &built);
+    let id = req["body"]["id"].as_str().unwrap();
+    let key = format!("doc.tester.run.{id}");
+    let build = req["body"]["build"].as_str().unwrap();
+    cut.fail_next_read(&format!("doc.builder.build.{build}"));
+    let place = p.give_raw(RUN, &req).unwrap();
+    interrupted(&mut service, &cut, &place).await;
+    assert!(h.doc_get(&key).await.unwrap().is_none());
+
+    drop(cut.hold_create_reply(&key));
+    cut.fail_next_read(&key);
+    p.clock.advance(Duration::seconds(1));
+    interrupted(&mut service, &cut, &place).await;
+    assert_eq!(
+        h.doc_get(&key).await.unwrap().unwrap().value["status"],
+        "queued"
+    );
+    // The create took effect in time. Expiry must not abandon it.
+    p.clock.set(message(&req).env.until.unwrap());
+    let first = answer(&p, &mut service, &req, 0, place).await;
+    assert_eq!(first.state, State::Accepted);
+    assert_eq!(first.value, Some(json!({"id":id})));
+    w.drained().await;
+    req["env"]["time"] = "20261218T164608Z".into();
+    req["env"]["until"] = "20261218T164708Z".into();
+    req["env"]["reply"] = "_INBOX.bridge.renewed".into();
+    assert_eq!(ask(&mut p, &mut service, RUN, &req).await, first.repeated());
+    req["body"]["id"] = "20261218-181501-123456".into();
+    assert_eq!(
+        ask(&mut p, &mut service, RUN, &req).await.state,
+        State::Refused
+    );
+    w.drained().await;
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert_eq!(events(&p, "req.builder.artifact").len(), 2);
+    assert_eq!(events(&p, "note.test").len(), 1);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn lost_read_at_deadline_does_not_create_a_run() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cut = cut::Cut::new(p.connect("tester"));
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let req = custom(&p, &built);
+    let build = req["body"]["build"].as_str().unwrap();
+    let until = message(&req).env.until.unwrap();
+    p.clock.set(until - Duration::seconds(2));
+    let key = format!("doc.builder.build.{build}");
+    cut.fail_next_read(&key);
+    let place = p.give_raw(RUN, &req).unwrap();
+    interrupted(&mut service, &cut, &place).await;
+    cut.fail_next_read(&key);
+    p.clock.advance(Duration::seconds(1));
+    interrupted(&mut service, &cut, &place).await;
+    p.clock.set(until);
+    let reply = answer(&p, &mut service, &req, 0, place).await;
+    assert_eq!(reply.state, State::Refused);
+    assert!(reply.reason.unwrap().contains("late"));
+    assert!(
+        crate::service::records(cut.as_ref())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn log_retries_leader_read_and_preserves_permanent_refusals() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cut = cut::Cut::new(p.connect("tester"));
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let mut req = fixture(&p, LOG, "step.json");
+    let id = req["body"]["id"].as_str().unwrap();
+    let key = format!("doc.tester.run.{id}");
+    cut.doc_create(&key, json!({"id":id,"host":"test-a","gone":true}))
+        .await
+        .unwrap();
+    cut.fail_read_after(&key, 1);
+    let place = p.give_raw(LOG, &req).unwrap();
+    interrupted(&mut service, &cut, &place).await;
+    p.clock.advance(Duration::seconds(1));
+    let reply = answer(&p, &mut service, &req, 0, place).await;
+    assert_eq!(reply, Reply::value(json!({"gone":"with-task","task":null})));
+    req["env"]["id"] = "missing-log".into();
+    req["body"]["id"] = "20261218-181501-123456".into();
+    assert_eq!(
+        ask(&mut p, &mut service, LOG, &req).await,
+        Reply::refused("unknown run")
+    );
+    service.stop().await.unwrap();
+    w.shutdown().await;
+}
