@@ -643,13 +643,13 @@ impl Unit for Intake {
     }
 }
 
-/// A retry joins the retained record. Return the whole batch twice, first
-/// to the same reader and then to a service reopening the durable.
+/// A retry joins the retained record. Return the batch to the same reader,
+/// a reopened reader and finally a service running the request handler.
 pub async fn keeps_request_intake(f: &dyn Fixture) {
     let clock = f.clock();
     let asker = f.connect("asker").await;
-    let receiver = f.connect("intake").await;
-    let mut requests = receiver.requests("intake").await.unwrap();
+    let open = async || f.connect("intake").await.requests("intake").await.unwrap();
+    let mut requests = open().await;
     let start = crate::clock::whole_second_up(clock.now());
     let until = start + chrono::Duration::minutes(1);
     let ask = |id: &str| Draft::new("req.intake.x", json!({})).id(id);
@@ -663,6 +663,7 @@ pub async fn keeps_request_intake(f: &dyn Fixture) {
             got = next(&mut requests) => got,
         };
         let m = got.message.as_ref().unwrap();
+        assert_eq!(got.delivered, 1);
         assert_eq!(m.env.id, id);
         assert_eq!(m.place.stream, crate::hub::memory::REQUESTS);
         f.check_request_time(m).await;
@@ -685,17 +686,23 @@ pub async fn keeps_request_intake(f: &dyn Fixture) {
         assert_eq!(m.env, original.env);
     };
     clock.set(start + chrono::Duration::seconds(5));
-    for d in batch.drain(..) {
-        d.nak(Duration::ZERO).await.unwrap();
-    }
-    for original in &first {
-        let again = next(&mut requests).await;
-        assert_eq!(again.delivered, 2);
-        check(again.message.as_ref().unwrap(), original);
-        batch.push(again);
+    for count in [2, 3] {
+        for d in batch.drain(..) {
+            d.nak(Duration::ZERO).await.unwrap();
+        }
+        if count == 3 {
+            drop(requests);
+            clock.advance(chrono::Duration::seconds(5));
+            requests = open().await;
+        }
+        for original in &first {
+            let again = next(&mut requests).await;
+            assert_eq!(again.delivered, count);
+            check(again.message.as_ref().unwrap(), original);
+            batch.push(again);
+        }
     }
     drop(requests);
-    drop(receiver);
     clock.advance(chrono::Duration::seconds(5));
     for d in batch {
         d.nak(Duration::ZERO).await.unwrap();
@@ -789,7 +796,10 @@ pub async fn requests_by_host(f: &dyn Fixture) {
     let status = b.wait(|s| s.settled.contains(original.place())).await;
     assert_eq!(status.passed, [(original.place().clone(), sent.place)]);
     assert_eq!(status.answered, ["cut"]);
-    assert_eq!(reply(asker.request(cut.clone(), deadline()).await), first);
+    let retained = reply(asker.request(cut.clone(), deadline()).await);
+    assert!(first.accepted_at().is_some());
+    assert_eq!(retained.accepted_at(), first.accepted_at());
+    assert_eq!(retained, first);
     assert!(matches!(
         asker.request(cut.host("host-c"), deadline()).await,
         Err(HubError::Invalid(_))

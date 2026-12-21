@@ -1125,7 +1125,8 @@ impl Hub for MemoryClient {
         {
             let mut state = self.hub.lock();
             state.reply_seq += 1;
-            reply.place = Place::new("REPLY", state.reply_seq);
+            reply.place =
+                Place::new("REPLY", state.reply_seq).with_accepted_at(self.hub.clock.now());
             state.answered.push((subject.clone(), reply.clone()));
             state.replies.insert(subject, reply);
         }

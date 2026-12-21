@@ -435,6 +435,9 @@ pub fn is_kind(s: &str) -> bool {
 
 /// A message's place: its stream and a number there that only rises and that no two
 /// messages of the stream share. Two places of one stream are in the hub's order.
+/// Reader metadata is private. Replace `Place { stream, seq }` literals with
+/// `Place::new(&stream, seq)` and patterns with `Place { stream, seq, .. }`.
+/// Serialized places still contain only `stream` and `seq`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Place {
     pub stream: String,
@@ -531,8 +534,8 @@ enum NoteTarget<'a> {
 }
 
 impl Message {
-    /// When the hub stored this record. Both hubs supply it on request
-    /// delivery, including redelivery. Use `place.seq` for stream order.
+    /// When the hub stored this record. Both hubs supply it on requests
+    /// and replies, including redelivery. Use `place.seq` for stream order.
     /// Decoding wire bytes with a bare [`Place::new`] gives `None`.
     pub fn accepted_at(&self) -> Option<Time> {
         self.place.accepted_at
