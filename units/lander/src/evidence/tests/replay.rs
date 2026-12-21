@@ -16,6 +16,63 @@ fn turns() -> (Message, Message, Message) {
     (start, stationary, next)
 }
 
+// The pin-to-implementor handoff in #2658, with the same first writer
+// whether the bridge pushed immediately or finished the round on recovery.
+#[test]
+fn pin_handoff_keeps_the_contributor_and_refuses_contradictory_stamps() {
+    let (mut start, mut pin, mut next) = turns();
+    for m in [&mut start, &mut pin] {
+        m.body["seat"]["role"] = json!("pin");
+        m.body["role"] = json!("pin-updater");
+        m.body["family"] = json!(null);
+        for key in ["model", "account", "runtime"] {
+            m.body.as_object_mut().unwrap().remove(key);
+        }
+    }
+    let mut done = evt!("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 9);
+    start.place.seq = 7;
+    pin.place.seq = 8;
+    next.place.seq = 10;
+    pin.body["end_head"] = done.body["end_head"].clone();
+    next.body["start_head"] = done.body["end_head"].clone();
+    next.body["from_turn"] = json!(pin.env.id);
+    done.body["from_turn"] = json!(pin.env.id);
+    for key in ["id", "seat", "family"] {
+        done.body[key] = pin.body[key].clone();
+    }
+    for recovered in [false, true] {
+        pin.body["forge_has"] = json!(!recovered);
+        let mut valid = vec![start.clone(), pin.clone(), next.clone()];
+        if recovered {
+            valid.push(done.clone());
+        }
+        for _ in 0..2 {
+            let facts = chain(&valid).unwrap();
+            assert_eq!(facts.families, BTreeSet::from(["gpt".into()]));
+            assert_eq!(
+                facts.seats,
+                BTreeSet::from(["worker.pin.demo.12".into(), "worker.impl.demo.12".into()])
+            );
+            for (i, m) in valid.iter().enumerate().filter(|(_, m)| m.place.seq != 10) {
+                let mut bad = valid.clone();
+                bad[i].body["account"] = json!("claude-a");
+                assert!(chain(&bad).is_err(), "account at {}", m.place.seq);
+            }
+            for (key, value) in [("role", "implementor"), ("model", "claude-opus-5-5")] {
+                let mut bad = valid.clone();
+                for m in bad.iter_mut().filter(|m| matches!(m.place.seq, 7 | 8)) {
+                    m.body[key] = json!(value);
+                    if key == "model" {
+                        m.body["family"] = json!("claude");
+                    }
+                }
+                assert!(chain(&bad).is_err(), "{key}");
+            }
+            valid.reverse();
+        }
+    }
+}
+
 #[test]
 fn optional_about_does_not_hide_a_task_or_replace_required_stamps() {
     let (_, mut stationary, next) = turns();
@@ -219,6 +276,68 @@ fn a_bad_stamp_cannot_claim_a_checkout_or_move_a_replayed_finding() {
     let later = check(&events, false);
     assert_eq!(later.change.last_finding, Fact::Known(Some(65)));
     assert!(!judge(Ok(&doc), &later.change, &later.receipts).holds());
+}
+
+#[test]
+fn fresh_sol_and_astra_survive_exact_copies_but_not_a_new_finding() {
+    let doc = policy(1, DEC14);
+    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
+    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
+    issue.body["number"] = json!(12);
+    for defect in ["reviewer", "identity", "model", "checkout"] {
+        let mut finding = sol_or_astra(53, true, "test-final");
+        finding.body["verdict"] = json!("findings");
+        finding.body["findings"] = json!([{"rule":"PC-10"}]);
+        match defect {
+            "reviewer" => finding.body["reviewer"]["role"] = json!("review"),
+            "identity" => finding.body["receipt_identity"][1] = json!("other"),
+            "model" => finding.env.model = Some("other".into()),
+            _ => finding.body["receipt_checkout"]["main"] = json!(BASE),
+        }
+        let first = sol_or_astra(41, false, "test-first");
+        let mut replay = first.clone();
+        replay.place.seq = 60;
+        let mut copy = replay.clone();
+        copy.place.seq = 61;
+        copy.env.id = "another-sol-id".into();
+        let mut again = finding.clone();
+        again.place.seq = 64;
+        again.env.id = "another-finding-id".into();
+        let mut events = [
+            again,
+            sol_or_astra(63, true, "test-final"),
+            sol_or_astra(62, false, "test-first"),
+            copy,
+            replay,
+            finding,
+            first,
+            issue.clone(),
+            writer(),
+        ];
+        for revoke in [false, true] {
+            let facts = Checked::check(
+                target(),
+                &events,
+                |s| s == BASE,
+                |_| unreachable!(),
+                |_, seq| revoke && seq <= 53,
+            )
+            .unwrap();
+            assert_eq!(
+                facts.change.last_finding,
+                Fact::Known((!revoke).then_some(53))
+            );
+            let result = judge(Ok(&doc), &facts.change, &facts.receipts);
+            let Outcome::Holds { stages, .. } = &result.outcome else {
+                panic!("{defect} {result}")
+            };
+            assert_eq!(stages.iter().map(|s| s.seq).collect::<Vec<_>>(), [62, 63]);
+        }
+        events[0].body["evidence"] = json!("another issue");
+        let facts = check(&events, false);
+        assert_eq!(facts.change.last_finding, Fact::Known(Some(64)));
+        assert!(!judge(Ok(&doc), &facts.change, &facts.receipts).holds());
+    }
 }
 
 #[test]
