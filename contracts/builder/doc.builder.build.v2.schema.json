@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "asked": {
-      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (the asker: `sender`, `seat`, `role`, `about`) and its body. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id, with the inputs it resolved to.",
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.builder.run` as taken, its envelope (including the original ask id, `sender`, `seat` or `seat_parts`, `role` and `about`) and its body. For a role, check the bridge and role, use its stamped seat and refuse a conflicting body. A worker or topic omits `body.notify`. A control seat may repeat its name there. Carry `asked.request.env.id` in result and note `about.ask`, including on replay. `event`: the event that started it with no request (`evt.lander.landed` for an artifact), by kind and envelope id, with the inputs it resolved to.",
       "type": "object",
       "properties": {
         "request": {
@@ -39,9 +39,14 @@
       "pattern": "^[a-z][a-z0-9-]{0,31}$"
     },
     "notify": {
-      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
+      "description": "v2 `BuildJob.notify`, carried on (added): the asking control seat's name alone. Never read a worker or topic from a name.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "notify_parts": {
+      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. Copy the authenticated bridge stamp from `asked.request.env.seat_parts` unchanged.",
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },
     "test": {
       "description": "Added (card): what is to be tested once it has built, as `evt.builder.built` hands it on: `release` alone after a gate, Ready, release or artifact build; the named `steps`, each run `times`, after a role's build. Absent: not yet built, failed, or an `iterate` build that asked no tests.",

@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "id": "20261220-040200-cd0002",
+  "repo": "final-x",
+  "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261220T040200Z",
+  "log_dir": "",
+  "status": "pass",
+  "steps": [{"name": "unit", "status": "pass"}],
+  "tests": {"passed": 2, "failed": 0, "skipped": 0},
+  "build": "20261220-040100-ab0002",
+  "builder": "build-a",
+  "full": true,
+  "kind": "custom",
+  "purpose": "iterate",
+  "unit": "demo",
+  "times": 2,
+  "notify_parts": {"kind": "worker", "role": "review", "repo": "final-x", "issue": 7},
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "built-iterate-review-final-x",
+      "build": "20261220-040100-ab0002",
+      "purpose": "iterate",
+      "unit": "demo",
+      "steps": ["unit"],
+      "times": 2,
+      "notify_parts": {"kind": "worker", "role": "review", "repo": "final-x", "issue": 7},
+      "ask": "ask-iterate-review-final-x"
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "env": {
+    "id": "built-custom-final-review-x",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261220T050130Z",
+    "sender": "builder",
+    "about": {
+      "repo": "x",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-custom-final-review-x"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261220-050100-ab0003",
+    "repo": "x",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "build-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "started_at": "20261220T050100Z",
+    "log_dir": "",
+    "purpose": "custom",
+    "unit": "demo",
+    "notify_parts": {"kind": "worker", "role": "review-final", "repo": "x", "issue": 7},
+    "recipe_rev": 41,
+    "status": "pass",
+    "steps": [{"name": "pack", "status": "pass", "artifacts": ["artifacts/pack/tests/probe"]}],
+    "for": "20261220-010000-abcdef",
+    "test": {"steps": ["probe"], "times": 2}
+  }
+}
