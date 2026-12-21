@@ -617,6 +617,16 @@ impl Proof<'_> {
         let unit = string(&row["unit"]);
         let version = string(&row["version"]);
         let key = platform(row);
+        // A directly packed artifact can predate the index. A later
+        // restatement of it must not change which build the package proves.
+        if self
+            .hub
+            .doc_get(&format!("doc.builder.build.{id}"))
+            .await?
+            .is_some_and(|d| artifact_matches(&d.value, unit, version, &key))
+        {
+            return Ok(Some(id.into()));
+        }
         let mut candidates: Vec<_> = plan
             .builds
             .iter()
@@ -640,14 +650,8 @@ impl Proof<'_> {
                 return Ok(Some(artifact.clone()));
             }
         }
-        // A directly packed artifact can predate the index. Never retry
-        // an unlinked gate or Ready ask in place of a landed artifact.
-        Ok(self
-            .hub
-            .doc_get(&format!("doc.builder.build.{id}"))
-            .await?
-            .filter(|d| artifact_matches(&d.value, unit, version, &key))
-            .map(|_| id.to_owned()))
+        // Never retry an unlinked gate or Ready ask in place of an artifact.
+        Ok(None)
     }
 
     async fn packed(&self, plan: &Plan, op: &Operation, key: &str, build: &Value) -> Result<()> {

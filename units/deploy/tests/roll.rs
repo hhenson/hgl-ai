@@ -2357,9 +2357,7 @@ async fn rollback_requires_a_known_installed_version() {
     running.stop().await.unwrap();
 }
 
-// resolve_packages writes work(artifact), even though the version belongs
-// to the landed artifact. Ready work has no merge base at all.
-async fn packed_reuse(f: &Fleet, purpose: &str) -> (Value, Value) {
+async fn packed_pair(f: &Fleet) -> (Value, Value) {
     f.seed_with_package(
         "builder",
         Some(json!([{
@@ -2368,6 +2366,45 @@ async fn packed_reuse(f: &Fleet, purpose: &str) -> (Value, Value) {
     )
     .await;
     let (mut artifact, run) = fresh_pair(f).await;
+    artifact["asked"]["event"]["body"]["cold"] = json!(false);
+    artifact["tree"] = run["tree"].clone();
+    (artifact, run)
+}
+
+#[tokio::test(start_paused = true)]
+async fn directly_packed_artifact_predating_the_index_survives_restatement() {
+    for restated in [false, true] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        let (mut artifact, _) = packed_pair(&f).await;
+        // Only the document survives for the build named in the package.
+        let mut direct = artifact.clone();
+        direct["id"] = json!(INPUT);
+        direct["asked"]["event"]["body"]["id"] = json!(INPUT);
+        f.check("doc.builder.build.v2", &direct);
+        f.hub("builder")
+            .doc_create(&format!("doc.builder.build.{INPUT}"), direct)
+            .await
+            .unwrap();
+        if restated {
+            artifact["reused"] = json!({"from":INPUT,"host":artifact["host"],"how":"pass"});
+            f.result(artifact).await;
+        }
+        request_signed_roll(&f, &key, "release", PACKAGE).await;
+        let p = f.tick().await;
+        assert!(!p.builds.contains_key(INPUT));
+        assert_eq!(p.builds.contains_key(FRESH_BUILD), restated);
+        assert!(p.flight.is_some(), "restated={restated} {:?}", p.blocked);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        assert_eq!(f.report().await["units"]["release"]["build"], PACKAGE);
+        running.stop().await.unwrap();
+    }
+}
+
+// resolve_packages writes work(artifact), even though the version belongs
+// to the landed artifact. Ready work has no merge base at all.
+async fn packed_reuse(f: &Fleet, purpose: &str) -> (Value, Value) {
+    let (mut artifact, run) = packed_pair(f).await;
     let mut maker = example("builder/doc.builder.build.v2.examples/ok/gate-pass-replaced");
     maker.as_object_mut().unwrap().remove("replaced");
     maker["id"] = json!(INPUT);
@@ -2387,8 +2424,6 @@ async fn packed_reuse(f: &Fleet, purpose: &str) -> (Value, Value) {
         maker["asked"]["request"] = ask;
     }
     maker["asked"]["request"]["body"]["id"] = json!(INPUT);
-    artifact["asked"]["event"]["body"]["cold"] = json!(false);
-    artifact["tree"] = maker["tree"].clone();
     artifact["reused"] = json!({"from":INPUT,"host":maker["host"],"how":"pass"});
     f.result(maker).await;
     (artifact, run)
@@ -2421,7 +2456,13 @@ async fn packed_gate_and_ready_work_prove_the_landed_version() {
 
 #[tokio::test(start_paused = true)]
 async fn packed_work_requires_the_exact_landed_restatement() {
-    for mismatch in ["maker", "tree", "version", "host", "evidence"] {
+    for (mismatch, reason) in [
+        ("maker", "no landed artifact for packed work"),
+        ("tree", "different work at"),
+        ("version", "no landed artifact for packed work"),
+        ("host", "invalid packed maker"),
+        ("evidence", "no landed artifact for packed work"),
+    ] {
         let key = Credential::generate("signer").unwrap();
         let (f, running) = signed_memory(&key).await;
         let (mut artifact, _) = packed_reuse(&f, "gate").await;
@@ -2454,10 +2495,44 @@ async fn packed_work_requires_the_exact_landed_restatement() {
         request_signed_roll(&f, &key, "release", PACKAGE).await;
         let p = f.tick().await;
         assert!(p.flight.is_none(), "{mismatch}");
-        let blocked = p.blocked.unwrap();
-        assert!(
-            blocked.contains(INPUT) || blocked.contains(FRESH_BUILD),
-            "{mismatch} {blocked}"
+        assert_eq!(p.blocked, Some(format!("{reason} {INPUT}")), "{mismatch}");
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn packed_maker_requires_a_gate_with_base_or_ready_without_base() {
+    for (purpose, field, value) in [
+        ("ready", "purpose", Some("custom")),
+        ("ready", "base_sha", Some(OLD)),
+        ("gate", "base_sha", None),
+        ("gate", "head", None),
+    ] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        let (artifact, _) = packed_reuse(&f, purpose).await;
+        f.result(artifact).await;
+        // The document schema permits these shapes. Deploy must reject
+        // them when rechecking the work under the landed artifact.
+        let h = f.hub("builder");
+        let path = format!("doc.builder.build.{INPUT}");
+        let mut maker = h.doc_get(&path).await.unwrap().unwrap();
+        if let Some(value) = value {
+            maker.value[field] = json!(value);
+        } else {
+            maker.value.as_object_mut().unwrap().remove(field);
+        }
+        f.check("doc.builder.build.v2", &maker.value);
+        h.doc_update(&path, maker.value, maker.revision)
+            .await
+            .unwrap();
+        request_signed_roll(&f, &key, "release", PACKAGE).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none(), "{purpose} {field}");
+        assert_eq!(
+            p.blocked,
+            Some(format!("invalid packed maker {INPUT}")),
+            "{purpose} {field}"
         );
         running.stop().await.unwrap();
     }
