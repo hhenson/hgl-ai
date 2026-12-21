@@ -32,8 +32,22 @@ static PATTERNS: LazyLock<HashMap<String, Regex>> = LazyLock::new(|| {
     out
 });
 
+const MAX_DEPTH: usize = 64; // Match the kit's schema checker.
+
+/// Return both the enclosing document for further references and the selected schema.
+fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
+    let (file, pointer) = r.split_once('#').unwrap_or((r, ""));
+    let root = if file.is_empty() {
+        root
+    } else {
+        FILES.get(file.rsplit('/').next()?.strip_suffix(".schema.json")?)?
+    };
+    let target = root.pointer(pointer)?;
+    (target.is_object() || target.is_boolean()).then_some((root, target))
+}
+
 pub fn accepts(id: &str, v: &Value) -> bool {
-    FILES.get(id).is_some_and(|s| check(s, v))
+    FILES.get(id).is_some_and(|s| check(s, s, v, 0))
 }
 pub fn events() -> Vec<&'static str> {
     FILES
@@ -46,20 +60,26 @@ pub fn events() -> Vec<&'static str> {
         .collect()
 }
 pub fn declares(id: &str, field: &str, body: &Value) -> bool {
-    let Some(schema) = FILES.get(id) else {
+    FILES
+        .get(id)
+        .is_some_and(|s| declares_in(s, s, field, body, 0))
+}
+fn declares_in(root: &Value, schema: &Value, field: &str, body: &Value, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
         return false;
-    };
+    }
     schema["properties"].get(field).is_some()
         || schema["$ref"]
             .as_str()
-            .and_then(|r| r.rsplit('/').next()?.strip_suffix(".schema.json"))
-            .is_some_and(|target| declares(target, field, body))
+            .and_then(|r| resolve(root, r))
+            .is_some_and(|(doc, target)| declares_in(doc, target, field, body, depth + 1))
         || super::rows(&schema["oneOf"])
             .iter()
-            .any(|arm| arm["properties"].get(field).is_some() && check(arm, body))
+            .any(|arm| arm["properties"].get(field).is_some() && check(root, arm, body, depth))
 }
 pub fn field(id: &str, k: &str, v: &Value) -> bool {
-    check(&FILES[id]["properties"][k], v)
+    let root = &FILES[id];
+    check(root, &root["properties"][k], v, 0)
 }
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {
@@ -73,17 +93,14 @@ fn of_type(t: &Value, v: &Value) -> bool {
         _ => false,
     }
 }
-fn check(s: &Value, v: &Value) -> bool {
-    if let Some(r) = s["$ref"].as_str() {
-        let name = r
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .strip_suffix(".schema.json")
-            .unwrap();
-        if !accepts(name, v) {
-            return false;
-        }
+fn check(root: &Value, s: &Value, v: &Value, depth: usize) -> bool {
+    if depth > MAX_DEPTH || s.as_bool() == Some(false) {
+        return false;
+    }
+    if let Some(r) = s["$ref"].as_str()
+        && !resolve(root, r).is_some_and(|(doc, target)| check(doc, target, v, depth + 1))
+    {
+        return false;
     }
     if let Some(t) = s.get("type")
         && !of_type(t, v)
@@ -109,12 +126,12 @@ fn check(s: &Value, v: &Value) -> bool {
                     s["properties"]
                         .get(k)
                         .or_else(|| s.get("additionalProperties"))
-                        .is_none_or(|field| check(field, x))
+                        .is_none_or(|field| check(root, field, x, depth))
                 })
         }
         Value::Array(a) => s
             .get("items")
-            .is_none_or(|item| a.iter().all(|x| check(item, x))),
+            .is_none_or(|item| a.iter().all(|x| check(root, item, x, depth))),
         Value::String(text) => {
             s["pattern"]
                 .as_str()
@@ -132,9 +149,13 @@ fn check(s: &Value, v: &Value) -> bool {
         }
         _ => true,
     };
-    ok && s["oneOf"]
-        .as_array()
-        .is_none_or(|a| a.iter().filter(|sub| check(sub, v)).take(2).count() == 1)
+    ok && s["oneOf"].as_array().is_none_or(|a| {
+        a.iter()
+            .filter(|sub| check(root, sub, v, depth))
+            .take(2)
+            .count()
+            == 1
+    })
 }
 /// Two JSON numbers in order, exactly: an integer against a float too.
 fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
@@ -173,5 +194,38 @@ fn same(a: &Value, b: &Value) -> bool {
             x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| same(a, b)))
         }
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn seat_parts_resolves_in_the_envelope_inside_an_aside() {
+        let mut doc: Value = serde_json::from_str(include_str!(
+            "../../../contracts/state/doc.state.unit.v1.examples/ok/one-aside.json"
+        ))
+        .unwrap();
+        let env = &mut doc["aside"][0]["message"]["env"];
+        env["role"] = json!("implementor");
+        env["seat_parts"] = json!({"kind":"worker", "repo":"r", "issue":1, "role":"impl"});
+        assert!(accepts("doc.state.unit.v1", &doc));
+        doc["aside"][0]["message"]["env"]["seat_parts"]["issue"] = json!(0);
+        assert!(!accepts("doc.state.unit.v1", &doc));
+    }
+
+    #[test]
+    fn references_follow_fragments_and_reject_missing_or_cyclic_targets() {
+        let schema = json!({"$ref": "../common/envelope.v1.schema.json#/properties/seat_parts"});
+        let topic = json!({"kind":"topic", "repo":"r", "issue":1, "name":"build"});
+        assert!(check(&schema, &schema, &topic, 0));
+        assert!(declares_in(&schema, &schema, "name", &topic, 0));
+        for r in ["#/missing", "#"] {
+            let schema = json!({"$ref": r});
+            assert!(!check(&schema, &schema, &topic, 0));
+            assert!(!declares_in(&schema, &schema, "name", &topic, 0));
+        }
     }
 }
