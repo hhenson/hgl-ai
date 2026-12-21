@@ -1351,6 +1351,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             set: set_trees.iter().map(|(_, t)| t.clone()).collect(),
             checkout: cwd.clone(),
             git: self.trees.git().clone(),
+            branch_prefix: self.cfg.github.branch_prefix.clone(),
             owner,
             repo_owners,
             family: r.family.to_string(),
