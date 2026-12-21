@@ -98,6 +98,16 @@ impl Fleet {
         self.seed_with_package("builder", None).await;
     }
     async fn seed_with_package(&self, input_unit: &str, packed: Option<Value>) {
+        self.seed_platforms(input_unit, packed, &["linux-x86_64"], true)
+            .await;
+    }
+    async fn seed_platforms(
+        &self,
+        input_unit: &str,
+        packed: Option<Value>,
+        platforms: &[&str],
+        include_deploy: bool,
+    ) {
         let mut host = Host {
             running_version: "1".into(),
             started_at: BOOT.into(),
@@ -110,13 +120,13 @@ impl Fleet {
             .doc_create(RULES, json!({}))
             .await
             .unwrap();
-        let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-override");
+        let mut landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
         landed["body"]["merge"]["resulting_main"] = json!(MAIN);
         landed["body"]["merge"]["merge_commit"] = json!(MAIN);
-        let mut units = vec![
-            (input_unit, BUILD, RUN),
-            ("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"),
-        ];
+        let mut units = vec![(input_unit, BUILD, RUN)];
+        if include_deploy {
+            units.push(("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"));
+        }
         if packed.is_some() {
             units.push((
                 "release",
@@ -126,10 +136,15 @@ impl Fleet {
         }
         landed["body"]["units"] = json!([]);
         for (name, _, _) in &units {
+            let gate = if *name == input_unit {
+                platforms
+            } else {
+                &["linux-x86_64"]
+            };
             landed["body"]["units"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"unit":name,"platforms":["linux-x86_64"]}));
+                .push(json!({"unit":name,"platforms":gate}));
             let mut r = Record {
                 build: BASE.into(),
                 ..Default::default()
@@ -142,7 +157,7 @@ impl Fleet {
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(
                     dir.join("unit.toml"),
-                    format!("name = '{name}'\njob = 'demo'\nplatforms = ['linux-x86_64']\n"),
+                    format!("name = '{name}'\njob = 'demo'\nplatforms = {gate:?}\n"),
                 )
                 .unwrap();
             }
@@ -178,20 +193,14 @@ impl Fleet {
                 let path = self.dir.path().join(MAIN).join("release/release.toml");
                 std::fs::write(path, toml::to_string(&list).unwrap()).unwrap();
             }
-            let mut doc = b.clone();
-            doc["asked"] = example(
+            b["asked"] = example(
                 "builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed",
             )["asked"]
                 .clone();
             for key in ["id", "unit", "head"] {
-                doc["asked"]["event"]["body"][key] = b[key].clone();
+                b["asked"]["event"]["body"][key] = b[key].clone();
             }
-            self.check("doc.builder.build.v2", &doc);
-            self.hub("builder")
-                .doc_create(&format!("doc.builder.build.{build}"), doc)
-                .await
-                .unwrap();
-            self.publish("builder", "built", b).await;
+            self.result(b).await;
             let mut v =
                 example("tester/evt.tester.verdict.v1.examples/ok/gate-pass")["body"].clone();
             v["unit"] = json!(unit);
@@ -200,20 +209,41 @@ impl Fleet {
             v["base_sha"] = json!(MAIN);
             v["id"] = json!(run);
             v["build"] = json!(build);
-            let mut doc = v.clone();
-            doc.as_object_mut().unwrap().remove("word");
-            doc["asked"] =
+            v.as_object_mut().unwrap().remove("word");
+            v["asked"] =
                 example("tester/doc.tester.run.v1.examples/ok/release-replaced")["asked"].clone();
             for key in ["unit", "purpose", "build"] {
-                doc["asked"]["event"][key] = v[key].clone();
+                v["asked"]["event"][key] = v[key].clone();
             }
-            self.check("doc.tester.run.v1", &doc);
-            self.hub("tester")
-                .doc_create(&format!("doc.tester.run.{run}"), doc)
-                .await
-                .unwrap();
-            self.publish("tester", "verdict", v).await;
+            self.result(v).await;
         }
+    }
+
+    async fn work(&self, unit: &str, kind: &str, id: &str) -> Value {
+        self.hub(unit)
+            .doc_get(&format!("doc.{unit}.{kind}.{id}"))
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+    }
+    async fn result(&self, mut doc: Value) {
+        let (unit, event, kind, schema) = if doc["kind"] == "release" {
+            ("tester", "verdict", "run", "doc.tester.run.v1")
+        } else {
+            ("builder", "built", "build", "doc.builder.build.v2")
+        };
+        self.check(schema, &doc);
+        let id = doc["id"].as_str().unwrap();
+        self.hub(unit)
+            .doc_create(&format!("doc.{unit}.{kind}.{id}"), doc.clone())
+            .await
+            .unwrap();
+        doc.as_object_mut().unwrap().remove("asked");
+        if unit == "tester" {
+            doc["word"] = doc["status"].clone();
+        }
+        self.publish(unit, event, doc).await;
     }
 
     async fn tick(&self) -> Plan {
@@ -231,6 +261,7 @@ impl Fleet {
             .unwrap()
             .unwrap();
         self.check("doc.deploy.set.v1", &doc.value);
+        assert!(doc.value.get("rehearsal").is_none());
         serde_json::from_value(doc.value).unwrap()
     }
 
@@ -248,45 +279,8 @@ impl Fleet {
         m.clone()
     }
 
-    async fn rehearse(&self) {
-        let (p, m) = tokio::join!(
-            async {
-                let p = self.tick().await;
-                assert_eq!(p.blocked, None);
-                p
-            },
-            self.answer("tester", "req.tester.run", Value::Null)
-        );
-        assert!(p.flight.is_none());
-        self.pass_rehearsal(&m, m.body["id"].as_str().unwrap())
-            .await;
-    }
-
-    async fn pass_rehearsal(&self, m: &Message, id: &str) {
-        let mut v =
-            example("tester/evt.tester.verdict.v1.examples/ok/rehearsal-fail")["body"].clone();
-        v["id"] = json!(id);
-        v["set"] = m.body["set"].clone();
-        v["word"] = json!("pass");
-        v["status"] = json!("pass");
-        v["steps"][0]["status"] = json!("pass");
-        v["steps"][0]["exit"] = json!(0);
-        v.as_object_mut().unwrap().remove("reason");
-        let mut doc = v.clone();
-        doc.as_object_mut().unwrap().remove("word");
-        doc["asked"] = json!({"request":{"env":m.env,"body":m.body}});
-        self.check("doc.tester.run.v1", &doc);
-        self.hub("tester")
-            .doc_create(
-                &format!("doc.tester.run.{}", v["id"].as_str().unwrap()),
-                doc,
-            )
-            .await
-            .unwrap();
-        self.publish("tester", "verdict", v).await;
-    }
     async fn apply(&self, p: &Plan, helper: &Fake) -> Result<()> {
-        Store::load(self.hub("deploy"), "demo")
+        Store::load(self.hub("deploy"), &self.opts.host)
             .await?
             .apply(p, &self.opts, &self.schemas, helper)
             .await
@@ -299,11 +293,12 @@ impl Fleet {
 
     async fn story(&self) {
         self.seed().await;
-        self.rehearse().await;
         let p = self.tick().await;
         assert!(p.flight.is_some(), "{:?}", p.blocked);
         let f = p.flight.as_ref().unwrap();
         assert_eq!(f.op().unit, "builder");
+        assert!(f.force.is_none() && f.request.is_none());
+        f.signed.verify("demo", &self.opts.keys).unwrap();
         assert_eq!(self.tick().await.flight.unwrap().id(), f.id());
         let first = Fake::new(false);
         self.apply(&p, &first).await.unwrap();
@@ -337,7 +332,7 @@ struct Fake {
     image: Mutex<Inspection>,
     calls: Mutex<Vec<&'static str>>,
     fail: bool,
-    replace: Option<Arc<dyn Hub>>,
+    replace: Option<(Arc<dyn Hub>, String)>,
     broken: bool,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
@@ -382,8 +377,8 @@ impl Helper for Fake {
     }
     async fn check(&self, _: &dyn Hub, _: &Value, main: &Image, base: &Image) -> Result<()> {
         self.log("check");
-        if let Some(h) = &self.replace {
-            replace(h.as_ref(), &format!("doc.builder.build.{BUILD}")).await;
+        if let Some((hub, key)) = &self.replace {
+            replace(hub.as_ref(), key).await;
         }
         *self.image.lock().unwrap() = Inspection::Complete {
             installed: base.clone(),
@@ -458,7 +453,6 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     let (hub, _) = MemoryHub::scripted();
     for subject in [
         "req.deploy.roll",
-        "req.tester.run",
         "req.rules.set",
         "req.builder.again",
         "req.tester.again",
@@ -546,13 +540,35 @@ async fn replace(h: &dyn Hub, key: &str) {
     h.doc_update(key, d.value, d.revision).await.unwrap();
 }
 #[tokio::test(start_paused = true)]
-async fn landing_during_the_install_intent_invalidates_the_ticket() {
+async fn run_replaced_after_staging_cancels_install() {
     let (f, running) = memory().await;
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let mut local = Fake::new(false);
-    local.replace = Some(f.clients["builder"].clone());
+    local.replace = Some((f.clients["tester"].clone(), format!("doc.tester.run.{RUN}")));
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+    let r = f.report().await;
+    assert_eq!(r["units"]["builder"]["build"], BASE);
+    assert!(
+        r["units"]["builder"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains(RUN)
+    );
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn build_replaced_after_staging_cancels_install() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = f.tick().await;
+    let mut local = Fake::new(false);
+    local.replace = Some((
+        f.clients["builder"].clone(),
+        format!("doc.builder.build.{BUILD}"),
+    ));
     f.apply(&p, &local).await.unwrap();
     assert_eq!(*local.calls.lock().unwrap(), ["check"]);
     let r = f.report().await;
@@ -574,13 +590,13 @@ async fn landing_during_the_install_intent_invalidates_the_ticket() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replaced_release_run_prevents_even_a_rehearsal() {
+async fn replaced_release_run_prevents_an_order() {
     let (f, running) = memory().await;
     f.seed().await;
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     let p = f.tick().await;
     assert!(p.blocked.unwrap().contains(RUN));
-    assert!(p.flight.is_none() && p.release.rehearsal.is_none());
+    assert!(p.flight.is_none());
     let (_, m) = tokio::join!(
         f.tick(),
         f.answer("tester", "req.tester.again", json!({"id":RUN}))
@@ -593,7 +609,6 @@ async fn replaced_release_run_prevents_even_a_rehearsal() {
 async fn intervening_landing_or_lost_revision_prevents_install() {
     let (f, running) = memory().await;
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let local = Fake::new(false);
     let hub = f.hub("deploy");
@@ -624,7 +639,6 @@ async fn intervening_landing_or_lost_revision_prevents_install() {
 async fn interrupted_helper_recovers_without_forge_and_failed_restore_stays_broken() {
     let (f, running) = memory().await;
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let mut helper = Fake::new(true);
     helper.broken = true;
@@ -651,7 +665,6 @@ async fn provider_waits_for_both_installed_and_kept_consumers() {
         let orig = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, format!("{orig}{text}\n")).unwrap();
     }
-    f.rehearse().await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
     f.apply(&p, &Fake::new(false)).await.unwrap();
@@ -663,7 +676,6 @@ async fn provider_waits_for_both_installed_and_kept_consumers() {
 
 async fn interrupted(f: &Fleet) -> (Plan, Fake) {
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let mut local = Fake::new(false);
     local.stop = Some(tokio::sync::Notify::new());
@@ -774,7 +786,6 @@ async fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
         .publish(Draft::new("evt.builder.up", up.clone()))
         .await
         .unwrap();
-    f.rehearse().await;
     let p = f.tick().await;
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
@@ -836,7 +847,7 @@ async fn gate_work_replaced_under_a_restated_build() {
     f.publish("builder", "built", b).await;
     let p = f.tick().await;
     assert!(p.blocked.unwrap().contains(maker));
-    assert!(p.flight.is_none() && p.release.rehearsal.is_none());
+    assert!(p.flight.is_none());
     let (_, m) = tokio::join!(
         f.tick(),
         f.answer("builder", "req.builder.again", json!({"id":BUILD}))
@@ -852,7 +863,6 @@ async fn gate_work_replaced_under_a_restated_build() {
 async fn explicit_override_still_requires_a_landing_and_build() {
     let (f, running) = memory().await;
     f.seed().await;
-    f.rehearse().await;
     let h = f.hub("operator");
     let args = |version: &str| {
         [
@@ -861,14 +871,18 @@ async fn explicit_override_still_requires_a_landing_and_build() {
             "roll",
             &format!("builder@{version}"),
             "--reason",
-            "rehearsal unavailable",
+            "release tests unavailable",
         ]
         .map(String::from)
     };
     assert!(hgl_ai_deploy::command(h, &args(OLD)).await.is_err());
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert!(f.tick().await.flight.is_none());
     hgl_ai_deploy::command(h, &args(MAIN)).await.unwrap();
-    let p = f.tick().await;
+    let (p, _) = tokio::join!(
+        f.tick(),
+        f.answer("tester", "req.tester.again", json!({"id":RUN}))
+    );
     let order = p.flight.as_ref().unwrap();
     assert!(order.force.is_some());
     assert_eq!(order.op().build, BUILD);
@@ -882,7 +896,6 @@ async fn explicit_override_still_requires_a_landing_and_build() {
 async fn idle_with_identified_incomplete_slots_restores_the_journal_pair() {
     let (f, running) = memory().await;
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let local = Fake::new(false);
     let (candidate, prior) = pair();
@@ -904,7 +917,6 @@ async fn idle_with_identified_incomplete_slots_restores_the_journal_pair() {
 async fn idle_without_resolvable_slots_stops_before_rollback_or_build() {
     let (f, running) = memory().await;
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let local = Fake::new(false);
     let (candidate, mut prior) = pair();
@@ -920,7 +932,6 @@ async fn idle_without_resolvable_slots_stops_before_rollback_or_build() {
 
 async fn history(f: &Fleet, bytes: usize) -> Plan {
     f.seed().await;
-    f.rehearse().await;
     let p = f.tick().await;
     let h = f.hub("deploy");
     let mut d = h.doc_get(HOST).await.unwrap().unwrap();
@@ -1035,53 +1046,171 @@ async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rehearsal_without_a_recipe_build_needs_fresh_proof() {
+async fn an_ordinary_landing_needs_no_deploy_artifact() {
     let (f, running) = memory().await;
-    f.seed().await;
-    let (_, original) = tokio::join!(f.tick(), f.answer("tester", "req.tester.run", Value::Null));
-    let h = f.hub("deploy");
-    let mut d = h.doc_get(SET).await.unwrap().unwrap();
-    d.value["rehearsal"]
-        .as_object_mut()
-        .unwrap()
-        .remove("deploy_build");
-    h.doc_update(SET, d.value, d.revision).await.unwrap();
-    let (p, fresh) = tokio::join!(f.tick(), f.answer("tester", "req.tester.run", Value::Null));
-    assert!(p.flight.is_none());
-    assert_ne!(original.body["id"], fresh.body["id"]);
-    assert_eq!(fresh.body["set"], original.body["set"]);
-    assert_eq!(
-        fresh.body["set"]["deploy"],
-        p.release.rehearsal.unwrap().deploy_build
-    );
+    f.seed_platforms("builder", None, &["linux-x86_64"], false)
+        .await;
+    let p = f.tick().await;
+    assert_eq!(p.release.units.len(), 1);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
     running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
-async fn retry_of_a_rehearsal_keeps_the_original_request() {
+async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
     let (f, running) = memory().await;
     f.seed().await;
-    let (p, original) = tokio::join!(f.tick(), f.answer("tester", "req.tester.run", Value::Null));
-    let first = p.release.rehearsal.unwrap().run;
-    let mut missing = example("tester/evt.tester.not_run.v1.examples/ok/no-tester")["body"].clone();
-    for key in ["build", "unit", "purpose", "head"] {
-        missing.as_object_mut().unwrap().remove(key);
-    }
-    missing["id"] = json!(first);
-    missing["set"] = original.body["set"].clone();
-    missing["kind"] = json!("rehearsal");
-    f.publish("tester", "not_run", missing).await;
-    let new = "20261218-173100-ccdddd";
-    let (p, retry) = tokio::join!(
-        f.tick(),
-        f.answer("tester", "req.tester.again", json!({"id":new}))
-    );
-    assert_eq!(retry.body["id"], first);
-    assert_eq!(p.release.rehearsal.unwrap().run, new);
-    assert!(p.flight.is_none());
-    f.pass_rehearsal(&original, new).await;
+    let mut original = f.work("builder", "build", BUILD).await;
+    let mut failed = original.clone();
+    failed["id"] = json!("20261218-181000-abc123");
+    failed["asked"]["event"]["body"]["id"] = failed["id"].clone();
+    failed["status"] = json!("fail");
+    f.result(failed).await;
+    original.as_object_mut().unwrap().remove("asked");
+    f.publish("builder", "built", original).await;
     let p = f.tick().await;
-    assert!(p.flight.is_some(), "{:?}", p.blocked);
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains("failed"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reused_release_tests_must_trace_to_the_same_build_work() {
+    const GATE: &str = "20261218-160005-100005";
+    const TEST: &str = "20261218-161005-100005";
+    for shared in [false, true] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let mut gate = f.work("builder", "build", BUILD).await;
+        gate["id"] = json!(GATE);
+        gate["purpose"] = json!("gate");
+        gate.as_object_mut().unwrap().remove("version");
+        f.result(gate).await;
+        let mut source = f.work("tester", "run", RUN).await;
+        let mut run = source.clone();
+        source["id"] = json!(TEST);
+        for (key, value) in [("build", GATE), ("purpose", "gate")] {
+            source[key] = json!(value);
+            source["asked"]["event"][key] = json!(value);
+        }
+        f.result(source).await;
+        if shared {
+            let mut artifact = f.work("builder", "build", BUILD).await;
+            artifact["id"] = json!("20261218-181001-aabbcc");
+            artifact["asked"]["event"]["body"]["id"] = artifact["id"].clone();
+            artifact["reused"] = json!({"from":GATE,"how":"pass","host":"lab1"});
+            run["build"] = artifact["id"].clone();
+            run["asked"]["event"]["build"] = run["build"].clone();
+            f.result(artifact).await;
+        }
+        run["id"] = json!("20261218-181002-aabbcc");
+        run["reused"] = json!({"from":TEST,"how":"pass","host":"test-a"});
+        f.result(run).await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.is_some(), shared, "{:?}", p.blocked);
+        if !shared {
+            assert!(p.blocked.unwrap().contains("different artifact"));
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_gates_wait_for_the_mac_build_and_its_own_full_release_pass() {
+    const MAC: &str = "macos-arm64";
+    const MAC_BUILD: &str = "20261218-162020-123456";
+    const MAC_RUN: &str = "20261218-172255-123456";
+    let (mut f, running) = memory().await;
+    f.seed_platforms("builder", None, &["linux-x86_64", MAC], true)
+        .await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(MAC));
+
+    let mut b = f.work("builder", "build", BUILD).await;
+    b["id"] = json!(MAC_BUILD);
+    b["platform"] = json!("macos");
+    b["arch"] = json!("aarch64");
+    for k in ["id", "platform", "arch"] {
+        b["asked"]["event"]["body"][k] = b[k].clone();
+    }
+    f.result(b).await;
+    let mut late =
+        example("tester/evt.tester.verdict.v1.examples/ok/rehearsal-fail")["body"].clone();
+    late["status"] = json!("pass");
+    late["word"] = json!("pass");
+    late["steps"][0]["status"] = json!("pass");
+    late["steps"][0]["exit"] = json!(0);
+    late.as_object_mut().unwrap().remove("reason");
+    f.publish("tester", "verdict", late.clone()).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(MAC_BUILD));
+    assert!(!p.verdicts.contains_key(late["id"].as_str().unwrap()));
+
+    // The Mac host runs only builder. Its Linux peer also runs deploy.
+    let mut mac = f.report().await;
+    mac["platform"] = json!(MAC);
+    mac["units"].as_object_mut().unwrap().remove("deploy");
+    f.hub("deploy")
+        .doc_create("doc.deploy.host.apple", mac)
+        .await
+        .unwrap();
+    let mut v = f.work("tester", "run", RUN).await;
+    v["build"] = json!(MAC_BUILD);
+    v["asked"]["event"]["build"] = json!(MAC_BUILD);
+    v["id"] = json!("20261218-172254-123456");
+    f.result(v.clone()).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains("wrong release tests"));
+    v["id"] = json!(MAC_RUN);
+    v["platform"] = json!("macos");
+    v["arch"] = json!("aarch64");
+    f.result(v).await;
+    let p = f.tick().await;
+    let flight = p.flight.as_ref().unwrap();
+    assert_eq!(flight.op().host, "apple");
+    assert_eq!(flight.op().build, MAC_BUILD);
+    assert_eq!(p.release.units["builder"].runs[MAC], MAC_RUN);
+    assert_eq!(p.release.units["deploy"].runs.len(), 1);
+    f.opts.host = "apple".into();
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(*local.calls.lock().unwrap(), ["check", "install", "health"]);
+    let linux = f.tick().await.flight.unwrap();
+    assert_eq!(linux.op().host, "demo");
+    assert_eq!(linux.op().build, BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_partial_stale_and_unrelated_runs_cannot_authorize_a_roll() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let original = f.work("tester", "run", RUN).await;
+    for (n, (field, value)) in [
+        ("status", json!("fail")),
+        ("full", json!(false)),
+        ("head", json!(OLD)),
+        ("base_sha", json!(OLD)),
+        ("unit", json!("deploy")),
+        ("builder", json!("another")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = original.clone();
+        v["id"] = json!(format!("20261218-181000-{n:06x}"));
+        v[field] = value;
+        v["asked"]["event"]["unit"] = v["unit"].clone();
+        f.result(v).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.blocked.is_some(), "{field}");
+    }
+    let mut replay = original;
+    replay.as_object_mut().unwrap().remove("asked");
+    replay["word"] = json!("pass");
+    f.publish("tester", "verdict", replay).await;
+    assert!(f.tick().await.flight.is_none());
     running.stop().await.unwrap();
 }
 
@@ -1149,7 +1278,6 @@ async fn provider_order_follows_manifests_and_allows_self_consumption() {
         let orig = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, format!("{orig}{extra}\n")).unwrap();
     }
-    f.rehearse().await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
     f.apply(&p, &Fake::new(false)).await.unwrap();
@@ -1167,7 +1295,6 @@ async fn failed_rebuild_at_the_same_version_does_not_block_other_units() {
     d.value["units"]["builder"]["installed"] = json!(MAIN);
     d.value["units"]["builder"]["failed_builds"] = json!([BUILD]);
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    f.rehearse().await;
     let p = f.tick().await;
     assert_eq!(
         p.flight.as_ref().map(|f| f.op().unit.as_str()),
@@ -1190,7 +1317,6 @@ async fn an_exact_build_on_one_host_keeps_a_partial_roll_exclusive() {
     h.doc_create("doc.deploy.host.other", other).await.unwrap();
     d.value["units"]["builder"]["failed_builds"] = json!([BUILD]);
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    f.rehearse().await;
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains("failed before"));
@@ -1205,7 +1331,6 @@ async fn old_build_at_the_same_version_has_no_partial_roll_priority() {
     let mut d = h.doc_get(HOST).await.unwrap().unwrap();
     d.value["units"]["deploy"]["installed"] = json!(MAIN);
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    f.rehearse().await;
     assert_eq!(f.tick().await.flight.unwrap().op().unit, "builder");
     running.stop().await.unwrap();
 }
@@ -1220,7 +1345,6 @@ async fn a_legacy_report_cannot_supply_an_unknown_rollback_build() {
         record.as_object_mut().unwrap().remove("build");
     }
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    f.rehearse().await;
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains("prior build"));
@@ -1236,7 +1360,6 @@ async fn same_version_new_build_clears_rollback_and_idle_replay_reports_liveness
     d.value["units"]["builder"]["rollback"] =
         json!({"version":MAIN,"build":"20261218-100005-010101","reason":"failed"});
     h.doc_update(HOST, d.value, d.revision).await.unwrap();
-    f.rehearse().await;
     let p = f.tick().await;
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
@@ -1301,7 +1424,6 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
         "{blocked}"
     );
     builder.doc_update(&key, d, rev).await.unwrap();
-    f.rehearse().await;
     replace(builder, &source).await;
     let p = f.tick().await;
     assert!(p.flight.is_none());
@@ -1321,7 +1443,6 @@ async fn retry_the_only_packed_artifact_before_repacking() {
         }])),
     )
     .await;
-    f.rehearse().await;
     let builder = f.hub("builder");
     replace(builder, &format!("doc.builder.build.{BUILD}")).await;
     let p = f.tick().await;
@@ -1415,7 +1536,6 @@ async fn a_consumer_needs_one_installed_alternative_and_all_installed_ones_ready
         let orig = std::fs::read_to_string(&path).unwrap();
         std::fs::write(path, format!("{orig}{field} = ['evt.roles.done.v2']\n")).unwrap();
     }
-    f.rehearse().await;
     let h = f.hub("deploy");
     let mut d = h.doc_get(HOST).await.unwrap().unwrap();
     let units = d.value["units"].as_object_mut().unwrap();
@@ -1461,7 +1581,7 @@ async fn package_requires_the_whole_platform_list() {
         "{:?}",
         p.blocked
     );
-    assert!(p.release.rehearsal.is_none());
+    assert!(p.flight.is_none());
     running.stop().await.unwrap();
 }
 
@@ -1515,7 +1635,6 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
         Reply::of(&reply.body).unwrap().1.state,
         hgl_ai_kit::State::Accepted
     );
-    f.rehearse().await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
     f.apply(&p, &Fake::new(false)).await.unwrap();

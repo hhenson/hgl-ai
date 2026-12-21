@@ -1,7 +1,7 @@
 use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
 use nkeys::KeyPair;
-use proof::{Flight, Proof, Rehearsal, Replaced, Roll};
+use proof::{Flight, Proof, Replaced, Roll};
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -144,22 +144,21 @@ impl Deploy {
             return Ok(());
         }
         p.ingest(m, &self.options.repo);
-        if m.env.kind == "evt.scheduler.tick" {
-            let nightly = m.body["schedule"] == "rehearsal";
-            if let Err(e) = self.round(h, &mut p, nightly).await {
-                if let Some(r) = e.downcast_ref::<Replaced>()
-                    && !p.retried.contains_key(&r.id)
-                {
-                    p.retries.insert(r.id.clone(), r.kind.clone());
-                }
-                p.blocked = Some(e.to_string());
+        if m.env.kind == "evt.scheduler.tick"
+            && let Err(e) = self.round(h, &mut p).await
+        {
+            if let Some(r) = e.downcast_ref::<Replaced>()
+                && !p.retried.contains_key(&r.id)
+            {
+                p.retries.insert(r.id.clone(), r.kind.clone());
             }
+            p.blocked = Some(e.to_string());
         }
         p.save(h, rev).await?;
         Ok(())
     }
 
-    async fn round(&self, h: &dyn Hub, p: &mut Plan, nightly: bool) -> Result<()> {
+    async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
         let proof = Proof {
             hub: h,
             schemas: &self.schemas,
@@ -236,11 +235,6 @@ impl Deploy {
                 .filter(|s| build_id(s))
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
-            if let Some(r) = &mut p.release.rehearsal
-                && r.run == id
-            {
-                r.run = new.into();
-            }
             p.retries.remove(&id);
         }
         p.blocked = None;
@@ -295,49 +289,24 @@ impl Deploy {
                 }
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
-                    p.release.rehearsal = None;
                 }
             }
             let candidate = p.candidate(signed_target)?;
-            for unit in hosts.values().flat_map(|host| host.units.keys()) {
-                ensure!(
-                    candidate.units.contains_key(unit),
-                    "missing release entry for {unit}"
-                );
-            }
-            if candidate.units != p.release.units {
-                p.requested = false;
+            for host in hosts.values() {
+                for unit in host.units.keys() {
+                    let entry = candidate
+                        .units
+                        .get(unit)
+                        .with_context(|| format!("missing release entry for {unit}"))?;
+                    ensure!(
+                        entry.builds.contains_key(&host.platform),
+                        "missing platform build for {unit} on {}",
+                        host.platform
+                    );
+                }
             }
             p.release = candidate;
-            proof.check(p, false).await?;
-            if p.release
-                .rehearsal
-                .as_ref()
-                .is_none_or(|r| r.deploy_build.is_empty())
-                || nightly
-            {
-                let set = p.release.tester_set()?;
-                let run = format!("{}-{}", p.tick_time, &digest((&p.tick, &set))[..6]);
-                p.release.rehearsal = Some(Rehearsal {
-                    run,
-                    deploy_build: string(&set["deploy"]).into(),
-                });
-                p.requested = false;
-            }
-            let rehearsal = p.release.rehearsal.as_ref().unwrap();
-            if !p.requested {
-                let body =
-                    json!({"id":rehearsal.run,"kind":"rehearsal","set":p.release.tester_set()?});
-                self.schemas.check("req.tester.run.v1", &body)?;
-                ask(
-                    h,
-                    Draft::new("req.tester.run", body).id(format!("rehearse-{}", rehearsal.run)),
-                )
-                .await?;
-                p.requested = true;
-                return Ok(());
-            }
-            proof.check(p, true).await?;
+            proof.check(p).await?;
         }
         let mut stalled = None;
         let mut targets = p.wanted.clone();
@@ -351,7 +320,7 @@ impl Deploy {
         for (unit, version) in targets {
             let req = request.as_ref().filter(|(_, r)| r.unit == unit);
             // The candidate already pins signed orders to the requested build.
-            // Overrides carry their own selection outside the rehearsed set.
+            // Overrides carry their own selection outside the release set.
             let builds = match req {
                 Some((_, r)) if forced => &r.builds,
                 _ => {
@@ -645,7 +614,6 @@ impl Unit for Deploy {
             let mut selected = Map::new();
             let mut skipped = vec![
                 "contract order".to_string(),
-                "release set rehearsal".into(),
                 "pin and previous failure checks".into(),
             ];
             let proof = Proof {

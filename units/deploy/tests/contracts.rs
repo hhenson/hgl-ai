@@ -56,14 +56,20 @@ fn deploy_documents_round_trip_through_the_agent_and_service() {
             let mut minimal = e.value.clone();
             if id == "doc.deploy.host.v1" {
                 minimal.as_object_mut().unwrap().remove("started_at");
-            } else if let Some(rehearsal) = minimal["rehearsal"].as_object_mut() {
-                rehearsal.remove("deploy_build");
+            } else {
+                minimal.as_object_mut().unwrap().remove("rehearsal");
             }
             for v in [e.value, minimal] {
                 let out = if id == "doc.deploy.host.v1" {
                     json!(serde_json::from_value::<Host>(v).unwrap())
                 } else {
-                    json!(serde_json::from_value::<Plan>(v).unwrap())
+                    let out = json!(serde_json::from_value::<Plan>(v.clone()).unwrap());
+                    assert_eq!(
+                        out["units"]["deploy"]["builds"],
+                        v["units"]["deploy"]["builds"]
+                    );
+                    assert!(out.get("rehearsal").is_none());
+                    out
                 };
                 let errors = c.check_value(id, &out);
                 assert!(errors.is_empty(), "{} {errors:?}", e.file.display());

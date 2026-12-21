@@ -19,6 +19,6 @@ name = "compile"
 run = "sh pack.sh"
 parser = "cargo"
 needs = ["tool:cargo", "tool:jq", "tool:tar", "step:clippy"]
-artifacts = ["$HGL_AI_BUILD_DIR/hgl-ai-deploy", "$HGL_AI_BUILD_DIR/deploy-tests.tar", "rehearsal.toml"]
+artifacts = ["$HGL_AI_BUILD_DIR/hgl-ai-deploy", "$HGL_AI_BUILD_DIR/deploy-tests.tar"]
 memcap_gb = 8
 time = "30m"

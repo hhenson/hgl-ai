@@ -298,9 +298,13 @@ impl Deployer<'_, '_> {
                     && f.without.is_empty(),
                 "changed target"
             );
-            self.proof.check(&p, true).await?;
+            self.proof.check(&p).await?;
         }
-        self.proof.build(&p, op, &f.platform, &f.without).await
+        Ok(self
+            .proof
+            .build(&p, op, &f.platform, &f.without)
+            .await?
+            .record)
     }
 
     async fn recover(&mut self, keys: &proto::HostKeys) -> Result<()> {

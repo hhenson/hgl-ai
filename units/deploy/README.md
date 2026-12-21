@@ -16,9 +16,12 @@ archived `manifests/<commit>/release/release.toml` to check package inputs
 against the versions at that landing. Agents need no signing seed.
 
 The service stores the current set, proof references, pending requests and
-one signed order in `doc.deploy.set`. It rereads the underlying work before
-rehearsal. The agent watches the set, verifies its order, confirms delivery
-through `req.deploy.roll` and rechecks the work after staging. The host
+one signed order in `doc.deploy.set`. On a scheduler tick it selects a complete
+artifact and full release-test pass for every platform of each unit's landing.
+Units can have different platforms. The service checks the underlying work,
+including reuse and replacement, before signing. The agent watches the set,
+verifies the order, confirms delivery through `req.deploy.roll` and rechecks
+the selection and work before and after staging. The host
 report journals each transition and the event still owed. The service waits
 for completion before signing the next order. Rollback pins the prior build.
 
@@ -51,6 +54,6 @@ Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
 exercise interruption, replacement, pins and reboot decisions. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
-users. `rehearsal.toml` names the required stories (#2421, #2424).
+users. This helper test is independent of release selection.
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).
