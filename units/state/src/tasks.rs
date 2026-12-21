@@ -424,11 +424,11 @@ impl Work {
     }
     // A head without a PR number can identify work before the first PR.
     // After that, a supplied head must match the selected open PR.
-    fn matches_head(&self, head: Option<&str>) -> bool {
-        !self.had_pr || head.is_none_or(|h| self.row["pr"]["head"] == h)
+    fn matches_head(&self, t: &Task, table: &Table, head: Option<&str>) -> bool {
+        !self.had_pr || head.is_none_or(|h| table.confirms_head(t, &self.row["pr"], h))
     }
     fn matches_note(&self, t: &Task, table: &Table, target: &NoteTarget) -> bool {
-        self.matches_head(target.head.as_deref())
+        self.matches_head(t, table, target.head.as_deref())
             && target
                 .pr
                 .is_none_or(|n| table.accepts_pr(t, n, self.row.get("pr")))
@@ -471,10 +471,7 @@ impl Work {
             "block" | "park" | "escalate" => self.block(e, text(&b["reason"])),
             "unblock" => self.unblock(place),
             action if directed(action) => {
-                let head = e.head();
-                let confirmed = current
-                    && self.matches_head(head)
-                    && (!self.requires_target(action) || head.is_some());
+                let confirmed = current && (!self.requires_target(action) || e.head().is_some());
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -515,7 +512,7 @@ impl Work {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
-        let current = current && self.matches_head(e.head());
+        let current = current && self.matches_head(t, table, e.head());
         for n in &e.admitted {
             let recipient = n["to"]
                 .as_str()
@@ -663,7 +660,9 @@ impl Work {
                 }
                 _ => {}
             },
-            "evt.coordinator.decision" => self.decision(e, current, fleet),
+            "evt.coordinator.decision" => {
+                self.decision(e, current && self.matches_head(t, table, e.head()), fleet)
+            }
             "evt.owner.answer" => self.resolve_ask(text(&b["id"]), e.msg.place.seq),
             "evt.bridge.turn" => self.turn(t, e, current, fleet, table),
             "evt.bridge.seat" => {

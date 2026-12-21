@@ -1535,6 +1535,15 @@ fn coalesced_test_results(head: &str, numbered: bool) -> [Value; 5] {
     [block, first, second, start, end]
 }
 
+fn headless_open_and_link() -> [Value; 2] {
+    let mut open = example("evt.forge.pr.v1", "opened");
+    open["env"]["about"] = json!({"repo":"demo","pr":18});
+    let mut link = example("evt.tester.run.v1", "custom-ended");
+    link["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18});
+    link["body"]["task"] = json!({"repo":"demo","issue":12});
+    [open, link]
+}
+
 #[tokio::test]
 async fn owner_wait_checks_a_pr_whose_first_head_arrives_on_close() {
     let (b, c) = ("b".repeat(40), "c".repeat(40));
@@ -1548,11 +1557,7 @@ async fn owner_wait_checks_a_pr_whose_first_head_arrives_on_close() {
     ] {
         let (_, ctx) = context();
         let p = Projector::default();
-        let mut open = forge_pr_at("opened", &b);
-        open["env"]["about"].as_object_mut().unwrap().remove("head");
-        let mut link = example("evt.tester.run.v1", "custom-ended");
-        link["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18});
-        link["body"]["task"] = json!({"repo":"demo","issue":12});
+        let [open, link] = headless_open_and_link();
         let mut events = vec![open, close_at(&b)];
         events.insert(link_place - 1, link);
         for (i, event) in events.into_iter().enumerate() {
@@ -1585,6 +1590,86 @@ async fn owner_wait_checks_a_pr_whose_first_head_arrives_on_close() {
             assert_eq!(states[0]["name"], "QUEUED");
         } else {
             assert_eq!(states[0]["for"], "owner");
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_requires_the_reopened_head_to_be_confirmed_before_admission() {
+    let (b, c) = ("b".repeat(40), "c".repeat(40));
+    for numbered in [false, true] {
+        for (confirmation, head, before) in [
+            ("read", &c, false),
+            ("read", &b, false),
+            ("read", &b, true),
+            ("read", &c, true),
+            ("opened", &b, true),
+            ("opened", &c, true),
+            ("synchronized", &b, true),
+            ("synchronized", &c, true),
+        ] {
+            let (_, ctx) = context();
+            let p = Projector::default();
+            let [open, link] = headless_open_and_link();
+            let [block, first, second, start, end] = coalesced_test_results(&b, numbered);
+            let mut events = vec![open.clone(), link, close_at(&b), block, first, second];
+            if confirmation != "opened" {
+                events.push(open);
+            }
+            let confirm = forge_pr_at(confirmation, head);
+            if before {
+                events.push(confirm.clone());
+            }
+            events.push(start);
+            let end_place = events.len() as u64 + 1;
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &ctx, event, i as u64 + 1).await;
+            }
+            let restored = Projector::default();
+            let mut states = Vec::new();
+            for handler in [&p, &restored] {
+                apply(handler, &ctx, end.clone(), end_place).await;
+                states.push(get(&ctx, "task.demo.12").await["state"].clone());
+            }
+            assert_eq!(states[0], states[1]);
+            if !before {
+                for handler in [&restored, &Projector::default()] {
+                    apply(handler, &ctx, confirm.clone(), end_place + 1).await;
+                    let task = get(&ctx, "task.demo.12").await;
+                    assert_eq!(task["pr"]["head"], *head);
+                    assert_eq!(task["state"], states[0]);
+                }
+            }
+            if before && head == &b {
+                assert_eq!(states[0]["name"], "QUEUED");
+            } else {
+                assert_eq!(states[0]["for"], "owner");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_defers_ready_on_the_inherited_head_until_confirmation() {
+    let (b, c) = ("b".repeat(40), "c".repeat(40));
+    for head in [&b, &c] {
+        let (_, ctx) = context();
+        let p = Projector::default();
+        let [open, link] = headless_open_and_link();
+        for (i, event) in [open.clone(), link, close_at(&b), park(), open]
+            .into_iter()
+            .enumerate()
+        {
+            apply(&p, &ctx, event, i as u64 + 1).await;
+        }
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &ctx, ready_for(12, &b), 6).await;
+            assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], "owner");
+        }
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &ctx, forge_pr_at("read", head), 7).await;
+            let expected = if head == &b { "review" } else { "owner" };
+            assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], expected);
         }
     }
 }

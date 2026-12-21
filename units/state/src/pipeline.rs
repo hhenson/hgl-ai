@@ -24,6 +24,9 @@ pub struct Table {
 // A PR can open and close before there is a live head to publish.
 enum Lifecycle {
     Open(u64),
+    // The old row still identifies the PR, but its head came from before
+    // the reopen. Keep the opening order while awaiting Forge's head.
+    Reopening(u64),
     Closed,
 }
 #[derive(Default)]
@@ -221,6 +224,9 @@ impl Table {
     pub fn closed(&self, key: &(String, u64)) -> bool {
         matches!(self.lifecycle.get(key), Some(Lifecycle::Closed))
     }
+    fn reopening(&self, key: &(String, u64)) -> bool {
+        matches!(self.lifecycle.get(key), Some(Lifecycle::Reopening(_)))
+    }
     pub fn open_owner(&self, key: &(String, u64)) -> Option<Task> {
         if self.closed(key) {
             return None;
@@ -281,13 +287,24 @@ impl Table {
         self.rows
             .iter()
             .filter_map(|(key, r)| {
-                let Lifecycle::Open(place) = self.lifecycle.get(key)? else {
+                let (Lifecycle::Open(place) | Lifecycle::Reopening(place)) =
+                    self.lifecycle.get(key)?
+                else {
                     return None;
                 };
                 (Task::read(&r.doc["task"]).as_ref() == Some(t)).then_some((*place, &r.doc))
             })
             .max_by_key(|(place, _)| *place)
             .map(|(_, doc)| doc)
+    }
+    pub fn confirms_head(&self, t: &Task, pr: &Value, head: &str) -> bool {
+        pr["head"] == head
+            && pr["number"].as_u64().is_some_and(|n| {
+                matches!(
+                    self.lifecycle.get(&(t.repo.clone(), n)),
+                    Some(Lifecycle::Open(_))
+                )
+            })
     }
     // A PR may acquire its first head on the close itself. Such a PR
     // belongs to its linked task even though it was never selectable.
@@ -315,8 +332,8 @@ impl Table {
         key.0 == t.repo
             && self.accepts_pr(t, key.1, selected)
             && match selected {
-                Some(pr) => e.head().is_none_or(|h| pr["head"] == h),
-                None => !self.rows.contains_key(&key),
+                Some(pr) => e.head().is_none_or(|h| self.confirms_head(t, pr, h)),
+                None => !self.rows.contains_key(&key) && !self.reopening(&key),
             }
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
@@ -378,6 +395,7 @@ impl Table {
         // An open snapshot can confirm a same-head reopen after a file
         // comparison. Neither it nor a late close can undo a merge.
         let was_closed = self.closed(&key);
+        let reopening = self.reopening(&key);
         let opens = !merged
             && (action == "pull-request-opened" || (was_closed && action == "pull-request-read"));
         let closes = (!merged && matches!(action, "pull-request-closed" | "pull-request-merged"))
@@ -387,13 +405,15 @@ impl Table {
             e.head().is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
         });
-        if (was_closed && !opens && !closes) || stale {
+        if (was_closed && !opens && !closes) || stale || (reopening && e.kind == "evt.roles.ready")
+        {
             // Ready can outrun a push or the confirmation of a reopen.
             // Never carry an old head's Ready across a later return push.
             if !merged
                 && e.kind == "evt.roles.ready"
                 && let (Some(h), Some(t)) = (e.head(), e.task())
-                && ((was_closed && self.heads.current.get(&key).is_some_and(|c| c.sha == h))
+                && (((was_closed || reopening)
+                    && self.heads.current.get(&key).is_some_and(|c| c.sha == h))
                     || (!self.heads.seen.contains(&(key.clone(), h.into()))
                         && !self.history.contains_key(&(key.clone(), h.into()))))
             {
@@ -415,8 +435,16 @@ impl Table {
             self.lifecycle.insert(key.clone(), Lifecycle::Closed);
             self.pending_ready.remove(&key);
         } else if opens && was_closed {
-            self.lifecycle
-                .insert(key.clone(), Lifecycle::Open(e.msg.place.seq));
+            let state = if e.head().is_some() {
+                Lifecycle::Open(e.msg.place.seq)
+            } else {
+                Lifecycle::Reopening(e.msg.place.seq)
+            };
+            self.lifecycle.insert(key.clone(), state);
+        } else if let Some(Lifecycle::Reopening(place)) = self.lifecycle.get(&key) {
+            if authoritative && e.head().is_some() {
+                self.lifecycle.insert(key.clone(), Lifecycle::Open(*place));
+            }
         } else if opens || action == "pull-request-read" || e.head().is_some() {
             // A read or push can supply the first head long after opening.
             self.lifecycle
