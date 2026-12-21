@@ -1,0 +1,6 @@
+name = "usage"
+job = "Counts what each account has left and what work costs."
+platforms = ["linux-x86_64", "linux-arm64"]
+provides = ["doc.usage.account.v1", "override.usage.v1"]
+consumes = ["up.v1", "override-record.v1", "evt.bridge.account.v1"]
+commands = ["usage"]
