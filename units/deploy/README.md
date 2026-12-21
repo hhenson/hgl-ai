@@ -32,7 +32,9 @@ the next order. Rollback pins the prior build.
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
-marked artifact, give `--build BUILD` for each platform.
+marked artifact, give `--build BUILD` for each platform. An override can
+set aside release tests. Each target platform must still be in the landing
+and the version's installation manifest.
 
 ## Host boundary
 

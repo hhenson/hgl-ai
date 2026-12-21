@@ -266,15 +266,10 @@ impl Deployer<'_, '_> {
                 .is_some_and(|active| json!(active) == json!(f)),
             "lost reservation"
         );
-        ensure!(
-            p.landed
-                .get(&op.unit)
-                .is_some_and(|versions| versions.contains_key(&op.version)),
-            "not landed"
-        );
         ensure!(self.store.host.platform == f.platform, "wrong platform");
+        self.proof
+            .target_manifest(&p, &op.unit, &op.version, &f.platform)?;
         if f.force.is_none() {
-            self.proof.target_manifest(op, &f.platform)?;
             let rules = self
                 .proof
                 .schemas

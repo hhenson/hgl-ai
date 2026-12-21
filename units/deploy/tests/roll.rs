@@ -941,13 +941,10 @@ async fn gate_work_replaced_under_a_restated_build() {
     running.stop().await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
-async fn explicit_override_still_requires_a_landing_and_build() {
-    let (f, running) = memory().await;
-    f.seed().await;
-    let h = f.hub("operator");
-    let args = |version: &str| {
-        [
+async fn override_builder(f: &Fleet, version: &str) -> Result<()> {
+    hgl_ai_deploy::command(
+        f.hub("operator"),
+        &[
             "deploy",
             "override",
             "roll",
@@ -955,22 +952,101 @@ async fn explicit_override_still_requires_a_landing_and_build() {
             "--reason",
             "release tests unavailable",
         ]
-        .map(String::from)
-    };
-    assert!(hgl_ai_deploy::command(h, &args(OLD)).await.is_err());
+        .map(String::from),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_override_still_requires_a_landing_and_build() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    assert!(override_builder(&f, OLD).await.is_err());
     replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
     assert!(f.tick().await.flight.is_none());
-    hgl_ai_deploy::command(h, &args(MAIN)).await.unwrap();
-    let (p, _) = tokio::join!(
-        f.tick(),
-        f.answer("tester", "req.tester.again", json!({"id":RUN}))
-    );
+    override_builder(&f, MAIN).await.unwrap();
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.reply("tester", "req.tester.again", Reply::refused("unavailable")) =>
+            panic!("override waited for release tests"),
+    };
+    assert_eq!(p.retries[RUN], "tester");
     let order = p.flight.as_ref().unwrap();
     assert!(order.force.is_some());
     assert_eq!(order.op().build, BUILD);
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    assert!(f.tick().await.asks.is_empty());
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("tester", "req.tester.again", json!({"id":RUN}))
+    );
+    assert_eq!(retry.body["id"], RUN);
+    assert!(p.retries.is_empty() && p.asks.is_empty());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn override_checks_the_target_platform_at_request_signing_and_install() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert!(f.tick().await.flight.is_none());
+    f.builder_platforms(&["macos-arm64"]);
+    assert!(override_builder(&f, MAIN).await.is_err());
+    f.builder_platforms(&["linux-x86_64"]);
+    override_builder(&f, MAIN).await.unwrap();
+    f.builder_platforms(&["macos-arm64"]);
+    let blocked = f.tick().await;
+    assert!(blocked.flight.is_none() && blocked.blocked.unwrap().contains("unsupported platform"));
+    f.builder_platforms(&["linux-x86_64"]);
+    let p = f.tick().await;
+    assert!(p.flight.as_ref().unwrap().force.is_some());
+    let mut local = Fake::new(false);
+    local.remove_manifest = Some(f.opts.manifests.join(MAIN).join("builder/unit.toml"));
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn override_cannot_install_outside_the_landed_platforms() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert!(f.tick().await.flight.is_none());
+    override_builder(&f, MAIN).await.unwrap();
+    let h = f.hub("deploy");
+    let (mut plan, rev) = Plan::load(h).await.unwrap();
+    plan.landed
+        .get_mut("builder")
+        .unwrap()
+        .insert(MAIN.into(), vec!["macos-arm64".into()]);
+    plan.save(h, rev).await.unwrap();
+    let blocked = f.tick().await;
+    assert!(blocked.flight.is_none() && blocked.blocked.unwrap().contains("not landed"));
+    let (mut plan, rev) = Plan::load(h).await.unwrap();
+    plan.landed
+        .get_mut("builder")
+        .unwrap()
+        .insert(MAIN.into(), vec!["linux-x86_64".into()]);
+    plan.save(h, rev).await.unwrap();
+    let mut p = f.tick().await;
+    assert!(p.flight.as_ref().unwrap().force.is_some());
+    p.landed
+        .get_mut("builder")
+        .unwrap()
+        .insert(MAIN.into(), vec!["macos-arm64".into()]);
+    p.save(h, h.doc_get(SET).await.unwrap().unwrap().revision)
+        .await
+        .unwrap();
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    assert!(local.calls.lock().unwrap().is_empty());
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
     running.stop().await.unwrap();
 }
 
@@ -1798,6 +1874,34 @@ async fn retry_the_packed_version_even_after_the_unit_moves_on() {
         ["20261218-161020-123456"]
     );
     assert!(p.flight.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_untouched_installed_alternative_can_supply_the_contract() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    for (version, name, field) in [
+        (MAIN, "builder", "consumes"),
+        (MAIN, "deploy", "provides"),
+        (OLD, "tester", "provides"),
+    ] {
+        let dir = f.dir.path().join(version).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("unit.toml"), format!(
+            "name = '{name}'\njob = 'demo'\nplatforms = ['linux-x86_64']\n{field} = ['evt.roles.done.v2']\n"
+        )).unwrap();
+    }
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(HOST).await.unwrap().unwrap();
+    let units = d.value["units"].as_object_mut().unwrap();
+    let record = units.remove("deploy").unwrap();
+    units.insert("tester".into(), record);
+    h.doc_update(HOST, d.value, d.revision).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.blocked, None);
+    assert_eq!(p.flight.unwrap().op().unit, "builder");
+    assert!(!p.wanted.contains_key("tester"));
     running.stop().await.unwrap();
 }
 

@@ -179,12 +179,7 @@ impl Deploy {
             let host = key
                 .strip_prefix("doc.deploy.host.")
                 .context("invalid host key")?;
-            let record = self
-                .schemas
-                .doc(h, &key, "doc.deploy.host.v1")
-                .await
-                .ok()
-                .and_then(|d| serde_json::from_value::<Host>(d.value).ok());
+            let record = proof.host(&key).await.ok();
             p.health
                 .observe(host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
             match record {
@@ -231,15 +226,23 @@ impl Deploy {
             .find(|(_, r)| r.force.is_some())
             .or_else(|| p.asks.iter().next())
             .map(|(id, r)| (id.clone(), r.clone()));
-        let forced = request.as_ref().is_some_and(|(_, r)| r.force.is_some());
+        let override_roll = request
+            .as_ref()
+            .map(|(_, r)| r)
+            .filter(|r| r.force.is_some());
+        let forced = override_roll.is_some();
         let signed_target = request
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
-        proof.retry_pending(p, signed_target).await?;
+        proof.retry_pending(p, signed_target, override_roll).await?;
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
-        if !forced {
+        if let Some(roll) = override_roll {
+            for host in hosts.values().filter(|h| h.units.contains_key(&roll.unit)) {
+                proof.target_manifest(p, &roll.unit, &roll.version, &host.platform)?;
+            }
+        } else {
             if let Some((id, r)) = &request {
                 ensure!(
                     p.landed
@@ -360,7 +363,7 @@ impl Deploy {
                 };
                 if !forced
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| proof.compatible(&op, &hosts, &p.wanted))
+                        .and_then(|_| proof.compatible(&op, &hosts, p))
                 {
                     if started {
                         return Err(e);
@@ -410,25 +413,46 @@ impl Deploy {
 }
 
 impl Proof<'_> {
-    // Leave unrelated retries queued for the next fleet round. A refusal
-    // from another unit must not hold up an independently signed order.
-    async fn retry_pending(&self, p: &mut Plan, signed: Option<&Operation>) -> Result<()> {
+    async fn host(&self, key: &str) -> Result<Host> {
+        let doc = self
+            .schemas
+            .doc(self.hub, key, "doc.deploy.host.v1")
+            .await?;
+        Ok(serde_json::from_value(doc.value)?)
+    }
+
+    // Signed orders and overrides pin their builds. Leave unrelated retries
+    // queued for the next fleet round, including tests an override set aside.
+    async fn retry_pending(
+        &self,
+        p: &mut Plan,
+        signed: Option<&Operation>,
+        override_roll: Option<&Roll>,
+    ) -> Result<()> {
+        let selected = signed
+            .map(|op| (&op.unit, Set::from([&op.build])))
+            .or_else(|| override_roll.map(|r| (&r.unit, r.builds.values().collect())));
         let mut packed = Set::new();
-        if let Some(op) = signed
-            && op.unit == "release"
+        if let Some((unit, builds)) = &selected
+            && *unit == "release"
             && p.retries.values().any(|unit| unit == "builder")
         {
-            let key = format!("doc.builder.build.{}", op.build);
-            let package = self
-                .schemas
-                .doc(self.hub, &key, "doc.builder.build.v2")
-                .await?;
-            for row in package.value["packed"].as_array().into_iter().flatten() {
-                packed.insert(string(&row["build"]).to_owned());
+            for build in builds {
+                let key = format!("doc.builder.build.{build}");
+                let package = self
+                    .schemas
+                    .doc(self.hub, &key, "doc.builder.build.v2")
+                    .await?;
+                for row in package.value["packed"].as_array().into_iter().flatten() {
+                    packed.insert(string(&row["build"]).to_owned());
+                }
             }
         }
         for (id, unit) in p.retries.clone() {
             if unit == "tester" {
+                if override_roll.is_some() {
+                    continue;
+                }
                 // Older queues also contain custom runs and rehearsals, even
                 // after the set stopped naming them. Again replays the live run.
                 let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
@@ -460,7 +484,10 @@ impl Proof<'_> {
                 if signed.is_some_and(|op| build != op.build) {
                     continue;
                 }
-            } else if signed.is_some_and(|op| id != op.build && !packed.contains(&id)) {
+            } else if selected
+                .as_ref()
+                .is_some_and(|(_, builds)| !builds.contains(&id) && !packed.contains(&id))
+            {
                 continue;
             }
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
@@ -496,48 +523,48 @@ impl Proof<'_> {
     // A gate can prove platforms where this version is never installed.
     pub(crate) fn target_manifest(
         &self,
-        op: &Operation,
+        plan: &Plan,
+        unit: &str,
+        version: &str,
         platform: &str,
     ) -> Result<hgl_ai_kit::testing::player::UnitToml> {
-        let manifest = self.manifest(&op.unit, &op.version)?;
+        ensure!(
+            plan.landed
+                .get(unit)
+                .and_then(|versions| versions.get(version))
+                .is_some_and(|platforms| platforms.iter().any(|p| p == platform)),
+            "{unit} {version} not landed on {platform}"
+        );
+        let manifest = self.manifest(unit, version)?;
         ensure!(
             manifest.platforms.iter().any(|p| p == platform),
-            "unsupported platform {platform} for {} {}",
-            op.unit,
-            op.version
+            "unsupported platform {platform} for {unit} {version}"
         );
         Ok(manifest)
     }
 
-    fn compatible(
-        &self,
-        op: &Operation,
-        hosts: &Map<String, Host>,
-        wanted: &Map<String, String>,
-    ) -> Result<()> {
-        let new = self.target_manifest(op, &hosts[&op.host].platform)?;
+    fn compatible(&self, op: &Operation, hosts: &Map<String, Host>, plan: &Plan) -> Result<()> {
+        let new = self.target_manifest(plan, &op.unit, &op.version, &hosts[&op.host].platform)?;
         let old = self.manifest(&op.unit, &op.prior)?;
         // A contract can have alternative providers. Require one to be
         // installed and check every installed instance for readiness.
-        let mut providers = Map::new();
-        let mut missing = Set::new();
+        let mut providers = Map::<_, Set<_>>::new();
+        let needs = |provides: &[String]| {
+            new.consumes
+                .iter()
+                .filter(|c| !new.provides.contains(c) && provides.contains(c))
+                .collect::<Set<_>>()
+        };
         // A signed order narrows the proof, but does not waive readiness
         // of providers elsewhere in the fleet.
-        for (name, version) in wanted {
+        for (name, version) in &plan.wanted {
             if *name == op.unit {
                 continue;
             }
             let target = self.manifest(name, version)?;
-            let needs: Vec<_> = new
-                .consumes
-                .iter()
-                .filter(|c| !new.provides.contains(c) && target.provides.contains(c))
-                .collect();
-            if !needs.is_empty() {
-                missing.extend(needs.iter().copied());
-                providers.insert(name, needs);
-            }
+            providers.insert(name, needs(&target.provides));
         }
+        let mut instances = Vec::new();
         for host in hosts.values() {
             for (name, r) in &host.units {
                 if *name == op.unit {
@@ -549,26 +576,35 @@ impl Proof<'_> {
                         .as_deref()
                         .context("unknown installed version")?,
                 )?;
-                for c in providers.get(name).into_iter().flatten() {
-                    ensure!(
-                        installed.provides.contains(c),
-                        "{name} does not yet provide {c}"
-                    );
-                    missing.remove(*c);
+                // An untouched provider can satisfy the same contract.
+                // Discover all its installed versions before checking any.
+                if !plan.wanted.contains_key(name) {
+                    providers
+                        .entry(name)
+                        .or_default()
+                        .extend(needs(&installed.provides));
                 }
-                for other in std::iter::once(installed).chain(
-                    r.prior
-                        .as_ref()
-                        .map(|v| self.manifest(name, v))
-                        .transpose()?,
-                ) {
-                    for c in other.consumes {
+                let prior = r
+                    .prior
+                    .as_ref()
+                    .map(|v| self.manifest(name, v))
+                    .transpose()?;
+                for other in std::iter::once(&installed).chain(prior.as_ref()) {
+                    for c in &other.consumes {
                         ensure!(
-                            !old.provides.contains(&c) || new.provides.contains(&c),
+                            !old.provides.contains(c) || new.provides.contains(c),
                             "{name} still consumes {c}"
                         );
                     }
                 }
+                instances.push((name, installed.provides));
+            }
+        }
+        let mut missing: Set<_> = providers.values().flatten().copied().collect();
+        for (name, provides) in instances {
+            for c in &providers[name] {
+                ensure!(provides.contains(c), "{name} does not yet provide {c}");
+                missing.remove(*c);
             }
         }
         if let Some(contract) = missing.first() {
@@ -691,6 +727,12 @@ impl Unit for Deploy {
                 repo: &self.options.repo,
                 manifests: &self.options.manifests,
             };
+            for key in h.doc_keys("doc.deploy.host.").await? {
+                let host = proof.host(&key).await?;
+                if host.units.contains_key(unit) {
+                    proof.target_manifest(&p, unit, version, &host.platform)?;
+                }
+            }
             for platform in platforms {
                 let (id, a) = p.artifact(unit, version, platform, builds.get(platform))?;
                 proof
