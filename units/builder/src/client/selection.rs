@@ -10,11 +10,17 @@ pub struct StepPlan {
     pub omitted: bool,
     pub selection: Option<Selection>,
     pub trigger_skip: Option<TriggerSkip>,
+    /// A strict base marker skipped on an unbased iteration (hgl-ai#2913).
+    /// No trigger excluded it, so the build did not run in full.
+    pub unbased: bool,
 }
 
 impl StepPlan {
     pub fn is_skipped(self) -> bool {
-        self.omitted || self.trigger_skip.is_some() || self.selection == Some(Selection::Unrelated)
+        self.omitted
+            || self.unbased
+            || self.trigger_skip.is_some()
+            || self.selection == Some(Selection::Unrelated)
     }
 }
 
@@ -81,6 +87,7 @@ pub fn plan_by<'a>(
                 omitted: false,
                 selection: None,
                 trigger_skip: Some(reason),
+                unbased: false,
             }
         } else {
             let selection = step.paths.as_ref().map(|paths| match trigger {
@@ -96,6 +103,7 @@ pub fn plan_by<'a>(
                 omitted: false,
                 selection,
                 trigger_skip: None,
+                unbased: false,
             }
         };
         if planned.selection == Some(Selection::Unrelated) && needed.contains(&step.name) {
