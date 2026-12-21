@@ -209,6 +209,8 @@ mod request;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
+    BindingList(Arc<BTreeSet<String>>),
+    Binding(Arc<BTreeSet<String>>),
     Run,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
@@ -362,13 +364,13 @@ impl Worker {
                     .await;
             }
         }
-        self.restore_requests(h.as_ref(), &rows).await?;
         *self.serving.lock().unwrap() = Some(h.clone());
         for r in records(h.as_ref()).await? {
             if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
                 self.dispatch(field(&r, "id")?.into())
             }
         }
+        self.restore_requests(&h, &rows).await;
         Ok(())
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
@@ -401,6 +403,10 @@ impl Worker {
                 },
                 || async {
                     match &work {
+                        Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
+                        Recovery::Binding(known) => {
+                            worker.restore_binding(h.as_ref(), &id, known).await
+                        }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
                         Recovery::Replacement(run) => {
@@ -446,6 +452,13 @@ impl Worker {
     }
 
     async fn submit(&self, h: &dyn Hub, r: Value) -> Result<Reply> {
+        // Startup recovery and committed replacements have their own
+        // retry loops. A delivery must reconcile a lost reply in place.
+        let delivery = r["replaces"].is_null();
+        self.queue(h, r, delivery).await
+    }
+
+    async fn queue(&self, h: &dyn Hub, r: Value, delivery: bool) -> Result<Reply> {
         let id = Self::check_submission(&r)?;
         let mut reserved = self.intake.lock().await;
         ensure!(
@@ -456,8 +469,6 @@ impl Worker {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        // A committed replacement has its own reservation and recovery loop.
-        let delivery = r["replaces"].is_null();
         let queued = match h.doc_create(&key(id), r.clone()).await {
             Ok(_) => true,
             // A lost create reply needs the same proof as redelivery.

@@ -90,28 +90,70 @@ impl Worker {
     }
 
     // The kit refuses expired redeliveries before they reach this worker.
-    // Restore the queue before start's normal scan dispatches queued runs.
-    pub(super) async fn restore_requests(&self, h: &dyn Hub, rows: &[Value]) -> Result<()> {
-        let mut known: BTreeSet<_> = rows
-            .iter()
-            .filter_map(|r| r["id"].as_str().map(str::to_owned))
-            .collect();
+    // Each binding gets one attempt here. A missing reply must not hold
+    // up dispatch or prevent the kit service from starting.
+    pub(super) async fn restore_requests(&self, h: &Bus, rows: &[Value]) {
+        let known = Arc::new(
+            rows.iter()
+                .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                .collect(),
+        );
         for prefix in [RUN, AGAIN] {
-            for name in h.doc_keys(prefix).await? {
-                let Some(mut doc) = h.doc_get(&name).await? else {
-                    continue;
-                };
-                let run = doc.value["submission"].take();
-                // Older bindings contain the ID and ask only.
-                if run["host"] != self.lane.cfg.host {
-                    continue;
-                }
-                let id = Self::check_submission(&run)?;
-                ensure!(doc.value["id"] == id, "binding names another run");
-                if known.insert(id.to_owned()) && !self.intake.lock().await.contains(id) {
-                    self.submit_bound(h, run).await?;
-                }
+            if let Err(e) = self.restore_prefix(h, prefix, &known).await {
+                tracing::warn!(%prefix, %e, "request list needs recovery");
+                self.retry(
+                    h.clone(),
+                    prefix.into(),
+                    Recovery::BindingList(known.clone()),
+                );
             }
+        }
+    }
+
+    pub(super) async fn restore_prefix(
+        &self,
+        h: &Bus,
+        prefix: &str,
+        known: &Arc<BTreeSet<String>>,
+    ) -> Result<()> {
+        for name in h.doc_keys(prefix).await? {
+            if let Err(e) = self.restore_binding(h.as_ref(), &name, known).await {
+                tracing::warn!(%name, %e, "request binding needs recovery");
+                self.retry(h.clone(), name, Recovery::Binding(known.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn restore_binding(
+        &self,
+        h: &dyn Hub,
+        name: &str,
+        known: &BTreeSet<String>,
+    ) -> Result<()> {
+        let Some(mut doc) = h.doc_get(name).await? else {
+            return Ok(());
+        };
+        let run = doc.value["submission"].take();
+        // Older bindings contain the ID and ask only.
+        if run["host"] != self.lane.cfg.host {
+            return Ok(());
+        }
+        let id = field(&run, "id")?;
+        if known.contains(id) || self.intake.lock().await.contains(id) {
+            return Ok(());
+        }
+        ensure!(doc.value["id"] == id, "binding names another run");
+        // On a later attempt the run may already exist, including after
+        // a lost create acknowledgement. Only resume a matching queued run.
+        if let Err(e) = self.queue(h, run, false).await {
+            if matches!(
+                e.downcast_ref::<HubError>(),
+                Some(HubError::Unreachable { .. })
+            ) {
+                return Err(e);
+            }
+            tracing::warn!(%name, %e, "cannot queue saved submission");
         }
         Ok(())
     }

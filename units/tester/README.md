@@ -49,8 +49,10 @@ reads and retries, including reads after a definite binding conflict.
 Before queuing work, `run` and `again` save the submission with the request
 ID in a private hub document. After a lost write acknowledgement the
 tester checks the saved value even past expiry. Startup queues missing
-runs from these bindings without waiting for redelivery. Renewing the
-timestamp, deadline or reply inbox returns that same run.
+runs from these bindings without waiting for redelivery. If a binding
+is unreachable, recovery retries it on the hub clock while other work
+continues. Renewing the timestamp, deadline or reply inbox returns that
+same run.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending

@@ -7,6 +7,71 @@ const LOG: &str = "req.tester.log.v1";
 const AGAIN: &str = "req.tester.again.v1";
 
 #[tokio::test]
+async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
+    let e = Examples::new();
+    for historical in [true, false] {
+        let p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let h = p.connect("tester");
+        let cut = cut::Cut::new(h.clone());
+        let (built, server) = pack(&p).await;
+        let mut req = custom(&p, &built);
+        let run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+            .await
+            .unwrap();
+        let id = run["id"].as_str().unwrap();
+        let key = format!("doc.tester.run.{id}");
+        let binding = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
+        h.doc_create(&binding, json!({"id":id,"submission":run}))
+            .await
+            .unwrap();
+        if historical {
+            let mut done = run.clone();
+            done["status"] = "pass".into();
+            done["published"] = true.into();
+            h.doc_create(&key, done).await.unwrap();
+        }
+        req["env"]["id"] = "another-run".into();
+        let other = "20261218-181501-123456";
+        req["body"]["id"] = other.into();
+        let queued = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+            .await
+            .unwrap();
+        h.doc_create(&format!("doc.tester.run.{other}"), queued)
+            .await
+            .unwrap();
+        cut.fail_next_read(&binding);
+        let (w, service) = start_on(cut.clone(), &e, dir.path()).await;
+        cut.read_failed.notified().await;
+        w.drained().await;
+        assert_eq!(events(&p, "note.test").len(), 1);
+        assert_eq!(events(&p, "evt.tester.run")[0].body["run"], other);
+        assert_eq!(h.doc_get(&key).await.unwrap().is_some(), historical);
+
+        let read = p.hub.gate(&format!("get:{binding}"));
+        let writes = h.doc_watch(&key).await.unwrap();
+        p.clock.advance(Duration::seconds(1));
+        read.reached().await;
+        read.open();
+        let published = writes
+            .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(published.value["status"], "pass");
+        w.drained().await;
+        assert_eq!(
+            events(&p, "note.test").len(),
+            if historical { 1 } else { 2 }
+        );
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn restart_after_expiry_finishes_bound_run_without_redelivery() {
     restart_bound(RUN).await;
 }
