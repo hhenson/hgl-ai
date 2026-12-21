@@ -438,9 +438,10 @@ impl Fleet {
                     return;
                 };
                 if e.repo().is_some_and(|repo| repo != task.repo)
-                    || e.about["issue"]
-                        .as_u64()
-                        .is_some_and(|issue| issue != task.issue)
+                    || [&e.about["issue"], e.field("issue")]
+                        .into_iter()
+                        .filter_map(Value::as_u64)
+                        .any(|issue| issue != task.issue)
                     || e.tasks().any(|other| other != task)
                 {
                     return;
@@ -819,6 +820,45 @@ mod tests {
         assert_eq!(docs[TOPIC]["waits"], wait);
         fold(&mut fleet, &mut docs, &complete, 6);
         assert!(docs[TOPIC].get("waits").is_none());
+    }
+
+    #[test]
+    fn mismatched_body_issue_cannot_create_a_worker_retry() {
+        let (mut blocked, _) = builder_results();
+        let mut fleet = Fleet::default();
+        let mut docs = BTreeMap::new();
+        fold(&mut fleet, &mut docs, &worker_seat(), 1);
+
+        blocked["body"]["issue"] = json!(8);
+        fold(&mut fleet, &mut docs, &blocked, 2);
+        assert!(docs[WORKER].get("waits").is_none());
+        remove(&mut blocked["env"]["about"], &["issue"]);
+        fold(&mut fleet, &mut docs, &blocked, 3);
+        assert!(docs[WORKER].get("waits").is_none());
+
+        blocked["body"]["issue"] = json!(7);
+        fold(&mut fleet, &mut docs, &blocked, 4);
+        assert_eq!(docs[WORKER]["waits"]["build_id"], blocked["body"]["id"]);
+    }
+
+    #[test]
+    fn mismatched_body_issue_cannot_clear_a_worker_retry() {
+        let (blocked, mut complete) = tester_results();
+        let mut fleet = Fleet::default();
+        let mut docs = BTreeMap::new();
+        fold(&mut fleet, &mut docs, &worker_seat(), 1);
+        fold(&mut fleet, &mut docs, &blocked, 2);
+        let wait = docs[WORKER]["waits"].clone();
+        assert_eq!(wait["run_id"], blocked["body"]["id"]);
+
+        remove(&mut complete["env"]["about"], &["issue"]);
+        complete["body"]["issue"] = json!(8);
+        fold(&mut fleet, &mut docs, &complete, 3);
+        assert_eq!(docs[WORKER]["waits"], wait);
+
+        complete["body"]["issue"] = json!(7);
+        fold(&mut fleet, &mut docs, &complete, 4);
+        assert!(docs[WORKER].get("waits").is_none());
     }
 
     #[test]
