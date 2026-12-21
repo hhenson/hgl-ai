@@ -98,10 +98,7 @@ impl State {
             .find(|w| w.suspended_at.is_some() && w.key.0 == running.client)
             && !self.running.values().any(|r| r.client == running.client)
         {
-            let paused = host
-                .now(monotonic)
-                .saturating_sub(waiter.suspended_at.take().unwrap());
-            waiter.prior.suspended = waiter.prior.suspended.saturating_add(paused);
+            waiter.resume(host.now(monotonic));
             self.waiter_dirty = true;
         }
         self.notify();
@@ -156,6 +153,7 @@ impl WaitTime {
 
 struct Waiting {
     key: (u64, usize),
+    wake: Wake,
     minimum: u64,
     since: Duration,
     suspended_at: Option<Duration>,
@@ -163,6 +161,13 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn resume(&mut self, now: Duration) {
+        if let Some(start) = self.suspended_at.take() {
+            let paused = now.saturating_sub(start);
+            self.prior.suspended = self.prior.suspended.saturating_add(paused);
+        }
+    }
+
     fn elapsed(&self, now: Duration) -> WaitTime {
         WaitTime {
             queued: self
@@ -437,21 +442,8 @@ impl Host {
         self.serial.lock().unwrap().is_some()
     }
 
-    /// A build that ran a step while the pool was serial stays serial to its end:
-    /// its steps' trees were never kept apart, and its C++ cache must say so.
-    fn build_serial(&self, latched: &AtomicBool) -> bool {
-        if latched.load(Ordering::SeqCst) {
-            return true;
-        }
-        if self.profiles && self.is_serial() {
-            latched.store(true, Ordering::SeqCst);
-            return true;
-        }
-        false
-    }
-
     fn build_width(&self, latched: &AtomicBool) -> usize {
-        if self.build_serial(latched) {
+        if latched.load(Ordering::SeqCst) {
             1
         } else {
             self.width()
@@ -459,7 +451,7 @@ impl Host {
     }
 
     fn build_profiling(&self, latched: &AtomicBool) -> bool {
-        self.profiles && !self.build_serial(latched)
+        !latched.load(Ordering::SeqCst) && self.profiling()
     }
 
     /// The step mode `builder list` and `doctor` show, on one line.
@@ -527,7 +519,7 @@ impl Host {
             }
         }
         let result = probe().and_then(|()| {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if !self.settled(&state) {
                 return Err(std::io::Error::other(
                     "step profile cleanup started during the probe",
@@ -535,6 +527,16 @@ impl Host {
             }
             *self.serial.lock().unwrap() = None;
             *self.reprobe.lock().unwrap() = (1, 1, None);
+            // A profiled sibling can run again before the last permit
+            // drains. Fallback may already have consumed its one-shot wake.
+            let before = state.protection(self.backfill);
+            let now = self.now(monotonic);
+            let State { queue, wakes, .. } = &mut *state;
+            for waiter in queue {
+                waiter.resume(now);
+                wakes.insert(waiter.key.0, waiter.wake.clone());
+            }
+            self.waiters_changed(&mut state, before);
             Ok(())
         });
         if let Err(e) = &result {
@@ -851,7 +853,7 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     pub(super) host: Arc<Host>,
-    /// This build ran, or was about to run, a step while the pool was serial.
+    /// A census retry or a build granted an unprofiled step during fallback.
     serial: Arc<AtomicBool>,
 }
 
@@ -988,8 +990,9 @@ impl Client {
             return Err(HostError::Unreachable(reason.clone()));
         }
         if width != self.width() {
-            // Fallback raced preparation. The coordinator must recheck
-            // running siblings and order before requesting a serial permit.
+            // Fallback or recovery raced preparation. No waiter is registered
+            // here, so retry even if the width changes back before choose reads it.
+            (self.wake)();
             return Ok(None);
         }
         if width == 1 && self.host.profiles {
@@ -1138,6 +1141,7 @@ impl Client {
             } else if queue {
                 state.queue.push_back(Waiting {
                     key,
+                    wake: self.wake.clone(),
                     minimum,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
@@ -1225,12 +1229,19 @@ impl Client {
             }
             return Ok(None);
         }
+        // Only commit to serial execution after all rollback paths, under
+        // the same pool lock as fallback and recovery. An unprofiled grant
+        // affects every later step and the build's C++ cache publication.
+        let track_profile = self.profiling();
+        if self.host.profiles && !track_profile {
+            self.serial.store(true, Ordering::SeqCst);
+        }
         Ok(Some(Permit {
             waited: Duration::ZERO,
             host: self.host.clone(),
             id,
             jobs,
-            track_profile: self.profiling(),
+            track_profile,
             #[cfg(target_os = "macos")]
             census: Arc::default(),
             #[cfg(test)]
@@ -2138,6 +2149,51 @@ mod tests {
     }
 
     #[test]
+    fn a_waiter_can_retry_with_profiles_after_a_peer_census_abort() {
+        let mut host = Host::new(40 << 30, 12, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(|| Ok(())));
+        let busy = host.build().client(|| {}).take(1, false).unwrap();
+        let policy = host.build();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = policy.client(move || tx.send(()).unwrap());
+        let step = step("");
+        let wide = policy.width();
+        host.fall_back("census abort");
+        // Preparation raced fallback. Neither a stale request nor a wait
+        // for memory commits the build to an unprofiled launch.
+        assert!(
+            client
+                .admit_ready(0, "demo", &step, 1, &[], wide)
+                .unwrap()
+                .is_none()
+        );
+        assert!(rx.try_recv().is_ok());
+        let narrow = policy.width();
+        assert_eq!(narrow, 1);
+        assert!(client.admit(0, "demo", &step, 1).unwrap().is_none());
+        assert!(host.reprobe().unwrap().is_ok());
+        assert_eq!(policy.width(), 8);
+        assert!(rx.try_recv().is_ok());
+        drop(busy);
+        assert!(
+            client
+                .admit_ready(0, "demo", &step, 1, &[], narrow)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client
+                .admit(0, "demo", &step, 1)
+                .unwrap()
+                .unwrap()
+                .track_profile
+        );
+        assert!(policy.profiling());
+    }
+
+    #[test]
     fn a_configured_reserve_applies_on_macos_too() {
         let ram = 256 << 30;
         // A configured reserve wins on either platform; the defaults differ.
@@ -2224,9 +2280,9 @@ mod tests {
         assert_eq!(reports.load(Ordering::SeqCst), 5);
         assert_eq!(host.mode(), "distinct step trees verified");
         assert!(host.reprobe().is_none());
-        // The build that saw the pool serial stays serial; a new one is profiled.
-        assert_eq!(old.width(), 1);
-        assert!(!old.profiling());
+        // The build that only observed fallback recovers with the pool.
+        assert_eq!(old.width(), 8);
+        assert!(old.profiling());
         let new = host.build();
         assert_eq!(new.width(), 8);
         let step = step("memory_per_job_mib=512\njob_budget_mib=4096");
@@ -2236,12 +2292,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(grant.track_profile);
-        let serial = old
+        let resumed = old
             .client(|| {})
             .admit(0, "demo", &step, 1)
             .unwrap()
             .unwrap();
-        assert!(!serial.track_profile);
+        assert!(resumed.track_profile);
     }
 
     #[test]
@@ -2907,6 +2963,35 @@ mod tests {
         assert!(peer.take(20, false).is_some());
         time(1020);
         assert!(peer.take(20, false).is_none());
+    }
+
+    #[test]
+    fn recovery_resumes_a_suspended_sibling_in_fifo_order() {
+        let mut host = Host::new(100, 16, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.probe = Some(Box::new(|| Ok(())));
+        let time = host.script_clock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let build = host.build().client(move || tx.send(()).unwrap());
+        let peer = host.build().client(|| {});
+        let _running = build.take(30, false).unwrap();
+        let busy = host.build().client(|| {}).take(60, false).unwrap();
+        assert!(build.take(50, true).is_none());
+        time(10);
+        host.fall_back("census abort");
+        assert_eq!(rx.try_recv(), Ok(()));
+        time(20);
+        assert!(peer.take(40, true).is_none());
+        time(30);
+        assert!(host.reprobe().unwrap().is_ok());
+        assert_eq!(rx.try_recv(), Ok(()));
+        time(40);
+        drop(busy);
+        assert!(peer.take(40, true).is_none());
+        let sibling = build.take(50, true).unwrap();
+        assert!(sibling.track_profile);
+        assert_eq!(sibling.waited, Duration::from_secs(20));
     }
 
     #[test]

@@ -1861,8 +1861,14 @@ fn a_census_abort_retry_stays_serial_while_another_job_regains_parallel_steps() 
     pool.profiles = true;
     pool.probe = Some(Box::new(|| Ok(())));
     host.fall_back("census abort: test");
+    let other = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
+    let peer = other.opts.admission.as_ref().unwrap();
+    assert_eq!(peer.width(), 1);
+    assert!(!peer.profiling());
     // The probe passes between the abort and the job's retry.
     assert!(host.reprobe().unwrap().is_ok());
+    assert_eq!(peer.width(), 8);
+    assert!(peer.profiling());
     let mut retry = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
     retry.opts.admission = Some(host.retry_build());
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
@@ -1880,7 +1886,6 @@ fn a_census_abort_retry_stays_serial_while_another_job_regains_parallel_steps() 
     });
     assert_eq!(statuses(&result.summary), [StepStatus::Pass; 2]);
 
-    let other = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
     let release = Gate::new();
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
         assert!(spec.track_profile);
@@ -1908,12 +1913,13 @@ fn a_reprobed_pool_runs_new_builds_in_parallel_and_keeps_serial_builds_serial() 
     pool.probe = Some(Box::new(|| Ok(())));
     host.fall_back("census abort: test");
     let serial = pooled_build(&host, &[("one", 4, None), ("two", 4, Some("sdk"))]);
-    // This build saw the pool serial, so it stays serial after the probe passes.
-    assert_eq!(serial.opts.admission.as_ref().unwrap().width(), 1);
-    assert!(host.reprobe().unwrap().is_ok());
-    assert_eq!(host.mode(), "distinct step trees verified");
+    // Recovery after an unprofiled grant must not widen this build.
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
         assert!(!spec.track_profile);
+        if spec.name == "one" {
+            assert!(host.reprobe().unwrap().is_ok());
+            assert_eq!(host.mode(), "distinct step trees verified");
+        }
         pass()
     });
     let result = serial.run::<1>(&exec, &Cancel::default(), |s| {
