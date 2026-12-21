@@ -1649,28 +1649,92 @@ async fn owner_wait_requires_the_reopened_head_to_be_confirmed_before_admission(
     }
 }
 
+fn head_only_ready(head: &str) -> Value {
+    let mut ready = ready_for(12, head);
+    ready["env"]["about"].as_object_mut().unwrap().remove("pr");
+    ready
+}
+
 #[tokio::test]
 async fn owner_wait_defers_ready_on_the_inherited_head_until_confirmation() {
     let (b, c) = ("b".repeat(40), "c".repeat(40));
-    for head in [&b, &c] {
+    for ready in [head_only_ready(&b), ready_for(12, &b)] {
+        for head in [&c, &b] {
+            for ready_at in 0..=2 {
+                let (_, ctx) = context();
+                let p = Projector::default();
+                let [open, link] = headless_open_and_link();
+                for (i, event) in [open.clone(), link, close_at(&b), park()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    apply(&p, &ctx, event, i as u64 + 1).await;
+                }
+                // Ready can arrive while closed, during reopening, or after the read.
+                let mut events = vec![open, forge_pr_at("read", head)];
+                events.insert(ready_at, ready.clone());
+                for (i, event) in events.into_iter().enumerate() {
+                    let expected = if i == 2 && head == &b {
+                        "review"
+                    } else {
+                        "owner"
+                    };
+                    let mut states = Vec::new();
+                    for handler in [&p, &Projector::default()] {
+                        apply(handler, &ctx, event.clone(), i as u64 + 5).await;
+                        states.push(get(&ctx, "task.demo.12").await["state"].clone());
+                    }
+                    assert_eq!(states[0], states[1]);
+                    assert_eq!(states[0]["for"], expected, "Ready at {ready_at}, step {i}");
+                }
+                if head == &c {
+                    for handler in [&p, &Projector::default()] {
+                        apply(handler, &ctx, forge_pr_at("synchronized", &b), 8).await;
+                        assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], "owner");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_head_only_ready_cannot_reassign_a_pr_at_confirmation() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for numbered_first in [true, false] {
         let (_, ctx) = context();
         let p = Projector::default();
-        let [open, link] = headless_open_and_link();
-        for (i, event) in [open.clone(), link, close_at(&b), park(), open]
-            .into_iter()
-            .enumerate()
-        {
+        let mut events = vec![forge_pr_at("opened", &a), ready_for(12, &a), park()];
+        // Task 17 either has a pending numbered Ready for B, or takes
+        // ownership of the current head before the push to B.
+        if numbered_first {
+            events.extend([ready_for(17, &b), head_only_ready(&b)]);
+        } else {
+            events.extend([head_only_ready(&b), ready_for(17, &a)]);
+        }
+        for (i, event) in events.into_iter().enumerate() {
             apply(&p, &ctx, event, i as u64 + 1).await;
         }
         for handler in [&p, &Projector::default()] {
-            apply(handler, &ctx, ready_for(12, &b), 6).await;
+            apply(handler, &ctx, forge_pr_at("synchronized", &b), 6).await;
+            assert_eq!(get(&ctx, "pr.demo.18").await["task"]["issue"], 17);
             assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], "owner");
+            let task = get(&ctx, "task.demo.17").await;
+            assert_eq!(task["state"]["for"] == "review", numbered_first);
         }
-        for handler in [&p, &Projector::default()] {
-            apply(handler, &ctx, forge_pr_at("read", head), 7).await;
-            let expected = if head == &b { "review" } else { "owner" };
-            assert_eq!(get(&ctx, "task.demo.12").await["state"]["for"], expected);
-        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_accepts_head_only_ready_before_the_first_pr() {
+    let (_, ctx) = context();
+    let p = Projector::default();
+    apply(&p, &ctx, park(), 1).await;
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &ctx, head_only_ready(&"b".repeat(40)), 2).await;
+        let task = get(&ctx, "task.demo.12").await;
+        assert!(task.get("pr").is_none());
+        assert_eq!(task["state"]["for"], "review");
     }
 }
 

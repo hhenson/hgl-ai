@@ -710,7 +710,9 @@ impl Work {
                     _ => {}
                 }
             }
-            "evt.roles.ready" => self.ready(e.msg.place.seq),
+            "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
+                self.ready(e.msg.place.seq)
+            }
             "evt.roles.blocked" => self.block(e, "blocked"),
             "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
             "evt.roles.receipt" | "evt.roles.signoff" => {

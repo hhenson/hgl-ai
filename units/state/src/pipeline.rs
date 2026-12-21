@@ -336,6 +336,50 @@ impl Table {
                 None => !self.rows.contains_key(&key) && !self.reopening(&key),
             }
     }
+    // A head-only Ready can wait for the selected PR or a single linked
+    // PR closed at this head. It cannot establish a new task link.
+    fn ready_target(&self, t: &Task, head: &str) -> Option<(String, u64)> {
+        if let Some(pr) = self.task_pr(t) {
+            return Some((t.repo.clone(), pr["number"].as_u64()?));
+        }
+        let mut candidates = self.rows.iter().filter(|(key, row)| {
+            self.closed(key) && row.doc["head"] == head && self.link(key) == Some(t)
+        });
+        let (key, _) = candidates.next()?;
+        candidates.next().is_none().then(|| key.clone())
+    }
+    // Ready can outrun a push or the confirmation of a reopen. Never
+    // carry an old head's Ready across a later return push.
+    fn defer_ready(&mut self, e: &Event) {
+        let (Some(h), Some(task)) = (e.head(), e.task()) else {
+            return;
+        };
+        let pr = e.pr();
+        let numbered = pr.is_some();
+        let Some(key) = pr.or_else(|| self.ready_target(&task, h)) else {
+            return;
+        };
+        let inherited = (self.closed(&key) || self.reopening(&key))
+            && self.heads.current.get(&key).is_some_and(|c| c.sha == h);
+        let head = (key.clone(), h.to_owned());
+        if self.heads.merged.contains(&key)
+            || (!inherited && (self.heads.seen.contains(&head) || self.history.contains_key(&head)))
+        {
+            return;
+        }
+        let heads = self.pending_ready.entry(key).or_default();
+        if !numbered && heads.get(h).is_some_and(|ready| ready.task != task) {
+            return;
+        }
+        heads.insert(
+            h.into(),
+            PendingReady {
+                task,
+                place: e.msg.place.seq,
+                numbered,
+            },
+        );
+    }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
         let repo = e.repo()?;
@@ -343,6 +387,10 @@ impl Table {
             return None;
         }
         let pr = e.pr();
+        if pr.is_none() && e.kind == "evt.roles.ready" {
+            self.defer_ready(e);
+            return None;
+        }
         if let Some(replaced) = self.heads.record_replacement(e) {
             for ((r, _), row) in self.rows.iter_mut().chain(&mut self.replacement_only) {
                 if r == repo {
@@ -407,24 +455,8 @@ impl Table {
         });
         if (was_closed && !opens && !closes) || stale || (reopening && e.kind == "evt.roles.ready")
         {
-            // Ready can outrun a push or the confirmation of a reopen.
-            // Never carry an old head's Ready across a later return push.
-            if !merged
-                && e.kind == "evt.roles.ready"
-                && let (Some(h), Some(t)) = (e.head(), e.task())
-                && (((was_closed || reopening)
-                    && self.heads.current.get(&key).is_some_and(|c| c.sha == h))
-                    || (!self.heads.seen.contains(&(key.clone(), h.into()))
-                        && !self.history.contains_key(&(key.clone(), h.into()))))
-            {
-                let ready = PendingReady {
-                    task: t,
-                    place: e.msg.place.seq,
-                };
-                self.pending_ready
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(h.into(), ready);
+            if e.kind == "evt.roles.ready" {
+                self.defer_ready(e);
             }
             if self.link(&key).is_none() {
                 self.orphans.insert(key.clone());
@@ -473,7 +505,12 @@ impl Table {
         let head = e.head();
         if let Some(t) = e
             .task()
-            .or_else(|| e.confirmed_ready.as_ref().map(|ready| ready.task.clone()))
+            .or_else(|| {
+                e.confirmed_ready
+                    .as_ref()
+                    .filter(|ready| ready.numbered)
+                    .map(|ready| ready.task.clone())
+            })
             .filter(|t| t.repo == repo)
         {
             self.links.insert(key.clone(), t);

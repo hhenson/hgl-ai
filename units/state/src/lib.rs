@@ -91,6 +91,7 @@ impl Task {
 struct PendingReady {
     task: Task,
     place: u64,
+    numbered: bool,
 }
 
 struct Event<'a> {
