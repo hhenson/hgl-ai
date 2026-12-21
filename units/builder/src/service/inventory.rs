@@ -122,18 +122,38 @@ impl Worker {
             let lane = self.lane.clone();
             let src = src.clone();
             let path = format!("{head}:units/{unit}/recipe.toml");
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let out = lane
-                    .exec
-                    .git(&src, &["show", &path])
-                    .map_err(|e| anyhow::anyhow!("reading placement recipe: {e:?}"))?;
-                Ok(out.ok.then_some(out.stdout))
+            // The object store is a hint. Only checkout can reject the
+            // candidate. Keep errors from activated snapshots and hub reads.
+            let candidate = tokio::task::spawn_blocking(move || {
+                let out = lane.exec.git(&src, &["show", &path]).ok()?;
+                if !out.ok {
+                    return None;
+                }
+                crate::Recipe::parse(&out.stdout).ok()
             })
-            .await??
+            .await?;
+            return Ok(candidate.filter(|r| r.unit.as_deref() == Some(unit) && r.repo == repo));
         } else {
             None
         };
         Ok(text.as_deref().map(crate::Recipe::parse).transpose()?)
+    }
+
+    pub(super) async fn package_snapshot(&self, h: &dyn Hub, head: &str) -> Result<Option<Value>> {
+        crate::check_head(head)?;
+        let path = self
+            .lane
+            .cfg
+            .root
+            .join("placement")
+            .join(head)
+            .join("packages.json");
+        if let Some(index) = optional(&path)? {
+            return Ok(Some(serde_json::from_str(&index)?));
+        }
+        Ok(h.doc_get(&name(head, "release"))
+            .await?
+            .map(|d| d.value["packages"].clone()))
     }
 
     pub(super) async fn placement_data(&self, h: &dyn Hub, b: &Value) -> Result<PlacementData> {
@@ -170,7 +190,7 @@ impl Worker {
             && let Some(src) = source
         {
             let lane = self.lane.clone();
-            let (src, base, head, unit) = (
+            let (src, base, head, name) = (
                 src.clone(),
                 base.to_owned(),
                 head.to_owned(),
@@ -178,12 +198,14 @@ impl Worker {
             );
             // A conflict, a bad candidate or a missing object belongs to
             // checkout. Keep routing by the known base and platform.
-            match tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &unit))
+            match tokio::task::spawn_blocking(move || lane.gate_metadata(&src, &base, &head, &name))
                 .await?
             {
                 Ok((candidate, versions)) => {
-                    merged = Some(candidate);
-                    packages = versions;
+                    if candidate.unit.as_deref() == Some(unit) && candidate.repo == repo {
+                        merged = Some(candidate);
+                        packages = versions;
+                    }
                 }
                 Err(error) => tracing::debug!(%error, "deferring gate comparison to checkout"),
             }
@@ -214,29 +236,18 @@ impl Worker {
             }
         }
         if (unit == "release" || purpose == "artifact") && !base.is_some_and(|base| base != head) {
-            if let Some(index) = optional(&root.join(head).join("packages.json"))? {
-                packages = serde_json::from_str(&index)?;
-            } else if let Some(d) = h.doc_get(&name(head, "release")).await? {
-                packages = d.value["packages"].clone();
+            if let Some(index) = self.package_snapshot(h, head).await? {
+                packages = index;
             } else if let Some(src) = source {
                 let lane = self.lane.clone();
                 let src = src.clone();
                 let head = head.to_owned();
-                let required = unit == "release";
-                packages = tokio::task::spawn_blocking(move || -> Result<_> {
-                    if !required {
-                        let manifest = format!("{head}:units/release/release.toml");
-                        let out = lane
-                            .exec
-                            .git(&src, &["cat-file", "-e", &manifest])
-                            .map_err(|e| anyhow::anyhow!("checking release manifest: {e:?}"))?;
-                        if !out.ok {
-                            return Ok(Value::Null);
-                        }
-                    }
-                    lane.package_versions(&src, &head)
-                })
-                .await??;
+                match tokio::task::spawn_blocking(move || lane.package_versions(&src, &head))
+                    .await?
+                {
+                    Ok(versions) => packages = versions,
+                    Err(error) => tracing::debug!(%error, "deferring package lookup to checkout"),
+                }
             }
         }
         Ok(PlacementData {

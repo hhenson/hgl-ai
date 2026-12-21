@@ -19,40 +19,84 @@ fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
 }
 
 impl Worker {
+    // A queued build or a claim has no checkout version yet. Its head
+    // may still identify that version through a snapshot or Git history.
+    async fn can_supply(
+        &self,
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        platform: &str,
+        producer: &Value,
+    ) -> Result<bool> {
+        if producer["purpose"] != "artifact"
+            || producer["unit"] == "release"
+            || producer["repo"] != body["repo"]
+            || producer["platform"] != body["platform"]
+            || producer["arch"] != body["arch"]
+            || !producer["without"].is_null()
+        {
+            return Ok(false);
+        }
+        let Some(required) = packages[platform].as_object() else {
+            return Ok(true);
+        };
+        let unit = field(producer, "unit")?;
+        let Some(version) = required.get(unit).and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if let Some(actual) = producer["version"].as_str() {
+            return Ok(actual == version);
+        }
+        let Some(head) = producer["head"].as_str() else {
+            return Ok(true);
+        };
+        if producer["head"] == body["head"] {
+            return Ok(true);
+        }
+        if let Some(index) = self.package_snapshot(h, head).await?
+            && let Some(actual) = index[platform][unit].as_str()
+        {
+            return Ok(actual == version);
+        }
+        if let Some(src) = self.lane.cfg.placement_sources.get(field(body, "repo")?)
+            && crate::recipe::unit_ok(unit)
+        {
+            let lane = self.lane.clone();
+            let (src, dir, head) = (src.clone(), format!("units/{unit}"), head.to_owned());
+            if let Ok(actual) =
+                tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head)).await?
+            {
+                return Ok(actual == version);
+            }
+        }
+        // Missing comparison data is not proof of a different version.
+        Ok(true)
+    }
+
     // Wait without holding the main tree, an execution slot or a queue
     // entry. An elected producer may not have projected its build yet.
     pub(super) async fn awaiting_packages(
+        &self,
         h: &dyn Hub,
         body: &Value,
         packages: &Value,
         rows: &[Value],
     ) -> Result<bool> {
         let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
-        let required = packages[platform].as_object();
-        let producer = |b: &Value| {
-            b["purpose"] == "artifact"
-                && b["unit"] != "release"
-                && b["repo"] == body["repo"]
-                && b["platform"] == body["platform"]
-                && b["arch"] == body["arch"]
-                && b["without"].is_null()
-                && required.is_none_or(|units| {
-                    b["unit"].as_str().is_some_and(|u| {
-                        units.get(u).is_some_and(|version| {
-                            b["version"].is_null() || b["version"] == *version
-                        })
-                    })
-                })
-        };
-        if rows.iter().any(|r| pending(r) && producer(r)) {
-            return Ok(true);
+        for row in rows {
+            if pending(row) && self.can_supply(h, body, packages, &platform, row).await? {
+                return Ok(true);
+            }
         }
         let submitted: BTreeSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
         for name in h.doc_keys(CLAIMS).await? {
             if let Some(id) = name.strip_prefix(CLAIMS)
                 && !submitted.contains(id)
                 && let Some(d) = h.doc_get(&name).await?
-                && producer(asked_body(&d.value["asked"]))
+                && self
+                    .can_supply(h, body, packages, &platform, asked_body(&d.value["asked"]))
+                    .await?
             {
                 return Ok(true);
             }

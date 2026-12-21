@@ -12,6 +12,31 @@ use crate::{
 fn job() -> Plan {
     Plan::default()
 }
+
+#[test]
+fn an_omission_cannot_enable_a_trigger_excluded_platform() {
+    let mut recipe = Recipe::parse(
+        "repo='demo'\n[[step]]\nname='publish'\non=['release']\npackage='demo'\nrun='true'\n",
+    )
+    .unwrap();
+    let host = builder("worker", 0, Some(&[]));
+    let mut plan = Plan {
+        trigger: Trigger::PullRequest {
+            base: None,
+            full: false,
+        },
+        without: Some("publish".into()),
+        ..Default::default()
+    };
+    assert!(!runnable(&recipe, &plan, &host));
+    plan.without = None;
+    recipe
+        .left_out
+        .push(serde_json::json!({"what":"package","package":"demo"}));
+    assert!(!runnable(&recipe, &plan, &host));
+    plan.trigger = Trigger::ReleaseTag;
+    assert!(runnable(&recipe, &plan, &host));
+}
 fn queued(host: &str) -> Summary {
     serde_json::from_value(serde_json::json!({"v":1,"id":"20261211-043446-ddf991","repo":"demo","host":host,"platform":"macos","executor":"local","status":"queued","started_at":"20261211T043446Z","steps":[],"log_dir":""})).unwrap()
 }

@@ -667,8 +667,11 @@ impl Lane {
             &fetched_main
         };
         let landed = self.landed_recipe(&ws.src, unit, main, false)?;
+        let candidate = self.read_recipe(&ws, unit, "HEAD")?;
+        ensure!(candidate.repo == repo, "wrong candidate recipe repository");
+        let omissions = candidate.left_out.clone();
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
-            self.read_recipe(&ws, unit, "HEAD")?
+            candidate
         } else {
             landed.clone()
         };
@@ -678,7 +681,6 @@ impl Lane {
         if let Some(rev) = b["recipe_rev"].as_u64() {
             ensure!(rev == recipe_rev, "stale recipe");
         }
-        let omissions = self.read_recipe(&ws, unit, "HEAD")?.left_out;
         let platform = self.exec.platform();
         let decisions: Vec<_> = recipe
             .left_out

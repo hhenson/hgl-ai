@@ -129,16 +129,15 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         .collect();
     let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
     for (step, selected) in plan {
-        if job.without.as_ref() == Some(&step.name)
-            || crate::lane::omitted(&recipe.left_out, step, b.platform, b.arch.as_deref())
-        {
-            any = true;
-            continue;
-        }
         if selected.is_skipped() {
             continue;
         }
         any = true;
+        if job.without.as_ref() == Some(&step.name)
+            || crate::lane::omitted(&recipe.left_out, step, b.platform, b.arch.as_deref())
+        {
+            continue;
+        }
         if step
             .needs()
             .iter()

@@ -89,6 +89,9 @@ impl Worker {
                 .await?
             {
                 Placement::InvalidSteps(..) => None,
+                // A missing package permits a provisional election, but
+                // a peer with the complete inputs can still take it over.
+                Placement::MissingInputs(_) if destination.is_some() => None,
                 other => other.host(),
             },
         )
@@ -239,7 +242,7 @@ impl Worker {
             {
                 if b["unit"] == "release"
                     && (missing || packages.is_null())
-                    && Self::awaiting_packages(h, b, &packages, &saved).await?
+                    && self.awaiting_packages(h, b, &packages, &saved).await?
                 {
                     return Ok(Placement::AwaitingPackages(owner.to_owned()));
                 }
@@ -397,7 +400,7 @@ impl Worker {
                 return Ok(Some(field(&existing.value, "host")?.into()));
             }
             let old = get(h, id).await?.value;
-            if old["not_run_cause"] == "no-builder" {
+            if place_retry(&old) {
                 let ask = &old["asked"];
                 return self
                     .select_plan(
@@ -450,14 +453,12 @@ impl Worker {
             .await?;
         match (local, global) {
             (Placement::MissingInputs(_), Placement::MissingInputs(_)) => {
-                not_run(h, r, "release input unavailable", None)
+                not_run(h, r, MISSING_INPUT, None)
             }
             (Placement::InvalidSteps(_, reason), Placement::InvalidSteps(..)) => {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
-            (Placement::Unsupported, Placement::Unsupported) if m.env.host.is_none() => {
-                unsupported(h, r)
-            }
+            (_, Placement::Unsupported) if m.env.host.is_none() => unsupported(h, r),
             _ => bail!("builder no longer eligible"),
         }
         Ok(())

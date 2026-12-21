@@ -11,6 +11,7 @@ async fn a_later_release_waits_for_a_peer_claim_and_follows_the_finished_package
     let (memory, _) = fleet();
     let a = Site::new(&memory, LINUX).await;
     let b = Site::new(&memory, MAC).await;
+    let holder = placement::pair(&a, "x86_64").await;
     let peer = second_linux(&b, &a).await;
     let h = b.h.as_ref();
     let version = "a".repeat(40);
@@ -37,7 +38,7 @@ async fn a_later_release_waits_for_a_peer_claim_and_follows_the_finished_package
     peer.handle(b.h.clone(), &next).await.unwrap();
     assert_eq!(h.doc_get(&claim).await.unwrap().unwrap().value["host"], MAC);
     assert!(h.doc_get(&key(&release)).await.unwrap().is_none());
-    a.worker.handle(a.h.clone(), &first).await.unwrap();
+    holder.handle(a.h.clone(), &first).await.unwrap();
     let mut row = get(h, &producer).await.unwrap().value;
     assert_eq!(row["status"], "queued");
     row["status"] = "running".into();
@@ -46,6 +47,7 @@ async fn a_later_release_waits_for_a_peer_claim_and_follows_the_finished_package
         .await
         .unwrap();
     peer.resume_artifacts(b.h.clone(), true).await.unwrap();
+    holder.handle(a.h.clone(), &next).await.unwrap();
     assert!(h.doc_get(&key(&release)).await.unwrap().is_none());
     fs::create_dir_all(a.worker.lane.cfg.root.join("artifacts").join(&producer)).unwrap();
     row["status"] = "pass".into();
@@ -53,17 +55,82 @@ async fn a_later_release_waits_for_a_peer_claim_and_follows_the_finished_package
     owner::replace(a.h.as_ref(), &key(&producer), row)
         .await
         .unwrap();
-    peer.resume_artifacts(b.h.clone(), false).await.unwrap();
+    // Only the producer gets the completion wake. The provisional
+    // release owner remains eligible but lacks this input.
+    holder.resume_artifacts(a.h.clone(), false).await.unwrap();
     assert_eq!(
         h.doc_get(&claim).await.unwrap().unwrap().value["host"],
         LINUX
     );
-    a.worker.handle(a.h.clone(), &next).await.unwrap();
     let build = get(h, &release).await.unwrap().value;
     assert_eq!(build["host"], LINUX);
     assert_eq!(build["status"], "queued");
-    a.worker.quiesce();
-    a.worker.drained().await;
+    peer.resume_artifacts(b.h.clone(), false).await.unwrap();
+    assert_eq!(
+        memory
+            .writes()
+            .iter()
+            .filter(|w| w.name == key(&release))
+            .count(),
+        1
+    );
+    holder.quiesce();
+    holder.drained().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_waits_only_for_a_possible_version_in_a_queue_or_a_claim() {
+    for queued in [false, true] {
+        for matching in [false, true] {
+            let (memory, _) = fleet();
+            let a = Site::new(&memory, LINUX).await;
+            let b = Site::new(&memory, MAC).await;
+            let worker = placement::pair(&a, "x86_64").await;
+            let h = a.h.as_ref();
+            a.control("draining").await;
+            b.control("draining").await;
+            let old = "a".repeat(40);
+            let wanted = "b".repeat(40);
+            let head = "c".repeat(40);
+            let version = if matching { &wanted } else { &old };
+            for (commit, v) in [(&old, version), (&head, &wanted)] {
+                fs::write(
+                    snapshot(&a, commit).join("packages.json"),
+                    json!({"linux-x86_64":{"demo":v}}).to_string(),
+                )
+                .unwrap();
+            }
+            let mut failed = record(SECOND, "fail");
+            failed["purpose"] = "artifact".into();
+            failed["version"] = wanted.into();
+            h.doc_create(&key(SECOND), failed).await.unwrap();
+            let mut producer = record(FIRST, "queued");
+            producer["purpose"] = "artifact".into();
+            producer["host"] = MAC.into();
+            producer["head"] = old.into();
+            if queued {
+                b.h.doc_create(&key(FIRST), producer).await.unwrap();
+            } else {
+                b.h.doc_create(
+                    &format!("doc.builder.artifact-owner.{FIRST}"),
+                    json!({"host":MAC,"asked":{"event":{"body":producer}}}),
+                )
+                .await
+                .unwrap();
+            }
+            let mut event = landed(&head);
+            event.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
+            let id = next_id(&event, "release-linux-x86_64");
+            worker.handle(a.h.clone(), &event).await.unwrap();
+            let row = h.doc_get(&key(&id)).await.unwrap();
+            assert_eq!(row.is_none(), matching, "queued={queued}");
+            if let Some(row) = row {
+                assert_eq!(row.value["status"], "queued");
+            }
+            worker.quiesce();
+            worker.drained().await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

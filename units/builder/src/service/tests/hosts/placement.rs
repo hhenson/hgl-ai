@@ -10,7 +10,20 @@ pub(super) fn gate() -> Message {
     .unwrap()
 }
 
-async fn pair(site: &Site, arch: &str) -> Worker {
+fn role_request(id: &str) -> Message {
+    let mut ask = Message::decode(
+        include_bytes!(
+            "../../../../../../contracts/builder/req.builder.run.v2.examples/ok/ready.json"
+        ),
+        hgl_ai_kit::Place::new("REQ", 1),
+    )
+    .unwrap();
+    ask.body = ready(id).body;
+    ask.env.about.as_mut().unwrap().head = Some("a".repeat(40));
+    ask
+}
+
+pub(super) async fn pair(site: &Site, arch: &str) -> Worker {
     let mut cfg = site.worker.lane.cfg.clone();
     let peer = cfg.peers.get_mut(MAC).unwrap();
     peer.platform = Platform::Linux;
@@ -20,6 +33,44 @@ async fn pair(site: &Site, arch: &str) -> Worker {
     lane.exec = site.worker.lane.exec.clone();
     lane.arch = "x86_64".into();
     Worker::new(lane)
+}
+
+#[tokio::test(start_paused = true)]
+async fn unsupported_arm_step_has_the_same_result_at_either_consumer() {
+    for arm_first in [false, true] {
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        let x86 = pair(&a, "aarch64").await;
+        let mut lane = Lane::for_shell(b.worker.lane.cfg.clone()).await.unwrap();
+        lane.arch = "aarch64".into();
+        lane.exec = a.worker.lane.exec.clone();
+        let arm = Worker::new(lane);
+        let (worker, site) = if arm_first { (&arm, &b) } else { (&x86, &a) };
+        let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("demo"),
+            format!("{RECIPE}arch=['aarch64']\nneeds=['sdk:absent']\n"),
+        )
+        .unwrap();
+        let mut ask = role_request(FIRST);
+        ask.body.as_object_mut().unwrap().remove("arch");
+        ask.body["purpose"] = "iterate".into();
+        ask.body["worktree_trigger"] = "manual".into();
+        ask.body["steps"] = json!(["lint"]);
+        let h = site.h.as_ref();
+        assert!(worker.route(h, &ask).await.unwrap().is_none());
+        ask.env.host = Some(worker.lane.cfg.host.clone());
+        assert!(worker.request(site.h.clone(), &ask).await.is_err());
+        assert!(h.doc_get(&key(FIRST)).await.unwrap().is_none());
+        ask.env.host = None;
+        worker.request(site.h.clone(), &ask).await.unwrap();
+        let row = get(h, FIRST).await.unwrap().value;
+        assert_eq!(row["status"], "not-run");
+        assert_eq!(row["not_run_cause"], "no-builder");
+        assert_eq!(row["published"], true);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -344,6 +395,193 @@ mod git_cases {
         Worker::new(lane)
     }
 
+    async fn mac_with_source(site: &Site, repo: &Path) -> Worker {
+        let mut cfg = site.worker.lane.cfg.clone();
+        cfg.placement_sources
+            .insert("demo".into(), repo.to_str().unwrap().into());
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = site.worker.lane.exec.clone();
+        lane.arch = "aarch64".into();
+        Worker::new(lane)
+    }
+
+    #[tokio::test]
+    async fn an_unfetched_head_or_bad_manifest_cannot_stick_the_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        fs::write(repo.join("units/release/release.toml"), "bad manifest").unwrap();
+        git(repo, &["commit", "-am", "invalid release list"]);
+        for head in ["f".repeat(40), git(repo, &["rev-parse", "HEAD"])] {
+            let (memory, _) = fleet();
+            let mac = Site::new(&memory, MAC).await;
+            let linux = Site::new(&memory, LINUX).await;
+            linux.checkout(repo, false);
+            let passer = mac_with_source(&mac, repo).await;
+            let worker = with_source(&linux, repo).await;
+            let h = mac.h.as_ref();
+            for purpose in ["release", "artifact", "gate"] {
+                let mut ask = gate();
+                if purpose == "gate" {
+                    ask.env.about.as_mut().unwrap().head = Some(head.clone());
+                    ask.body["unit"] = "release".into();
+                    ask.body["head"] = head.clone().into();
+                    ask.body["base"] = head.clone().into();
+                } else {
+                    ask.env.sender = if purpose == "release" {
+                        "release"
+                    } else {
+                        "operator"
+                    }
+                    .into();
+                    ask.env.about = None;
+                    ask.body = json!({"id":FIRST,"purpose":purpose,"head":head,"repo":"demo",
+                        "unit":"release","platform":"linux","arch":"x86_64"});
+                }
+                assert_eq!(passer.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+            }
+            let mut evt = landed(&head);
+            evt.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
+            let id = next_id(&evt, "release-linux-x86_64");
+            passer.handle(mac.h.clone(), &evt).await.unwrap();
+            worker.handle(linux.h.clone(), &evt).await.unwrap();
+            worker.drained().await;
+            let row = get(h, &id).await.unwrap().value;
+            assert_eq!(row["host"], LINUX);
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert!(row["not_run_cause"].is_null());
+            assert_eq!(row["published"], true);
+            assert_eq!(
+                h.doc_get("doc.builder.retire.host-b.demo.1007")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .value["builds"],
+                json!([id])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_candidate_recipes_are_rejected_at_checkout_on_the_requested_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        fs::write(repo.join("units/demo/recipe.toml"), target_recipes().1).unwrap();
+        git(repo, &["commit", "-am", "approved omission on main"]);
+        git(repo, &["checkout", "-b", "topic"]);
+        for recipe in [
+            "invalid".into(),
+            RECIPE.replace("unit='demo'", "unit='other'"),
+            RECIPE.replace("repo='demo'", "repo='other'"),
+        ] {
+            fs::write(repo.join("units/demo/recipe.toml"), recipe).unwrap();
+            git(repo, &["commit", "-am", "invalid candidate"]);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            let (memory, _) = fleet();
+            let mac = Site::new(&memory, MAC).await;
+            let linux = Site::new(&memory, LINUX).await;
+            linux.checkout(repo, true);
+            let passer = mac_with_source(&mac, repo).await;
+            let worker = with_source(&linux, repo).await;
+            let source = "20261218-163500-4c2a22";
+            linux
+                .h
+                .doc_create(&key(source), record(source, "pass"))
+                .await
+                .unwrap();
+            for site in [&mac, &linux] {
+                fs::write(
+                    site.worker.lane.cfg.root.join("placement/demo"),
+                    target_recipes().1,
+                )
+                .unwrap();
+            }
+            for (purpose, id) in [("ready", FIRST), ("iterate", SECOND), ("custom", THIRD)] {
+                let mut ask = role_request(id);
+                ask.body["purpose"] = purpose.into();
+                ask.body["head"] = head.clone().into();
+                ask.env.about.as_mut().unwrap().head = Some(head.clone());
+                if purpose == "custom" {
+                    ask.body["for"] = source.into();
+                    ask.body["test"] = json!({"steps":["smoke"]});
+                }
+                assert_eq!(
+                    passer.route(mac.h.as_ref(), &ask).await.unwrap().as_deref(),
+                    Some(LINUX)
+                );
+                ask.env.host = Some(LINUX.into());
+                worker.request(linux.h.clone(), &ask).await.unwrap();
+                worker.drained().await;
+                let row = get(linux.h.as_ref(), id).await.unwrap().value;
+                assert_eq!(row["status"], "not-run", "{row}");
+                assert!(row["not_run_cause"].is_null());
+                assert_eq!(row["published"], true);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn release_retry_follows_a_successful_producer_retry_and_keeps_the_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        execution::origin(repo);
+        release(repo, "'demo','release'");
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let a = Site::new(&memory, LINUX).await;
+        let b = Site::new(&memory, MAC).await;
+        a.checkout(repo, false);
+        b.checkout(repo, false);
+        let first = with_source(&a, repo).await;
+        let producer = with_source(&b, repo).await;
+        let h = a.h.as_ref();
+        b.control("draining").await;
+        let mut ask = gate();
+        ask.env.sender = "operator".into();
+        ask.env.about = None;
+        ask.body = json!({"id":FIRST,"purpose":"artifact","head":head,"repo":"demo",
+            "unit":"demo","platform":"linux","arch":"x86_64"});
+        ask.env.host = Some(MAC.into());
+        producer.request(b.h.clone(), &ask).await.unwrap();
+        let mut evt = landed(&head);
+        evt.body["units"] = json!([{"unit":"release","platforms":["linux-x86_64"]}]);
+        let id = next_id(&evt, "release-linux-x86_64");
+        first.handle(a.h.clone(), &evt).await.unwrap();
+        assert!(h.doc_get(&key(&id)).await.unwrap().is_none());
+        producer.end(b.h.as_ref(), FIRST).await.unwrap();
+        producer.drained().await;
+        first.resume_artifacts(a.h.clone(), false).await.unwrap();
+        first.drained().await;
+        let old = get(h, &id).await.unwrap().value;
+        assert_eq!(old["host"], LINUX);
+        assert_eq!(old["reason"], "release input unavailable", "{old}");
+        assert!(old["not_run_cause"].is_null());
+        b.control("active").await;
+        ask.env.kind = "req.builder.again".into();
+        ask.body = json!({"id":FIRST});
+        producer.request(b.h.clone(), &ask).await.unwrap();
+        producer.drained().await;
+        let input = next_id(&ask, "again");
+        let row = get(h, &input).await.unwrap().value;
+        assert_eq!(row["status"], "pass", "{row}");
+        ask.env.id = "retry-release".into();
+        ask.env.host = None;
+        ask.body = json!({"id":id});
+        assert_eq!(first.route(h, &ask).await.unwrap().as_deref(), Some(MAC));
+        ask.env.host = Some(MAC.into());
+        producer.request(b.h.clone(), &ask).await.unwrap();
+        producer.drained().await;
+        let result = get(h, &next_id(&ask, "again")).await.unwrap().value;
+        assert_eq!(result["status"], "pass", "{result}");
+        assert_eq!(result["packed"][0]["build"], input);
+        assert_eq!(result["retry_of"], id);
+        assert_eq!(result["landing"], old["landing"]);
+        assert_eq!(result["asked"], old["asked"]);
+        assert_eq!(result["host"], MAC);
+    }
+
     #[tokio::test]
     async fn unavailable_gate_comparison_keeps_the_platform_and_reports_checkout_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -367,13 +605,7 @@ mod git_cases {
         let mac = Site::new(&memory, MAC).await;
         let linux = Site::new(&memory, LINUX).await;
         linux.checkout(repo, true);
-        let mut cfg = mac.worker.lane.cfg.clone();
-        cfg.placement_sources
-            .insert("demo".into(), repo.to_str().unwrap().into());
-        let mut lane = Lane::for_shell(cfg).await.unwrap();
-        lane.exec = mac.worker.lane.exec.clone();
-        lane.arch = "aarch64".into();
-        let passer = Worker::new(lane);
+        let passer = mac_with_source(&mac, repo).await;
         let worker = with_source(&linux, repo).await;
         let missing = "f".repeat(40);
         for (unit, main, head, id) in [

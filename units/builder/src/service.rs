@@ -42,6 +42,21 @@ fn judged(r: &Value) -> bool {
 fn pending(r: &Value) -> bool {
     matches!(r["status"].as_str(), Some("running" | "queued"))
 }
+const MISSING_INPUT: &str = "release input unavailable";
+
+// No work exists to bind these retries to the reporting host. Reapply
+// the original ask, including any host, tree or artifact constraint.
+fn place_retry(r: &Value) -> bool {
+    let b = asked_body(&r["asked"]);
+    r["not_run_cause"] == "no-builder"
+        || (r["status"] == "not-run"
+            && r["unit"] == "release"
+            && r["reason"] == MISSING_INPUT
+            && b["host"].is_null()
+            && b["tree"].is_null()
+            && b["for"].is_null()
+            && r["replaces"].is_null())
+}
 fn work(r: &Value) -> &str {
     r["reused"]["from"]
         .as_str()
@@ -962,7 +977,7 @@ impl Worker {
                         && package_available(&rows, v, r, &self.lane.cfg.host, os, arch)
                         && self.lane.cfg.root.join("artifacts").join(work(v)).is_dir()
                 })
-                .context("release input unavailable")?;
+                .context(MISSING_INPUT)?;
             ensure!(
                 self.lane
                     .cfg
@@ -1042,8 +1057,7 @@ impl Worker {
         let mut r = self.initial(h.as_ref(), &id, old["asked"].clone());
         let mut leader = get(h.as_ref(), work(old)).await?;
         ensure!(
-            leader.value["host"] == self.lane.cfg.host
-                || (way == "again" && old["not_run_cause"] == "no-builder"),
+            leader.value["host"] == self.lane.cfg.host || (way == "again" && place_retry(old)),
             "different builder"
         );
         if way == "without" {

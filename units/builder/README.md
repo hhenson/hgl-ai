@@ -60,18 +60,23 @@ commit uses only data for that commit. The lane verifies the checkout.
 For pre-activation lookups, set `[builder.placement_sources]` entries
 by repository to existing, up-to-date Git object stores on each
 executor. Use full repositories with the required commits and history.
-Placement reads them without making a tree or fetching. Without an
-exact recipe, the lane resolves candidate steps and SDKs at checkout.
+Placement reads them without making a tree or fetching. If an object
+is missing or a candidate recipe or package list is invalid, the lane
+checks it at checkout on the requested platform.
 
 A release needs an exact package list from the configured Git source
 or from `recipe activate release --host HOST` at the release commit.
 Activation saves the required versions in `packages.json`. Placement
-requires all inputs on one host. Owners record directory presence at
-completion and startup. The destination rechecks local directories
-before admission and verifies versions and files at checkout.
+requires all inputs on one host. A landed release waits for pending
+builds that could supply the required versions. The host with complete
+inputs can take over an unsubmitted claim. Owners record directory
+presence at completion and startup. The destination rechecks local
+directories before admission and verifies versions and files at checkout.
 
-The kit forwards a shared request once. Saved work owns reads and
-retries. A worker defaults to its own installed builder, a tree pins its
+The kit forwards a shared request once. Reads and retries follow saved
+work. For a `no-builder` result or an unpinned release missing inputs,
+retry uses the original request and current inventory. A worker
+defaults to its own installed builder, a tree pins its
 host and a custom build follows the named artifact. Each landed platform
 has one hub claim. Its revision fences reassignment, submission and
 terminal settlement. The committed claim can restore a missing build
