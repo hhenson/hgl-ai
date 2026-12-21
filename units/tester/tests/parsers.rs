@@ -644,6 +644,8 @@ fn quoted_and_malformed_comment_openers_do_not_hide_inline_failures() {
             ("expected \"<!--\"", "<!-- trailer -->", false),
             ("expected '<!--'", "-->", false),
             ("expected \"<!-- comment\"", "expected \"-->\"", false),
+            ("expected \"<!-- <!-- comment\"", "expected \"-->\"", false),
+            ("expected 'a <!-- <!-- <!-- b'", "expected '-->'", false),
             (
                 "expected 'prefix <!-- comment'",
                 "expected 'end -->'",
@@ -686,6 +688,75 @@ fn quoted_and_malformed_comment_openers_do_not_hide_inline_failures() {
             let p = parse(kind, log.as_bytes(), None, &saved);
             assert_eq!(p.tests[0].outcome, Outcome::Fail, "{log}");
             assert_eq!(at(log.as_bytes(), p.tests[0].start, p.tests[0].end), broken);
+        }
+    }
+}
+
+#[test]
+fn quoted_markup_is_log_text_through_the_closing_quote() {
+    let fake = "<testsuite><testcase name='example'/></testsuite>";
+    let real = "<testcase name='real'><failure/></testcase>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for diagnostic in [
+            format!(r#"expected "<!-- {fake} -->""#),
+            format!(r#"expected "<!-- <!-- {fake} -->" and "{fake}""#),
+            format!(r#"expected "escaped \" <!-- {fake} -->""#),
+            format!("expected '<!-- {} -->'", fake.replace('\'', "\"")),
+        ] {
+            for gap in [" ", "\n", "\r\n"] {
+                let log = format!("{diagnostic}{gap}<testsuite>{real}</testsuite>");
+                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+                assert!(!p.incomplete_xml, "{log}");
+                assert_eq!(p.tests.len(), 1, "{log}");
+                let t = &p.tests[0];
+                assert_eq!(t.outcome, Outcome::Fail);
+                assert_eq!(at(log.as_bytes(), t.start, t.end), real);
+            }
+        }
+    }
+}
+
+#[test]
+fn processing_instructions_cannot_supply_xml_cases() {
+    let fake = "<testsuite><testcase name='example'/></testsuite>";
+    let real = "<testcase name='real'/>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let read = |log: &str| parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+        for decl in ["", "<?xml version='1.0'?>\n"] {
+            for target in ["example", "xml-stylesheet", "a.b:hint"] {
+                let instruction = format!("<?{target} a > b\n{fake} <!-- {fake} --> ?>");
+                let xml = format!(
+                    "{decl}{instruction}<?other {fake}?><testsuite>{instruction}{real}</testsuite>{instruction}"
+                );
+                for p in [
+                    read(&xml),
+                    parse(
+                        kind,
+                        b"",
+                        None,
+                        &Reports {
+                            files: vec![("report.xml".into(), xml.as_bytes())],
+                        },
+                    ),
+                ] {
+                    assert!(!p.incomplete_xml, "{xml}");
+                    assert_eq!(p.tests.len(), 1, "{xml}");
+                    let t = &p.tests[0];
+                    assert_eq!(at(xml.as_bytes(), t.start, t.end), real);
+                }
+                let cut = read(&format!("{decl}<?{target} {fake}"));
+                assert!(cut.incomplete_xml);
+                assert!(cut.tests.is_empty());
+            }
+        }
+        let cdata = read(&format!("<![CDATA[{fake}]]><testsuite/>"));
+        assert!(cdata.tests.is_empty());
+        for malformed in [
+            format!("<?xml version='1.0' {fake} <?end?> <testsuite/>"),
+            format!("diagnostic: \"<!-- <!--\n{fake}"),
+            format!("<![CDATA[{fake}"),
+        ] {
+            assert!(read(&malformed).incomplete_xml, "{malformed}");
         }
     }
 }

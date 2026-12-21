@@ -275,63 +275,99 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Locate the next suite root without tokenizing log noise.
+    /// Scan mixed output from left to right. Consume quoted diagnostics
+    /// and XML metadata as whole spans before recognizing a suite root.
     fn seek_report(&mut self, incomplete: &mut bool) -> bool {
-        static START: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
-            regex::bytes::Regex::new(r"(?-u:<!--|<\?xml(?:\s|\?|$)|<testsuites?(?:[\s/>]|$))")
-                .expect("JUnit report start")
-        });
         let mut declaration = false;
-        while let Some(m) = START.find_at(self.b, self.pos) {
-            let noise = &self.b[self.pos..m.start()];
-            self.pos = m.start();
-            // A declaration promises a root but does not end the mixed
-            // stream. Diagnostics can still intervene before that root.
-            if m.as_bytes().starts_with(b"<?xml") {
-                *incomplete |= declaration;
-                declaration = true;
-                let rest = &self.b[self.pos + b"<?xml".len()..];
-                let end = rest.iter().position(|b| matches!(b, b'<' | b'>'));
-                if let Some(i) = end
-                    && rest[i] == b'>'
-                    && rest[..i].ends_with(b"?")
-                {
-                    self.pos += b"<?xml".len() + i + 1;
-                } else {
-                    *incomplete = true;
-                    self.pos = m.end();
+        let mut mixed = false;
+        while let Some(&byte) = self.b.get(self.pos) {
+            let rest = &self.b[self.pos..];
+            match byte {
+                b'\r' | b'\n' => mixed = false,
+                b'"' | b'\'' | b'`' if !self.apostrophe() => {
+                    self.skip_log_quote(byte, incomplete);
+                    mixed = true;
+                    continue;
                 }
-                continue;
+                b'<' if rest.starts_with(b"<!--") => {
+                    let start = self.pos;
+                    // A fragment in ordinary log text cannot hide a report
+                    // on another line. Keep looking, but disallow a pass.
+                    if self.skip_comment().is_none_or(|body| {
+                        mixed
+                            && body.contains(&b'<')
+                            && body.iter().any(|b| matches!(b, b'\r' | b'\n'))
+                    }) {
+                        *incomplete = true;
+                        self.pos = start + b"<!--".len();
+                    }
+                    continue;
+                }
+                b'<' if rest.starts_with(b"<?") => {
+                    let Some(is_declaration) = self.skip_instruction() else {
+                        *incomplete = true;
+                        break;
+                    };
+                    if is_declaration {
+                        *incomplete |= declaration;
+                        declaration = true;
+                    }
+                    continue;
+                }
+                b'<' if rest.starts_with(b"<![CDATA[") => {
+                    if self.skip_past(b"]]>").is_none() {
+                        *incomplete = true;
+                        break;
+                    }
+                    continue;
+                }
+                b'<' if suite_root(rest) => return true,
+                _ => mixed |= !byte.is_ascii_whitespace(),
             }
-            if m.as_bytes() != b"<!--" {
-                return true;
-            }
-            // An opener in a quoted diagnostic is literal, regardless of
-            // how much of the comment the diagnostic quotes.
-            let prefix = noise
-                .rsplit(|b| matches!(b, b'\r' | b'\n'))
-                .next()
-                .unwrap_or_default()
-                .trim_ascii();
-            if in_quote(prefix) {
-                self.pos = m.end();
-                continue;
-            }
-            // In mixed log text a fragment on one line must not consume
-            // a report on another. Only a standalone opener can introduce
-            // a multiline example with markup outside an XML document.
-            if self.skip_comment().is_none_or(|body| {
-                !prefix.is_empty()
-                    && body.contains(&b'<')
-                    && body.iter().any(|b| matches!(b, b'\r' | b'\n'))
-            }) {
-                *incomplete = true;
-                self.pos = m.end();
-            }
+            self.pos += 1;
         }
         *incomplete |= declaration;
         self.pos = self.b.len();
         false
+    }
+
+    fn apostrophe(&self) -> bool {
+        self.b[self.pos] == b'\'' && self.pos > 0 && self.b[self.pos - 1].is_ascii_alphanumeric()
+    }
+
+    /// Only an XML declaration promises a root. For any other target the
+    /// entire instruction is opaque through "?>", even if it contains tags.
+    fn skip_instruction(&mut self) -> Option<bool> {
+        let start = self.pos + 2;
+        let end = start + find(&self.b[start..], b"?>")?;
+        let body = &self.b[start..end];
+        let target = body.split(u8::is_ascii_whitespace).next()?;
+        let declaration = target == b"xml";
+        if target.is_empty() || (declaration && body.iter().any(|b| matches!(b, b'<' | b'>'))) {
+            return None;
+        }
+        self.pos = end + 2;
+        Some(declaration)
+    }
+
+    /// Quotes belong to one diagnostic line. A broken quote must neither
+    /// swallow the next line nor establish a pass from ambiguous markup.
+    fn skip_log_quote(&mut self, quote: u8, incomplete: &mut bool) {
+        self.pos += 1;
+        let mut escaped = false;
+        let mut markup = false;
+        while let Some(&byte) = self.b.get(self.pos) {
+            if matches!(byte, b'\r' | b'\n') {
+                break;
+            }
+            self.pos += 1;
+            if !escaped && byte == quote {
+                return;
+            }
+            markup |= byte == b'<';
+            escaped = !escaped && byte == b'\\';
+        }
+        *incomplete |= markup;
     }
 
     /// In XML the first double hyphen must close the comment. Tolerate
@@ -373,8 +409,12 @@ impl Reader<'_> {
                     String::from_utf8_lossy(&self.b[s..e]).into_owned(),
                 ));
             }
-            if rest.starts_with(b"<?") || rest.starts_with(b"<!") {
-                self.skip_past(if rest.starts_with(b"<?") { b"?>" } else { b">" })?;
+            if rest.starts_with(b"<?") {
+                self.skip_instruction()?;
+                continue;
+            }
+            if rest.starts_with(b"<!") {
+                self.skip_past(b">")?;
                 continue;
             }
             if rest.starts_with(b"</") {
@@ -437,26 +477,14 @@ impl Reader<'_> {
     }
 }
 
-/// Only examine the log text on this line since the previous XML token.
-/// A single quote inside a word (as in "wasn't") is an apostrophe.
-fn in_quote(prefix: &[u8]) -> bool {
-    let mut quote = None;
-    let mut escaped = false;
-    for (i, &b) in prefix.iter().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if b == b'\\' && quote.is_some() {
-            escaped = true;
-        } else if quote == Some(b) {
-            quote = None;
-        } else if quote.is_none()
-            && matches!(b, b'"' | b'\'' | b'`')
-            && !(b == b'\'' && i > 0 && prefix[i - 1].is_ascii_alphanumeric())
-        {
-            quote = Some(b);
-        }
-    }
-    quote.is_some()
+fn suite_root(rest: &[u8]) -> bool {
+    let Some(tail) = rest.strip_prefix(b"<testsuite") else {
+        return false;
+    };
+    tail.strip_prefix(b"s")
+        .unwrap_or(tail)
+        .first()
+        .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'>'))
 }
 
 fn parse_tag(t: &str) -> (String, Vec<(String, String)>) {
