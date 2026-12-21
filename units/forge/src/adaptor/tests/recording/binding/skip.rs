@@ -161,19 +161,94 @@ async fn send(bus: &MemoryHub, id: &str) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unreadable_aside_returns_control_to_the_kit_for_health() {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let mut faults = fault::FailReads::new(ingress.hub.clone());
+    faults.invalid = Some("doc.forge.aside.blocked");
+    let mut running = serve_with(&ingress, Arc::new(faults)).await;
+    send(&bus, "blocked").await;
+    let status = running
+        .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+        .await;
+    assert_eq!(status.stuck.unwrap().0, "blocked");
+    let health = ask(&bus, "health").await;
+    assert!(
+        health["value"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["level"] == "fail" && c["detail"].as_str().unwrap().contains("blocked")),
+        "{health}"
+    );
+    assert_eq!(state.lock().unwrap().posts, 0);
+    running.stop().await.unwrap();
+}
+
+async fn skip_blocked(bus: &MemoryHub, ingress: &Arc<Ingress>, running: &mut Running) {
+    send(bus, "blocked").await;
+    running.wait(|s| !s.handled.is_empty()).await;
+    let mut held = ingress
+        .hub
+        .doc_watch("doc.forge.stuck.blocked")
+        .await
+        .unwrap();
+    let workers = ready::workers(ingress);
+    assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "stuck");
+    assert_eq!(ask(bus, "skip").await["state"], "done");
+    drop(workers);
+}
+
+fn reconfigure(ingress: &mut Arc<Ingress>, change: &str) {
+    let rows = &mut Arc::get_mut(ingress).unwrap().ready;
+    match change {
+        "widened" => {
+            let mut row = json!(rows[0]);
+            row["paths"] = json!(["units/demo/", "docs/"]);
+            rows[0] = serde_json::from_value(row).unwrap();
+        }
+        "retired" => rows.clear(),
+        "unchanged" => (),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncommitted_unskip_cannot_inherit_a_replacement_assignment() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let mut running = serve(&ingress).await;
+    skip_blocked(&bus, &ingress, &mut running).await;
+    running.stop().await.unwrap();
+    state.lock().unwrap().unavailable = false;
+    for change in ["widened", "retired"] {
+        let mut restarted = start(&bus, &state);
+        reconfigure(&mut restarted, change);
+        let running = serve(&restarted).await;
+        assert_eq!(ask(&bus, "unskip").await["state"], "refused");
+        assert_eq!(state.lock().unwrap().posts, 0);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
+    for change in ["unchanged", "widened", "retired"] {
+        replay_committed_unskip(change).await;
+    }
+}
+
+async fn replay_committed_unskip(change: &str) {
     let (bus, clock) = MemoryHub::scripted();
     let state = unavailable(&bus);
     let ingress = start(&bus, &state);
     let hub = ingress.hub.clone();
-    let mut running = serve(&ingress).await;
-    send(&bus, "blocked").await;
-    running.wait(|s| !s.handled.is_empty()).await;
-    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
-    let workers = ready::workers(&ingress);
-    assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "stuck");
-    assert_eq!(ask(&bus, "skip").await["state"], "done");
-    drop(workers);
+    let first_hub = Arc::new(fault::FailReads::new(hub.clone()));
+    let mut running = serve_with(&ingress, first_hub.clone()).await;
+    skip_blocked(&bus, &ingress, &mut running).await;
     state.lock().unwrap().unavailable = false;
 
     let pending = record::key("demo", 40);
@@ -183,7 +258,14 @@ async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
     bus.cut("evt.forge.pr", 0);
     // The attempt acquires its lease but cannot renew it.
     bus.cut(aside, 1);
+    first_hub
+        .reads
+        .lock()
+        .unwrap()
+        .push_back("doc.forge.deferred.blocked".into());
     let restart = async {
+        first_hub.failed.notified().await;
+        clock.advance(chrono::Duration::seconds(1));
         let first = committed.next().await.unwrap().unwrap();
         assert_eq!(first.value["request"], "unskip:blocked");
         // Both initial publishes failed. During backoff the original
@@ -203,7 +285,8 @@ async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
             f.head = NEXT;
             f.pulls[1]["head"]["sha"] = json!(NEXT);
         }
-        let restarted = start(&bus, &state);
+        let mut restarted = start(&bus, &state);
+        reconfigure(&mut restarted, change);
         let deferred = restarted.reconcile().await.unwrap();
         assert_eq!(deferred.len(), 1);
         let (repo, number) = deferred[0];
@@ -220,18 +303,14 @@ async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
 
         // The same override takes over only after expiry and retry.
         clock.advance(chrono::Duration::seconds(61));
-        let faults = Arc::new(fault::FailReads {
-            hub: hub.clone(),
-            reads: Default::default(),
-            failed: Default::default(),
-        });
+        let faults = Arc::new(fault::FailReads::new(hub.clone()));
         let takeover = bus.gate(&format!("wrote:{aside}"));
         let mut second = serve_with(&restarted, faults.clone()).await;
         takeover.reached().await;
         let names = [
             aside.to_owned(),
-            "doc.forge.deferred.blocked".into(),
             format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12))),
+            pending.clone(),
         ];
         faults.reads.lock().unwrap().extend(names.clone());
         bus.cut("evt.forge.pr", 0);

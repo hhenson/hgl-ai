@@ -125,19 +125,32 @@ async fn deleted_forks_do_not_reserve_an_owned_branch() {
     let (bus, _) = MemoryHub::scripted();
     let mut fork = pull(39, BRANCH);
     fork["state"] = json!("closed");
-    fork["head"]["repo"] = json!({});
     let state = Arc::new(StdMutex::new(Forge {
         pulls: vec![fork],
         ..Default::default()
     }));
     let service = start(&bus, &state);
-    assert!(matches!(
-        apply(&service, &ready_note(&service)).await,
-        Handled::Stuck(_)
-    ));
+    for repo in [
+        json!({}),
+        json!({"full_name":""}),
+        json!({"full_name":"demo"}),
+        json!({"full_name":"/demo"}),
+        json!({"full_name":"owner/"}),
+        json!({"full_name":"owner/ /demo"}),
+        json!({"full_name":"owner/demo/extra"}),
+    ] {
+        state.lock().unwrap().pulls[0]["head"]["repo"] = repo.clone();
+        assert!(
+            matches!(
+                apply(&service, &ready_note(&service)).await,
+                Handled::Stuck(_)
+            ),
+            "{repo}"
+        );
+        assert_eq!(state.lock().unwrap().posts, 0);
+    }
     {
         let mut f = state.lock().unwrap();
-        assert_eq!(f.posts, 0);
         f.pulls[0]["head"]["repo"] = Value::Null;
         let mut missing = pull(38, BRANCH);
         missing["head"].as_object_mut().unwrap().remove("repo");

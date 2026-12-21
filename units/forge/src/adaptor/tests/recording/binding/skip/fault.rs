@@ -1,5 +1,5 @@
-//! MemoryHub::cut interrupts writes. This test hub also cuts selected
-//! reads once, after the kit has acquired the replacement lease.
+//! MemoryHub::cut interrupts writes. Also simulate an unreadable
+//! document or one transient failure for each selected read.
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, NoteInbox, Place, Revision,
     Revisions, Seat, SendReceipt, Time, hub::Result,
@@ -13,8 +13,20 @@ use tokio::sync::Notify;
 
 pub(super) struct FailReads {
     pub hub: Arc<dyn Hub>,
+    pub invalid: Option<&'static str>,
     pub reads: Mutex<VecDeque<String>>,
     pub failed: Notify,
+}
+
+impl FailReads {
+    pub fn new(hub: Arc<dyn Hub>) -> Self {
+        Self {
+            hub,
+            invalid: None,
+            reads: Default::default(),
+            failed: Default::default(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -80,6 +92,9 @@ impl Hub for FailReads {
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        if self.invalid == Some(name) {
+            return Err(HubError::Invalid("unreadable document".into()));
+        }
         let fail = {
             let mut reads = self.reads.lock().unwrap();
             if reads.front().is_some_and(|next| next == name) {

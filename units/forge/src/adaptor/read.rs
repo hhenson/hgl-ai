@@ -2,7 +2,7 @@
 use super::{Delivery, ForgejoForge, Ingress, record};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
-use hgl_ai_kit::{Changed, Ctx, Hub, Message, Override, Unit, WayOutcome};
+use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Unit, WayOutcome};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -55,6 +55,10 @@ impl Unit for Reader {
             WayOutcome::Refused("could not read or publish the forge record".into())
         }
     }
+}
+
+pub(super) fn transient_lookup(error: &HubError) -> bool {
+    matches!(error, HubError::Unreachable { .. } | HubError::NoRoute(_))
 }
 
 pub(super) async fn backoff(hub: &dyn Hub) {

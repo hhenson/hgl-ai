@@ -5,6 +5,7 @@ use crate::{
     http::{Method, Request},
     sha_at,
 };
+use hgl_ai_kit::hub::is_repo;
 use serde_json::{Value, json};
 
 impl Ready<'_> {
@@ -88,11 +89,14 @@ impl Ready<'_> {
             if repo.is_null() {
                 continue;
             }
-            if !repo["full_name"]
+            let name = repo["full_name"]
                 .as_str()
-                .ok_or_else(retry)?
-                .eq_ignore_ascii_case(&full)
-            {
+                .filter(|name| {
+                    name.split_once('/')
+                        .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
+                })
+                .ok_or_else(retry)?;
+            if !name.eq_ignore_ascii_case(&full) {
                 continue;
             }
             let number = pull["number"]

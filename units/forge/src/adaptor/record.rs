@@ -10,6 +10,16 @@ use std::collections::BTreeMap;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
+// finish_request retries 503 inline. Return unreadable or inaccessible
+// documents to the kit instead of trapping the handler in that loop.
+fn lookup_error(error: hgl_ai_kit::HubError) -> StatusCode {
+    if super::read::transient_lookup(&error) {
+        UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 fn text(body: &mut Value, field: &str, value: &Value, max: usize, cut: &str) {
     if let Some(s) = value.as_str() {
         let mut n = s.len().min(max);
@@ -486,7 +496,7 @@ impl Record {
 
     async fn finish(&self, hub: &dyn Hub, recovering: bool) -> Outcome<()> {
         let key = self.receipt();
-        let seen = recovering && hub.doc_get(&key).await.map_err(|_| UNAVAILABLE)?.is_some();
+        let seen = recovering && hub.doc_get(&key).await.map_err(lookup_error)?.is_some();
         if !seen {
             if self.historical {
                 let evidence = json!({"historical_push":self.body["push"], "about":self.about});
@@ -496,7 +506,7 @@ impl Record {
                 return Ok(());
             }
             let previous = if recovering {
-                hub.fetch(&self.id).await.map_err(|_| UNAVAILABLE)?
+                hub.fetch(&self.id).await.map_err(lookup_error)?
             } else {
                 None
             };
@@ -522,7 +532,7 @@ impl Record {
         }
         if let Some(state) = &self.state {
             let value = self.cursor(state);
-            match hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)? {
+            match hub.doc_get(&state.key).await.map_err(lookup_error)? {
                 Some(doc) if doc.value == value => return Ok(()),
                 Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
                 None => hub.doc_create(&state.key, value).await,
@@ -564,7 +574,7 @@ async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
     if hub
         .doc_get(&rejected)
         .await
-        .map_err(|_| UNAVAILABLE)?
+        .map_err(lookup_error)?
         .is_none()
     {
         put(hub, &rejected, value, None).await?;
@@ -595,13 +605,13 @@ async fn drain(
         value = if let Some((name, at)) = pending.next {
             hub.doc_get_at(&name, at)
                 .await
-                .map_err(|_| UNAVAILABLE)?
+                .map_err(lookup_error)?
                 .ok_or(UNAVAILABLE)?
                 .value
         } else {
             if let Some(request) = pending.request {
                 let name = read_key(&request);
-                if hub.doc_get(&name).await.map_err(|_| UNAVAILABLE)?.is_none() {
+                if hub.doc_get(&name).await.map_err(lookup_error)?.is_none() {
                     put(hub, &name, json!(key), None).await?;
                 }
             }
@@ -669,7 +679,7 @@ async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await
-        .map_err(|_| UNAVAILABLE)?
+        .map_err(lookup_error)?
     {
         Some(doc) if doc.value != key => Err(BAD),
         doc => Ok(doc.is_some()),
@@ -682,7 +692,7 @@ pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcom
     if recorded(hub, key, request).await? {
         return Ok(true);
     }
-    if let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)?
+    if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
         drain(hub, key, doc.value, doc.revision, true).await?;

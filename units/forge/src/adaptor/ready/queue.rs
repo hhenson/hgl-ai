@@ -4,9 +4,9 @@
 //! worker advances its cursor after publication, refusal or a kit skip.
 use super::{
     Assignment, Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest,
-    lookup, refuse, retry,
+    lookup, refuse, resume_unskip, retry,
 };
-use crate::adaptor::read::backoff;
+use crate::adaptor::read::{backoff, transient_lookup};
 use futures::StreamExt;
 use hgl_ai_kit::{Aside, Check, Revision};
 use serde_json::json;
@@ -61,29 +61,53 @@ pub(in crate::adaptor) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &M
         .unwrap_or(Handled::Done)
 }
 
-async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
-    // A kit unskip must finish inline under its fenced hub. It must
-    // never turn into another queued delivery, even with a backlog.
-    let aside = lookup(hub, &format!("doc.forge.aside.{}", msg.env.id)).await;
-    let Some((row, work)) = checked(ingress, msg)? else {
-        return if aside.is_some() {
-            Err(refuse())
-        } else {
-            Ok(())
-        };
-    };
-    if let Some(doc) = aside {
-        let aside: Aside = serde_json::from_value(doc.value).map_err(|_| refuse())?;
-        if aside.place != msg.place || aside.unskip.is_none() {
-            return Err(refuse());
+async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
+    let name = format!("doc.forge.aside.{}", msg.env.id);
+    let aside = match hub.doc_get(&name).await {
+        Ok(doc) => doc,
+        Err(e) if transient_lookup(&e) => {
+            // A kit skip must have set the delivery aside before unskip.
+            // Return ordinary delivery failures to the kit for retry.
+            let held = format!("doc.forge.stuck.{}", msg.env.id);
+            if !lookup(hub, &held).await?.is_some_and(|doc| {
+                matches!(doc.value["hold"].as_str(), Some("aside" | "termed"))
+                    && doc.value["place"] == json!(msg.place)
+            }) {
+                return Err(retry());
+            }
+            backoff(hub).await;
+            lookup(hub, &name).await?
         }
-        if let Some(saved) = lookup(hub, &source(&work.id)).await
+        Err(_) => return Err(retry()),
+    };
+    let Some(doc) = aside else {
+        return Ok(false);
+    };
+    let aside: Aside = serde_json::from_value(doc.value).map_err(|_| refuse())?;
+    if aside.place != msg.place || aside.unskip.is_none() {
+        return Err(refuse());
+    }
+    Ok(true)
+}
+
+async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
+    // A kit unskip must finish inline under its fenced hub. Reconcile
+    // a prior commit before asking whether new work is still authorized.
+    if leased(hub, msg).await? {
+        if resume_unskip(ingress, hub, msg).await? {
+            return Ok(());
+        }
+        let (row, work) = checked(ingress, msg)?.ok_or_else(refuse)?;
+        if let Some(saved) = lookup(hub, &source(&work.id)).await?
             && saved.value["assignment"] != work.assignment
         {
             return Err(refuse());
         }
         return apply(ingress, hub, row, &work, Attempt::Unskip).await;
     }
+    let Some((row, work)) = checked(ingress, msg)? else {
+        return Ok(());
+    };
     let mut cursor = Cursor::load(hub, row).await?;
     let mut pending = cursor.front(hub).await?;
     if pending.is_none() {

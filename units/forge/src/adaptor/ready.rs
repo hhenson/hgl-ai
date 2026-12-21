@@ -6,7 +6,7 @@ use crate::{
     invalid,
 };
 use hgl_ai_kit::{
-    Handled, Hub, Message,
+    Doc, Handled, Hub, Message,
     hub::{Seat, is_host, is_id, new_id},
 };
 use serde::{Deserialize, Serialize};
@@ -260,13 +260,42 @@ enum Attempt {
 // The kit treats an error returned by an unskip as a final refusal.
 // Keep the lease while identifying the delivery and any committed batch.
 // The kit cancels the handler if its fenced hub loses that lease.
-async fn lookup(hub: &dyn Hub, key: &str) -> Option<hgl_ai_kit::Doc> {
+async fn lookup(hub: &dyn Hub, key: &str) -> Result<Option<Doc>> {
     loop {
         match hub.doc_get(key).await {
-            Ok(doc) => return doc,
-            Err(_) => super::read::backoff(hub).await,
+            Ok(doc) => return Ok(doc),
+            Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
+            Err(_) => return Err(retry()),
         }
     }
+}
+
+fn binding_key(repo: &str, issue: u64) -> String {
+    format!("doc.forge.binding.{}", digest(&(repo, issue)))
+}
+
+// Publication commits after the PR binding. Use the original task only
+// to locate its cursor, and finish only this leased message's batch.
+// No live assignment or provider read is required to replay saved facts.
+async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<bool> {
+    let about = msg.env.about.as_ref().ok_or_else(refuse)?;
+    let repo = about.repo.as_deref().ok_or_else(refuse)?;
+    let issue = about.issue.ok_or_else(refuse)?;
+    let Some(saved) = lookup(hub, &binding_key(repo, issue)).await? else {
+        return Ok(false);
+    };
+    let intent: Intent = serde_json::from_value(saved.value).map_err(|_| retry())?;
+    let Some(pr) = intent.pr else {
+        return Ok(false);
+    };
+    ingress
+        .finish_request(
+            hub,
+            &record::key(repo, pr),
+            &record::unskip_request(&msg.env.id),
+        )
+        .await
+        .map_err(publication_error)
 }
 
 async fn apply(
@@ -294,10 +323,10 @@ async fn apply(
         head,
         base: &ingress.main_branch,
     };
-    let key = format!("doc.forge.binding.{}", digest(&(name, issue)));
+    let key = binding_key(name, issue);
     let full = repo.full(name);
     let saved = match attempt {
-        Attempt::Unskip => lookup(hub, &key).await,
+        Attempt::Unskip => lookup(hub, &key).await?,
         Attempt::Delivery => hub.doc_get(&key).await.map_err(|_| retry())?,
     };
     let (mut intent, revision) = match saved {
@@ -345,15 +374,11 @@ async fn apply(
         let pending = record::key(name, pr);
         if attempt == Attempt::Unskip {
             // A worker may already have committed the original delivery.
-            // Resume either batch without reading a newer forge snapshot.
+            // Resume that batch without reading a newer forge snapshot.
             if ingress
-                .finish_request(hub, &pending, &request)
+                .finish_request(hub, &pending, &format!("ready:{}", work.id))
                 .await
                 .map_err(publication_error)?
-                || ingress
-                    .finish_request(hub, &pending, &format!("ready:{}", work.id))
-                    .await
-                    .map_err(publication_error)?
             {
                 return Ok(());
             }
