@@ -21,11 +21,20 @@ impl Bridge {
             let Some(old) = self.bus.hub.doc_get(&key).await? else {
                 continue;
             };
-            if recovery::owner(&self.bus, &key, &old.value, Some(old.revision))
-                .await?
-                .as_deref()
-                != Some(self.opts.host.as_str())
-            {
+            let pending = old.value["events"]
+                .as_array()
+                .is_some_and(|events| !events.is_empty());
+            let journal = if pending {
+                recovery::read(&self.bus, &key).await?
+            } else {
+                recovery::Journal::default()
+            };
+            let host = self.opts.host.as_str();
+            // A restart can leave our seal committed while the seat still
+            // shows the previous holder. Finish that exact claim before
+            // retiring the draft or allowing the drain to stop.
+            let sealed = journal.claimant(old.revision) == Some(host);
+            if !sealed && journal.owner(&old.value, Some(old.revision)) != Some(host) {
                 continue;
             }
             ensure!(
@@ -56,28 +65,33 @@ impl Bridge {
                     .into_iter()
                     .flatten()
                     .any(|end| end["published"] == false)
-                && old.value["events"]
-                    .as_array()
-                    .is_some_and(|events| !events.is_empty());
-            if only_events {
+                && pending;
+            if only_events && !sealed {
                 self.bus.check("doc.bridge.seat.v2", &old.value)?;
                 doc.value = old.value;
-                self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
-                    .await?;
-                continue;
+            } else {
+                let next = if sealed {
+                    recovery::claimed_value(&old.value, host)
+                } else {
+                    old.value
+                };
+                if !doc.save_if_current(&self.bus, next).await? {
+                    // A helper may have completed our sealed claim first.
+                    // Recheck the seat on the next pass.
+                    self.state.retiring_docs.push(key);
+                    continue;
+                }
             }
-            if !doc.save_if_current(&self.bus, old.value).await? {
-                self.state.retiring_docs.push(key);
-                continue;
+            if !only_events {
+                let mut activity = Activity::load(
+                    self.opts
+                        .data_dir
+                        .join("activity")
+                        .join(format!("{name}.json")),
+                    self.bus.hub.clock().now(),
+                );
+                completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
             }
-            let mut activity = Activity::load(
-                self.opts
-                    .data_dir
-                    .join("activity")
-                    .join(format!("{name}.json")),
-                self.bus.hub.clock().now(),
-            );
-            completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
             self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
                 .await?;
         }

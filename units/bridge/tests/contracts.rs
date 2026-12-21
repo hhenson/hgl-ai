@@ -1661,14 +1661,23 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
 
 #[tokio::test(start_paused = true)]
 async fn removing_a_helped_claim_recovers_its_pending_event() {
+    retire_a_helped_claim(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_with_a_sealed_claim_recovers_its_pending_event_before_drain() {
+    retire_a_helped_claim(true).await;
+}
+
+async fn retire_a_helped_claim(restart_successor: bool) {
     let mut h = H::new(json!([])).await;
     h.change(json!({})).await;
     let mut opts = h.opts.clone();
     opts.host = "second".into();
     opts.data_dir.push("second");
-    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
-        .await
-        .unwrap();
+    let start_second =
+        || Bridge::start(h.p.connect("bridge.second"), opts.clone(), h.p.clock.now());
+    let mut second = start_second().await.unwrap();
 
     // The successor has already scanned the seat keys at startup.
     let sender = h.p.identity("bridge");
@@ -1695,9 +1704,34 @@ async fn removing_a_helped_claim_recovers_its_pending_event() {
     config["accounts"]["login"]["host"] = json!("second");
     h.change(config).await;
     claim.reached().await;
+
+    let mut hold = restart();
+    hold["host"] = json!("second");
+    let removed = json!({"dispatch_hold":{"holds":[hold]}});
+    let stopped = |hub: &MemoryHub| {
+        messages(hub, "evt.bridge.drain")
+            .iter()
+            .any(|m| m.body["host"] == "second" && m.body["outcome"] == "stopped")
+    };
+    let claim = if restart_successor {
+        // Stop after the journal fence commits, before the seat CAS. On
+        // restart B sees the hold and has no assignment to take.
+        second.stop().await.unwrap();
+        h.change(removed).await;
+        let recovery = h.p.hub.gate(&format!("put:{SEAT}"));
+        second = start_second().await.unwrap();
+        tokio::select! {
+            () = recovery.reached() => {}
+            () = h.p.hub.until(stopped) => recovery.open(),
+        }
+        recovery
+    } else {
+        h.change(removed).await;
+        claim
+    };
     proposal.open();
-    // The contender is still at its seat CAS. The retiring bridge completes
-    // the claim on its behalf when its proposal loses to the journal fence.
+    // B still has not written the seat. A completes the sealed claim on
+    // B's behalf when its proposal loses to the journal fence.
     h.p.hub
         .until(|hub| {
             hub.writes()
@@ -1706,20 +1740,21 @@ async fn removing_a_helped_claim_recovers_its_pending_event() {
         })
         .await;
     assert!(h.events("evt.roles.asked").is_empty());
+    assert!(!stopped(&h.p.hub), "drain stopped before replay");
 
-    // Remove the assignment while the contender's CAS is still held. The
-    // restart decision signals that the removal and any retirement finished.
-    let mut hold = restart();
-    hold["host"] = json!("second");
-    h.change(json!({"dispatch_hold":{"holds":[hold]}})).await;
     claim.open();
-    h.p.hub
-        .until(|hub| {
-            messages(hub, "evt.bridge.drain")
-                .iter()
-                .any(|m| m.body["host"] == "second" && m.body["outcome"] == "stopped")
-        })
-        .await;
+    if restart_successor {
+        // The failed recovery CAS is retried on B's next beat.
+        h.p.hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .any(|w| w.name == "doc.bridge.drains.second")
+            })
+            .await;
+        h.p.clock.advance(chrono::Duration::seconds(30));
+    }
+    h.p.hub.until(stopped).await;
 
     let released = h.record().await;
     assert!(released.get("serving").is_none());

@@ -54,7 +54,7 @@ pub(super) async fn read(bus: &Bus, seat: &str) -> Result<Journal> {
 }
 
 impl Journal {
-    fn claimant(&self, at: Revision) -> Option<&str> {
+    pub fn claimant(&self, at: Revision) -> Option<&str> {
         self.takeover
             .as_ref()
             .filter(|claim| claim.revision == at)
