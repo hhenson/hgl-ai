@@ -4,23 +4,26 @@
 repo = "hgl-ai"
 unit = "tree"
 
-# No real time, no process, no hub.
+# The library's tests. The release build has the integration feature, so they include
+# its cases with real Git and, on Linux, rootless podman.
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
+run = "tests/hgl_ai_tree"
 parser = "cargo"
+needs = ["tool:git"]
 time = "10m"
 
 [[step]]
 name = "contracts"
-run = "tests/contracts --format=json"
+run = "tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
 
+# The built program, bin/tree, with local Git repositories.
 [[step]]
 name = "integration"
-run = "tests/integration --format=json"
+run = "tests/integration"
 parser = "cargo"
 needs = ["tool:git", "step:contracts"]
 time = "20m"

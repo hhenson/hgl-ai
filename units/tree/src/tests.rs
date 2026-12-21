@@ -2755,9 +2755,16 @@ fn a_leftover_merge_is_salvaged_whole() {
 #[cfg(feature = "integration")]
 fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
     let marker = e.root.join("fail-arg");
-    // Do not write an executable while other tests spawn processes: a fork can
-    // inherit its writable descriptor and make exec fail with ETXTBSY on Linux.
-    let wrapper = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-fixtures/git-faulty");
+    // Embedded: a tester has no checkout. A child writes it, since a fork by another test
+    // can inherit this process's writable descriptor and make exec fail with ETXTBSY on Linux.
+    let wrapper = e.root.join("git-faulty");
+    let made = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$1" >"$2" && chmod 700 "$2""#, "sh"])
+        .arg(include_str!("../test-fixtures/git-faulty"))
+        .arg(&wrapper)
+        .status()
+        .unwrap();
+    assert!(made.success());
     let mut env = e.git.env.clone();
     env.push(("HGL_TEST_FAIL_ARG".into(), marker.as_os_str().to_owned()));
     let remote = Remote {

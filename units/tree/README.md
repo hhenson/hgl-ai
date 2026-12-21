@@ -44,3 +44,8 @@ Git cleanup and leaves a mark for the task.
 
 Run `sh ci/v3-gate.sh tree` from the repository root. The integration
 feature exercises the binary with isolated local Git repositories.
+
+`tests.toml` runs `tests/hgl_ai_tree`, `tests/contracts` and `tests/integration`
+from an extracted pack, with `bin/tree` beside `tests/`. The test programs embed
+the contracts (`build.rs`), `unit.toml` and the Git wrapper, so they need no
+checkout or compiler. They need Git, and on Linux rootless podman.
