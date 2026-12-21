@@ -31,8 +31,8 @@ pub struct Plan {
     // Only a verdict can supply evidence for the selected attempt.
     pub runs: Map<String, String>,
     pub verdicts: Map<String, String>,
-    // Unlike a verdict or a dispatched retry, a superseded not-run has
-    // no other durable record to prevent its replay from promoting it.
+    // A not-run or queued retry displaced by a later attempt has no
+    // verdict to keep replay or upgrade from promoting it again.
     #[serde(skip_serializing_if = "Set::is_empty")]
     pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
@@ -74,7 +74,7 @@ impl Artifact {
                 .into_iter()
                 .collect(),
             passed: b["status"] == "pass",
-            evidence: build_key(b),
+            evidence: counted_key(b, build_key(b)),
             seq,
         }
     }
@@ -147,6 +147,44 @@ impl Plan {
                 }
             }
         }
+        // Acceptance moved the old retry into retried without updating
+        // runs. Only the unresolved end of each chain can still be waiting
+        // for an event. A document alone never supplies its verdict.
+        let dispatched: Vec<_> = self
+            .retried
+            .iter()
+            .filter(|(from, to)| {
+                !self.builds.contains_key(*from)
+                    && !self.builds.contains_key(*to)
+                    && !self.retried.contains_key(*to)
+                    && !self.retries.contains_key(*to)
+                    && !self.verdicts.contains_key(*to)
+                    && !self.superseded_runs.contains(*to)
+                    && !self.runs.values().any(|run| run == *to)
+            })
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect();
+        for (from, to) in dispatched {
+            // The original attempt identifies the artifact even before
+            // the tester publishes the new run's document.
+            let build = if let Some(build) = retry_build(h, repo, &from).await? {
+                build
+            } else if let Some(build) = retry_build(h, repo, &to).await? {
+                build
+            } else {
+                continue;
+            };
+            if self
+                .runs
+                .get(&build)
+                .is_some_and(|id| self.retries.contains_key(id) && !self.verdicts.contains_key(id))
+            {
+                // Keep a known pending attempt eligible for retry.
+                self.superseded_runs.insert(to);
+            } else {
+                self.select_run(&build, &to);
+            }
+        }
         let unknown: Vec<_> = self
             .retries
             .iter()
@@ -169,12 +207,13 @@ impl Plan {
 
     // Retire the previous retry while the event order is known. A later
     // reader cannot infer that order from two different IDs.
-    fn select_run(&mut self, build: &str, id: &str) {
+    pub(crate) fn select_run(&mut self, build: &str, id: &str) {
         if let Some(old) = self.runs.insert(build.into(), id.into())
             && old != id
-            && self.retries.get(&old).is_some_and(|kind| kind == "tester")
         {
-            self.retries.remove(&old);
+            if self.retries.get(&old).is_some_and(|kind| kind == "tester") {
+                self.retries.remove(&old);
+            }
             if !self.verdicts.contains_key(&old) {
                 self.superseded_runs.insert(old);
             }
@@ -233,7 +272,7 @@ impl Plan {
                 self.retries.remove(id);
                 if self
                     .verdicts
-                    .insert(id.into(), verdict_key(b, &b["word"]))
+                    .insert(id.into(), counted_key(b, verdict_key(b, &b["word"])))
                     .is_none()
                 {
                     self.select_run(string(&b["build"]), id);
@@ -608,11 +647,11 @@ impl Proof<'_> {
                 };
                 let work = self.build(p, &op, key, &[]).await?;
                 let build = &work.record;
+                let uncounted = build_key(build);
                 ensure!(
-                    p.builds
-                        .get(id)
-                        .is_some_and(|a| a.evidence == build_key(build)
-                            || a.evidence == legacy_build_key(build)),
+                    p.builds.get(id).is_some_and(|a| a.evidence == uncounted
+                        || a.evidence == counted_key(build, uncounted)
+                        || a.evidence == legacy_build_key(build)),
                     "changed build {id}"
                 );
                 let run = entry.runs.get(key).context("missing release tests")?;
@@ -629,8 +668,10 @@ impl Proof<'_> {
             .with_context(|| format!("waiting for verdict {id}"))?;
         let run = self.work("tester", id).await?;
         let d = run.record;
+        let key = verdict_key(&d, &d["status"]);
         ensure!(
-            *v == verdict_key(&d, &d["status"])
+            *v == key
+                || *v == counted_key(&d, key)
                 || *v == verdict_key_with(&d, &d["status"], &d["set"]),
             "failed or mismatched verdict {id}"
         );
@@ -686,6 +727,16 @@ pub struct Replaced {
     pub current: String,
     pub kind: String,
     pub id: String,
+}
+
+// Include the event's planned count whenever present. Removing or
+// correcting it in the document cannot turn a short event into proof.
+// Older writers and summaries without a count used the inner key.
+fn counted_key(d: &Value, key: String) -> String {
+    match d["total_steps"].as_u64() {
+        Some(count) => digest((key, count)),
+        None => key,
+    }
 }
 
 fn verdict_key(d: &Value, word: &Value) -> String {

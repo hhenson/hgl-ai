@@ -455,9 +455,19 @@ impl Proof<'_> {
                 }
             }
         }
-        let mut packed = Set::new();
+        // Old plans could queue a replacement without indexing it as a
+        // later build. Follow dispatches from the selected roots only.
+        let mut needed = Set::new();
+        let mut include_chain = |root: &str| {
+            let mut id = root;
+            while needed.insert(id.to_owned()) {
+                let Some(next) = p.retried.get(id) else { break };
+                id = next;
+            }
+        };
         if p.retries.values().any(|unit| unit == "builder") {
             for build in &selected {
+                include_chain(build);
                 if !p
                     .builds
                     .get(build)
@@ -484,16 +494,12 @@ impl Proof<'_> {
                     {
                         continue;
                     }
-                    let mut id = input;
-                    while packed.insert(id.to_owned()) {
-                        let Some(next) = p.retried.get(id) else { break };
-                        id = next;
-                    }
+                    include_chain(input);
                 }
             }
         }
         for (id, unit) in p.retries.clone() {
-            if unit == "tester" {
+            let tested = if unit == "tester" {
                 if override_roll.is_some() {
                     continue;
                 }
@@ -508,9 +514,12 @@ impl Proof<'_> {
                 if !selected.contains(&build) {
                     continue;
                 }
-            } else if !selected.contains(&id) && !packed.contains(&id) {
+                Some(build)
+            } else if needed.contains(&id) {
+                None
+            } else {
                 continue;
-            }
+            };
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest((&p.tick, &id, &unit)));
@@ -521,6 +530,11 @@ impl Proof<'_> {
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
             p.retries.remove(&id);
+            if let Some(build) = tested
+                && !p.verdicts.contains_key(new)
+            {
+                p.select_run(&build, new);
+            }
         }
         Ok(())
     }

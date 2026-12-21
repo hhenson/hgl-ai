@@ -604,6 +604,75 @@ async fn install_legacy_retry(f: &Fleet, id: &str) {
     h.doc_update(SET, doc.value, doc.revision).await.unwrap();
 }
 
+async fn legacy_dispatch(f: &Fleet, next: &str) {
+    let missing = "20261218-181000-010101";
+    store_not_run(f, missing).await;
+    // The old service removed the retry on acceptance without moving runs.
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(SET).await.unwrap().unwrap();
+    assert_eq!(doc.value["runs"][BUILD], RUN);
+    assert_eq!(doc.value["retries"], json!({}));
+    doc.value["retried"][missing] = json!(next);
+    f.check("doc.deploy.set.v1", &doc.value);
+    h.doc_update(SET, doc.value, doc.revision).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_dispatch_waits_for_fresh_proof_and_does_not_mask_a_new_pass() {
+    for independent in [false, true] {
+        let (f, running) = memory().await;
+        restore_pre_upgrade(&f, false).await;
+        let next = "20261218-181500-101010";
+        legacy_dispatch(&f, next).await;
+        let h = f.hub("tester");
+        let key = format!("doc.tester.run.{next}");
+        let mut queued = f.work("tester", "run", RUN).await;
+        queued["id"] = json!(next);
+        queued["status"] = json!("queued");
+        queued["steps"] = json!([]);
+        f.check("doc.tester.run.v1", &queued);
+        let rev = h.doc_create(&key, queued).await.unwrap();
+        for _ in 0..2 {
+            assert!(f.tick().await.flight.is_none());
+        }
+        let mut pass = f.work("tester", "run", RUN).await;
+        let fresh = if independent {
+            "20261218-181600-202020"
+        } else {
+            next
+        };
+        pass["id"] = json!(fresh);
+        if independent {
+            f.result(pass).await;
+        } else {
+            h.doc_update(&key, pass.clone(), rev).await.unwrap();
+            assert!(f.tick().await.flight.is_none());
+            pass.as_object_mut().unwrap().remove("asked");
+            pass["word"] = json!("pass");
+            f.publish("tester", "verdict", pass).await;
+        }
+        let p = f.tick().await;
+        assert_eq!(p.release.units["builder"].runs["linux-x86_64"], fresh);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_dispatch_blocks_a_saved_flight_on_the_agent() {
+    let (f, running) = memory().await;
+    restore_pre_upgrade(&f, false).await;
+    let p = f.tick().await;
+    // The dispatch is durable even before the queued document appears.
+    legacy_dispatch(&f, "20261218-181500-101010").await;
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    assert!(local.calls.lock().unwrap().is_empty());
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn pre_upgrade_proofs_still_reject_changed_work() {
     for (unit, kind, id) in [("builder", "build", BUILD), ("tester", "run", RUN)] {
@@ -1323,25 +1392,30 @@ async fn target_manifest_is_required_at_signing_and_on_both_sides_of_staging() {
     }
 }
 
+async fn store_missing_build(f: &Fleet) -> Value {
+    let mut b = example("builder/evt.builder.not_run.v1.examples/ok/no-builder")["body"].clone();
+    let id = b["id"].as_str().unwrap().to_owned();
+    b["purpose"] = json!("artifact");
+    b["head"] = json!(MAIN);
+    b["arch"] = json!("x86_64");
+    let mut doc = b.clone();
+    doc["asked"] = f.work("builder", "build", BUILD).await["asked"].clone();
+    doc["asked"]["event"]["body"]["id"] = json!(id);
+    f.check("doc.builder.build.v2", &doc);
+    f.hub("builder")
+        .doc_create(&format!("doc.builder.build.{id}"), doc)
+        .await
+        .unwrap();
+    b
+}
+
 #[tokio::test(start_paused = true)]
 async fn ordinary_roll_still_retries_missing_builds_after_upgrade() {
     for legacy in [false, true] {
         let (f, running) = memory().await;
         restore_pre_upgrade(&f, false).await;
-        let mut b =
-            example("builder/evt.builder.not_run.v1.examples/ok/no-builder")["body"].clone();
+        let b = store_missing_build(&f).await;
         let id = b["id"].as_str().unwrap().to_owned();
-        b["purpose"] = json!("artifact");
-        b["head"] = json!(MAIN);
-        b["arch"] = json!("x86_64");
-        let mut doc = b.clone();
-        doc["asked"] = f.work("builder", "build", BUILD).await["asked"].clone();
-        doc["asked"]["event"]["body"]["id"] = json!(id);
-        f.check("doc.builder.build.v2", &doc);
-        f.hub("builder")
-            .doc_create(&format!("doc.builder.build.{id}"), doc)
-            .await
-            .unwrap();
         if legacy {
             let h = f.hub("deploy");
             let (mut p, rev) = Plan::load(h).await.unwrap();
@@ -1361,6 +1435,47 @@ async fn ordinary_roll_still_retries_missing_builds_after_upgrade() {
         assert!(tick.await.flight.is_none());
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_replacement_chain_retries_until_a_new_build_supersedes_it() {
+    let (f, running) = memory().await;
+    restore_pre_upgrade(&f, false).await;
+    replace(f.hub("builder"), &format!("doc.builder.build.{BUILD}")).await;
+    let missing = store_missing_build(&f).await;
+    let id = missing["id"].as_str().unwrap();
+    let h = f.hub("deploy");
+    let (mut p, rev) = Plan::load(h).await.unwrap();
+    p.retried.insert(BUILD.into(), id.into());
+    p.retries.insert(id.into(), "builder".into());
+    p.save(h, rev).await.unwrap();
+    let refuse = || {
+        f.reply(
+            "builder",
+            "req.builder.again",
+            Reply::refused("unavailable"),
+        )
+    };
+    for _ in 0..2 {
+        let tick = f.tick();
+        tokio::pin!(tick);
+        let retry = tokio::select! {
+            p = &mut tick => panic!("lost replacement retry: {:?}", p.blocked),
+            retry = refuse() => retry,
+        };
+        assert_eq!(retry.body["id"], id);
+        let p = tick.await;
+        assert!(p.flight.is_none() && p.retries.contains_key(id));
+    }
+    let (b, run) = fresh_pair(&f).await;
+    f.result(b.clone()).await;
+    f.result(run).await;
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = refuse() => panic!("superseded build retry"),
+    };
+    assert_eq!(p.flight.unwrap().op().build, b["id"]);
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1415,19 +1530,58 @@ async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
     running.stop().await.unwrap();
 }
 
+async fn fresh_pair(f: &Fleet) -> (Value, Value) {
+    let mut build = f.work("builder", "build", BUILD).await;
+    build.as_object_mut().unwrap().remove("replaced");
+    build["id"] = json!("20261218-181001-aabbcc");
+    build["asked"]["event"]["body"]["id"] = build["id"].clone();
+    let mut run = f.work("tester", "run", RUN).await;
+    run["id"] = json!("20261218-181002-aabbcc");
+    run["build"] = build["id"].clone();
+    run["asked"]["event"]["build"] = run["build"].clone();
+    (build, run)
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
+    for (unit, kind, schema) in [
+        ("builder", "build", "doc.builder.build.v2"),
+        ("tester", "run", "doc.tester.run.v1"),
+    ] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let (mut build, mut run) = fresh_pair(&f).await;
+        let doc = if unit == "builder" {
+            &mut build
+        } else {
+            &mut run
+        };
+        let key = format!("doc.{unit}.{kind}.{}", doc["id"].as_str().unwrap());
+        doc["total_steps"] = json!(doc["steps"].as_array().unwrap().len() + 1);
+        f.result(build).await;
+        f.result(run).await;
+        assert!(f.tick().await.flight.is_none());
+        let h = f.hub(unit);
+        let mut d = h.doc_get(&key).await.unwrap().unwrap();
+        d.value.as_object_mut().unwrap().remove("total_steps");
+        f.check(schema, &d.value);
+        h.doc_update(&key, d.value, d.revision).await.unwrap();
+        assert!(f.tick().await.flight.is_none(), "{unit}");
+        let mut d = h.doc_get(&key).await.unwrap().unwrap();
+        d.value["total_steps"] = json!(d.value["steps"].as_array().unwrap().len());
+        h.doc_update(&key, d.value, d.revision).await.unwrap();
+        assert!(f.tick().await.flight.is_none(), "{unit}");
+        running.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_pass_requires_complete_final_steps_in_both_records() {
     for builder in [true, false] {
         for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
             let (f, running) = memory().await;
             f.seed().await;
-            let mut build = f.work("builder", "build", BUILD).await;
-            build["id"] = json!("20261218-181001-aabbcc");
-            build["asked"]["event"]["body"]["id"] = build["id"].clone();
-            let mut run = f.work("tester", "run", RUN).await;
-            run["id"] = json!("20261218-181002-aabbcc");
-            run["build"] = build["id"].clone();
-            run["asked"]["event"]["build"] = run["build"].clone();
+            let (mut build, mut run) = fresh_pair(&f).await;
             // The fixture's successful compile includes a failed first attempt.
             let doc = if builder { &mut build } else { &mut run };
             let n = doc["steps"].as_array().unwrap().len();
