@@ -1,0 +1,44 @@
+{
+  "repo": "demo",
+  "issue": 40,
+  "trees": [
+    {
+      "host": "host-a",
+      "key": "host-a=demo=40",
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "created_at": "20261218T163000Z",
+      "handoff": {
+        "stream": "NOTE",
+        "seq": 88001,
+        "at": "20261218T162959Z"
+      }
+    },
+    {
+      "host": "host-a",
+      "key": "host-a=demo=40=test",
+      "seat": {
+        "kind": "worker",
+        "role": "review",
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "created_at": "20261218T163400Z",
+      "handoff": {
+        "stream": "NOTE",
+        "seq": 88002,
+        "at": "20261218T163359Z"
+      }
+    }
+  ],
+  "folded": {
+    "place": 88411,
+    "id": "turn-review-demo-40-test"
+  }
+}

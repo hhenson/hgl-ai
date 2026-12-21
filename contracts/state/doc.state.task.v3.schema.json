@@ -99,7 +99,7 @@
       "type": "array",
       "items": {
         "type": "object",
-        "description": "The host and first observation of this tree. Only a legacy TreeRecord or an observed turn in the tree supplies a seat. Keep the inventory key on seatless rows and the per-seat history on turn rows. Never use the current worker as a default.",
+        "description": "The host and first observation of this tree. Only a legacy TreeRecord or an observed turn in this tree supplies a seat. Never infer it from a key suffix or the current worker. Keep the key when a turn identifies the seat, even when the same seat uses several trees.",
         "properties": {
           "host": {
             "type": "string",
@@ -155,7 +155,7 @@
           "key": {
             "type": "string",
             "pattern": "^[a-z0-9][a-z0-9-]{0,31}=[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}=[1-9][0-9]{0,18}(=(test|debug|gate))?$",
-            "description": "The seatless inventory key from evt.bridge.host. Readers check its host, task and suffix."
+            "description": "The v3 tree key from evt.bridge.host. Required for seatless inventory, optional on a seat's row. Readers check its host, task and suffix."
           }
         },
         "required": [
@@ -168,12 +168,7 @@
             "required": [
               "seat",
               "review"
-            ],
-            "properties": {
-              "key": {
-                "enum": []
-              }
-            }
+            ]
           },
           {
             "description": "A keyed inventory row with no known seat.",
