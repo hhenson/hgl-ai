@@ -239,7 +239,7 @@ impl Deploy {
             }
             p.flight = None;
         }
-        proof.refresh_waits(p).await;
+        let mut held_packages = proof.refresh_waits(p).await;
         // A signed order and an override pin exact builds. Once a retry
         // was accepted for a replaced build, only a new order can name
         // the successor. Keep the original pin out of scheduling.
@@ -265,8 +265,14 @@ impl Deploy {
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
         let queued = !p.retries.is_empty();
-        if forced || (queued && signed_target.is_some()) {
-            proof.retry_pending(p, signed_target, override_roll).await?;
+        if let Some(roll) = override_roll {
+            proof
+                .retry_pending(p, roll.builds.values().cloned().collect(), false)
+                .await?;
+        } else if queued && let Some(op) = signed_target {
+            proof
+                .retry_pending(p, Set::from([op.build.clone()]), true)
+                .await?;
         }
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
@@ -315,15 +321,20 @@ impl Deploy {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
                 }
             }
-            if queued && signed_target.is_none() {
-                proof.retry_pending(p, None, None).await?;
+            if signed_target.is_none() && (queued || !held_packages.is_empty()) {
+                if queued {
+                    held_packages.extend(p.wanted_builds());
+                }
+                proof.retry_pending(p, held_packages, true).await?;
             }
             let candidate = match p.candidate(signed_target) {
                 // A gap anywhere prevents the normal proof walk, even for a
                 // package with a verdict. Check the selected work once and
                 // account for any new holds before admitting other units.
-                Err(_) if !queued => {
-                    proof.retry_pending(p, signed_target, None).await?;
+                Err(_) if !queued && p.retries.is_empty() => {
+                    let selected = signed_target
+                        .map_or_else(|| p.wanted_builds(), |op| Set::from([op.build.clone()]));
+                    proof.retry_pending(p, selected, true).await?;
                     p.candidate(signed_target)?
                 }
                 result => result?,
@@ -472,30 +483,14 @@ impl Proof<'_> {
 
     // Select retries without requiring a complete candidate: a missing
     // build or verdict can itself be the reason we need a retry.
-    async fn retry_pending(
-        &self,
-        p: &mut Plan,
-        signed: Option<&Operation>,
-        override_roll: Option<&Roll>,
-    ) -> Result<()> {
-        let selected = if let Some(op) = signed {
-            Set::from([op.build.clone()])
-        } else if let Some(roll) = override_roll {
-            roll.builds.values().cloned().collect()
-        } else {
-            p.wanted_builds()
-        };
+    async fn retry_pending(&self, p: &mut Plan, selected: Set<String>, tests: bool) -> Result<()> {
         // Recompute the invalid dependency from live proof. Older queues
         // can name a still-current package or verdict instead.
         let mut needed = Map::new();
         let mut side_roots = Set::new();
         let queued = p.retries.clone();
         for build in &selected {
-            let run = p
-                .runs
-                .get(build)
-                .filter(|_| override_roll.is_none())
-                .cloned();
+            let run = p.runs.get(build).filter(|_| tests).cloned();
             let root = match self.retry_root(p, build, run.as_ref()).await {
                 Ok(root) => root,
                 Err(e) => {
@@ -536,7 +531,7 @@ impl Proof<'_> {
                 continue;
             }
             let tested = if unit == "tester" {
-                if override_roll.is_some() {
+                if !tests {
                     continue;
                 }
                 let Some(build) = proof::retry_build(self.hub, self.repo, &id).await? else {

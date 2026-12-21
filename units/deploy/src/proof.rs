@@ -657,9 +657,10 @@ impl Proof<'_> {
 
     // A package or test waiting on a dependency can itself be replaced
     // later. Its own ask then becomes retryable, even for a signed target.
-    pub(crate) async fn refresh_waits(&self, p: &mut Plan) {
+    pub(crate) async fn refresh_waits(&self, p: &mut Plan) -> Set<String> {
+        let mut packages = Set::new();
         if p.waiting.is_empty() {
-            return;
+            return packages;
         }
         let mut selected = p.wanted_builds();
         for roll in p.asks.values() {
@@ -670,7 +671,7 @@ impl Proof<'_> {
         }
         for build in selected {
             let run = p.runs.get(&build).cloned();
-            for (kind, id) in [("builder", Some(build)), ("tester", run)] {
+            for (kind, id) in [("builder", Some(build.clone())), ("tester", run)] {
                 if let Some(id) = id
                     && let Some(cause) = p.waiting.get(&id).filter(|cause| *cause != &id)
                     && ((kind == "tester"
@@ -684,7 +685,15 @@ impl Proof<'_> {
                     p.waiting.remove(&id);
                 }
             }
+            // Held packages are excluded from candidate proof. Keep checking
+            // their inputs until the package itself is superseded.
+            if p.waiting.get(&build).is_some_and(|cause| cause != &build)
+                && p.builds.get(&build).is_some_and(|a| a.unit == "release")
+            {
+                packages.insert(build);
+            }
         }
+        packages
     }
 
     pub async fn build(
@@ -821,16 +830,29 @@ impl Proof<'_> {
                     let mut r = e.downcast::<Replaced>()?;
                     // A new input never repairs the old package. Check for
                     // further missing inputs before waiting for a repack.
-                    if let Ok((latest, _)) = plan.artifact(unit, version, key, None)
-                        && latest != artifact
+                    if let Some((latest, attempt)) = plan.latest_attempt(unit, version, key, None)
+                        && latest != &artifact
                     {
-                        match self.work(plan, "builder", latest).await {
-                            Ok(_) => {
-                                r.dependency = Dependency::Repack(op.build.clone());
-                                repack = Some(r);
-                                continue;
+                        if !attempt.passed {
+                            // A producer's fresh attempt need not descend from
+                            // our dispatch. Follow its not-run event, but never
+                            // turn an ordinary failure into a retry.
+                            ensure!(
+                                plan.retries.contains_key(latest)
+                                    || plan.retried.contains_key(latest)
+                                    || plan.waiting.contains_key(latest),
+                                "waiting for packed input {latest}"
+                            );
+                            r.id = latest.clone();
+                        } else {
+                            match self.work(plan, "builder", latest).await {
+                                Ok(_) => {
+                                    r.dependency = Dependency::Repack(op.build.clone());
+                                    repack = Some(r);
+                                    continue;
+                                }
+                                Err(next) => r = next.downcast::<Replaced>()?,
                             }
-                            Err(next) => r = next.downcast::<Replaced>()?,
                         }
                     }
                     r.dependency = Dependency::Input(op.build.clone());

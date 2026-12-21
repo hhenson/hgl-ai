@@ -3003,6 +3003,12 @@ async fn a_missing_unrelated_verdict_cannot_hide_a_replaced_packed_input() {
 
 async fn retry_historical_input(missing_verdict: &str) {
     let (f, running) = memory().await;
+    let (pass, _) = hold_historical_package(&f, missing_verdict).await;
+    repack_historical_input(&f, pass["id"].as_str().unwrap()).await;
+    running.stop().await.unwrap();
+}
+
+async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Value) {
     // The deployment now targets MAIN, but the release tree still packs OLD.
     let input = "20261218-160001-123456";
     f.seed_with_package(
@@ -3059,19 +3065,12 @@ async fn retry_historical_input(missing_verdict: &str) {
         missing[field] = old[field].clone();
     }
     missing["id"] = json!(replacement);
-    f.publish("builder", "not_run", missing).await;
+    f.publish("builder", "not_run", missing.clone()).await;
     let next = "20261218-191002-abcdef";
-    let tick = f.tick();
-    tokio::pin!(tick);
-    let retry = tokio::select! {
-        p = &mut tick => panic!("lost packed input retry: {:?}", p.blocked),
-        retry = f.answer("builder", "req.builder.again", json!({"id":next})) => retry,
-    };
-    assert_eq!(retry.body["id"], replacement);
-    assert!(tick.await.flight.is_none());
+    retry_without_install(f, replacement, next).await;
     old["id"] = json!(next);
     old["asked"] = f.work("builder", "build", input).await["asked"].clone();
-    f.result(old).await;
+    f.result(old.clone()).await;
     let p = f.tick().await;
     assert!(p.retries.is_empty());
     assert_eq!(p.waiting[PACKAGE], input);
@@ -3088,6 +3087,84 @@ async fn retry_historical_input(missing_verdict: &str) {
     assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);
+    (old, missing)
+}
+
+async fn retry_without_install(f: &Fleet, expected: &str, next: &str) {
+    let tick = f.tick();
+    tokio::pin!(tick);
+    let retry = tokio::select! {
+        p = &mut tick => panic!("lost packed input retry: {:?}", p.blocked),
+        retry = f.answer("builder", "req.builder.again", json!({"id":next})) => retry,
+    };
+    assert_eq!(retry.body["id"], expected);
+    let p = tick.await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.retried[expected], next);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_repack_follows_a_second_replacement_of_the_historical_input() {
+    for discover_first in [true, false] {
+        let (f, running) = memory().await;
+        let (mut pass, mut missing) = hold_historical_package(&f, DEPLOY_BUILD).await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().op().unit, "tester");
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.retries.is_empty());
+        assert!(p.waiting.contains_key(PACKAGE));
+
+        let prior = pass["id"].as_str().unwrap();
+        let fresh = "20261218-191004-abcdef";
+        let builder = f.hub("builder");
+        let key = format!("doc.builder.build.{prior}");
+        let mut d = builder.doc_get(&key).await.unwrap().unwrap();
+        d.value["replaced"] = json!({"by":fresh,"override":"01JFHC00000000000000000021"});
+        builder.doc_update(&key, d.value, d.revision).await.unwrap();
+        if discover_first {
+            let p = f.tick().await;
+            assert!(p.flight.is_none());
+            assert_eq!(p.retries.keys().collect::<Vec<_>>(), [prior]);
+            retry_without_install(&f, prior, "20261218-191005-abcdef").await;
+        }
+        // The producer's fresh attempt is independent of deploy's again chain.
+        missing["id"] = json!(fresh);
+        f.publish("builder", "not_run", missing.clone()).await;
+        let retry = "20261218-191006-abcdef";
+        retry_without_install(&f, fresh, retry).await;
+        assert!(f.tick().await.flight.is_none());
+        assert!(
+            f.opts
+                .recover(f.hub("operator"), PACKAGE, "early")
+                .await
+                .is_err()
+        );
+        missing["id"] = json!(retry);
+        f.publish("builder", "not_run", missing).await;
+        let current = "20261218-191007-abcdef";
+        retry_without_install(&f, retry, current).await;
+        if discover_first {
+            // An ordinary failure on the concurrent dispatch must stay terminal.
+            let mut failed = pass.clone();
+            failed["id"] = json!("20261218-191005-abcdef");
+            failed["status"] = json!("fail");
+            f.result(failed).await;
+            let p = f.tick().await;
+            assert!(p.retries.is_empty() && p.flight.is_none());
+        }
+        pass["id"] = json!(current);
+        f.result(pass).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.retries.is_empty());
+        assert!(p.waiting.contains_key(PACKAGE));
+        assert_eq!(f.report().await["units"]["release"]["build"], BASE);
+        repack_historical_input(&f, current).await;
+        running.stop().await.unwrap();
+    }
+}
+
+async fn repack_historical_input(f: &Fleet, current: &str) {
     // Only a new package naming the fresh input and its own verdict
     // permit the release. Replaying the old package cannot change that.
     let repacked = "20261218-191003-abcdef";
@@ -3099,13 +3176,14 @@ async fn retry_historical_input(missing_verdict: &str) {
             .is_err()
     );
     f.recover("builder", PACKAGE).await;
+    let package = f.work("builder", "build", repacked).await;
+    assert_eq!(package["packed"][0]["build"], current);
     replay.as_object_mut().unwrap().remove("asked");
     f.publish("builder", "built", replay).await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op().build, repacked);
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], repacked);
-    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
