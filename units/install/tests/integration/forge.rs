@@ -147,6 +147,8 @@ fn pinned_settings_and_late_overrides_are_checked_together() {
     for unit in [
         format!("{UNIT}[Install]\n\u{feff}[Service]\nWorkingDirectory=/private-marker"),
         UNIT.replace("/x web", "/x\u{a0}web"),
+        format!("{UNIT}[Install]\nWantedBy=example.target \\\n[Service]\nWorkingDirectory=/other"),
+        format!("{UNIT}[Service]\nDynamicUser=yes\nPrivateTmp=no"),
     ] {
         write(&service, &unit);
         check(root, &ini, &unit, false);
@@ -183,11 +185,16 @@ fn forge_systemd_verify_launch_syntax() {
         (good.replace("true web", "true\u{a0}web"), None, false),
         (with_install.clone(), None, true),
         (with_install, Some(override_text), false),
+        (
+            format!("{good}[Install]\nWantedBy=example.target \\\n"),
+            Some("[Service]\nWorkingDirectory=/other\nExecStart=\n"),
+            false,
+        ),
     ] {
         write(&path, &text);
         if let Some(data) = drop_in {
             let dir = root.join("fixture.service.d");
-            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(&dir).unwrap();
             write(&dir.join("override.conf"), data);
         }
         let result = Command::new("systemd-analyze")

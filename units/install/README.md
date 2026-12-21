@@ -189,7 +189,8 @@ be real entries, including when DIR has a trailing slash.
 - `forge.service` contains the systemd unit followed by its drop-ins in
   load order. Include each file's section headers on separate lines.
   Use UTF-8 without byte-order marks in the drop-ins. The combined file
-  cannot establish where those marks would start a new file.
+  cannot establish where those marks would start a new file. Do not
+  continue a line into a section header or across files.
 
 Supply the independently reviewed SHA-256 hashes in lowercase hex.
 Use the connection URL for `url`. Set optional `public_url` if `ROOT_URL`
@@ -216,7 +217,11 @@ and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
 It checks whether the effective `PrivateTmp` or `ProtectHome` hides the
 binary, work directory or config file, or makes the work directory
-read-only. Use complete percent escapes in URL paths.
+read-only. Use a static service user. Under a read-only parent the
+work directory needs a more specific writable mount. The check supports
+literal absolute `ReadWritePaths` and `ReadOnlyPaths`, including repeated
+assignments and empty resets. Review other mount forms manually. Use
+complete percent escapes in URL paths.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or

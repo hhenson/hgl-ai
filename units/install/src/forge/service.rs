@@ -115,12 +115,38 @@ fn boolean(value: &str) -> Option<bool> {
 
 #[derive(Default)]
 struct Sandbox {
+    dynamic_user: bool,
+    read_write: Vec<String>,
+    read_only: Vec<String>,
     private_tmp: bool,
     hide_home: bool,
     read_only_home: bool,
 }
 
 impl Sandbox {
+    // A new assignment appends mounts. An empty assignment clears the list.
+    // Resolve only literal absolute paths, never specifiers or optional mounts.
+    fn mounts(list: &mut Vec<String>, value: &str) -> Option<()> {
+        if value.is_empty() {
+            list.clear();
+        } else {
+            // Mount directives unquote but do not apply ExecStart's C escapes.
+            if value.contains('\\') {
+                return None;
+            }
+            for word in exec_words(value)? {
+                if !word.starts_with('/')
+                    || word.contains('%')
+                    || word.split('/').any(|p| p == "..")
+                {
+                    return None;
+                }
+                list.push(word);
+            }
+        }
+        Some(())
+    }
+
     fn covers(&self, path: &str, writable: bool) -> bool {
         // Mount points relative to the service root, as listed in systemd's
         // namespace.c. Compare path components, including for repeated slashes.
@@ -128,9 +154,33 @@ impl Sandbox {
             return true;
         };
         let under = |mount: &str| relative.starts_with(mount);
-        (self.private_tmp && (under("tmp") || under("var/tmp")))
-            || ((self.hide_home || (writable && self.read_only_home))
-                && (under("home") || under("root") || under("run/user")))
+        if self.private_tmp && (under("tmp") || under("var/tmp")) {
+            return true;
+        }
+        let home = ["home", "root", "run/user"].into_iter().find(|p| under(p));
+        if self.hide_home && home.is_some() {
+            return true;
+        }
+        if !writable {
+            return false;
+        }
+        // A writable child mount survives a read-only parent. Require a
+        // strictly more specific exception, including for ProtectHome.
+        let depth = |mount: &str| Path::new(mount).components().count();
+        let path = Path::new(path);
+        let deepest = |mounts: &[String]| {
+            mounts
+                .iter()
+                .filter(|p| path.starts_with(p))
+                .map(|p| depth(p))
+                .max()
+                .unwrap_or(0)
+        };
+        let protected = home
+            .filter(|_| self.read_only_home)
+            .map_or(0, |mount| 1 + depth(mount));
+        let read_only = protected.max(deepest(&self.read_only));
+        read_only > 0 && deepest(&self.read_write) <= read_only
     }
 }
 
@@ -164,7 +214,13 @@ fn service(unit_text: &str) -> Option<Service> {
         if raw.contains('\r') {
             return None;
         }
-        let comment = raw.trim_start_matches(SPACE).starts_with(['#', ';']);
+        let start = raw.trim_start_matches(SPACE);
+        // A continuation stops at the end of its source file. The combined
+        // copy cannot tell a continuation from the next drop-in's header.
+        if carry.is_some() && start.starts_with('[') {
+            return None;
+        }
+        let comment = start.starts_with(['#', ';']);
         if comment && (raw.ends_with('\\') || carry.is_some()) {
             return None;
         }
@@ -210,6 +266,11 @@ fn service(unit_text: &str) -> Option<Service> {
         let (key, value) = l.split_once('=')?;
         let v = value.trim_matches(SPACE);
         match key.trim_matches(SPACE) {
+            "DynamicUser" => sandbox.dynamic_user = boolean(v)?,
+            "ReadWritePaths" | "ReadWriteDirectories" => {
+                Sandbox::mounts(&mut sandbox.read_write, v)?
+            }
+            "ReadOnlyPaths" | "ReadOnlyDirectories" => Sandbox::mounts(&mut sandbox.read_only, v)?,
             "PrivateTmp" => {
                 sandbox.private_tmp = match v {
                     "connected" | "disconnected" => true,
@@ -249,6 +310,11 @@ fn service(unit_text: &str) -> Option<Service> {
             }
             _ => (),
         }
+    }
+    // The reviewed launch uses a static service account. DynamicUser
+    // implies additional mounts and overrides even explicit PrivateTmp=no.
+    if sandbox.dynamic_user {
+        return None;
     }
     // A service runs one start command. A list of several (a repeated assignment with no reset
     // between) is a unit the manager would not load as a service, and which of them is the
@@ -446,6 +512,76 @@ mod tests {
             "/data",
             "/ini"
         ));
+    }
+
+    #[test]
+    fn a_continuation_cannot_swallow_a_drop_in_header() {
+        let unit = "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/x web -c=/a\n[Install]\nWantedBy=example.target \\\n";
+        for header in ["[Service]", "  [Service]", "[Unit]\n[Service]"] {
+            let combined = format!("{unit}{header}\nWorkingDirectory=/other");
+            assert!(!matches(&combined, "/x", "svc", "/data", "/a"));
+        }
+        assert!(matches(
+            &format!("{unit}other.target"),
+            "/x",
+            "svc",
+            "/data",
+            "/a"
+        ));
+    }
+
+    #[test]
+    fn only_static_service_users_can_be_checked() {
+        for data in ["/var/tmp/example", "/home/example", "/srv/example"] {
+            let unit = format!(
+                "[Service]\nUser=svc\nWorkingDirectory={data}\nExecStart=/x web -c=/a\nDynamicUser=yes\nPrivateTmp=no"
+            );
+            assert!(!matches(&unit, "/x", "svc", data, "/a"));
+            assert!(matches(
+                &format!("{unit}\n[Service]\nDynamicUser=no"),
+                "/x",
+                "svc",
+                data,
+                "/a"
+            ));
+        }
+    }
+
+    #[test]
+    fn writable_mounts_below_read_only_homes_follow_resets_and_specificity() {
+        let check = |extra: &str| {
+            let data = "/home/example/data";
+            let unit = format!(
+                "[Service]\nUser=svc\nWorkingDirectory={data}\nExecStart=/x web -c=/a\nProtectHome=read-only\n{extra}"
+            );
+            matches(&unit, "/x", "svc", data, "/a")
+        };
+        let grant = "ReadWritePaths=/home/example/data";
+        assert!(check(grant));
+        assert!(check(
+            "ReadWritePaths=/else /home/example\n[Service]\nReadWritePaths=/another"
+        ));
+        assert!(check(&format!("{grant}\nReadOnlyPaths=/home/example")));
+        for other in [
+            "ReadWritePaths=/home",
+            "ReadWritePaths=/home/example/database",
+            "ReadWritePaths=/home/example/data/child",
+            "ReadWritePaths=%h/data",
+            r"ReadWritePaths=/home/example\x2fdata",
+        ] {
+            assert!(!check(other));
+        }
+        for other in [
+            "ReadWritePaths=",
+            "ReadOnlyPaths=/home/example/data",
+            "ProtectHome=yes",
+            "ProtectHome=tmpfs",
+        ] {
+            assert!(!check(&format!("{grant}\n[Service]\n{other}")));
+        }
+        assert!(check(&format!(
+            "{grant}\nReadOnlyPaths=/home/example/data\nReadOnlyPaths="
+        )));
     }
 
     #[test]

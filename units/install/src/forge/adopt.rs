@@ -139,7 +139,7 @@ pub fn check(root: &Path, f: ForgeInstall) -> Result<()> {
             &f.server.data_dir,
             &ini_path(&f.server)
         ),
-        "cannot confirm service User, WorkingDirectory, filesystem mapping and ExecStart for reviewed profile"
+        "cannot confirm service User, WorkingDirectory, filesystem mapping and ExecStart for reviewed profile, review static identity and mount settings manually"
     );
     let ini = Ini::parse(&text)?;
     let drift = problems(&ini, &f);
