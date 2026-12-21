@@ -3,6 +3,7 @@
 //! process or import into an installed instance.
 pub mod adopt;
 pub mod backup;
+mod ini;
 pub mod rights;
 mod service;
 mod store;

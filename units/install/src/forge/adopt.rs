@@ -1,7 +1,12 @@
 //! Read-only checks from v2 forge/adopt.rs, render.rs and config/forge_install.rs.
 //! Check a frozen pair of reviewed files. Never resolve a path from either.
 
-use std::{collections::BTreeMap, fs::File, path::Path};
+use super::ini::Ini;
+use std::{
+    collections::BTreeSet,
+    fs::File,
+    path::{Path, PathBuf},
+};
 
 use crate::{client::digest, files};
 use anyhow::{Result, ensure};
@@ -55,7 +60,9 @@ fn plain_url(u: &str) -> bool {
     };
     let host = rest.split('/').next().unwrap_or_default();
     !host.is_empty()
-        && !host.contains('@')
+        && !host.contains(['@', '%'])
+        && !host.ends_with(':')
+        && url::Url::parse(u).is_ok_and(|url| url.has_host() && url.port() != Some(0))
         && !rest.contains(['?', '#', ' ', '\\'])
         && rest.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -76,7 +83,7 @@ impl ForgeInstall {
             "invalid Forgejo URL"
         );
         ensure!(
-            self.binary.starts_with('/') && listable(&self.binary),
+            self.binary.starts_with('/') && !self.binary.ends_with('/') && listable(&self.binary),
             "invalid binary"
         );
         ensure!(name_ok(&s.run_user), "invalid run_user");
@@ -117,91 +124,30 @@ fn pinned(dir: &File, name: &str, pin: &str) -> Result<String> {
 
 pub fn check(root: &Path, f: ForgeInstall) -> Result<()> {
     f.validate()?;
-    let dir = files::DirectoryLock::acquire(files::directory(root, false)?)?;
+    // A trailing slash or /. makes the symlink an intermediate component
+    // on some platforms. Open the same final name with O_NOFOLLOW in all cases.
+    let root: PathBuf = root.components().collect();
+    let dir = files::DirectoryLock::acquire(files::directory(&root, false)?)?;
     let text = pinned(&dir, "app.ini", &f.app_ini_sha256)?;
     let unit = pinned(&dir, "forge.service", &f.unit_sha256)?;
     ensure!(
-        super::service::matches(&unit, &f.binary, &f.server.run_user, &ini_path(&f.server)),
-        "cannot confirm service User and ExecStart for reviewed profile"
+        super::service::matches(
+            &unit,
+            &f.binary,
+            &f.server.run_user,
+            &f.server.data_dir,
+            &ini_path(&f.server)
+        ),
+        "cannot confirm service User, WorkingDirectory, filesystem mapping and ExecStart for reviewed profile"
     );
     let ini = Ini::parse(&text)?;
     let drift = problems(&ini, &f);
     ensure!(drift.is_empty(), "app.ini drift: {}", drift.join(", "));
     report!(
-        "offline Forgejo settings and ExecStart config path match, external writable directories to review: {}",
+        "offline Forgejo settings and ExecStart config path match, distinct external directories in explicit absolute v2 and storage PATH settings to review: {}",
         external_paths(&ini, &f.server).len()
     );
     Ok(())
-}
-
-/// `[section]` → key → value, as the forge reads them: the first of a repeated key wins,
-/// `;` and `#` start a comment line, one pair of quotes around a value is removed.
-struct Ini(BTreeMap<(String, String), String>);
-
-impl Ini {
-    fn parse(text: &str) -> Result<Ini> {
-        let mut map = BTreeMap::new();
-        let mut section = String::new();
-        for line in text.lines() {
-            let l = line.trim();
-            if l.is_empty() || l.starts_with([';', '#']) {
-                continue;
-            }
-            if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-                ensure!(
-                    !name.trim().is_empty() && name.len() <= 256 && !name.contains(['[', ']']),
-                    "unsupported app.ini section"
-                );
-                section = name.trim().to_ascii_lowercase();
-                continue;
-            }
-            let Some((k, v)) = l.split_once('=') else {
-                anyhow::bail!("unsupported app.ini line");
-            };
-            ensure!(
-                !k.trim().is_empty() && !k.contains(['[', ']', ':', '"', '`']),
-                "unsupported app.ini key"
-            );
-            ensure!(
-                !v.trim_end().ends_with('\\') && !v.trim().starts_with("\"\"\""),
-                "unsupported multiline app.ini value"
-            );
-            let v = v.trim();
-            if let Some(q @ ('"' | '`')) = v.chars().next() {
-                ensure!(
-                    v.len() >= 2 && v.ends_with(q) && !v[1..v.len() - 1].contains(q),
-                    "unsupported app.ini quoting"
-                );
-            }
-            let v = v
-                .strip_prefix('"')
-                .and_then(|x| x.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('`').and_then(|x| x.strip_suffix('`')))
-                .unwrap_or(v);
-            map.entry((section.clone(), k.trim().to_ascii_uppercase()))
-                .or_insert_with(|| v.to_string());
-        }
-        Ok(Ini(map))
-    }
-
-    fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.0
-            .get(&(section.to_string(), key.to_string()))
-            .map(String::as_str)
-    }
-
-    fn truthy(&self, section: &str, key: &str) -> bool {
-        self.get(section, key)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-    }
-
-    /// A secret held in the file or by a file reference (`KEY_URI`).
-    fn has_secret(&self, section: &str, key: &str) -> bool {
-        self.get(section, key).is_some_and(|v| !v.trim().is_empty())
-            || self
-                .get(section, &format!("{key}_URI"))
-                .is_some_and(|v| !v.trim().is_empty())
-    }
 }
 
 const PATH_KEYS: [(&str, &str, bool); 10] = [
@@ -217,26 +163,38 @@ const PATH_KEYS: [(&str, &str, bool); 10] = [
     ("picture", "REPOSITORY_AVATAR_UPLOAD_PATH", false),
 ];
 
-/// Directories the file has the service write to that are outside `data_dir`, as
-/// `(section.key, directory)`.
+// Inventory only explicit settings. Avoid including operator-supplied
+// storage section names in diagnostics.
+fn paths<'a>(
+    ini: &'a Ini<'_>,
+) -> impl Iterator<Item = (&'static str, &'static str, bool, &'a str)> {
+    let known = PATH_KEYS
+        .into_iter()
+        .filter_map(move |(section, key, file)| {
+            if file && ini.get("database", "DB_TYPE") != Some("sqlite3") {
+                return None;
+            }
+            Some((section, key, file, ini.get(section, key)?))
+        });
+    known.chain(
+        ini.storage_sections()
+            .filter_map(|name| Some(("storage", "PATH", false, ini.get(name, "PATH")?))),
+    )
+}
+
 fn external_paths(ini: &Ini, s: &ForgeServer) -> Vec<(String, String)> {
-    let data = s.data_dir.trim_end_matches('/');
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (section, key, file) in PATH_KEYS {
-        let Some(v) = ini.get(section, key) else {
-            continue;
-        };
-        let mut p = std::path::PathBuf::from(v);
-        if !p.is_absolute() {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (section, key, file, value) in paths(ini) {
+        let mut path: PathBuf = Path::new(value).components().collect();
+        if !path.is_absolute() {
             continue;
         }
         if file {
-            p.pop();
+            path.pop();
         }
-        let p = p.display().to_string();
-        let under_data = p == data || p.starts_with(&format!("{data}/"));
-        if !under_data && !out.iter().any(|(_, q)| *q == p) {
-            out.push((format!("[{section}] {key}"), p));
+        if !path.starts_with(&s.data_dir) && seen.insert(path.clone()) {
+            out.push((format!("[{section}] {key}"), path.display().to_string()));
         }
     }
     out
@@ -281,11 +239,14 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
         ForgeDatabase::Postgres => "postgres",
     };
     want("DB_TYPE", ini.get("database", "DB_TYPE"), db);
-    for (section, key, _) in PATH_KEYS {
-        if ini
-            .get(section, key)
-            .is_some_and(|v| v.split('/').any(|part| part == ".."))
-        {
+    if !matches!(
+        ini.get("server", "PROTOCOL"),
+        None | Some("http" | "https" | "fcgi")
+    ) {
+        p.push("[server] PROTOCOL must use TCP".into());
+    }
+    for (section, key, _, v) in paths(ini) {
+        if v.split('/').any(|part| part == "..") {
             p.push(format!("[{section}] {key} contains traversal"));
         }
     }
@@ -303,18 +264,22 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
             p.push(format!("[{section}] {key} (or {key}_URI) is missing"));
         }
     }
-    if let Some(lfs) = ini.get("server", "LFS_START_SERVER")
-        && !lfs.eq_ignore_ascii_case("false")
+    if ini.boolean("server", "LFS_START_SERVER") == Some(true)
         && !ini.has_secret("server", "LFS_JWT_SECRET")
     {
         p.push("[server] LFS_JWT_SECRET (or LFS_JWT_SECRET_URI) is missing".into());
+    }
+    // With DISABLE_REGISTRATION true the default is false, but an explicit
+    // OpenID signup setting overrides it regardless of the sign-in option.
+    if ini.boolean("openid", "ENABLE_OPENID_SIGNUP") == Some(true) {
+        p.push("[openid] ENABLE_OPENID_SIGNUP is true".into());
     }
     for (section, key) in [
         ("security", "INSTALL_LOCK"),
         ("service", "DISABLE_REGISTRATION"),
         ("service", "REQUIRE_SIGNIN_VIEW"),
     ] {
-        if !ini.truthy(section, key) {
+        if ini.boolean(section, key) != Some(true) {
             p.push(format!("[{section}] {key} is not true"));
         }
     }
@@ -426,14 +391,102 @@ data_dir = "/var/lib/forgejo"
     }
 
     #[test]
-    fn comments_quotes_and_the_first_repeat_are_read_as_the_forge_reads_them() {
-        let ini = Ini::parse(
-            "; c\n# c\nA = x\n[Server]\nroot_url = \"https://h/\"\nHTTP_PORT = 1\nHTTP_PORT = 2\n",
-        )
-        .unwrap();
-        assert_eq!(ini.get("", "A"), Some("x"));
-        assert_eq!(ini.get("server", "ROOT_URL"), Some("https://h/"));
-        assert_eq!(ini.get("server", "HTTP_PORT"), Some("1"));
+    fn last_assignment_wins_and_names_are_case_sensitive() {
+        let ini = Ini::parse("; c\n# c\nA=x\n[DEFAULT] ; top\nA='y' # note\n[Server]\nroot_url = \"https://h/\"\n[server]\nHTTP_PORT=1\n[server]\nHTTP_PORT: '2'; comment\nhttp_port=3").unwrap();
+        assert_eq!(ini.get("", "A"), Some("y"));
+        assert_eq!(ini.get("Server", "root_url"), Some("https://h/"));
+        assert_eq!(ini.get("server", "ROOT_URL"), None);
+        assert_eq!(ini.get("server", "HTTP_PORT"), Some("2"));
+        let f = forge();
+        for (from, to) in [
+            ("[security]", "[Security]"),
+            ("INSTALL_LOCK", "install_lock"),
+            (
+                "INSTALL_LOCK = true",
+                "INSTALL_LOCK = true\nINSTALL_LOCK = false",
+            ),
+            (
+                "REQUIRE_SIGNIN_VIEW = true",
+                "REQUIRE_SIGNIN_VIEW = true\n[service]\nREQUIRE_SIGNIN_VIEW = no",
+            ),
+        ] {
+            assert!(!drift(&rendered().replace(from, to), &f).is_empty());
+        }
+    }
+
+    #[test]
+    fn closed_registration_and_lfs_follow_go_ini_booleans() {
+        let f = forge();
+        let ini = rendered()
+            .replace("INSTALL_LOCK = true", "INSTALL_LOCK = yes")
+            .replace("LFS_START_SERVER = false", "LFS_START_SERVER = off")
+            .replace("LFS_JWT_SECRET = d", "");
+        assert!(drift(&ini, &f).is_empty());
+        assert!(!drift(&ini.replace("yes", "tRuE"), &f).is_empty());
+        assert!(!drift(&ini.replace("off", "On"), &f).is_empty());
+        for enabled in ["y", "Yes", "ON", "TRUE", "1", "t"] {
+            let text = format!("{ini}\n[openid]\nENABLE_OPENID_SIGNUP={enabled}");
+            assert!(drift(&text, &f)[0].contains("ENABLE_OPENID_SIGNUP"));
+            assert!(drift(&format!("{text}\nENABLE_OPENID_SIGNUP=no"), &f).is_empty());
+        }
+    }
+
+    #[test]
+    fn comments_secrets_and_tcp_listener() {
+        let f = forge();
+        for empty in ["# comment", "; nothing", "''", "\"\" ; comment", "``"] {
+            let text = rendered().replace("SECRET_KEY = a", &format!("SECRET_KEY = {empty}"));
+            assert!(drift(&text, &f)[0].contains("SECRET_KEY"));
+        }
+        let ini = rendered()
+            .replace("HTTP_PORT = 3000", "HTTP_PORT = '3000' # comment")
+            .replace("SECRET_KEY = a", "SECRET_KEY = `#;` ; comment");
+        assert!(drift(&ini, &f).is_empty());
+        for scheme in ["unix", "http+unix", "fcgi+unix", "invalid"] {
+            assert!(
+                drift(
+                    &ini.replace("PROTOCOL = http", &format!("PROTOCOL = {scheme}")),
+                    &f
+                )[0]
+                .contains("PROTOCOL")
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_directories_are_resolved_and_counted_once() {
+        let f = forge();
+        let text = format!(
+            "BASE=/srv\n{}\n[storage.attachments]\nPATH=%(BASE)s/uploads/\n[storage.lfs]\nPREFIX=%(BASE)s\nPATH=%(PREFIX)s//uploads",
+            rendered()
+                .replace("/var/lib/forgejo/data/forge.db", "%(BASE)s/repos/forge.db")
+                .replace("/var/lib/forgejo/repos", "/srv//repos/./")
+        );
+        assert_eq!(
+            writable_paths(&text, &f.server),
+            ["/srv/repos", "/srv/uploads"]
+        );
+        assert!(drift(&text, &f).is_empty());
+        for bad in ["X=%(Y)s", "X=%(Y)s\nY=%(X)s", "X=%(X)s", "X=%(bad"] {
+            assert!(Ini::parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn reject_invalid_authorities_even_if_ini_matches() {
+        for bad in [
+            "https://bad:abc",
+            "http://[bad]",
+            "https://[::1",
+            "http://example:65536",
+            "http://example:",
+            "https://user@host",
+        ] {
+            let mut f = forge();
+            f.url = bad.into();
+            assert!(f.validate().is_err());
+        }
+        assert!(plain_url("https://[::1]:3000/base"));
     }
 
     #[test]
@@ -484,7 +537,7 @@ data_dir = "/var/lib/forgejo"
             f.server.data_dir = path.into();
             assert!(f.validate().is_err());
         }
-        for invalid in ["[server", "[x] = y", "KEY = trailing\\", "KEY: x"] {
+        for invalid in ["[server", "[x] = y", "KEY = `multiline", "= value"] {
             assert!(Ini::parse(invalid).is_err());
         }
         assert!(!drift(&rendered().replace("/repos", "/../repos"), &forge()).is_empty());

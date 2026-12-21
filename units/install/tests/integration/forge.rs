@@ -1,8 +1,7 @@
 use super::*;
 
 const INI: &str = include_str!("forge.ini");
-const UNIT: &str =
-    "[Service]\nUser=forgejo\nExecStart=/x web --config /var/lib/forgejo/custom/conf/app.ini\n";
+const UNIT: &str = "[Service]\nUser=forgejo\nWorkingDirectory=/var/lib/forgejo\nExecStart=/x web --config /var/lib/forgejo/custom/conf/app.ini\n";
 
 fn check(root: &Path, ini: &str, unit: &str, expected: bool) -> String {
     let profile = format!(
@@ -86,4 +85,94 @@ fn check_forge_requires_private_single_link_files() {
     fs::remove_file(&app).unwrap();
     symlink(&other, &app).unwrap();
     assert!(check(root, INI, UNIT, false).contains("app.ini"));
+}
+
+#[test]
+fn frozen_directory_links_are_refused_with_or_without_a_trailing_slash() {
+    let dir = OwnedDir::new("forge-dir").unwrap();
+    let root = dir.path().join("copies");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    write(&root.join("app.ini"), INI);
+    write(&root.join("forge.service"), UNIT);
+    check(&root, INI, UNIT, true);
+    let link = dir.path().join("link");
+    symlink(&root, &link).unwrap();
+    for suffix in ["", "/", "/.", "//"] {
+        let spelling = format!("{}{suffix}", link.display());
+        check(Path::new(&spelling), INI, UNIT, false);
+    }
+}
+
+#[test]
+fn pinned_settings_and_late_overrides_are_checked_together() {
+    let dir = OwnedDir::new("forge-override").unwrap();
+    let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let app = root.join("app.ini");
+    let service = root.join("forge.service");
+    write(&service, UNIT);
+    let ini = format!(
+        "[DEFAULT]\nBASE=/srv\n{INI}\n[server]\nHTTP_PORT='3000' ; comment\n[storage.lfs]\nPATH=%(BASE)s/uploads/"
+    );
+    write(&app, &ini);
+    assert!(check(root, &ini, UNIT, true).contains("review: 1"));
+    for (extra, field) in [
+        ("[server]\nHTTP_PORT=4000", "HTTP_PORT"),
+        ("[security]\nINSTALL_LOCK=tRue", "INSTALL_LOCK"),
+        ("[security]\nSECRET_KEY= # private-marker", "SECRET_KEY"),
+        ("[openid]\nENABLE_OPENID_SIGNUP=yes", "ENABLE_OPENID_SIGNUP"),
+        ("[server]\nPROTOCOL=http+unix", "PROTOCOL"),
+    ] {
+        let changed = format!("{ini}\n{extra}");
+        write(&app, &changed);
+        assert!(check(root, &changed, UNIT, false).contains(field));
+    }
+    write(&app, &ini);
+    for extra in [
+        "WorkingDirectory=/private-marker",
+        "RootDirectory=/private-marker",
+        "BindPaths=/private-marker:/x",
+    ] {
+        let unit = format!("{UNIT}\n[Service]\n{extra}");
+        write(&service, &unit);
+        check(root, &ini, &unit, false);
+    }
+}
+
+// Compare the same syntax with systemd's offline unit parser where installed.
+// Only the disposable unit search path is used. No unit is installed or run.
+#[cfg(target_os = "linux")]
+#[test]
+fn forge_systemd_verify_launch_syntax() {
+    let dir = OwnedDir::new("forge-systemd").unwrap();
+    let root = dir.path();
+    let path = root.join("fixture.service");
+    let good = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/bin/true web -c /config\n";
+    for (text, valid) in [
+        (good.to_string(), true),
+        (good.replace("[Service]", "[ Service ]"), false),
+        (good.replace("/bin/true", "::/bin/true"), false),
+        (good.replace("/bin/true", "/bin/true/"), false),
+    ] {
+        write(&path, &text);
+        let result = Command::new("systemd-analyze")
+            .env_clear()
+            .env("SYSTEMD_UNIT_PATH", root)
+            .env("SYSTEMD_ENVIRONMENT_GENERATOR_PATH", root.join("empty"))
+            .env("TMPDIR", root)
+            .args(["--man=no", "--generators=no", "verify"])
+            .arg(&path)
+            .output();
+        if matches!(&result,Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            eprintln!("systemd-analyze unavailable, native comparison skipped");
+            return;
+        }
+        let out = result.unwrap();
+        assert_eq!(
+            out.status.success(),
+            valid,
+            "{text}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

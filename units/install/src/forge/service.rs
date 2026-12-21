@@ -100,13 +100,19 @@ fn config_from_words(words: &[String]) -> Option<String> {
     found.filter(|p| !p.is_empty())
 }
 
-/// User and words of the effective `ExecStart` of a unit's text, files and drop-ins in order,
+struct Service {
+    user: String,
+    working: String,
+    words: Vec<String>,
+}
+
+/// User, working directory and words of the effective `ExecStart` of a unit's text, files and drop-ins in order,
 /// read as systemd reads them: only `[Service]` counts, a key may have white space before and
 /// after its `=`, a backslash at the end of a line continues it, `#` and `;` start comment
 /// lines, an empty `ExecStart=` clears the commands before it, and a command's prefix
 /// characters (`@-:+!`) are not part of it (`@` also names an argv[0] that is not the program).
 /// `None` when any of that cannot be established.
-fn service(unit_text: &str) -> Option<(String, Vec<String>)> {
+fn service(unit_text: &str) -> Option<Service> {
     // Logical lines: a backslash that ends a line joins the next line (as one space, the next
     // line's own white space kept). A comment line that ends in a backslash, a comment line inside
     // a continuation, and a continuation that ends the text are read differently by different
@@ -118,9 +124,11 @@ fn service(unit_text: &str) -> Option<(String, Vec<String>)> {
         if comment && (raw.ends_with('\\') || carry.is_some()) {
             return None;
         }
-        let (text, continues) = match raw.strip_suffix('\\') {
-            Some(t) => (t, true),
-            None => (raw, false),
+        let continues = (raw.len() - raw.trim_end_matches('\\').len()) % 2 == 1;
+        let text = if continues {
+            &raw[..raw.len() - 1]
+        } else {
+            raw
         };
         let joined = match carry.take() {
             Some(mut c) => {
@@ -141,13 +149,14 @@ fn service(unit_text: &str) -> Option<(String, Vec<String>)> {
     }
     let mut section = String::new();
     let mut user = String::new();
+    let mut working = String::new();
     let mut commands: Vec<String> = Vec::new();
     for l in logical.iter().map(|l| l.trim()) {
         if l.is_empty() || l.starts_with(['#', ';']) {
             continue;
         }
         if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-            section = name.trim().to_string();
+            section = name.to_string();
             continue;
         }
         if section != "Service" {
@@ -155,45 +164,84 @@ fn service(unit_text: &str) -> Option<(String, Vec<String>)> {
         }
         let (key, value) = l.split_once('=')?;
         let v = value.trim();
-        if key.trim() == "User" {
-            user = v.to_owned();
-        } else if key.trim() == "ExecStart" {
-            if v.is_empty() {
-                commands.clear();
-            } else {
-                commands.push(v.to_string());
+        match key.trim() {
+            "User" => user = v.to_owned(),
+            "WorkingDirectory" => working = v.to_owned(),
+            "ExecStart" if v.is_empty() => commands.clear(),
+            "ExecStart" => commands.push(v.to_string()),
+            // This offline format cannot establish the mapping from paths
+            // in another root or mounts to the operator's reviewed paths.
+            "RootDirectory"
+            | "RootImage"
+            | "BindPaths"
+            | "BindReadOnlyPaths"
+            | "TemporaryFileSystem"
+            | "MountImages"
+            | "ExtensionImages"
+            | "ExtensionDirectories"
+            | "InaccessiblePaths"
+            | "RootEphemeral"
+            | "MountAPIVFS"
+            | "PrivateMounts"
+            | "JoinsNamespaceOf"
+                if !v.is_empty() =>
+            {
+                return None;
             }
+            _ => (),
         }
     }
     // A service runs one start command. A list of several (a repeated assignment with no reset
     // between) is a unit the manager would not load as a service, and which of them is the
     // forge cannot be established.
     let [command] = <[String; 1]>::try_from(commands).ok()?;
-    let prefix_end = command
-        .find(|c: char| !"@-:+!".contains(c))
-        .unwrap_or(command.len());
-    let (prefix, rest) = command.split_at(prefix_end);
-    // '+' and '!' bypass the configured service identity.
-    if prefix.contains(['+', '!']) {
+    // systemd interprets prefixes on the decoded first word. A repeated
+    // prefix remains part of the executable, no longer an absolute path.
+    let mut words = exec_words(&command)?;
+    let first = words.first_mut()?;
+    let program = first.trim_start_matches(['@', '-', ':']);
+    let prefix = &first[..first.len() - program.len()];
+    if !program.starts_with('/')
+        || program.ends_with('/')
+        || prefix
+            .chars()
+            .enumerate()
+            .any(|(i, c)| prefix[..i].contains(c))
+    {
         return None;
     }
-    let mut words = exec_words(rest)?;
-    if prefix.contains('@') && words.len() >= 2 {
+    let argv0 = prefix.contains('@');
+    *first = program.to_owned();
+    if argv0 {
+        words.get(1)?;
         words.remove(1);
     }
-    Some((user, words))
+    Some(Service {
+        user,
+        working,
+        words,
+    })
 }
 
 /// Only the direct v2 launch can be compared offline. A wrapper or extra
 /// work-path flag might select different settings despite a matching -c.
-pub(super) fn matches(unit: &str, binary: &str, run_user: &str, ini: &str) -> bool {
-    let Some((user, words)) = service(unit) else {
+pub(super) fn matches(unit: &str, binary: &str, run_user: &str, data_dir: &str, ini: &str) -> bool {
+    let Some(Service {
+        user,
+        working,
+        words,
+    }) = service(unit)
+    else {
         return false;
     };
     let [program, verb, args @ ..] = words.as_slice() else {
         return false;
     };
-    if user != run_user || program != binary || verb != "web" {
+    if user != run_user
+        || program != binary
+        || verb != "web"
+        || working.trim_end_matches('/') != data_dir.trim_end_matches('/')
+    {
         return false;
     }
     let direct = match args {
@@ -209,13 +257,13 @@ mod tests {
     use super::*;
 
     fn unit_config_path(text: &str) -> Option<String> {
-        config_from_words(&service(text)?.1)
+        config_from_words(&service(text)?.words)
     }
 
     #[test]
     fn only_the_reviewed_direct_launch_matches() {
-        let unit = "[Service]\nUser=svc\nExecStart=/x web -c=/a";
-        let check = |text: &str| matches(text, "/x", "svc", "/a");
+        let unit = "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/x web -c=/a";
+        let check = |text: &str| matches(text, "/x", "svc", "/data", "/a");
         assert!(check(unit));
         for other in [
             unit.replace("/x", "/y"),
@@ -228,6 +276,47 @@ mod tests {
         ] {
             assert!(!check(&other));
         }
+    }
+
+    #[test]
+    fn check_working_directory_namespace_and_systemd_syntax() {
+        let unit = "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/x web -c=/a";
+        let check = |text: &str| matches(text, "/x", "svc", "/data", "/a");
+        for directive in [
+            "WorkingDirectory=/other",
+            "WorkingDirectory=",
+            "WorkingDirectory=%h",
+            "RootDirectory=/other",
+            "RootImage=/image",
+            "BindPaths=/other:/data",
+            "BindReadOnlyPaths=/y:/x",
+            "TemporaryFileSystem=/data",
+            "MountImages=/image:/data",
+            "ExtensionDirectories=/overlay",
+        ] {
+            assert!(
+                !check(&format!("{unit}\n[Service]\n{directive}")),
+                "{directive}"
+            );
+        }
+        assert!(check(&format!(
+            "{unit}\n[Service]\nWorkingDirectory=/other\nWorkingDirectory=/data/"
+        )));
+        assert!(!check(&unit.replace("[Service]", "[ Service ]")));
+        for program in ["--/x", "::/x", "@@/x name", "- /x", "/x/"] {
+            assert!(!check(&unit.replace("/x", program)));
+        }
+        assert!(!matches(
+            &unit.replace("/x", "/x/"),
+            "/x/",
+            "svc",
+            "/data",
+            "/a"
+        ));
+        // A pair of backslashes ends a logical line. The User setting
+        // that follows is independent of the previous directive.
+        assert!(!check(&format!("{unit}\nEnvironment=X=\\\\\nUser=other")));
+        assert!(check(&format!("{unit}\nEnvironment=X=\\\nUser=other")));
     }
 
     #[test]

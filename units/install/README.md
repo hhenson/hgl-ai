@@ -182,7 +182,8 @@ scope to observed status code.
 Run `install check-forge DIR [--json] < profile.toml` before adopting the
 existing service. Use a frozen 0700 directory with two 0600 single-link
 copies owned by the checking user, each at most 1 MiB. Keep this directory
-separate from the backup input.
+separate from the backup input. The final directory and each copy must
+be real entries, including when DIR has a trailing slash.
 
 - `app.ini` is the owner's configuration.
 - `forge.service` contains the systemd unit followed by its drop-ins in
@@ -208,12 +209,23 @@ database = "sqlite3" # or postgres
 The checks come from v2 `forge/adopt.rs`, `render.rs`, `install.rs` and
 `config/forge_install.rs` at the revision above. They compare the service
 user and direct `ExecStart` (`binary web --config DATA/custom/conf/app.ini`),
-the work directory, listener, web URL and database type. They require the
-install lock, closed registration, sign-in and nonempty secret settings
-or references. Use single-line INI assignments. The first repeated key
-wins. Review external writable directories separately against the unit's
-`ReadWritePaths`. Output gives their count and names mismatched fields
-without printing values.
+the effective `WorkingDirectory`, INI work path, TCP listener, web URL
+and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
+root changes, bind mounts and other unsupported filesystem mappings.
+It requires the install lock, sign-in, closed registration including
+OpenID, and nonempty secret settings or references.
+
+Use single-line Forgejo 15 assignments. Section and key names are case
+sensitive. The last assignment wins, including across repeated sections.
+The unnamed section is `[DEFAULT]`. Values support inline comments,
+surrounding quotes and bounded `%(NAME)s` interpolation. Unresolved or
+recursive references fail the check.
+
+The count covers distinct external directories in explicit absolute
+settings for SQLite, repositories, application data, logs, LFS, attachments,
+indexes, pictures and `PATH` in `[storage]` or `[storage.*]`. It excludes
+implicit defaults, relative settings and backend selection. Review those
+and the unit’s `ReadWritePaths` separately. Output omits field values.
 
 This checks only the supplied text. It never opens referenced files,
 runs a command from the unit, contacts Forgejo or changes the installation.
