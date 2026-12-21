@@ -31,24 +31,39 @@ read, and every write is guarded by its revision.
   published by the binding bridge alone.
 - `bound.rs`: the inbox of each worker bound here, and one turn at a time in a
   tree. Another worker's open debt, or its wait for a build, holds the tree.
-  A worker's durable is one for the fleet: the next host continues it.
+  A worker's durable has one name, but the kit scopes it to the bridge's
+  identity, so the next host is given the retained notes again. The note's
+  document decides: a note with an end is acknowledged and not run.
 - `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
   next beat. The adaptor is not run for a binding that no turn ran under.
 - `topics.rs`: a control seat's note that names a task runs in the topic's
   document and session. The topic follows the seat's row at its next note.
   Without a last turn the clearing drops the ending note.
 
-A new session starts at `task-only`, with the task's thread in one text. A
-worker waits while a part of it is missing. A topic can start without one.
+A new session starts at `task-only`, with the task's thread in one text,
+read under the state's key tokens. Its parts must agree on task and fold. A
+worker or a topic waits while the text is not whole. A first-round review
+starts a new session even where one is saved. A turn's family is the rules'
+`models.<model>.family`; a topic may take its row's `family`.
 
-The bridge runs an owed round end alone once. If the forge refuses it again,
-the next note's turn takes it up, with the refusal. Work that `--over` left
-behind stays owed on its host and keeps the tree there.
+A writer's turn starts at the newest link of the task's branch across the
+writers' documents. The bridge runs alone the newest owed round end that no
+run took up. If the forge refuses it again, the next note's turn takes it
+up, with the refusal. A push pays every debt of its host; each keeps its own
+committed head. An ended task's debt is tried again each hour, and the
+clearing waits for it. Work that `--over` left behind stays owed on its
+host and keeps the tree there. A restart that cut a turn short runs the
+turn's round end alone first, then states the turn failed.
 
-A worker cleared here keeps its inbox here, so a later note ends as a drop.
+A bridge ends its run whose turn a bind took over or back. A bind whose
+outcome a failure left unknown is answered at its deadline from
+the document. A cleared worker keeps its inbox for ten quiet beats, then
+marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
+drops later notes of drained workers here and terminates the rest.
 
-Private fields: in a running turn `round`, `owed`, `ends_task`, `start` and
-`notice`; `cleared_by.revision`, the clearing that is published.
+Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
+`first` and `notice`; `cleared_by.revision`, the clearing that is
+published, and `cleared_by.drained`.
 
 Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.
 
@@ -143,3 +158,15 @@ bridges with a scripted `roles` and seat adaptor. Live delivery order and seat h
 tracked in #2538 and #2539.
 
 The `integration` feature reserves the later live hub tier.
+
+## v2 tests
+
+- `ended.rs:158` `ends_persist_and_expire`: ends and clearing persist in the
+  seat document (`a_worker_is_cleared_after_its_landed_turn`). Expiry is
+  dropped: a cleared seat's document is the record.
+- `assign_drops.rs:128` `drops_persist_and_expire`: a drop is the note
+  document's end (`a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop`).
+  Expiry is dropped for the same reason.
+- `cleanup.rs:288` `owed_removals_survive_a_restart`: tree removal is the
+  tree unit's. A clearing that a stop cut short is finished after restart
+  (`a_cleared_topic_that_no_mark_names_is_finished_after_a_restart`).

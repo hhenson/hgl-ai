@@ -51,13 +51,17 @@ impl SeatConfig {
             }
             (row["profile"].as_str().unwrap_or(name), &row["runtime"])
         };
-        let family = row["family"].as_str().unwrap_or(match runtime.as_str() {
+        // The rules' models say whose a model is. A runtime only guesses, for
+        // a legacy row that names no model the rules know.
+        let known = |model: &str| rules["models"][model]["family"].as_str();
+        let guess = row["family"].as_str().unwrap_or(match runtime.as_str() {
             Some("codex") => "gpt",
             Some("agy") => "gemini",
             Some("claude") => "claude",
             Some("kimi") => "kimi",
             _ => anyhow::bail!("unknown runtime"),
         });
+        let family = row["model"].as_str().and_then(known).unwrap_or(guess);
         let model = row["model"]
             .as_str()
             .or_else(|| {
@@ -68,6 +72,7 @@ impl SeatConfig {
             })
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .context("unresolved model")?;
+        let family = known(model).unwrap_or(family);
         let mut binding = json!({"index":0,"host":host,"runtime":runtime,"family":family,"model":model,"account":account});
         for key in ["effort", "profile"] {
             if let Some(v) = row.get(key) {

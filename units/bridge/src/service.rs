@@ -57,9 +57,35 @@ impl Unit for Inbox {
                 reply,
             })
             .await;
-        rx.await
-            .unwrap_or_else(|_| Reply::refused("seat loop stopped"))
+        match rx.await {
+            Ok(reply) => reply,
+            // A bind is answered by its document: the loop may have written it.
+            Err(_) if msg.env.kind == "req.bridge.bind" => match bind_written(&self.bus, msg).await
+            {
+                Ok(true) => Reply::done(),
+                Ok(false) => Reply::refused("seat loop stopped before the bind was written"),
+                Err(_) => Reply::refused("seat loop stopped: the outcome is not known"),
+            },
+            Err(_) => Reply::refused("seat loop stopped"),
+        }
     }
+}
+
+/// Whether a bind's step is written in its document.
+pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
+    let worker: kit::hub::Seat = serde_json::from_value(msg.body["worker"].clone())?;
+    let key = seat::document(&seat::key(&worker)?);
+    let Some(doc) = bus.hub.doc_get(&key).await? else {
+        return Ok(false);
+    };
+    let list = |field: &str| bindings::list(&doc.value, field).to_vec();
+    Ok(if msg.body["void"] == true {
+        list("voided").contains(&msg.body["number"])
+    } else {
+        list("bindings")
+            .iter()
+            .any(|b| b["step"] == msg.body["step"] && b["number"] == msg.body["number"])
+    })
 }
 
 pub(super) async fn start(
@@ -98,6 +124,8 @@ pub(super) async fn start(
         boot: boot_stamp,
         seats: BTreeMap::new(),
         bound: BTreeMap::new(),
+        astray: Default::default(),
+        binds: Vec::new(),
         chores: chores::Chores::new(),
         state,
         turns: Turns::new(),
@@ -185,6 +213,8 @@ impl Bridge {
                     row["body"]["outcome"] = json!("not-stopped");
                 } else if current
                     && self.turns.is_empty()
+                    && self.chores.is_empty()
+                    && self.bound.values().all(|b| b.running.is_none())
                     && self.state.unavailable.is_empty()
                     && self.state.retiring_docs.is_empty()
                     && self.state.retirements.is_empty()
@@ -192,10 +222,16 @@ impl Bridge {
                     row["body"]["boot"] = json!(self.boot);
                     row["body"]["outcome"] = json!("stopped");
                     self.state.stopped = true;
+                    let workers = self
+                        .bound
+                        .values()
+                        .filter(|b| b.listed(host))
+                        .map(|b| b.seen["seat"].clone());
                     row["body"]["seats"] = json!(
                         self.seats
                             .values()
                             .map(|s| s.cfg.seat())
+                            .chain(workers)
                             .collect::<Vec<_>>()
                     );
                 } else {
@@ -254,6 +290,7 @@ impl Bridge {
             for s in self.seats.values_mut() {
                 s.beat(&self.bus, &self.state).await?;
             }
+            self.advertise_bound().await;
         }
         // Invalid rules block new decisions, never replay of a durable one.
         self.drain(current).await?;
@@ -264,7 +301,8 @@ impl Bridge {
             }
             seat.beat(&self.bus, &self.state).await?;
         }
-        self.reconcile_bound(current && !self.state.stopped).await
+        self.reconcile_bound(current && !self.state.stopped).await;
+        Ok(())
     }
 
     async fn finish_retirement(&mut self, mut seat: SeatRt) -> Result<()> {
@@ -336,7 +374,7 @@ impl Bridge {
             .values_mut()
             .filter_map(|s| s.running.as_mut())
             .chain(workers)
-            .find(|r| r.id == body["turn"])
+            .find(|r| r.id == body["turn"] || r.job == body["turn"])
         {
             return Ok(run.answer(body, &msg.env.sender));
         }
@@ -377,7 +415,7 @@ pub(super) fn replay_wait(value: &Value, msg: &Message) -> Option<Reply> {
 }
 
 impl RunningTurn {
-    fn answer(&mut self, body: &Value, by: &str) -> Reply {
+    pub(super) fn answer(&mut self, body: &Value, by: &str) -> Reply {
         if self.ending {
             return if body["decision"]["action"] == "end" {
                 Reply::done()
@@ -386,7 +424,7 @@ impl RunningTurn {
             };
         }
         let mut warning = self.warning.lock().unwrap();
-        let mut line = json!({"v":1,"by":by,"turn":self.id,"decision":body["decision"],"reason":body["reason"]});
+        let mut line = json!({"v":1,"by":by,"turn":self.job,"decision":body["decision"],"reason":body["reason"]});
         if let Some(id) = body["warning"].as_str() {
             if warning.as_deref() != Some(id) {
                 return Reply::refused("warning is no longer current");
@@ -478,6 +516,8 @@ mod tests {
                 ..Default::default()
             },
             bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: Vec::new(),
             chores: Default::default(),
             turns: Turns::new(),
             bus,
@@ -652,6 +692,8 @@ mod tests {
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: Vec::new(),
             chores: Default::default(),
             turns: Turns::new(),
             bus,
@@ -892,6 +934,8 @@ mod tests {
             seats: BTreeMap::new(),
             state: RunState::default(),
             bound: BTreeMap::new(),
+            astray: Default::default(),
+            binds: Vec::new(),
             chores: Default::default(),
             turns: Turns::new(),
         };
@@ -972,6 +1016,7 @@ mod tests {
         });
         let mut run = RunningTurn {
             id: "turn".into(),
+            job: "turn".into(),
             decision,
             delivery: Some(delivery),
             topic: None,

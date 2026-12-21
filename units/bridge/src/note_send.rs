@@ -18,7 +18,10 @@ pub(super) struct Handler {
     pub bus: Bus,
     cfg: SeatConfig,
     doc: Document,
+    /// The document's turn, which every send checks.
     turn: String,
+    /// The command's turn, which its warnings name.
+    job: String,
     warning: Arc<Mutex<Option<String>>>,
 }
 
@@ -54,7 +57,7 @@ impl Handler {
         bus: Bus,
         cfg: SeatConfig,
         doc: Document,
-        turn: String,
+        (turn, job): (String, String),
         warning: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self {
@@ -62,8 +65,21 @@ impl Handler {
             cfg,
             doc,
             turn,
+            job,
             warning,
         }
+    }
+
+    /// Nothing goes out for a turn that the document no longer shows, as
+    /// after a bind wrote it over. A control seat's lease is fenced by the
+    /// revision of each of its own writes.
+    async fn current(&self) -> Result<()> {
+        if !seat::is_bound(&self.cfg.name) {
+            return Ok(());
+        }
+        let doc = self.bus.record(&self.doc).await?;
+        ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+        Ok(())
     }
 
     async fn read(&self, request: &Value) -> Result<Value> {
@@ -113,7 +129,7 @@ impl Handler {
             id.starts_with("soft-limit-")
                 && kit::hub::is_id(id)
                 && warning["kind"] == "evt.roles.limit"
-                && warning["body"]["turn"] == self.turn,
+                && warning["body"]["turn"] == self.job,
             "foreign warning"
         );
         self.bus.check("evt.roles.limit.v2", &warning["body"])?;
@@ -180,11 +196,22 @@ impl Handler {
             .then(|| seat::tree(seat, self.cfg.binding["host"].as_str()?))
             .flatten();
         let named = tree.or(body.get("tree")).cloned();
-        if let Some(named) = named {
-            ensure!(own.is_some_and(|own| named == own), "foreign tree");
-            if kind == "req.builder.run" {
-                body["tree"] = named;
-            }
+        if let Some(named) = &named {
+            ensure!(own.as_ref().is_some_and(|own| named == own), "foreign tree");
+        }
+        // A debug or test worker builds its own copy, never the task's tree.
+        if kind == "req.builder.run"
+            && let Some(own) = own
+        {
+            ensure!(
+                matches!(body["purpose"].as_str(), Some("iterate" | "custom")),
+                "a copy has no ready build"
+            );
+            body["tree"] = json!(own);
+        } else if let Some(named) = named
+            && kind == "req.builder.run"
+        {
+            body["tree"] = named;
         }
         let closes = match role.as_str() {
             "debug" => Some("debug"),
@@ -223,6 +250,7 @@ impl Handler {
     }
 
     pub async fn send(&self, message: &Value) -> Result<Value> {
+        self.current().await?;
         let kind = message["kind"].as_str().context("no kind")?;
         let v = version(&self.cfg.role, kind).context("role may not send this kind")?;
         let seat = seat::parts(&self.cfg.name)?;
@@ -282,9 +310,11 @@ impl Handler {
             );
         }
         if kind == "evt.roles.run" {
+            // Roles names the binding of a worker's or a topic's usage.
+            let number = &self.cfg.binding["number"];
             ensure!(
-                body.is_object() && body.get("binding").is_none(),
-                "worker usage"
+                body.is_object() && body.get("binding").is_none_or(|b| bound && b == number),
+                "usage of another binding"
             );
             body["seat"] = self.cfg.seat();
             for key in ["runtime", "host", "family", "model"] {
@@ -393,6 +423,7 @@ impl Handler {
         }
         let draft = self.stamp(draft)?;
         if kind.starts_with("req.") {
+            self.current().await?;
             requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
             self.publish(draft, to).await?;
@@ -621,10 +652,97 @@ mod relay_tests {
             bus,
             cfg,
             doc.clone(),
-            turn.into(),
+            (turn.into(), turn.into()),
             Arc::new(Mutex::new(None)),
         );
         (p, handler)
+    }
+
+    /// A debug worker's handler, its seat document on the hub with turn `t1`.
+    async fn bound_relay() -> (Player, Handler) {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = Player::new(&paths).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+        };
+        let host = kit::testing::player::PLAYED_HOST;
+        let name = "worker.debug.demo.12";
+        let cfg = SeatConfig {
+            name: name.into(),
+            role: "debugger".into(),
+            binding: json!({"number":1,"host":host,"family":"gpt","model":"model-a"}),
+            text: String::new(),
+        };
+        let key = seat::document(name);
+        let value = json!({"seat":cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":host}],
+            "turn":{"id":"t1","end_id":"t1-end","notes":["one"],"started_at":"20261219T120000Z"}});
+        bus.hub.doc_create(&key, value).await.unwrap();
+        let doc = Arc::new(tokio::sync::Mutex::new(Record {
+            name: key,
+            revision: None,
+            writing: None,
+            value: Value::Null,
+        }));
+        let handler = Handler::new(
+            bus,
+            cfg,
+            doc,
+            ("t1".into(), "t1".into()),
+            Arc::new(Mutex::new(None)),
+        );
+        (p, handler)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_displaced_bound_turn_sends_no_direct_request() {
+        let (p, handler) = bound_relay().await;
+        let key = seat::document("worker.debug.demo.12");
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        let mut moved = live.value.clone();
+        moved["turn"]["id"] = json!("t2");
+        handler
+            .bus
+            .hub
+            .doc_update(&key, moved, live.revision)
+            .await
+            .unwrap();
+        let (examples, _) = p.contracts.examples("req.forge.write.v1").unwrap();
+        let body = examples[0].value["body"].clone();
+        let request = json!({"kind":"req.forge.write","about":{"repo":"demo","issue":12},
+            "body":body});
+        let refused = handler.send(&request).await.unwrap_err();
+        assert_eq!(refused.to_string(), "turn ended");
+        assert!(p.hub.stored().is_empty());
+    }
+
+    #[test]
+    fn a_copys_build_runs_in_the_copy_and_never_as_the_ready_build() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let (_p, handler) = runtime.block_on(bound_relay());
+        let seat = seat::parts("worker.debug.demo.12").unwrap();
+        let own = format!("{}=demo=12=debug", kit::testing::player::PLAYED_HOST);
+        let mut about = kit::About::default();
+        let mut body = json!({"purpose":"iterate"});
+        handler
+            .check_worker(&seat, "req.builder.run", None, &mut about, &mut body)
+            .unwrap();
+        assert_eq!(body["tree"], own);
+        assert_eq!(about.issue, Some(12));
+        let mut ready = json!({"purpose":"ready"});
+        let refused = handler.check_worker(&seat, "req.builder.run", None, &mut about, &mut ready);
+        assert!(refused.is_err());
+        let mut primary = json!({"purpose":"custom","tree":"played-host=demo=12"});
+        let refused =
+            handler.check_worker(&seat, "req.builder.run", None, &mut about, &mut primary);
+        assert!(refused.is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1251,6 +1369,7 @@ mod relay_tests {
                     replays: requests::Replays::new(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
+                        job: job.id.clone(),
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
                         topic: None,

@@ -24,10 +24,19 @@ impl Chore {
     }
 }
 
-fn clears(value: &Value, host: &str) -> bool {
-    bindings::host(value) == Some(host)
+/// Whether this host clears the seat now: its task is over, nothing of it
+/// runs, waits to be stated or is owed, and no send of it is unconfirmed.
+/// `lease`: this host holds the lease of the topic's control seat, so it
+/// clears a topic whose binding names a host that is away.
+pub(super) fn clears(value: &Value, host: &str, lease: bool) -> bool {
+    (bindings::host(value) == Some(host) || lease)
         && value.get("turn").is_none()
         && bindings::published(value)
+        && bindings::debt(value).is_none()
+        && value["events"].as_array().is_none_or(Vec::is_empty)
+        && !list(value, "asks")
+            .iter()
+            .any(|a| a.get("request").is_some())
         && ((value.get("ended").is_some() && value["cleared"] != true)
             || (value["cleared"] == true && value.get("cleared_by").is_none()))
 }
@@ -35,10 +44,11 @@ fn clears(value: &Value, host: &str) -> bool {
 impl Bridge {
     pub(super) fn start_chore(&mut self, name: &str) {
         let host = self.opts.host.clone();
+        let lease = self.seats.values().any(|s| s.topics.contains_key(name));
         let bound = self.bound.get_mut(name).unwrap();
         if bound.chore != Chore::None
             || bound.running.is_some()
-            || (!clears(&bound.seen, &host)
+            || (!clears(&bound.seen, &host, lease)
                 && bindings::releasable(&bound.seen, &host).next().is_none())
         {
             return;
@@ -48,6 +58,7 @@ impl Bridge {
             bus: self.bus.clone(),
             host,
             name: name.into(),
+            lease,
             doc: bound.doc.clone(),
             rules: self.state.rules.clone(),
             adaptors: self.opts.adaptors.clone(),
@@ -66,7 +77,8 @@ impl Bridge {
                 }
             };
             bound.look(&self.bus).await?;
-            if bound.seen["cleared"] == true {
+            // A topic leaves the list once its clearing is stated and marked.
+            if bound.seen.get("cleared_by").is_some() {
                 for seat in self.seats.values_mut() {
                     seat.close_topic(&self.bus, name).await?;
                 }
@@ -80,6 +92,7 @@ struct Task {
     bus: Bus,
     host: String,
     name: String,
+    lease: bool,
     doc: Document,
     rules: Value,
     adaptors: BTreeMap<String, PathBuf>,
@@ -103,7 +116,7 @@ impl Task {
             }
         }
         let value = self.value().await?;
-        if clears(&value, &self.host) {
+        if clears(&value, &self.host, self.lease) {
             self.clear().await?;
         }
         left

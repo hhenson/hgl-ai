@@ -271,7 +271,10 @@ impl Record {
 
 type Document = Arc<tokio::sync::Mutex<Record>>;
 struct RunningTurn {
+    /// The document's turn.
     id: String,
+    /// The command's turn: the run alone of a turn that a restart cut short.
+    job: String,
     /// None for an owed round end that runs alone.
     delivery: Option<Delivery>,
     /// The topic whose session runs, for a control seat's turn on a task.
@@ -314,6 +317,10 @@ pub struct Bridge {
     boot: String,
     seats: BTreeMap<String, SeatRt>,
     bound: BTreeMap<String, bound::Bound>,
+    /// Seats that could not be followed, looked at again at each beat.
+    astray: std::collections::BTreeSet<String>,
+    /// Binds whose outcome a failure left unknown, asked again at each beat.
+    binds: Vec<RunRequest>,
     chores: chores::Chores,
     state: RunState,
     turns: Turns,
@@ -344,12 +351,25 @@ impl Bridge {
             .await?;
         // A host can restart before the rules document exists. Recover
         // saved decisions without inferring that a pending hold was cleared.
-        if self.bus.hub.doc_get(RULES).await?.is_none() {
+        let ruled = self.bus.hub.doc_get(RULES).await?.is_some();
+        if !ruled {
             self.state.invalid = true;
             self.recover_retired().await?;
             self.reconcile().await?;
+        } else {
+            // A worker's recovery reads the rules: the family of its model.
+            self.reload(rules.next().await.context("rules watch ended")??)
+                .await?;
+            self.recover_retired().await?;
         }
         self.find_bound().await?;
+        if ruled {
+            // As after the loop's first step: the rules are read.
+            self.reconcile().await?;
+        }
+        // Notes for workers cleared here after their own inbox closed.
+        let filters = kit::hub::SeatKind::Worker.note_filters();
+        let mut late = self.bus.hub.consume("late-notes", &filters).await?;
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         loop {
             // A hanging refresh must release the seat before another host
@@ -365,7 +385,8 @@ impl Bridge {
                             seat.refresh(&self.bus).await?;
                             seat.resume_sends(&self.bus).await?;
                         }
-                        self.beat_bound().await?;
+                        self.beat_bound().await;
+                        self.retry_binds().await;
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
@@ -378,8 +399,8 @@ impl Bridge {
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
-                        if let Some(bound) = self.bound.get_mut(&name) {
-                            bound.finish(&self.bus, out).await?;
+                        if self.bound.contains_key(&name) {
+                            self.finish_bound(&name, out).await;
                         } else {
                             self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
                         }
@@ -398,15 +419,29 @@ impl Bridge {
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {
                         let Some(r) = r else {return Ok(false)};
-                        let reply = if r.msg.env.kind == "req.bridge.bind" {
-                            self.bind(&r.msg).await?
+                        if r.msg.env.kind == "req.bridge.bind" {
+                            match self.bind(&r.msg).await {
+                                Ok(reply) => {
+                                    let _ = r.reply.send(reply);
+                                }
+                                Err(error) => {
+                                    tracing::warn!("bind {} is asked again: {error:#}", r.msg.env.id);
+                                    self.binds.push(r);
+                                }
+                            }
                         } else {
-                            self.answer_soft_limit(&r.msg).await?
-                        };
-                        let _ = r.reply.send(reply);
+                            let reply = self.answer_soft_limit(&r.msg).await?;
+                            let _ = r.reply.send(reply);
+                        }
                     }
                     (name, step) = bound::next(&mut self.bound) => {
-                        self.step_bound(&name, step?).await?;
+                        self.step_bound(&name, step).await;
+                    }
+                    d = late.next() => {
+                        let d = d.context("late inbox ended")??;
+                        if let Err(error) = bound::late(&self.bus, d).await {
+                            tracing::warn!("a late note waits: {error:#}");
+                        }
                     }
                     (seat, d) = next_delivery(&mut self.seats) => {
                         if let Some(d) = d? {
@@ -421,6 +456,35 @@ impl Bridge {
                 biased;
                 () = clock.until(expiry) => anyhow::bail!("seat lease refresh overdue"),
                 keep = step => if !keep? {return Ok(())}
+            }
+        }
+    }
+}
+
+impl Bridge {
+    /// A bind whose outcome is unknown is decided again from the document. At
+    /// its deadline it is answered by what the document shows.
+    async fn retry_binds(&mut self) {
+        let now = self.bus.hub.clock().now();
+        for r in std::mem::take(&mut self.binds) {
+            match self.bind(&r.msg).await {
+                Ok(reply) => {
+                    let _ = r.reply.send(reply);
+                }
+                Err(_) if r.msg.env.until.is_none_or(|t| t <= now) => {
+                    let reply = match service::bind_written(&self.bus, &r.msg).await {
+                        Ok(true) => Reply::done(),
+                        _ => Reply::refused(format!(
+                            "the outcome is not known: ask again for step {}",
+                            r.msg.body["step"]
+                        )),
+                    };
+                    let _ = r.reply.send(reply);
+                }
+                Err(error) => {
+                    tracing::warn!("bind {} is asked again: {error:#}", r.msg.env.id);
+                    self.binds.push(r);
+                }
             }
         }
     }

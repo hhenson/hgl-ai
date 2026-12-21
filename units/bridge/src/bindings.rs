@@ -56,7 +56,7 @@ fn debts(value: &Value) -> impl Iterator<Item = &Value> {
 }
 
 /// A debt that no later `--over` left behind on its host.
-fn debt(value: &Value) -> Option<&Value> {
+pub(super) fn debt(value: &Value) -> Option<&Value> {
     debts(value).find(|t| {
         !list(value, "bindings")
             .iter()
@@ -68,12 +68,35 @@ fn later(binding: &Value, than: &Value) -> bool {
     binding["number"].as_u64() > than.as_u64()
 }
 
-/// Whether a run already took up this debt. One that a restart cut short did not.
-pub(super) fn attempted(value: &Value, end: &Value) -> bool {
+/// The run that took up this debt last. One that a restart cut short did not.
+fn attempt<'a>(value: &'a Value, end: &Value) -> Option<&'a Value> {
     list(value, "turns")
         .iter()
-        .any(|t| t["body"]["from_turn"] == *end && t["body"]["ending"]["kind"] != "restart")
+        .rev()
+        .find(|t| t["body"]["from_turn"] == *end && t["body"]["ending"]["kind"] != "restart")
 }
+
+/// Whether a run already took up this debt.
+pub(super) fn attempted(value: &Value, end: &Value) -> bool {
+    attempt(value, end).is_some()
+}
+
+/// The debt that a run alone takes up now: the newest that no run took up.
+/// A push of the tree pays every debt before it too. A task that is over has
+/// no next note to take it up, so its newest debt is tried again each hour.
+pub(super) fn due<'a>(value: &'a Value, host: &str, now: Time) -> Option<&'a Value> {
+    let owed: Vec<_> = owing(value, host).collect();
+    if let Some(debt) = owed.iter().rev().find(|t| !attempted(value, &t["id"])) {
+        return Some(debt);
+    }
+    let newest = owed.last()?;
+    let tried = attempt(value, &newest["id"])?;
+    let at = kit::clock::parse_stamp(tried["body"]["ended_at"].as_str()?)?;
+    (value.get("ended").is_some() && value["cleared"] != true && now - at >= RETRY)
+        .then_some(newest)
+}
+
+const RETRY: chrono::Duration = chrono::Duration::hours(1);
 
 /// Every decided end, and every round end stated done, is on the hub.
 pub(super) fn published(value: &Value) -> bool {
@@ -114,11 +137,14 @@ pub(super) enum Bind {
 }
 
 /// What `req.bridge.bind` does to the document read. `host` is the host asked.
+/// `admitted`: whether the note of the turn that the document shows has its
+/// end naming that turn. A turn whose note has none never ran.
 pub(super) fn bind(
     old: Option<&Value>,
     request: &Value,
     id: &str,
     host: &str,
+    admitted: bool,
     now: Time,
 ) -> Result<Bind> {
     let refused = |why: String| Ok(Bind::Refused(why));
@@ -156,7 +182,10 @@ pub(super) fn bind(
             refused(format!("this step wrote binding {}", b["number"]))
         };
     }
-    if old["cleared"] == true || old.get("ended").is_some() {
+    let over = request["over"] == true;
+    // A task that ended with a debt is cleared where it is paid. Only `--over`
+    // takes it to another host.
+    if old["cleared"] == true || (old.get("ended").is_some() && !over) {
         return refused("the worker's task is over".into());
     }
     if list(old, "voided").contains(number) {
@@ -166,7 +195,6 @@ pub(super) fn bind(
     if *number != expected {
         return refused(format!("the next binding is {expected}"));
     }
-    let over = request["over"] == true;
     let mut binding = json!({"number":number,"host":host,"step":request["step"],"request":id});
     if let Some(turn) = old.get("turn") {
         let runs_on = turn["start"]["host"].as_str().or(self::host(old));
@@ -175,16 +203,22 @@ pub(super) fn bind(
         if !over || runs_on == Some(host) {
             return refused(format!("turn {turn_id} is running"));
         }
-        let end = completion::displaced(turn, now)?;
         let fields = next.as_object_mut().unwrap();
         fields.remove("turn");
-        fields
-            .entry("turns")
-            .or_insert(json!([]))
-            .as_array_mut()
-            .context("invalid turns")?
-            .push(end);
-        binding["over"] = json!(turn_id);
+        if admitted {
+            let end = completion::displaced(turn, now)?;
+            fields
+                .entry("turns")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .context("invalid turns")?
+                .push(end);
+            binding["over"] = json!(turn_id);
+            // Its note's end is written: the task's closure is this write's.
+            if let Some(seq) = turn.get("ends_task") {
+                next["ended"] = json!({"seq":seq,"ended_at":utc_stamp(now)});
+            }
+        }
     }
     if let Some(debt) = debt(old).filter(|t| t["owed"]["host"] != host) {
         let owes = debt["owed"]["host"].as_str().context("no owing host")?;
@@ -273,7 +307,7 @@ mod tests {
 
     fn write(old: Option<&Value>, request: &Value) -> Value {
         let host = request["host"].as_str().unwrap();
-        match bind(old, request, "request", host, now()).unwrap() {
+        match bind(old, request, "request", host, true, now()).unwrap() {
             Bind::Write(next) => next,
             Bind::Refused(why) => panic!("{why}"),
             Bind::Done => panic!("done"),
@@ -282,7 +316,7 @@ mod tests {
 
     fn refusal(old: &Value, request: &Value) -> String {
         let host = request["host"].as_str().unwrap();
-        match bind(Some(old), request, "request", host, now()).unwrap() {
+        match bind(Some(old), request, "request", host, true, now()).unwrap() {
             Bind::Refused(why) => why,
             _ => panic!("not refused"),
         }
@@ -336,7 +370,7 @@ mod tests {
     #[test]
     fn a_step_is_written_once_and_for_one_binding() {
         let doc = write(None, &request(1, "one"));
-        let again = bind(Some(&doc), &request(1, "one"), "again", "one", now()).unwrap();
+        let again = bind(Some(&doc), &request(1, "one"), "again", "one", true, now()).unwrap();
         assert!(matches!(again, Bind::Done));
         let mut other = request(2, "one");
         other["step"] = json!("step-1");
@@ -356,5 +390,77 @@ mod tests {
         assert!(!attempted(&doc, &json!("end")));
         doc["turns"][1]["body"]["ending"] = json!({"kind":"crashed"});
         assert!(attempted(&doc, &json!("end")));
+    }
+
+    /// Bound to `one`, with a turn there whose note is the task's closure.
+    fn closing() -> Value {
+        let mut doc = write(None, &request(1, "one"));
+        doc["turn"] = json!({"id":"t1","end_id":"t1-end","binding":1,"ends_task":7,
+            "started_at":"20261217T230000Z",
+            "start":{"phase":"started","id":"t1","host":"one","binding":1}});
+        doc
+    }
+
+    #[test]
+    fn a_bind_over_a_closing_turn_ends_the_task_with_its_end() {
+        let mut over = request(2, "two");
+        over["over"] = json!(true);
+        let next = write(Some(&closing()), &over);
+        assert!(next.get("turn").is_none());
+        assert_eq!(next["turns"][0]["body"]["outcome"], "displaced");
+        assert_eq!(next["bindings"][1]["over"], "t1");
+        assert_eq!(next["ended"]["seq"], 7);
+        // Ended: only `--over` binds it again.
+        assert!(refusal(&next, &request(3, "two")).contains("over"));
+    }
+
+    #[test]
+    fn a_bind_over_a_turn_that_never_ran_takes_it_back() {
+        let mut over = request(2, "two");
+        over["over"] = json!(true);
+        let next = match bind(Some(&closing()), &over, "request", "two", false, now()).unwrap() {
+            Bind::Write(next) => next,
+            _ => panic!("not written"),
+        };
+        assert!(next.get("turn").is_none());
+        assert!(next.get("turns").is_none());
+        assert!(next["bindings"][1].get("over").is_none());
+        assert!(next.get("ended").is_none());
+    }
+
+    fn end(id: &str, host: &str, at: &str, from: Option<&str>) -> Value {
+        let mut body = json!({"binding":1,"ended_at":at});
+        if let Some(from) = from {
+            body["from_turn"] = json!(from);
+        }
+        let mut turn = json!({"id":id,"body":body,"published":true});
+        if from.is_none() {
+            turn["owed"] = json!({"host":host});
+        }
+        turn
+    }
+
+    #[test]
+    fn the_newest_untried_debt_is_due_and_an_ended_task_retries_hourly() {
+        let mut doc = write(None, &request(1, "one"));
+        doc["turns"] = json!([
+            end("a", "one", "20261217T200000Z", None),
+            end("b", "one", "20261217T210000Z", None),
+        ]);
+        assert_eq!(due(&doc, "one", now()).unwrap()["id"], "b");
+        assert!(due(&doc, "two", now()).is_none());
+        let turns = doc["turns"].as_array_mut().unwrap();
+        turns.push(end("r", "one", "20261217T233000Z", Some("b")));
+        // `a` was never taken up alone, but a push for `b` pays it too.
+        assert_eq!(due(&doc, "one", now()).unwrap()["id"], "a");
+        let turns = doc["turns"].as_array_mut().unwrap();
+        turns.push(end("s", "one", "20261217T233000Z", Some("a")));
+        assert!(due(&doc, "one", now()).is_none());
+        doc["ended"] = json!({"seq":3});
+        assert!(due(&doc, "one", now()).is_none());
+        let later = now() + chrono::Duration::hours(1);
+        assert_eq!(due(&doc, "one", later).unwrap()["id"], "b");
+        doc["cleared"] = json!(true);
+        assert!(due(&doc, "one", later).is_none());
     }
 }

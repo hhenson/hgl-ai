@@ -28,8 +28,16 @@ fn unit() -> UnitToml {
 }
 fn rules(holds: Value) -> Value {
     json!({"accounts":{"login":{"host":PLAYED_HOST,"user":"user","runtime":"codex"}},
+        "models":{"model-a":{"family":"gpt"}},
         "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}],
         "dispatch_hold":{"holds":holds}})
+}
+
+/// The text of a task, as state folds it: a new session starts from it.
+fn thread(issue: u64) -> Value {
+    json!({"repo":"demo","issue":issue,"parts":1,
+        "issue_text":{"title":"Fix drain","author":"owner"},"comments":[],
+        "folded":{"place":1,"id":format!("issue-{issue}")}})
 }
 
 fn hold() -> Value {
@@ -185,6 +193,11 @@ impl H {
         p.fixtures = Fixtures::new().doc("doc.rules.v2", "rules", rules(holds));
         let findings = p.supply_docs(&unit()).await;
         assert!(findings.is_empty(), "{findings:?}");
+        let state = p.connect(&p.identity("state"));
+        for issue in [11, 12, 13] {
+            let key = format!("doc.state.thread.demo.{issue}");
+            state.doc_create(&key, thread(issue)).await.unwrap();
+        }
         let roles = CommandPlayer::new(
             &[contracts()],
             "cmd.roles.turn.v2",

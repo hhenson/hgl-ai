@@ -215,6 +215,12 @@ pub(super) fn task(msg: &Message) -> Value {
     Value::Null
 }
 
+/// The subjects of every topic of a control seat. Each part is a key token.
+fn topic_filter(name: &str) -> Result<String> {
+    let token = kit::hub::key_token(name).map_err(anyhow::Error::msg)?;
+    Ok(format!("note.topic.{token}.*.*"))
+}
+
 pub(super) fn note_key(id: &str) -> String {
     format!("doc.bridge.note.{id}")
 }
@@ -415,7 +421,7 @@ impl SeatRt {
         let mut filters = seat::parts(&cfg.name)?
             .note_filters()
             .map_err(anyhow::Error::msg)?;
-        filters.push(format!("note.topic.{}.*.*", cfg.name));
+        filters.push(topic_filter(&cfg.name)?);
         let inbox = bus
             .hub
             .consume(&format!("control-{}", cfg.name), &filters)
@@ -478,7 +484,13 @@ impl SeatRt {
             if let Some(existing) = bus.hub.doc_get(&note_key(&msg.env.id)).await? {
                 bus.check("doc.bridge.note.v1", &existing.value)?;
                 ensure!(existing.value["note"] == msg.env.id, "wrong note");
-                if existing.value.get("end").is_some() {
+                if let Some(end) = existing.value.get("end") {
+                    // A drop at a topic's clearing is stated before the note goes.
+                    if end["kind"] == "drop" && end.get("cleared").is_some() {
+                        let name = topics::name(&self.cfg.name, msg)?;
+                        let name = name.as_deref().unwrap_or(&self.cfg.name);
+                        completion::dropped(bus, name, msg).await?;
+                    }
                     return Ok(d.ack().await?);
                 }
                 if existing.value["seat"] != to {
@@ -645,11 +657,12 @@ impl SeatRt {
             bus.clone(),
             self.cfg.clone(),
             self.doc.clone(),
-            job.id.clone(),
+            (job.id.clone(), job.id.clone()),
             warning.clone(),
         );
         self.running = Some(RunningTurn {
             id: job.id.clone(),
+            job: job.id.clone(),
             delivery: Some(d),
             topic: None,
             decision,
@@ -674,6 +687,26 @@ pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_topic_filter_matches_its_topics_encoded_subject() {
+        for name in ["desk", "a_b"] {
+            let topic = kit::hub::Seat::Topic {
+                name: name.into(),
+                repo: "hgl.ai".into(),
+                issue: 12,
+            };
+            let subject = format!("note.{}", topic.key().unwrap());
+            assert!(kit::hub::matches(&topic_filter(name).unwrap(), &subject));
+        }
+        let other = kit::hub::Seat::Topic {
+            name: "a_5fb".into(),
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let subject = format!("note.{}", other.key().unwrap());
+        assert!(!kit::hub::matches(&topic_filter("a_b").unwrap(), &subject));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn stale_retirement_state_cannot_displace_a_legacy_holder() {
