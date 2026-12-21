@@ -134,3 +134,121 @@ async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
     }
     Ok(())
 }
+
+use hgl_ai_kit::hub::memory::MemoryHub;
+use hgl_ai_lander::{
+    evidence::Checked,
+    journal::Journal,
+    queue::LandAsk,
+    review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
+    review_judge::judge,
+    review_policy::PolicyDoc,
+};
+
+fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked) {
+    let ask = LandAsk {
+        repo: "demo".into(),
+        pr: 34,
+        head: r.staged.head.clone(),
+        asked_at: Time::UNIX_EPOCH,
+        request: "ask-34".into(),
+        revision: 2,
+        under_way: true,
+    };
+    let change = Change {
+        repo: Fact::Known("demo".into()),
+        authors: Fact::Known(vec!["gpt".into()]),
+        contributors: Fact::Known(vec!["worker.impl.demo.34".into()]),
+        signers: Fact::Known(vec![]),
+        class: Fact::Known("complex".into()),
+        risk: Fact::Known("ordinary".into()),
+        last_finding: Fact::Known(None),
+    };
+    let receipt = Receipt {
+        seq: 41,
+        seat: "worker.review.demo.34".into(),
+        family: "gemini".into(),
+        model: "gemini-4-neon".into(),
+        effort: Fact::Unknown("not recorded".into()),
+        runtime: Fact::Unknown("not recorded".into()),
+        verdict: "clean".into(),
+        proof: ProofFact::Proven {
+            kind: Proof::Bridge,
+            note: None,
+        },
+        main: MainFact::Current,
+        carry: Carry::Exact,
+    };
+    (
+        ask,
+        Checked {
+            change,
+            receipts: vec![receipt],
+        },
+    )
+}
+
+#[tokio::test]
+async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let r = Rig::new().await?;
+    let (ask, facts) = dispatch_inputs(&r);
+    let old = PolicyDoc {
+        revision: 7,
+        rows: Ok(toml::from_str(include_str!(
+            "../src/review_policy/2026-12-14.toml"
+        ))?),
+    };
+    let new = PolicyDoc {
+        revision: 12,
+        rows: Ok(toml::from_str(include_str!(
+            "../src/review_policy/2026-12-19.toml"
+        ))?),
+    };
+    let check = judge(Ok(&old), &facts.change, &facts.receipts);
+    assert!(check.holds());
+    let saved = Journal::prepare(
+        &h,
+        ask.clone(),
+        r.staged.clone(),
+        r.mark.clone(),
+        Ok(&old),
+        &facts,
+    )
+    .await?;
+    assert_eq!(saved.record().review, check);
+    assert!(
+        Journal::prepare(
+            &h,
+            ask.clone(),
+            r.staged.clone(),
+            r.mark.clone(),
+            Ok(&old),
+            &facts
+        )
+        .await
+        .is_err()
+    );
+    r.remote.push_ref_fenced(&r.staged, &r.mark).await?;
+    drop(saved);
+    let current = judge(Ok(&new), &facts.change, &facts.receipts);
+    assert!(!current.holds());
+    let restarted = r.restart().await?;
+    let mut first = Journal::reload(&h, "demo").await?.unwrap();
+    assert_eq!(first.recover(&h, &restarted).await?.unwrap().review, check);
+    let mut again = Journal::reload(&h, "demo").await?.unwrap();
+    assert_eq!(again.recover(&h, &restarted).await?.unwrap().review, check);
+    again.finish(&h).await?;
+    assert!(first.finish(&h).await.is_err());
+    let mut finished = Journal::reload(&h, "demo").await?.unwrap();
+    assert!(finished.recover(&h, &restarted).await?.is_none());
+    let refusal = Journal::prepare(&h, ask, r.staged, r.mark, Ok(&new), &facts)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(refusal, current.to_string());
+    assert!(refusal.contains("policy r12") && refusal.contains("final missing"));
+    Ok(())
+}

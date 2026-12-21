@@ -16,3 +16,6 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
+- `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
+  record validation, revision checks and the outstanding push obligation.
+  The stored attempt includes the success under the rules that allowed it.

@@ -1,0 +1,164 @@
+//! The service record, private to the lander. One outstanding dispatch per repo.
+//! CAS protects this record. Repository ownership and the Git mark are separate.
+use crate::{
+    evidence::Checked,
+    landing::{Remotes, Staged},
+    queue::LandAsk,
+    review_judge::{Judgement, judge},
+    review_policy::PolicyDoc,
+};
+use anyhow::{Result, ensure};
+use hgl_ai_kit::{
+    Hub,
+    hub::{self, Revision},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub ask: LandAsk,
+    pub staged: Staged,
+    pub mark: String,
+    pub review: Judgement,
+    state: State,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Dispatched,
+    Landed,
+    Missed,
+    Finished,
+}
+
+fn key(repo: &str) -> Result<String> {
+    ensure!(hub::is_repo(repo), "invalid repository");
+    Ok(format!(
+        "doc.lander.journal.{}",
+        hub::key_token(repo).map_err(anyhow::Error::msg)?
+    ))
+}
+
+impl Record {
+    fn validate(&self, repo: &str) -> Result<()> {
+        let a = &self.ask;
+        let s = &self.staged;
+        ensure!(
+            a.repo == repo
+                && a.under_way
+                && a.revision > 0
+                && hub::is_id(&a.request)
+                && a.pr > 0
+                && a.pr == s.pr
+                && a.head == s.head
+                && s.main != s.head
+                && [&s.merge, &s.main, &s.head, &s.tree, &self.mark]
+                    .iter()
+                    .all(|id| hub::is_head(id) && id.bytes().any(|b| b != b'0'))
+                && self.review.holds()
+                && self.review.revision.is_some_and(|n| n > 0),
+            "invalid landing record"
+        );
+        Ok(())
+    }
+}
+
+pub struct Journal {
+    record: Record,
+    revision: Revision,
+}
+
+impl Journal {
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    pub async fn reload(h: &dyn Hub, repo: &str) -> Result<Option<Self>> {
+        let Some(doc) = h.doc_get(&key(repo)?).await? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_value(doc.value)?;
+        record.validate(repo)?;
+        Ok(Some(Self {
+            record,
+            revision: doc.revision,
+        }))
+    }
+
+    /// The final review decision, made with dispatch's inputs. A refusal
+    /// leaves no push authority. A restart can only reconcile a saved attempt.
+    pub async fn prepare(
+        h: &dyn Hub,
+        ask: LandAsk,
+        staged: Staged,
+        mark: String,
+        policy: Result<&PolicyDoc, &str>,
+        facts: &Checked,
+    ) -> Result<Self> {
+        let review = judge(policy, &facts.change, &facts.receipts);
+        ensure!(review.holds(), "{review}");
+        let record = Record {
+            ask,
+            staged,
+            mark,
+            review,
+            state: State::Dispatched,
+        };
+        let repo = &record.ask.repo;
+        record.validate(repo)?;
+        let name = key(repo)?;
+        let value = serde_json::to_value(&record)?;
+        let revision = match Self::reload(h, repo).await? {
+            None => h.doc_create(&name, value).await?,
+            Some(old) => {
+                ensure!(
+                    matches!(old.record.state, State::Finished | State::Missed),
+                    "outstanding landing"
+                );
+                ensure!(old.record.mark != record.mark, "spent mark");
+                ensure!(
+                    old.record.state != State::Finished
+                        || old.record.staged.merge != record.staged.merge,
+                    "already landed"
+                );
+                h.doc_update(&name, value, old.revision).await?
+            }
+        };
+        Ok(Self { record, revision })
+    }
+
+    async fn save(&mut self, h: &dyn Hub, state: State) -> Result<()> {
+        let next = Record {
+            state,
+            ..self.record.clone()
+        };
+        self.revision = h
+            .doc_update(
+                &key(&next.ask.repo)?,
+                serde_json::to_value(&next)?,
+                self.revision,
+            )
+            .await?;
+        self.record = next;
+        Ok(())
+    }
+
+    /// Preserve the obligation to publish across a restart. The event's
+    /// deterministic id makes repeating publication safe before finish.
+    pub async fn recover(&mut self, h: &dyn Hub, remote: &Remotes) -> Result<Option<&Record>> {
+        if self.record.state == State::Dispatched {
+            let (_, landed) = remote.resume(&self.record.staged).await?;
+            self.save(h, if landed { State::Landed } else { State::Missed })
+                .await?;
+        }
+        Ok((self.record.state == State::Landed).then_some(&self.record))
+    }
+
+    pub async fn finish(&mut self, h: &dyn Hub) -> Result<()> {
+        ensure!(
+            self.record.state == State::Landed,
+            "no landed record to finish"
+        );
+        self.save(h, State::Finished).await
+    }
+}
