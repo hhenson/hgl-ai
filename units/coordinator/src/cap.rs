@@ -98,13 +98,11 @@ impl Snapshot {
             if let Some(host) = turn["owed"]["host"].as_str()
                 && turn["owed"].get("done").is_none()
             {
-                // --over leaves the published turn intact. A later turn on
-                // the same host can owe a round end of its own.
+                // Voiding an unproven handover does not undo its --over.
+                // A later turn on the same host can owe a round end of its own.
                 if let Some(number) = turn["body"]["binding"].as_u64()
                     && bindings.iter().any(|entry| {
-                        !entry.void
-                            && entry.binding.number > number
-                            && entry.left_work.as_deref() == Some(host)
+                        entry.binding.number > number && entry.left_work.as_deref() == Some(host)
                     })
                 {
                     continue;
