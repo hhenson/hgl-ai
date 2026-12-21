@@ -3162,6 +3162,81 @@ fn forge_pr_at(name: &str, head: &str) -> Value {
     v
 }
 
+#[tokio::test]
+async fn ready_comparison_after_webhook_links_the_pr_and_earlier_review() {
+    for (webhook, comparison) in [
+        ("opened", "opened-with-files"),
+        ("synchronized", "synchronized-with-files"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let a = "a".repeat(40);
+        apply(&p, &c, forge_pr_at(webhook, &a), 1).await;
+        apply(
+            &p,
+            &c,
+            example("evt.forge.review.v1", "changes-with-text"),
+            2,
+        )
+        .await;
+        let mut bound = forge_pr_at(comparison, &a);
+        bound["env"]["about"]["issue"] = json!(17);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, bound.clone(), 3).await;
+            let pr = get(&c, "pr.demo.18").await;
+            assert_eq!(pr["task"]["issue"], 17);
+            assert_eq!(pr["files"], bound["body"]["files"]);
+            assert_eq!(pr["whole"], bound["body"]["whole"]);
+            assert_eq!(get(&c, "task.demo.17").await["pr"]["head"], a);
+            assert_eq!(get(&c, "thread.demo.17").await["folded"]["place"], 2);
+        }
+        let mut replacement = forge_pr_at(comparison, &a);
+        replacement["body"]["files"] = json!([]);
+        replacement["body"]["whole"] = json!(false);
+        apply(&Projector::default(), &c, replacement, 4).await;
+        let pr = get(&c, "pr.demo.18").await;
+        assert_eq!(pr["task"]["issue"], 17);
+        assert_eq!(pr["files"], json!([]));
+        assert_eq!(pr["whole"], false);
+    }
+}
+
+#[tokio::test]
+async fn ready_comparison_moves_the_bound_pr_to_a_new_head() {
+    for action in ["opened-with-files", "synchronized-with-files"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let mut first = forge_pr_at("opened-with-files", &a);
+        first["env"]["about"]["issue"] = json!(17);
+        apply(&p, &c, first.clone(), 1).await;
+        apply(&p, &c, forge_pr_at("read", &a), 2).await;
+        let mut next = forge_pr_at(action, &b);
+        next["env"]["about"]["issue"] = json!(17);
+        next["body"]["files"] = json!(["src/new.rs"]);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, next.clone(), 3).await;
+            let pr = get(&c, "pr.demo.18").await;
+            assert_eq!(pr["head"], b);
+            assert_eq!(pr["task"]["issue"], 17);
+            assert_eq!(pr["files"], next["body"]["files"]);
+            assert_eq!(pr["whole"], next["body"]["whole"]);
+            assert!(pr.get("checks").is_none());
+            assert_eq!(get(&c, "task.demo.17").await["pr"]["head"], b);
+        }
+        let pr = get(&c, "pr.demo.18").await;
+        apply(&Projector::default(), &c, first, 4).await;
+        assert_eq!(get(&c, "pr.demo.18").await, pr);
+
+        let mut push = forge_pr_at("synchronized", &"c".repeat(40));
+        push["body"]["push"] = json!(78);
+        apply(&p, &c, push, 5).await;
+        let pr = get(&c, "pr.demo.18").await;
+        assert_eq!(pr["task"]["issue"], 17);
+        assert!(pr.get("files").is_none() && pr.get("whole").is_none());
+    }
+}
+
 fn close_at(head: &str) -> Value {
     let mut v = forge_pr_at("opened", head);
     v["body"] = json!({"kind":"pull-request-closed","closed_at":"2026-12-19T10:00:00Z"});
