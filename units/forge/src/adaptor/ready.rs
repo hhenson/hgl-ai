@@ -257,6 +257,15 @@ enum Attempt {
     Unskip,
 }
 
+impl Attempt {
+    fn request(self, id: &str) -> String {
+        match self {
+            Self::Delivery => format!("ready:{id}"),
+            Self::Unskip => record::unskip_request(id),
+        }
+    }
+}
+
 // The kit treats an error returned by an unskip as a final refusal.
 // Keep the lease while identifying the delivery and any committed batch.
 // The kit cancels the handler if its fenced hub loses that lease.
@@ -288,14 +297,19 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
     let Some(pr) = intent.pr else {
         return Ok(false);
     };
-    ingress
-        .finish_request(
-            hub,
-            &record::key(repo, pr),
-            &record::unskip_request(&msg.env.id),
-        )
-        .await
-        .map_err(publication_error)
+    // The ordinary delivery can commit before the deferral write fails.
+    // Either attempt may already have a receipt, including after startup.
+    let pending = record::key(repo, pr);
+    for attempt in [Attempt::Unskip, Attempt::Delivery] {
+        if ingress
+            .finish_request(hub, &pending, &attempt.request(&msg.env.id))
+            .await
+            .map_err(publication_error)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn apply(
@@ -366,30 +380,17 @@ async fn apply(
     if !work.has_branch && intent.pr.is_none() {
         return Err(refuse());
     }
-    let request = match attempt {
-        Attempt::Delivery => format!("ready:{}", work.id),
-        Attempt::Unskip => record::unskip_request(&work.id),
-    };
-    if let Some(pr) = intent.pr {
+    let request = attempt.request(&work.id);
+    if attempt == Attempt::Delivery
+        && let Some(pr) = intent.pr
+    {
         let pending = record::key(name, pr);
-        if attempt == Attempt::Unskip {
-            // A worker may already have committed the original delivery.
-            // Resume that batch without reading a newer forge snapshot.
-            if ingress
-                .finish_request(hub, &pending, &format!("ready:{}", work.id))
-                .await
-                .map_err(publication_error)?
-            {
-                return Ok(());
-            }
-        } else {
-            let _guard = ingress.lock(&pending).await;
-            if record::completed(hub, &pending, &request)
-                .await
-                .map_err(|_| retry())?
-            {
-                return Ok(());
-            }
+        let _guard = ingress.lock(&pending).await;
+        if record::completed(hub, &pending, &request)
+            .await
+            .map_err(|_| retry())?
+        {
+            return Ok(());
         }
     }
 

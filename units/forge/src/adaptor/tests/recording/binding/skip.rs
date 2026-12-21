@@ -259,6 +259,88 @@ async fn skip_before_deferral_cannot_authorize_work_under_a_wider_assignment() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn unskip_finishes_a_committed_delivery_without_a_deferred_copy() {
+    recover_delivery(false, "unchanged").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unskip_recognizes_a_delivery_drained_at_startup_without_a_deferred_copy() {
+    for change in ["unchanged", "widened", "retired"] {
+        recover_delivery(true, change).await;
+    }
+}
+
+async fn recover_delivery(drain: bool, change: &str) {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    let hub = &ingress.hub;
+    let mut running = serve(&ingress).await;
+    let source = "doc.forge.deferred.blocked";
+    let pending = record::key("demo", 40);
+    // The ordinary delivery commits its snapshot before either failure.
+    bus.cut("evt.forge.pr", 0);
+    bus.cut(source, 0);
+    send(&bus, "blocked").await;
+    let status = running
+        .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+        .await;
+    assert_eq!(status.stuck.unwrap().0, "blocked");
+    assert_eq!(
+        hub.doc_get(&pending).await.unwrap().unwrap().value["request"],
+        "ready:blocked"
+    );
+    assert!(hub.doc_get(source).await.unwrap().is_none());
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+
+    if drain {
+        running.stop().await.unwrap();
+        let mut restarted = start(&bus, &state);
+        reconfigure(&mut restarted, change);
+        assert!(restarted.reconcile().await.unwrap().is_empty());
+        assert!(
+            hub.doc_get(&pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .is_null()
+        );
+        running = serve(&restarted).await;
+    }
+    // Only the saved publication or its receipt can finish the override.
+    state.lock().unwrap().unavailable = true;
+    let reply = ask(&bus, "unskip").await;
+    running.stop().await.unwrap();
+    assert_eq!(reply["state"], "done", "{change}: {reply}");
+    assert_eq!(
+        hub.doc_get("doc.forge.aside.blocked")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["unskip"]["given"],
+        true
+    );
+    assert!(
+        hub.doc_get(&pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .is_null()
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+    assert_eq!(
+        bus.stored()
+            .into_iter()
+            .filter(|m| m.subject == "evt.forge.pr" && m.decode().unwrap().body["whole"] == true)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn uncommitted_unskip_cannot_inherit_a_replacement_assignment() {
     let (bus, _) = MemoryHub::scripted();
     let state = unavailable(&bus);
