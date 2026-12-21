@@ -87,3 +87,100 @@ fn a_push_replaces_the_ask_and_a_foreign_request_changes_nothing() {
     assert!(q.apply(&m).is_err());
     assert_eq!(q, before);
 }
+
+use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+use hgl_ai_lander::{builds::Want, evidence::Target};
+
+#[tokio::test]
+async fn both_build_versions_require_current_originals_for_the_build_and_run() {
+    let mut built = Message::decode(
+        include_bytes!("../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"),
+        Place::new("EVT", 3),
+    )
+    .unwrap();
+    let run: Value = serde_json::from_str(include_str!(
+        "../../../contracts/tester/doc.tester.run.v2.examples/ok/gate.json"
+    ))
+    .unwrap();
+    let mut verdict = built.clone();
+    verdict.place.seq = 4;
+    verdict.env.id = "verdict".into();
+    verdict.env.kind = "evt.tester.verdict".into();
+    verdict.env.sender = "tester".into();
+    verdict.env.v = 1;
+    verdict.body = run.clone();
+    verdict.body.as_object_mut().unwrap().remove("asked");
+    verdict.body["word"] = json!("pass");
+    let want = Want {
+        target: Target {
+            repo: "demo",
+            pr: 11,
+            issue: 7,
+            head: run["head"].as_str().unwrap(),
+            main: run["base_sha"].as_str().unwrap(),
+        },
+        unit: "demo",
+        tree: "",
+        platform: "linux-x86_64",
+        build_recipe: 41,
+        test_recipe: 7,
+        packed: &Default::default(),
+    };
+    let mut maker = built.body.clone();
+    maker["id"] = json!("20261220-070100-abcdef");
+    let mut original = run.clone();
+    original["id"] = json!("20261220-070200-abcdef");
+    original["build"] = maker["id"].clone();
+    original["asked"]["event"]["build"] = maker["id"].clone();
+    built.body["reused"] = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
+    verdict.body["reused"] = json!({"from":original["id"],"host":original["host"],"how":"pass"});
+    let mut restated = run.clone();
+    restated["reused"] = verdict.body["reused"].clone();
+    for replaced in [0, 1] {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("lander");
+        let mut records = vec![];
+        for (who, kind, value) in [
+            ("builder", "build", &maker),
+            ("tester", "run", &original),
+            ("builder", "build", &built.body),
+            ("tester", "run", &restated),
+        ] {
+            let name = format!("doc.{who}.{kind}.{}", value["id"].as_str().unwrap());
+            let writer = hub.connect(who);
+            let rev = writer.doc_create(&name, value.clone()).await.unwrap();
+            records.push((writer, name, rev, value.clone()));
+        }
+        for version in [1, 2] {
+            built.env.v = version;
+            assert_eq!(
+                want.verdict_state(&h, &built, &verdict)
+                    .await
+                    .unwrap()
+                    .records
+                    .len(),
+                4
+            );
+        }
+        for field in [
+            "head",
+            "base_sha",
+            "build",
+            "purpose",
+            "arch",
+            "unit",
+            "recipe_rev",
+        ] {
+            let mut wrong = verdict.clone();
+            wrong.body[field] = json!("other");
+            assert!(
+                want.verdict_state(&h, &built, &wrong).await.is_err(),
+                "{field}"
+            );
+        }
+        let (writer, key, rev, mut value) = records.swap_remove(replaced);
+        value["replaced"] = json!({"by":"20261220-080000-bbbbbb","override":"fresh"});
+        writer.doc_update(&key, value, rev).await.unwrap();
+        assert!(want.verdict_state(&h, &built, &verdict).await.is_err());
+    }
+}

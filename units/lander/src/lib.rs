@@ -1,4 +1,5 @@
 //! Landing decisions and recovery.
+pub mod builds;
 pub mod evidence;
 pub mod git;
 pub mod journal;

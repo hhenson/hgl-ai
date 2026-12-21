@@ -19,3 +19,6 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply
   record validation, revision checks and the outstanding push obligation.
   The stored attempt includes the success under the rules that allowed it.
+- `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
+  Pair each statement with its original using the work and artifact checks
+  from `units/deploy/src/proof.rs`. Read both build event versions.

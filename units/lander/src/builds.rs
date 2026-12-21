@@ -1,0 +1,299 @@
+//! The exact gate pass and the work behind both statements.
+use crate::evidence::Target;
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Hub, Message, Revision, hub};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+const BUILD: &str = "doc.builder.build";
+const RUN: &str = "doc.tester.run";
+
+pub struct Want<'a> {
+    pub target: Target<'a>,
+    pub unit: &'a str,
+    pub platform: &'a str,
+    pub tree: &'a str,
+    pub build_recipe: u64,
+    pub test_recipe: u64,
+    /// Candidate release inputs on this platform, by unit and version.
+    pub packed: &'a BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DispatchPass {
+    pub build: u64,
+    pub verdict: u64,
+    pub records: BTreeMap<String, Revision>,
+}
+
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+pub fn platform(b: &Value) -> String {
+    let arch = match string(&b["arch"]) {
+        "aarch64" => "arm64",
+        a => a,
+    };
+    format!("{}-{arch}", string(&b["platform"]))
+}
+fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
+    ensure!(
+        run["kind"] == "release"
+            && run["build"] == build["id"]
+            && run["head"].is_string()
+            && (run["purpose"] == "ready" || run["base_sha"].is_string())
+            && ["purpose", "unit", "head", "base_sha"]
+                .iter()
+                .all(|k| run[*k] == build[*k])
+            && (run["builder"].is_null() || run["builder"] == build["host"])
+            && (run["tree"].is_null() || build["tree"].is_null() || run["tree"] == build["tree"])
+            && platform(run) == platform(build),
+        "wrong release tests {}",
+        string(&run["id"])
+    );
+    Ok(())
+}
+
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 22
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 15 => *c == b'-',
+            0..=14 => c.is_ascii_digit(),
+            _ => c.is_ascii_hexdigit() && !c.is_ascii_uppercase(),
+        })
+}
+
+fn complete(d: &Value) -> bool {
+    d["v"] == 1
+        && d["status"] == "pass"
+        && d["dirty"] != true
+        && d["worktree"] != true
+        && d["without"].is_null()
+        && d["replaced"].is_null()
+        && d["recipe_rev"].as_u64().is_some_and(|n| n > 0)
+        && d["steps"].as_array().is_some_and(|rows| {
+            d["total_steps"]
+                .as_u64()
+                .is_none_or(|n| n == rows.len() as u64)
+                && rows.iter().all(|r| {
+                    r["changed_paths"].is_null()
+                        && matches!(string(&r["status"]), "pass" | "skipped")
+                })
+        })
+}
+
+struct Work {
+    record: Value,
+    original: Value,
+}
+
+impl DispatchPass {
+    async fn read(&mut self, h: &dyn Hub, kind: &str, id: &str) -> Result<Value> {
+        ensure!(valid_id(id), "invalid work id");
+        let key = format!("{kind}.{id}");
+        let d = h.doc_get(&key).await?.context("missing work record")?;
+        ensure!(
+            self.records
+                .insert(key, d.revision)
+                .is_none_or(|r| r == d.revision),
+            "work changed during gate"
+        );
+        ensure!(
+            d.value["id"] == id && complete(&d.value),
+            "incomplete or replaced {kind} {id}"
+        );
+        if kind == RUN {
+            let ask = &d.value["asked"]["event"];
+            ensure!(
+                d.value["kind"] == "release"
+                    && d.value["full"] == true
+                    && ask["worktree_trigger"] == "full"
+                    && ["build", "unit", "purpose"]
+                        .iter()
+                        .all(|k| ask[k] == d.value[k]),
+                "wrong release tests"
+            );
+        }
+        Ok(d.value)
+    }
+
+    /// The producing record may be for another head. The statement must be
+    /// for this exact gate, and it must name the producer directly.
+    async fn work(&mut self, h: &dyn Hub, kind: &str, id: &str) -> Result<Work> {
+        let record = self.read(h, kind, id).await?;
+        let original = if record["reused"].is_null() {
+            record.clone()
+        } else {
+            let from = string(&record["reused"]["from"]);
+            let maker = self.read(h, kind, from).await?;
+            ensure!(
+                maker["reused"].is_null()
+                    && [
+                        "repo",
+                        "unit",
+                        "recipe_rev",
+                        "full",
+                        "kind",
+                        "packed",
+                        "tree"
+                    ]
+                    .iter()
+                    .all(|k| maker[k] == record[k])
+                    && platform(&maker) == platform(&record)
+                    && (kind != BUILD
+                        || maker["tree"].is_string()
+                        || (maker["head"] == record["head"]
+                            && maker["base_sha"] == record["base_sha"])),
+                "different work under restatement"
+            );
+            maker
+        };
+        Ok(Work { record, original })
+    }
+
+    async fn packed_inputs(&mut self, h: &dyn Hub, w: &Want<'_>, build: &Value) -> Result<()> {
+        if w.unit != "release" {
+            ensure!(
+                build["packed"].is_null() && w.packed.is_empty(),
+                "unexpected packed inputs"
+            );
+            return Ok(());
+        }
+        let mut expected = w.packed.clone();
+        let mut ids = BTreeSet::from([string(&build["id"])]);
+        for row in build["packed"]
+            .as_array()
+            .context("missing packed inputs")?
+        {
+            let unit = string(&row["unit"]);
+            let id = string(&row["build"]);
+            let version = expected
+                .remove(unit)
+                .context("unknown or duplicate packed unit")?;
+            ensure!(
+                ids.insert(id)
+                    && row["version"] == version
+                    && platform(row) == w.platform
+                    && row["without"].is_null(),
+                "wrong packed input"
+            );
+            let input = self.work(h, BUILD, id).await?.record;
+            ensure!(
+                input["repo"] == w.target.repo
+                    && input["purpose"] == "artifact"
+                    && input["unit"] == unit
+                    && input["head"] == version
+                    && input["base_sha"] == version
+                    && input["version"] == version
+                    && platform(&input) == w.platform,
+                "wrong artifact"
+            );
+        }
+        ensure!(expected.is_empty(), "missing packed unit");
+        Ok(())
+    }
+}
+
+impl Want<'_> {
+    fn matches(&self, m: &Message) -> bool {
+        let b = &m.body;
+        let t = &self.target;
+        m.place.stream == hub::EVENTS
+            && m.place.seq > 0
+            && m.env.check().is_ok()
+            && m.env.about.as_ref().is_some_and(|a| {
+                a.repo.as_deref() == Some(t.repo)
+                    && a.pr == Some(t.pr)
+                    && a.head.as_deref() == Some(t.head)
+                    && a.issue.unwrap_or(t.pr) == t.issue
+            })
+            && b["unit"] == self.unit
+            && b["repo"] == t.repo
+            && b["purpose"] == "gate"
+            && b["head"] == t.head
+            && b["base_sha"] == t.main
+            && platform(b) == self.platform
+            && (b["tree"].is_null() || b["tree"] == self.tree)
+    }
+
+    /// Call at check and again at dispatch. Neither an event alone nor
+    /// the document of a later restatement establishes a pass.
+    pub async fn verdict_state(
+        &self,
+        h: &dyn Hub,
+        built: &Message,
+        tested: &Message,
+    ) -> Result<DispatchPass> {
+        let (b, v) = (&built.body, &tested.body);
+        ensure!(
+            built.env.sender == "builder"
+                && built.env.kind == "evt.builder.built"
+                && matches!(built.env.v, 1 | 2)
+                && self.matches(built)
+                && complete(b)
+                && b["recipe_rev"] == self.build_recipe
+                && b["test"]["release"] == true,
+            "missing build"
+        );
+        ensure!(
+            tested.env.sender == "tester"
+                && tested.env.kind == "evt.tester.verdict"
+                && tested.env.v == 1
+                && tested.place.seq > built.place.seq
+                && self.matches(tested)
+                && complete(v)
+                && v["recipe_rev"] == self.test_recipe
+                && v["word"] == "pass"
+                && v["full"] == true,
+            "missing verdict"
+        );
+        check_tested_build(v, b)?;
+        let mut pass = DispatchPass {
+            build: built.place.seq,
+            verdict: tested.place.seq,
+            ..Default::default()
+        };
+        let build = pass.work(h, BUILD, string(&b["id"])).await?;
+        let run = pass.work(h, RUN, string(&v["id"])).await?;
+        for (event, doc) in [(b, &build.record), (v, &run.record)] {
+            ensure!(
+                [
+                    "repo",
+                    "unit",
+                    "purpose",
+                    "head",
+                    "base_sha",
+                    "platform",
+                    "arch",
+                    "tree",
+                    "host",
+                    "recipe_rev",
+                    "reused",
+                    "packed",
+                    "full",
+                    "kind",
+                    "build",
+                    "builder",
+                    "steps"
+                ]
+                .iter()
+                .all(|k| event[k] == doc[k]),
+                "event differs from record"
+            );
+        }
+        pass.packed_inputs(h, self, b).await?;
+        let tested_id = string(&run.original["build"]);
+        if tested_id == b["id"] {
+            check_tested_build(&run.original, &build.record)?;
+        } else {
+            let prior = pass.work(h, BUILD, tested_id).await?;
+            check_tested_build(&run.original, &prior.record)?;
+            ensure!(
+                prior.original["id"] == build.original["id"],
+                "different artifact tested"
+            );
+        }
+        Ok(pass)
+    }
+}
