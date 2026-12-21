@@ -916,6 +916,49 @@ fn reimport_clears_only_the_restored_name_and_id_from_forgotten_sessions() {
 }
 
 #[test]
+fn blocked_conversation_keeps_the_forgotten_record_until_retry() {
+    check_blocked_import(false);
+}
+
+#[test]
+fn blocked_tag_keeps_the_forgotten_record_until_retry() {
+    check_blocked_import(true);
+}
+
+fn check_blocked_import(block_tag: bool) {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    let dir = h.where_("agy-a", 1);
+    let conversation = dir.join(NATIVE).join("conversations/C1.pb");
+    let tag = dir.join(TAG);
+    let blocked = if block_tag { &tag } else { &conversation };
+    fs::create_dir(blocked).unwrap();
+    let file = h.root.join("bundle");
+    fs::write(&file, "C1\nrestored").unwrap();
+    let tags = json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":NEON});
+    let import = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":NEON,"level":"full","in":file});
+    let export = |session: &str| {
+        h.request("export",
+        json!({"account":"agy-a","binding":binding(1),"session":session,"out":h.root.join("out")}))
+    };
+    assert_eq!(h.request("import", import.clone()).code, 1);
+    for session in ["C1", "gemini-4-neon-[impl-demo#12]"] {
+        assert_eq!(export(session).result()["code"], "forgotten");
+    }
+    fs::remove_dir(blocked).unwrap();
+    assert!(!conversation.exists() && !tag.exists());
+    let retry = h.request("import", import);
+    assert_eq!(retry.code, 0, "{}", retry.stdout);
+    assert_eq!(export("C1").code, 0);
+    assert_eq!(fs::read(h.root.join("out")).unwrap(), b"C1\nrestored");
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "resume").code, 0);
+}
+
+#[test]
 fn failed_forgotten_record_cleanup_keeps_the_original_session() {
     use hgl_ai_seat_agy::agy::session::TAG;
     let h = Host::new();

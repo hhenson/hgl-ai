@@ -178,7 +178,7 @@ pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()
     Ok(())
 }
 
-fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
+fn open_session_file(file: &Path, max: u64) -> io::Result<io::Take<fs::File>> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -187,8 +187,12 @@ fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > max {
         return Err(io::Error::other("invalid session file"));
     }
+    Ok(file.take(max + 1))
+}
+
+fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes)?;
+    open_session_file(file, max)?.read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::other("session too large"));
     }
@@ -370,23 +374,66 @@ pub fn import(
     let saving = |e: io::Error| Refusal::io("saving conversation", e);
     let file = conversation(&dir, &tag.id).map_err(saving)?;
     let tag_file = dir.join(TAG);
-    // Stage both replacements first. The mark is itself replaced atomically.
-    // If its lookup, staging or publication fails, drop the temporary files
-    // without changing the binding's existing conversation or tag.
+    // Publish the forgotten record last. Each earlier replacement can be
+    // undone if a later installation fails, including the mark's rename.
     let staged_data = stage(&file, &data).map_err(saving)?;
     let staged_tag = stage(&tag_file, &encoded).map_err(saving)?;
-    clear_forgotten(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
-    staged_data.persist(file).map_err(|e| saving(e.error))?;
-    staged_tag.persist(tag_file).map_err(|e| saving(e.error))?;
+    let mark = stage_forgotten(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    install_then(&file, staged_data, MAX_BUNDLE, || {
+        install_then(&tag_file, staged_tag, MAX_TAG, || {
+            if let Some((path, staged)) = mark {
+                staged.persist(path)?;
+            }
+            Ok(())
+        })
+    })
+    .map_err(saving)?;
     Ok(tag)
 }
 
+// Keep the old file available until the replacement is ready. Stream the
+// rollback copy so a large conversation doesn't need another in-memory copy.
+fn install_then(
+    path: &Path,
+    staged: tempfile::NamedTempFile,
+    max: u64,
+    finish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let previous = match open_session_file(path, max) {
+        Ok(mut file) => {
+            let mut copy = stage(path, &[])?;
+            if io::copy(&mut file, &mut copy)? > max {
+                return Err(io::Error::other("session too large"));
+            }
+            Some(copy)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    staged.persist(path)?;
+    if let Err(error) = finish() {
+        let restored = match previous {
+            Some(copy) => copy.persist(path).map(|_| ()).map_err(|e| e.error),
+            None => fs::remove_file(path),
+        };
+        restored.map_err(|e| {
+            io::Error::other(format!("{error}. Restoring prior session failed: {e}"))
+        })?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 // Reimport restores this id and name, leaving other entries intact.
-fn clear_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
+fn stage_forgotten(
+    login: &Path,
+    b: &Binding,
+    tag: &Tag,
+) -> io::Result<Option<(PathBuf, tempfile::NamedTempFile)>> {
     let mark = binding_path(login, login::forgotten_mark(login, b))?;
     let text = match fs::read_to_string(&mark) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let kept: String = text
@@ -394,10 +441,11 @@ fn clear_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
         .filter(|l| *l != tag.name && *l != tag.id)
         .map(|l| format!("{l}\n"))
         .collect();
-    if kept != text {
-        write(&mark, kept.as_bytes())?;
+    if kept == text {
+        return Ok(None);
     }
-    Ok(())
+    let staged = stage(&mark, kept.as_bytes())?;
+    Ok(Some((mark, staged)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -436,6 +484,28 @@ pub fn forget(login: &Path, b: &Binding) -> std::io::Result<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn failure_after_both_replacements_restores_the_prior_files() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("C1.pb");
+        let tag = root.path().join(TAG);
+        fs::write(&data, "original").unwrap();
+        fs::write(&tag, "old tag").unwrap();
+        let new_data = stage(&data, b"replacement").unwrap();
+        let new_tag = stage(&tag, b"new tag").unwrap();
+        let result = install_then(&data, new_data, MAX_BUNDLE, || {
+            install_then(&tag, new_tag, MAX_TAG, || {
+                assert_eq!(fs::read(&data)?, b"replacement");
+                assert_eq!(fs::read(&tag)?, b"new tag");
+                Err(io::Error::other("mark installation failed"))
+            })
+        });
+        assert_eq!(result.unwrap_err().to_string(), "mark installation failed");
+        assert_eq!(fs::read(data).unwrap(), b"original");
+        assert_eq!(fs::read(tag).unwrap(), b"old tag");
+        assert_eq!(root.path().read_dir().unwrap().count(), 2);
+    }
 
     #[test]
     fn case_variants_have_separate_homes_and_forget_records() {
