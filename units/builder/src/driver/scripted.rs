@@ -2111,3 +2111,184 @@ fn host_oom_stops_even_an_iteration_but_a_step_cap_fails_the_head() {
         }
     }
 }
+
+/// One run of the base-marker fixture (hgl-ai#2913): each step's status
+/// and the `HGL_AI_BASE_SHA` values it saw.
+fn run_markers(
+    build: &Build,
+    base_sha: Option<String>,
+    builder_job: bool,
+) -> (Summary, Vec<(String, Vec<String>)>) {
+    let seen = std::sync::Mutex::new(Vec::new());
+    // An unmarked step keeps whatever the caller gave it, as in v2.
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        let marked = step.env.iter().any(|(k, _)| k == "HGL_AI_REQUIRES_BASE");
+        let bases = step
+            .env
+            .iter()
+            .filter(|(key, _)| marked && key.eq_ignore_ascii_case("HGL_AI_BASE_SHA"))
+            .map(|(_, value)| value.clone())
+            .collect();
+        seen.lock().unwrap().push((step.name.clone(), bases));
+        pass()
+    });
+    let path = build.tmp.path().display().to_string();
+    let ws = Workspace {
+        src: path.clone(),
+        build: path.clone(),
+        tmp: path.clone(),
+        job: builder_job.then(|| path.clone()),
+        clone: None,
+        base_sha: base_sha.clone(),
+        slot: false,
+    };
+    let meta = Meta {
+        builder_job,
+        // The scripted checkout's commit, for a local job's checks.
+        head: Some("a".repeat(40)),
+        base_sha,
+        ..Default::default()
+    };
+    let done = super::drive(
+        &exec,
+        &ws,
+        &build.recipe,
+        &meta,
+        &build.opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort();
+    (done.summary, seen)
+}
+
+fn marker_build() -> Build {
+    let mut build = Build::from_recipe(
+        Recipe::parse(include_str!("../../tests/fixtures/base-markers.toml")).unwrap(),
+    );
+    // Neither the recipe nor the caller can supply the comparison base.
+    for step in &mut build.recipe.steps {
+        if step.requires_base() {
+            step.env.insert("HGL_AI_BASE_SHA".into(), "forged".into());
+        }
+    }
+    build
+        .opts
+        .env
+        .push(("hgl_ai_base_sha".into(), "stale".into()));
+    build.opts.trigger = Trigger::PullRequest {
+        base: None,
+        full: false,
+    };
+    build
+}
+
+fn seen(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Vec<String>)> {
+    pairs
+        .iter()
+        .map(|(name, base)| {
+            (
+                name.to_string(),
+                base.iter().map(|b| b.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_unbased_iteration_skips_a_strict_comparison_and_runs_a_fallback() {
+    use StepStatus::{Pass, Skipped};
+    let build = marker_build();
+    let (s, ran) = run_markers(&build, None, false);
+    assert_eq!(
+        statuses(&s),
+        [Skipped, Pass, Pass],
+        "{:?} {:?}",
+        s.status,
+        s.reason
+    );
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(
+        s.steps[0].reason.as_deref(),
+        Some("iteration build has no comparison base")
+    );
+    assert_eq!(ran, seen(&[("fallback", Some("none")), ("ordinary", None)]));
+}
+
+#[test]
+fn a_prepared_base_reaches_both_markers_on_every_kind_of_build() {
+    let prepared = "a".repeat(40);
+    let mut build = marker_build();
+    let want = seen(&[
+        ("compare", Some(&prepared)),
+        ("fallback", Some(&prepared)),
+        ("ordinary", None),
+    ]);
+    for (gate, gate_rerun) in [(false, false), (true, false), (false, true)] {
+        build.opts.gate = gate;
+        build.opts.gate_rerun = gate_rerun;
+        let (s, ran) = run_markers(&build, Some(prepared.clone()), false);
+        assert_eq!(statuses(&s), [StepStatus::Pass; 3], "{gate} {gate_rerun}");
+        assert!(s.steps.iter().all(|st| st.reason.is_none()));
+        assert_eq!(ran, want, "{gate} {gate_rerun}");
+    }
+}
+
+#[test]
+fn explicit_checks_and_verdicts_run_a_strict_comparison_without_a_base() {
+    let mut build = marker_build();
+    let every = seen(&[
+        ("compare", Some("none")),
+        ("fallback", Some("none")),
+        ("ordinary", None),
+    ]);
+    build.opts.gate = true;
+    let (s, ran) = run_markers(&build, None, false);
+    assert_eq!(statuses(&s), [StepStatus::Pass; 3]);
+    assert_eq!(ran, every);
+    build.opts.gate = false;
+    build.opts.gate_rerun = true;
+    assert_eq!(run_markers(&build, None, false).1, every);
+    build.opts.gate_rerun = false;
+    build.opts.only = Some(vec!["compare".into(), "fallback".into()]);
+    let (s, ran) = run_markers(&build, None, false);
+    assert_eq!(statuses(&s), [StepStatus::Pass; 2]);
+    assert_eq!(ran, every[..2]);
+    // A full request is no implicit iteration either.
+    build.opts.only = None;
+    build.opts.trigger = Trigger::PullRequest {
+        base: None,
+        full: true,
+    };
+    assert_eq!(run_markers(&build, None, false).1, every);
+}
+
+#[test]
+fn only_a_local_pr_build_takes_its_comparison_base_from_the_trigger() {
+    let local = "b".repeat(40);
+    let mut build = marker_build();
+    let pr = |base: Option<&str>| Trigger::PullRequest {
+        base: base.map(String::from),
+        full: true,
+    };
+    for (trigger, builder_job, expected) in [
+        (pr(Some(&local)), false, local.as_str()),
+        (pr(Some(&local)), true, "none"),
+        (pr(Some("main")), false, "none"),
+        (Trigger::Manual, false, "none"),
+    ] {
+        build.opts.trigger = trigger;
+        // A builder's gate skips the scripted checkout proof; its base is the
+        // prepared one, never the trigger's.
+        build.opts.gate = builder_job;
+        let (s, ran) = run_markers(&build, None, builder_job);
+        assert_eq!(statuses(&s), [StepStatus::Pass; 3], "{expected}");
+        let want = seen(&[
+            ("compare", Some(expected)),
+            ("fallback", Some(expected)),
+            ("ordinary", None),
+        ]);
+        assert_eq!(ran, want, "{builder_job}");
+    }
+}

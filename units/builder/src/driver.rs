@@ -100,6 +100,22 @@ pub struct Options {
 }
 
 impl Options {
+    /// An implicit iteration without a comparison base: no verdict, no gate
+    /// rerun, no explicit steps and no prepared or local base.
+    pub(crate) fn unbased_iteration(&self, ws: &Workspace) -> bool {
+        !self.gate
+            && !self.gate_rerun
+            && self.only.is_none()
+            && ws.base_sha.is_none()
+            && matches!(
+                self.trigger,
+                Trigger::PullRequest {
+                    base: None,
+                    full: false
+                }
+            )
+    }
+
     fn tracks_profiles(&self) -> bool {
         self.admission.as_ref().is_some_and(|a| a.profiling())
     }
@@ -776,6 +792,16 @@ fn drive_at_width<const WIDTH: usize>(
                 omitted: true,
                 ..Default::default()
             };
+        }
+    }
+    // Only an unbased iteration can skip a guard without a fallback.
+    // Explicit checks and verdicts always run the guard.
+    if opts.unbased_iteration(ws) {
+        for (step, plan) in &mut planned {
+            if step.skip_without_base() && !plan.is_skipped() {
+                plan.selection = None;
+                plan.trigger_skip = Some(crate::build::TriggerSkip::TriggerMismatch);
+            }
         }
     }
     // A gate step always runs its whole suite (hgl-ai#1698).

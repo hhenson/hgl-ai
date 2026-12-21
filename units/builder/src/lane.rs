@@ -1,5 +1,6 @@
 //! The execution half of v2 service::Lane and execute_job. The caller owns
 //! publication. A tree is taken through its command, never a second clone.
+mod compare;
 mod placement;
 mod site;
 use crate::{
@@ -720,9 +721,22 @@ impl Lane {
         // Checks read the whole candidate tree, including other units,
         // the root lock and every contract owner. Tree IDs also cover
         // merges of independent changes to the kit.
-        let inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
+        let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+        let asked: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
+        let trigger = request::trigger(b);
+        // A marked step's result follows its exact comparison base, never
+        // the tree alone. The driver decides the skip from the same options.
+        let planning = Options {
+            gate: purpose == "gate",
+            only: asked.clone(),
+            trigger: trigger.clone(),
+            ..Default::default()
+        };
+        if let Some(c) = compare::comparison(&recipe, &ws, &planning) {
+            inputs["compare"] = c;
+        }
         let lane = LaneFacts {
             label: self.cfg.host.clone(),
             platform: platform.to_string(),
@@ -735,6 +749,7 @@ impl Lane {
         };
         let work_key = Identity::of(b, &inputs, &recipe, &lane, without, &packed).key();
         let ready_key = if purpose == "ready"
+            && compare::ready_reusable(&recipe, &ws)
             && self
                 .exec
                 .git(&ws.src, &["merge-base", "--is-ancestor", main, "HEAD"])
@@ -785,9 +800,9 @@ impl Lane {
             let checks = self.exec.step_dialect().quote(self.checks()?);
             add_checks(&mut recipe, purpose, main, &checks)?;
         }
-        let only: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
-        if let Some(mut only) = only {
-            if request::trigger(b) != crate::build::Trigger::Manual {
+        let mut only = asked;
+        if let Some(only) = &mut only {
+            if trigger != crate::build::Trigger::Manual {
                 only.extend(
                     recipe
                         .steps
@@ -796,7 +811,7 @@ impl Lane {
                         .map(|s| s.name.clone()),
                 );
             }
-            recipe.plan(platform, Some(&only)).map_err(InvalidSteps)?;
+            recipe.plan(platform, Some(only)).map_err(InvalidSteps)?;
             recipe.steps.retain(|s| only.contains(&s.name));
         }
         let identity = Identity::of(b, &inputs, &recipe, &lane, without, &packed);
@@ -808,11 +823,13 @@ impl Lane {
             left_out,
             without: without.map(str::to_owned),
             gate: purpose == "gate",
+            // Explicit steps are no implicit iteration: a guard among them runs.
+            only,
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
                 active: matches!(purpose, "artifact" | "release"),
             }),
-            trigger: request::trigger(b),
+            trigger,
             env,
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
