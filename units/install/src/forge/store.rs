@@ -39,11 +39,15 @@ impl Inventory {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let name = relative.join(entry.file_name());
-            if name == Path::new("nats.pid") {
-                continue;
-            }
             let path = entry.path();
             let metadata = entry.metadata()?;
+            if name == Path::new("nats.pid") {
+                anyhow::ensure!(
+                    metadata.is_file() && metadata.nlink() == 1,
+                    "invalid store PID entry"
+                );
+                continue;
+            }
             if metadata.is_dir() {
                 self.walk(root, &name)?;
             } else if metadata.is_file() && metadata.nlink() == 1 {

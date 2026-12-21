@@ -204,9 +204,28 @@ async fn cli() -> ExitCode {
 }
 
 async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
-    if args == ["doctor"] {
-        let host = client::Host::open()?;
-        let (checks, unreachable) = doctor::run(&host).await?;
+    if args.first() == Some(&"doctor") {
+        let (checks, unreachable) = match args {
+            ["doctor"] => doctor::run(&client::Host::open()?).await?,
+            ["doctor", "backup", src, pin, rest @ ..] => {
+                use hgl_ai_kit::{Clock, UtcClock};
+                let limit = match rest {
+                    [] => forge::backup::MAX_AGE_SECS,
+                    ["--max-age-secs", limit] => limit.parse()?,
+                    _ => anyhow::bail!("see help doctor"),
+                };
+                (
+                    vec![forge::backup::doctor_check(
+                        src.as_ref(),
+                        pin,
+                        UtcClock.now().timestamp(),
+                        limit,
+                    )],
+                    false,
+                )
+            }
+            _ => anyhow::bail!("see help doctor"),
+        };
         if json {
             println!("{}", serde_json::to_string(&checks)?);
         } else {
@@ -235,9 +254,11 @@ async fn dispatch(args: &[&str], json: bool) -> Result<ExitCode> {
 async fn install(args: &[&str]) -> Result<()> {
     let mode = match args {
         ["install", "check-rights"] => return forge::check(input()?),
-        ["install", "backup", src, dst] => return forge::backup(src.as_ref(), dst.as_ref(), None),
+        ["install", "backup", src, dst] => {
+            return forge::backup::transfer(src.as_ref(), dst.as_ref(), None);
+        }
         ["install", "restore", src, dst, sha] => {
-            return forge::backup(src.as_ref(), dst.as_ref(), Some(sha));
+            return forge::backup::transfer(src.as_ref(), dst.as_ref(), Some(sha));
         }
         ["install"] | ["install", "prepare"] => Mode::Prepare,
         ["install", "apply"] => Mode::Apply,
@@ -277,7 +298,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }
