@@ -1,0 +1,633 @@
+//! v2 gh/table.rs Row, task_prs and gh/pipeline.rs View and judge.
+//! A lander status supplies the gate's own lines. Never run a gate here.
+use super::*;
+use crate::redact::single_line;
+
+#[derive(Default)]
+pub struct Table {
+    rows: BTreeMap<(String, u64), Row>,
+    // Publish gate_replaced even before a live head is known. These
+    // documents cannot participate in PR selection or task attribution.
+    replacement_only: BTreeMap<(String, u64), Row>,
+    links: BTreeMap<(String, u64), Task>,
+    history: BTreeMap<((String, u64), String), Task>,
+    pending_ready: BTreeMap<(String, u64), BTreeMap<String, Task>>,
+    first_link: BTreeMap<(String, u64), Task>,
+    first_head_link: BTreeMap<((String, u64), String), Task>,
+    review_tasks: BTreeMap<((String, u64), u64), Task>,
+    comment_tasks: BTreeMap<((String, u64), u64), Task>,
+    heads: Heads,
+    lifecycle: BTreeMap<(String, u64), Lifecycle>,
+    orphans: BTreeSet<(String, u64)>,
+    unresolved_heads: BTreeSet<((String, u64), String)>,
+}
+// A PR can open and close before there is a live head to publish.
+enum Lifecycle {
+    Open(u64),
+    Closed,
+}
+#[derive(Default)]
+struct Row {
+    doc: Value,
+    authoritative: bool,
+    merged: bool,
+    items: Vec<Value>,
+    active: Option<Value>,
+    wait: Option<Value>,
+}
+fn forge_action<'a>(e: &Event<'a>) -> &'a str {
+    if e.kind == "evt.forge.pr" {
+        text(&e.b["kind"])
+    } else {
+        ""
+    }
+}
+// The lander can report the merged head before the forge reports its push.
+fn names_head(e: &Event) -> bool {
+    e.kind == "evt.lander.landed"
+        || matches!(
+            forge_action(e),
+            "pull-request-read"
+                | "pull-request-synchronized"
+                | "pull-request-opened"
+                | "pull-request-closed"
+                | "pull-request-merged"
+        )
+}
+
+// Forge can send the comparison separately for an opening or a push.
+// Follow the same head transitions during discovery and publication.
+#[derive(Default)]
+pub struct Heads {
+    replaced: BTreeMap<String, Vec<Value>>,
+    current: BTreeMap<(String, u64), String>,
+    seen: BTreeSet<((String, u64), String)>,
+    unmerged: BTreeSet<(String, u64)>,
+    pushes: BTreeSet<((String, u64), u64)>,
+}
+impl Heads {
+    // Discovery and publication must see the same replacements in EVT
+    // order. A replacement can identify its work without naming a PR.
+    fn record_replacement(&mut self, e: &Event) -> Option<&[Value]> {
+        if !is_result(e) || !e.b["replaces"].is_string() {
+            return None;
+        }
+        let ids = self.replaced.entry(e.repo()?.into()).or_default();
+        if ids.contains(&e.b["replaces"]) {
+            return None;
+        }
+        ids.push(e.b["replaces"].clone());
+        Some(ids)
+    }
+
+    fn obsolete(&self, e: &Event, repo: &str) -> bool {
+        is_result(e)
+            && self
+                .replaced
+                .get(repo)
+                .is_some_and(|ids| ResultWork::read(e).replaced(ids))
+    }
+
+    fn observe(&mut self, key: &(String, u64), e: &Event) -> bool {
+        let action = forge_action(e);
+        if action == "pull-request-closed" {
+            self.unmerged.insert(key.clone());
+        }
+        let Some(h) = e.head() else { return true };
+        if !names_head(e) {
+            return true;
+        }
+        let head = (key.clone(), h.to_owned());
+        let repeated = match action {
+            // Forge also calls a reopen "opened". Files on an old head
+            // complete its comparison, while a new head can reopen a PR.
+            "pull-request-opened" => {
+                self.current.contains_key(key)
+                    && !(self.unmerged.contains(key) && !self.seen.contains(&head))
+            }
+            "pull-request-synchronized" => e.b["push"]
+                .as_u64()
+                .is_some_and(|id| !self.pushes.insert((key.clone(), id))),
+            _ => false,
+        };
+        if repeated && e.b["files"].is_array() {
+            return false;
+        }
+        if matches!(
+            action,
+            "pull-request-opened" | "pull-request-merged" | "pull-request-read"
+        ) || e.kind == "evt.lander.landed"
+        {
+            self.unmerged.remove(key);
+        }
+        // A close can be the first observation of this head. It does
+        // not imply we already folded its opening or comparison.
+        if action != "pull-request-closed" {
+            self.seen.insert(head);
+        }
+        self.current.insert(key.clone(), h.into());
+        true
+    }
+}
+impl Table {
+    pub fn replaced(&self, repo: &str) -> &[Value] {
+        self.heads
+            .replaced
+            .get(repo)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+    pub fn needs_discovery(&self, e: &Event) -> bool {
+        let Some(key) = e.pr() else { return false };
+        e.task().is_some()
+            && (self.orphans.contains(&key)
+                || e.head()
+                    .is_some_and(|h| self.unresolved_heads.contains(&(key, h.into()))))
+    }
+    // A link can arrive after comments or reviews. Discover it before
+    // replay, subject to the same forge head that was known at its place.
+    pub fn discover(&mut self, e: &Event, heads: &mut Heads) {
+        heads.record_replacement(e);
+        let Some(key) = e.pr() else { return };
+        if heads.obsolete(e, &key.0) || !heads.observe(&key, e) {
+            return;
+        }
+        if let Some(h) = e.head() {
+            if let Some(t) = e.task().filter(|t| t.repo == key.0) {
+                self.first_head_link
+                    .entry((key.clone(), h.into()))
+                    .or_insert(t);
+            }
+            if heads.current.get(&key).is_some_and(|current| current != h) {
+                return;
+            }
+        }
+        if let Some(t) = e.task().filter(|t| t.repo == key.0) {
+            self.first_link.entry(key).or_insert(t);
+        }
+    }
+    fn link(&self, key: &(String, u64)) -> Option<&Task> {
+        self.links.get(key).or_else(|| self.first_link.get(key))
+    }
+    pub fn closed(&self, key: &(String, u64)) -> bool {
+        matches!(self.lifecycle.get(key), Some(Lifecycle::Closed))
+    }
+    pub fn open_owner(&self, key: &(String, u64)) -> Option<Task> {
+        if self.closed(key) {
+            return None;
+        }
+        self.rows
+            .get(key)
+            .and_then(|row| Task::read(&row.doc["task"]))
+            .or_else(|| self.links.get(key).cloned())
+    }
+    // A landing can relink even the same head. Resolve the owner once for
+    // each review and comment so later findings, edits and deletions follow it.
+    fn historical_task(&mut self, key: &(String, u64), e: &Event) -> Option<Task> {
+        // Discovered links are lookahead for orphans only. They cannot
+        // override a task already associated at this event's place.
+        let head = e.head().map(|h| (key.clone(), h.to_owned()));
+        let history = head
+            .as_ref()
+            .and_then(|k| self.history.get(k))
+            .or_else(|| self.links.get(key))
+            .or_else(|| head.as_ref().and_then(|k| self.first_head_link.get(k)))
+            .cloned();
+        // A review joined only by PR number can still acquire an exact
+        // head link later. Resolve it again even after the PR has an owner.
+        if history.is_none()
+            && e.task().is_none()
+            && matches!(e.kind, "evt.forge.review" | "evt.forge.comment")
+            && let Some(head) = head
+        {
+            self.unresolved_heads.insert(head);
+        }
+        let owner = || {
+            e.task()
+                .or_else(|| history.clone())
+                .or_else(|| self.first_link.get(key).cloned())
+        };
+        match e.kind {
+            "evt.forge.review" => {
+                let review = (key.clone(), e.field("review").as_u64()?);
+                Some(self.review_tasks.entry(review).or_insert(owner()?).clone())
+            }
+            "evt.forge.comment" => {
+                let comment = (key.clone(), e.b["comment"].as_u64()?);
+                if let Some(task) = self.comment_tasks.get(&comment) {
+                    return Some(task.clone());
+                }
+                let task = e
+                    .field("review")
+                    .as_u64()
+                    .and_then(|id| self.review_tasks.get(&(key.clone(), id)).cloned())
+                    .or_else(owner)?;
+                self.comment_tasks.insert(comment, task.clone());
+                Some(task)
+            }
+            _ => history,
+        }
+    }
+    pub fn task_pr(&self, t: &Task) -> Option<&Value> {
+        self.rows
+            .iter()
+            .filter_map(|(key, r)| {
+                let Lifecycle::Open(place) = self.lifecycle.get(key)? else {
+                    return None;
+                };
+                (Task::read(&r.doc["task"]).as_ref() == Some(t)).then_some((*place, &r.doc))
+            })
+            .max_by_key(|(place, _)| *place)
+            .map(|(_, doc)| doc)
+    }
+    // Before first selection, a headless result can wait for its own PR.
+    // Once selected, only that PR may supply a task's work waits.
+    pub fn accepts_pr(&self, t: &Task, number: u64, selected: Option<&Value>) -> bool {
+        if let Some(pr) = selected {
+            return pr["number"] == number;
+        }
+        let key = (t.repo.clone(), number);
+        !self.closed(&key) && self.open_owner(&key).is_none_or(|owner| &owner == t)
+    }
+    // Historical reviews still belong to the task. Only the current PR
+    // and head can change its review and landing state.
+    pub fn current(&self, t: &Task, e: &Event) -> bool {
+        if e.kind == "evt.lander.landed" {
+            return e.task().as_ref() == Some(t);
+        }
+        let Some(key) = e.pr() else { return true };
+        let selected = self.task_pr(t);
+        key.0 == t.repo
+            && self.accepts_pr(t, key.1, selected)
+            && match selected {
+                Some(pr) => e.head().is_none_or(|h| pr["head"] == h),
+                None => !self.rows.contains_key(&key),
+            }
+    }
+    pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
+        let b = e.b;
+        let repo = e.repo()?;
+        if !hgl_ai_kit::hub::is_repo(repo) {
+            return None;
+        }
+        let pr = e.pr();
+        if let Some(replaced) = self.heads.record_replacement(e) {
+            for ((r, _), row) in self.rows.iter_mut().chain(&mut self.replacement_only) {
+                if r == repo {
+                    row.items.retain(|i| {
+                        !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
+                    });
+                    row.publish(e, replaced, out);
+                }
+            }
+        }
+        if self.heads.obsolete(e, repo) {
+            // Keep the replacement list visible even on first sight of
+            // the PR. A replaced result cannot establish a task link or
+            // constrain the first live head.
+            if let (Some(key), Some(head)) = (pr, e.head())
+                && !self.closed(&key)
+                && !self.rows.contains_key(&key)
+                && !self.replacement_only.contains_key(&key)
+            {
+                let mut row = Row {
+                    doc: json!({"repo":repo,"number":key.1,"head":head}),
+                    ..Default::default()
+                };
+                row.publish(e, self.replaced(repo), out);
+                self.replacement_only.insert(key, row);
+            }
+            return None;
+        }
+        if let Some(key) = &pr
+            && !self.heads.observe(key, e)
+        {
+            return None;
+        }
+        let historical = pr.as_ref().and_then(|key| {
+            if e.kind == "evt.lander.landed" {
+                // Picture folds the named task. Reconcile the displaced
+                // task's current PR from the actual row, even without discovery.
+                Task::read(&self.rows.get(key)?.doc["task"])
+            } else if e.kind == "evt.forge.pr" && names_head(e) {
+                // A push back to a previous commit still follows the
+                // current PR owner, regardless of the old head's history.
+                None
+            } else {
+                self.historical_task(key, e)
+            }
+        });
+        let key = pr?;
+        let repo = key.0.as_str();
+        let pr = key.1;
+        let action = forge_action(e);
+        // An open snapshot can confirm a same-head reopen after a file
+        // comparison. Neither it nor a late close can undo a merge.
+        let was_closed = self.closed(&key);
+        let merged = self.rows.get(&key).is_some_and(|row| row.merged);
+        let opens = !merged
+            && (action == "pull-request-opened" || (was_closed && action == "pull-request-read"));
+        let closes = (!merged && matches!(action, "pull-request-closed" | "pull-request-merged"))
+            || e.kind == "evt.lander.landed";
+        let authoritative = names_head(e);
+        let stale = self.rows.get(&key).is_some_and(|row| {
+            e.head().is_some_and(|h| row.doc["head"] != h)
+                && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
+        });
+        if (was_closed && !opens && !closes) || stale {
+            // Ready can outrun a push or the confirmation of a reopen.
+            // Never carry an old head's Ready across a later return push.
+            if !merged
+                && e.kind == "evt.roles.ready"
+                && let (Some(h), Some(t)) = (e.head(), e.task())
+                && ((was_closed && self.heads.current.get(&key).is_some_and(|s| s == h))
+                    || (!self.heads.seen.contains(&(key.clone(), h.into()))
+                        && !self.history.contains_key(&(key.clone(), h.into()))))
+            {
+                self.pending_ready
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(h.into(), t);
+            }
+            if self.link(&key).is_none() {
+                self.orphans.insert(key.clone());
+            }
+            return historical.or_else(|| self.link(&key).cloned());
+        }
+        if closes {
+            self.lifecycle.insert(key.clone(), Lifecycle::Closed);
+            self.pending_ready.remove(&key);
+        } else if opens && was_closed {
+            self.lifecycle
+                .insert(key.clone(), Lifecycle::Open(e.msg.place.seq));
+        } else if opens || action == "pull-request-read" || e.head().is_some() {
+            // A read or push can supply the first head long after opening.
+            self.lifecycle
+                .entry(key.clone())
+                .or_insert(Lifecycle::Open(e.msg.place.seq));
+        }
+        if !closes
+            && let Some(h) = e.head()
+            && let Some(heads) = self.pending_ready.get_mut(&key)
+        {
+            if authoritative {
+                // A headless reopen leaves the choice pending. A headed
+                // confirmation settles the old head, leaving unseen
+                // pushes eligible for a later confirmation.
+                e.confirmed_ready = heads
+                    .remove(h)
+                    .filter(|t| e.task().is_none_or(|named| &named == t));
+                if let Some(old) = self.rows.get(&key) {
+                    heads.remove(text(&old.doc["head"]));
+                }
+            } else if e.kind == "evt.roles.ready" {
+                // A newer Ready for the same head already took effect.
+                heads.remove(h);
+            }
+        }
+        let head = e.head();
+        if let Some(t) = e
+            .task()
+            .or_else(|| e.confirmed_ready.clone())
+            .filter(|t| t.repo == repo)
+        {
+            self.links.insert(key.clone(), t);
+        }
+        // A push carries the existing task onto the new head even when
+        // the push itself does not name an issue.
+        if let (Some(h), Some(t)) = (head, self.links.get(&key)) {
+            self.history.insert((key.clone(), h.into()), t.clone());
+        }
+        let task = self.link(&key).cloned();
+        let replaced = self
+            .heads
+            .replaced
+            .get(repo)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if task.is_none() {
+            self.orphans.insert(key.clone());
+        }
+        if let Some(head) = head {
+            self.replacement_only.remove(&key);
+            let row = self.rows.entry(key.clone()).or_default();
+            if row.doc["head"] != head || (opens && was_closed) {
+                *row = Row {
+                    doc: json!({"repo":repo,"number":pr,"head":head}),
+                    ..Default::default()
+                };
+            }
+            row.authoritative |= authoritative;
+        }
+        let row = if let Some(row) = self.rows.get_mut(&key) {
+            if let Some(t) = &task {
+                row.doc["task"] = t.value();
+            }
+            row
+        } else if (opens || closes)
+            && let Some(row) = self.replacement_only.get_mut(&key)
+        {
+            // Headless lifecycle events still update the visible closed flag.
+            row
+        } else {
+            return historical.or(task);
+        };
+        if opens {
+            remove(&mut row.doc, &["closed", "landed"]);
+        }
+        if closes {
+            row.merged |= action == "pull-request-merged" || e.kind == "evt.lander.landed";
+            row.doc["closed"] = json!(true);
+            row.items.clear();
+            row.wait = None;
+        }
+        match e.kind {
+            "evt.forge.pr" if b["kind"] == "pull-request-read" => {
+                extend(
+                    &mut row.doc,
+                    pick(b, &["draft", "bot", "unresolved", "checks"]),
+                );
+                remove(&mut row.doc, &["detail"]);
+                if b.get("counts").is_some() {
+                    row.doc["detail"] = pick(b, &["counts"]);
+                }
+                row.doc["updated"] = json!(e.stamp);
+            }
+            "evt.lander.landed" => {
+                row.items.clear();
+                row.wait = None;
+                row.doc["landed"] = json!({"merge":b["merge"]["merge_commit"],"main":b["merge"]["resulting_main"],"at":e.at});
+            }
+            "evt.lander.status" | "evt.lander.refused" => row.judge(e),
+            "evt.builder.not_run"
+            | "evt.tester.not_run"
+            | "evt.builder.built"
+            | "evt.tester.verdict"
+                if head.is_some() =>
+            {
+                row.result(e)
+            }
+            _ => {}
+        }
+        row.publish(e, replaced, out);
+        historical.or(task)
+    }
+}
+fn is_result(e: &Event) -> bool {
+    matches!(
+        e.kind,
+        "evt.builder.built" | "evt.builder.not_run" | "evt.tester.verdict" | "evt.tester.not_run"
+    )
+}
+
+// Restatements identify the original work. A test also depends on
+// the build that supplied its artifacts, even without a known base.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ResultWork {
+    pub id: String,
+    build: Option<String>,
+}
+impl ResultWork {
+    pub fn read(e: &Event) -> Self {
+        Self {
+            id: text(e.b["reused"].get("from").unwrap_or(&e.b["id"])).into(),
+            build: e.b["build"]
+                .as_str()
+                .filter(|_| e.unit == "tester")
+                .map(str::to_owned),
+        }
+    }
+    pub fn uses(&self, id: &str) -> bool {
+        self.id == id || self.build.as_deref() == Some(id)
+    }
+    pub fn replaced(&self, ids: &[Value]) -> bool {
+        ids.iter().any(|id| self.uses(text(id)))
+    }
+}
+
+// Only these results have enough information for the PR gate to
+// reconcile different work IDs for the same platform and base.
+pub(super) fn gate_result(e: &Event) -> bool {
+    let b = e.b;
+    b["purpose"] == "gate"
+        && (e.unit != "tester" || b["kind"] == "release")
+        && b["base_sha"].is_string()
+        && matches!(text(&b["arch"]), "aarch64" | "arm64" | "x86_64")
+        && matches!(text(&b["platform"]), "linux" | "macos" | "windows")
+        && e.head().is_some()
+        && e.pr().is_some()
+}
+impl Row {
+    fn judge(&mut self, e: &Event) {
+        let b = e.b;
+        if b["main"].is_string() {
+            self.doc["gate_main"] = b["main"].clone();
+            self.items.retain(|v| v["main"] == b["main"]);
+            self.active = Some(b["main"].clone());
+        }
+        if matches!(text(&b["outcome"]), "ready" | "fails")
+            || (e.kind == "evt.lander.refused" && b["failure"] != "build_not_run")
+        {
+            self.items.clear();
+        }
+        self.wait = None;
+        if b["outcome"] == "ready" {
+            return;
+        }
+        let line = rows(&b["lines"]).iter().find(|x| x["status"] != "holds");
+        let on = match line.map(|l| text(&l["name"])) {
+            Some("receipt") => "review",
+            Some("sign-off") => "signoff",
+            Some("gate") => "gate",
+            Some("holds") => "hold",
+            _ => "landing",
+        };
+        let reason = line
+            .and_then(|v| v["record"].as_str())
+            .or(b["summary"].as_str())
+            .unwrap_or(text(&b["line"]));
+        let mut wait = json!({"on":on,"since":e.stamp});
+        if !reason.is_empty() {
+            wait["detail"] = json!(single_line(reason, 200));
+        }
+        if let Some(q) = b.get("queue") {
+            wait["queue"] = q.clone();
+        }
+        self.wait = Some(wait);
+    }
+    fn result(&mut self, e: &Event) {
+        let b = e.b;
+        let test = e.unit == "tester";
+        if !gate_result(e) {
+            return;
+        }
+        let id = ResultWork::read(e).id;
+        let main = &b["base_sha"];
+        let platform = format!(
+            "{}-{}",
+            text(&b["platform"]),
+            match text(&b["arch"]) {
+                "aarch64" => "arm64",
+                s => s,
+            }
+        );
+        let work = if test { "test" } else { "build" };
+        let same = |i: &Value| i["work"] == work && i["main"] == *main && i["platform"] == platform;
+        if !e.kind.ends_with("not_run") {
+            self.items
+                .retain(|i| !same(i) || (test && i["build"] != b["build"]));
+            return;
+        }
+        let since = self
+            .items
+            .iter()
+            .find(|v| v["main"] == *main)
+            .map(|v| text(&v["since"]))
+            .unwrap_or(&e.stamp);
+        let mut item = json!({"id":id,"work":work,"main":main,"platform":platform,"reason":b["reason"],"since":since});
+        if test {
+            item["build"] = b["build"].clone();
+        }
+        if let Some(cause) = b.get("not_run_cause") {
+            item["cause"] = cause.clone();
+        }
+        if let Some(old) = self.items.iter_mut().find(|i| same(i)) {
+            *old = item;
+        } else {
+            self.items.push(item);
+        }
+    }
+    fn publish(&mut self, e: &Event, replaced: &[Value], out: &mut BTreeMap<String, Value>) {
+        let d = &mut self.doc;
+        if d["gate_main"].is_null()
+            && !self
+                .items
+                .iter()
+                .any(|i| Some(&i["main"]) == self.active.as_ref())
+        {
+            self.active = self.items.first().map(|i| i["main"].clone());
+        }
+        let (current, held): (Vec<_>, Vec<_>) = self
+            .items
+            .iter()
+            .cloned()
+            .partition(|i| Some(&i["main"]) == self.active.as_ref());
+        list(d, "gate_held", held);
+        list(d, "gate_replaced", replaced.to_vec());
+        remove(d, &["waits"]);
+        if let Some(first) = current.first() {
+            let platforms: Vec<_> = current
+                .iter()
+                .map(|i| pick(i, &["work", "platform", "id", "reason", "cause", "build"]))
+                .collect();
+            d["waits"] = json!({"on":"gate","since":first["since"],"result":"not-run","main":first["main"],"platforms":platforms});
+        } else if let Some(wait) = &self.wait {
+            d["waits"] = wait.clone();
+        }
+        d["folded"] = e.folded.clone();
+        out.insert(
+            format!("doc.state.pr.{}.{}", token(text(&d["repo"])), d["number"]),
+            d.clone(),
+        );
+    }
+}
