@@ -685,6 +685,58 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_zombie_reuse_and_exit_discard_both_candidate_samples() {
+        // A zombie PID is reused, then a worker exits during its profile
+        // query. Its replacement reuses the same PID before the next list.
+        let round = std::cell::Cell::new(0);
+        let sample = settle(
+            0,
+            || {
+                round.set(round.get() + 1);
+                Ok(vec![1, 2, 3])
+            },
+            |pid| Ok((pid, round.get())),
+            |pid| (pid == 2 && round.get() == 1).then_some((1, 0)),
+            |pid, _| match (pid, round.get()) {
+                (3, 3) => Err(io::ErrorKind::NotFound.into()),
+                (1, 4) => Ok(Profile::Other),
+                _ => Ok(Profile::Worker(Some(10))),
+            },
+            |_, &pin| pin != (3, 2),
+        )
+        .unwrap();
+        assert_eq!(round.get(), 4);
+        assert!(sample.complete());
+        assert_eq!(sample.members, [(2, 3), (3, 3)]);
+        assert_eq!(sample.rss, 20);
+    }
+
+    #[test]
+    fn persistent_zombie_turnover_never_hides_a_surviving_worker() {
+        let mut birth = 0;
+        let mut listings = 0;
+        let sample = settle(
+            0,
+            || {
+                listings += 1;
+                Ok(vec![7, 8])
+            },
+            Ok,
+            |pid| {
+                birth += 1;
+                (pid == 7).then_some((birth, 0))
+            },
+            |_, _| Ok(Profile::Worker(Some(40))),
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(listings, MAX_INCOMPLETE + 1);
+        assert!(matches!(sample.gap, Some(Gap::Unpinned)));
+        assert_eq!(sample.members, [8]);
+        assert_eq!(sample.rss, 40);
+    }
+
+    #[test]
     fn a_failed_relist_after_identity_loss_cannot_prove_absence() {
         let mut listings = [
             Ok(vec![7]),
