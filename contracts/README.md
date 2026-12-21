@@ -101,11 +101,15 @@ common shapes:
   the envelope's `time`.
 - A request is `req.<unit>.<name>`. The hub keeps it until its unit has taken it, and
   the reply (`reply.v1`) returns on the subject that the envelope's `reply` names. A
-  reply's kind is the request's with `reply.` for `req.`. On NATS the kit keeps a
-  request in the stream `REQ` (`req.>`, work-queue retention, no age limit): it stays
-  until the unit's one durable consumer, `req_<unit>`, has taken it and acknowledged
-  it, and one taken but not acknowledged comes again. Its `Nats-Msg-Id` is its subject
-  and id, so an ask again under the id within a day stores nothing new. The reply goes
+  reply's kind is the request's with `reply.` for `req.`. On NATS the kit keeps
+  requests in the work-queue stream `REQ` (`req.>` and `_req.>`) with no age limit.
+  Each instance reads two durable consumers. The unit's shared consumer
+  `req_<unit>` takes requests that name no host. The other takes requests
+  addressed to the instance, including those passed on to it. Each request stays
+  until acknowledged, and one taken but not acknowledged comes again.
+  The original ask's `Nats-Msg-Id` is `<kind>:<id>`, so asking again under the
+  same kind and id within a day stores nothing new, even if the host changes.
+  A pass has its own `Nats-Msg-Id`, `pass:<kind>:<id>`. The reply goes
   to the stream `REPLY` on `_reply.<unit>.<asker's public key>.<digest of kind and
   id>`: one subject for every ask under the id by that key. Only the unit publishes on
   it, and only an identity of that key may make a reader of it. The last reply on it is
@@ -141,3 +145,7 @@ host's, it passes the request on, whole and under its id, with that host named,
 and the instance that it is for answers. A request is answered once, by the
 instance that acts. No unit builds a subject for this, and no asker has to know
 the hosts.
+
+For a unit with an identity on each host, the instance's host is the `<host>`
+in its hub identity `<identity>.<host>`. A unit with one identity takes every
+request for its unit, even when the request names a host.
