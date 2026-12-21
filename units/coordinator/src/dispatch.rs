@@ -25,7 +25,7 @@ const RULES: &str = "doc.rules.rules";
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub hub: HubSettings,
-    pub families: BTreeMap<String, String>,
+    pub landing: std::path::PathBuf,
     pub bind_seconds: u32,
 }
 
@@ -37,7 +37,7 @@ pub trait Notes: Send + Sync {
 }
 
 pub struct Dispatch {
-    pub families: BTreeMap<String, String>,
+    pub landing: crate::LandingSettings,
     pub bind_seconds: u32,
     pub notes: Arc<dyn Notes>,
 }
@@ -64,6 +64,8 @@ struct ReservedAsk {
 struct Row {
     task: Task,
     work: Work,
+    #[serde(default)]
+    review: crate::review::History,
     // A redelivered ask must stay ended when this task returns from the archive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
@@ -101,6 +103,7 @@ impl Row {
             None => Ok(Self {
                 task: task.clone(),
                 work: Work::default(),
+                review: Default::default(),
                 ended_asks: BTreeMap::new(),
                 label_id: None,
                 pending: None,
@@ -288,10 +291,65 @@ async fn reconcile(
 }
 
 impl Dispatch {
+    /// Take the pool row over its older archived copy. A concurrent rotation
+    /// invalidates the whole read. The next slice must still fence its bind.
+    pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
+        let Some(doc) = hub.doc_get(KEY).await? else {
+            return Ok(Vec::new());
+        };
+        let journal: Journal = serde_json::from_value(doc.value)?;
+        let rules = rules(hub).await?;
+        let mut rows = vec![journal.row];
+        for saved in documents(hub, "doc.coordinator.task.").await? {
+            let row: Row = serde_json::from_value(saved["row"].clone())?;
+            if row.task != rows[0].task {
+                rows.push(row);
+            }
+        }
+        ensure!(
+            hub.doc_get(KEY)
+                .await?
+                .is_some_and(|now| now.revision == doc.revision),
+            "pool moved during selection"
+        );
+        let mut out = Vec::new();
+        for row in rows {
+            if !row.work.ended
+                && let Some(step) = row.review.current(&row.task, &rules, &self.landing)
+            {
+                out.push(step);
+            }
+        }
+        out.sort_by(|a, b| a.order(&rules).cmp(&b.order(&rules)));
+        Ok(out)
+    }
+
+    async fn publish_review(hub: &dyn Hub, row: &Row, trigger: u64) -> Result<()> {
+        let Some(step) = row.review.step.as_ref().filter(|s| s.trigger == trigger) else {
+            return Ok(());
+        };
+        let event = step.decision_event();
+        if let Some(m) = hub.fetch(&step.id()).await? {
+            ensure!(
+                m.env.sender == hub.identity()
+                    && m.env.kind == event.kind
+                    && m.env.v == event.v
+                    && m.env.about == event.about
+                    && m.body == event.body,
+                "review decision id already used"
+            );
+        } else {
+            hub.publish(event).await?;
+        }
+        Ok(())
+    }
+
     pub async fn start(self, service: Service) -> Result<Running, HubError> {
         service
             .consume(&[
                 "evt.forge.issue",
+                "evt.roles.ready",
+                "evt.forge.pr",
                 "evt.bridge.turn",
                 "evt.roles.done",
                 "evt.lander.landed",
@@ -524,6 +582,9 @@ impl Dispatch {
             }
         }
         for pr in documents(hub, "doc.state.pr.").await? {
+            if pr["closed"] == true || pr.get("landed").is_some() {
+                continue;
+            }
             let repo = pr["repo"].as_str().context("missing repo")?;
             let number = pr["number"].as_u64().context("missing PR")?;
             s.pulls.entry(repo.into()).or_default().insert(number);
@@ -541,7 +602,6 @@ impl Dispatch {
             .collect::<Result<Vec<_>, _>>()?;
         let pool = Pool {
             rules: &rules,
-            families: &self.families,
             snapshot: s,
             usage: &usage,
             now: hub.clock().now(),
@@ -594,6 +654,7 @@ impl Dispatch {
                             return Ok(None);
                         }
                         row.work.labels_at = label.place;
+                        row.review.issue_labels = Some(label.names);
                         row.label_id = Some(label.id);
                         row.work.class = label.class;
                     }
@@ -649,11 +710,20 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
-        let Some(task) = fact.task() else {
+        let (task, initial) = if let Fact::Pull(o) = &fact {
+            match o.stage(hub).await? {
+                Ok(Some((task, pull))) => (task, Some(pull)),
+                Ok(None) => return Ok(Handled::Done),
+                Err(why) => return Ok(Handled::Refused(why.into())),
+            }
+        } else if let Some(task) = fact.task() {
+            (task.clone(), None)
+        } else {
             return Ok(Handled::Done);
         };
-        let (mut journal, revision) = Journal::load(hub, task).await?;
+        let (mut journal, revision) = Journal::load(hub, &task).await?;
         let trigger = m.place.seq;
+        Self::publish_review(hub, &journal.row, trigger).await?;
         // A skipped bind still reserves room. Only its own redelivery
         // retries it, so unrelated tasks and completions can proceed.
         if journal
@@ -672,8 +742,28 @@ impl Dispatch {
             return Ok(Handled::Done);
         }
         let previous_class = row.work.class;
+        // Replays finish publication above. Never mint a second outcome
+        // under an old trigger if the rules have changed in the meantime.
+        let mut changed = false;
         let attempt = match fact {
+            Fact::Ready(_) => {
+                match row.review.ready(m) {
+                    Err(why) => return Ok(Handled::Refused(why.into())),
+                    Ok(false) => return Ok(Handled::Done),
+                    Ok(true) => changed = true,
+                };
+                false
+            }
+            Fact::Pull(o) => {
+                match row.review.observe(&o, initial.unwrap()) {
+                    Err(why) => return Ok(Handled::Refused(why.into())),
+                    Ok(false) => return Ok(Handled::Done),
+                    Ok(true) => changed = true,
+                };
+                false
+            }
             Fact::Turn(task) => {
+                changed = row.review.writers.record(m)?;
                 let mut snapshot = Snapshot::default();
                 snapshot.record_turn(&m.body)?;
                 if let Some(history) = snapshot.tasks.remove(&task) {
@@ -689,6 +779,7 @@ impl Dispatch {
                 }
             }
             Fact::Closed(task) => {
+                row.review.close(trigger);
                 journal.reservations.retain(|(w, _)| w.task != task);
                 journal.reserved_asks.retain(|r| r.worker.task != task);
                 row.ended_asks.clear();
@@ -709,6 +800,8 @@ impl Dispatch {
                     return Ok(Handled::Done);
                 }
                 row.work.labels_at = trigger;
+                changed = true;
+                row.review.issue_labels = Some(serde_json::from_value(m.body["names"].clone())?);
                 row.work.class = class;
                 row.label_id = Some(m.env.id.clone());
                 if let Some(step) = &mut row.pending {
@@ -729,7 +822,13 @@ impl Dispatch {
             self.admit(hub, &mut journal, trigger, previous_class)
                 .await?;
         }
+        let row = &mut journal.row;
+        if changed && row.review.active() {
+            row.review
+                .refresh(&task, trigger, &rules(hub).await?, &self.landing);
+        }
         let revision = journal.save(hub, revision).await?;
+        Self::publish_review(hub, &journal.row, trigger).await?;
         if journal
             .row
             .pending
@@ -751,7 +850,11 @@ impl Unit for Dispatch {
                     && r.mix
                         .iter()
                         .flat_map(|row| &row.models)
-                        .all(|o| self.families.contains_key(&o.model)) =>
+                        .all(|o| r.family(&o.model).is_ok())
+                    && r.seat
+                        .iter()
+                        .filter_map(|s| s.model.as_deref())
+                        .all(|model| r.family(model).is_ok()) =>
             {
                 Check::ok("pool", "configured")
             }

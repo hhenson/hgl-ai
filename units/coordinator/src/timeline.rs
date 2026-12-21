@@ -52,6 +52,7 @@ pub(crate) struct Label {
     pub place: u64,
     pub id: String,
     pub class: Option<Complexity>,
+    pub names: Vec<String>,
 }
 
 pub(crate) async fn latest(
@@ -112,6 +113,7 @@ pub(crate) async fn latest(
             return Ok(Some(Label {
                 place: event.place,
                 id: event.id.clone(),
+                names: serde_json::from_value(m.body["names"].clone())?,
                 class,
             }));
         }

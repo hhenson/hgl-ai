@@ -7,8 +7,8 @@ from v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`. Sources are
 `crates/hgl-ai/src/cmd/gh.rs` (service and picker entry).
 
 The kit runs the service. The host file supplies `[coordinator.hub]`,
-`coordinator.bind_seconds` and `[coordinator.families]` (model to family).
-The rules supply the mix and limits. Offers are ordered. Within one offer,
+`coordinator.bind_seconds` and `coordinator.landing` (the shared landing TOML).
+The rules supply the mix, model families and limits. Offers are ordered. Within one offer,
 accounts compete by remaining allowance, task and worker history, host load,
 host name and login. Each review row for the class requires a distinct
 worker. Admission requires room for all reviews at once. For work in
@@ -47,3 +47,24 @@ Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory. The player supplies a worker inbox after checking its parts against
 the published decision. Live delivery requires #2493 for the kit to accept
 a worker address. The integration tier follows in the last slice.
+
+## Review inputs
+
+Slice 2 moves the Ready match and supersession from `crates/gh/src/routing.rs`,
+the decision from `routing/events.rs`, tier assessment from `tier.rs` and
+Ready order from `candidates.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
+
+`doc.coordinator.pull.*` keeps webhook facts by repository and PR until
+a forge open or read proves the owning issue at the current head. That
+snapshot then stays fixed. The task row in the pool takes over, including
+later unbound pushes and closes. A Ready can come first and need not
+name a PR. The coordinator publishes its candidate or wait as
+`not-acted`. `review_inputs` checks the saved facts against current rules
+and orders candidates by repository priority and Ready place in EVT.
+
+A candidate needs issue and PR labels, a whole comparison and the bridge
+writer chain through the current head. An owed end needs its matching
+completion. The lander alone can prove the first start is on main.
+The landing contract supplies tier-3 prefixes. Ordinary files keep the
+tier-2 floor. No line counts or configured tier-1 path list are available
+for a discount. Review policy and delivery follow in #2658.

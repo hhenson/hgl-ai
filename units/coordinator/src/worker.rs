@@ -47,6 +47,8 @@ pub struct Binding {
 #[derive(Default, Debug, Deserialize)]
 #[serde(default)]
 pub struct Rules {
+    pub models: BTreeMap<String, Model>,
+    pub queue_priority: Vec<String>,
     pub tasks_in_hand: Option<usize>,
     pub accounts: BTreeMap<String, Account>,
     pub mix: Vec<Row>,
@@ -133,7 +135,6 @@ impl Holds {
 
 pub struct Pool<'a> {
     pub rules: &'a Rules,
-    pub families: &'a BTreeMap<String, String>,
     pub snapshot: &'a Snapshot,
     pub usage: &'a [UsageRecord],
     pub now: Time,
@@ -178,6 +179,18 @@ struct Reviews {
     conflict: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct Model {
+    pub family: String,
+}
+
+pub(crate) fn valid_family(f: &str) -> bool {
+    f.len() <= 23
+        && f.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && f.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
 impl Rules {
     fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
         self.mix
@@ -185,18 +198,19 @@ impl Rules {
             .filter(move |row| row.role == w.role && row.class == class)
             .flat_map(|row| &row.models)
     }
+
+    pub(crate) fn family(&self, model: &str) -> Result<&str, String> {
+        self.models
+            .get(model)
+            .map(|row| row.family.as_str())
+            .filter(|s| valid_family(s))
+            .ok_or_else(|| format!("unknown family for {model}"))
+    }
 }
 
 impl Pool<'_> {
-    fn family(&self, model: &str) -> Result<&str, String> {
-        self.families
-            .get(model)
-            .map(String::as_str)
-            .ok_or_else(|| format!("unknown family for {model}"))
-    }
-
     fn implementor_family(&self, binding: &Binding) -> Result<&str, String> {
-        self.family(
+        self.rules.family(
             binding
                 .model
                 .as_deref()
@@ -215,7 +229,7 @@ impl Pool<'_> {
                 .find(|s| s.name == *name)
                 .and_then(|s| s.model.as_ref())
                 .ok_or("missing control model")?;
-            writers.insert(self.family(model)?.into());
+            writers.insert(self.rules.family(model)?.into());
         }
         Ok(writers)
     }
@@ -279,7 +293,7 @@ impl Pool<'_> {
                 let candidate = || -> Result<Candidate, String> {
                     let account = self.rules.accounts.get(login).ok_or("unknown account")?;
                     let host = &account.host;
-                    let family = self.family(model)?;
+                    let family = self.rules.family(model)?;
                     if review(&w.role) && writers.contains(family) {
                         return Err(format!("family {family} wrote the change"));
                     }
@@ -521,7 +535,7 @@ impl Pool<'_> {
             for b in s.bindings(&w) {
                 bound = true;
                 let model = b.model.as_deref().ok_or("missing review model")?;
-                let family = self.family(model)?;
+                let family = self.rules.family(model)?;
                 if writers.contains(family) {
                     let why = format!("{role}: {model} no longer independent");
                     // A new author may never invalidate a bound review. A
@@ -542,7 +556,8 @@ impl Pool<'_> {
         if new_family {
             for stage in &stages {
                 let independent = self.rules.offers(stage, class).any(|offer| {
-                    self.family(&offer.model)
+                    self.rules
+                        .family(&offer.model)
                         .is_ok_and(|family| !writers.contains(family))
                         && offer
                             .accounts

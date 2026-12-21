@@ -2,7 +2,6 @@
 use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 #[path = "unit/review_failover.rs"]
 mod review_failover;
@@ -34,7 +33,6 @@ fn record(login: &str, host: &str, used: f64, observed: &str, collected: &str) -
 
 struct Fixture {
     rules: Rules,
-    families: BTreeMap<String, String>,
     usage: Vec<UsageRecord>,
     snapshot: Snapshot,
 }
@@ -58,11 +56,15 @@ fn fixtures() -> Fixture {
         row("test", json!([offer("frontier", &["b"])]))
     ]);
     Fixture {
-        rules: serde_json::from_value(json!({"tasks_in_hand":2,"accounts":accounts,"mix":mix}))
-            .unwrap(),
-        families: [("balanced", "one"), ("frontier", "two"), ("final", "three")]
-            .map(|(m, f)| (m.into(), f.into()))
-            .into(),
+        rules: serde_json::from_value(json!({
+            "models": {
+                "balanced":{"family":"one"},
+                "frontier":{"family":"two"},
+                "final":{"family":"three"}
+            },
+            "tasks_in_hand":2,"accounts":accounts,"mix":mix
+        }))
+        .unwrap(),
         usage,
         snapshot: Snapshot::default(),
     }
@@ -72,7 +74,6 @@ impl Fixture {
     fn pool(&self) -> Pool<'_> {
         Pool {
             rules: &self.rules,
-            families: &self.families,
             snapshot: &self.snapshot,
             usage: &self.usage,
             now: parse_stamp(NOW).unwrap(),
