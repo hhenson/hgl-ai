@@ -10,8 +10,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   fenced writes advance that state. Each accepted ID retains its fixed
   envelope and body across settlement. A retry after acknowledgment can
   have a new REQ place and still cannot renew or recreate the ask.
-  The public projection and pending
-  display sort by intake time and PR. Tests supply intake pending #2915.
+  Each save publishes the sorted queue without private state. A new
+  holder replaces the public revision before serving, fencing delayed
+  writes. Restart and request replay repair interrupted publication.
+  Pending reads the public documents at one clock reading for age and
+  sorts by intake time, repository and PR. Tests supply intake pending #2915.
 - `crates/proto/src/review_{facts,policy,judge}.rs` supply the judgement and dated
   fixtures. Check the rules document against its retained hub revision.
   The TOML policy reader runs in tests only.
@@ -64,8 +67,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   current main and a required review. They refuse a separate signoff bar
   or omitted platforms. Simulated peers supply recipe revisions, gate
   event places and revocations pending the protected file change (#2645).
-  The tests use bare Git and MemoryHub. Service requests, public document
-  publication, the remaining prerequisites, overrides and live Forgejo
+  The tests use bare Git and MemoryHub. Service requests, command wiring,
+  status publication, the remaining prerequisites, overrides and live Forgejo
   and JetStream proof are outstanding.
 
 - Paths outside configured prefixes currently contribute tier 2 (#2924).

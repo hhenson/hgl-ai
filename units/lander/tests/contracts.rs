@@ -439,6 +439,118 @@ async fn nightly_selector_never_proves_a_gate_even_with_the_good_records() {
 }
 
 use hgl_ai_lander::journal::Journal;
+use hgl_ai_lander::queue::read_pending;
+
+const VIEW: &str = "doc.lander.queue.hgl-ai";
+
+#[tokio::test]
+async fn pending_reads_only_public_queues_and_sorts_across_repositories() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let reader = hub.connect("reader");
+    hub.reads("reader", &["doc.lander.queue.>".into()]);
+    clock.set(parse_stamp("20261218T204000Z").unwrap());
+    h.doc_create(VIEW, queue().document()).await?;
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../contracts/lander/cmd.lander.pending.v1.examples/ok/two-asks.json"
+    ))?;
+    assert_eq!(
+        json!(read_pending(&reader, None).await?),
+        expected["result"]
+    );
+    assert!(read_pending(&reader, Some("demo")).await?.is_empty());
+    let mut other = queue().document();
+    other["repo"] = json!("a.b_c");
+    other["asks"][0]["repo"] = json!("a.b_c");
+    other["asks"][0]["request"] = json!("another");
+    other["asks"].as_array_mut().unwrap().truncate(1);
+    h.doc_create("doc.lander.queue.a_2eb_5fc", other.clone())
+        .await?;
+    let all = read_pending(&reader, None).await?;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].entry.repo, "a.b_c");
+    assert_eq!(all[0].age_seconds, 2400);
+    assert_eq!(read_pending(&reader, Some("a.b_c")).await?.len(), 1);
+    assert_eq!(
+        json!(read_pending(&reader, Some("hgl-ai")).await?),
+        expected["result"]
+    );
+    h.doc_create("doc.lander.queue.wrong", other).await?;
+    assert!(read_pending(&reader, None).await.is_err());
+    assert!(hub.refused_reads().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_and_restart_repair_publication_without_renewing_an_ask() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    hub.cut(VIEW, 0);
+    assert!(journal.enqueue(&request(), intake()).await.is_err());
+    let saved = journal.queue().document();
+    assert_eq!(saved["asks"][0]["revision"], 1);
+    assert!(read_pending(h.as_ref(), None).await?.is_empty());
+    journal.enqueue(&request(), intake()).await?;
+    let published = h.doc_get(VIEW).await?.unwrap();
+    assert_eq!(published.value, saved);
+    journal.enqueue(&request(), intake()).await?;
+    assert_eq!(h.doc_get(VIEW).await?.unwrap().revision, published.revision);
+    let mut renewal = request();
+    renewal.env.id = "new".into();
+    renewal.place.seq += 1;
+    hub.cut(VIEW, 0);
+    assert!(journal.enqueue(&renewal, intake()).await.is_err());
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert_eq!(
+        h.doc_get(VIEW).await?.unwrap().value,
+        next.queue().document()
+    );
+    next.enqueue(&renewal, intake()).await?;
+    assert_eq!(read_pending(h.as_ref(), None).await?[0].entry.revision, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn takeover_fences_a_delayed_public_write() -> anyhow::Result<()> {
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(30);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    first.enqueue(&request(), intake()).await?;
+    let gate = hub.gate(&format!("put:{VIEW}"));
+    let mut m = request();
+    m.env.id = "renewal".into();
+    m.place.seq += 1;
+    let delayed = first.enqueue(&m, intake());
+    tokio::pin!(delayed);
+    tokio::select! {
+        result = &mut delayed => panic!("missed public write {result:?}"),
+        () = gate.reached() => {}
+    }
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "second", ttl).await?;
+    let ask = &next.queue().asks()[0];
+    assert_eq!(ask.revision, 2);
+    let item = json!({"repo":ask.repo,"pr":ask.pr,"head":ask.head,"id":ask.request,"at":2});
+    next.withdraw(&item).await?;
+    gate.open();
+    assert!(delayed.await.is_err());
+    assert!(read_pending(h.as_ref(), None).await?.is_empty());
+    let before = h.doc_get(VIEW).await?.unwrap();
+    clock.advance(ttl);
+    let _third = Journal::acquire(h.clone(), "hgl-ai", "third", ttl).await?;
+    let after = h.doc_get(VIEW).await?.unwrap();
+    assert_eq!(before.value, after.value);
+    assert_ne!(before.revision, after.revision);
+    let private = "doc.lander.dispatch.hgl-ai";
+    h.doc_delete(private, h.doc_get(private).await?.unwrap().revision)
+        .await?;
+    assert!(Journal::acquire(h, "hgl-ai", "fourth", ttl).await.is_err());
+    Ok(())
+}
 
 #[tokio::test]
 async fn lease_takeover_preserves_task_and_fences_an_old_holder() -> anyhow::Result<()> {

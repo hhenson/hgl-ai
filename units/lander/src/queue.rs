@@ -1,7 +1,7 @@
 //! Open land asks. A request id replaces the retained note's stream and sequence.
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    About, Message,
+    About, Hub, Message,
     clock::{Time, compact},
     hub,
 };
@@ -60,12 +60,15 @@ pub enum Withdrawal {
     Reconcile,
 }
 
-pub(crate) fn key(repo: &str) -> Result<String> {
+const PUBLIC: &str = "doc.lander.queue.";
+
+pub(crate) fn token(repo: &str) -> Result<String> {
     ensure!(hub::is_repo(repo), "invalid queue repository");
-    Ok(format!(
-        "doc.lander.dispatch.{}",
-        hub::key_token(repo).map_err(anyhow::Error::msg)?
-    ))
+    hub::key_token(repo).map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn public_key(repo: &str) -> Result<String> {
+    Ok(format!("{PUBLIC}{}", token(repo)?))
 }
 
 fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
@@ -107,6 +110,10 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
 /// Read a public queue for display. The active ask can sort after another
 /// entry when both arrived in one second.
 pub fn read_document(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
+    ensure!(
+        crate::schema::accepts("doc.lander.queue.v1", value),
+        "invalid queue document"
+    );
     let asks = entries(repo, value)?;
     ensure!(
         asks.is_sorted_by_key(|a| (a.asked_at, a.pr)),
@@ -116,11 +123,43 @@ pub fn read_document(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
 }
 
 #[derive(Debug, Serialize)]
-pub struct PendingLandAsk<'a> {
+pub struct PendingLandAsk {
     #[serde(flatten)]
-    pub entry: &'a LandAsk,
+    pub entry: LandAsk,
     pub age_seconds: u64,
     pub overdue: bool,
+}
+
+/// Read only the public views. Age every row at the same hub clock reading.
+pub async fn read_pending(hub: &dyn Hub, repo: Option<&str>) -> Result<Vec<PendingLandAsk>> {
+    let mut asks = Vec::new();
+    if let Some(repo) = repo {
+        if let Some(doc) = hub.doc_get(&public_key(repo)?).await? {
+            asks = read_document(repo, &doc.value)?;
+        }
+    } else {
+        for key in hub.doc_keys(PUBLIC).await? {
+            let part = key.strip_prefix(PUBLIC).context("wrong queue key")?;
+            let repo = hub::read_key_token(part).map_err(anyhow::Error::msg)?;
+            let doc = hub.doc_get(&key).await?.context("missing listed queue")?;
+            asks.extend(read_document(&repo, &doc.value)?);
+        }
+    }
+    Ok(pending(asks, hub.clock().now()))
+}
+
+fn pending(mut asks: Vec<LandAsk>, now: Time) -> Vec<PendingLandAsk> {
+    asks.sort_by(|a, b| (a.asked_at, &a.repo, a.pr).cmp(&(b.asked_at, &b.repo, b.pr)));
+    asks.into_iter()
+        .map(|entry| {
+            let age_seconds = (now - entry.asked_at).num_seconds().max(0) as u64;
+            PendingLandAsk {
+                entry,
+                age_seconds,
+                overdue: age_seconds > OVERDUE_AFTER,
+            }
+        })
+        .collect()
 }
 
 impl LandAsk {
@@ -359,17 +398,7 @@ impl Queue {
         Ok(Withdrawal::Removed)
     }
 
-    pub fn pending(&self, now: Time) -> Vec<PendingLandAsk<'_>> {
-        self.display_order()
-            .into_iter()
-            .map(|entry| {
-                let age_seconds = (now - entry.asked_at).num_seconds().max(0) as u64;
-                PendingLandAsk {
-                    entry,
-                    age_seconds,
-                    overdue: age_seconds > OVERDUE_AFTER,
-                }
-            })
-            .collect()
+    pub fn pending(&self, now: Time) -> Vec<PendingLandAsk> {
+        pending(self.asks.clone(), now)
     }
 }

@@ -98,6 +98,7 @@ pub struct Journal {
     repo: String,
     queue: Queue,
     attempt: Option<Record>,
+    published: bool,
 }
 
 impl Journal {
@@ -107,7 +108,8 @@ impl Journal {
         holder: &str,
         ttl: chrono::Duration,
     ) -> Result<Self> {
-        let lease = lock_acquire(hub.clone(), &queue::key(repo)?, holder, ttl).await?;
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let lease = lock_acquire(hub.clone(), &name, holder, ttl).await?;
         let (queue, attempt) = match Self::restore(repo, lease.value()) {
             Ok(state) => state,
             Err(err) => {
@@ -115,13 +117,19 @@ impl Journal {
                 return Err(err);
             }
         };
-        Ok(Self {
+        let mut journal = Self {
             hub,
             lease,
             repo: repo.into(),
             queue,
             attempt,
-        })
+            published: false,
+        };
+        if let Err(err) = journal.publish_queue().await {
+            journal.release().await?;
+            return Err(err);
+        }
+        Ok(journal)
     }
 
     fn restore(repo: &str, value: &Value) -> Result<(Queue, Option<Record>)> {
@@ -161,7 +169,46 @@ impl Journal {
         Ok(self.lease.release().await?)
     }
     pub async fn refresh(&mut self) -> Result<()> {
-        Ok(self.lease.refresh().await?)
+        self.lease.refresh().await?;
+        if !self.published {
+            self.publish_queue().await?;
+        }
+        Ok(())
+    }
+
+    async fn confirm(&self) -> Result<()> {
+        let name = self.lease.name();
+        ensure!(
+            lock_get(self.hub.as_ref(), name).await?.as_ref() == Some(self.lease.record())
+                && self
+                    .hub
+                    .doc_get(name)
+                    .await?
+                    .is_some_and(|d| d.revision == self.lease.revision()),
+            "lost dispatch lease"
+        );
+        Ok(())
+    }
+
+    // Read the public revision *before* confirming the private lease. A
+    // takeover always replaces that revision, even if the view is unchanged,
+    // so a delayed update from the former holder cannot undo it.
+    async fn publish_queue(&mut self) -> Result<()> {
+        let key = queue::public_key(&self.repo)?;
+        let previous = self.hub.doc_get(&key).await?;
+        self.confirm().await?;
+        if self.lease.value() == &json!({}) {
+            // Even an empty view after a drop has spent request IDs.
+            // Never recreate the journal from a public view.
+            ensure!(previous.is_none(), "public queue without dispatch history");
+        } else if let Some(doc) = previous {
+            let view = self.queue.document();
+            self.hub.doc_update(&key, view, doc.revision).await?;
+        } else {
+            self.hub.doc_create(&key, self.queue.document()).await?;
+        }
+        self.published = true;
+        Ok(())
     }
 
     async fn save(&mut self, queue: Queue, attempt: Option<Record>) -> Result<()> {
@@ -172,26 +219,21 @@ impl Journal {
         fenced_write(&mut self.lease, token, value).await?;
         self.queue = queue;
         self.attempt = attempt;
-        Ok(())
+        self.published = false;
+        self.publish_queue().await
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
         let mut queue = self.queue.clone();
         queue.apply(msg, intake)?;
         if queue == self.queue {
-            // A replay owes a reply only. Check the lease and saved revision
-            // without writing a new revision or extending the lease.
-            let name = self.lease.name();
-            ensure!(
-                lock_get(self.hub.as_ref(), name).await?.as_ref() == Some(self.lease.record())
-                    && self
-                        .hub
-                        .doc_get(name)
-                        .await?
-                        .is_some_and(|d| d.revision == self.lease.revision()),
-                "lost dispatch lease"
-            );
-            return Ok(());
+            // A replay can owe the public write after the fenced save.
+            // Never renew the entry or extend the lease here.
+            return if self.published {
+                self.confirm().await
+            } else {
+                self.publish_queue().await
+            };
         }
         self.save(queue, self.attempt.clone()).await
     }

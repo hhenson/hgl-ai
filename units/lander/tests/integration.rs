@@ -378,6 +378,11 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     );
     let saved = journal.record().unwrap();
     assert_eq!(saved.review, check);
+    let public = "doc.lander.queue.demo";
+    let view = h.doc_get(public).await?.unwrap().value;
+    assert_eq!(view, journal.queue().document());
+    assert_eq!(view["asks"][0]["under_way"], true);
+    assert_eq!(view["asks"][0]["issue"], 12);
     let id = saved.landed_id();
     let doc = h.doc_get(KEY).await?.unwrap();
     for (path, bad) in [
@@ -452,6 +457,10 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     again.finish(&restarted).await?;
     assert_eq!(h.fetch(&id).await?.unwrap().place, event.place);
     assert!(again.queue().asks().is_empty());
+    assert_eq!(
+        h.doc_get(public).await?.unwrap().value,
+        json!({"repo":"demo","asks":[]})
+    );
     assert!(again.recover(&restarted).await?.is_none());
     msg.env.id = "retry".into();
     msg.place.seq += 1;
