@@ -32,7 +32,9 @@ the tester drains active work, releases its lock and returns the error.
 Redelivery reuses the saved value and retries transient hub failures
 before answering. If the command reports an unknown outcome, repeat
 the same command with `--id ID` using the printed request ID. Keep the
-same `--thread THREAD` if supplied.
+same `--thread THREAD` if supplied. For a request file, retry with
+`test override --request FILE --id ID` using the unchanged file.
+Run `test override` alone to list the available ways offline.
 
 The first `again` delivery binds the request ID, fixed envelope and body
 to one retry ID in a private hub document. Renewing the timestamp, deadline

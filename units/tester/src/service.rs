@@ -81,6 +81,8 @@ pub struct Tester {
     jobs: Worker,
 }
 impl Tester {
+    pub(crate) const WAYS: &[&str] = &["end", "fresh"];
+
     pub fn new(contracts: Contracts, jobs: Worker) -> Self {
         Self {
             contracts: Mutex::new(contracts),
@@ -95,7 +97,7 @@ impl Tester {
                 "evt.scheduler.tick",
             ])
             .override_versions(&[2])
-            .ways(&["end", "fresh"])
+            .ways(Self::WAYS)
     }
     fn check(&self, m: &Message) -> Result<()> {
         let id = match m.env.kind.as_str() {

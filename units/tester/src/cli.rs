@@ -13,6 +13,7 @@ use hgl_ai_kit::{
     hub::nats::NatsHub,
     settings::{self, HubSettings},
     testing::player::Contracts,
+    way::{SKIP, UNSKIP},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -46,6 +47,10 @@ impl Command for Test {
             args = &args[1..];
         }
         let (cmd, args) = args.split_first().context("expected test command")?;
+        if cmd == "override" && args.is_empty() && ctx.request.is_none() {
+            let ways = [Tester::WAYS, &[SKIP, UNSKIP]].concat();
+            return Ok(Done::new(json!(ways), ways.join("\n")));
+        }
         if cmd == "recipe" && args.len() == 1 {
             let r = crate::Recipe::parse(&std::fs::read_to_string(&args[0])?)?;
             return display(serde_json::to_value(r)?);
@@ -114,7 +119,22 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     served?;
     display(json!({"stopped":true}))
 }
-fn override_args(args: &[String]) -> Result<(Value, Option<&str>)> {
+fn override_id(value: &str) -> Result<&str> {
+    ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");
+    Ok(value)
+}
+
+fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Option<&str>)> {
+    // A request file supplies the entire body. Only the envelope ID can
+    // accompany it, so a retry preserves every field of the original ask.
+    if let Some(body) = request {
+        let id = match args {
+            [] => None,
+            [flag, value] if flag == "--id" => Some(override_id(value)?),
+            _ => bail!("override --request FILE [--id ID]"),
+        };
+        return Ok((body, id));
+    }
     let [way, item, rest @ ..] = args else {
         bail!("override WAY ITEM --reason REASON [--thread THREAD] [--id ID]")
     };
@@ -127,8 +147,7 @@ fn override_args(args: &[String]) -> Result<(Value, Option<&str>)> {
             "--thread" => b["thread"] = value.clone().into(),
             "--id" => {
                 ensure!(request_id.is_none(), "duplicate --id");
-                ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");
-                request_id = Some(value.as_str());
+                request_id = Some(override_id(value)?);
             }
             _ => bail!("unexpected option {flag}"),
         }
@@ -169,8 +188,8 @@ pub(crate) async fn client(
             Ok(Done::new(r, crate::summary::render(&s)))
         }
         "run" | "again" | "log" | "override" => {
-            let (mut b, request_id) = if cmd == "override" && !args.is_empty() {
-                override_args(args)?
+            let (mut b, request_id) = if cmd == "override" {
+                override_args(args, request)?
             } else {
                 (request.unwrap_or_else(|| json!({})), None)
             };
@@ -252,4 +271,18 @@ pub(crate) async fn client(
         }
         _ => bail!("unknown test command"),
     }
+}
+
+#[test]
+fn bare_override_lists_ways_without_a_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Ctx {
+        args: vec!["test".into(), "override".into()],
+        host_file: Some(dir.path().join("missing.toml")),
+        ..Ctx::default()
+    };
+    let done = Test.run(&ctx).unwrap();
+    let ways = ["end", "fresh", "skip", "unskip"];
+    assert_eq!(done.value, json!(ways));
+    assert_eq!(done.text.lines().collect::<Vec<_>>(), ways);
 }

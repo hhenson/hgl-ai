@@ -91,64 +91,89 @@ async fn replay_end(loss: Option<LostRead>) {
 #[tokio::test]
 async fn cli_retries_fresh_with_the_printed_request_id_and_thread() {
     for thread in [false, true] {
-        let e = Examples::new();
-        let mut p = Player::new(&e.roots()).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (built, server) = pack(&p).await;
-        let (w, mut service) = start(&p, &e, dir.path()).await;
-        deliver_build(&mut p, &mut service, &built).await;
-        w.drained().await;
-        let pass = events(&p, "evt.tester.verdict")[0].body.clone();
-        let run = pass["id"].as_str().unwrap();
-        let mut args = ["fresh", run, "--reason", "repeat"]
-            .map(String::from)
-            .to_vec();
-        if thread {
-            args.extend(["--thread".into(), "owner-118".into()]);
-        }
-        // Lose the first answer after the replacement has committed.
-        let gate = p.hub.gate(&format!("wrote:doc.tester.run.{run}"));
-        let operator = p.connect("operator");
-        let err = {
-            let call = crate::cli::client(operator.as_ref(), "override", &args, None);
-            tokio::pin!(call);
-            tokio::select! {
-                _ = gate.reached() => {}
-                result = &mut call => panic!("request ended before commitment: {result:?}"),
-            }
-            p.clock.advance(chrono::Duration::minutes(5));
-            call.await.unwrap_err().to_string()
-        };
-        let id = err.strip_prefix("outcome unknown for ").unwrap();
-        gate.open();
-        service
-            .wait(|s| s.answered.iter().any(|answer| answer == id))
-            .await;
-        args.extend(["--id".into(), id.into()]);
-        let done = crate::cli::client(operator.as_ref(), "override", &args, None)
-            .await
-            .unwrap();
-        assert_eq!(done.value["id"], id);
-        assert_eq!(done.value["state"], "done");
-        assert_eq!(done.value["repeated"], true);
-        let requests = events(&p, "req.tester.override");
-        assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|request| request.env.id == id));
-        assert_eq!(requests[0].body, requests[1].body);
-        assert_eq!(requests[1].body["item"]["id"], run);
-        assert!(requests[1].body.get("id").is_none());
-        let changes = events(&p, "evt.tester.override");
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].body["request"], id);
-        assert_eq!(
-            changes[0].body["thread"].as_str(),
-            thread.then_some("owner-118")
-        );
-        w.drained().await;
-        assert_eq!(events(&p, "evt.tester.verdict").len(), 2);
-        assert_eq!(events(&p, "req.builder.artifact").len(), 4);
-        service.stop().await.unwrap();
-        w.shutdown().await;
-        server.abort();
+        retry_fresh(FreshArgs::Positional { thread }).await;
     }
+}
+
+#[tokio::test]
+async fn cli_retries_fresh_with_the_entire_request_file_after_no_answer() {
+    retry_fresh(FreshArgs::File).await;
+}
+
+enum FreshArgs {
+    Positional { thread: bool },
+    File,
+}
+
+async fn retry_fresh(source: FreshArgs) {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    w.drained().await;
+    let pass = events(&p, "evt.tester.verdict")[0].body.clone();
+    let run = pass["id"].as_str().unwrap();
+    let mut args = vec!["test".to_owned(), "override".to_owned()];
+    let mut body = json!({"way": "fresh", "item": {"id":run}, "reason": "repeat"});
+    match source {
+        FreshArgs::File => {
+            body["thread"] = "owner-118".into();
+            body["item"]["repo"] = "demo".into();
+            let path = dir.path().join("override.json");
+            std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+            args.extend(["--request".into(), path.to_str().unwrap().into()]);
+        }
+        FreshArgs::Positional { thread } => {
+            args.extend(["fresh", run, "--reason", "repeat"].map(String::from));
+            if thread {
+                body["thread"] = "owner-118".into();
+                args.extend(["--thread".into(), "owner-118".into()]);
+            }
+        }
+    }
+    // Lose the first answer after the replacement has committed.
+    let gate = p.hub.gate(&format!("wrote:doc.tester.run.{run}"));
+    let operator = p.connect("operator");
+    let err = {
+        let call = run_override(operator.as_ref(), &args);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = gate.reached() => {}
+            result = &mut call => panic!("request ended before commitment: {result:?}"),
+        }
+        p.clock.advance(chrono::Duration::minutes(5));
+        call.await.unwrap_err().to_string()
+    };
+    let id = err.strip_prefix("outcome unknown for ").unwrap();
+    gate.open();
+    service
+        .wait(|s| s.answered.iter().any(|answer| answer == id))
+        .await;
+    args.extend(["--id".into(), id.into()]);
+    let done = run_override(operator.as_ref(), &args).await.unwrap();
+    assert_eq!(done.value["id"], id);
+    assert_eq!(done.value["state"], "done");
+    assert_eq!(done.value["repeated"], true);
+    let requests = events(&p, "req.tester.override");
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.env.id == id));
+    assert_eq!(requests[0].body, requests[1].body);
+    assert_eq!(requests[1].body, body);
+    let changes = events(&p, "evt.tester.override");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].body["request"], id);
+    assert_eq!(changes[0].body["thread"], body["thread"]);
+    w.drained().await;
+    assert_eq!(events(&p, "evt.tester.verdict").len(), 2);
+    assert_eq!(events(&p, "req.builder.artifact").len(), 4);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+async fn run_override(h: &dyn Hub, args: &[String]) -> anyhow::Result<hgl_ai_kit::command::Done> {
+    let ctx = hgl_ai_kit::command::parse(args, &mut std::io::empty())?;
+    crate::cli::client(h, &ctx.args[1], &ctx.args[2..], ctx.request).await
 }
