@@ -319,12 +319,31 @@ impl Ingress {
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if item["number"] == number
             && item["state"] == "open"
-            && crate::sha_at(&item, "/head/sha").is_some()
+            && let Some(head) = crate::sha_at(&item, "/head/sha")
         {
-            let assigned = self.ready.iter().any(|row| row.tracks(repo, &item));
+            let assignment = self.ready.iter().find(|row| row.tracks(repo, &item));
+            // A scan or webhook can see the same lagging PR index as
+            // Ready. Keep the exact tip and retry the entire snapshot
+            // before exposing a head or a thread count for the old tip.
+            if let Some(row) = assignment {
+                let tip = row
+                    .branch_tip(repo)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                if head != tip {
+                    record::observe_cursor(
+                        hub,
+                        &repo.repo,
+                        number,
+                        record::Observation::Branch(&tip),
+                    )
+                    .await?;
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+            }
             let observation = record::Observation::Snapshot {
                 pull: &item,
-                assigned,
+                assigned: assignment.is_some(),
             };
             record::observe_cursor(hub, &repo.repo, number, observation).await?;
         }

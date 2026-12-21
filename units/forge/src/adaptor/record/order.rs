@@ -62,7 +62,6 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
 
 pub(in crate::adaptor) enum Observation<'a> {
     Branch(&'a str),
-    Ready { pull: &'a Value, tip: &'a str },
     Snapshot { pull: &'a Value, assigned: bool },
 }
 
@@ -79,11 +78,6 @@ pub(in crate::adaptor) async fn observe_cursor(
 ) -> Outcome<(bool, sync::Progress)> {
     let (head, pull, assigned) = match observation {
         Observation::Branch(head) => (head, None, true),
-        Observation::Ready { pull, .. } => (
-            crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
-            Some(pull),
-            true,
-        ),
         Observation::Snapshot { pull, assigned } => (
             crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
             Some(pull),
@@ -131,12 +125,7 @@ pub(in crate::adaptor) async fn observe_cursor(
         .map(|_| crate::sha_at(&cursor.value, "/observed_head").ok_or(BAD))
         .transpose()?;
     let last = seen.moves.last().map(String::as_str).or(first).or(previous);
-    // The exact branch ref can advance before the PR index. Seeing the
-    // unchanged published PR while its first new tip is provisional is
-    // not a second move. The final ref read still records any reversal.
-    let lagging =
-        !moved && matches!(observation, Observation::Ready { tip, .. } if first == Some(tip));
-    if last == Some(head) || lagging {
+    if last == Some(head) {
         if tracked && !legacy {
             return Ok((moved, seen));
         }

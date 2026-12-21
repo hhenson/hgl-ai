@@ -393,7 +393,20 @@ async fn apply(
         return Err(refuse());
     }
     let request = attempt.request(&work.id);
-    let base = if let Some(pr) = intent.pr.or(intent.created) {
+    // A lost POST response leaves a claim but no PR number. Recover
+    // ownership before reading the ref, since even a stale Ready may
+    // be the only witness to a move. Recheck the PR after comparison.
+    let known = intent.pr.or(intent.created);
+    let tracking = if !intent.unsent && known.is_none() {
+        let pr = ready.branch_pr().await?.ok_or_else(retry)?;
+        if pr == issue || work.pr.is_some_and(|p| p != pr) {
+            return Err(refuse());
+        }
+        Some(pr)
+    } else {
+        known
+    };
+    let base = if let Some(pr) = tracking {
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
         if attempt == Attempt::Delivery
@@ -404,6 +417,9 @@ async fn apply(
             return Ok(());
         }
         record::resume(hub, &pending).await.map_err(|_| retry())?;
+        if known.is_none() {
+            ready.current(&intent, pr).await?;
+        }
         ready.live(Some((hub, pr))).await?
     } else {
         ready.live(None).await?
@@ -480,7 +496,7 @@ async fn apply(
         }
     };
     if number == issue
-        || intent.pr.or(intent.created).is_some_and(|p| p != number)
+        || tracking.or(intent.created).is_some_and(|p| p != number)
         || work.pr.is_some_and(|p| p != number)
     {
         return Err(refuse());
@@ -492,21 +508,21 @@ async fn apply(
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
-    let observation = record::Observation::Ready {
-        pull: &pull,
-        tip: head,
-    };
-    let (moved, progress) = record::observe_cursor(hub, name, number, observation)
-        .await
-        .map_err(|_| retry())?;
-    // The live ref can supersede Ready while the PR still shows the
-    // intervening head. Save that visit before rechecking both tips.
+    // The PR index can trail either exact ref read. Only use the PR
+    // snapshot once it agrees with both, never as an intervening move.
     if ready.live(Some((hub, number))).await? != base
         || pull["base"]["sha"] != base
         || pull["head"]["sha"] != head
     {
         return Err(retry());
     }
+    let observation = record::Observation::Snapshot {
+        pull: &pull,
+        assigned: true,
+    };
+    let (moved, progress) = record::observe_cursor(hub, name, number, observation)
+        .await
+        .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
         hub.doc_update(&key, json!(intent), revision)

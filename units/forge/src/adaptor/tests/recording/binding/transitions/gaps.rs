@@ -568,6 +568,64 @@ async fn unbound_opening_keeps_the_first_deferred_move_across_restart() {
 const RETURN: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
 #[tokio::test(start_paused = true)]
+async fn ready_does_not_count_a_lagging_pr_as_two_more_moves() {
+    lagging_index(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_does_not_rewind_to_the_lagging_pr_between_ready_attempts() {
+    lagging_index(true).await;
+}
+
+async fn lagging_index(scan: bool) {
+    let (bus, state, ingress) = opened().await;
+    let b = at(&ingress, &state, NEXT);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    let c = at(&ingress, &state, RETURN);
+    state.lock().unwrap().pulls[1]["head"]["sha"] = json!(NEXT);
+    // The ref is at C83 throughout Ready, while the PR still shows B82.
+    assert!(matches!(apply(&ingress, &c).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    if scan {
+        let before = bus.stored().len();
+        let deferred = restarted.reconcile().await.unwrap();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].1, 40);
+        assert_eq!(
+            delivery(&restarted, sync_hook(&state)).await,
+            Err(StatusCode::BAD_GATEWAY)
+        );
+        assert_eq!(bus.stored().len(), before);
+    }
+    {
+        let mut f = state.lock().unwrap();
+        f.pulls[1]["head"]["sha"] = json!(RETURN);
+        f.timeline = json!([push(81, HEAD), push(82, NEXT), push(83, RETURN)]);
+        f.ref_updates = vec![NEXT, RETURN];
+    }
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(apply(&restarted, &c).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.iter().filter(|e| e.body["push"] == 83).count(), 1);
+    let bound = events.last().unwrap();
+    assert_eq!(
+        bound.env.about.as_ref().unwrap().head.as_deref(),
+        Some(RETURN)
+    );
+    assert_eq!(bound.body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_create_reply_keeps_a_stale_readys_tip_across_restart() {
+    let (bus, state, ingress) = unbound_opening().await;
+    let c = at(&ingress, &state, RETURN);
+    at(&ingress, &state, NEXT);
+    assert!(matches!(apply(&ingress, &c).await, Handled::Refused(_)));
+    reject_old_push(bus, state.clone(), false).await;
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn stale_ready_keeps_the_final_branch_tip_across_restart() {
     let (bus, state, ingress) = opened().await;
     let c = at(&ingress, &state, RETURN);
@@ -616,8 +674,7 @@ async fn expired_legacy_opening_keeps_the_first_move_despite_deferred_scans() {
     legacy_move(true).await;
 }
 
-async fn legacy_move(expired: bool) {
-    let (bus, state, ingress) = opened().await;
+async fn legacy_cursor(ingress: &Ingress, expired: bool) -> String {
     let key = format!(
         "doc.forge.last.{}",
         crate::fact::digest(&("demo", None::<u64>, 40, "open"))
@@ -632,6 +689,39 @@ async fn legacy_move(expired: bool) {
         .doc_update(&key, legacy, saved.revision)
         .await
         .unwrap();
+    key
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_legacy_opening_is_not_a_post_opening_move() {
+    let (bus, state, ingress) = opened().await;
+    legacy_cursor(&ingress, true).await;
+    // The exact A81 observation survives, but comparison fails before
+    // the PR snapshot can confirm that the legacy digest still matches.
+    state.lock().unwrap().unavailable = true;
+    assert!(matches!(
+        apply(&ingress, &ready_note(&ingress)).await,
+        Handled::Stuck(_)
+    ));
+    state.lock().unwrap().unavailable = false;
+    let restarted = start(&bus, &state);
+    let b = at(&restarted, &state, NEXT);
+    histories(&state, 82);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(apply(&restarted, &b).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.iter().filter(|e| e.body["push"] == 82).count(), 1);
+    let bound = events.last().unwrap();
+    assert_eq!(
+        bound.env.about.as_ref().unwrap().head.as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(bound.body["whole"], true);
+}
+
+async fn legacy_move(expired: bool) {
+    let (bus, state, ingress) = opened().await;
+    let key = legacy_cursor(&ingress, expired).await;
     let restarted = start(&bus, &state);
     at(&restarted, &state, RETURN);
     let b = at(&restarted, &state, NEXT);

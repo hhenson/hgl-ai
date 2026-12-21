@@ -1,5 +1,5 @@
 //! Forgejo checks and the single create operation for a task branch.
-use super::{Hub, Intent, Ready, Result, record, refuse, retry};
+use super::{Assignment, ForgejoForge, Hub, Intent, Ready, Result, record, refuse, retry};
 use crate::{
     MAX_JSON,
     http::{Method, Request},
@@ -8,39 +8,41 @@ use crate::{
 use hgl_ai_kit::hub::is_repo;
 use serde_json::{Value, json};
 
+impl Assignment {
+    pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
+        tip(repo, &self.branch).await
+    }
+}
+
+async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
+    let api = repo.repo_api(&repo.repo).map_err(|_| refuse())?;
+    let suffix = format!("heads/{branch}");
+    let rows = repo
+        .get_opt("branch ref", &format!("{api}/git/refs/{suffix}"), MAX_JSON)
+        .await
+        .map_err(|_| retry())?
+        .ok_or_else(refuse)?;
+    // Forgejo returns a prefix search, even for a full branch name.
+    let name = format!("refs/{suffix}");
+    let mut exact = rows
+        .as_array()
+        .ok_or_else(retry)?
+        .iter()
+        .filter(|row| row["ref"] == name);
+    let row = exact.next().ok_or_else(refuse)?;
+    if exact.next().is_some() || row["object"]["type"] != "commit" {
+        return Err(refuse());
+    }
+    sha_at(row, "/object/sha")
+        .map(str::to_owned)
+        .ok_or_else(refuse)
+}
+
 impl Ready<'_> {
     fn api(&self) -> Result<String> {
         self.repo
             .repo_api(&self.assignment.repo)
             .map_err(|_| refuse())
-    }
-
-    async fn tip(&self, branch: &str) -> Result<String> {
-        let suffix = format!("heads/{branch}");
-        let rows = self
-            .repo
-            .get_opt(
-                "branch ref",
-                &format!("{}/git/refs/{suffix}", self.api()?),
-                MAX_JSON,
-            )
-            .await
-            .map_err(|_| retry())?
-            .ok_or_else(refuse)?;
-        // Forgejo returns a prefix search, even for a full branch name.
-        let name = format!("refs/{suffix}");
-        let mut exact = rows
-            .as_array()
-            .ok_or_else(retry)?
-            .iter()
-            .filter(|row| row["ref"] == name);
-        let row = exact.next().ok_or_else(refuse)?;
-        if exact.next().is_some() || row["object"]["type"] != "commit" {
-            return Err(refuse());
-        }
-        sha_at(row, "/object/sha")
-            .map(str::to_owned)
-            .ok_or_else(refuse)
     }
 
     // For an existing PR the caller holds its lock. A stale Ready can
@@ -62,8 +64,8 @@ impl Ready<'_> {
         {
             return Err(refuse());
         }
-        let base = self.tip(self.base).await?;
-        let tip = self.tip(&row.branch).await?;
+        let base = tip(self.repo, self.base).await?;
+        let tip = row.branch_tip(self.repo).await?;
         if let Some((hub, pr)) = tracking {
             record::observe_cursor(hub, &row.repo, pr, record::Observation::Branch(&tip))
                 .await

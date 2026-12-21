@@ -55,6 +55,17 @@ pub(super) async fn prove_current(
     let mut tip = initial;
     let mut visits = 0;
     let mut pending = progress.moves.as_slice();
+    // A legacy cursor can outlive its opening event. With no known
+    // predecessor or push position, the first observed ref may still
+    // be the opening itself. Match it there once, keeping it in the
+    // visit history so a later return remains ambiguous.
+    if progress.through == 0
+        && progress.gap_start.is_none()
+        && let Some((first, rest)) = pending.split_first()
+        && first == &tip
+    {
+        pending = rest;
+    }
     for (action, (id, target)) in updates.iter().zip(targets) {
         tip = transition(action, &tip)?;
         if target.as_ref().is_some_and(|head| head != &tip) {
