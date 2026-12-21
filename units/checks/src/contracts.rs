@@ -227,12 +227,32 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             before.insert(path, schema);
         }
     }
-    let old_schemas = head_schemas
+    let mut old_schemas: BTreeMap<_, _> = head_schemas
         .iter()
         .filter(|(path, _)| !touched.contains(**path))
         .chain(&before)
         .map(|(&path, schema)| (path, schema))
         .collect();
+    // Only contract roots need the schema suffix. Follow their references
+    // through any file in the base, reading each reachable alias once.
+    let mut pending = Vec::new();
+    for (path, schema) in &old_schemas {
+        schema::referenced_files(path, schema, &mut pending);
+    }
+    let mut aliases = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if let Some(&path) = was.get(path.as_str())
+            && !old_schemas.contains_key(path)
+            && seen.insert(path)
+            && let Some(text) = base.read(path)?
+            && let Ok(value) = serde_json::from_str::<Value>(&text)
+        {
+            schema::referenced_files(path, &value, &mut pending);
+            aliases.push((path, value));
+        }
+    }
+    old_schemas.extend(aliases.iter().map(|(path, value)| (*path, value)));
     let shared = schema::shared_targets(&old_schemas);
     for path in touched {
         if !present.contains(path) || !was.contains(path) {
@@ -484,6 +504,63 @@ mod tests {
                 json!({"b":"y"}).to_string(),
             ));
             assert_eq!(rules(head, Some(base)), expected, "{caller}");
+        }
+    }
+
+    #[test]
+    fn a_reference_can_pass_through_a_file_of_any_name() {
+        let old = json!({"type": "object", "properties": {"a": {}}});
+        let mut new = old.clone();
+        new["properties"]["b"] = json!({});
+        new["oneOf"] = json!([{}, {"required": ["a", "b"]}]);
+        let files = |id: &str, schema: Value, ok: Value| {
+            [
+                (
+                    format!("contracts/demo/{id}.v1.schema.json"),
+                    schema.to_string(),
+                ),
+                (
+                    format!("contracts/demo/{id}.v1.examples/ok/one.json"),
+                    ok.to_string(),
+                ),
+                (
+                    format!("contracts/demo/{id}.v1.examples/bad/one.json"),
+                    "1".into(),
+                ),
+            ]
+        };
+        for name in ["alias.json", "alias"] {
+            let mut base = Vec::from(files("target", old.clone(), json!({"a": "x"})));
+            base.extend(files(
+                "caller",
+                json!({"$ref": name, "required": ["b"]}),
+                json!({"b": "y"}),
+            ));
+            let alias = format!("contracts/demo/{name}");
+            base.push((
+                alias.clone(),
+                json!({"$ref": "target.v1.schema.json"}).to_string(),
+            ));
+            let mut head = with(
+                base.clone(),
+                "contracts/demo/target.v1.schema.json",
+                &new.to_string(),
+            );
+            head.push((
+                "contracts/demo/target.v1.examples/ok/two.json".into(),
+                r#"{"b":"y"}"#.into(),
+            ));
+            for tree in [
+                head.clone(),
+                with(head.clone(), &alias, "{}"),
+                without(head.clone(), &alias),
+            ] {
+                assert_eq!(rules(tree, Some(base.clone())), ["stricter"], "{name}");
+            }
+            // Without a sibling constraint, an alias is just a bare reference.
+            let caller = "contracts/demo/caller.v1.schema.json";
+            let bare = json!({"$ref": name}).to_string();
+            assert!(rules(with(head, caller, &bare), Some(with(base, caller, &bare))).is_empty());
         }
     }
 

@@ -70,10 +70,16 @@ pub(crate) fn shared_targets(schemas: &BTreeMap<&str, &Value>) -> BTreeSet<Strin
         if let Some(schema) = schemas.get(path.as_str())
             && shared.insert(path.clone())
         {
-            references(schemas, &path, schema, true, vec![], &mut pending);
+            referenced_files(&path, schema, &mut pending);
         }
     }
     shared
+}
+
+/// With the whole file treated as shared, every reference is followed
+/// regardless of its siblings. This pass needs no resolved targets.
+pub(crate) fn referenced_files(path: &str, schema: &Value, pending: &mut Vec<String>) {
+    references(&BTreeMap::new(), path, schema, true, vec![], pending);
 }
 
 /// Resolve a contract-relative path in the input tree (also used for requests).
