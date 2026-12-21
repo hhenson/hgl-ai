@@ -379,8 +379,8 @@ async fn replay_committed_unskip(change: &str) {
     let pending = record::key("demo", 40);
     let mut committed = hub.doc_watch(&pending).await.unwrap();
     let aside = "doc.forge.aside.blocked";
-    bus.cut("evt.forge.pr", 0);
-    bus.cut("evt.forge.pr", 0);
+    bus.cut("evt.forge.review", 0);
+    bus.cut("evt.forge.review", 0);
     // The attempt acquires its lease but cannot renew it.
     bus.cut(aside, 1);
     first_hub

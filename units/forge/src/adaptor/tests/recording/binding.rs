@@ -131,6 +131,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => json!([{"number":40}]),
             "issues/40" => json!({"number":40,"pull_request":{}}),
+            "pulls/40/reviews?limit=50" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
             }
@@ -242,7 +243,7 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
     };
     delivery(&service, hook()).await.unwrap();
     assert_eq!(
-        bus.stored()[0].decode().unwrap().env.about.unwrap().issue,
+        bus.stored()[1].decode().unwrap().env.about.unwrap().issue,
         None
     );
     drop(service);
@@ -260,10 +261,16 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
         .iter()
         .map(|s| s.decode().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 4);
-    assert_eq!(bus.sent_calls().len(), 4);
-    let bound = &messages[2];
-    assert_ne!(messages[0].env.id, bound.env.id);
+    assert_eq!(messages.len(), 6);
+    assert_eq!(bus.sent_calls().len(), 6);
+    for i in [0, 3] {
+        assert_eq!(
+            messages[i].body,
+            json!({"kind":"review-threads","blocking":0})
+        );
+    }
+    let bound = &messages[4];
+    assert_ne!(messages[1].env.id, bound.env.id);
     let about = bound.env.about.as_ref().unwrap();
     assert_eq!(
         (
@@ -308,7 +315,7 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
     let restarted = start(&bus, &state);
     assert_eq!(apply(&restarted, &msg).await, Handled::Done);
     assert_eq!(apply(&restarted, &old).await, Handled::Done);
-    let latest = bus.stored()[2].decode().unwrap().env.about.unwrap();
+    let latest = bus.stored()[4].decode().unwrap().env.about.unwrap();
     assert_eq!(latest.head.as_deref(), Some(NEXT));
     assert_eq!(latest.issue, Some(12));
     for change in ["stamp", "closed", "foreign", "retarget", "paths"] {
@@ -332,7 +339,7 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
             "{change}"
         );
     }
-    assert_eq!(bus.stored().len(), 4);
+    assert_eq!(bus.stored().len(), 6);
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 

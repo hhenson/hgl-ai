@@ -133,8 +133,8 @@ async fn contracts_for_signed_facts_and_read() {
         .into_iter()
         .map(|s| s.decode().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(messages.len(), examples.len());
-    assert_eq!(bus.sent_calls().len(), examples.len());
+    assert_eq!(messages.len(), examples.len() + 1);
+    assert_eq!(bus.sent_calls().len(), messages.len());
     for m in &messages {
         let errors = contract::check(
             &[dir.path().to_owned()],
@@ -144,11 +144,15 @@ async fn contracts_for_signed_facts_and_read() {
         assert!(errors.is_empty(), "{errors:?}");
     }
     assert_eq!(messages[1].body["names"], json!(["unit:sample", "ready"]));
-    assert_eq!(messages[2].env.about.as_ref().unwrap().pr, Some(40));
-    assert_eq!(messages[2].env.about.as_ref().unwrap().issue, None);
-    assert_eq!(messages[4].body["body"], "comment");
-    assert_eq!(messages[5].body["blocking"], Value::Null);
-    assert_eq!(messages[5].body["body"], "approved");
+    assert_eq!(messages[3].env.about.as_ref().unwrap().pr, Some(40));
+    assert_eq!(messages[3].env.about.as_ref().unwrap().issue, None);
+    assert_eq!(
+        messages[2].body,
+        json!({"kind":"review-threads","blocking":null})
+    );
+    assert_eq!(messages[5].body["body"], "comment");
+    assert_eq!(messages[6].body["blocking"], Value::Null);
+    assert_eq!(messages[6].body["body"], "approved");
 }
 
 #[tokio::test(start_paused = true)]

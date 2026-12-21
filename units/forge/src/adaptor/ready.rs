@@ -2,7 +2,7 @@
 //! the branch. The forge assigns the PR number. A SHA proves neither.
 use super::{Delivery, ForgejoForge, Ingress, Settings, record};
 use crate::{
-    fact::{Binding, digest, exact_commit},
+    fact::{Binding, ForgeFact, digest, exact_commit},
     invalid,
 };
 use hgl_ai_kit::{
@@ -486,10 +486,14 @@ async fn apply(
     }
     let payload = json!({"action":"opened","pull_request":pull});
     let mut events = ingress
-        .observations(repo, Delivery::PullRequest, &payload, None)
+        .observations(repo, Delivery::PullRequest, &payload, None, vec![])
         .await
         .map_err(|_| retry())?;
-    events.first_mut().ok_or_else(retry)?.binding = Some(Binding { issue, files });
+    events
+        .iter_mut()
+        .find(|e| matches!(e.forge, ForgeFact::PullRequestOpened))
+        .ok_or_else(retry)?
+        .binding = Some(Binding { issue, files });
     let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip

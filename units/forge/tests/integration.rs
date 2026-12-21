@@ -168,7 +168,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
     let settings = json!({"forge":{
         "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
         "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
-        "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label"],
+        "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label","pull_request_review"],
         "ready":[{"repo":"demo","issue":99,"branch":"work/99","bridge":"bridge.host-a",
             "label":"ready","paths":["units/demo/"],"writer_id":7}],
         "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
@@ -248,6 +248,9 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 204
             );
             ready::observe(&bridge, &mut events).await;
+            if first {
+                ready::approval(&client, &url, &mut events).await;
+            }
             // The publication precedes the kit's ack of Ready. Wait for
             // the same service loop to accept another request before kill.
             let reply = operator

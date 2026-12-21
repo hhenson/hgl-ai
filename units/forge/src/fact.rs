@@ -15,6 +15,8 @@ pub(crate) struct Event {
     pub commit: Option<String>,
     pub forge: ForgeFact,
     pub review: Option<serde_json::Value>,
+    /// Count to publish only if a delayed sync introduces an intermediate head.
+    pub push_blocking: Option<u64>,
     /// Provider evidence for a closed PR, kept out of the v1 body.
     pub close_id: Option<u64>,
     /// Only a checked Ready snapshot carries the task and its comparison.
@@ -118,6 +120,10 @@ pub enum ForgeFact {
     Review {
         review: u64,
         verdict: ReviewVerdict,
+        blocking: Option<u64>,
+    },
+    ReviewThreads {
+        blocking: Option<u64>,
     },
     Push {
         reference: String,
@@ -159,6 +165,7 @@ impl ForgeFact {
             commit: commit.map(str::to_owned),
             forge: self,
             review: None,
+            push_blocking: None,
             close_id: None,
             binding: None,
         };
@@ -175,7 +182,7 @@ impl ForgeFact {
             Self::CommentCreated { .. }
             | Self::CommentEdited { .. }
             | Self::CommentDeleted { .. } => "comment",
-            Self::Review { .. } => "review",
+            Self::Review { .. } | Self::ReviewThreads { .. } => "review",
             Self::Push { .. } => "push",
             Self::PullRequestOpened
             | Self::PullRequestLabelled { .. }
@@ -247,6 +254,7 @@ impl ForgeFact {
                     && event.pr.is_some()
                     && event.commit.as_deref().is_some_and(exact_commit)
             }
+            Self::ReviewThreads { .. } => event.pr.is_some() && event.commit.is_some(),
             Self::Push {
                 reference,
                 before,
