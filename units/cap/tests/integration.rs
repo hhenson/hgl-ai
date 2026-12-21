@@ -658,3 +658,154 @@ fn stop_is_forwarded_and_reported_once() {
     assert_eq!(record["result"]["forwarded"], true);
     assert_eq!(record["result"]["stopped"], true);
 }
+
+#[test]
+fn agy_run_and_resume_read_only_the_selected_native_login() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let native = home.join(".gemini/antigravity-cli");
+    let session = root.join("login/sessions/mine");
+    let links = session.join(".gemini/antigravity-cli");
+    for path in [
+        &native,
+        &links,
+        &root.join("login/sessions/other"),
+        &root.join("task"),
+        &root.join("test"),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for name in [
+        "task/source",
+        "binding.json",
+        "home/service.key",
+        "login/service.key",
+        "login/.credentials.json",
+        "login/sessions/other/state",
+        "home/.gemini/antigravity-cli/private",
+    ] {
+        fs::write(root.join(name), "fixture").unwrap();
+    }
+    symlink(
+        root.join("login/.credentials.json"),
+        session.join(".credentials.json"),
+    )
+    .unwrap();
+    let legacy = "antigravity-oauth-token";
+    let unified = "antigravity-oauth-token-unified";
+    let sidecar = "antigravity-oauth-token-unified-session";
+    for name in [legacy, unified, sidecar] {
+        fs::write(native.join(name), name).unwrap();
+    }
+    let seat = root.join("seat-agy");
+    fs::write(&seat, r#"#!/bin/sh
+set -eu
+test "$HOME" = "$PWD/home"
+native="$HOME/.gemini/antigravity-cli"
+session="$PWD/login/sessions/mine"
+cat task/source binding.json >/dev/null
+for dir in "$HOME" "$HOME/.gemini" "$native" login login/sessions; do
+    if ls "$dir" >/dev/null 2>&1; then exit 10; fi
+done
+for file in home/service.key login/service.key "$native/private" login/.credentials.json login/sessions/other/state; do
+    if cat "$file" 2>/dev/null; then exit 11; fi
+done
+if (echo forbidden > login/sessions/other/state) 2>/dev/null; then exit 12; fi
+if [ "$PROFILE" = reviewer ]; then
+    if (echo forbidden > task/source) 2>/dev/null; then exit 13; fi
+    if (echo forbidden > task/out) 2>/dev/null; then exit 14; fi
+else
+    echo ok > task/out
+fi
+# The adaptor passes the binding as HOME to the CLI.
+export HOME="$session"
+for name in antigravity-oauth-token antigravity-oauth-token-unified antigravity-oauth-token-unified-session; do
+    link="$HOME/.gemini/antigravity-cli/$name"
+    case " $SELECTED " in
+        *" $name "*)
+            test "$(cat "$link")" = "$name"
+            cmp "$native/$name" "$link"
+            if (echo forbidden > "$link") 2>/dev/null; then exit 15; fi
+            if (echo forbidden > "$native/$name") 2>/dev/null; then exit 16; fi ;;
+        *)
+            if cat "$native/$name" 2>/dev/null; then exit 17; fi
+            if cat "$link" 2>/dev/null; then exit 18; fi ;;
+    esac
+done
+if [ "${6:-}" = --resume ]; then
+    test "$(cat "$HOME/state")" = "$7"
+    echo resumed
+else
+    echo conversation > "$HOME/state"
+    echo started
+fi
+"#).unwrap();
+    fs::set_permissions(&seat, fs::Permissions::from_mode(0o700)).unwrap();
+    for selected in [&[unified, sidecar][..], &[legacy], &[]] {
+        for &name in selected {
+            symlink(native.join(name), links.join(name)).unwrap();
+        }
+        if selected.is_empty() {
+            symlink(root.join("home/service.key"), links.join(unified)).unwrap();
+        }
+        for (profile, tree) in [
+            ("implementor", &["--writable", "task"][..]),
+            ("reviewer", &[]),
+            ("reviewer", &["--writable", "test"]),
+        ] {
+            for resume in [&[][..], &["--resume", "conversation"]] {
+                let args = [
+                    &["1G", "--profile", profile],
+                    tree,
+                    &[
+                        "--writable",
+                        "login/sessions/mine",
+                        "--",
+                        "./seat-agy",
+                        "run",
+                        "--cwd",
+                        "task",
+                        "--binding",
+                        "binding.json",
+                    ],
+                    resume,
+                ]
+                .concat();
+                let out = cap(&args)
+                    .current_dir(&root)
+                    .env("HOME", &home)
+                    .env_remove("HGL_AI_HOST_FILE")
+                    .env_remove("XDG_CONFIG_HOME")
+                    .env("PROFILE", profile)
+                    .env("SELECTED", selected.join(" "))
+                    .output()
+                    .unwrap();
+                if checked_sandbox_run(&args, &out) {
+                    let expected = if resume.is_empty() {
+                        "started\n"
+                    } else {
+                        "resumed\n"
+                    };
+                    assert_eq!(out.stdout, expected.as_bytes());
+                    if profile == "implementor" {
+                        fs::remove_file(root.join("task/out")).unwrap();
+                    }
+                    if !resume.is_empty() {
+                        fs::remove_file(session.join("state")).unwrap();
+                    }
+                }
+                assert!(!root.join("task/out").exists());
+            }
+        }
+        for name in [legacy, unified, sidecar] {
+            assert_eq!(fs::read_to_string(native.join(name)).unwrap(), name);
+            if links.join(name).is_symlink() {
+                fs::remove_file(links.join(name)).unwrap();
+            }
+        }
+    }
+}

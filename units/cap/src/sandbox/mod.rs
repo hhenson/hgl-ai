@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod agy;
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -68,24 +69,13 @@ struct LaunchOptions {
     writable: Vec<PathBuf>,
     read: Vec<PathBuf>,
     credential: Option<PathBuf>,
+    agy: Option<agy::Login>,
     host: Option<PathBuf>,
 }
 
 // Derive the grant from the selected binding's parent, never from the link.
-fn login_file(
-    profile: Profile,
-    writable: &[PathBuf],
-    program: &Path,
-    args: &[OsString],
-) -> Option<PathBuf> {
-    let binding = match (profile, writable) {
-        (Profile::Reviewer, [session]) => session,
-        _ => writable.get(1)?,
-    };
+fn login_file(binding: &Path, program: &Path, args: &[OsString]) -> Option<PathBuf> {
     let sessions = binding.parent()?;
-    if sessions.file_name()? != "sessions" {
-        return None;
-    }
     let name = if program.file_name()? == "seat-codex" {
         if args.first()? != "run" {
             return None;
@@ -123,13 +113,44 @@ impl LaunchOptions {
         program: &Path,
         args: &[OsString],
     ) -> io::Result<Self> {
+        Self::with_home(
+            profile,
+            writable,
+            program,
+            args,
+            seatbelt::service_home().ok(),
+        )
+    }
+
+    fn with_home(
+        profile: Profile,
+        writable: &[PathBuf],
+        program: &Path,
+        args: &[OsString],
+        home: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        let role = profile.role();
+        let is_agy = role == Role::Seat && program.file_name() == Some(OsStr::new("seat-agy"));
+        let agy_run = is_agy && args.first().is_some_and(|arg| arg == "run");
+        let session_index = match (profile, writable) {
+            (Profile::Reviewer, [_]) => 0,
+            _ => 1,
+        };
         let writable = writable
             .iter()
-            .map(|dir| seatbelt::writable_root(&std::path::absolute(dir)?))
+            .enumerate()
+            .map(|(index, dir)| {
+                let path = std::path::absolute(dir)?;
+                let root = seatbelt::writable_root(&path)?;
+                if agy_run && index == session_index && root != path {
+                    return Err(io::Error::other("redirected Agy session directory"));
+                }
+                Ok(root)
+            })
             .collect::<io::Result<Vec<_>>>()?;
-        let role = profile.role();
         let mut read = vec![program.canonicalize()?];
         let mut credential = None;
+        let mut agy = None;
         let mut host = None;
         // The seat adaptor needs its binding document and checkout. A reviewer's
         // checkout can differ from the writable test tree.
@@ -138,7 +159,18 @@ impl LaunchOptions {
                 .file_name()
                 .is_some_and(|s| s.as_encoded_bytes().starts_with(b"seat-"))
         {
-            credential = login_file(profile, &writable, program, args);
+            let session = writable
+                .get(session_index)
+                .map(PathBuf::as_path)
+                .filter(|dir| {
+                    dir.parent().and_then(Path::file_name) == Some(OsStr::new("sessions"))
+                });
+            if agy_run {
+                let home = home.ok_or_else(|| io::Error::other("service HOME is missing"))?;
+                agy = Some(agy::Login::new(home, session));
+            } else if !is_agy {
+                credential = session.and_then(|dir| login_file(dir, program, args));
+            }
             let mut args = args.iter();
             while let Some(arg) = args.next() {
                 if arg == "--" {
@@ -168,6 +200,7 @@ impl LaunchOptions {
             writable,
             read,
             credential,
+            agy,
             host,
         })
     }
@@ -291,6 +324,15 @@ impl Launch {
         if let Some(path) = &opts.credential {
             run.grant_login_file(path);
         }
+        if let Some(login) = &opts.agy {
+            run.check_seat_roots(work, opts.writable.get(1).map(PathBuf::as_path))?;
+            // Only the adaptor sees the original HOME. HUB_CONFIG and the
+            // scratch grants still refer to Seatbelt's private directory.
+            run.set_env("HOME", &login.home);
+            for path in &login.files {
+                run.grant_login_file(path);
+            }
+        }
         if let Some(host) = &opts.host {
             let granted = run.grant(host, false)?;
             run.set_env(hgl_ai_kit::settings::HOST_FILE_ENV, granted);
@@ -355,10 +397,7 @@ fn check_login_file(adaptor: &str, name: &str) {
     );
     assert_eq!(reads(Profile::Reviewer, &[tree]), None);
     if adaptor == "seat-codex" {
-        assert_eq!(
-            login_file(Profile::Reviewer, sole, &program, &["usage".into()]),
-            None
-        );
+        assert_eq!(login_file(&mine, &program, &["usage".into()]), None);
         assert_eq!(reads(Profile::Build, both), None);
     }
 
@@ -393,6 +432,14 @@ fn seatbelt_grants_only_the_login_file_and_keeps_review_checkouts_read_only() {
     for (program, name) in [
         ("seat-example", ".credentials.json"),
         ("seat-codex", "auth.json"),
+        (
+            "seat-agy",
+            ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+        ),
+        (
+            "seat-agy",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+        ),
     ] {
         check_seatbelt(program, name, Profile::Reviewer, false);
         check_seatbelt(program, name, Profile::Reviewer, true);
@@ -415,24 +462,39 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     let program = root.join(adaptor);
     std::fs::write(&program, []).unwrap();
     let credential = root.join(name);
-    std::fs::write(&credential, "fixture").unwrap();
     let link = mine.join(name);
-    std::os::unix::fs::symlink(&credential, &link).unwrap();
+    let sibling = other.join(name);
+    for path in [&credential, &link, &sibling] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    let mut files = vec![credential.clone()];
+    if name.ends_with("-unified") {
+        files.push(root.join(format!("{name}-session")));
+    }
+    for file in &files {
+        std::fs::write(file, "fixture").unwrap();
+        std::os::unix::fs::symlink(file, mine.join(file.strip_prefix(&root).unwrap())).unwrap();
+    }
     let reviewer = matches!(role, Profile::Reviewer);
     let grants = [if reviewer { test } else { task.clone() }, mine.clone()];
     let writable = if with_tree { &grants[..] } else { &grants[1..] };
     let flags = ["run".into(), "--cwd".into(), task.clone().into_os_string()];
-    let mut opts = LaunchOptions::new(role, writable, &program, &flags).unwrap();
+    let options =
+        || LaunchOptions::with_home(role, writable, &program, &flags, Some(root.clone())).unwrap();
+    let mut opts = options();
     let host = root.join("host.toml");
     std::fs::write(&host, []).unwrap();
     opts.host = Some(host.clone());
     // A swap after validation must not change the literal Seatbelt grant.
-    let sibling = other.join(name);
     std::fs::write(&sibling, "other").unwrap();
     std::fs::remove_file(&credential).unwrap();
     std::os::unix::fs::symlink(&sibling, &credential).unwrap();
     let launch = Launch::seat(&opts, &program).unwrap();
     let command = launch.command(&program).unwrap();
+    let original_home = command
+        .get_envs()
+        .any(|(key, value)| key == "HOME" && value == Some(root.as_os_str()));
+    assert_eq!(original_home, adaptor == "seat-agy");
     assert!(
         command
             .get_envs()
@@ -452,16 +514,20 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
         let (key, value) = assignment.split_once('=').unwrap();
         let path = Path::new(value);
         assert!(path != root && path != sessions && !path.starts_with(&other));
-        if path == credential {
+        if adaptor == "seat-agy" {
+            assert!(path != root.join(".gemini") && path != root.join(".gemini/antigravity-cli"));
+        }
+        if files.iter().any(|file| path == file) {
             readable.push(path);
             assert!(profile.contains(&format!(r#"(allow file-read* (literal (param "{key}")))"#)));
+            assert_eq!(profile.matches(&format!(r#"(param "{key}")"#)).count(), 2);
         } else if path == host || (path == task && reviewer) {
             readable.push(path);
             assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
         }
     }
     assert_eq!(readable.contains(&task.as_path()), reviewer);
-    for path in [&host, &credential] {
+    for path in files.iter().chain([&host]) {
         assert!(
             readable.contains(&path.as_path()),
             "missing read grant for {path:?}"
@@ -486,7 +552,7 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     std::fs::write(&credential, "fixture").unwrap();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&sibling, link).unwrap();
-    let mut opts = LaunchOptions::new(role, writable, &program, &flags).unwrap();
+    let mut opts = options();
     opts.host = Some(host);
     let launch = Launch::seat(&opts, &program).unwrap();
     let command = launch.command(&program).unwrap();
