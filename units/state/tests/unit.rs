@@ -839,6 +839,39 @@ async fn owner_wait_ends_only_on_recovery_for_this_task() {
 }
 
 #[tokio::test]
+async fn owner_wait_keeps_the_blocked_question_through_turn_end() {
+    for replacement in [None, Some("question"), Some("park")] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, mut end] = worker_turn("assign", "coordinator");
+        let mut blocked = example("evt.roles.blocked.v1", "blocked");
+        let mut answer = example("evt.owner.answer.v1", "accept");
+        answer["env"]["about"] = json!({"repo":"demo","issue":12});
+        blocked["env"]["about"]["ask"] = answer["body"]["id"].clone();
+        end["body"]["outcome"] = json!("blocked");
+        for (i, event) in [taken, start, blocked].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        if replacement == Some("park") {
+            apply(&p, &c, park(), 4).await;
+        } else if replacement == Some("question") {
+            end["env"]["about"]["ask"] = json!("q-1234abcd");
+        }
+        apply(&p, &c, end, 5).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, answer.clone(), 6).await;
+            let task = get(&c, "task.demo.12").await;
+            if replacement.is_none() {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            } else {
+                assert_eq!(task["state"]["for"], "owner");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_wait_does_not_return_after_review() {
     let mut review = decision("review", 115924);
     review["body"]["to"] = json!("seat-r");
@@ -1053,6 +1086,55 @@ async fn check_headless_turn(kind: &str) {
                 } else {
                     assert_eq!(task["state"]["name"], "QUEUED");
                 }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_requires_a_target_for_each_coalesced_sendback() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for (primary, target) in [(&b, &a), (&b, &b), (&a, &b)] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [result, mut start, mut end] = worker_turn("test", "tester");
+        let [mut sendback, _, _] = worker_turn("sendback", "coordinator");
+        sendback["body"]["note"] = json!("note-0008-7c1e");
+        start["env"]["about"] =
+            json!({"repo":"demo","issue":12,"pr":18,"head":primary,"ask":"custom-run"});
+        for turn in [&mut start, &mut end] {
+            turn["body"]["start_head"] = json!(b);
+            turn["body"]["notes"].as_array_mut().unwrap().push(json!({
+                "id":sendback["body"]["note"],"seq":115924,"kind":"sendback","from":"coordinator"
+            }));
+        }
+        end["body"]["end_head"] = json!(b);
+        let mut route = decision("sendback", 115924);
+        route["body"]["note"]["id"] = sendback["body"]["note"].clone();
+        route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":target});
+        let events = [
+            forge_pr_at("opened", &a),
+            ready_for(12, &a),
+            forge_pr_at("synchronized", &b),
+            park(),
+            result,
+            sendback,
+            start,
+        ];
+        for (i, event) in events.into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "FIXING");
+        apply(&p, &c, end, 8).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, route.clone(), 9).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task["slot"]["seq"], 115924);
+            if target == &a {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
             }
         }
     }

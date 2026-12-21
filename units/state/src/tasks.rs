@@ -367,10 +367,8 @@ impl Work {
             .is_none_or(|(given, selected)| given == selected)
     }
     // The checkout's start_head cannot identify the requested revision.
-    fn missing_target(&self, kind: &str, e: &Event) -> bool {
-        matches!(kind, "sendback" | "review" | "signoff")
-            && self.row["pr"]["head"].is_string()
-            && e.head().is_none()
+    fn requires_target(&self, kind: &str) -> bool {
+        matches!(kind, "sendback" | "review" | "signoff") && self.row["pr"]["head"].is_string()
     }
     fn ready(&mut self, place: u64) {
         self.unblock(place);
@@ -406,7 +404,7 @@ impl Work {
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let current = current && self.matches_head(e);
-                let confirmed = current && !self.missing_target(action, e);
+                let confirmed = current && (!self.requires_target(action) || e.head().is_some());
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -451,7 +449,7 @@ impl Work {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
-        let starting = current && b["phase"] == "started" && self.matches_head(e);
+        let current = current && self.matches_head(e);
         for n in &e.admitted {
             let recipient = n["to"]
                 .as_str()
@@ -461,9 +459,21 @@ impl Work {
             let kind = text(&n["kind"]);
             let note = text(&n["id"]);
             let mut unconfirmed = None;
-            if starting && let Some((origin, ask)) = self.take_origin(note, e.msg.place.seq) {
+            if b["phase"] == "started"
+                && let Some((origin, ask)) = self.take_origin(note, e.msg.place.seq)
+            {
                 let worker = b["seat"]["kind"] == "worker";
+                // The turn envelope's target and request belong only to its
+                // initiating note. A secondary sendback can be confirmed later.
+                let primary =
+                    e.admitted.len() == 1 || (n["seq"].is_u64() && n["seq"] == b["note"]["seq"]);
                 match kind {
+                    _ if self.requires_target(kind)
+                        && (!primary || (current && e.head().is_none())) =>
+                    {
+                        unconfirmed = Some(origin)
+                    }
+                    _ if !current => {}
                     // A binding's assign note follows its decision. Only a
                     // separate decision naming this note proves a later assignment.
                     "assign" if worker => {
@@ -471,11 +481,7 @@ impl Work {
                         self.unblock(origin.min(bound));
                         unconfirmed = Some(origin);
                     }
-                    _ if self.missing_target(kind, e) => unconfirmed = Some(origin),
                     "answer" | "report" | "build" | "test" if worker => {
-                        // The turn envelope describes only its initiating note.
-                        let primary = e.admitted.len() == 1
-                            || (n["seq"].is_u64() && n["seq"] == b["note"]["seq"]);
                         if let Some(ask) = ask.as_deref() {
                             self.resolve_ask(ask, origin);
                         } else if primary && let Some(ask) = e.about["ask"].as_str() {
@@ -525,7 +531,15 @@ impl Work {
                 } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
                     self.wait(Wait::Allowance(seat), "allowance", "");
                 } else if b["outcome"] == "blocked" {
-                    self.block(e, "");
+                    // An end without a question confirms the existing block.
+                    // Keep the original question and its event position.
+                    let blocked = self
+                        .waiting
+                        .keys()
+                        .any(|key| matches!(key, Wait::Owner { .. }));
+                    if !blocked || e.about["ask"].is_string() {
+                        self.block(e, "");
+                    }
                 }
             }
             _ => {}
