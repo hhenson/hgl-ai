@@ -1,0 +1,1097 @@
+//! The integration tier: the built `seat-agy`, with the stand-in of the `agy`
+//! CLI (`tests/stand-in/agy`). No test starts the real CLI, signs in or reads a
+//! login of the fleet. Each waits on the program's exit, never on time.
+#![cfg(feature = "integration")]
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use hgl_ai_kit::testing::player::Contracts;
+use serde_json::{Value, json};
+
+mod examples;
+use hgl_ai_kit::adaptor::login::private_dir;
+use hgl_ai_seat_agy::agy::auth::{AGY_TOKEN_FILES, LEGACY, NATIVE, SIDECAR, UNIFIED};
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+
+// Same layout as units/cli's extracted release. No source or Cargo fallback there.
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/seat-agy");
+    }
+    env!("CARGO_BIN_EXE_seat-agy").into()
+}
+
+fn install(root: &Path) -> PathBuf {
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+    for (relative, bytes) in files {
+        let dest = root.join("contracts").join(relative);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(dest, bytes).unwrap();
+    }
+    fs::write(root.join("unit.toml"), include_bytes!("../unit.toml")).unwrap();
+    fs::write(
+        root.join("usage.json"),
+        include_bytes!("../fixtures/agy-usage.json"),
+    )
+    .unwrap();
+    let cli = root.join("agy");
+    if hgl_ai_seat_agy::agy::command::seatbelt() {
+        fs::write(root.join("seatbelt"), "").unwrap();
+    }
+    fs::write(&cli, include_bytes!("stand-in/agy")).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    cli
+}
+
+const NEON: &str = "gemini-4-neon";
+const CARBON: &str = "gemini-4-carbon";
+
+struct Host {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    host_file: PathBuf,
+    cwd: PathBuf,
+}
+
+/// What one call of the program gave.
+struct Out {
+    code: i32,
+    lines: Vec<Value>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    fn result(&self) -> &Value {
+        self.lines.last().expect("a line")
+    }
+}
+
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let stand_in = install(&root);
+        let host_file = root.join("host.toml");
+        std::fs::write(
+            &host_file,
+            format!(
+                "[seat-agy]\naccount = \"agy-a\"\nlogins = \"{}\"\nprogram = \"{}\"\nhost = \"test-host\"\n",
+                root.join("logins").display(),
+                stand_in.display()
+            ),
+        )
+        .unwrap();
+        let cwd = root.join("work/src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        Host {
+            _dir: dir,
+            root,
+            host_file,
+            cwd,
+        }
+    }
+
+    /// The host file, with `program` in place of the stand-in.
+    fn set_program(&self, program: &Path) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        let text: String = text
+            .lines()
+            .map(|l| {
+                if l.starts_with("program") {
+                    format!("program = \"{}\"\n", program.display())
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        std::fs::write(&self.host_file, text).unwrap();
+    }
+
+    /// Run the program with `args`, `input` on stdin, and wait for its exit.
+    fn call(&self, args: &[&str], input: &[u8]) -> Out {
+        let mut child = Command::new(binary())
+            .args(args)
+            .arg("--host-file")
+            .arg(&self.host_file)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("HOME", &self.root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("GEMINI_API_KEY", "wrong")
+            .env("HGL_AI_HUB_CREDENTIAL", "forbidden")
+            .env("CARGO_HOME", self.root.join(".cargo"))
+            .env("GIT_CONFIG_GLOBAL", self.root.join(".gitconfig"))
+            .env("GH_CONFIG_DIR", self.root.join(".config/gh"))
+            .envs(ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let sent = stdin.write_all(input);
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        // A refusal can close stdin before we write the prompt or pasted code.
+        // Still require its exit status and check the full response below.
+        if let Err(e) = sent {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+            assert!(matches!(out.status.code(), Some(1 | 2)));
+        }
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let lines = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))
+            .collect();
+        let out = Out {
+            code: out.status.code().unwrap_or(-1),
+            lines,
+            stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        };
+        check_contract(&self.root, args, input, &out);
+        out
+    }
+
+    /// A command that takes a request file.
+    fn request(&self, verb: &str, req: Value) -> Out {
+        let file = self.root.join(format!("{verb}-req.json"));
+        std::fs::write(&file, req.to_string()).unwrap();
+        self.call(&[verb, "--request", file.to_str().unwrap(), "--json"], b"")
+    }
+
+    fn pasted_login(&self) -> Out {
+        let file = self.root.join("login.json");
+        fs::write(&file, r#"{"account":"agy-a","by":"pasted"}"#).unwrap();
+        self.call(
+            &["login", "--request", file.to_str().unwrap(), "--json"],
+            b"pasted-code-0f3a\n",
+        )
+    }
+
+    /// The login of `account`, signed in as `login` leaves it (written directly: the
+    /// sign-in itself has its own test).
+    fn signed_in(&self, account: &str) -> PathBuf {
+        assert_eq!(account, "agy-a");
+        let dir = self.root.join(NATIVE);
+        private_dir(&dir.join("log")).unwrap();
+        let token = dir.join(AGY_TOKEN_FILES[0]);
+        fs::write(&token, "disposable").unwrap();
+        fs::set_permissions(token, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            dir.join("log/cli-20261127_214126.log"),
+            include_bytes!("../fixtures/agy-cli.log"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn binding_file(&self, number: u64) -> PathBuf {
+        let file = self.root.join(format!("binding-{number}.json"));
+        std::fs::write(&file, binding(number).to_string()).unwrap();
+        file
+    }
+
+    fn run(
+        &self,
+        account: &str,
+        number: u64,
+        model: &str,
+        resume: Option<&str>,
+        prompt: &str,
+    ) -> Out {
+        let binding = self.binding_file(number);
+        let mut args = vec![
+            "run",
+            "--account",
+            account,
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding.to_str().unwrap(),
+            "--cwd",
+            self.cwd.to_str().unwrap(),
+            "--model",
+            model,
+            "--capture",
+        ];
+        if let Some(r) = resume {
+            args.extend(["--resume", r]);
+        }
+        let out = self.call(&args, prompt.as_bytes());
+        // Reader check of cmd.seat.run.v1: exactly one result line, and it is the last.
+        let results = out.lines.iter().filter(|l| l["line"] == "result").count();
+        assert_eq!(results, 1, "{}", out.stdout);
+        assert_eq!(out.result()["line"], "result", "{}", out.stdout);
+        let ok = out.result()["result_ok"] == true && out.result()["ended"]["status"] == 0;
+        assert_eq!(out.code, if ok { 0 } else { 1 }, "{}", out.stdout);
+        out
+    }
+
+    fn where_(&self, account: &str, number: u64) -> PathBuf {
+        let out = self.request(
+            "where",
+            json!({"account": account, "binding": binding(number)}),
+        );
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        PathBuf::from(out.result()["dir"].as_str().unwrap())
+    }
+}
+
+fn binding(number: u64) -> Value {
+    json!({"seat": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 12}, "number": number})
+}
+
+/// The environment that roles gives a run (cmd.seat.run.v1 `env`), given to every call.
+const ENV: [(&str, &str); 3] = [
+    ("HGL_AI_SEAT", "impl-demo#12"),
+    ("HGL_AI_ROLE", "implementor"),
+    ("HGL_AI_TASK_DIR", "work/demo-12"),
+];
+
+/// The contract tier (#2483, Done when), on what the program wrote: each call of a
+/// seat command, as its contract's record (`args`, what the run was given, its `lines`,
+/// its `result`, its `exit`), passes the schema by the kit's `Contracts::check`.
+fn check_contract(root: &Path, args: &[&str], input: &[u8], out: &Out) {
+    let verb = args[0];
+    let commands = [
+        "describe", "login", "run", "usage", "export", "accepts", "import", "where", "forget",
+    ];
+    let id = if commands.contains(&verb) {
+        format!("cmd.seat.{verb}.v1")
+    } else if verb == "health" {
+        "health.v1".to_string()
+    } else {
+        return;
+    };
+    let mut record = json!({ "args": &args[1..], "exit": out.code });
+    let mut lines = out.lines.clone();
+    let result = if out.code == 2 {
+        Value::Null
+    } else {
+        lines.pop().unwrap_or(Value::Null)
+    };
+    if verb == "health" {
+        record = result;
+    } else {
+        if out.code == 2 {
+            assert!(out.stdout.is_empty() && out.stderr.contains("usage"));
+        } else {
+            record["result"] = result;
+        }
+        if verb == "run" || verb == "login" {
+            record["lines"] = lines.into();
+        }
+        if verb == "run" {
+            record["env"] = ENV.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            if let Some(i) = args.iter().position(|a| *a == "--binding")
+                && let Ok(text) = std::fs::read_to_string(args[i + 1])
+                && let Ok(b) = serde_json::from_str::<Value>(&text)
+            {
+                record["binding"] = b;
+            }
+        }
+        if verb == "login" && !input.is_empty() {
+            record["input"] = String::from_utf8_lossy(input).trim().into();
+        }
+        if let Some(i) = args.iter().position(|a| *a == "--request") {
+            let file = args[i + 1];
+            if let Ok(text) = std::fs::read_to_string(file) {
+                record["request"] = serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+    let contracts = root.join("contracts");
+    let mut contracts = Contracts::open(&[contracts]).unwrap();
+    let errors = contracts.check(&id, &record);
+    assert!(errors.is_empty(), "{id}: {record}: {errors:?}");
+}
+
+fn kinds(out: &Out) -> Vec<&str> {
+    out.lines
+        .iter()
+        .map(|l| l["line"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_run_without_its_account_serves_or_binding_writes_a_result_that_cannot_start() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let binding = h.binding_file(1);
+    let out = h.call(
+        &[
+            "run",
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding.to_str().unwrap(),
+            "--cwd",
+            h.cwd.to_str().unwrap(),
+            "--model",
+            NEON,
+        ],
+        b"hello",
+    );
+    assert_eq!(out.code, 1);
+    assert_eq!(out.lines.len(), 1, "{}", out.stdout);
+    assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    assert!(
+        out.result()["ended"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("--account")
+    );
+}
+
+#[test]
+fn usage_errors_exit_2_with_no_result() {
+    let h = Host::new();
+    for args in [
+        &["forget", "--bogus"][..],
+        &["nope"],
+        &["describe", "extra"],
+        &["where", "--request", "/nonexistent/req.json", "--json"],
+    ] {
+        let out = h.call(args, b"");
+        assert_eq!(out.code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout);
+        assert!(out.stderr.contains("usage"), "{args:?}: {}", out.stderr);
+    }
+    // `usage` has none either: it fails with the reason.
+    let out = h.call(&["usage"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.result()["error"]
+            .as_str()
+            .unwrap()
+            .contains("--account")
+    );
+    // A run has no usage error: it writes a result that cannot start.
+    let long = "x".repeat(600);
+    let out = h.call(&["run", &long], b"");
+    assert_eq!(out.code, 1);
+    assert!(
+        out.result()["ended"]["why"]
+            .as_str()
+            .unwrap()
+            .contains(&long)
+    );
+    let out = h.call(&["run", "--bogus"], b"");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert_eq!(out.lines.len(), 1);
+    assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    assert!(out.stderr.contains("usage"), "{}", out.stderr);
+}
+
+#[test]
+fn where_and_forget_name_a_missing_login_and_refuse_a_control_seat() {
+    let h = Host::new();
+    let req = json!({"account": "agy-z", "binding": binding(1)});
+    for verb in ["where", "forget"] {
+        let out = h.request(verb, req.clone());
+        assert_eq!(
+            (out.code, &out.result()["code"]),
+            (1, &json!("no-login")),
+            "{verb}"
+        );
+    }
+    h.signed_in("agy-a");
+    let control = json!({"account": "agy-a",
+                         "binding": {"seat": {"kind": "control", "name": "controller"}, "number": 1}});
+    for verb in ["where", "forget"] {
+        let out = h.request(verb, control.clone());
+        assert_eq!(out.code, 1, "{verb}");
+        assert!(
+            out.result()["error"]
+                .as_str()
+                .unwrap()
+                .contains("control seat alone")
+        );
+    }
+}
+
+#[test]
+fn describe_and_health_read_the_cli() {
+    let h = Host::new();
+    let out = h.call(&["describe", "--json"], b"");
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let r = out.result();
+    assert_eq!(r["runtime"], "agy");
+    assert_eq!(r["version"], "1.6.1");
+    assert_eq!(r["proven"], json!([]));
+    assert_eq!(r["login_dir"], json!({"available":false}));
+    assert_eq!(r["fork"], false);
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    assert_eq!(health.result()["unit"], "seat-agy");
+}
+
+#[test]
+fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let one = h.where_("agy-a", 1);
+    let two = h.where_("agy-a", 2);
+    assert_ne!(one, two);
+    let link = one.join(NATIVE).join(AGY_TOKEN_FILES[0]);
+    assert_eq!(link.read_link().unwrap(), native.join(AGY_TOKEN_FILES[0]));
+    let out = h.run("agy-a", 1, NEON, None, "do the task");
+    assert_eq!(
+        kinds(&out),
+        ["started", "usage", "result"],
+        "{}",
+        out.stdout
+    );
+    assert_eq!(
+        out.lines[1],
+        json!({"line":"usage","input_tokens":9568,"output_tokens":1})
+    );
+    assert_eq!(out.code, 0);
+    assert_eq!(out.result()["session_id"], "C1");
+    let file = Path::new(out.result()["capture"].as_str().unwrap());
+    assert!(file.starts_with(&one));
+    let captured: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(captured["summary"], "OK");
+    assert_eq!(captured["actions"][0]["argv"], "ls");
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "continue").code, 0);
+    for out in [
+        h.run("agy-a", 2, NEON, Some("C1"), "other binding"),
+        h.run("agy-b", 1, NEON, Some("C1"), "other account"),
+        h.run("agy-a", 1, CARBON, Some("C1"), "other model"),
+    ] {
+        assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+    }
+    assert_eq!(fs::read_dir(&h.cwd).unwrap().count(), 0);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(two.join("key"), link).unwrap();
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "tampered").code, 1);
+}
+
+#[test]
+fn a_turn_keeps_tool_binaries_but_uses_its_own_cargo_state() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    fs::write(h.root.join("check-tools"), "").unwrap();
+    let dir = h.where_("agy-a", 1);
+    let out = h.run("agy-a", 1, NEON, None, "go");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(dir.join(".cargo/registry/cache").is_file());
+    assert!(!h.root.join(".cargo/registry").exists());
+}
+
+#[tokio::test]
+async fn the_final_result_restores_the_tag_after_turn_edits() {
+    use hgl_ai_seat_agy::agy::{Config, run, session::TAG};
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = Config::load(&h.host_file, &ctx).unwrap();
+    let args = run::Args {
+        account: Some("agy-a".into()),
+        serves: Some("impl-demo#12".into()),
+        binding: Some(h.binding_file(1)),
+        cwd: Some(h.cwd.clone()),
+        model: Some(NEON.into()),
+        ..Default::default()
+    };
+    let ready = run::check(&cfg, &args).await.unwrap();
+    let tag = dir.join(TAG);
+    for delete in [false, true] {
+        let mut before = None;
+        let (ok, result) = run::run(&cfg, &ready, b"go", |line| {
+            if line["line"] == "started" {
+                before = Some(fs::read(&tag).unwrap());
+                if delete {
+                    fs::remove_file(&tag).unwrap();
+                } else {
+                    fs::write(&tag, "changed").unwrap();
+                }
+            }
+        })
+        .await;
+        assert!(ok, "{result}");
+        assert_eq!(fs::read(&tag).unwrap(), before.unwrap());
+    }
+}
+
+#[test]
+fn export_and_forget_validate_turn_writable_tags() {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    let file = h.root.join("bundle");
+    let export = json!({"account":"agy-a","binding":binding(1),"session":"C1","out":file});
+    let dir = h.where_("agy-a", 1);
+    let mark = dir
+        .parent()
+        .unwrap()
+        .join(".forgotten")
+        .join(dir.file_name().unwrap());
+    let tag = dir.join(TAG);
+    for (model, id, name) in [
+        ("bad model!", "C1", "bad model!-[impl-demo#12]"),
+        (NEON, "C1\nother", "gemini-4-neon-[impl-demo#12]"),
+        (NEON, "C1", "wrong"),
+    ] {
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        let invalid = json!({"model":model,"name":name,"id":id,"runtime_version":""});
+        fs::write(&tag, invalid.to_string()).unwrap();
+        assert_eq!(
+            h.request("export", export.clone()).result()["code"],
+            "no-session"
+        );
+        assert!(!file.exists());
+        assert_eq!(h.request("forget", req.clone()).result()["forgotten"], true);
+        assert!(!mark.exists());
+    }
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let mut valid: Value = serde_json::from_slice(&fs::read(&tag).unwrap()).unwrap();
+    valid["runtime_version"] = " ".into();
+    fs::write(&tag, valid.to_string()).unwrap();
+    assert_eq!(
+        h.request("export", export).result()["tags"]["runtime_version"],
+        "unknown"
+    );
+}
+
+#[test]
+fn a_failed_tag_save_reports_failure_without_publishing_the_id() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    fs::create_dir(dir.join(hgl_ai_seat_agy::agy::session::TAG)).unwrap();
+    let out = h.run("agy-a", 1, NEON, None, "go");
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert_eq!(out.result()["result_ok"], false);
+    assert!(
+        out.result()["error"]
+            .as_str()
+            .unwrap()
+            .contains("session tag")
+    );
+    assert!(!kinds(&out).contains(&"started"));
+    assert!(out.lines.iter().all(|l| l.get("session_id").is_none()));
+
+    // A full-length CLI diagnostic and a tag failure must still fit run.v1.
+    let out = h.run("agy-a", 1, NEON, None, "long-error");
+    assert_eq!(out.code, 1);
+    let error = out.result()["error"].as_str().unwrap();
+    assert_eq!(error.chars().count(), 500);
+    assert!(
+        error.contains("session tag") && error.contains("vendor-"),
+        "{error}"
+    );
+    assert!(out.lines.iter().all(|l| l.get("session_id").is_none()));
+}
+
+#[test]
+fn forget_without_a_store_requires_a_safe_native_login() {
+    let h = Host::new();
+    let native = h.root.join(NATIVE);
+    let parent = native.parent().unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(
+        h.request("forget", req.clone()).result()["code"],
+        "no-login"
+    );
+    let unsafe_login = || {
+        for verb in ["forget", "where"] {
+            let out = h.request(verb, req.clone());
+            assert_eq!(out.code, 1, "{}", out.stdout);
+            assert!(
+                out.result()["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unsafe native login"),
+                "{}",
+                out.stdout
+            );
+            assert!(out.result().get("code").is_none());
+        }
+    };
+    for path in [parent, native.as_path()] {
+        std::os::unix::fs::symlink(h.root.join("absent"), path).unwrap();
+        unsafe_login();
+        fs::remove_file(path).unwrap();
+        private_dir(path).unwrap();
+    }
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o777)).unwrap();
+    unsafe_login();
+}
+
+#[test]
+fn forget_before_the_first_binding_has_no_copy_to_remove() {
+    let h = Host::new();
+    assert_eq!(h.pasted_login().code, 0);
+    let forget = |account| h.request("forget", json!({"account":account,"binding":binding(1)}));
+    let out = forget("agy-a");
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(out.result()["forgotten"], false);
+    let other = forget("agy-b");
+    assert_eq!(other.code, 1);
+    assert_eq!(other.result()["code"], "no-login");
+}
+
+#[test]
+fn forget_reports_an_inaccessible_binding_and_can_be_retried() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    let sessions = dir.parent().unwrap();
+    // A regular file in the way produces ENOTDIR even for privileged tests.
+    let saved = h.root.join("saved");
+    fs::rename(sessions, &saved).unwrap();
+    fs::write(sessions, "blocked").unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    let out = h.request("forget", req.clone());
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(out.result()["error"].is_string());
+    fs::remove_file(sessions).unwrap();
+    fs::rename(saved, sessions).unwrap();
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn forget_clears_the_store_after_native_login_removal() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    fs::remove_dir_all(&native).unwrap();
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req.clone()).result()["forgotten"], true);
+    assert!(!dir.exists());
+    assert_eq!(h.request("forget", req).result()["forgotten"], false);
+    assert!(!native.exists());
+}
+
+#[test]
+fn a_spent_allowance_a_refusal_and_a_crash_are_told_apart() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    for prompt in ["quota", "typed", "refusal", "crash"] {
+        let out = h.run("agy-a", 1, NEON, None, prompt);
+        assert_eq!(out.code, 1);
+        let r = out.result();
+        let quota = matches!(prompt, "quota" | "typed");
+        assert_eq!(r["quota"], quota, "{r}");
+        assert_eq!(kinds(&out).contains(&"limit"), quota);
+        assert_eq!(r["refused"] == true, prompt == "refusal");
+        if prompt == "quota" {
+            assert_eq!(r["resets"], "20261203T135517Z");
+        }
+        if prompt == "crash" {
+            assert_eq!(r["ended"]["status"], 9);
+            assert!(r["result_ok"].is_null());
+        }
+    }
+}
+
+#[test]
+fn usage_is_the_logins_record_or_why_there_is_none() {
+    use hgl_ai_kit::adaptor::stamp::account_fingerprint;
+    let h = Host::new();
+    let usage = || h.call(&["usage", "--account=agy-a", "--json"], b"");
+    assert_eq!(usage().result()["code"], "no-login");
+    let native = h.signed_in("agy-a");
+    for name in AGY_TOKEN_FILES {
+        let out = usage();
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        let r = out.result();
+        assert_eq!(r["host"], "test-host");
+        assert_eq!(r["login"], "agy-a");
+        assert_eq!(r["runtime"], "agy");
+        assert_eq!(r["account"], account_fingerprint("someone@example.com"));
+        assert_eq!(r["buckets"].as_array().unwrap().len(), 4);
+        assert!(!out.stdout.contains("someone@example.com") && !out.stdout.contains("disposable"));
+        if name == AGY_TOKEN_FILES[0] {
+            fs::rename(native.join(name), native.join(AGY_TOKEN_FILES[1])).unwrap();
+            fs::write(h.root.join("legacy-cli"), "").unwrap();
+        }
+    }
+    assert_eq!(
+        h.call(&["usage", "--account", "agy-b"], b"").result()["code"],
+        "no-login"
+    );
+    fs::write(
+        h.root.join("usage.json"),
+        r#"{"error":"authentication required"}"#,
+    )
+    .unwrap();
+    assert_eq!(usage().result()["code"], "not-signed-in");
+    fs::write(native.join(AGY_TOKEN_FILES[1]), "expired").unwrap();
+    assert_eq!(
+        h.run("agy-a", 1, NEON, None, "prompt").result()["ended"]["kind"],
+        "cannot-start"
+    );
+    h.set_program(&h.root.join("missing"));
+    assert_eq!(usage().result()["code"], "not-installed");
+}
+
+#[test]
+fn stale_sibling_credentials_cannot_replace_a_missing_or_blank_active_token() {
+    for (active, stale, missing) in [
+        (UNIFIED, LEGACY, true),
+        (LEGACY, UNIFIED, true),
+        (UNIFIED, LEGACY, false),
+        (LEGACY, UNIFIED, false),
+    ] {
+        let h = Host::new();
+        let native = h.signed_in("agy-a");
+        if active == LEGACY {
+            fs::write(h.root.join("legacy-cli"), "").unwrap();
+        }
+        fs::write(native.join(stale), "old").unwrap();
+        fs::write(native.join(active), "disposable").unwrap();
+        fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
+        let existing = h.where_("agy-a", 1).join(NATIVE);
+        assert!(existing.join(active).is_symlink());
+        if missing {
+            fs::remove_file(native.join(active)).unwrap();
+        } else {
+            fs::write(native.join(active), " ").unwrap();
+        }
+        fs::write(h.root.join("unchanged-login"), "").unwrap();
+        fs::write(h.root.join("record-models"), "").unwrap();
+        let login = h.pasted_login();
+        assert_eq!(login.code, 1, "{}", login.stdout);
+        assert_eq!(login.result()["code"], "refused");
+        let usage = h.call(&["usage", "--account", "agy-a"], b"");
+        assert_eq!(usage.result()["code"], "not-signed-in");
+        assert!(!h.root.join("models-called").exists());
+        let out = h.run("agy-a", 2, NEON, None, "go");
+        assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+        assert!(
+            !h.root
+                .join("logins/agy-a/sessions/worker.impl.demo.12.2")
+                .exists()
+        );
+        h.where_("agy-a", 1);
+        for name in [active, stale, SIDECAR] {
+            assert!(!existing.join(name).is_symlink());
+        }
+    }
+}
+
+#[test]
+fn where_and_run_select_the_same_layout_as_the_installed_cli() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    fs::write(native.join(SIDECAR), "session").unwrap();
+    fs::set_permissions(native.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
+    let marker = h.root.join("legacy-cli");
+    for (selected, stale) in [(UNIFIED, LEGACY), (LEGACY, UNIFIED), (UNIFIED, LEGACY)] {
+        if selected == LEGACY {
+            fs::write(&marker, "").unwrap();
+        } else if marker.exists() {
+            fs::remove_file(&marker).unwrap();
+        }
+        fs::write(native.join(selected), "disposable").unwrap();
+        fs::write(native.join(stale), "stale").unwrap();
+        fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
+        let usage = h.call(&["usage", "--account", "agy-a"], b"");
+        assert_eq!(usage.code, 0, "{}", usage.stdout);
+        let dir = h.where_("agy-a", 1).join(NATIVE);
+        assert_eq!(
+            dir.join(selected).read_link().unwrap(),
+            native.join(selected)
+        );
+        assert_eq!(dir.join(SIDECAR).is_symlink(), selected == UNIFIED);
+        assert!(!dir.join(stale).is_symlink());
+        let out = h.run("agy-a", 1, NEON, None, "go");
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert!(!dir.join(stale).is_symlink());
+    }
+}
+
+#[test]
+fn the_migration_alias_uses_only_the_checked_unified_file() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    for target in [PathBuf::from(UNIFIED), native.join(UNIFIED)] {
+        std::os::unix::fs::symlink(target, native.join(LEGACY)).unwrap();
+        let dir = h.where_("agy-a", 1).join(NATIVE);
+        assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
+        assert!(!dir.join(LEGACY).is_symlink());
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        let marker = h.root.join("legacy-cli");
+        fs::write(&marker, "").unwrap();
+        h.where_("agy-a", 1);
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+        assert_eq!(dir.join(LEGACY).read_link().unwrap(), Path::new(UNIFIED));
+        fs::remove_file(marker).unwrap();
+        fs::remove_file(native.join(LEGACY)).unwrap();
+    }
+}
+
+#[test]
+fn login_can_replace_a_missing_or_empty_migration_target_but_never_a_redirect() {
+    use std::os::unix::fs::symlink;
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    symlink(UNIFIED, native.join(LEGACY)).unwrap();
+    let target = native.join(UNIFIED);
+    fs::remove_file(&target).unwrap();
+    for empty in [false, true] {
+        if empty {
+            fs::write(&target, "").unwrap();
+        }
+        assert_eq!(
+            h.run("agy-a", 1, NEON, None, "go").result()["ended"]["kind"],
+            "cannot-start"
+        );
+        let login = h.pasted_login();
+        assert_eq!(login.code, 0, "{}", login.stdout);
+        assert_eq!(fs::read_to_string(&target).unwrap().trim(), "disposable");
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    }
+    fs::remove_file(&target).unwrap();
+    let other = h.root.join("other");
+    fs::write(&other, "unchanged").unwrap();
+    symlink(&other, &target).unwrap();
+    let refused = h.pasted_login();
+    assert_eq!(refused.code, 1);
+    assert!(refused.lines.iter().all(|line| line["line"] != "code"));
+    assert_eq!(fs::read_to_string(other).unwrap(), "unchanged");
+}
+
+#[test]
+fn login_signs_only_the_selected_account_in_by_pasted_code() {
+    let h = Host::new();
+    for req in [
+        json!({"account":"agy-b","by":"pasted"}),
+        json!({"account":"agy-a","by":"device"}),
+    ] {
+        assert_eq!(h.request("login", req).result()["code"], "not-available");
+    }
+    fs::write(h.root.join("verbose-login"), "").unwrap();
+    let out = h.pasted_login();
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert_eq!(out.lines[0]["address"], "https://login.example/authorize");
+    assert_eq!(out.result()["signed_in"], true);
+    assert!(!out.stdout.contains("pasted-code"));
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+}
+
+#[test]
+fn reimport_clears_only_the_restored_name_and_id_from_forgotten_sessions() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let file = h.root.join("bundle");
+    let import = |id: &str, model: &str| {
+        fs::write(&file, format!("{id}\nbytes")).unwrap();
+        let tags =
+            json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":model});
+        let req = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":model,"level":"full","in":file});
+        let out = h.request("import", req);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+    };
+    for id in ["C0", "C1"] {
+        import(id, NEON);
+        let req = json!({"account":"agy-a","binding":binding(1)});
+        assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    }
+    import("C1", NEON);
+    import("C2", CARBON);
+    for (session, code) in [
+        ("C0", "forgotten"),
+        ("C1", "no-session"),
+        ("gemini-4-neon-[impl-demo#12]", "no-session"),
+    ] {
+        let req = json!({"account":"agy-a","binding":binding(1),"session":session,"out":h.root.join("out")});
+        assert_eq!(h.request("export", req).result()["code"], code);
+    }
+}
+
+#[test]
+fn blocked_conversation_keeps_the_forgotten_record_until_retry() {
+    check_blocked_import(false);
+}
+
+#[test]
+fn blocked_tag_keeps_the_forgotten_record_until_retry() {
+    check_blocked_import(true);
+}
+
+fn check_blocked_import(block_tag: bool) {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    let dir = h.where_("agy-a", 1);
+    let conversation = dir.join(NATIVE).join("conversations/C1.pb");
+    let tag = dir.join(TAG);
+    let blocked = if block_tag { &tag } else { &conversation };
+    fs::create_dir(blocked).unwrap();
+    let file = h.root.join("bundle");
+    fs::write(&file, "C1\nrestored").unwrap();
+    let tags = json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":NEON});
+    let import = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":NEON,"level":"full","in":file});
+    let export = |session: &str| {
+        h.request("export",
+        json!({"account":"agy-a","binding":binding(1),"session":session,"out":h.root.join("out")}))
+    };
+    assert_eq!(h.request("import", import.clone()).code, 1);
+    for session in ["C1", "gemini-4-neon-[impl-demo#12]"] {
+        assert_eq!(export(session).result()["code"], "forgotten");
+    }
+    fs::remove_dir(blocked).unwrap();
+    assert!(!conversation.exists() && !tag.exists());
+    let retry = h.request("import", import);
+    assert_eq!(retry.code, 0, "{}", retry.stdout);
+    assert_eq!(export("C1").code, 0);
+    assert_eq!(fs::read(h.root.join("out")).unwrap(), b"C1\nrestored");
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "resume").code, 0);
+}
+
+#[test]
+fn failed_forgotten_record_cleanup_keeps_the_original_session() {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let conversation = dir.join(NATIVE).join("conversations/C1.pb");
+    let original = fs::read(&conversation).unwrap();
+    let tag = fs::read(dir.join(TAG)).unwrap();
+    let mark = dir
+        .parent()
+        .unwrap()
+        .join(".forgotten")
+        .join(dir.file_name().unwrap());
+    fs::create_dir_all(&mark).unwrap();
+    let file = h.root.join("bundle");
+    fs::write(&file, "C1\nreplacement").unwrap();
+    let tags = json!({"runtime":"agy","runtime_version":"1.6.2","account":"agy-a","model":NEON});
+    let req = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":NEON,"level":"full","in":file});
+    let out = h.request("import", req.clone());
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert_eq!(fs::read(&conversation).unwrap(), original);
+    assert_eq!(fs::read(dir.join(TAG)).unwrap(), tag);
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "resume").code, 0);
+    fs::remove_dir(&mark).unwrap();
+    assert_eq!(h.request("import", req).code, 0);
+    assert_eq!(fs::read(conversation).unwrap(), b"replacement");
+}
+
+#[test]
+fn oversized_import_tags_are_refused_before_replacing_a_conversation() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let conversation = dir.join(NATIVE).join("conversations/C1.pb");
+    let original = fs::read(&conversation).unwrap();
+    let file = h.root.join("bundle");
+    fs::write(&file, "C1\nreplacement").unwrap();
+    for version in ["v".repeat(4096), "\"".repeat(2048)] {
+        let tags =
+            json!({"runtime":"agy","runtime_version":version,"account":"agy-a","model":NEON});
+        let req = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":NEON,"level":"full","in":file});
+        let out = h.request("import", req);
+        assert_eq!(out.code, 1, "{}", out.stdout);
+        assert_eq!(out.result()["code"], "not-accepted");
+        assert_eq!(fs::read(&conversation).unwrap(), original);
+    }
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "resume").code, 0);
+}
+
+/// #2416 item 12. A full copy keeps the bytes. Replay copies text alone.
+#[test]
+fn a_session_is_replayed_to_another_model_on_one_account() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let file = h.root.join("bundle");
+    let export = json!({"account":"agy-a","binding":binding(1),"session":"C1","out":file});
+    let out = h.request("export", export.clone());
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    let tags = &out.result()["tags"];
+    assert_eq!(
+        tags,
+        &json!({"runtime":"agy","runtime_version":"1.6.1","account":"agy-a","model":NEON})
+    );
+    let bytes = fs::read(&file).unwrap();
+    assert_eq!(out.result()["bytes"], bytes.len());
+    assert_eq!(
+        out.result()["sha256"],
+        hgl_ai_kit::adaptor::stamp::sha256_hex(&bytes)
+    );
+    let original = fs::read(dir.join(NATIVE).join("conversations/C1.pb")).unwrap();
+    assert_eq!(&bytes[3..], original);
+    for (n, level, model) in [(2, "full", NEON), (3, "replay", CARBON)] {
+        let accepts = h.request(
+            "accepts",
+            json!({"account":"agy-a","tags":tags,"model":model}),
+        );
+        assert_eq!(accepts.result()["levels"], json!(["task-only"]));
+        let req = json!({"account":"agy-a","binding":binding(n),"tags":tags,"model":model,"level":level,"in":file});
+        let imported = h.request("import", req);
+        assert_eq!(imported.code, 0, "{}", imported.stdout);
+        let name = format!("{model}-[impl-demo#12]");
+        assert_eq!(imported.result()["session"], name);
+        let target = h.where_("agy-a", n);
+        let run = h.run("agy-a", n, model, Some(&name), "next");
+        assert_eq!(run.code, 0, "{}", run.stdout);
+        let id = run.result()["session_id"].as_str().unwrap();
+        let copied = fs::read(target.join(NATIVE).join(format!("conversations/{id}.pb"))).unwrap();
+        if level == "full" {
+            assert_eq!(copied, original);
+        } else {
+            assert_ne!(id, "C1");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&copied).unwrap(),
+                json!([{"role":"user","content":"first"},{"role":"assistant","content":"answer"}])
+            );
+        }
+    }
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req.clone()).result()["forgotten"], true);
+    assert!(!dir.exists());
+    assert_eq!(h.request("forget", req).result()["forgotten"], false);
+    assert_eq!(h.request("export", export).result()["code"], "forgotten");
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "again").code, 1);
+    assert_eq!(h.run("agy-a", 2, NEON, Some("C1"), "again").code, 0);
+}
+
+#[test]
+fn unsafe_login_and_redirected_conversations_are_refused() {
+    use std::os::unix::fs::symlink;
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let key = h.root.join("service-key");
+    fs::write(&key, "private fixture").unwrap();
+    symlink(&key, native.join(AGY_TOKEN_FILES[1])).unwrap();
+    assert_eq!(
+        h.run("agy-a", 1, NEON, None, "go").result()["ended"]["kind"],
+        "cannot-start"
+    );
+    assert_eq!(h.call(&["usage", "--account", "agy-a"], b"").code, 1);
+    fs::remove_file(native.join(AGY_TOKEN_FILES[1])).unwrap();
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let file = dir.join(NATIVE).join("conversations/C1.pb");
+    fs::remove_file(&file).unwrap();
+    symlink(&key, &file).unwrap();
+    let out = h.root.join("export.bin");
+    let req = json!({"account":"agy-a","binding":binding(1),"session":"C1","out":out});
+    assert_eq!(h.request("export", req).code, 1);
+    assert!(!out.exists());
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "go").code, 1);
+    assert_eq!(fs::read_to_string(key).unwrap(), "private fixture");
+}

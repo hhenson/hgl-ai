@@ -1,0 +1,642 @@
+//! `run` (cmd.seat.run.v1): one headless Agy run under an account's login, in a
+//! binding's own directory. The parts are v2's (`run_agent`: the command, the process,
+//! the parser and the capture, `crates/seats/src/adapter.rs`); written new: the
+//! arguments, the login and binding, and the lines out.
+//!
+//! Every call that gets past its usage writes exactly one result line, last; one that
+//! lacks what it needs (item 23 of the #2416 ruling: `--account`, `--serves` or the
+//! binding) is refused as `cannot-start`, exit 1, before any process starts.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+use super::command::{TurnInput, command};
+use super::parser::Parser;
+use super::session::{self, Tag};
+use super::{Config, SECRET_KEYS, UNATTENDED, auth};
+use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
+use hgl_ai_kit::adaptor::capture::{Capture, Captured};
+use hgl_ai_kit::adaptor::login::{LoginError, private_dir};
+use hgl_ai_kit::adaptor::proc::{self, Ended};
+use hgl_ai_kit::adaptor::turn::ended;
+
+/// The longest prompt read from stdin.
+pub const MAX_PROMPT: usize = 16 << 20;
+
+/// The arguments, as given; what is missing is the refusal's, not a usage error.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Args {
+    pub account: Option<String>,
+    pub serves: Option<String>,
+    pub binding: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub resume: Option<String>,
+    pub writable: Vec<PathBuf>,
+    pub capture: bool,
+}
+
+/// The arguments are not a run's: a result that cannot start (cmd.seat.run.v1 has no
+/// exit 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Usage(pub String);
+
+pub const USAGE: &str = "usage: seat-agy run --account NAME --serves NAME --binding FILE \
+--cwd DIR --model MODEL [--effort E] [--resume SESSION] [--writable DIR]... [--capture] < PROMPT";
+
+impl Args {
+    pub fn parse(args: &[String]) -> Result<Self, Usage> {
+        let mut a = Args::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            if flag == "--capture" && inline.is_none() {
+                a.capture = true;
+                continue;
+            }
+            let mut value = || {
+                inline
+                    .clone()
+                    .or_else(|| it.next().cloned())
+                    .ok_or_else(|| Usage(format!("{flag} needs a value")))
+            };
+            match flag {
+                "--account" => a.account = Some(value()?),
+                "--serves" => a.serves = Some(value()?),
+                "--binding" => a.binding = Some(value()?.into()),
+                "--cwd" => a.cwd = Some(value()?.into()),
+                "--model" => a.model = Some(value()?),
+                "--effort" => a.effort = Some(value()?),
+                "--resume" => a.resume = Some(value()?),
+                "--writable" => a.writable.push(value()?.into()),
+                // The kit's global options mean nothing here, and are no usage error.
+                "--json" if inline.is_none() => {}
+                _ => return Err(Usage(format!("unknown argument {arg}"))),
+            }
+        }
+        Ok(a)
+    }
+}
+
+/// What a run needs, checked.
+#[derive(Debug, Clone)]
+pub struct Ready {
+    pub login: PathBuf,
+    pinned: Option<&'static str>,
+    version: Option<String>,
+    pub binding: Binding,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub effort: Option<String>,
+    pub resume: Option<String>,
+    pub writable: Vec<PathBuf>,
+    pub capture: bool,
+}
+
+/// Validate all arguments before probing the installed CLI's token layout.
+pub async fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
+    check_with_policy(cfg, a, super::command::seatbelt(), probe_version).await
+}
+
+async fn check_with_policy(
+    cfg: &Config,
+    a: &Args,
+    seatbelt: bool,
+    probe: impl AsyncFnOnce(&Config, &Path) -> Result<String, String>,
+) -> Result<Ready, String> {
+    let account = a
+        .account
+        .as_deref()
+        .ok_or("run needs --account: the login it runs under")?;
+    if !account_ok(account) {
+        return Err(format!("--account {account}: not an account's name"));
+    }
+    let serves = a
+        .serves
+        .as_deref()
+        .ok_or("run needs --serves: the worker or topic its session serves")?;
+    let file = a
+        .binding
+        .as_deref()
+        .ok_or("run needs --binding: the binding whose directory keeps the session")?;
+    let binding = read_binding(file)?;
+    if serves != binding.written() {
+        return Err(format!(
+            "--serves {serves} is not the binding's {}",
+            binding.written()
+        ));
+    }
+    let model = a.model.as_deref().ok_or("run needs --model")?;
+    if !model_ok(model) {
+        return Err(format!("--model {model}: not a model's name"));
+    }
+    let cwd = a.cwd.as_deref().ok_or("run needs --cwd")?;
+    let cwd = cwd
+        .canonicalize()
+        .ok()
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| format!("--cwd {}: no such directory", cwd.display()))?;
+    let login_error = |e| match e {
+        LoginError::Missing(_) => format!("no login for the account {account}"),
+        e => format!("the login of {account}: {e}"),
+    };
+    let native = cfg.native(account).map_err(login_error)?;
+    let login = match cfg.logins.checked(account) {
+        Err(LoginError::Missing(_)) => cfg.checked(account),
+        result => result,
+    }
+    .map_err(login_error)?;
+    let dir = session::directory(&login, &binding).map_err(|e| e.to_string())?;
+    let pinned = if seatbelt {
+        session::prepared_login(&native, &dir).map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let mut version = None;
+    if pinned.is_none() {
+        if !auth::safe_login(&native) {
+            return Err("unsafe native login".into());
+        }
+        if auth::has_candidate(&native) {
+            let parent = if dir.is_dir() { &dir } else { &login };
+            version = Some(probe(cfg, parent).await?);
+        }
+        if auth::token(&native, version.as_deref())
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("the login of {account} is not signed in"));
+        }
+    }
+    Ok(Ready {
+        login,
+        pinned,
+        version,
+        binding,
+        cwd,
+        model: model.into(),
+        effort: a.effort.clone(),
+        resume: a.resume.clone(),
+        writable: a.writable.clone(),
+        capture: a.capture,
+    })
+}
+
+/// The binding of `--binding FILE`, as `where` and `forget` take it.
+pub fn read_binding(file: &Path) -> Result<Binding, String> {
+    let text = std::fs::File::open(file)
+        .map_err(|e| e.to_string())
+        .and_then(|f| {
+            hgl_ai_kit::command::read_bounded(f, "the binding", 1 << 16).map_err(|e| e.to_string())
+        })
+        .map_err(|e| format!("--binding {}: {e}", file.display()))?;
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("--binding {}: not JSON: {e}", file.display()))?;
+    Binding::from_value(&v).map_err(|e| format!("--binding {}: {e}", file.display()))
+}
+
+/// The result line of a run that cannot start.
+pub fn cannot_start(why: &str) -> Value {
+    let mut m = Map::new();
+    m.insert("line".into(), "result".into());
+    m.insert("result_ok".into(), Value::Null);
+    m.insert("ended".into(), ended(&Ended::CannotStart(why.into())));
+    Value::Object(m)
+}
+
+// Probe before trusting old binding contents, with an empty disposable HOME.
+async fn probe_version(cfg: &Config, parent: &Path) -> Result<String, String> {
+    let empty =
+        tempfile::tempdir_in(parent).map_err(|e| format!("version probe directory: {e}"))?;
+    let mut confined = cfg.clone();
+    confined.env.retain(|(key, _)| key != "HOME");
+    confined.env.push(("HOME".into(), empty.path().into()));
+    super::version(&confined).await.map_err(|e| e.why)
+}
+
+fn verify_login(
+    cfg: &Config,
+    dir: &Path,
+    version: Option<&str>,
+    pinned: Option<&str>,
+) -> std::io::Result<()> {
+    let native = cfg.home.join(auth::NATIVE);
+    if let Some(name) = pinned {
+        auth::check_dirs(&native).map_err(|e| std::io::Error::other(e.to_string()))?;
+        if session::prepared_login(&native, dir)? != Some(name)
+            || auth::for_version(version)? != name
+        {
+            return Err(std::io::Error::other(
+                "binding login changed, refresh with where",
+            ));
+        }
+        return Ok(());
+    }
+    let name = auth::token(&native, version)?
+        .ok_or_else(|| std::io::Error::other("login is not signed in"))?;
+    session::link_login(&cfg.home, dir, Some(name))
+}
+
+/// Send progress as it arrives and return the success flag and final result to the kit.
+pub async fn run(
+    cfg: &Config,
+    r: &Ready,
+    prompt: &[u8],
+    mut out: impl FnMut(&Value),
+) -> (bool, Value) {
+    // A refused `--resume` is refused before the binding's directory is made.
+    let resume = match &r.resume {
+        Some(s) => match session::resume(&r.login, &r.binding, s, &r.model) {
+            Ok(id) => Some(id),
+            Err(refusal) => {
+                return (
+                    false,
+                    cannot_start(&format!("--resume {s}: {}", refusal.error)),
+                );
+            }
+        },
+        None => None,
+    };
+    let dir = match session::prepare(&r.login, &r.binding) {
+        Ok(dir) => dir,
+        Err(e) => {
+            return (
+                false,
+                cannot_start(&format!("the binding's directory: {e}")),
+            );
+        }
+    };
+    let input = TurnInput {
+        prompt,
+        model: &r.model,
+        effort: r.effort.as_deref(),
+        resume: resume.as_deref(),
+        cwd: &r.cwd,
+        writable: &r.writable,
+    };
+    let mut spec = command(&cfg.program, &input, &cfg.env);
+    // command() kept the Cargo binaries on PATH. Only the toolchain stays
+    // under the original home. Cargo state and Git config follow the binding.
+    if !spec.env.iter().any(|(k, _)| k == "RUSTUP_HOME") {
+        spec.env
+            .push(("RUSTUP_HOME".into(), cfg.home.join(".rustup").into()));
+    }
+    spec.env.retain(|(key, _)| key != "HOME");
+    let version = match &r.version {
+        Some(v) => Some(v.clone()),
+        None => probe_version(cfg, &dir).await.ok(),
+    };
+    spec.env.push(("HOME".into(), dir.clone().into()));
+    if let Err(e) = verify_login(cfg, &dir, version.as_deref(), r.pinned) {
+        return (false, cannot_start(&format!("binding login: {e}")));
+    }
+    let src = super::usage::Sources {
+        agy: &cfg.program,
+        env: &spec.env,
+        dir: &dir.join(super::auth::NATIVE),
+        timeout: cfg.usage_timeout,
+    };
+    if let Err(e) = super::usage::probe(&src).await {
+        return (false, cannot_start(&e.why));
+    }
+    let masker = proc::launch_masker(&spec, SECRET_KEYS);
+    let marker = format!("seat-agy-{}", uuid::Uuid::new_v4());
+
+    // The tag names the session that this binding continues next. It is written before
+    // `started` goes out, so that a run ended from outside (cap) after it still leaves
+    // its session named for export, --resume and forget. Restore it after reaping
+    // because the turn had write access to the binding throughout.
+
+    let tag_of = |id: &str| Tag {
+        name: r.binding.session_name(&r.model),
+        id: id.to_string(),
+        model: r.model.clone(),
+        runtime_version: version.clone(),
+    };
+    let mut started = false;
+    let mut saved = Ok(());
+
+    let mut parser = Parser::new();
+    let mut capture = Capture::new(r.capture);
+    let mut usage = false;
+    let mut limit: Option<Map<String, Value>> = None;
+    let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
+        parser.line(line);
+        super::capture::line(&mut capture, line);
+        if !started
+            && saved.is_ok()
+            && let Some(id) = parser.session_id()
+        {
+            saved = session::write_tag(&dir, &tag_of(id));
+            if saved.is_ok() {
+                started = true;
+                out(&json!({"line": "started", "session_id": id}));
+            }
+        }
+        let now = parser.limit();
+        if now.is_some() && now != limit {
+            out(&Value::Object(now.clone().unwrap_or_default()));
+            limit = now;
+        }
+        if !usage && let Some((i, o)) = parser.tokens() {
+            usage = true;
+            let mut m = Map::new();
+            m.insert("line".into(), "usage".into());
+            if let Some(i) = i {
+                m.insert("input_tokens".into(), i.into());
+            }
+            if let Some(o) = o {
+                m.insert("output_tokens".into(), o.into());
+            }
+            out(&Value::Object(m));
+        }
+    })
+    .await;
+
+    let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
+    if limit.is_none() && (parsed.quota || parsed.rate_limit) {
+        out(&json!({"line":"limit","quota":parsed.quota,"rate_limit":parsed.rate_limit}));
+    }
+    if saved.is_ok()
+        && let Some(id) = &parsed.session_id
+    {
+        saved = session::write_tag(&dir, &tag_of(id));
+    }
+    if let Err(e) = saved {
+        parsed.session_id = None;
+        parsed.result_ok = Some(false);
+        // Keep the persistence failure visible even with a full vendor error.
+        let mut why = format!("saving the session tag: {e}");
+        if let Some(error) = parsed.error {
+            why.push_str(". ");
+            why.push_str(&error);
+        }
+        parsed.error = Some(super::run_error(&why));
+    }
+    let success = parsed.success(ran.ended.success());
+    let mut result = parsed.fields();
+    result.insert("line".into(), "result".into());
+    result.insert("ended".into(), ended(&ran.ended));
+    if r.capture {
+        // #2395: the capture is not among the lines; a file holds it and the result line
+        // names it. The file is in the binding's directory, since the adaptor reads none
+        // of the run's environment (cmd.seat.run.v1 `env`), where the turn's directory is.
+        match write_capture(&dir, &capture.finish()) {
+            Ok(file) => {
+                result.insert("capture".into(), file.to_string_lossy().into_owned().into());
+            }
+            Err(e) => tracing::warn!("writing the capture: {e}"),
+        }
+    }
+    (success, Value::Object(result))
+}
+
+/// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
+fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
+    let captures = dir.join("captures");
+    if captures.is_symlink() {
+        return Err(std::io::Error::other("redirected capture directory"));
+    }
+    private_dir(&captures)?;
+    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&file, serde_json::to_vec(c)?)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agy::Settings;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    async fn fixture_check(cfg: &Config, args: &Args) -> Result<Ready, String> {
+        check_with_policy(cfg, args, false, async |_, _| Ok("1.6.1".into())).await
+    }
+
+    fn config(root: &Path) -> Config {
+        Config::resolve(
+            &Settings {
+                account: Some("agy-a".into()),
+                logins: Some(root.join("logins").to_string_lossy().into_owned()),
+                program: Some("/nonexistent/agy".into()),
+                host: Some("h".into()),
+                ..Settings::default()
+            },
+            &hgl_ai_kit::command::Ctx {
+                env: [("HOME".into(), root.into())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// A signed-in login and a binding file of `impl-demo#12`, number 1.
+    fn setup(root: &Path) -> (Config, PathBuf) {
+        let cfg = config(root);
+        let native = root.join(super::super::auth::NATIVE);
+        private_dir(&native).unwrap();
+        std::fs::write(native.join("antigravity-oauth-token-unified"), "fixture").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            native.join("antigravity-oauth-token-unified"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let binding = root.join("binding.json");
+        std::fs::write(
+            &binding,
+            r#"{"seat":{"kind":"worker","role":"impl","repo":"demo","issue":12},"number":1}"#,
+        )
+        .unwrap();
+        (cfg, binding)
+    }
+
+    fn full(root: &Path, binding: &Path) -> Vec<String> {
+        args(&[
+            "--account",
+            "agy-a",
+            "--serves",
+            "impl-demo#12",
+            "--binding",
+            binding.to_str().unwrap(),
+            "--cwd",
+            root.to_str().unwrap(),
+            "--model",
+            "gemini-4-neon",
+        ])
+    }
+
+    #[test]
+    fn the_arguments_are_read_and_others_are_a_usage_error() {
+        let a = Args::parse(&args(&[
+            "--account=agy-a",
+            "--serves",
+            "impl-demo#12",
+            "--writable",
+            "/a",
+            "--writable",
+            "/b",
+            "--capture",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(a.account.as_deref(), Some("agy-a"));
+        assert_eq!(a.writable, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert!(a.capture);
+        assert!(Args::parse(&args(&["--model"])).is_err());
+        assert!(Args::parse(&args(&["--model", "m", "extra"])).is_err());
+        assert!(Args::parse(&args(&["--sandbox", "x"])).is_err());
+    }
+
+    /// Item 23 of the #2416 ruling: a run without `--account`, `--serves` or its binding
+    /// is refused before any process starts.
+    #[tokio::test]
+    async fn a_run_without_its_account_serves_or_binding_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding) = setup(d.path());
+        let all = full(d.path(), &binding);
+        let ready = fixture_check(&cfg, &Args::parse(&all).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready.binding.written(), "impl-demo#12");
+        for (flag, why) in [
+            ("--account", "run needs --account"),
+            ("--serves", "run needs --serves"),
+            ("--binding", "run needs --binding"),
+        ] {
+            let i = all.iter().position(|a| a == flag).unwrap();
+            let mut less = all.clone();
+            less.drain(i..i + 2);
+            let err = fixture_check(&cfg, &Args::parse(&less).unwrap())
+                .await
+                .unwrap_err();
+            assert!(err.starts_with(why), "{flag}: {err}");
+        }
+        // A binding that is not one, another's serves, a control seat alone.
+        let mut other = all.clone();
+        let i = other.iter().position(|a| a == "--serves").unwrap();
+        other[i + 1] = "impl-demo#13".into();
+        assert!(
+            fixture_check(&cfg, &Args::parse(&other).unwrap())
+                .await
+                .unwrap_err()
+                .contains("not the binding's")
+        );
+        std::fs::write(
+            &binding,
+            r#"{"seat":{"kind":"control","name":"controller"},"number":1}"#,
+        )
+        .unwrap();
+        let err = fixture_check(&cfg, &Args::parse(&all).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("a control seat alone"), "{err}");
+        std::fs::write(&binding, "not json").unwrap();
+        assert!(
+            fixture_check(&cfg, &Args::parse(&all).unwrap())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_that_is_missing_or_signed_out_cannot_run() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding) = setup(d.path());
+        let mut a = full(d.path(), &binding);
+        let i = a.iter().position(|x| x == "agy-a").unwrap();
+        a[i] = "agy-b".into();
+        assert!(
+            fixture_check(&cfg, &Args::parse(&a).unwrap())
+                .await
+                .unwrap_err()
+                .contains("no login")
+        );
+        std::fs::remove_file(
+            cfg.home
+                .join(super::super::auth::NATIVE)
+                .join("antigravity-oauth-token-unified"),
+        )
+        .unwrap();
+        let err = fixture_check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("not signed in"), "{err}");
+    }
+
+    /// Review r26 6: a refused `--resume` leaves no binding directory, so a later
+    /// `forget` has nothing to forget.
+    #[tokio::test]
+    async fn a_refused_resume_makes_no_binding_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let (cfg, binding) = setup(d.path());
+        let mut a = full(d.path(), &binding);
+        a.extend(["--resume".to_string(), "../elsewhere".to_string()]);
+        let ready = fixture_check(&cfg, &Args::parse(&a).unwrap())
+            .await
+            .unwrap();
+        let mut lines = Vec::new();
+        let (ok, result) = run(&cfg, &ready, b"go on", |v| lines.push(v.clone())).await;
+        assert!(!ok);
+        assert!(lines.is_empty());
+        assert!(
+            result["ended"]["why"]
+                .as_str()
+                .unwrap()
+                .contains("not a session")
+        );
+        let dir = hgl_ai_kit::adaptor::login::binding_dir(&ready.login, &ready.binding);
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn prepared_seatbelt_turn_needs_only_the_pinned_regular_file() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        for (name, version) in [(auth::UNIFIED, "1.6.1"), (auth::LEGACY, "1.5.29")] {
+            let d = tempfile::tempdir().unwrap();
+            let (cfg, file) = setup(d.path());
+            let args = Args::parse(&full(d.path(), &file)).unwrap();
+            let native = cfg.home.join(auth::NATIVE);
+            symlink(auth::UNIFIED, native.join(auth::LEGACY)).unwrap();
+            let dir = session::prepare(
+                &cfg.checked("agy-a").unwrap(),
+                &read_binding(&file).unwrap(),
+            )
+            .unwrap();
+            session::link_login(&cfg.home, &dir, Some(name)).unwrap();
+
+            // Make a full native scan fail. Neither the legacy name nor
+            // the unlinked sidecar is part of the single-file grant.
+            fs::remove_file(native.join(auth::LEGACY)).unwrap();
+            fs::create_dir(native.join(auth::LEGACY)).unwrap();
+            fs::create_dir(native.join(auth::SIDECAR)).unwrap();
+            assert!(!auth::safe_login(&native));
+            let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
+                panic!("prepared login must not need a native layout probe")
+            };
+            let ready = check_with_policy(&cfg, &args, true, no_probe)
+                .await
+                .unwrap();
+            assert_eq!(ready.pinned, Some(name));
+            verify_login(&cfg, &dir, Some(version), ready.pinned).unwrap();
+            let link = dir.join(auth::NATIVE).join(auth::UNIFIED);
+            fs::remove_file(&link).unwrap();
+            symlink(&file, &link).unwrap();
+            assert!(verify_login(&cfg, &dir, Some(version), ready.pinned).is_err());
+            assert!(
+                check_with_policy(&cfg, &args, true, no_probe)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}

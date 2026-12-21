@@ -1,0 +1,86 @@
+#!/bin/sh
+# Disposable Agy double. Only the fixture's selected file can authenticate.
+set -eu
+umask 077
+test "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" = 1
+test -z "${GEMINI_API_KEY:-}${HGL_AI_HUB_CREDENTIAL:-}"
+test -z "${CARGO_HOME+x}${GIT_CONFIG_GLOBAL+x}${GH_CONFIG_DIR+x}"
+dir=$HOME/.gemini/antigravity-cli
+token=$dir/antigravity-oauth-token-unified
+version=1.6.1
+if test -f "${0%/*}/legacy-cli"; then
+    token=$dir/antigravity-oauth-token
+    version=1.5.29
+fi
+case "$1" in
+  --version) echo "agy version $version"; exit 0 ;;
+  login)
+    test "$2" = --no-browser
+    echo 'Open https://login.example/authorize' >&2
+    IFS= read -r code
+    test "$code" = pasted-code-0f3a
+    if ! test -f "$HOME/unchanged-login"; then
+        echo disposable > "$token"
+    fi
+    if test -f "$HOME/verbose-login"; then
+        # More than the address search limit on each pipe, with no newlines.
+        awk 'BEGIN { for (i=0; i<32768; i++) printf "%064d", i }'
+        awk 'BEGIN { for (i=0; i<32768; i++) printf "%064d", i }' >&2
+    fi
+    exit 0 ;;
+esac
+test "$AGY_CLI_NONINTERACTIVE_HEADLESS" = 1
+test "$AGY_CLI_INTERACTIVE_HEADLESS" = 0
+if test "$1" = models && test -f "$HOME/record-models"; then
+    touch "$HOME/models-called"
+fi
+test "$(cat "$token")" = disposable
+case "$1" in
+  models) echo fixture-model; exit 0 ;;
+  -p)
+    test "$*" = '-p /usage --output-format json'
+    cat "$HOME/usage.json"
+    exit 0 ;;
+esac
+test "$1 $2 $3 $4 $5" = '--input-format stream-json --output-format stream-json --model'
+test -L "$token"
+if test -f "${0%/*}/check-tools"; then
+    test "$RUSTUP_HOME" = "${0%/*}/.rustup"
+    case ":$PATH:" in *":${0%/*}/.cargo/bin:"*) ;; *) exit 9 ;; esac
+    mkdir -p "$HOME/.cargo/registry"
+    echo cache > "$HOME/.cargo/registry/cache"
+fi
+shift 6
+id=C1
+if test "$1" = --conversation; then
+    id=$2
+    test -s "$dir/conversations/$id.pb"
+    shift 2
+else
+    echo '[{"role":"user","content":"first"},{"role":"assistant","content":"answer","thinking":"private"},{"role":"tool","content":"hidden"}]' > "$dir/conversations/$id.pb"
+fi
+test "$1" = --dangerously-skip-permissions
+shift
+if test -f "${0%/*}/seatbelt"; then
+    test "$1" = --sandbox=false
+    shift
+fi
+test "${1:-}" != --sandbox=false
+IFS= read -r input
+case "$input" in *'"event":"user"'*) ;; *) exit 8 ;; esac
+printf '{"event":"init","conversation_id":"%s"}\n' "$id"
+case "$input" in
+  *long-error*)
+    printf '{"event":"result","result":{"status":"ERROR","error":"vendor-%0493d"}}\n' 0
+    exit 1 ;;
+  *quota*)
+    echo '{"event":"result","result":{"status":"ERROR","error":"RESOURCE_EXHAUSTED: quota exceeded for the current plan","resets_at":"2026-12-03T13:55:17Z"}}'
+    exit 3 ;;
+  *refusal*)
+    echo '{"event":"result","result":{"status":"ERROR","error":"PERMISSION_DENIED: model unavailable"}}'
+    exit 1 ;;
+  *crash*) echo 'error in quota.rs:429' >&2; exit 9 ;;
+  *typed*) echo 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}' >&2; exit 3 ;;
+esac
+echo '{"event":"step_update","step_update":{"step_type":"run_command","command":"ls"}}'
+echo '{"event":"result","result":{"status":"SUCCESS","response":"OK","usage":{"input_tokens":9568,"output_tokens":1}}}'
