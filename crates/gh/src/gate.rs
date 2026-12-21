@@ -2150,6 +2150,16 @@ async fn read_receipts_for_owner(
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
+            // The first bound original delivery of a review claims its source,
+            // eligible or not: a later copy never replaces a refused original,
+            // and a routing copy is never a receipt (hgl-ai#2588). We read
+            // both review inboxes, so every original is read. `land check`'s
+            // fold claims the same way.
+            let claimed = receipt.as_ref().is_some_and(|r| {
+                r.kind == ReceiptKind::Review
+                    && (state::forwarded_from(sn.msg_id.as_deref()).is_some()
+                        || !sources.insert(sn.seq))
+            });
             if let Some(r) = receipt.filter(|r| eligible(&sn, r)) {
                 let seq = if r.kind == ReceiptKind::Review {
                     state::review_sequence(sn.seq, sn.msg_id.as_deref())
@@ -2164,7 +2174,7 @@ async fn read_receipts_for_owner(
                 // A genuine reissue can supersede a finding. A delayed copy
                 // must neither supersede it nor roll back a newer reissue.
                 if seen.receipt.kind == ReceiptKind::Review {
-                    if sources.insert(seq) {
+                    if !claimed {
                         out.push(seen);
                     }
                 } else if let Some(prior) = out

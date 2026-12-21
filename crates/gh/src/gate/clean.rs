@@ -97,7 +97,7 @@ impl<'a> Reviews<'a> {
                 );
             }
         }
-        let bases = check::bases_on_main(git, main, ev).await;
+        let (bases, _) = check::bases_on_main(git, main, ev).await;
         let mut evidence;
         let ev = if !authors.seats.is_empty() {
             evidence = ev.clone();

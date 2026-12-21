@@ -84,6 +84,70 @@ impl ReviewPublishers {
             .unwrap_or_default()
     }
 
+    /// Why `seat` has no publisher key, for refusal reasons (hgl-ai#2526).
+    /// Names configuration facts only: never a key, user or path.
+    pub fn why_absent(&self, seat: &Seat) -> &'static str {
+        self.why_absent_as(seat, None)
+    }
+
+    /// [`Self::why_absent`] for a review request's sender: the controller,
+    /// or a distinct coordinator, whose key comes only from the configured
+    /// coordinator user, never from bridge placement.
+    pub fn why_assigner_absent(
+        &self,
+        seat: &Seat,
+        controller: &Seat,
+        coord: &Seat,
+    ) -> &'static str {
+        self.why_absent_as(seat, Some((controller, coord)))
+    }
+
+    fn why_absent_as(&self, seat: &Seat, assigners: Option<(&Seat, &Seat)>) -> &'static str {
+        let Some(path) = self.registry.as_ref().filter(|path| path.is_absolute()) else {
+            return "no review registry configured";
+        };
+        match std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str::<Registry>(&text).ok())
+        {
+            None => "review registry unreadable",
+            Some(reg) => self.absent_in_as(&reg, seat, assigners),
+        }
+    }
+
+    #[cfg(test)]
+    fn absent_in(&self, reg: &Registry, seat: &Seat) -> &'static str {
+        self.absent_in_as(reg, seat, None)
+    }
+
+    fn absent_in_as(
+        &self,
+        reg: &Registry,
+        seat: &Seat,
+        assigners: Option<(&Seat, &Seat)>,
+    ) -> &'static str {
+        if reg.installing.is_some() {
+            return "review registry mid-install";
+        }
+        if let Some((controller, coord)) = assigners {
+            if seat == coord && coord != controller {
+                return if self.coordinator_user.is_some() {
+                    "no unique, unrevoked registry user for the review coordinator"
+                } else {
+                    "no review coordinator user configured"
+                };
+            }
+            if seat == controller && self.host(seat).is_none() {
+                return "no unique, unrevoked registry user bound to the controller";
+            }
+        }
+        match self.bridges.values().filter(|s| s.contains(seat)).count() {
+            0 => "seat on no configured bridge and no bound registry user",
+            1 => "no unique, unrevoked registry user for its bridge",
+            _ => "seat on more than one bridge",
+        }
+    }
+
     fn resolve(
         &self,
         reg: &Registry,
@@ -191,7 +255,50 @@ mod tests {
         let keys = authority.resolve(&reg, &controller, &coord);
         assert!(!keys.contains_key(&reviewer));
         assert_eq!(keys[&controller], ["shared"]);
+        assert_eq!(
+            authority.absent_in(&reg, &reviewer),
+            "seat on more than one bridge"
+        );
+        let stranger = Seat::new("r9").unwrap();
+        assert_eq!(
+            authority.absent_in(&reg, &stranger),
+            "seat on no configured bridge and no bound registry user"
+        );
+        // A distinct coordinator's key comes only from its configured user.
+        let assigner = |authority: &ReviewPublishers, seat: &Seat| {
+            authority.absent_in_as(&reg, seat, Some((&controller, &coord)))
+        };
+        assert_eq!(
+            assigner(&authority, &coord),
+            "no unique, unrevoked registry user for the review coordinator"
+        );
+        let mut unset = authority.clone();
+        unset.coordinator_user = None;
+        assert_eq!(
+            assigner(&unset, &coord),
+            "no review coordinator user configured"
+        );
+        let mut unplaced = authority.clone();
+        unplaced.bridges.clear();
+        assert_eq!(
+            assigner(&unplaced, &controller),
+            "no unique, unrevoked registry user bound to the controller"
+        );
         reg.installing = Some("partial".into());
         assert!(authority.resolve(&reg, &controller, &coord).is_empty());
+        assert_eq!(
+            authority.absent_in(&reg, &controller),
+            "review registry mid-install"
+        );
+        authority.registry = None;
+        assert_eq!(
+            authority.why_absent(&controller),
+            "no review registry configured"
+        );
+        authority.registry = Some("/nonexistent/hub-users.toml".into());
+        assert_eq!(
+            authority.why_absent(&controller),
+            "review registry unreadable"
+        );
     }
 }

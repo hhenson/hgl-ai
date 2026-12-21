@@ -134,6 +134,13 @@ pub struct Report {
     /// Other pull requests of the repository that pass 1 to 7.
     pub ready_too: Vec<u64>,
     pub lines: Vec<Line>,
+    /// One fact record for each original at the head, and the carried source
+    /// item 2 selected (hgl-ai#2588). Recorded text is bounded and redacted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<hgl_ai_proto::review_facts::Receipt>,
+    /// Each clean original at the head item 2 takes no credit from, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedOriginal>,
     #[serde(skip)]
     sol: Option<policy::SolApproval>,
     #[serde(skip)]
@@ -172,6 +179,38 @@ pub struct Review {
     pub review_base: Option<String>,
 }
 
+/// A typed review receipt the stamp and live seat check refuses, with its
+/// recorded verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    pub seq: u64,
+    pub reviewer: String,
+    pub family: Family,
+    pub model: String,
+    pub head: String,
+    pub clean: bool,
+    pub review_base: Option<String>,
+    /// A routing copy, not the original delivery.
+    pub forwarded: bool,
+    pub why: &'static str,
+}
+
+impl Refused {
+    /// The original as recorded, for its fact record.
+    fn review(&self) -> Review {
+        Review {
+            seq: self.seq,
+            reviewer: self.reviewer.clone(),
+            family: self.family,
+            head: self.head.clone(),
+            clean: self.clean,
+            model: self.model.clone(),
+            waiver_reason: None,
+            review_base: self.review_base.clone(),
+        }
+    }
+}
+
 /// An architect's sign-off: a typed `signoff` receipt, or a note whose first line is
 /// `Signoff: REPO#PR`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -199,6 +238,16 @@ pub struct Evidence {
     /// Unparseable review records must not turn an older clean into free capacity.
     pub unread: Vec<Option<String>>,
     pub reviews: Vec<Review>,
+    /// Review receipts the stamp and live seat check refuses. Item 2 names
+    /// the clean ones; they decide nothing, so the owner dispatch digest
+    /// leaves them out.
+    #[serde(skip)]
+    pub refused: Vec<Refused>,
+    /// Later eligible deliveries of a source already in `reviews`. Like
+    /// the gate, they decide nothing (hgl-ai#2588); item 2 names a copy
+    /// that does not match its original.
+    #[serde(skip)]
+    pub copies: Vec<Review>,
     pub signoffs: Vec<Signed>,
     pub objections: Vec<Objection>,
 }
@@ -259,6 +308,15 @@ impl Seats {
         self.review_identity(&item.note, r, item.signed_sender())
     }
 
+    /// Why [`Self::accepts_review`] refuses the receipt, or `None`.
+    pub(crate) fn review_refusal(
+        &self,
+        item: &StreamNote,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> Option<&'static str> {
+        self.identity_refusal(&item.note, r, item.signed_sender())
+    }
+
     /// Check the recorded identity without assuming the live model is unchanged.
     pub(crate) fn review_stamp_matches(
         note: &hgl_ai_proto::Note,
@@ -279,22 +337,36 @@ impl Seats {
         r: &hgl_ai_proto::ReviewReceipt,
         signed_sender: bool,
     ) -> bool {
+        self.identity_refusal(note, r, signed_sender).is_none()
+    }
+
+    /// The stamp and live seat check, the same for every family and model
+    /// (hgl-ai#2588): no model name changes it.
+    fn identity_refusal(
+        &self,
+        note: &hgl_ai_proto::Note,
+        r: &hgl_ai_proto::ReviewReceipt,
+        signed_sender: bool,
+    ) -> Option<&'static str> {
         if !Self::review_stamp_matches(note, r) {
-            return false;
+            return Some("the stamp does not match the receipt role, family and model");
         }
         if note.receipt_identity.is_some() && signed_sender {
-            return true;
+            return None;
         }
         // Ordinary intake and legacy receipts cannot establish the historic
         // role after reassignment. Keep the bound objection until a later
         // eligible review answers it, without granting approval authority.
         if r.verdict == Verdict::Findings {
-            return true;
+            return None;
         }
-        if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
-            return self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) != Some(false);
+        // A legacy receipt has no stamp: only a conflicting live record refuses it.
+        if note.receipt_identity.is_none() {
+            return (self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) == Some(false))
+                .then_some("the live seat record is not a reviewer of the receipt family");
         }
-        self.live_reviewer(r)
+        (!self.live_reviewer(r))
+            .then_some("no live seat record of a reviewer of the receipt family and model")
     }
 
     pub(crate) fn live_reviewer(&self, r: &hgl_ai_proto::ReviewReceipt) -> bool {
@@ -396,11 +468,19 @@ fn scoped_evidence(
     exact: Option<&super::owner::Target>,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
+    // As the gate (hgl-ai#2588): the first bound original delivery of a
+    // source, whatever pull request it names and eligible or not, claims
+    // it. A routing copy, or a later delivery, is a copy: it never replaces
+    // a refused original and decides nothing.
+    let mut sources = BTreeSet::new();
     for item in notes {
         let item = std::borrow::Borrow::borrow(&item);
         let seq = item.seq;
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
+            let first = r.kind != ReceiptKind::Review
+                || (crate::state::forwarded_from(item.msg_id.as_deref()).is_none()
+                    && sources.insert(seq));
             // We read both review inboxes. Only the original clean review
             // can establish the exact pair for an owner request. A forwarded
             // copy cannot replace an expired or differently based original.
@@ -414,13 +494,45 @@ fn scoped_evidence(
                     || r.main != t.main
                     || crate::state::forwarded_from(item.msg_id.as_deref()).is_some())
             {
+                // The original at the target head keeps its record and this
+                // refusal, apart from the eligible reviews and the digest; a
+                // copy of it never stands in (hgl-ai#2588).
+                if first && r.head.eq_ignore_ascii_case(&t.head) {
+                    out.entry((repo_key(&r.repo), r.pr))
+                        .or_default()
+                        .refused
+                        .push(Refused {
+                            seq,
+                            reviewer: r.reviewer.to_string(),
+                            family: r.family,
+                            model: r.model,
+                            head: r.head.to_ascii_lowercase(),
+                            clean: true,
+                            review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
+                            forwarded: false,
+                            why: "the owner request needs a review of its exact head and main",
+                        });
+                }
                 continue;
             }
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
+                ReceiptKind::Review if let Some(why) = seats.review_refusal(item, &r) => {
+                    entry.refused.push(Refused {
+                        seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
+                        reviewer: r.reviewer.to_string(),
+                        family: r.family,
+                        model: r.model,
+                        head,
+                        clean: r.verdict == Verdict::Clean,
+                        review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
+                        forwarded: crate::state::forwarded_from(item.msg_id.as_deref()).is_some(),
+                        why,
+                    });
+                }
                 ReceiptKind::Review if seats.accepts_review(item, &r) => {
-                    entry.reviews.push(Review {
+                    let review = Review {
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
@@ -429,7 +541,13 @@ fn scoped_evidence(
                         head,
                         clean: r.verdict == Verdict::Clean,
                         review_base: r.review_base.map(|b| b.to_ascii_lowercase()),
-                    });
+                    };
+                    // A later delivery is kept for its record only.
+                    if !first {
+                        entry.copies.push(review);
+                    } else {
+                        entry.reviews.push(review);
+                    }
                 }
                 ReceiptKind::Signoff
                     if seats.matches(r.reviewer.as_str(), Role::Architect, r.family)
@@ -614,6 +732,17 @@ pub struct Facts {
     /// Legacy capacity snapshot bit. Review eligibility no longer reads task class.
     pub simple: bool,
     pub(crate) verified: Option<policy::VerifiedReviews>,
+    /// One fact record for each clean original at the head, for every author
+    /// (hgl-ai#2588). `verified` is the part the GPT-only rule takes.
+    pub(crate) receipts: Vec<hgl_ai_proto::review_facts::Receipt>,
+    /// The fact records of the clean originals at each head a carry proof
+    /// can bring here (merge, same patch, generated), with carry `exact` at
+    /// their own head.
+    pub(crate) carried: Vec<hgl_ai_proto::review_facts::Receipt>,
+    /// The change's author seats, whose clean originals item 2 refuses.
+    pub(crate) contributors: BTreeSet<String>,
+    /// The copies at the head rejected on their own, and why.
+    pub(crate) copies: Vec<(Review, &'static str)>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -622,6 +751,9 @@ pub struct Facts {
     pub same_patch: Read<Option<carry::SamePatch>>,
     /// The review bases of delta receipts that are on `main`.
     pub bases_on_main: BTreeSet<String>,
+    /// The review bases whose ancestry was not read, and why: they give no
+    /// credit, but are not known to be off `main`.
+    pub(crate) bases_unread: BTreeMap<String, String>,
     pub verdicts: Read<Verdicts>,
     /// The forge's review threads (item 4).
     pub threads: Read<Threads>,
@@ -836,8 +968,257 @@ fn snapshot<'a>(
     }
 }
 
-/// Item 2 and the clean receipt it found.
+/// One clean original at the head that item 2 takes no credit from, and each
+/// condition it failed (hgl-ai#2588). `copy`: a copy of that original,
+/// rejected on its own; the original's record and credit stand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedOriginal {
+    pub seq: u64,
+    pub seat: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub copy: bool,
+    pub why: Vec<String>,
+}
+
+/// Why a delta on `base` gives no credit, for item 2's summary and refusals:
+/// the base is off main, or its ancestry was not read. `None`: it is on main.
+fn base_refusal(f: &Facts, base: &str) -> Option<String> {
+    if f.bases_on_main.contains(base) {
+        return None;
+    }
+    let short = base.get(..12).unwrap_or(base);
+    Some(match f.bases_unread.get(base) {
+        Some(why) => format!("delta base {short}: ancestry not read: {why}"),
+        None => format!("delta base {short} is not on main"),
+    })
+}
+
+/// Each clean original at the head that item 2 takes no credit from: its fact
+/// record under the unchanged GPT-only rule, the stamp and live seat check,
+/// the author seats, the excluded families and the delta base. A copy that
+/// fails is named apart from its original.
+fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<RefusedOriginal> {
+    let verified = policy::gpt(f.authors.as_deref().unwrap_or_default());
+    let mut out = BTreeMap::<(u64, bool, String), RefusedOriginal>::new();
+    let mut add = |seq: u64, copy: bool, seat: &str, why: String| {
+        let key = (seq, copy, seat.to_owned());
+        let entry = out.entry(key).or_insert_with(|| RefusedOriginal {
+            seq,
+            seat: seat.to_owned(),
+            copy,
+            why: Vec::new(),
+        });
+        let why = super::status_line(&why);
+        if !entry.why.contains(&why) {
+            entry.why.push(why);
+        }
+    };
+    // Eligibility, then each failed check, from the retained source: each
+    // bound original at the head has its record, so no copy names the author.
+    for r in &f.receipts {
+        if r.verdict == Verdict::Clean.as_str() && f.contributors.contains(&r.seat) {
+            add(
+                r.seq,
+                false,
+                &r.seat,
+                "the reviewer is an author seat of this change".into(),
+            );
+        }
+        if let Some(why) = policy::refusal(r, verified) {
+            add(r.seq, false, &r.seat, why);
+        }
+    }
+    for (c, why) in f.copies.iter().filter(|(c, _)| c.clean) {
+        add(c.seq, true, &c.reviewer, (*why).to_owned());
+    }
+    // The stamp check, by delivery: a copy's error is the copy's alone.
+    for r in f
+        .evidence
+        .refused
+        .iter()
+        .filter(|r| r.clean && r.head == head)
+    {
+        add(r.seq, r.forwarded, &r.reviewer, r.why.to_owned());
+    }
+    for r in f
+        .evidence
+        .reviews
+        .iter()
+        .filter(|r| r.clean && r.head == head && !f.copies.iter().any(|(c, _)| c == *r))
+    {
+        if excluded.contains(&r.family) {
+            add(
+                r.seq,
+                false,
+                &r.reviewer,
+                format!(
+                    "family {} is excluded (an author or signer family)",
+                    r.family
+                ),
+            );
+        }
+        if let Some(why) = r.review_base.as_ref().and_then(|b| base_refusal(f, b)) {
+            add(r.seq, false, &r.reviewer, why);
+        }
+    }
+    out.into_values().collect()
+}
+
+/// The bound review deliveries at `head`: the original deliveries, then
+/// every delivery with the copies after them, which the facts check names
+/// on their own entries. An unread proof gives a record from the original
+/// deliveries alone, never from a copy (hgl-ai#2588).
+fn deliveries_at(evidence: &Evidence, head: &str) -> (Vec<Review>, Vec<Review>) {
+    let refused = |forwarded: bool| {
+        evidence
+            .refused
+            .iter()
+            .filter(move |r| r.forwarded == forwarded)
+            .map(Refused::review)
+    };
+    let sources: Vec<Review> = evidence
+        .reviews
+        .iter()
+        .cloned()
+        .chain(refused(false))
+        .filter(|r| r.head == head)
+        .collect();
+    let mut all = sources.clone();
+    all.extend(
+        evidence
+            .copies
+            .iter()
+            .cloned()
+            .chain(refused(true))
+            .filter(|r| r.head == head),
+    );
+    (sources, all)
+}
+
+/// The author families, and the families of the sign-offs that apply.
+fn excluded_families(f: &Facts, signers: &[&Signed]) -> BTreeSet<Family> {
+    let mut excluded = policy::exclusions(f.authors.as_deref().unwrap_or_default());
+    excluded.extend(signers.iter().map(|s| s.family));
+    excluded
+}
+
+/// The carry proof that brings a clean original at `source` to the head, as
+/// item 2 tries them.
+fn carry_kind(f: &Facts, source: &str) -> Option<hgl_ai_proto::review_facts::Carry> {
+    use hgl_ai_proto::review_facts::Carry;
+    let head = f.head()?;
+    if let Some(c) = f
+        .review_chain
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .filter(|c| {
+            c.passed()
+                && c.head == head
+                && f.main.as_deref() == Ok(c.main.as_str())
+                && c.ancestors.last().map(String::as_str) == Some(source)
+        })
+    {
+        return Some(if c.generated.is_some() {
+            Carry::Generated
+        } else {
+            Carry::Merge
+        });
+    }
+    if f.main_merge().is_some_and(|m| m.parent == source) {
+        return Some(Carry::Merge);
+    }
+    f.same_patch
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .filter(|p| p.ancestors.last().map(String::as_str) == Some(source))
+        .map(|_| Carry::SamePatch)
+}
+
+/// A record as the report shows it: recorded text bounded and redacted.
+/// The exact values stay in [`Facts`] for comparison.
+fn shown(mut r: hgl_ai_proto::review_facts::Receipt) -> hgl_ai_proto::review_facts::Receipt {
+    use hgl_ai_proto::review_facts::{Fact, MainFact, ProofFact};
+    let bound = |text: &str| hgl_ai_proto::redact::single_line(&crate::precheck::redact(text), 120);
+    r.model = bound(&r.model);
+    for fact in [&mut r.effort, &mut r.runtime] {
+        match fact {
+            Fact::Known(text) | Fact::Unknown(text) => *text = bound(text),
+        }
+    }
+    match &mut r.proof {
+        ProofFact::Proven {
+            note: Some(text), ..
+        }
+        | ProofFact::Refused(text) => *text = bound(text),
+        ProofFact::Proven { note: None, .. } => {}
+    }
+    if let MainFact::NotCarried(text) = &mut r.main {
+        *text = bound(text);
+    }
+    r
+}
+
+/// The records item 2 rests on: each original at the head and, when item 2
+/// selects a carried receipt, its source with the carry that brings it.
+fn reported_receipts(f: &Facts, selected: Option<u64>) -> Vec<hgl_ai_proto::review_facts::Receipt> {
+    let mut receipts = f.receipts.clone();
+    if let Some(seq) = selected.filter(|seq| !receipts.iter().any(|r| r.seq == *seq))
+        && let Some(source) = f.evidence.reviews.iter().find(|r| r.seq == seq)
+        && let Some(kind) = carry_kind(f, &source.head)
+        && let Some(fact) = f.carried.iter().find(|r| r.seq == seq)
+    {
+        let mut fact = fact.clone();
+        fact.carry = kind;
+        receipts.push(fact);
+    }
+    receipts.into_iter().map(shown).collect()
+}
+
+/// Item 2's record room for refusals; the JSON report keeps every one.
+const REFUSED_ROOM: usize = 440;
+
+/// Item 2 and the clean receipt it found, naming each refused original as
+/// room allows within the bounded line.
 fn receipt_line<'a>(
+    f: &'a Facts,
+    snapshot: &policy::Snapshot<'_>,
+    excluded: &BTreeSet<Family>,
+) -> (Line, Option<&'a Review>) {
+    let (line, found) = receipt_record(f, snapshot, excluded);
+    let refused = refused_originals(f, snapshot.head, excluded);
+    if refused.is_empty() {
+        return (line, found);
+    }
+    let mut record = line.record;
+    let mut shown = 0;
+    for r in &refused {
+        let entry = format!(
+            "{}{}seq {} ({}): {}",
+            if shown == 0 { "; refused: " } else { "; " },
+            if r.copy { "copy of " } else { "" },
+            r.seq,
+            r.seat,
+            r.why.join(", ")
+        );
+        if record.len() + entry.len() > REFUSED_ROOM {
+            break;
+        }
+        record.push_str(&entry);
+        shown += 1;
+    }
+    if shown < refused.len() {
+        record.push_str(&format!(
+            "; {} {}refused in the JSON report",
+            refused.len() - shown,
+            if shown == 0 { "" } else { "more " }
+        ));
+    }
+    (Line::new(2, line.status, record), found)
+}
+
+fn receipt_record<'a>(
     f: &'a Facts,
     snapshot: &policy::Snapshot<'_>,
     excluded: &BTreeSet<Family>,
@@ -938,9 +1319,15 @@ fn receipt_line<'a>(
             names(excluded.iter().copied())
         )
     } else if let Some(r) = at_head.first() {
+        let unread = r.review_base.as_ref().and_then(|b| f.bases_unread.get(b));
         format!(
-            "the clean delta receipt from {} (seq {}) has a review base not on main",
-            r.reviewer, r.seq
+            "the clean delta receipt from {} (seq {}) has a review base {}",
+            r.reviewer,
+            r.seq,
+            match unread {
+                Some(why) => format!("whose ancestry was not read: {why}"),
+                None => "not on main".to_owned(),
+            }
         )
     } else {
         format!(
@@ -1487,8 +1874,7 @@ fn decision(
         Vec::new()
     };
     let signed = signers.last().copied();
-    let mut excluded = policy::exclusions(f.authors.as_deref().unwrap_or_default());
-    excluded.extend(signers.iter().map(|s| s.family));
+    let excluded = excluded_families(f, &signers);
     let snapshot = snapshot(f, &head, &shared.hosted, &excluded);
     let (mut receipt, clean) = if needs_receipt {
         receipt_line(f, &snapshot, &excluded)
@@ -1582,7 +1968,7 @@ fn report_with_owner(
     owner: Option<Read<()>>,
 ) -> Report {
     let required = f.rest.needs_receipt(shared.receipt);
-    let (mut lines, _, selected) = decision(f, shared, required);
+    let (mut lines, chosen, selected) = decision(f, shared, required);
     // Only this target may replace the author refusal. Peer and ordinary
     // reports always use the original rule, including the batch decision.
     let mut owner_review = None;
@@ -1707,6 +2093,18 @@ fn report_with_owner(
         summary: super::status_line(&summary),
         ready_too,
         lines,
+        receipts: reported_receipts(f, chosen),
+        refused: f
+            .head()
+            .map(|head| {
+                let signers = if sign_off_need(f, shared).required() {
+                    applicable_signers(&f.evidence, head, f.main_merge())
+                } else {
+                    Vec::new()
+                };
+                refused_originals(f, head, &excluded_families(f, &signers))
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -1741,26 +2139,57 @@ async fn remote_main(dir: &std::path::Path, url: &str, auth: history::GitRead<'_
     Ok(main.to_ascii_lowercase())
 }
 
+/// The review bases of the evidence.
+fn review_bases(evidence: &Evidence) -> BTreeSet<&String> {
+    evidence
+        .reviews
+        .iter()
+        .filter_map(|r| r.review_base.as_ref())
+        .collect()
+}
+
+/// The review bases on `main`, and those whose ancestry was not read, with
+/// why. Every other base is off `main`.
 pub(crate) async fn bases_on_main(
     dir: &std::path::Path,
     main: &str,
     evidence: &Evidence,
-) -> BTreeSet<String> {
-    let mut bases = BTreeSet::new();
-    for base in evidence
-        .reviews
-        .iter()
-        .filter_map(|r| r.review_base.as_ref())
-    {
-        if ancestor(dir, base, main).await {
-            bases.insert(base.clone());
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut on_main = BTreeSet::new();
+    let mut unread = BTreeMap::new();
+    for base in review_bases(evidence) {
+        match base_on_main(dir, base, main).await {
+            Ok(true) => {
+                on_main.insert(base.clone());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                unread.insert(base.clone(), reason(&e));
+            }
         }
     }
-    bases
+    (on_main, unread)
 }
 
-async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
-    check_head(base).is_ok() && history::is_ancestor(dir, base, main).await.unwrap_or(false)
+/// `dir` holds the whole history of `main`, so a base commit it lacks is off
+/// main. Any other failed read is an error.
+async fn base_on_main(dir: &std::path::Path, base: &str, main: &str) -> Result<bool> {
+    if check_head(base).is_err() {
+        return Ok(false);
+    }
+    let read = history::is_ancestor(dir, base, main).await;
+    if read.is_err() && object(dir, main).await? == Some(0) && object(dir, base).await? == Some(1) {
+        return Ok(false);
+    }
+    read
+}
+
+/// The exit code of Git's object lookup: 0 present, 1 absent.
+async fn object(dir: &std::path::Path, sha: &str) -> Result<Option<i32>> {
+    Ok(history::run(dir, &["cat-file", "-e", sha], None)
+        .await?
+        .status
+        .code())
 }
 
 /// Read the controller's notes (and the coordinator's) once, as the gate reads receipts.
@@ -1890,7 +2319,7 @@ impl<F: Forge> Gather<'_, F> {
             .get(&(repo_key(repo), pr))
             .cloned()
             .unwrap_or_default();
-        let (changes, merges, bases_on_main) = match (&self.git, &self.main, &head) {
+        let (changes, merges, bases_on_main, bases_unread) = match (&self.git, &self.main, &head) {
             (Ok(dir), Ok(main), Some(head)) => {
                 let dir = *dir;
                 let start = tokio::time::Instant::now();
@@ -1909,16 +2338,23 @@ impl<F: Forge> Gather<'_, F> {
                     Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
-                let bases = bases_on_main(dir, main, &evidence).await;
+                let (on_main, unread) = bases_on_main(dir, main, &evidence).await;
                 self.phases.add("local git", start.elapsed());
-                (changes, merges, bases)
+                (changes, merges, on_main, unread)
             }
-            (Err(e), _, _) | (_, Err(e), _) => (Err(e.clone()), Err(e.clone()), BTreeSet::new()),
-            (_, _, None) => (
-                Err("no head".to_string()),
-                Err("no head".to_string()),
-                BTreeSet::new(),
-            ),
+            (git, main, _) => {
+                let e = git
+                    .as_ref()
+                    .err()
+                    .or(main.as_ref().err())
+                    .cloned()
+                    .unwrap_or_else(|| "no head".to_string());
+                let unread = review_bases(&evidence)
+                    .into_iter()
+                    .map(|base| (base.clone(), e.clone()))
+                    .collect();
+                (Err(e.clone()), Err(e), BTreeSet::new(), unread)
+            }
         };
         let rest = if scope.include_gate() {
             Box::pin(self.rest(pr, head.as_deref(), &pull)).await
@@ -1932,6 +2368,15 @@ impl<F: Forge> Gather<'_, F> {
         });
         let simple = false;
         let mut verified = None;
+        let mut receipts = Vec::new();
+        let mut contributors = BTreeSet::new();
+        let mut copies = Vec::new();
+        // Every bound delivery at the head, before the stamp check and the
+        // author seats decide its eligibility (hgl-ai#2588).
+        let (sources, originals) = head
+            .as_deref()
+            .map(|head| deliveries_at(&evidence, head))
+            .unwrap_or_default();
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
@@ -1949,22 +2394,7 @@ impl<F: Forge> Gather<'_, F> {
                         evidence
                             .reviews
                             .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
-                        if policy::gpt(&bound.families)
-                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
-                        {
-                            verified = Box::pin(self.phases.time(
-                                "verified reviews",
-                                policy::VerifiedReviews::read(
-                                    self.bus,
-                                    self.s,
-                                    repo,
-                                    pr,
-                                    (head, main),
-                                    evidence.clean_at_head(head),
-                                ),
-                            ))
-                            .await?;
-                        }
+                        contributors = bound.seats;
                         Ok(bound.families)
                     }
                     Err(e) if exempt => Err(reason(&e)),
@@ -1973,6 +2403,49 @@ impl<F: Forge> Gather<'_, F> {
                 }
             }
         };
+        // The same verification for every author, whatever input is unread;
+        // only the GPT-only rule takes its stronger proofs (hgl-ai#2588).
+        if let Some(head) = head.as_deref()
+            && !originals.is_empty()
+        {
+            let gpt = authors.as_deref().is_ok_and(policy::gpt);
+            // The sources the unchanged rule reads, as the dispatch reads them.
+            let rule = evidence
+                .clean_at_head(head)
+                .map(|(seq, seat)| (seq, seat.to_owned()))
+                .collect();
+            let checked = match &self.main {
+                Ok(main) => {
+                    let checked = Box::pin(self.phases.time(
+                        "verified reviews",
+                        policy::VerifiedReviews::check(
+                            self.bus,
+                            self.s,
+                            self.forge,
+                            repo,
+                            pr,
+                            (head, main),
+                            (&sources, &originals, &rule),
+                        ),
+                    ))
+                    .await;
+                    // Every other author's rule rests on the stamp check, so
+                    // an unread proof only goes unreported.
+                    match checked {
+                        Err(e) if !gpt && !policy::stop_round(&e) => {
+                            policy::Checked::unread(&sources, &e.to_string())
+                        }
+                        checked => checked?,
+                    }
+                }
+                Err(e) => policy::Checked::unread(&sources, &format!("main not read: {e}")),
+            };
+            receipts = checked.receipts;
+            copies = checked.copies;
+            if gpt {
+                verified = checked.verified;
+            }
+        }
 
         let carry = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
@@ -2120,6 +2593,69 @@ impl<F: Forge> Gather<'_, F> {
                     .and_then(Option::as_ref)
                     .map(|c| &c.ancestors)
             });
+        let mut carried = Vec::new();
+        // Only the rule for other authors carries a receipt (`can_carry`).
+        if let (Ok(main), Some(head), Ok(authors)) = (&self.main, head.as_deref(), &authors)
+            && !policy::gpt(authors)
+        {
+            let mut sources: Vec<&str> = [
+                review_chain
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|c| c.ancestors.last()),
+                carry
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .filter(|m| m.head == head && m.main == *main)
+                    .map(|m| &m.parent),
+                same_patch
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .and_then(|p| p.ancestors.last()),
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|source| *source != head)
+            .collect();
+            sources.sort_unstable();
+            sources.dedup();
+            for source in sources {
+                let originals: Vec<Review> = evidence
+                    .reviews
+                    .iter()
+                    .filter(|r| r.clean && r.head == source)
+                    .cloned()
+                    .collect();
+                if originals.is_empty() {
+                    continue;
+                }
+                let checked = Box::pin(self.phases.time(
+                    "carried reviews",
+                    policy::VerifiedReviews::check(
+                        self.bus,
+                        self.s,
+                        self.forge,
+                        repo,
+                        pr,
+                        (source, main),
+                        (&originals, &originals, &BTreeSet::new()),
+                    ),
+                ))
+                .await;
+                // A carry rests on the evidence fold; an unread proof only
+                // goes unreported.
+                carried.extend(match checked {
+                    Err(e) if !policy::stop_round(&e) => {
+                        policy::Checked::unread(&originals, &e.to_string()).receipts
+                    }
+                    checked => checked?.receipts,
+                });
+            }
+        }
         let threads = self
             .phases
             .time(
@@ -2149,11 +2685,16 @@ impl<F: Forge> Gather<'_, F> {
             authors,
             simple,
             verified,
+            receipts,
+            carried,
+            contributors,
+            copies,
             evidence,
             carry,
             review_chain,
             same_patch,
             bases_on_main,
+            bases_unread,
             verdicts,
             threads,
             owner_question,

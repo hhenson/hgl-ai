@@ -5,6 +5,8 @@ use hgl_ai_proto::{Family, Role as SeatRole, Verdict};
 
 pub(super) const MODEL: &str = "gemini-4-neon";
 
+mod facts;
+
 pub(super) fn trust_reviewers(r: &mut Rig) {
     r.s.gates.get_mut("alpha").unwrap().reviewer_keys = BTreeMap::from([
         ("r3".into(), r.seat.nkey_public().unwrap()),
@@ -840,8 +842,21 @@ async fn verified_review_requires_exact_recorded_effort() {
     }));
     for effort in [None, Some("low")] {
         final_note.receipt_effort = effort.map(str::to_owned);
-        r.b.send(&final_note).await.unwrap();
-        assert_eq!(report(&r).await.lines[1].status, Status::Missing);
+        let seq = r.b.send(&final_note).await.unwrap().seq;
+        let read = report(&r).await;
+        assert_eq!(read.lines[1].status, Status::Missing);
+        // A stamped effort the live seat does not serve is no stamp proof
+        // (r16 review 11749 item 4).
+        if effort.is_some() {
+            let fact = read.receipts.iter().find(|f| f.seq == seq).unwrap();
+            let hgl_ai_proto::review_facts::ProofFact::Refused(why) = &fact.proof else {
+                panic!("{:?}", fact.proof);
+            };
+            assert!(
+                why.starts_with("the stamped effort is not the effort of the live seat; "),
+                "{why}"
+            );
+        }
     }
     final_note.receipt_effort = Some("high".into());
     r.seat.send(&final_note).await.unwrap();
@@ -878,6 +893,26 @@ async fn request_for(r: &Rig, seat: &str) -> Note {
 }
 
 async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: &str) -> u64 {
+    Box::pin(publish_at(
+        r,
+        request,
+        seq,
+        verdict,
+        evidence,
+        &r.fx.repos.base,
+    ))
+    .await
+}
+
+/// [`publish`], reviewing `main`.
+async fn publish_at(
+    r: &Rig,
+    request: &Note,
+    seq: u64,
+    verdict: Verdict,
+    evidence: &str,
+    main: &str,
+) -> u64 {
     let mut stamp = request.review.clone();
     if let Some(stamp) = &mut stamp {
         stamp.stream = Some(r.b.notes_tail().await.unwrap().0);
@@ -885,7 +920,7 @@ async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: 
     let task = serde_json::from_value(json!({
         "seat": request.recipient, "repo": request.repo, "issue": request.issue,
         "head": request.head, "review": true, "stamp": stamp,
-        "seq":seq,"base":"origin/main","main": r.fx.repos.base, "start": r.head,
+        "seq":seq,"base":"origin/main","main": main, "start": r.head,
         "created_at": request.created_at
     }))
     .unwrap();
@@ -903,6 +938,7 @@ async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: 
         evidence,
     );
     let mut body = crate::state::parse_receipt(&note.body).unwrap();
+    body.main = main.into();
     body.review_base = request
         .review
         .as_ref()
@@ -922,7 +958,7 @@ async fn publish(r: &Rig, request: &Note, seq: u64, verdict: Verdict, evidence: 
     .await
     .unwrap();
     assert!(!sent.duplicate);
-    assert_eq!(sent.main.as_ref(), Some(&r.fx.repos.base));
+    assert_eq!(sent.main.as_deref(), Some(main));
     sent.seq
 }
 
