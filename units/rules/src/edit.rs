@@ -3,6 +3,7 @@
 use crate::{
     dispatch_hold::{Hold, Holds, KEY, MAX_HOLDS},
     schema,
+    screen::ScreenRule,
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Message, hub};
@@ -205,23 +206,59 @@ fn write(doc: &mut Value, key: &str, value: &Value, deploy: bool) -> Result<()> 
     Ok(())
 }
 
-// Absent, null and empty are one effective value.
-fn effective(v: Option<&Value>) -> Value {
+// Drop null members and empty maps at every depth: a reader sees no
+// difference. Array elements and empty lists are kept.
+fn prune(v: &Value) -> Value {
     match v {
-        None | Some(Value::Null) => Value::Null,
-        Some(Value::Array(a)) if a.is_empty() => Value::Null,
-        Some(Value::Object(o)) if o.is_empty() => Value::Null,
-        Some(v) => v.clone(),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| (k.clone(), prune(v)))
+                .filter(|(_, v)| !v.is_null() && v.as_object().is_none_or(|o| !o.is_empty()))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(prune).collect()),
+        v => v.clone(),
     }
 }
 
-/// The owner-only configuration as its readers see it: each owner section,
-/// each account's placement (host, user and runtime), the bridge hosts with
+// Absent, null and empty are one effective value.
+fn effective(v: Option<&Value>) -> Value {
+    match v.map(prune) {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::Array(a)) if a.is_empty() => Value::Null,
+        Some(Value::Object(o)) if o.is_empty() => Value::Null,
+        Some(v) => v,
+    }
+}
+
+// A screen rule as its reader parses it, with its defaults filled in.
+fn screen_rules(v: Option<&Value>) -> Option<Value> {
+    let rules = v?.as_object()?;
+    Some(Value::Object(
+        rules
+            .iter()
+            .map(|(id, rule)| {
+                let typed = serde_json::from_value::<ScreenRule>(rule.clone())
+                    .ok()
+                    .and_then(|r| serde_json::to_value(r).ok());
+                (id.clone(), typed.unwrap_or_else(|| rule.clone()))
+            })
+            .collect(),
+    ))
+}
+
+/// The owner-only configuration as its readers see it: each owner section
+/// (screen rules typed, with their defaults), each account's placement (host, user and runtime), the bridge hosts with
 /// their seats as sets, and the owner-only actions with their default.
 fn owner_view(doc: &Value) -> Vec<(&'static str, Value)> {
     let mut out: Vec<_> = OWNER_SECTIONS
         .iter()
-        .map(|s| (*s, effective(doc.get(*s))))
+        .map(|s| {
+            let typed = (*s == "screen_rules")
+                .then(|| screen_rules(doc.get(*s)))
+                .flatten();
+            (*s, effective(typed.as_ref().or(doc.get(*s))))
+        })
         .collect();
     let accounts = match doc.get("accounts").and_then(Value::as_object) {
         Some(rows) => Value::Object(

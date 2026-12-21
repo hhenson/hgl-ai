@@ -20,8 +20,9 @@ are console, slack and operator. Only they may change `runbook`, `seat`,
 `context`, `screen_rules`, an account's host, user or runtime,
 `fleet.bridge_hosts` or `fleet.owner_only`. The controller may not name
 those keys. Its field edits, replacements and reverts must leave their
-effective values unchanged: absent, null and empty are equal, bridge seats
-are sets, and an absent `owner_only` is the default list. Deploy can set
+effective values unchanged: absent, null and empty maps are equal at
+any depth, screen rules compare with their defaults, bridge seats are
+sets, and an absent `owner_only` is the default list. Deploy can set
 a roll-back pin and manage its own restart holds. A bridge stamps the
 controller role. Holds expire on scheduler ticks.
 

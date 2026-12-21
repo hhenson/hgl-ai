@@ -323,6 +323,81 @@ async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     assert!(current(&ctx).await.get("screen_rules").is_none());
 }
 
+// r15 on #2918: an owner edit that leaves only nested defaults behind
+// still lets the controller revert its own change; a real one does not.
+#[tokio::test]
+async fn a_controller_revert_compares_nested_owner_defaults_by_effective_value() {
+    let core = json!({"repo":"hgl-ai","path":"context/core"});
+    let place = json!({"repo":"hgl-ai","path":"context/implementor"});
+    let rule = fleet()["screen_rules"]["r1"].clone();
+    assert!(rule.get("mode").is_none());
+    let mut shadow = rule.clone();
+    shadow["mode"] = json!("shadow");
+    let mut reply = shadow.clone();
+    reply["reply"] = json!("");
+    let mut changed = rule.clone();
+    changed["when"] = json!("a different policy");
+    type Edits = Vec<(&'static str, Value)>;
+    let cases: [(Value, Edits, bool); 6] = [
+        (
+            json!({"context":{"core":core}}),
+            vec![
+                ("context.layers.implementor", place.clone()),
+                ("context.layers.implementor", Value::Null),
+            ],
+            true,
+        ),
+        (
+            json!({"context":{"core":core}}),
+            vec![("context.layers.implementor", place.clone())],
+            false,
+        ),
+        (
+            json!({"screen_rules":{"r1":rule}}),
+            vec![("screen_rules.r1", shadow)],
+            true,
+        ),
+        (
+            json!({"screen_rules":{"r1":rule}}),
+            vec![("screen_rules.r1", reply)],
+            true,
+        ),
+        (
+            json!({"screen_rules":{"r1":rule}}),
+            vec![("screen_rules.r1", changed)],
+            false,
+        ),
+        (
+            json!({"runbook":fleet()["runbook"]}),
+            vec![("runbook", {
+                let mut b = fleet()["runbook"].clone();
+                b["text"] = json!("- A different standing rule.\n");
+                b
+            })],
+            false,
+        ),
+    ];
+    for (i, (start, edits, allowed)) in cases.into_iter().enumerate() {
+        let (_, ctx) = fixture();
+        for (key, value) in start.as_object().unwrap() {
+            ok(&ctx, &set("start", key, value.clone())).await;
+        }
+        let saved = ok(&ctx, &set("one", "tasks_in_hand", json!(1))).await;
+        ok(&ctx, &controller(set("two", "tasks_in_hand", json!(2)))).await;
+        for (n, (key, value)) in edits.into_iter().enumerate() {
+            ok(&ctx, &set(&format!("owner{n}"), key, value)).await;
+        }
+        let undo = controller(revert("undo", &saved["revision"]));
+        if allowed {
+            assert_eq!(ok(&ctx, &undo).await["state"], "changed", "case {i}");
+            assert_eq!(current(&ctx).await["tasks_in_hand"], 1, "case {i}");
+        } else {
+            refuse_intact(&ctx, &undo).await;
+            assert_eq!(current(&ctx).await["tasks_in_hand"], 2, "case {i}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn controller_fleet_edits_compare_owner_fields_by_effective_value() {
     let (_, ctx) = fixture();
