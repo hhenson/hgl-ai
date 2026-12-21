@@ -140,6 +140,13 @@ pub(super) struct Progress {
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,
+    /// First target counted by the feed that raised the update minimum.
+    /// Live moves alone do not count a delayed opening action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates_first: Option<String>,
+    /// The latest feed can be shorter than the one that set the minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_first: Option<String>,
     /// A live read has no signed push identity. If another observed move
     /// overtakes it before either history advances, their eventual common
     /// prefix cannot identify the visit. Wait for a signed synchronization.

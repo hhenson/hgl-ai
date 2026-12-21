@@ -80,7 +80,7 @@ pub(in crate::adaptor) async fn begin_claim(
     let (mut cursor, revision) = match hub.doc_get(&key).await.map_err(lookup_error)? {
         Some(doc) => {
             // A scan can precede the write of the create response.
-            if empty_opening.is_none() || doc.value.get("closed_head").is_some() {
+            if empty_opening.is_none() {
                 return Ok(());
             }
             (doc.value, Some(doc.revision))
@@ -112,6 +112,15 @@ pub(in crate::adaptor) async fn begin_claim(
                 seen.moves.remove(0);
                 seen.gap_start = (!seen.moves.is_empty()).then(|| head.to_owned());
             }
+        }
+        // Rebase only counts which included the verified opening edge.
+        // In particular, a lagging feed can include that edge in its
+        // length while the update minimum came solely from live reads.
+        if seen.updates_first.take().as_deref() == Some(head) {
+            seen.updates = seen.updates.checked_sub(1).ok_or(BAD)?;
+        }
+        if seen.length_first.take().as_deref() == Some(head) {
+            seen.activity_length = seen.activity_length.checked_sub(1).ok_or(BAD)?;
         }
         seen.empty_opening = Some(head.to_owned());
         cursor["progress"] = json!(seen);
@@ -166,7 +175,7 @@ pub(in crate::adaptor) async fn observe_cursor(
     };
     let mut cursor = doc.value;
     if cursor.get("closed_head").is_some() {
-        return Ok((false, sync::Progress::default()));
+        return Ok((false, progress(&cursor)?));
     }
     let mut seen = progress(&cursor)?;
     // Commit each imported tip and its position in the same cursor
@@ -393,10 +402,15 @@ impl Record {
             seen.live = false;
             seen.needs_sync = false;
             seen.activity_length = 0;
+            seen.length_first = None;
         } else if let Some(length) = self.activity_length {
             seen.activity_length = length;
+            seen.length_first.clone_from(&self.activity_first);
         }
-        seen.updates = seen.updates.max(self.observed_updates);
+        if self.observed_updates > seen.updates {
+            seen.updates = self.observed_updates;
+            seen.updates_first.clone_from(&self.activity_first);
+        }
         if let Some(push) = self.position() {
             seen.through = push;
             seen.moves.clear();

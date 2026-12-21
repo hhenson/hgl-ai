@@ -148,7 +148,7 @@ pub(in crate::adaptor) async fn activity_position(
     pr: u64,
     pull: &Value,
     empty_opening: Option<&str>,
-) -> Result<(u64, u64), StatusCode> {
+) -> Result<(u64, u64, Option<String>), StatusCode> {
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
     let History { initial, updates } = history(repo, &api, pr, opener, pull)
@@ -156,13 +156,18 @@ pub(in crate::adaptor) async fn activity_position(
         .reconcile(empty_opening)?;
     let mut tip = initial;
     let mut position = 0;
+    let mut first = None;
     for (index, action) in updates.iter().enumerate() {
         tip = transition(action, &tip)?;
+        // Claim replay may later prove this edge was the opening.
+        if index == 0 && empty_opening.is_none() {
+            first = Some(tip.clone());
+        }
         if pull["head"]["sha"] == tip {
             position = index as u64 + 1;
         }
     }
-    Ok((position, updates.len() as u64))
+    Ok((position, updates.len() as u64, first))
 }
 
 fn transition(action: &Value, previous: &str) -> Result<String, StatusCode> {

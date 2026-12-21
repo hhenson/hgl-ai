@@ -92,6 +92,8 @@ struct Record {
     observed_updates: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity_first: Option<String>,
     kind: String,
     id: String,
     about: About,
@@ -287,6 +289,7 @@ async fn draft(
         observed_push: event.binding.as_ref().and_then(|b| b.position),
         observed_updates: event.binding.map_or(0, |b| b.updates),
         activity_length: None,
+        activity_first: None,
         body,
         about,
         id: format!("forge-{id}"),
@@ -380,6 +383,7 @@ pub(super) fn check_binding(
         observed_push: None,
         observed_updates: 0,
         activity_length: None,
+        activity_first: None,
         kind: "evt.forge.pr".into(),
         id: format!("forge-{}", digest(&head)),
         about: About {
@@ -532,6 +536,7 @@ impl Record {
                     && let Some((prior, Some(_))) = &last
                     && prior.get("progress").is_some()
                     && prior["open_head"] != pull["head"]["sha"]
+                    && prior["closed_head"] != pull["head"]["sha"]
                 {
                     let pr = self.about.pr.ok_or(BAD)?;
                     let progress = order::progress(prior)?;
@@ -539,11 +544,12 @@ impl Record {
                     if !progress.has_gap() && !progress.needs_sync {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
-                    let (position, length) =
+                    let (position, length, first) =
                         sync::activity_position(repo, pr, pull, progress.empty_opening.as_deref())
                             .await?;
                     self.observed_updates = position;
                     self.activity_length = Some(length);
+                    self.activity_first = first;
                 }
                 if let Some((mut last, revision)) = last {
                     if !explicit && last["value"] == state.value {
@@ -614,6 +620,12 @@ impl Record {
             if self.is_push() || self.body["kind"] == "pull-request-opened" {
                 let previous = last.as_ref().map(|d| &d.value).unwrap_or(&Value::Null);
                 self.advance_progress(previous, &mut value)?;
+            } else if self.body["kind"] == "pull-request-closed"
+                && let Some(progress) = last.as_ref().and_then(|doc| doc.value.get("progress"))
+            {
+                // Closing changes the lifecycle, not the PR's opening
+                // or the positions already proved in its histories.
+                value["progress"] = progress.clone();
             }
             match last {
                 Some(doc) if doc.value == value => return Ok(()),

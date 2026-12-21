@@ -210,6 +210,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
+            "git/refs/pull/40/head" => {
+                json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}])
+            }
             "git/refs/heads/main" if f.task_refs.is_some() => json!([
                 {"ref":"refs/heads/main","object":{"type":"commit","sha":f.main}},
                 {"ref":"refs/heads/main-next","object":{"type":"commit","sha":NEXT}}

@@ -272,13 +272,9 @@ async fn delayed_opening(scan: bool) {
     assert_eq!(about.issue, Some(12));
     assert_eq!(about.head.as_deref(), Some(NEXT));
     assert_eq!(bound.body["whole"], true);
-    let key = format!(
-        "doc.forge.last.{}",
-        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
-    );
-    let cursor = recovered.hub.doc_get(&key).await.unwrap().unwrap().value;
-    assert_eq!(cursor["progress"]["through"], 82);
-    assert_eq!(cursor["progress"]["updates"], 1);
+    let progress = saved_progress(&recovered).await;
+    assert_eq!(progress["through"], 82);
+    assert_eq!(progress["updates"], 1);
     let next = fresh_head(&recovered, &state, 83);
     assert_eq!(apply(&recovered, &next).await, Handled::Done);
     assert_eq!(snapshots(&bus).last().unwrap().body["push"], 83);
@@ -331,6 +327,20 @@ async fn same_second_title_change_does_not_identify_a_return_after_restart() {
 
 #[tokio::test(start_paused = true)]
 async fn opening_scan_before_the_create_reply_is_saved_does_not_count_the_opening_twice() {
+    let (bus, state) = scans_before_reply(None).await;
+    assert_eq!(snapshots(&bus).len(), 1);
+    let restarted = start(&bus, &state);
+    let c = fresh_head(&restarted, &state, 82);
+    assert_eq!(apply(&restarted, &c).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].body["push"], 82);
+    assert_eq!(events[1].body["whole"], true);
+}
+
+async fn scans_before_reply(
+    second_feed: Option<&[&'static str]>,
+) -> (MemoryHub, Arc<StdMutex<Forge>>) {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {
         opening: BASE,
@@ -351,17 +361,163 @@ async fn opening_scan_before_the_create_reply_is_saved_does_not_count_the_openin
             f.ref_updates = vec![BASE];
         }
         ingress.reconcile().await.unwrap();
+        if let Some(feed) = second_feed {
+            first_change(&ingress, &state);
+            state.lock().unwrap().ref_updates = feed.to_vec();
+            ingress.reconcile().await.unwrap();
+        }
         response.open();
     };
     let ready = ready_note(&ingress);
     let (outcome, ()) = tokio::join!(apply(&ingress, &ready), scan);
     assert!(matches!(outcome, Handled::Stuck(_)));
-    assert_eq!(snapshots(&bus).len(), 1);
+    (bus, state)
+}
+
+fn first_change(ingress: &Ingress, state: &StdMutex<Forge>) -> Message {
+    let c = at(ingress, state, NEXT);
+    let mut f = state.lock().unwrap();
+    f.opening = HEAD;
+    f.ref_updates = vec![BASE, NEXT];
+    f.timeline = json!([push(82, NEXT)]);
+    c
+}
+
+async fn saved_progress(ingress: &Ingress) -> Value {
+    let key = format!(
+        "doc.forge.last.{}",
+        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
+    );
+    ingress.hub.doc_get(&key).await.unwrap().unwrap().value["progress"].clone()
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_scans_before_the_create_reply_allow_ready_at_the_first_push() {
+    let (bus, state) = scans_before_reply(Some(&[BASE, NEXT])).await;
     let restarted = start(&bus, &state);
-    let c = fresh_head(&restarted, &state, 82);
+    let c = at(&restarted, &state, NEXT);
+    assert_eq!(snapshots(&bus).len(), 2);
     assert_eq!(apply(&restarted, &c).await, Handled::Done);
+    let progress = saved_progress(&restarted).await;
+    assert_eq!(progress["through"], 82);
+    assert_eq!(progress["updates"], 1);
     let events = snapshots(&bus);
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[1].body["push"], 82);
-    assert_eq!(events[1].body["whole"], true);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].body["kind"], "pull-request-opened");
+    assert_eq!(events[2].body["whole"], true);
+    let recovered = start(&bus, &state);
+    let d = fresh_head(&recovered, &state, 83);
+    assert_eq!(apply(&recovered, &d).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 83);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_scans_before_the_create_reply_allow_the_next_distinct_push_directly() {
+    let (bus, state) = scans_before_reply(Some(&[BASE, NEXT])).await;
+    let restarted = start(&bus, &state);
+    let d = fresh_head(&restarted, &state, 83);
+    assert_eq!(apply(&restarted, &d).await, Handled::Done);
+    assert_eq!(apply(&start(&bus, &state), &d).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].body["push"], 83);
+    assert_eq!(events[2].body["whole"], true);
+    assert_eq!(saved_progress(&restarted).await["updates"], 2);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn claim_replay_only_rebases_counts_that_include_the_opening() {
+    // The same two scans see B and C. The feed can still end at B,
+    // match C or have advanced beyond the live read when fetched.
+    for feed in [&[BASE][..], &[BASE, NEXT], &[BASE, NEXT, RETURN]] {
+        let (bus, state) = scans_before_reply(Some(feed)).await;
+        let restarted = start(&bus, &state);
+        let c = at(&restarted, &state, NEXT);
+        state.lock().unwrap().unavailable = true;
+        assert!(matches!(apply(&restarted, &c).await, Handled::Stuck(_)));
+        let progress = saved_progress(&restarted).await;
+        assert_eq!(progress["empty_opening"], BASE);
+        assert_eq!(progress["updates"], 1);
+        assert_eq!(progress["activity_length"], feed.len() - 1);
+        {
+            let mut f = state.lock().unwrap();
+            f.unavailable = false;
+            f.ref_updates = vec![BASE, NEXT, RETURN];
+            f.timeline = json!([push(82, NEXT), push(83, RETURN)]);
+        }
+        let retry = start(&bus, &state);
+        let ready = at(&retry, &state, RETURN);
+        assert_eq!(apply(&retry, &ready).await, Handled::Done);
+        assert_eq!(snapshots(&bus).len(), 3);
+        assert_eq!(saved_progress(&retry).await["through"], 83);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_and_reopening_preserves_the_verified_empty_opening() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        opening: BASE,
+        timeline: json!([]),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    assert!(matches!(
+        apply(&ingress, &ready_note(&ingress)).await,
+        Handled::Stuck(_)
+    ));
+    let c = first_change(&ingress, &state);
+    assert_eq!(apply(&ingress, &c).await, Handled::Done);
+    assert_eq!(saved_progress(&ingress).await["through"], 82);
+    let lifecycle = |action| {
+        signed(
+            "pull_request",
+            json!({
+                "repository":{"full_name":REPO}, "action":action,
+                "pull_request":state.lock().unwrap().pulls[1]
+            }),
+        )
+    };
+    {
+        let mut f = state.lock().unwrap();
+        f.pulls[1]["state"] = json!("closed");
+        f.pulls[1]["closed_at"] = json!(DATE);
+        f.timeline
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":83,"type":"close","created_at":DATE}));
+    }
+    delivery(&ingress, lifecycle("closed")).await.unwrap();
+    assert_eq!(
+        snapshots(&bus).last().unwrap().body["kind"],
+        "pull-request-closed"
+    );
+    let restarted = start(&bus, &state);
+    {
+        let mut f = state.lock().unwrap();
+        f.pulls[1]["state"] = json!("open");
+        f.pulls[1]["closed_at"] = Value::Null;
+        f.timeline
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":84,"type":"reopen","created_at":DATE}));
+    }
+    delivery(&restarted, lifecycle("reopened")).await.unwrap();
+    assert_eq!(
+        snapshots(&bus).last().unwrap().body["kind"],
+        "pull-request-opened"
+    );
+    let d = fresh_head(&restarted, &state, 85);
+    assert_eq!(apply(&restarted, &d).await, Handled::Done);
+    assert_eq!(apply(&start(&bus, &state), &d).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].body["push"], 85);
+    assert_eq!(events[3].env.about.as_ref().unwrap().issue, Some(12));
+    assert_eq!(events[3].body["whole"], true);
+    let progress = saved_progress(&restarted).await;
+    assert_eq!(progress["updates"], 2);
+    assert_eq!(progress["empty_opening"], BASE);
+    assert_eq!(state.lock().unwrap().posts, 1);
 }
