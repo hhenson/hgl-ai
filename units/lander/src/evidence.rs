@@ -4,6 +4,7 @@ pub use carry::main_carries;
 mod writers;
 pub use writers::Writers;
 
+use crate::git::full_head;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_judge::{Judgement, Outcome};
 use hgl_ai_kit::{
@@ -186,7 +187,7 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
             .is_some_and(|model| b["model"] != *model)
         || b.get("receipt_identity")
             .is_some_and(|i| *i != json!([role, b["family"], b["model"]]))
-        || !b["main"].as_str().is_some_and(hub::is_head)
+        || !b["main"].as_str().is_some_and(full_head)
         || !b["evidence"].as_str().is_some_and(|s| !s.trim().is_empty())
         || !matches!(b["verdict"].as_str(), Some("clean" | "findings"))
         || (signoff && (b["kind"] != "signoff" || b["verdict"] != "clean"))
@@ -224,7 +225,9 @@ impl<'a> Review<'a> {
         if self.writer_family {
             return None;
         }
-        self.event.body["review_base"].as_str()
+        self.event.body["review_base"]
+            .as_str()
+            .filter(|s| full_head(s))
     }
 }
 
@@ -234,6 +237,9 @@ pub(crate) fn reviews<'a>(
     writers: &Writers,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Vec<Review<'a>>, String> {
+    if !full_head(t.head) || !full_head(t.main) {
+        return Err("invalid review target".into());
+    }
     let mut reviews = Vec::new();
     let mut answers = BTreeMap::<u64, &Message>::new();
     let mut revoked_answers = BTreeSet::new();
@@ -383,8 +389,7 @@ impl<'a> Checked<'a> {
             let b = &m.body;
             let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
             let delta = b.get("review_base");
-            let proven =
-                delta.is_none() || review.base().is_some_and(|s| hub::is_head(s) && on_main(s));
+            let proven = delta.is_none() || review.base().is_some_and(&on_main);
             let result = review.seat;
             if review.signoff {
                 if result.is_ok() && proven {
@@ -423,7 +428,9 @@ impl<'a> Checked<'a> {
                 runtime: Fact::Unknown("not recorded by receipt".into()),
                 verdict: text("verdict"),
                 proof,
-                main: if reviewed == t.main {
+                main: if !full_head(&reviewed) {
+                    MainFact::NotCarried("invalid review main".into())
+                } else if reviewed == t.main {
                     MainFact::Current
                 } else {
                     main_fact(&reviewed)

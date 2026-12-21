@@ -21,7 +21,7 @@ fn invalid(why: impl Into<String>) -> anyhow::Error {
     anyhow::Error::msg(why.into())
 }
 fn check_head(s: &str) -> Result<()> {
-    anyhow::ensure!(hgl_ai_kit::hub::is_head(s), "invalid Git object id");
+    anyhow::ensure!(full_head(s), "invalid Git object id");
     Ok(())
 }
 pub struct CommitIdentity {

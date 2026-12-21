@@ -4,12 +4,13 @@ use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
     builds::{DispatchPass, Want},
     evidence::{Checked, Review, Target, Writers, complete_originals, reviews},
+    git::full_head,
     review_facts::MainFact,
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, Message, hub};
+use hgl_ai_kit::{Hub, Message};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -65,7 +66,7 @@ impl Gate<'_> {
         let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
         let chain = Writers::trace(&target, &originals).map_err(anyhow::Error::msg)?;
         ensure!(
-            hub::is_head(target.main) && remote.ws.commit_exists(target.main).await?,
+            full_head(target.main) && remote.ws.commit_exists(target.main).await?,
             "missing staged main"
         );
         let mut on_main = BTreeSet::from([target.main]);
@@ -196,7 +197,7 @@ async fn prove_ancestors<'a>(
     proven: &mut BTreeSet<&'a str>,
 ) -> Result<()> {
     let candidates: BTreeSet<_> = candidates
-        .filter(|s| hub::is_head(s) && !proven.contains(s))
+        .filter(|s| full_head(s) && !proven.contains(s))
         .collect();
     for sha in candidates {
         if remote.ws.is_ancestor(sha, main).await? {

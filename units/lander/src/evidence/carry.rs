@@ -1,8 +1,8 @@
 //! Same head, newer main. Port of gate/policy/neon.rs main_carries.
 //! Read complete ranges locally so no API comparison can be truncated.
+use crate::git::full_head;
 use crate::{git::GitWorkspace, redact::single_line, review_facts::MainFact};
 use anyhow::{Result, ensure};
-use hgl_ai_kit::hub::is_head;
 use std::collections::BTreeSet;
 
 pub(crate) async fn files(
@@ -12,7 +12,7 @@ pub(crate) async fn files(
     removed: bool,
 ) -> Result<BTreeSet<String>> {
     ensure!(
-        is_head(base) && is_head(to),
+        full_head(base) && full_head(to),
         "invalid Git comparison endpoints"
     );
     // A rename contributes both names, even when only the old path is sensitive.
@@ -47,7 +47,7 @@ pub(crate) async fn comparison(
     main: &str,
     head: &str,
 ) -> Result<(String, BTreeSet<String>)> {
-    ensure!(is_head(main) && is_head(head), "not a full commit");
+    ensure!(full_head(main) && full_head(head), "not a full commit");
     ensure!(
         ws.run_checked(&["rev-parse", "--is-shallow-repository"], None, None)
             .await?
@@ -59,7 +59,7 @@ pub(crate) async fn comparison(
         .run_checked(&["merge-base", "--all", main, head], None, None)
         .await?;
     let mut bases = bases.lines();
-    let Some(base) = bases.next().filter(|s| is_head(s)) else {
+    let Some(base) = bases.next().filter(|s| full_head(s)) else {
         anyhow::bail!("no merge base")
     };
     ensure!(bases.next().is_none(), "ambiguous merge base");
@@ -74,7 +74,7 @@ pub async fn main_carries(
     global: &[String],
 ) -> Result<MainFact> {
     ensure!(
-        [head, reviewed, main].into_iter().all(is_head),
+        [head, reviewed, main].into_iter().all(full_head),
         "not a full commit"
     );
     if reviewed == main {

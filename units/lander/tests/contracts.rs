@@ -301,6 +301,32 @@ async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
 }
 
 #[test]
+fn zero_head_cannot_replace_a_live_ask_or_survive_a_restart() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    q.apply(&request(), intake()).unwrap();
+    let before = q.clone();
+    let zero = "0".repeat(40);
+    let mut m = request();
+    m.env.id = "replacement".into();
+    m.place.seq = 4;
+    m.env.about.as_mut().unwrap().head = Some(zero.clone());
+    assert!(q.apply(&m, intake()).is_err());
+    assert_eq!(q, before);
+    let mut state = json!(q);
+    let id = &q.asks()[0].request;
+    state["asks"][0]["head"] = json!(zero);
+    state["accepted"][id]["fixed"]["about"]["head"] = json!(zero);
+    assert!(read_document("hgl-ai", &state).is_err());
+    assert!(Queue::restore("hgl-ai", &state).is_err());
+    state["asks"] = json!([]);
+    assert!(Queue::restore("hgl-ai", &state).is_err());
+    m.env.about.as_mut().unwrap().head = Some("b".repeat(40));
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks()[0].request, "replacement");
+    assert_eq!(Queue::restore("hgl-ai", &json!(q)).unwrap(), q);
+}
+
+#[test]
 fn bad_land_bodies_cannot_change_the_front() {
     let mut m = Message::decode(
         include_bytes!(

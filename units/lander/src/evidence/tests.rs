@@ -308,8 +308,7 @@ fn only_the_first_worker_stamp_can_start_a_carried_chain() {
     );
 }
 
-#[test]
-fn a_pin_worker_wrote_without_a_model() {
+fn pin_writer() -> Message {
     let mut pin = writer();
     pin.body["family"] = json!(null);
     pin.body["seat"]["role"] = json!("pin");
@@ -317,6 +316,30 @@ fn a_pin_worker_wrote_without_a_model() {
     for key in ["model", "account", "runtime"] {
         pin.body.as_object_mut().unwrap().remove(key);
     }
+    pin
+}
+
+#[test]
+fn zero_checkout_main_denies_credit_but_keeps_a_finding() {
+    let zero = "0".repeat(40);
+    for main in [BASE, &zero] {
+        let facts = check(&[pin_writer(), review(41, false, main)], false);
+        for text in [DEC14, DEC19] {
+            let j = judge(Ok(&policy(1, text)), &facts.change, &facts.receipts);
+            assert_eq!(j.holds(), main == BASE, "{j}");
+        }
+    }
+    let mut finding = review(53, false, &zero);
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    let facts = check(&[pin_writer(), review(41, false, MAIN), finding], false);
+    assert_eq!(facts.change.last_finding, Fact::Known(Some(53)));
+    assert!(matches!(facts.receipts[1].proof, ProofFact::Refused(_)));
+}
+
+#[test]
+fn a_pin_worker_wrote_without_a_model() {
+    let mut pin = pin_writer();
     let facts = check(&[pin.clone(), review(41, false, MAIN)], true);
     assert_eq!(facts.change.authors, Fact::Known(vec![]));
     for text in [DEC14, DEC19] {
@@ -415,7 +438,9 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     let mut unstamped = review(4, false, MAIN);
     unstamped.env.seat_parts = None;
     unstamped.body["review_base"] = json!(HEAD);
-    let events = [replay, wrong_target, unstamped, signoff, first];
+    let mut zero = review(6, false, MAIN);
+    zero.body["review_base"] = json!("0".repeat(40));
+    let events = [replay, wrong_target, unstamped, signoff, first, zero];
     let originals = complete_originals(&events).unwrap();
     for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
         let eligible = reviews(target(), &originals, &Writers::default(), |_, seq| {

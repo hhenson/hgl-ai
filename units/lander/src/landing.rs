@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{clock::Time, hub};
 use serde::{Deserialize, Serialize};
 
-use crate::git::{CommitIdentity, GitEndpoint, GitWorkspace};
+use crate::git::{CommitIdentity, GitEndpoint, GitWorkspace, full_head};
 
 pub const MARK: &str = "refs/lander/mark";
 pub const MAIN: &str = "refs/heads/main";
@@ -82,7 +82,7 @@ impl Remotes {
 
     pub async fn stage(&self, pr: u64, main: &str, head: &str, now: Time) -> Result<Staged> {
         ensure!(
-            pr > 0 && hub::is_head(main) && hub::is_head(head) && head != main,
+            pr > 0 && full_head(main) && full_head(head) && head != main,
             "invalid target"
         );
         let at_main = self
@@ -148,10 +148,10 @@ impl Remotes {
     /// response, even if the remote still shows the old main.
     pub async fn push_ref_fenced(&self, staged: &Staged, expected_mark: &str) -> Result<String> {
         ensure!(
-            hub::is_head(expected_mark)
-                && hub::is_head(&staged.merge)
-                && hub::is_head(&staged.main)
-                && hub::is_head(&staged.head)
+            full_head(expected_mark)
+                && full_head(&staged.merge)
+                && full_head(&staged.main)
+                && full_head(&staged.head)
                 && staged.pr > 0,
             "invalid attempt"
         );
@@ -207,7 +207,7 @@ impl Remotes {
         head: &str,
         tree: &str,
     ) -> Result<bool> {
-        ensure!(hub::is_head(merge), "invalid merge commit");
+        ensure!(full_head(merge), "invalid merge commit");
         Ok(self.ws.parents_of(merge).await? == [main, head]
             && self.ws.tree_of(merge).await? == tree)
     }
@@ -227,7 +227,7 @@ impl Remotes {
             .fetch_ref_history(&self.forge, MAIN, "refs/hgl/main")
             .await?
             .context("main is absent")?;
-        ensure!(hub::is_head(&staged.merge), "invalid staged merge");
+        ensure!(full_head(&staged.merge), "invalid staged merge");
         if !self.ws.is_ancestor(&staged.merge, &main).await? {
             return Ok(false);
         }

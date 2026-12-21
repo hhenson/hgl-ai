@@ -1,6 +1,7 @@
 //! The exact gate pass and the work behind both statements.
 mod targets;
 use crate::evidence::Target;
+use crate::git::full_head;
 use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, Revision, hub};
@@ -90,6 +91,10 @@ fn full_step(kind: &str, r: &Value) -> bool {
 
 fn complete(kind: &str, d: &Value) -> bool {
     d["v"] == 1
+        && full_head(string(&d["head"]))
+        && ["base_sha", "tree", "checkout_sha", "source_head"]
+            .iter()
+            .all(|k| d[*k].is_null() || full_head(string(&d[*k])))
         && d["status"] == "pass"
         && d["dirty"] != true
         && d["worktree"] != true

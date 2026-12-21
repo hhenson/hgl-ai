@@ -1,4 +1,5 @@
 //! Open land asks. A request id replaces the retained note's stream and sequence.
+use crate::git::full_head;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     About, Hub, Message,
@@ -94,7 +95,7 @@ fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
                     && a.pr > 0
                     && a.issue.is_none_or(|i| i > 0 && i != a.pr)
                     && prs.insert(a.pr)
-                    && hub::is_head(&a.head)
+                    && full_head(&a.head)
                     && hub::is_id(&a.request)
                     && ids.insert(a.request.clone())
                     && a.revision > 0
@@ -221,6 +222,7 @@ impl Queue {
                     && r.fixed["id"] == *id
                     && r.fixed["kind"] == "req.lander.land"
                     && r.fixed["about"]["repo"] == repo
+                    && r.fixed["about"]["head"].as_str().is_some_and(full_head)
                     && r.seq > 0
                     && places.insert(r.seq)
                     && crate::schema::accepts("req.lander.land.v1", &r.body),
@@ -298,6 +300,7 @@ impl Queue {
         ensure!(about.repo.as_ref() == Some(&self.repo), "wrong repository");
         let pr = about.pr.context("missing PR")?;
         let head = about.head.as_ref().context("missing head")?;
+        ensure!(full_head(head), "invalid Land head");
         let issue = about.issue.filter(|i| *i != pr);
         ensure!(pr > 0 && issue != Some(0), "invalid task binding");
         let fixed = env.fixed();

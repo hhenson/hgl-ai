@@ -104,6 +104,25 @@ impl Gate {
     }
 }
 
+#[test]
+fn no_zero_git_objects_in_gate_or_producer_summaries() {
+    let g = Gate::new();
+    for (kind, mut row) in [
+        (BUILD, g.build),
+        (RUN, g.run),
+        (BUILD, g.maker),
+        (RUN, g.tested),
+    ] {
+        assert!(complete(kind, &row));
+        for field in ["head", "base_sha", "tree", "checkout_sha", "source_head"] {
+            row[field] = json!("0".repeat(40));
+            assert!(!complete(kind, &row), "{field}");
+            row[field] = json!("a".repeat(40));
+            assert!(complete(kind, &row), "{field}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn producer_must_have_run_the_stated_steps_including_skips() {
     let mut ok = Gate::new();
