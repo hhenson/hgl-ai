@@ -1,8 +1,10 @@
 //! Offline side of v2's Forgejo and hub backup. Retain the existing forge.
 //! Accept an operator-supplied dump and a cold snapshot, never stop a live
 //! process or import into an installed instance.
+pub mod adopt;
 pub mod backup;
 pub mod rights;
+mod service;
 mod store;
 use anyhow::{Result, ensure};
 use rights::{ForgeRole, PROBES};

@@ -177,6 +177,49 @@ worker replay proofs (#2677, #2678, #2680) before admission.
 `install check-rights` reads TOML with `role` and a `[statuses]` map of
 scope to observed status code.
 
+### Offline Forgejo configuration
+
+Run `install check-forge DIR [--json] < profile.toml` before adopting the
+existing service. Use a frozen 0700 directory with two 0600 single-link
+copies owned by the checking user, each at most 1 MiB. Keep this directory
+separate from the backup input.
+
+- `app.ini` is the owner's configuration.
+- `forge.service` contains the systemd unit followed by its drop-ins in
+  load order. Include each file's section headers.
+
+Supply the independently reviewed SHA-256 hashes in lowercase hex.
+Use the connection URL for `url`. Set optional `public_url` if `ROOT_URL`
+differs. For example
+
+```toml
+url = "https://forge.example"
+binary = "/opt/example/forgejo"
+app_ini_sha256 = "<reviewed app.ini digest>"
+unit_sha256 = "<reviewed forge.service digest>"
+
+[server]
+listen = "127.0.0.1:3000"
+run_user = "forgejo"
+data_dir = "/var/lib/forgejo"
+database = "sqlite3" # or postgres
+```
+
+The checks come from v2 `forge/adopt.rs`, `render.rs`, `install.rs` and
+`config/forge_install.rs` at the revision above. They compare the service
+user and direct `ExecStart` (`binary web --config DATA/custom/conf/app.ini`),
+the work directory, listener, web URL and database type. They require the
+install lock, closed registration, sign-in and nonempty secret settings
+or references. Use single-line INI assignments. The first repeated key
+wins. Review external writable directories separately against the unit's
+`ReadWritePaths`. Output gives their count and names mismatched fields
+without printing values.
+
+This checks only the supplied text. It never opens referenced files,
+runs a command from the unit, contacts Forgejo or changes the installation.
+Confirm the loaded unit, binary contents, permissions and secret validity
+separately before live use.
+
 ### Offline backup and recovery
 
 The local archive checks, dump age and SQLite integrity check come from
