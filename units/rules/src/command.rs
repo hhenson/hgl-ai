@@ -1,6 +1,6 @@
 //! Commands read the public document and its archive. All edits go through
 //! req.rules.set with the caller's hub identity.
-use crate::{RULES, hold, store};
+use crate::{hold, store};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use hgl_ai_kit::{
@@ -107,9 +107,12 @@ pub async fn run(h: &dyn Hub, args: &[String], request: Option<&Value>) -> Resul
             let (revision, document) = if let Some(n) = revision {
                 (n, store::at(h, n).await?)
             } else {
-                let doc = h.doc_get(RULES).await?.context("rules not initialized")?;
+                let doc = store::current(h).await?;
                 (doc.revision.0, doc.value)
             };
+            if document.get("review").is_some() {
+                crate::validate::typed(&document)?;
+            }
             return output(json!({"revision":revision,"document":document}));
         }
         Group::Rules(Cmd::Log) => return output(json!(store::log(h).await?)),

@@ -28,6 +28,10 @@ struct Plan {
     document: Value,
     event: Value,
     fingerprint: String,
+    // Only the rules writer sets this, after authorization and validation.
+    // Older plans carry no authenticated evidence of who changed review.
+    #[serde(default)]
+    review_checked: bool,
 }
 
 pub async fn cas(
@@ -62,9 +66,12 @@ async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<bool> {
 // review policy from that write alone, or from a different revision's event.
 fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> {
     if document.get("review").is_some() {
-        let event = &archive.context("missing review history")?.value["event"];
+        let kept = &archive.context("missing review history")?.value;
+        let event = &kept["event"];
         ensure!(
-            event["revision"] == n && schema::accepts("evt.rules.changed.v1", event),
+            kept["review_checked"] == true
+                && event["revision"] == n
+                && schema::accepts("evt.rules.changed.v1", event),
             "invalid review history"
         );
     }
@@ -73,6 +80,17 @@ fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> 
         "revision differs from archive"
     );
     Ok(())
+}
+
+// The public current read checks the independent archive even after the
+// notification ages out of EVT. Historical reads use the same comparison.
+pub async fn current(h: &dyn Hub) -> Result<Doc> {
+    let doc = h.doc_get(RULES).await?.context("rules not initialized")?;
+    if doc.value.get("review").is_some() {
+        let archive = h.doc_get(&revision_key(doc.revision.0)).await?;
+        check_archive(doc.revision.0, &doc.value, archive.as_ref())?;
+    }
+    Ok(doc)
 }
 
 pub async fn at(h: &dyn Hub, n: u64) -> Result<Value> {
@@ -157,12 +175,11 @@ async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revis
         schema::accepts("evt.rules.changed.v1", &event),
         "invalid change event"
     );
-    let new_archive = once(
-        h,
-        &revision_key(revision.0),
-        json!({"document":plan.document,"event":event}),
-    )
-    .await?;
+    let mut archive = json!({"document":plan.document,"event":event});
+    if plan.document.get("review").is_some() {
+        archive["review_checked"] = json!(plan.review_checked);
+    }
+    let new_archive = once(h, &revision_key(revision.0), archive).await?;
     let id = format!("rules-rev-{revision}");
     // Only recovery after the archive write may need to scan the stream.
     if new_archive || h.fetch(&id).await?.is_none() {
@@ -232,12 +249,20 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
         if let Some(j) = &journal
             && j.value.get("plan").is_some()
         {
-            finish(
-                h,
-                j.revision,
-                serde_json::from_value(j.value["plan"].clone())?,
-            )
-            .await?;
+            let plan: Plan = serde_json::from_value(j.value["plan"].clone())?;
+            if !plan.review_checked {
+                // A legacy plan may already have replaced RULES. Compare
+                // with its base, not today's bucket value or the claimed by.
+                ensure!(
+                    plan.document.get("review").is_none()
+                        && (plan.base.0 == 0 || at(h, plan.base.0).await?.get("review").is_none()),
+                    "pending review change lacks authorization evidence"
+                );
+            }
+            if plan.document.get("review").is_some() {
+                validate::typed(&plan.document)?;
+            }
+            finish(h, j.revision, plan).await?;
             continue;
         }
         if let Some(j) = &journal
@@ -261,7 +286,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
             bail!("rules changed outside the journal")
         }
-        if base.0 != 0 && journal.is_some() {
+        if base.0 != 0 && (journal.is_some() || old.get("review").is_some()) {
             let archive = h.doc_get(&revision_key(base.0)).await?;
             check_archive(base.0, &old, archive.as_ref())?;
         }
@@ -381,6 +406,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             document,
             event,
             fingerprint: fingerprint.clone(),
+            review_checked: true,
         };
         let entry = json!({"plan":plan});
         ensure!(

@@ -38,14 +38,21 @@ beyond the bucket history. Login reports are ordered by event position.
 Set `review` as JSON or edit `review.reviewers.NAME`. Every edit and
 revert checks the whole resulting policy. Older documents may omit it.
 
-For #2410 and #2658, read `doc.rules.rules` and its positive revision N.
-Require a rules-authored `evt.rules.changed.v1` naming N (event ID
-`rules-rev-N`). Rules publishes it only after archiving the change.
-Read `doc_get_at("doc.rules.rules", N)` and require the same revision and
-entire document. Validate `doc.rules.v2` and the review rows. Missing,
-unreadable or inconsistent evidence leaves required review unproved.
-Recheck current rules before dispatch and judge again if N changed.
-Consumers need no access to the journal or archive format.
+For #2410 and #2658, compare `doc.rules.rules` at positive revision N
+with `hgl-ai rules show --json` under the reader's identity. Require
+success, the same `revision`, an identical `document` and present
+`review` rows. The command validates the rows and checks the entire
+snapshot against the immutable archive, including its writer's check
+and the revision in the retained `evt.rules.changed.v1` body. This
+works after the live notification expires. Missing, unreadable or
+inconsistent evidence leaves required review unproved. Repeat before
+dispatch and judge again if N changed.
+
+Only the rules writer records `review_checked` after authorization and
+validation. Startup stops on a legacy pending plan that adds, carries or
+removes review, even after the bucket write. Its author text cannot prove
+owner authority. An archive containing review without the check also
+fails closed. Older plans without review on either side can still finish.
 
 ## Source
 

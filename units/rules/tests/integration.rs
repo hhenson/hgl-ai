@@ -27,6 +27,68 @@ impl Drop for Daemon {
 fn example(name: &str) -> Value {
     serde_json::from_slice(&fs::read(format!("../../contracts/{name}.json")).unwrap()).unwrap()
 }
+
+#[tokio::test]
+async fn startup_refuses_a_legacy_review_plan_before_and_after_the_bucket_write() {
+    use hgl_ai_rules::{RULES, start};
+    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let live = LaidOut::start(&layout, &["rules", "lander"]).await;
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let reader = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
+    let base = writer.doc_create(RULES, json!({})).await.unwrap();
+    let document = example("rules/doc.rules.v2.examples/ok/review-2026-12-19");
+    let journal = json!({"plan":{
+        "base":base,"document":document,"fingerprint":"legacy",
+        "event":{"request":"old","by":"owner","keys":["review"],"verb":"set",
+            "reason":"adjust","stamp":"20261218T000000Z"}
+    }});
+    writer
+        .doc_create("doc.rules.journal", journal.clone())
+        .await
+        .unwrap();
+    for written in [false, true] {
+        if written {
+            writer
+                .doc_update(RULES, document.clone(), base)
+                .await
+                .unwrap();
+        }
+        let before = reader.doc_get(RULES).await.unwrap().unwrap();
+        let restarted = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+        let Err(err) = start(Arc::new(restarted)).await else {
+            panic!("accepted a legacy review plan");
+        };
+        assert!(
+            err.to_string().contains("lacks authorization evidence"),
+            "{err}"
+        );
+        assert_eq!(
+            writer
+                .doc_get("doc.rules.journal")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            journal
+        );
+        assert_eq!(reader.doc_get(RULES).await.unwrap().unwrap(), before);
+        if written {
+            assert!(
+                reader
+                    .fetch(&format!("rules-rev-{}", before.revision))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                hgl_ai_rules::command::run(&reader, &["rules".into(), "show".into()], None)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn hold_commands_and_review_history() {
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
@@ -246,6 +308,48 @@ async fn hold_commands_and_review_history() {
         Some(&event)
     );
     assert_eq!(run(&["rules", "show", "--revision", &n]), original);
+
+    // Model EVT retention by removing the notifications without changing
+    // the rules bucket. A fresh reader can still check the current policy.
+    let events = live.admin().get_stream("EVT").await.unwrap();
+    events.purge().filter("evt.rules.changed").await.unwrap();
+    let fresh = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
+    let rev = restored["revision"].as_u64().unwrap();
+    assert!(
+        fresh
+            .fetch(&format!("rules-rev-{rev}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let args = ["rules".into(), "show".into()];
+    let checked = hgl_ai_rules::command::run(&fresh, &args, None)
+        .await
+        .unwrap();
+    assert_eq!(checked.value["revision"], rev);
+    assert_eq!(checked.value["document"], original["document"]);
+
+    // Damage just the archive. Both readers must refuse the unchanged
+    // bucket entry, first on disagreement and then on loss.
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let key = hgl_ai_rules::runbook::revision_key(rev);
+    let mut archive = writer.doc_get(&key).await.unwrap().unwrap();
+    archive.value["document"]["review"] = second["review"].clone();
+    let damaged = writer
+        .doc_update(&key, archive.value, archive.revision)
+        .await
+        .unwrap();
+    assert!(
+        hgl_ai_rules::command::run(&fresh, &args, None)
+            .await
+            .is_err()
+    );
+    writer.doc_delete(&key, damaged).await.unwrap();
+    assert!(
+        hgl_ai_rules::command::run(&coordinator, &args, None)
+            .await
+            .is_err()
+    );
 }
 
 // Public contracts only, under the consuming unit's own identity.
@@ -267,5 +371,9 @@ async fn published(reader: &dyn Hub, reply: &Value, fixture: &Value) -> Value {
     assert_eq!(kept.revision, n);
     assert_eq!(kept.value, now.value);
     assert_eq!(kept.value["review"], fixture["review"]);
+    let shown = hgl_ai_rules::command::run(reader, &["rules".into(), "show".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(shown.value, json!({"revision":n,"document":now.value}));
     event.body
 }
