@@ -25,6 +25,28 @@ fn worker(root: &Path) -> Worker {
 }
 
 #[tokio::test]
+async fn denied_watch_before_commit_keeps_reading_the_run() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = crate::cut::Cut::new(p.connect("tester"));
+    let name = key("20261218-181501-123456");
+    h.deny_watches(&name);
+    let read = visible_run(h.as_ref(), &name);
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        result = &mut read => panic!("settled before the create: {result:?}"),
+        _ = h.watch_denied.notified() => {}
+    }
+    let rev = h
+        .doc_create(&name, json!({"status":"queued"}))
+        .await
+        .unwrap();
+    p.clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(read.await.unwrap().revision, rev);
+}
+
+#[tokio::test]
 async fn invalid_binding_stops_recovery_after_a_transient_read() {
     let examples = Examples::new();
     let p = Player::new(&examples.roots()).unwrap();

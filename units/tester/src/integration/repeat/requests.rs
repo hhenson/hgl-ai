@@ -6,17 +6,34 @@ const RUN: &str = "req.tester.run.v1";
 const LOG: &str = "req.tester.log.v1";
 const AGAIN: &str = "req.tester.again.v1";
 
+enum RunWatch {
+    Visible,
+    VisibleDenied,
+    Skipped,
+    DeniedDuringSetup,
+}
+
 #[tokio::test]
 async fn held_recovery_create_allows_other_recovery_intake_and_log() {
-    held_recovery(false).await;
+    held_recovery(RunWatch::Visible).await;
 }
 
 #[tokio::test]
 async fn renewal_rechecks_create_skipped_during_watch_setup() {
-    held_recovery(true).await;
+    held_recovery(RunWatch::Skipped).await;
 }
 
-async fn held_recovery(watch_gap: bool) {
+#[tokio::test]
+async fn renewal_reads_visible_run_without_a_pull_consumer() {
+    held_recovery(RunWatch::VisibleDenied).await;
+}
+
+#[tokio::test]
+async fn renewal_reads_run_committed_while_watch_is_denied() {
+    held_recovery(RunWatch::DeniedDuringSetup).await;
+}
+
+async fn held_recovery(watch: RunWatch) {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -48,6 +65,10 @@ async fn held_recovery(watch_gap: bool) {
     let mut created = h.doc_watch(&key).await.unwrap();
     let later_read = p.hub.gate("get:doc.tester.request.later");
     let held = cut.hold_create_reply(&key);
+    let watch_gap = matches!(watch, RunWatch::Skipped | RunWatch::DeniedDuringSetup);
+    if matches!(watch, RunWatch::VisibleDenied | RunWatch::DeniedDuringSetup) {
+        cut.deny_watches(&key);
+    }
     if watch_gap {
         cut.commit_during_watch(&key);
     }
@@ -75,6 +96,7 @@ async fn held_recovery(watch_gap: bool) {
     let same = p.give_raw(RUN, &renewal).unwrap();
     let other = p.give_raw(RUN, &short).unwrap();
     let repeated = answer(&p, &mut service, &renewal, before, same).await;
+    assert_eq!(repeated.state, State::Accepted, "{repeated:?}");
     assert!(repeated.repeated);
     assert_eq!(repeated.value, Some(json!({"id":first})));
     let accepted = answer(&p, &mut service, &short, before, other).await;
@@ -109,6 +131,13 @@ async fn held_recovery(watch_gap: bool) {
         Reply::refused("run id is already taken")
     );
     assert!(h.clock().now() < deadline);
+    if matches!(watch, RunWatch::VisibleDenied) {
+        use futures::FutureExt;
+        assert!(
+            cut.watch_denied.notified().now_or_never().is_none(),
+            "tried to watch a visible run"
+        );
+    }
     p.clock.set(deadline);
     held.send(()).unwrap();
     w.finish_discovery().await;
@@ -348,8 +377,7 @@ async fn abandoned_intents_allow_late_commit_without_consumer_capacity() {
     w.shutdown().await;
 
     p.clock.set(until);
-    cut.deny_binding_watches
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    cut.deny_watches("doc.tester.request.");
     let w = worker(dir.path());
     w.start(cut.clone()).await.unwrap();
     w.finish_discovery().await;

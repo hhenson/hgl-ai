@@ -19,7 +19,7 @@ pub(crate) struct Cut {
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     pub empty_read: Notify,
-    pub deny_binding_watches: std::sync::atomic::AtomicBool,
+    denied_watches: Mutex<Option<String>>,
     pub watch_denied: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
@@ -37,7 +37,7 @@ impl Cut {
             delayed: Mutex::default(),
             readback: Mutex::default(),
             empty_read: Notify::new(),
-            deny_binding_watches: Default::default(),
+            denied_watches: Mutex::default(),
             watch_denied: Notify::new(),
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
@@ -53,6 +53,11 @@ impl Cut {
         let (tx, rx) = oneshot::channel();
         *self.create_reply.lock().unwrap() = Some((name.into(), rx));
         tx
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn deny_watches(&self, prefix: &str) {
+        *self.denied_watches.lock().unwrap() = Some(prefix.into());
     }
 
     #[cfg(feature = "integration")]
@@ -193,26 +198,27 @@ impl Hub for Cut {
         Ok(revision)
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
-        if name.starts_with("doc.tester.request.")
-            && self
-                .deny_binding_watches
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.watch_denied.notify_one();
-            return Err(HubError::Invalid("consumer limit reached".into()));
-        }
         let gap = self.watch_gap.lock().unwrap().take_if(|k| k == name);
+        let mut rows = self.hub.doc_watch(name).await?;
         if gap.is_some() {
             // Model an absent KV entry followed by stream status including
             // the new row. The watch starts at the following sequence.
             assert!(self.hub.doc_get(name).await?.is_none());
-            let mut rows = self.hub.doc_watch(name).await?;
             self.open_watch.notify_one();
             let skipped = rows.next().await.unwrap()?;
             assert_eq!(skipped.value["status"], "queued");
-            return Ok(rows);
         }
-        self.hub.doc_watch(name).await
+        if self
+            .denied_watches
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|prefix| name.starts_with(prefix))
+        {
+            self.watch_denied.notify_one();
+            return Err(HubError::Invalid("consumer limit reached".into()));
+        }
+        Ok(rows)
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await

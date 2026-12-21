@@ -67,22 +67,42 @@ async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     h.doc_get(&key(id)).await?.context("unknown run")
 }
 
-// On an absent key, JetStream can sample the stream position after a
-// concurrent create. Close that gap after the watch is open.
-async fn after_revision(h: &dyn Hub, name: &str, revision: Revision) -> Result<Doc> {
-    let mut rows = h.doc_watch(name).await?;
-    if let Some(doc) = h.doc_get(name).await?
-        && doc.revision > revision
-    {
+async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
+    // A renewal can use a committed row even at the pull consumer limit.
+    if let Some(doc) = h.doc_get(name).await? {
         return Ok(doc);
     }
-    while let Some(row) = rows.next().await {
-        let doc = row?;
-        if doc.revision > revision {
-            return Ok(doc);
+    // JetStream can skip a create during watch setup. Recheck even if
+    // opening the watch failed while the writer was committing.
+    let watch = h.doc_watch(name).await;
+    if let Some(doc) = h.doc_get(name).await? {
+        return Ok(doc);
+    }
+    if let Ok(mut rows) = watch {
+        while let Some(Ok(doc)) = rows.next().await {
+            if !doc.is_deleted() {
+                return Ok(doc);
+            }
         }
     }
-    bail!("watch ended for {name}")
+    // A watch failure says nothing about the pending write. Keep reading
+    // until the row appears or queue() acquires the writer's permit.
+    let clock = h.clock();
+    retry_on_clock(
+        clock.clone(),
+        clock.now(),
+        name,
+        std::future::pending(),
+        || async {
+            match h.doc_get(name).await {
+                Ok(None) => Ok(None),
+                Ok(Some(doc)) => Ok(Some(Ok(doc))),
+                Err(e @ HubError::Unreachable { .. }) => Err(e.into()),
+                Err(e) => Ok(Some(Err(e.into()))),
+            }
+        },
+    )
+    .await
 }
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
@@ -543,7 +563,7 @@ impl Worker {
         let _queue = tokio::select! {
             biased;
             permit = self.queues.get(id.into()).acquire_owned() => permit?,
-            row = async { after_revision(h, &key(id), Revision(0)).await }, if delivery => {
+            row = async { visible_run(h, &key(id)).await }, if delivery => {
                 Self::check_replay(&row?.value, &r)?;
                 return Ok(reply.repeated());
             }

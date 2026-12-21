@@ -62,9 +62,11 @@ one second to one minute until a write arrives or the worker stops.
 These reads need no JetStream pull consumers. Invalid bindings are
 reported once per scan.
 
-While a run create awaits acknowledgement, the kit can answer renewals
-and reject collisions from the visible row. It rechecks the run after
-opening its watch to catch writes during setup. The writer owns dispatch.
+While a run create awaits acknowledgement, the tester reads the row to
+answer renewals and reject collisions. Only an absent row needs a watch.
+The tester rechecks the row after setup, even if the hub denied the
+watch, to catch a concurrent write. If the watch fails before the run
+appears, reads retry on the hub clock while the writer owns dispatch.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
