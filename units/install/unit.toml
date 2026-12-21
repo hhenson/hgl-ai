@@ -5,6 +5,7 @@ commands = ["install", "doctor"]
 provides = []
 consumes = [
     "file.hub.v1", "file.unit.v1", "file.lander.landing.v1", "health.v1",
+    "file.release.release.v1",
     "cmd.cap.run.v1", "cmd.cli.help.v1",
     "cmd.seat.usage.v1", "cmd.seat.describe.v1", "cmd.seat.login.v1",
     "cmd.seat.export.v1", "cmd.seat.accepts.v1", "cmd.seat.import.v1",
