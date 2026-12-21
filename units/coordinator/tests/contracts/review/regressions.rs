@@ -11,6 +11,22 @@ pub(super) async fn joined() -> (Player, Ctx) {
     (p, ctx)
 }
 
+// joined() has already published three decisions. Put the joining facts
+// and subsequent inputs on EVT so fetch can find each original by ID.
+pub(super) fn index(p: &Player, events: &mut [Message]) {
+    for mut m in [
+        ready(4, HEAD, None),
+        pr(5, "opened-with-files", HEAD, Some(12)),
+        pr(6, "read", HEAD, None),
+    ] {
+        inject(p, &mut m);
+    }
+    for (seq, m) in (7..).zip(events) {
+        inject(p, m);
+        assert_eq!(m.place.seq, seq);
+    }
+}
+
 fn replay(m: &Message, seq: u64) -> Message {
     let mut m = m.clone();
     m.place.seq = seq;
@@ -433,7 +449,8 @@ async fn recovery_of_returning_push_joins_pending_proofs_by_place() {
         [7, 9, 8, 10, 11, 12],
         [8, 12, 10, 11, 9, 7],
     ] {
-        let (_p, ctx) = joined().await;
+        let (p, ctx) = joined().await;
+        index(&p, &mut events);
         for seq in order {
             play(&ctx, &events[seq - 7]).await;
         }

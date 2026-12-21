@@ -1,25 +1,9 @@
 //! Reviews 12123, 12127 and comment 103643. Exercise skipped originals, PR visits
 //! before binding, and the two orders of a returning push and its read.
 use super::{
-    regressions::{joined, sync},
+    regressions::{index, joined, sync},
     *,
 };
-
-// joined() has already published three decisions. Put the joining facts
-// and subsequent inputs on EVT so fetch can find each original by ID.
-fn index(p: &Player, events: &mut [Message]) {
-    for mut m in [
-        ready(4, HEAD, None),
-        pr(5, "opened-with-files", HEAD, Some(12)),
-        pr(6, "read", HEAD, None),
-    ] {
-        inject(p, &mut m);
-    }
-    for (seq, m) in (7..).zip(events) {
-        inject(p, m);
-        assert_eq!(m.place.seq, seq);
-    }
-}
 
 #[tokio::test]
 async fn duplicate_before_skipped_read_uses_the_original_place() {
@@ -131,24 +115,37 @@ async fn first_ready_is_valid_only_without_an_intervening_other_head() {
 }
 
 #[tokio::test]
-async fn a_provisional_move_cannot_discard_the_return_comparison() {
-    for order in [[8, 9, 7, 10, 11, 12], [7, 8, 9, 10, 11, 12]] {
-        let (p, ctx) = joined().await;
-        let events = [
-            sync(7, NEXT, 77),
-            sync(8, HEAD, 78),
-            pr(9, "read", NEXT, None),
-            pr(10, "read", HEAD, None),
-            pr(11, "unlabelled", HEAD, None),
-            ready(12, HEAD, None),
-        ];
-        for seq in order {
-            play(&ctx, &events[seq - 7]).await;
+async fn a_provisional_move_recovers_the_return_comparison_from_evt() {
+    for indexed in [true, false] {
+        for order in [[8, 9, 7, 10, 11, 12], [7, 8, 9, 10, 11, 12]] {
+            let (p, ctx) = joined().await;
+            let mut events = [
+                sync(7, NEXT, 77),
+                sync(8, HEAD, 78),
+                pr(9, "read", NEXT, None),
+                pr(10, "read", HEAD, None),
+                pr(11, "unlabelled", HEAD, None),
+                ready(12, HEAD, None),
+            ];
+            if indexed {
+                index(&p, &mut events);
+            }
+            for seq in order {
+                play(&ctx, &events[seq - 7]).await;
+            }
+            let step = one(&ctx).await;
+            if !indexed && order[0] == 8 {
+                assert_eq!(
+                    step.choice.as_ref().unwrap_err(),
+                    "missing complete head comparison"
+                );
+            } else {
+                assert_eq!(step.choice.as_ref().unwrap().ready_at, 12);
+            }
+            labels(&p, &ctx, 13, "other", 13, "ordinary").await;
+            play(&ctx, &events[1]).await;
+            assert_eq!(one(&ctx).await, step);
         }
-        assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 12);
-        labels(&p, &ctx, 13, "other", 13, "ordinary").await;
-        play(&ctx, &events[1]).await;
-        assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 12);
     }
 }
 
@@ -397,7 +394,14 @@ async fn every_intervening_head_is_checked_against_the_pending_read() {
 
 #[tokio::test]
 async fn skipped_metadata_push_can_make_a_later_comparison_stale() {
-    for order in [[7, 8, 9], [7, 9, 8], [9, 7, 8]] {
+    for order in [
+        [7, 8, 9],
+        [7, 9, 8],
+        [8, 7, 9],
+        [8, 9, 7],
+        [9, 7, 8],
+        [9, 8, 7],
+    ] {
         for supplement in ["sensitive/a", "ordinary"] {
             let (p, ctx) = joined().await;
             let mut first = sync(7, HEAD, 71);
@@ -406,7 +410,8 @@ async fn skipped_metadata_push_can_make_a_later_comparison_stale() {
             newer.body["push"] = json!(73);
             let mut stale = bound_push(9, HEAD, 71);
             stale.body["files"] = json!([supplement]);
-            let events = [first, newer, stale];
+            let mut events = [first, newer, stale];
+            index(&p, &mut events);
             for seq in order {
                 play(&ctx, &events[seq - 7]).await;
             }
@@ -583,4 +588,109 @@ async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
     play(&ctx, &tier_two(21, HEAD)).await;
     play(&ctx, &ready(22, HEAD, None)).await;
     assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 22);
+}
+
+#[tokio::test]
+async fn expired_original_waits_for_a_fresh_comparison_without_stalling_delivery() {
+    let (p, ctx) = joined().await;
+    let mut events = [
+        sync(7, HEAD, 71),
+        pr(8, "synchronized", HEAD, Some(12)),
+        bound_push(9, HEAD, 71),
+        read_a(10),
+        tier_two(11, HEAD),
+        ready(12, HEAD, None),
+    ];
+    events[0].body["files"] = json!(["sensitive/a"]);
+    events[1].body["push"] = json!(73);
+    events[2].body["files"] = json!(["ordinary"]);
+    index(&p, &mut events);
+    play(&ctx, &events[0]).await;
+    for m in &events[2..] {
+        play(&ctx, m).await;
+    }
+    let before = one(&ctx).await;
+    assert_eq!(before.choice.as_ref().unwrap().assessment.tier, 2);
+
+    // Restore the journal on the same fixture with only the later EVT
+    // inputs retained. Keep their places by filling slot 7 with another ID.
+    let journal = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    let (restart, recovered) = joined().await;
+    revise(&restart, "coordinator", "doc.coordinator.pool", |v| {
+        *v = journal.value
+    })
+    .await;
+    let mut original = events[0].clone();
+    events[0] = ready(7, HEAD, None);
+    events[0].env.id = "unrelated".into();
+    index(&restart, &mut events);
+    assert!(
+        recovered
+            .hub
+            .fetch(&original.env.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(one(&recovered).await, before);
+    play(&recovered, &events[1]).await;
+    let wait = one(&recovered).await;
+    assert_eq!(
+        wait.choice.as_ref().unwrap_err(),
+        "missing complete head comparison"
+    );
+    labels(&restart, &recovered, 13, "other", 13, "ordinary").await;
+    for event in &events[1..] {
+        play(&recovered, event).await;
+        assert_eq!(one(&recovered).await, wait);
+    }
+    // The ID can reappear after expiry. Another observation must not
+    // pick up that later place as the original comparison.
+    inject(&restart, &mut original);
+    play(&recovered, &original).await;
+    play(&recovered, &read_a(18)).await;
+    assert_eq!(one(&recovered).await, wait);
+    let mut replacement = bound_push(19, HEAD, 73);
+    replacement.body["files"] = json!(["sensitive/a"]);
+    play(&recovered, &replacement).await;
+    let candidate = one(&recovered).await.choice.unwrap();
+    assert_eq!(
+        (
+            candidate.ready_at,
+            candidate.assessment.tier,
+            candidate.assessment.review_receipt
+        ),
+        (12, 3, true)
+    );
+}
+
+#[tokio::test]
+async fn only_the_selected_payload_survives_successive_large_pushes() {
+    for indexed in [false, true] {
+        let (p, ctx) = joined().await;
+        let mut events: Vec<_> = (7..=12)
+            .map(|seq| {
+                let mut m = sync(seq, if seq % 2 == 0 { HEAD } else { NEXT }, 70 + seq);
+                m.body["files"] = json!([format!("sensitive/{seq}/{}", "x".repeat(300_000))]);
+                m
+            })
+            .collect();
+        if indexed {
+            index(&p, &mut events);
+        }
+        for event in &events {
+            play(&ctx, event).await;
+        }
+        let parts = ctx.hub.doc_keys("doc.coordinator.evidence.").await.unwrap();
+        assert!(parts.is_empty(), "indexed={indexed}, parts={}", parts.len());
+        play(&ctx, &read_a(13)).await;
+        play(&ctx, &tier_two(14, HEAD)).await;
+        play(&ctx, &ready(15, HEAD, None)).await;
+        assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+    }
 }

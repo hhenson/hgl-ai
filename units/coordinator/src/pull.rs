@@ -283,39 +283,22 @@ impl Pull {
 
     // A skipped push can make even a same-head supplement stale. Cache
     // the selected payload, and recover a reselected original by EVT ID.
-    // For deliveries outside the index, keep the paths until an unconditional
-    // comparison at that head supersedes them. A sync can become stale.
+    // EVT can expire before the journal. Missing paths leave the decision
+    // waiting for a new comparison, without holding up the consumer.
     async fn reconcile_files(&mut self, hub: &dyn Hub, repo: &str) -> Result<()> {
         let selected = self.current().comparison.map(|(at, _)| at);
-        let mut replaced = BTreeSet::new();
-        for (&at, stamp) in self.timeline.iter().rev() {
-            if Some(at) != selected && (stamp.source.is_some() || replaced.contains(&stamp.head)) {
-                self.files.remove(&at);
-            }
-            if matches!(
-                stamp.change,
-                Change::Open {
-                    compared: true,
-                    push: None
-                }
-            ) {
-                replaced.insert(&stamp.head);
-            }
-        }
+        self.files.retain(|&at, _| Some(at) == selected);
         if let Some(at) = selected
             && !self.files.contains_key(&at)
             && let Some(id) = &self.timeline[&at].source
+            && let Some(m) = hub.fetch(id).await?
+            // A replay under the same ID cannot replace the expired original.
+            && m.place.stream == "EVT" && m.place.seq == at
         {
-            let m = hub
-                .fetch(id)
-                .await?
-                .context("missing original comparison")?;
             let original = Observation::read(&m)?;
             let stamp = &self.timeline[&at];
             ensure!(
-                m.place.stream == "EVT"
-                    && original.id == *id
-                    && original.seq == at
+                original.id == *id
                     && original.repo == repo
                     && original.number == self.number
                     && original.head == stamp.head

@@ -73,9 +73,10 @@ the return. A different observed head interrupts that read. After the
 return, a new contradictory snapshot suspends the visit until a distinct
 push. A replay of the original event ID leaves it intact. The read,
 push and selected comparison must agree on any named task before binding.
-If a skipped push makes a supplement stale, the coordinator recovers the
-selected whole comparison by its original EVT ID. It keeps unindexed
-paths until a later open replaces them at that head or the PR closes.
+Only the selected comparison keeps its paths. If a skipped push makes a
+supplement stale, the coordinator recovers the earlier comparison at its
+original EVT ID and place. If that event is unavailable, the review waits
+for a fresh comparison and the consumer continues.
 The coordinator publishes its candidate or wait as
 `not-acted`. `review_inputs` checks the saved facts against current rules
 and orders candidates by repository priority and Ready place in EVT.
