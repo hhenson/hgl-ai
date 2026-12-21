@@ -1,5 +1,10 @@
 //! Offline ExecStart checks from v2 forge/install.rs. No manager calls.
 
+use std::path::Path;
+
+// systemd's WHITESPACE. Other characters, including NBSP, belong to the word.
+const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
 fn exec_words(v: &str) -> Option<Vec<String>> {
     fn hex(chars: &mut std::str::Chars<'_>, n: usize) -> Option<u32> {
         let mut x = 0u32;
@@ -15,7 +20,7 @@ fn exec_words(v: &str) -> Option<Vec<String>> {
     let mut chars = v.chars();
     while let Some(c) = chars.next() {
         match (quote, c) {
-            (None, c) if c.is_whitespace() => {
+            (None, c) if SPACE.contains(&c) => {
                 if have {
                     words.push(std::mem::take(&mut cur));
                     have = false;
@@ -100,7 +105,37 @@ fn config_from_words(words: &[String]) -> Option<String> {
     found.filter(|p| !p.is_empty())
 }
 
+fn boolean(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "yes" | "y" | "true" | "t" | "on" => Some(true),
+        "0" | "no" | "n" | "false" | "f" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Sandbox {
+    private_tmp: bool,
+    hide_home: bool,
+    read_only_home: bool,
+}
+
+impl Sandbox {
+    fn covers(&self, path: &str, writable: bool) -> bool {
+        // Mount points relative to the service root, as listed in systemd's
+        // namespace.c. Compare path components, including for repeated slashes.
+        let Ok(relative) = Path::new(path).strip_prefix("/") else {
+            return true;
+        };
+        let under = |mount: &str| relative.starts_with(mount);
+        (self.private_tmp && (under("tmp") || under("var/tmp")))
+            || ((self.hide_home || (writable && self.read_only_home))
+                && (under("home") || under("root") || under("run/user")))
+    }
+}
+
 struct Service {
+    sandbox: Sandbox,
     user: String,
     working: String,
     words: Vec<String>,
@@ -113,6 +148,12 @@ struct Service {
 /// characters (`@-:+!`) are not part of it (`@` also names an argv[0] that is not the program).
 /// `None` when any of that cannot be established.
 fn service(unit_text: &str) -> Option<Service> {
+    // The operator supplies concatenated text, so only the first byte
+    // order mark has a known file boundary. Never skip a possible header.
+    let unit_text = unit_text.strip_prefix('\u{feff}').unwrap_or(unit_text);
+    if unit_text.contains('\u{feff}') {
+        return None;
+    }
     // Logical lines: a backslash that ends a line joins the next line (as one space, the next
     // line's own white space kept). A comment line that ends in a backslash, a comment line inside
     // a continuation, and a continuation that ends the text are read differently by different
@@ -120,7 +161,10 @@ fn service(unit_text: &str) -> Option<Service> {
     let mut logical: Vec<String> = Vec::new();
     let mut carry: Option<String> = None;
     for raw in unit_text.lines() {
-        let comment = raw.trim_start().starts_with(['#', ';']);
+        if raw.contains('\r') {
+            return None;
+        }
+        let comment = raw.trim_start_matches(SPACE).starts_with(['#', ';']);
         if comment && (raw.ends_with('\\') || carry.is_some()) {
             return None;
         }
@@ -148,10 +192,11 @@ fn service(unit_text: &str) -> Option<Service> {
         return None;
     }
     let mut section = String::new();
+    let mut sandbox = Sandbox::default();
     let mut user = String::new();
     let mut working = String::new();
     let mut commands: Vec<String> = Vec::new();
-    for l in logical.iter().map(|l| l.trim()) {
+    for l in logical.iter().map(|l| l.trim_matches(SPACE)) {
         if l.is_empty() || l.starts_with(['#', ';']) {
             continue;
         }
@@ -163,8 +208,22 @@ fn service(unit_text: &str) -> Option<Service> {
             continue;
         }
         let (key, value) = l.split_once('=')?;
-        let v = value.trim();
-        match key.trim() {
+        let v = value.trim_matches(SPACE);
+        match key.trim_matches(SPACE) {
+            "PrivateTmp" => {
+                sandbox.private_tmp = match v {
+                    "connected" | "disconnected" => true,
+                    _ => boolean(v)?,
+                }
+            }
+            "ProtectHome" => {
+                sandbox.read_only_home = v == "read-only";
+                sandbox.hide_home = match v {
+                    "tmpfs" => true,
+                    "read-only" => false,
+                    _ => boolean(v)?,
+                };
+            }
             "User" => user = v.to_owned(),
             "WorkingDirectory" => working = v.to_owned(),
             "ExecStart" if v.is_empty() => commands.clear(),
@@ -217,6 +276,7 @@ fn service(unit_text: &str) -> Option<Service> {
         words.remove(1);
     }
     Some(Service {
+        sandbox,
         user,
         working,
         words,
@@ -227,6 +287,7 @@ fn service(unit_text: &str) -> Option<Service> {
 /// work-path flag might select different settings despite a matching -c.
 pub(super) fn matches(unit: &str, binary: &str, run_user: &str, data_dir: &str, ini: &str) -> bool {
     let Some(Service {
+        sandbox,
         user,
         working,
         words,
@@ -238,6 +299,9 @@ pub(super) fn matches(unit: &str, binary: &str, run_user: &str, data_dir: &str, 
         return false;
     };
     if user != run_user
+        || sandbox.covers(binary, false)
+        || sandbox.covers(&working, true)
+        || sandbox.covers(ini, false)
         || program != binary
         || verb != "web"
         || working.trim_end_matches('/') != data_dir.trim_end_matches('/')
@@ -317,6 +381,71 @@ mod tests {
         // that follows is independent of the previous directive.
         assert!(!check(&format!("{unit}\nEnvironment=X=\\\\\nUser=other")));
         assert!(check(&format!("{unit}\nEnvironment=X=\\\nUser=other")));
+    }
+
+    #[test]
+    fn drop_in_headers_and_non_ascii_spaces_cannot_hide_drift() {
+        let unit =
+            "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/x web -c=/a\n[Install]\n";
+        let check = |text: &str| matches(text, "/x", "svc", "/data", "/a");
+        assert!(check(&format!("\u{feff}{unit}")));
+        assert!(!check(&format!(
+            "{unit}\u{feff}[Service]\nWorkingDirectory=/other"
+        )));
+        assert!(!check(&unit.replace("/x web", "/x\u{a0}web")));
+        assert!(!check(&unit.replace(" -c=", "\u{2003}-c=")));
+        assert!(!check(&unit.replace("User=", "User\u{a0}=")));
+        assert!(check(&unit.replace("/x web", "/x\tweb")));
+    }
+
+    #[test]
+    fn effective_sandbox_must_leave_the_reviewed_paths_visible() {
+        let check = |options: &str, bin: &str, data: &str, ini: &str| {
+            let unit = format!(
+                "[Service]\nUser=svc\nWorkingDirectory={data}\nExecStart={bin} web -c={ini}\n{options}"
+            );
+            matches(&unit, bin, "svc", data, ini)
+        };
+        let normal = "PrivateTmp=true\nProtectHome=true";
+        assert!(check(
+            normal,
+            "/opt/example/forge",
+            "/var/lib/forgejo",
+            "/etc/forge.ini"
+        ));
+        assert!(check(
+            normal,
+            "/tmp-tools/bin",
+            "/var/tmp-data",
+            "/homebrew/forge.ini"
+        ));
+        for (directive, root) in [
+            ("PrivateTmp=yes", "/var/tmp"),
+            ("PrivateTmp=disconnected", "/tmp"),
+            ("ProtectHome=tmpfs", "/home"),
+            ("ProtectHome=YES", "/root"),
+            ("ProtectHome=1", "/run/user"),
+        ] {
+            let path = format!("{root}/example");
+            let late = format!("[Service]\n{directive}");
+            assert!(!check(&late, &path, "/data", "/ini"));
+            assert!(!check(&late, "/x", &path, "/ini"));
+            assert!(!check(&late, "/x", "/data", &path));
+            let off = format!("{late}\n[Service]\nProtectHome=off\nPrivateTmp=no");
+            assert!(check(&off, &path, &path, &path));
+        }
+        assert!(!check(
+            "ProtectHome=read-only",
+            "/x",
+            "/home/example",
+            "/ini"
+        ));
+        assert!(check(
+            "ProtectHome=read-only",
+            "/home/example/bin",
+            "/data",
+            "/ini"
+        ));
     }
 
     #[test]

@@ -4,9 +4,13 @@ const INI: &str = include_str!("forge.ini");
 const UNIT: &str = "[Service]\nUser=forgejo\nWorkingDirectory=/var/lib/forgejo\nExecStart=/x web --config /var/lib/forgejo/custom/conf/app.ini\n";
 
 fn check(root: &Path, ini: &str, unit: &str, expected: bool) -> String {
+    check_url(root, ini, unit, expected, "https://forge.example")
+}
+
+fn check_url(root: &Path, ini: &str, unit: &str, expected: bool, url: &str) -> String {
     let profile = format!(
         r#"
-url = "https://forge.example"
+url = "{url}"
 binary = "/x"
 app_ini_sha256 = "{:x}"
 unit_sha256 = "{:x}"
@@ -122,12 +126,31 @@ fn pinned_settings_and_late_overrides_are_checked_together() {
         ("[security]\nSECRET_KEY= # private-marker", "SECRET_KEY"),
         ("[openid]\nENABLE_OPENID_SIGNUP=yes", "ENABLE_OPENID_SIGNUP"),
         ("[server]\nPROTOCOL=http+unix", "PROTOCOL"),
+        (
+            "[security]\nSECRET_KEY_URI=file:/private-marker",
+            "SECRET_KEY",
+        ),
+        (
+            "[security]\nINTERNAL_TOKEN=\nINTERNAL_TOKEN_URI=https://forge.example/private-marker",
+            "INTERNAL_TOKEN",
+        ),
     ] {
         let changed = format!("{ini}\n{extra}");
         write(&app, &changed);
         assert!(check(root, &changed, UNIT, false).contains(field));
     }
+    let bad_url = "https://forge.example/private-marker%0x";
+    let changed = ini.replace("https://forge.example", bad_url);
+    write(&app, &changed);
+    assert!(check_url(root, &changed, UNIT, false, bad_url).contains("invalid Forgejo URL"));
     write(&app, &ini);
+    for unit in [
+        format!("{UNIT}[Install]\n\u{feff}[Service]\nWorkingDirectory=/private-marker"),
+        UNIT.replace("/x web", "/x\u{a0}web"),
+    ] {
+        write(&service, &unit);
+        check(root, &ini, &unit, false);
+    }
     for extra in [
         "WorkingDirectory=/private-marker",
         "RootDirectory=/private-marker",
@@ -148,13 +171,25 @@ fn forge_systemd_verify_launch_syntax() {
     let root = dir.path();
     let path = root.join("fixture.service");
     let good = "[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/bin/true web -c /config\n";
-    for (text, valid) in [
-        (good.to_string(), true),
-        (good.replace("[Service]", "[ Service ]"), false),
-        (good.replace("/bin/true", "::/bin/true"), false),
-        (good.replace("/bin/true", "/bin/true/"), false),
+    let with_install = format!("{good}[Install]\n");
+    // A drop-in is a separate file for systemd. The ExecStart reset makes
+    // recognition of its BOM-prefixed header observable in verify's exit.
+    let override_text = "\u{feff}[Service]\nWorkingDirectory=/other\nExecStart=\n";
+    for (text, drop_in, valid) in [
+        (good.to_string(), None, true),
+        (good.replace("[Service]", "[ Service ]"), None, false),
+        (good.replace("/bin/true", "::/bin/true"), None, false),
+        (good.replace("/bin/true", "/bin/true/"), None, false),
+        (good.replace("true web", "true\u{a0}web"), None, false),
+        (with_install.clone(), None, true),
+        (with_install, Some(override_text), false),
     ] {
         write(&path, &text);
+        if let Some(data) = drop_in {
+            let dir = root.join("fixture.service.d");
+            fs::create_dir(&dir).unwrap();
+            write(&dir.join("override.conf"), data);
+        }
         let result = Command::new("systemd-analyze")
             .env_clear()
             .env("SYSTEMD_UNIT_PATH", root)

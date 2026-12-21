@@ -62,6 +62,7 @@ fn plain_url(u: &str) -> bool {
     !host.is_empty()
         && !host.contains(['@', '%'])
         && !host.ends_with(':')
+        && super::valid_escapes(rest)
         && url::Url::parse(u).is_ok_and(|url| url.has_host() && url.port() != Some(0))
         && !rest.contains(['?', '#', ' ', '\\'])
         && rest.bytes().all(|b| b.is_ascii_graphic())
@@ -255,19 +256,18 @@ fn problems(ini: &Ini, f: &ForgeInstall) -> Vec<String> {
             p.push(format!("{what} cannot be listed in ReadWritePaths"));
         }
     }
-    for (section, key) in [
-        ("security", "SECRET_KEY"),
-        ("security", "INTERNAL_TOKEN"),
-        ("oauth2", "JWT_SECRET"),
+    let lfs = ini.boolean("server", "LFS_START_SERVER") == Some(true);
+    for (section, key, required) in [
+        ("security", "SECRET_KEY", true),
+        ("security", "INTERNAL_TOKEN", true),
+        ("oauth2", "JWT_SECRET", true),
+        ("server", "LFS_JWT_SECRET", lfs),
     ] {
-        if !ini.has_secret(section, key) {
-            p.push(format!("[{section}] {key} (or {key}_URI) is missing"));
+        if required && !ini.valid_secret_source(section, key) {
+            p.push(format!(
+                "[{section}] expected {key} or a valid {key}_URI, exactly one"
+            ));
         }
-    }
-    if ini.boolean("server", "LFS_START_SERVER") == Some(true)
-        && !ini.has_secret("server", "LFS_JWT_SECRET")
-    {
-        p.push("[server] LFS_JWT_SECRET (or LFS_JWT_SECRET_URI) is missing".into());
     }
     // With DISABLE_REGISTRATION true the default is false, but an explicit
     // OpenID signup setting overrides it regardless of the sign-in option.
@@ -470,6 +470,54 @@ data_dir = "/var/lib/forgejo"
         for bad in ["X=%(Y)s", "X=%(Y)s\nY=%(X)s", "X=%(X)s", "X=%(bad"] {
             assert!(Ini::parse(bad).is_err());
         }
+    }
+
+    #[test]
+    fn secret_sources_are_exclusive_and_local() {
+        let f = forge();
+        let text = rendered().replace("LFS_START_SERVER = false", "LFS_START_SERVER = true");
+        for (key, literal) in [
+            ("SECRET_KEY", "a"),
+            ("INTERNAL_TOKEN", "b"),
+            ("JWT_SECRET", "c"),
+            ("LFS_JWT_SECRET", "d"),
+        ] {
+            let setting = format!("{key} = {literal}");
+            for uri in ["file:/unread", "file:///unread", "file:/example/one%20two"] {
+                let reference = format!("{key}_URI = {uri}");
+                assert!(drift(&text.replace(&setting, &reference), &f).is_empty());
+                let conflict = text.replace(&setting, &format!("{setting}\n{reference}"));
+                assert!(drift(&conflict, &f)[0].contains(key));
+            }
+            for bad in [
+                "https://example.org/private-marker",
+                "file:",
+                "file:/",
+                "file:relative",
+                "file://other/path",
+                "file:/path/",
+                "file:/path%2",
+                "file:/path?query",
+                "file:/../name",
+            ] {
+                let mismatch = text.replace(&setting, &format!("{key}_URI = {bad}"));
+                let report = drift(&mismatch, &f);
+                assert_eq!(report.len(), 1);
+                assert!(report[0].contains(key) && !report[0].contains(bad));
+            }
+        }
+    }
+
+    #[test]
+    fn profile_paths_require_complete_percent_escapes() {
+        for suffix in ["%", "%a", "%2z", "%%20", "%20/x%xx"] {
+            let mut f = forge();
+            f.public_url = format!("https://forge.example/{suffix}");
+            assert!(f.validate().is_err());
+            f.url = std::mem::take(&mut f.public_url);
+            assert!(f.validate().is_err());
+        }
+        assert!(plain_url("https://forge.example/a%20b/%2F%aa"));
     }
 
     #[test]

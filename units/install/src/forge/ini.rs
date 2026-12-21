@@ -164,10 +164,29 @@ impl<'a> Ini<'a> {
         }
     }
 
-    pub(super) fn has_secret(&self, section: &str, key: &str) -> bool {
-        self.get(section, key).is_some_and(|v| !v.trim().is_empty())
-            || self
-                .get(section, &format!("{key}_URI"))
-                .is_some_and(|v| !v.trim().is_empty())
+    pub(super) fn valid_secret_source(&self, section: &str, key: &str) -> bool {
+        let literal = self.get(section, key).unwrap_or_default();
+        let uri = self.get(section, &format!("{key}_URI")).unwrap_or_default();
+        if uri.is_empty() {
+            return !literal.trim().is_empty();
+        }
+        if !literal.is_empty() {
+            return false;
+        }
+
+        // The offline profile supports only local, absolute file references.
+        // Inspect the spelling, never resolve the path or open its contents.
+        let Some((scheme, rest)) = uri.split_once(':') else {
+            return false;
+        };
+        let path = rest.strip_prefix("//").unwrap_or(rest);
+        scheme.eq_ignore_ascii_case("file")
+            && path.starts_with('/')
+            && !path.starts_with("//")
+            && !path.ends_with('/')
+            && !path.split('/').any(|part| matches!(part, "." | ".."))
+            && !path.contains(['?', '#', '\\'])
+            && !path.contains(|c: char| c.is_control() || c.is_whitespace())
+            && super::valid_escapes(path)
     }
 }

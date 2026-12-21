@@ -187,7 +187,9 @@ be real entries, including when DIR has a trailing slash.
 
 - `app.ini` is the owner's configuration.
 - `forge.service` contains the systemd unit followed by its drop-ins in
-  load order. Include each file's section headers.
+  load order. Include each file's section headers on separate lines.
+  Use UTF-8 without byte-order marks in the drop-ins. The combined file
+  cannot establish where those marks would start a new file.
 
 Supply the independently reviewed SHA-256 hashes in lowercase hex.
 Use the connection URL for `url`. Set optional `public_url` if `ROOT_URL`
@@ -212,8 +214,14 @@ user and direct `ExecStart` (`binary web --config DATA/custom/conf/app.ini`),
 the effective `WorkingDirectory`, INI work path, TCP listener, web URL
 and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
-It requires the install lock, sign-in, closed registration including
-OpenID, and nonempty secret settings or references.
+It checks whether the effective `PrivateTmp` or `ProtectHome` hides the
+binary, work directory or config file, or makes the work directory
+read-only. Use complete percent escapes in URL paths.
+
+The install lock, sign-in and closed registration including OpenID are
+required. Supply each required secret once, either as a nonempty value or
+as a local absolute `file:/path` or `file:///path` reference in its
+`_URI` setting. The check validates the reference without reading the file.
 
 Use single-line Forgejo 15 assignments. Section and key names are case
 sensitive. The last assignment wins, including across repeated sections.
