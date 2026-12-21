@@ -125,9 +125,10 @@ struct Intent {
     #[serde(default)]
     created: Option<u64>,
     pr: Option<u64>,
-    // The checked branch at POST time precedes any recovered claim tips.
+    // Only a matching 201 corroborates the ref checked before POST.
+    // Older claims saved just the preflight tip under create_head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    create_head: Option<String>,
+    confirmed_head: Option<String>,
     // Exact refs seen before an uncertain POST could be reconciled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tips: Vec<String>,
@@ -141,15 +142,17 @@ impl Intent {
         )
     }
 
-    async fn replay_tips(&self, hub: &dyn Hub, repo: &ForgejoForge, pr: u64) -> Result<()> {
-        record::begin_claim(hub, repo, pr, self.create_head.as_deref())
-            .await
-            .map_err(|_| retry())?;
+    async fn replay_tips(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        pr: u64,
+        pull: &serde_json::Value,
+    ) -> std::result::Result<(), axum::http::StatusCode> {
+        record::begin_claim(hub, repo, pr, pull, self.confirmed_head.as_deref()).await?;
         for (index, head) in self.tips.iter().enumerate() {
             let observation = record::Observation::Claim { head, index };
-            record::observe_cursor(hub, repo, pr, observation)
-                .await
-                .map_err(|_| retry())?;
+            record::observe_cursor(hub, repo, pr, observation).await?;
         }
         Ok(())
     }
@@ -403,7 +406,7 @@ async fn apply(
                 unsent: true,
                 created: None,
                 pr: None,
-                create_head: None,
+                confirmed_head: None,
                 tips: Vec::new(),
             },
             None,
@@ -449,7 +452,10 @@ async fn apply(
         record::resume(hub, &pending).await.map_err(|_| retry())?;
         if intent.pr.is_none() {
             let pull = ready.current(&intent, pr).await?;
-            intent.replay_tips(hub, repo, pr).await?;
+            intent
+                .replay_tips(hub, repo, pr, &pull)
+                .await
+                .map_err(|_| retry())?;
             let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
             if intent.tips.last().map(String::as_str) != Some(indexed) {
                 record::observe_cursor(hub, repo, pr, record::Observation::Index(&pull))
@@ -503,7 +509,6 @@ async fn apply(
                     .map_err(|_| retry())?,
             };
             intent.unsent = false;
-            intent.create_head = Some(head.into());
             let claim = hub
                 .doc_update(&key, json!(intent), available)
                 .await
@@ -521,13 +526,20 @@ async fn apply(
                     .map_err(|_| retry())?;
                 return Err(reason);
             }
-            let (created, head_matches) = ready.open(&intent).await?;
+            let (created, reported) = ready.open(&intent).await?;
             intent.created = Some(created);
+            // The branch moved during creation. The reported tip might
+            // be the opening or a later update. Preserve it either way.
+            if reported.as_deref() == Some(head) {
+                intent.confirmed_head = reported;
+            } else {
+                intent.tips.extend(reported);
+            }
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await
                 .map_err(|_| retry())?;
-            if !head_matches {
+            if intent.confirmed_head.is_none() {
                 return Err(retry());
             }
             (ready.branch_pr().await?.ok_or_else(retry)?, saved)
@@ -547,7 +559,10 @@ async fn apply(
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
     if tracking.is_none() {
-        intent.replay_tips(hub, repo, number).await?;
+        intent
+            .replay_tips(hub, repo, number, &pull)
+            .await
+            .map_err(|_| retry())?;
     }
     // A different SHA may be an intervening update, even when both
     // exact reads agree. Preserve it before the second read can fail.

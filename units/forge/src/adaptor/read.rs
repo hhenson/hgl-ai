@@ -326,9 +326,7 @@ impl Ingress {
             // Ready. Keep the exact tip and retry the entire snapshot
             // before exposing a head or a thread count for the old tip.
             if let Some(row) = assignment {
-                row.replay_claim(hub, repo, number, &item)
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                row.replay_claim(hub, repo, number, &item).await?;
                 let tip = row
                     .branch_tip(repo)
                     .await

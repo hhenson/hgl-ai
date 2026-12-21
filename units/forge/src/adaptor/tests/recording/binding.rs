@@ -39,6 +39,7 @@ struct Forge {
     pulls: Vec<Value>,
     open_items: Value,
     timeline: Value,
+    opening: &'static str,
     ref_updates: Vec<&'static str>,
     activity_unavailable: bool,
     pull_unavailable: bool,
@@ -69,6 +70,7 @@ impl Default for Forge {
             pulls: vec![pull(39, "another")],
             open_items: json!([{"number":40}]),
             timeline: json!([push(81, HEAD)]),
+            opening: HEAD,
             ref_updates: vec![],
             activity_unavailable: false,
             pull_unavailable: false,
@@ -107,18 +109,18 @@ impl Forge {
     }
 }
 
-fn activities(updates: &[&str]) -> Vec<Value> {
+fn activities(opening: &str, updates: &[&str]) -> Vec<Value> {
     let action = |id: usize, before: &str, after: &str| {
         json!({"id":id, "op_type":"commit_repo","ref_name":format!("refs/heads/{BRANCH}"),
             "content":json!({"CompareURL":format!("{REPO}/compare/{before}...{after}"),
                 "HeadCommit":{"Sha1":after}}).to_string()})
     };
     let mut feed = vec![
-        action(11, BASE, HEAD),
+        action(11, BASE, opening),
         json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
             "content":json!(["40","Task #12"]).to_string()}),
     ];
-    let mut prior = HEAD;
+    let mut prior = opening;
     for (i, head) in updates.iter().enumerate() {
         feed.push(action(13 + i, prior, head));
         prior = head;
@@ -154,6 +156,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 made[side]["repo"]["full_name"] = json!(format!("Owner/{name}"));
             }
             made["body"] = input["body"].clone();
+            made["title"] = input["title"].clone();
+            made["head"]["sha"] = json!(f.opening);
+            f.head = f.opening;
             f.posts += 1;
             if f.delay_commit {
                 f.in_flight = Some(made);
@@ -179,7 +184,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 if f.activity_unavailable {
                     return Ok(Reply::new(503, ""));
                 }
-                let feed = activities(&f.ref_updates);
+                let feed = activities(f.opening, &f.ref_updates);
                 let (newer, older) = feed.split_at(feed.len() - 1);
                 let page = if path.contains("page=1") {
                     newer

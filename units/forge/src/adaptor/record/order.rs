@@ -67,6 +67,7 @@ pub(in crate::adaptor) async fn begin_claim(
     hub: &dyn Hub,
     repo: &ForgejoForge,
     pr: u64,
+    pull: &Value,
     create_head: Option<&str>,
 ) -> Outcome<()> {
     let about = About {
@@ -76,7 +77,13 @@ pub(in crate::adaptor) async fn begin_claim(
     };
     let key = state_key(&about, "open");
     if hub.doc_get(&key).await.map_err(lookup_error)?.is_none() {
-        let cursor = json!({"unpublished":true, "create_head":create_head});
+        // With a missing or mismatched 201, only activity preceding PR
+        // creation identifies the opening. Reconcile tips against it.
+        let opening = match create_head {
+            Some(head) => head.to_owned(),
+            None => sync::opening_head(repo, pr, pull).await?,
+        };
+        let cursor = json!({"unpublished":true, "create_head":opening});
         put(hub, &key, cursor, None).await?;
     }
     Ok(())
@@ -202,10 +209,9 @@ pub(in crate::adaptor) async fn observe_cursor(
             || first == Some(head)
             || seen.gap_start.as_deref() == Some(head)
             || seen.moves.iter().any(|h| h == head);
-        let newer = match (
-            sync::date(&cursor["open_revision"]),
-            sync::date(&item["updated_at"]),
-        ) {
+        let published = sync::date(&cursor["open_revision"]);
+        let indexed = sync::date(&item["updated_at"]);
+        let newer = match (published, indexed) {
             (Some(published), Some(indexed)) => indexed > published,
             _ => {
                 !unpublished
@@ -213,7 +219,19 @@ pub(in crate::adaptor) async fn observe_cursor(
                     && cursor["value"] != open_value(&about, item)
             }
         };
-        if (known && !newer) || !seen.indexed.insert(head.to_owned()) {
+        if known && !newer {
+            return Ok((moved, seen));
+        }
+        let added = seen.indexed.insert(head.to_owned());
+        if previous == Some(head)
+            && newer
+            && let Some(at) = indexed
+            && (added || seen.revisions.get(head).is_some_and(|saved| *saved < at))
+        {
+            // Keep the latest disagreement. A revision alone cannot
+            // distinguish a return from an edit at the previous head.
+            seen.revisions.insert(head.to_owned(), at);
+        } else if !added {
             return Ok((moved, seen));
         }
     } else if last == Some(head) {
@@ -349,6 +367,7 @@ impl Record {
             seen.through = push;
             seen.moves.clear();
             seen.indexed.clear();
+            seen.revisions.clear();
             seen.gap_start = None;
         } else if let Some(head) = self.about.head.as_ref()
             // A scan may first publish the very tip recovered from

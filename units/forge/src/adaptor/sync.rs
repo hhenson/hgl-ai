@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::fact::exact_commit;
 use axum::http::StatusCode;
@@ -10,7 +10,7 @@ use super::super::{ForgejoForge, MAX_JSON, MAX_LIST};
 use super::normalize::id;
 
 mod creation;
-pub(super) use creation::activity_position;
+pub(super) use creation::{activity_position, opening_head};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -118,6 +118,10 @@ pub(super) struct Progress {
     /// evidence of these heads without guessing their order.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub indexed: BTreeSet<String>,
+    /// A newer revision of the published head may be a metadata edit
+    /// before the next push. Keep its time to check against that push.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revisions: BTreeMap<String, DateTime<FixedOffset>>,
     /// Number of pre-discovery branch observations already applied.
     #[serde(default)]
     pub claimed: usize,
@@ -159,6 +163,13 @@ impl Progress {
             && self.gap_start.as_deref() != Some(head)
             && !earlier.iter().any(|h| h == head)
     }
+}
+
+struct Target {
+    id: u64,
+    head: Option<String>,
+    created: DateTime<FixedOffset>,
+    title_change: Option<DateTime<FixedOffset>>,
 }
 
 enum Source {
@@ -223,12 +234,18 @@ async fn pushes(
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();
     let mut targets = Vec::new();
+    let mut title_change = None;
     let mut first_by_opener = None;
     let mut latest = None;
     let mut latest_exact = None;
     let mut latest_omitted = None;
     for row in timeline.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {
+            if row["type"] == "change_title"
+                && let (Ok(id), Some(at)) = (id(&row["id"]), date(&row["created_at"]))
+            {
+                title_change = Some((id, at));
+            }
             continue;
         }
         let row_id = id(&row["id"]).map_err(|_| UPSTREAM)?;
@@ -256,7 +273,15 @@ async fn pushes(
             return Err(UPSTREAM);
         }
         if matches!(source, Source::Current { .. }) {
-            targets.push((row_id, push.commit_ids.last().cloned()));
+            targets.push(Target {
+                id: row_id,
+                head: push.commit_ids.last().cloned(),
+                created,
+                title_change: title_change
+                    .take()
+                    .filter(|(id, _)| *id > progress.through && *id < row_id)
+                    .map(|(_, at)| at),
+            });
         }
         latest = Some((
             row_id,

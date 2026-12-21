@@ -21,12 +21,13 @@ impl Assignment {
         repo: &ForgejoForge,
         number: u64,
         pull: &Value,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), axum::http::StatusCode> {
+        let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
         let key = super::binding_key(&self.repo, self.issue);
-        let Some(doc) = hub.doc_get(&key).await.map_err(|_| retry())? else {
+        let Some(doc) = hub.doc_get(&key).await.map_err(|_| unavailable)? else {
             return Ok(());
         };
-        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unavailable)?;
         if !intent.unsent
             && intent.pr.is_none()
             && intent.created.is_none_or(|pr| pr == number)
@@ -35,7 +36,7 @@ impl Assignment {
             && intent.writer_id == self.writer_id
             && intent.matches(number, pull)
         {
-            intent.replay_tips(hub, repo, number).await?;
+            intent.replay_tips(hub, repo, number, pull).await?;
         }
         Ok(())
     }
@@ -164,7 +165,7 @@ impl Ready<'_> {
         Ok(())
     }
 
-    pub(super) async fn open(&self, intent: &Intent) -> Result<(u64, bool)> {
+    pub(super) async fn open(&self, intent: &Intent) -> Result<(u64, Option<String>)> {
         let body = json!({
             "title": format!("Task #{}",intent.issue),
             "body":intent.body(),
@@ -193,7 +194,7 @@ impl Ready<'_> {
             .as_u64()
             .filter(|&n| n > 0)
             .ok_or_else(retry)?;
-        Ok((number, sha_at(&made, "/head/sha") == Some(self.head)))
+        Ok((number, sha_at(&made, "/head/sha").map(str::to_owned)))
     }
 
     // Pushing the checked branch updates an existing PR on Forgejo.

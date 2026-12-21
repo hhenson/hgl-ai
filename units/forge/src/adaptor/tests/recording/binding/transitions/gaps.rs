@@ -1,5 +1,6 @@
 use super::*;
 mod first;
+mod revisions;
 
 // The same payload and REST responses also describe an unseen later
 // cycle. Recovery requires a head with a single, distinct transition.

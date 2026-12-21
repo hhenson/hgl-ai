@@ -3,11 +3,21 @@ use serde_json::Value;
 
 use crate::{ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, http, sha_at};
 
-use super::UPSTREAM;
+use super::{Target, UPSTREAM};
 
 struct History {
     initial: String,
     updates: Vec<Value>,
+}
+
+pub(in crate::adaptor) async fn opening_head(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+) -> Result<String, StatusCode> {
+    let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
+    let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
+    Ok(history(repo, &api, pr, opener, pull).await?.initial)
 }
 
 pub(super) async fn prove_first_push(
@@ -36,16 +46,16 @@ pub(super) async fn prove_current(
     pr: u64,
     opener: i64,
     pull: &Value,
-    targets: &[(u64, Option<String>)],
+    targets: &[Target],
     progress: &super::Progress,
 ) -> Result<Option<u64>, StatusCode> {
     let History { initial, updates } = history(repo, api, pr, opener, pull).await?;
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
     let targets = match targets {
-        [(_, opening), rest @ ..]
+        [opening, rest @ ..]
             if rest.len() == updates.len()
-                && opening.as_ref().is_none_or(|head| head == &initial) =>
+                && opening.head.as_ref().is_none_or(|head| head == &initial) =>
         {
             rest
         }
@@ -58,14 +68,27 @@ pub(super) async fn prove_current(
     // A legacy cursor may name a later publication than the original
     // opening. Never count the opening itself as a pending ref move.
     let mut indexed = progress.indexed.clone();
-    for (action, (id, target)) in updates.iter().zip(targets) {
+    let mut first = true;
+    for (action, target) in updates.iter().zip(targets) {
+        // Only the first transition beyond the saved position can
+        // explain a revision at the preceding head without a return.
+        // A same-second edit needs provider order from the timeline.
+        if first && target.id > progress.through {
+            first = false;
+            if let Some(&at) = progress.revisions.get(&tip)
+                && (at < target.created
+                    || (at == target.created && target.title_change == Some(at)))
+            {
+                indexed.remove(&tip);
+            }
+        }
         tip = transition(action, &tip)?;
-        if target.as_ref().is_some_and(|head| head != &tip) {
+        if target.head.as_ref().is_some_and(|head| head != &tip) {
             return Err(UPSTREAM);
         }
         // The ref transition supplies the target even if the timeline
         // range was empty. It still counts as a visit in the gap.
-        if *id > progress.through {
+        if target.id > progress.through {
             indexed.remove(&tip);
             if pull["head"]["sha"] == tip {
                 visits += 1;
