@@ -4355,3 +4355,73 @@ async fn headless_work_identified_by_progress_also_retires_on_close() {
         assert_eq!(get(&c, task).await["state"]["name"], "QUEUED");
     }
 }
+
+#[tokio::test]
+async fn explicit_work_on_another_pr_tracks_the_run_but_not_its_wait() {
+    for not_run in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut read = example("evt.forge.pr.v1", "read");
+        read["env"]["about"]["issue"] = json!(2448);
+        apply(&p, &c, read, 1).await;
+        let mut start = example("evt.tester.run.v1", "custom-started");
+        let mut progress = example("evt.tester.progress.v1", "suite-ends");
+        let mut end = if not_run {
+            let mut result = headless_test();
+            result["body"]["id"] = start["body"]["run"].clone();
+            result["env"]["about"]["issue"] = json!(2448);
+            result
+        } else {
+            example("evt.tester.run.v1", "custom-ended")
+        };
+        for event in [&mut start, &mut progress, &mut end] {
+            event["env"]["about"]["pr"] = json!(2420);
+        }
+        for (seq, event) in [(2, &start), (3, &progress), (4, &end)] {
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, event.clone(), seq).await;
+                let task = get(&c, "task.hgl-ai.2448").await;
+                assert_eq!(task["pr"]["number"], 2410);
+                assert_eq!(
+                    task["state"]["name"],
+                    if seq == 4 { "QUEUED" } else { "TESTING" }
+                );
+                assert!(task.get("waits").is_none());
+                if seq == 3 {
+                    let item = &task["progress"][0];
+                    assert_eq!(item["unit"], "tester");
+                    assert_eq!(item["work"]["id"], start["body"]["run"]);
+                    assert_eq!(item["fields"], progress["body"]["fields"]);
+                } else {
+                    assert!(task.get("progress").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_work_on_another_pr_keeps_builder_progress_until_completion() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut read = example("evt.forge.pr.v1", "read");
+    read["env"]["about"]["issue"] = json!(2448);
+    apply(&p, &c, read, 1).await;
+    let mut progress = example("evt.builder.progress.v1", "step-starts");
+    progress["env"]["about"] = json!({"repo":"hgl-ai","pr":2420});
+    let mut done = example("evt.builder.built.v1", "gate-pass-fresh");
+    done["env"]["about"].as_object_mut().unwrap().remove("pr");
+    progress["body"]["work"]["id"] = done["body"]["id"].clone();
+    for (seq, event) in [(2, progress), (3, done)] {
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, event.clone(), seq).await;
+            let task = get(&c, "task.hgl-ai.2448").await;
+            assert_eq!(task["pr"]["number"], 2410);
+            assert_eq!(
+                task["state"]["name"],
+                if seq == 2 { "BUILDING" } else { "QUEUED" }
+            );
+            assert_eq!(task.get("progress").is_some(), seq == 2);
+        }
+    }
+}

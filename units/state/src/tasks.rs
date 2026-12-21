@@ -726,6 +726,12 @@ impl Work {
         // completion settles the original work, even after a push or rebind.
         let assignment = e.kind == "evt.coordinator.decision"
             && matches!(text(&e.b["action"]), "assign" | "sendback" | "closed");
+        // A task can run work for a different PR. Track that work by
+        // its explicit task and ID while keeping waits on the selected PR.
+        let running = matches!(
+            e.kind,
+            "evt.tester.run" | "evt.tester.progress" | "evt.builder.progress"
+        ) && e.task().as_ref() == Some(t);
         let completion = matches!(
             e.kind,
             "evt.builder.built"
@@ -740,7 +746,8 @@ impl Work {
                 seat: fleet::address(&e.b["seat"]),
                 binding: e.b["binding"].as_u64(),
             });
-        } else if completion
+        } else if running
+            || completion
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
             self.read(e, fleet, current, table.replaced(&t.repo));
