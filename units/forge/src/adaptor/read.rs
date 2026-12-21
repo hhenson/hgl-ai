@@ -212,12 +212,13 @@ impl Ingress {
             Some((before, row)) if before == revision().await? => row,
             _ => fetch().await?,
         };
-        let (facts, payload) = self.snapshot(repo, number, issue).await?;
+        let (facts, payload) = self.snapshot(hub, repo, number, issue).await?;
         record::publish(hub, repo, facts, &payload, request).await
     }
 
     async fn snapshot(
         &self,
+        hub: &dyn Hub,
         repo: &ForgejoForge,
         number: u64,
         issue: Value,
@@ -228,12 +229,7 @@ impl Ingress {
         }
         let pull = issue["pull_request"].is_object();
         let (item, kind) = if pull {
-            (
-                repo.pr_value(&repo.repo, number, MAX_JSON)
-                    .await
-                    .map_err(|_| fail)?,
-                Delivery::PullRequest,
-            )
+            (live_pull(hub, repo, number).await?, Delivery::PullRequest)
         } else {
             (issue, Delivery::Issue)
         };
@@ -306,6 +302,28 @@ impl Ingress {
     }
 }
 
+// All callers hold the PR lock. Save the live head before timeline,
+// label or thread lookups can fail, and never use a signed payload's
+// historical head as the live observation.
+async fn live_pull(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    number: u64,
+) -> std::result::Result<Value, StatusCode> {
+    record::resume(hub, &record::key(&repo.repo, number)).await?;
+    let item = repo
+        .pr_value(&repo.repo, number, MAX_JSON)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if item["number"] == number
+        && item["state"] == "open"
+        && let Some(head) = crate::sha_at(&item, "/head/sha")
+    {
+        record::observe_cursor(hub, &repo.repo, number, head).await?;
+    }
+    Ok(item)
+}
+
 impl Delivery {
     /// Resolve mutable state under the same lock as publication because
     /// webhooks can arrive out of order. Never read a fork
@@ -341,12 +359,12 @@ impl Delivery {
             _ => return Ok((self, payload, vec![])),
         };
         let item = if pull {
-            repo.pr_value(&repo.repo, number, MAX_JSON).await
+            live_pull(ingress.hub.as_ref(), repo, number).await?
         } else {
             repo.get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
-        }
-        .map_err(|_| fail)?;
+                .map_err(|_| fail)?
+        };
         if item["number"] != number || (!pull && item["pull_request"].is_object()) {
             return Err(fail);
         }

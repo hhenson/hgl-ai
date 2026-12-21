@@ -118,16 +118,21 @@ histories, Ready waits for a signed synchronization. Its timeline ID
 must be the latest across all authors, and both histories must cover
 the observed visits in order before Ready supplies the comparison.
 
-From the first missing move, the adaptor remembers the preceding head
-and each live head it observes, including on a deferred Ready. These
-observations survive restart. Forgejo exposes the live SHA without a
-push ID. A delayed signed hook and two advancing histories can agree
+The adaptor saves the first live move before checking the histories
+or normalizing a signed hook. If the read fails, a retry can still
+verify the same head. A subsequent change must account for that first
+move and its preceding head, even after restart. Forgejo exposes the
+live SHA without a push ID. A delayed hook and both histories can agree
 on an earlier visit to that SHA. During a gap, a return to the preceding
 head or any repeated head stays deferred even if the feeds catch up.
-To resume, push a distinct commit and send Ready for it. The histories
-must account for the pending moves in order and show exactly one update
-to that head since the saved timeline position. Once that move is
-verified, later pushes can revisit earlier SHAs normally.
+To resume, push a distinct commit. Both histories must cover the pending
+moves in order and show exactly one update to that head since the saved
+timeline position. When `needs_sync` is set, the adaptor must also
+process that commit's signed `pull_request` synchronization webhook.
+Redeliver it if necessary. Ready for that commit remains deferred until
+the sync succeeds, even with both histories complete. Send or retry
+Ready to supply the comparison. The verified sync survives restart
+and later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 

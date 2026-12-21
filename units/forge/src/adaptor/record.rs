@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod order;
-pub(super) use order::ready_progress;
+pub(super) use order::{observe_cursor, ready_progress};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -780,18 +780,6 @@ pub(super) async fn publish(
         .ok_or(BAD)?;
     let key = key(&first.repo, number);
     let revision = resume(hub, &key).await?;
-    if payload["pull_request"]["state"] == "open"
-        && let Some(head) = crate::sha_at(&payload["pull_request"], "/head/sha")
-        && events.iter().any(|event| {
-            event.binding.is_none()
-                && matches!(
-                    event.forge,
-                    ForgeFact::PullRequestOpened | ForgeFact::PullRequestSynchronized { .. }
-                )
-        })
-    {
-        order::observe_cursor(hub, &first.repo, number, head).await?;
-    }
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
     for event in events {

@@ -79,10 +79,12 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
-// Once a move is pending, even a deferred Ready or a failed hook can
-// be the only observation of a reversal. Save it under the PR lock
-// before looking at the histories, without moving the published head.
-pub(super) async fn observe_cursor(
+// Called once per live read under the PR lock, after pending publication
+// has drained. The first observation is provisional until we can check
+// the histories. A successful publication replaces the cursor. If the
+// attempt stops early, a retry of that same head can still verify it.
+// A different head must account for the missed observation in order.
+pub(in crate::adaptor) async fn observe_cursor(
     hub: &dyn Hub,
     repo: &str,
     pr: u64,
@@ -98,13 +100,43 @@ pub(super) async fn observe_cursor(
         return Ok(None);
     };
     let mut seen = progress(&cursor.value)?;
-    if seen.moves.last().is_some_and(|last| last != head) {
+    let Some(previous) = crate::sha_at(&cursor.value, "/open_head")
+        .filter(|_| cursor.value.get("progress").is_some())
+    else {
+        return Ok(Some((cursor.value, seen)));
+    };
+    let first = cursor
+        .value
+        .get("observed_head")
+        .map(|_| crate::sha_at(&cursor.value, "/observed_head").ok_or(BAD))
+        .transpose()?;
+    let last = seen
+        .moves
+        .last()
+        .map(String::as_str)
+        .or(first)
+        .unwrap_or(previous);
+    if last == head {
+        return Ok(Some((cursor.value, seen)));
+    }
+    if seen.moves.is_empty() && first.is_none() {
+        cursor.value["observed_head"] = json!(head);
+    } else {
+        if let Some(first) = first {
+            seen.gap_start = Some(previous.to_owned());
+            seen.moves.push(first.to_owned());
+            cursor
+                .value
+                .as_object_mut()
+                .ok_or(BAD)?
+                .remove("observed_head");
+        }
         seen.moves.push(head.to_owned());
         cursor.value["progress"] = json!(seen);
-        hub.doc_update(&key, cursor.value.clone(), cursor.revision)
-            .await
-            .map_err(|_| UNAVAILABLE)?;
     }
+    hub.doc_update(&key, cursor.value.clone(), cursor.revision)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
     Ok(Some((cursor.value, seen)))
 }
 
@@ -140,7 +172,7 @@ impl Record {
                 // A live read may already have counted this intermediate
                 // push in its activity position before its timeline row
                 // arrived. Follow the current snapshot without rewinding.
-                stale = !moved || seen.live || seen.needs_sync;
+                stale = !moved || seen.live || seen.needs_sync || !seen.moves.is_empty();
             } else if !seen.moves.is_empty() || seen.needs_sync {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {

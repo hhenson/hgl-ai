@@ -532,3 +532,122 @@ async fn a_head_repeated_only_in_the_ref_history_cannot_end_the_gap() {
     delivery(&ingress, sync_hook(&state)).await.unwrap();
     recover_on_distinct_head(&bus, &state, &ingress, &current, 90).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn first_deferred_ready_keeps_the_missing_move_across_restart() {
+    const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    let (bus, state, ingress) = opened().await;
+    // C82, B83 and C84 outrun the histories. Only Ready sees B83.
+    at(&ingress, &state, THIRD);
+    let b = at(&ingress, &state, NEXT);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    let c = at(&restarted, &state, THIRD);
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([push(81, HEAD), push(82, THIRD)]);
+        f.ref_updates = vec![THIRD];
+    }
+    let before = bus.stored().len();
+    assert!(matches!(apply(&restarted, &c).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline
+            .as_array_mut()
+            .unwrap()
+            .extend([push(83, NEXT), push(84, THIRD)]);
+        f.ref_updates.extend([NEXT, THIRD]);
+    }
+    recover_on_distinct_head(&bus, &state, &restarted, &c, 84).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_sync_normalization_keeps_the_live_reversal_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    at(&ingress, &state, NEXT);
+    let first = sync_hook(&state);
+    let delayed = sync_hook(&state);
+    ingress.reconcile().await.unwrap();
+    // The only read of A83 is in the B82 hook that cannot yet find its row.
+    at(&ingress, &state, HEAD);
+    assert_eq!(
+        delivery(&ingress, first).await,
+        Err(StatusCode::BAD_GATEWAY)
+    );
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, NEXT);
+    histories(&state, 82);
+    delivery(&restarted, delayed).await.unwrap();
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 82));
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    histories(&state, 84);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 84).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn distinct_ready_waits_for_signed_sync_across_restart() {
+    let (bus, state, ingress, _) = gap_after_83().await;
+    histories(&state, 87);
+    let fresh = fresh_head(&ingress, &state, 88);
+    let before = bus.stored().len();
+    assert!(matches!(apply(&ingress, &fresh).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    assert!(matches!(apply(&restarted, &fresh).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(apply(&start(&bus, &state), &fresh).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.iter().filter(|e| e.body["push"] == 88).count(), 1);
+    let bound = events.last().unwrap();
+    assert_eq!(bound.body["kind"], "pull-request-opened");
+    assert_eq!(bound.body["whole"], true);
+    assert_eq!(bound.body["files"], json!(["units/demo/src/lib.rs"]));
+    let about = bound.env.about.as_ref().unwrap();
+    assert_eq!(about.issue, Some(12));
+    assert_eq!(about.head.as_deref(), Some(FRESH));
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_intermediate_hook_cannot_erase_the_first_deferred_ready() {
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const C: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let (bus, state, ingress) = opened().await;
+    at(&ingress, &state, D);
+    let delayed = sync_hook(&state);
+    at(&ingress, &state, C);
+    let b = at(&ingress, &state, NEXT);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, C);
+    {
+        let mut f = state.lock().unwrap();
+        let mut older = push(83, C);
+        older["user"]["id"] = json!(9);
+        f.timeline = json!([push(81, HEAD), push(82, D), older]);
+        f.ref_updates = vec![D, C];
+    }
+    delivery(&restarted, delayed).await.unwrap();
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 82));
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_deferred_ready_remembers_the_preceding_bound_head() {
+    let (bus, state, ingress) = opened().await;
+    let b = at(&ingress, &state, NEXT);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    let back = at(&restarted, &state, HEAD);
+    histories(&state, 83);
+    let before = bus.stored().len();
+    assert!(matches!(apply(&restarted, &back).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    recover_on_distinct_head(&bus, &state, &restarted, &back, 83).await;
+}

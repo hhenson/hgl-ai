@@ -478,15 +478,15 @@ async fn apply(
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number, &base).await?;
+    let (moved, progress) = record::ready_progress(hub, name, number, &pull)
+        .await
+        .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
         hub.doc_update(&key, json!(intent), revision)
             .await
             .map_err(|_| retry())?;
     }
-    let (moved, progress) = record::ready_progress(hub, name, number, &pull)
-        .await
-        .map_err(|_| retry())?;
     let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;
