@@ -807,8 +807,53 @@ fn broken_closing_tag_cannot_take_the_next_suite_opener() {
         "</detail",
         "</a </b\r\n",
         "diagnostic: </detail \"\n",
+        "</detail\">",
+        "</detail'>",
+        "</detail\"",
+        "</detail '",
     ] {
         check_recovered_suite(prefix);
+    }
+}
+
+#[test]
+fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
+    let example = "<testcase name='example'><failure/></testcase>";
+    let real = "<testcase name='real'><failure/></testcase>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for diagnostic in [
+            format!("<system-out {example}</system-out>"),
+            format!("<system-err type='trace'\n{example}</system-err>"),
+            format!("<detail<testsuite>{example}</testsuite></detail>"),
+            format!("<detail <detail <inner/></detail>{example}</detail>"),
+            format!("<detail></wrong>{example}</detail>"),
+        ] {
+            for (before, after) in [("", ""), (real, ""), ("", real)] {
+                let report = format!("<testsuite>{before}{diagnostic}{after}</testsuite>");
+                let saved = Reports {
+                    files: vec![("saved.xml".into(), report.as_bytes())],
+                };
+                for (p, source) in [
+                    (
+                        parse(kind, report.as_bytes(), None, &Reports { files: vec![] }),
+                        None,
+                    ),
+                    (parse(kind, b"", None, &saved), Some("saved.xml")),
+                ] {
+                    assert!(p.incomplete_xml, "{report}");
+                    assert_eq!(
+                        p.tests.len(),
+                        usize::from(!before.is_empty() || !after.is_empty()),
+                        "{report}"
+                    );
+                    if let Some(t) = p.tests.first() {
+                        assert_eq!(t.outcome, Outcome::Fail);
+                        assert_eq!(t.source.as_deref(), source);
+                        assert_eq!(at(report.as_bytes(), t.start, t.end), real);
+                    }
+                }
+            }
+        }
     }
 }
 

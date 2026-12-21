@@ -114,12 +114,27 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                     elements.push(name.clone());
                 }
             }
-            Tok::Close { name, .. } => p.incomplete_xml |= elements.pop().as_ref() != Some(name),
-            Tok::Malformed => p.incomplete_xml = true,
+            Tok::Close { name, .. } => {
+                // An unrelated end tag cannot end a diagnostic and expose
+                // its examples as direct children of a suite.
+                if elements.last() != Some(name) {
+                    p.incomplete_xml = true;
+                    continue;
+                }
+                elements.pop();
+            }
+            Tok::Malformed | Tok::BrokenOpen(_) => p.incomplete_xml = true,
             Tok::Text(_) => {}
         }
         match tok {
             Tok::Malformed => continue,
+            Tok::BrokenOpen(name) => {
+                // A broken opener invalidates the ancestry of everything
+                // inside it. Resume only beyond its explicit matching end.
+                if name.is_empty() || !r.skip_element(name, &mut p.incomplete_xml) {
+                    break;
+                }
+            }
             Tok::Open {
                 name,
                 attrs,
@@ -299,6 +314,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 
 enum Tok {
     Malformed,
+    BrokenOpen(String),
     Open {
         name: String,
         attrs: Vec<(String, String)>,
@@ -452,6 +468,12 @@ impl<'a> Reader<'a> {
                     }
                     *incomplete |= children.pop().as_ref() != Some(&name);
                 }
+                Tok::BrokenOpen(name) => {
+                    *incomplete = true;
+                    if name == root {
+                        depth += 1;
+                    }
+                }
                 Tok::Malformed => *incomplete = true,
                 Tok::Text(_) => {}
             }
@@ -567,9 +589,18 @@ impl<'a> Reader<'a> {
                 }
             }
             if rest.starts_with(b"<") {
-                let start = self.pos as u64;
-                let Some(inner) = self.consume_tag() else {
-                    return Some(Tok::Malformed);
+                let start = self.pos;
+                let closing = rest.starts_with(b"</");
+                let Some(inner) = self.consume_tag(closing) else {
+                    if closing {
+                        return Some(Tok::Malformed);
+                    }
+                    let prefix = &self.b[start + 1..self.pos];
+                    let name = prefix
+                        .split(u8::is_ascii_whitespace)
+                        .next()
+                        .unwrap_or_default();
+                    return Some(Tok::BrokenOpen(String::from_utf8_lossy(name).into_owned()));
                 };
                 if let Some(close) = inner.strip_prefix(b"/") {
                     let name = String::from_utf8_lossy(close).trim().to_string();
@@ -589,7 +620,7 @@ impl<'a> Reader<'a> {
                 return Some(Tok::Open {
                     name,
                     attrs,
-                    start,
+                    start: start as u64,
                     empty,
                 });
             }
@@ -600,9 +631,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Opening and closing tags both stop before a new '<'. A malformed
-    /// quoted value follows the same line boundary as a quoted diagnostic.
-    fn consume_tag(&mut self) -> Option<&'a [u8]> {
+    /// Only start tags have attributes. An end tag always stops at its
+    /// first '>' or before the next '<', even if it contains a stray quote.
+    fn consume_tag(&mut self, closing: bool) -> Option<&'a [u8]> {
         let start = self.pos + 1;
         self.pos = start;
         let mut quote = None;
@@ -617,7 +648,7 @@ impl<'a> Reader<'a> {
             match quote {
                 Some((q, _)) if c == q => quote = None,
                 Some(_) => {}
-                None if c == b'"' || c == b'\'' => quote = Some((c, self.pos)),
+                None if !closing && matches!(c, b'"' | b'\'') => quote = Some((c, self.pos)),
                 None if c == b'>' => {
                     let inner = &self.b[start..self.pos];
                     self.pos += 1;

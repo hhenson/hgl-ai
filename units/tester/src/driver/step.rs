@@ -779,6 +779,14 @@ fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
                 StepStatus::Fail,
             ),
             (
+                "</detail\"><testsuite><testcase name='broken'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
+            (
+                "<testsuite><system-out <testcase name='example'><failure/></testcase></system-out></testsuite>",
+                StepStatus::NotRun,
+            ),
+            (
                 "<diagnostic><detail></diagnostic><testsuite><testcase name='broken'><failure/></testcase></testsuite>",
                 StepStatus::Fail,
             ),
@@ -1209,14 +1217,28 @@ fn incomplete_xml_cannot_clear_a_failure_or_produce_a_pass() {
     use crate::exec::launch::PIPED_LOG_BYTES;
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
-        for (result, expected) in [("", StepStatus::NotRun), ("<failure/>", StepStatus::Fail)] {
+        for (result, tail, expected) in [
+            ("", "<testcase name='cut'><failure>", StepStatus::NotRun),
+            (
+                "<failure/>",
+                "<testcase name='cut'><failure>",
+                StepStatus::Fail,
+            ),
+            (
+                "",
+                "<system-out <testcase name='example'><failure/></testcase></system-out></testsuite>",
+                StepStatus::NotRun,
+            ),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let script = format!(
                 r#"#!/bin/sh
 out=first.xml
 if test -f "$out"; then out=second.xml; fi
-echo '<testsuite><testcase name="done">{result}</testcase><testcase name="cut"><failure>' >"$out"
+cat >"$out" <<'REPORT'
+<testsuite><testcase name="done">{result}</testcase>{tail}
+REPORT
 "#
             );
             let got = packed_suite(root, &recipe, &script, 1, PIPED_LOG_BYTES);
