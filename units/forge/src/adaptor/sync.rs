@@ -99,7 +99,7 @@ pub(super) async fn observe(
         repo,
         pr,
         &payload["pull_request"],
-        Some(sender),
+        Source::Hook(sender),
         &Progress::default(),
     )
     .await
@@ -114,15 +114,35 @@ pub(super) struct Progress {
     pub moves: Vec<String>,
 }
 
-// Ready has a verified live PR, not a signed push sender. Require the
-// latest push across all authors and bind only that transition.
+enum Source {
+    Hook(i64),
+    Snapshot,
+    Ready,
+}
+
+// A snapshot can retire older deliveries without asserting which visit
+// it saw. A partial timeline ending at the live SHA gives a lower bound.
+pub(super) async fn visible_push(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    progress: &Progress,
+) -> Option<u64> {
+    pushes(repo, pr, pull, Source::Snapshot, progress)
+        .await
+        .ok()?
+        .pop()
+        .map(|(id, _)| id)
+}
+
+// Binding a synchronization also requires evidence of the exact visit.
 pub(super) async fn current_push(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
     progress: &Progress,
 ) -> Result<u64, StatusCode> {
-    let (push, _) = pushes(repo, pr, pull, None, progress)
+    let (push, _) = pushes(repo, pr, pull, Source::Ready, progress)
         .await?
         .pop()
         .ok_or(UPSTREAM)?;
@@ -133,7 +153,7 @@ async fn pushes(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
-    sender: Option<i64>,
+    source: Source,
     progress: &Progress,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
@@ -145,6 +165,7 @@ async fn pushes(
 
     let mut ids = BTreeSet::new();
     let mut exact = Vec::new();
+    let mut targets = Vec::new();
     let mut first_by_opener = None;
     let mut latest = None;
     let mut latest_exact = None;
@@ -164,7 +185,7 @@ async fn pushes(
         // Forgejo inserts the comment and updates the issue in separate
         // writes. The signed revision bounds the read. The record itself
         // supplies the durable identity and exact target.
-        if let Some(sender) = sender {
+        if let Source::Hook(sender) = source {
             if author != sender || created > revision {
                 continue;
             }
@@ -177,6 +198,9 @@ async fn pushes(
         let push: Push = serde_json::from_str(body).map_err(|_| UPSTREAM)?;
         if push.is_force_push && push.commit_ids.len() != 2 {
             return Err(UPSTREAM);
+        }
+        if matches!(source, Source::Ready) {
+            targets.push(push.commit_ids.last().cloned());
         }
         if row_id > progress.through
             && let Some((next, rest)) = pending.split_first()
@@ -191,7 +215,11 @@ async fn pushes(
         match push.commit_ids.last() {
             Some(commit) if commit == head => {
                 latest_exact = latest_exact.max(Some(created));
-                if first && author == opener && !push.is_force_push {
+                if matches!(source, Source::Hook(_))
+                    && first
+                    && author == opener
+                    && !push.is_force_push
+                {
                     first_by_opener = Some(row_id);
                 } else {
                     exact.push((row_id, commit.clone()));
@@ -215,8 +243,11 @@ async fn pushes(
     }
     // Ready already verified the order across all authors and the
     // exact target of the last row. Only a signed delivery is ambiguous.
-    if sender.is_some() && latest_omitted >= latest_exact {
+    if matches!(source, Source::Hook(_)) && latest_omitted >= latest_exact {
         return Err(UPSTREAM);
+    }
+    if matches!(source, Source::Ready) {
+        creation::prove_current(repo, &api, pr, opener, pull, &targets).await?;
     }
     if first_by_opener == Some(last) {
         // Opening snapshots and genuine first pushes have the same timeline

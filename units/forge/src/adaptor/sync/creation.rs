@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
-
-use crate::fact::exact_commit;
 use axum::http::StatusCode;
 use serde_json::Value;
 
-use crate::{ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, http};
+use crate::{ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, http, sha_at};
 
 use super::UPSTREAM;
+
+struct History {
+    initial: String,
+    updates: Vec<Value>,
+}
 
 pub(super) async fn prove_first_push(
     repo: &ForgejoForge,
@@ -16,6 +18,79 @@ pub(super) async fn prove_first_push(
     pull: &Value,
     head: &str,
 ) -> Result<(), StatusCode> {
+    let history = history(repo, api, pr, opener, pull).await?;
+    let first = history.updates.first().ok_or(UPSTREAM)?;
+    if first["act_user_id"].as_i64() != Some(opener) || transition(first, &history.initial)? != head
+    {
+        return Err(UPSTREAM);
+    }
+    Ok(())
+}
+
+// The live ref can visit B repeatedly while the timeline still ends at
+// an earlier B. Match every post-opening ref update, in order, against
+// the independent push rows before using the final ID for a binding.
+pub(super) async fn prove_current(
+    repo: &ForgejoForge,
+    api: &str,
+    pr: u64,
+    opener: i64,
+    pull: &Value,
+    targets: &[Option<String>],
+) -> Result<(), StatusCode> {
+    let History { initial, updates } = history(repo, api, pr, opener, pull).await?;
+    if updates.is_empty() {
+        return Err(UPSTREAM);
+    }
+    // Forgejo can include an opening snapshot as the first pull_push.
+    // An empty range occupies a row but supplies no target.
+    let targets = match targets {
+        [opening, rest @ ..]
+            if rest.len() == updates.len()
+                && opening.as_ref().is_none_or(|head| head == &initial) =>
+        {
+            rest
+        }
+        rows if rows.len() == updates.len() => rows,
+        _ => return Err(UPSTREAM),
+    };
+    let mut tip = initial;
+    for (action, target) in updates.iter().zip(targets) {
+        tip = transition(action, &tip)?;
+        if target.as_ref().is_some_and(|head| head != &tip) {
+            return Err(UPSTREAM);
+        }
+    }
+    Ok(())
+}
+
+fn transition(action: &Value, previous: &str) -> Result<String, StatusCode> {
+    let after = push(action).ok_or(UPSTREAM)?;
+    let head = sha_at(&after, "/HeadCommit/Sha1").ok_or(UPSTREAM)?;
+    let compare = after["CompareURL"]
+        .as_str()
+        .and_then(|url| url.rsplit_once("/compare/"))
+        .and_then(|(_, range)| range.split_once("..."));
+    if head == previous || compare != Some((previous, head)) {
+        return Err(UPSTREAM);
+    }
+    Ok(head.to_owned())
+}
+
+fn push(action: &Value) -> Option<Value> {
+    if action["op_type"] != "commit_repo" {
+        return None;
+    }
+    serde_json::from_str(action["content"].as_str()?).ok()
+}
+
+async fn history(
+    repo: &ForgejoForge,
+    api: &str,
+    pr: u64,
+    opener: i64,
+    pull: &Value,
+) -> Result<History, StatusCode> {
     // The base repo token only reads the configured repository's own feed.
     let full_name = repo.full(&repo.repo);
     if !pull["head"]["repo"]["full_name"]
@@ -27,69 +102,12 @@ pub(super) async fn prove_first_push(
     let branch = pull["head"]["ref"].as_str().ok_or(UPSTREAM)?;
     let reference = format!("refs/heads/{branch}");
     let number = pr.to_string();
-    let activities = activities(repo, api).await?;
-    let mut openings = activities.iter().filter(|(_, action)| {
-        action["op_type"] == "create_pull_request"
-            && action["act_user_id"].as_i64() == Some(opener)
-            && action["content"].as_str().is_some_and(|text| {
-                serde_json::from_str::<Vec<String>>(text)
-                    .ok()
-                    .is_some_and(|fields| fields.first() == Some(&number))
-            })
-    });
-    let (&opening, _) = openings.next().ok_or(UPSTREAM)?;
-    if openings.next().is_some() {
-        return Err(UPSTREAM);
-    }
-
-    // The opening activity is recorded after the opening transaction. Look
-    // for the first recorded ref transition beyond it and require continuity
-    // with the earlier tip. The feed and its IDs are independent of timeline
-    // timestamps and of the webhook's live branch lookup.
-    let is_ref_activity = |action: &Value| action["ref_name"] == reference;
-    let previous = activities
-        .range(..opening)
-        .rev()
-        .map(|(_, action)| action)
-        .find(|action| is_ref_activity(action))
-        .ok_or(UPSTREAM)?;
-    let (_, next) = activities
-        .range((
-            std::ops::Bound::Excluded(opening),
-            std::ops::Bound::Unbounded,
-        ))
-        .find(|(_, action)| is_ref_activity(action))
-        .ok_or(UPSTREAM)?;
-    let previous = push(previous).ok_or(UPSTREAM)?;
-    let after = push(next).ok_or(UPSTREAM)?;
-    let before_head = previous["HeadCommit"]["Sha1"]
-        .as_str()
-        .filter(|sha| exact_commit(sha));
-    let compare = after["CompareURL"]
-        .as_str()
-        .and_then(|url| url.rsplit_once("/compare/"))
-        .and_then(|(_, range)| range.split_once("..."));
-    if next["act_user_id"].as_i64() != Some(opener)
-        || after["HeadCommit"]["Sha1"] != head
-        || !compare.is_some_and(|(before, tip)| {
-            before_head == Some(before) && before != head && tip == head
-        })
-    {
-        return Err(UPSTREAM);
-    }
-    Ok(())
-}
-
-fn push(action: &Value) -> Option<Value> {
-    if action["op_type"] != "commit_repo" {
-        return None;
-    }
-    serde_json::from_str(action["content"].as_str()?).ok()
-}
-
-async fn activities(repo: &ForgejoForge, api: &str) -> Result<BTreeMap<u64, Value>, StatusCode> {
-    // Forgejo's activity endpoint uses numbered pages with X-Total-Count.
-    let mut rows = BTreeMap::new();
+    // Read the newest-first feed through the last ref activity before
+    // creation. Reject shifted pages instead of counting a move twice.
+    let mut updates = Vec::new();
+    let mut opened = false;
+    let mut last_id = None;
+    let mut count = 0;
     let mut bytes = 0usize;
     let mut expected = None;
     for page in 1..=http::MAX_PAGES {
@@ -97,7 +115,7 @@ async fn activities(repo: &ForgejoForge, api: &str) -> Result<BTreeMap<u64, Valu
             "{api}/activities/feeds?page={page}&limit={PAGE_LIMIT}"
         ));
         let reply = repo
-            .fetch(&url, http::JSON, MAX_JSON, "adaptor PR creation activity")
+            .fetch(&url, http::JSON, MAX_JSON, "adaptor PR ref activity")
             .await
             .map_err(|_| UPSTREAM)?
             .ok_or(UPSTREAM)?;
@@ -110,20 +128,41 @@ async fn activities(repo: &ForgejoForge, api: &str) -> Result<BTreeMap<u64, Valu
             return Err(UPSTREAM);
         }
         let page: Vec<Value> = serde_json::from_str(&reply.body).map_err(|_| UPSTREAM)?;
-        if page.is_empty() && rows.len() < total {
+        count += page.len();
+        if page.is_empty() || count > total {
             return Err(UPSTREAM);
         }
         for row in page {
             let id = row["id"].as_u64().filter(|id| *id > 0).ok_or(UPSTREAM)?;
-            if rows.insert(id, row).is_some() {
+            if last_id.replace(id).is_some_and(|last| last <= id) {
                 return Err(UPSTREAM);
             }
+            if row["op_type"] == "create_pull_request"
+                && row["act_user_id"].as_i64() == Some(opener)
+                && row["content"].as_str().is_some_and(|text| {
+                    serde_json::from_str::<Vec<String>>(text)
+                        .ok()
+                        .is_some_and(|fields| fields.first() == Some(&number))
+                })
+            {
+                if opened {
+                    return Err(UPSTREAM);
+                }
+                opened = true;
+            } else if row["ref_name"] == reference {
+                if opened {
+                    let prior = push(&row).ok_or(UPSTREAM)?;
+                    let initial = sha_at(&prior, "/HeadCommit/Sha1")
+                        .ok_or(UPSTREAM)?
+                        .to_owned();
+                    updates.reverse();
+                    return Ok(History { initial, updates });
+                }
+                updates.push(row);
+            }
         }
-        if rows.len() == total {
-            return Ok(rows);
-        }
-        if rows.len() > total {
-            return Err(UPSTREAM);
+        if count == total {
+            break;
         }
     }
     Err(UPSTREAM)

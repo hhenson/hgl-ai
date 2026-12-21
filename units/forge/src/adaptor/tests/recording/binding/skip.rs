@@ -217,6 +217,7 @@ async fn unskip_binds_only_the_latest_proved_push_once_after_publish_failure() {
         f.head = NEXT;
         f.pulls[1]["head"]["sha"] = json!(NEXT);
         f.timeline = json!([push(82, NEXT), push(83, HEAD)]);
+        f.ref_updates.extend([HEAD, NEXT]);
     }
     let mut moved = ready_note(&ingress);
     moved.env.about.as_mut().unwrap().head = Some(NEXT.into());

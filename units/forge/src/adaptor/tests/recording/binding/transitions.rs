@@ -43,6 +43,7 @@ async fn delayed_webhook_cannot_replay_a_ready_push_after_another_move() {
     let mut back = push(83, HEAD);
     back["user"]["id"] = json!(9);
     state.lock().unwrap().timeline = json!([push(81, HEAD), push(82, NEXT), back]);
+    state.lock().unwrap().ref_updates.push(HEAD);
     assert_eq!(
         apply(&ingress, &at(&ingress, &state, HEAD)).await,
         Handled::Done
@@ -87,6 +88,7 @@ async fn returning_head_waits_for_a_new_push_after_a_live_read() {
         ingress.reconcile().await.unwrap();
         let before = bus.stored().len();
         let again = at(&ingress, &state, NEXT);
+        state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
         assert!(matches!(apply(&ingress, &again).await, Handled::Stuck(_)));
         assert_eq!(bus.stored().len(), before);
         state.lock().unwrap().timeline = json!([
@@ -167,6 +169,7 @@ async fn unseen_older_push_cannot_follow_a_newer_published_push() {
         if repeated {
             // The signed revision for 84 also matches the unseen row 82.
             rows.extend([push(83, HEAD), push(84, NEXT)]);
+            state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
             state.lock().unwrap().timeline = json!(rows);
             assert_eq!(apply(&ingress, &next).await, Handled::Done);
         }
@@ -174,6 +177,7 @@ async fn unseen_older_push_cannot_follow_a_newer_published_push() {
         let mut later = push(id, head);
         later["user"]["id"] = json!(9);
         rows.push(later);
+        state.lock().unwrap().ref_updates.push(head);
         state.lock().unwrap().timeline = json!(rows);
         let moved = at(&ingress, &state, head);
         // Lose the order write after the event and its receipt. The
@@ -218,6 +222,7 @@ async fn live_return(earlier_visit: bool) {
         // Even a complete older B/A pair cannot stand in for the pair
         // we are about to observe at the tip.
         rows.extend([push(83, HEAD), push(84, NEXT)]);
+        state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
     }
     state.lock().unwrap().timeline = json!(rows);
     for head in [NEXT, HEAD] {
@@ -227,6 +232,7 @@ async fn live_return(earlier_visit: bool) {
     let before = bus.stored().len();
     let restarted = start(&bus, &state);
     let again = at(&restarted, &state, NEXT);
+    state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
     assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
     assert_eq!(bus.stored().len(), before);
     let id = if earlier_visit { 86 } else { 84 };
@@ -248,6 +254,7 @@ async fn a_lagging_timeline_must_account_for_intervening_live_moves_in_order() {
         ingress.reconcile().await.unwrap();
     }
     let again = at(&ingress, &state, NEXT);
+    state.lock().unwrap().ref_updates.extend([HEAD, NEXT]);
     state.lock().unwrap().timeline = json!([push(81, HEAD), push(82, NEXT)]);
     assert!(matches!(apply(&ingress, &again).await, Handled::Stuck(_)));
     state.lock().unwrap().timeline = json!([
@@ -258,4 +265,89 @@ async fn a_lagging_timeline_must_account_for_intervening_live_moves_in_order() {
     ]);
     assert_eq!(apply(&ingress, &again).await, Handled::Done);
     assert_eq!(snapshots(&bus).last().unwrap().body["push"], 84);
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_head_ready_retires_unseen_intervening_pushes() {
+    let (bus, state, ingress) = opened().await;
+    at(&ingress, &state, NEXT);
+    let delayed = sync_hook(&state);
+    let mut back = push(83, HEAD);
+    back["user"]["id"] = json!(9);
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline = json!([push(81, HEAD), push(82, NEXT), back]);
+        f.ref_updates = vec![NEXT, HEAD];
+    }
+    let fresh = at(&ingress, &state, HEAD);
+    assert_eq!(apply(&ingress, &fresh).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].body["kind"], "pull-request-opened");
+    assert_eq!(events[1].body["whole"], true);
+    let before = bus.stored().len();
+    delivery(&start(&bus, &state), delayed).await.unwrap();
+    assert_eq!(bus.stored().len(), before);
+    assert!(
+        bus.writes()
+            .iter()
+            .any(|w| w.value["historical_push"] == 82)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_timeline_matching_an_earlier_visit_cannot_bind_the_return() {
+    let (bus, state, ingress) = opened().await;
+    let rows = (81..=88)
+        .map(|id| push(id, if id % 2 == 0 { NEXT } else { HEAD }))
+        .collect::<Vec<_>>();
+    let expose = |live: usize, visible: usize| {
+        let mut f = state.lock().unwrap();
+        f.ref_updates = [NEXT, HEAD].into_iter().cycle().take(live - 81).collect();
+        f.timeline = json!(&rows[..visible - 80]);
+    };
+    assert_eq!(
+        apply(&ingress, &at(&ingress, &state, NEXT)).await,
+        Handled::Done
+    );
+    expose(83, 83);
+    assert_eq!(
+        apply(&ingress, &at(&ingress, &state, HEAD)).await,
+        Handled::Done
+    );
+    // Both reads are ahead of the timeline. In particular B at 86
+    // looks like B at 84, even with the same author and timestamp.
+    for (id, head) in [(86, NEXT), (87, HEAD)] {
+        expose(id, 84);
+        at(&ingress, &state, head);
+        ingress.reconcile().await.unwrap();
+    }
+    let restarted = start(&bus, &state);
+    let again = at(&restarted, &state, NEXT);
+    expose(88, 86);
+    let before = bus.stored().len();
+    assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    expose(88, 88);
+    assert_eq!(apply(&restarted, &again).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.last().unwrap().body["push"], 88);
+    assert_eq!(events.last().unwrap().body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_waits_for_a_consistent_branch_history_across_activity_pages() {
+    let (bus, state, ingress) = opened().await;
+    let next = at(&ingress, &state, NEXT);
+    let before = bus.stored().len();
+    // An opening without any later ref activity, and then an update
+    // with the right position but a different target.
+    for updates in [vec![], vec![BASE]] {
+        state.lock().unwrap().ref_updates = updates;
+        assert!(matches!(apply(&ingress, &next).await, Handled::Stuck(_)));
+        assert_eq!(bus.stored().len(), before);
+    }
+    state.lock().unwrap().ref_updates = vec![NEXT];
+    assert_eq!(apply(&ingress, &next).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 82);
 }

@@ -103,9 +103,13 @@ an opening for a new PR or a supplement at the same head. A head move
 requires a synchronized event with the latest verified timeline push ID.
 Ready and signed webhooks share the push receipt. A return to an older
 head needs a new push ID. If the timeline lags the live PR, Ready retries.
-When a live read moves a bound PR, the adaptor saves the verified push
-position or records the head change until the timeline shows it. Ready
-checks those changes in order before binding the next push.
+A Ready opening or supplement and a live read that moves a bound PR
+save the latest matching timeline position as a lower bound for delayed
+hooks. The adaptor records moves still missing from the timeline.
+Before binding a move, Ready checks those moves in order and matches the
+timeline against the branch updates in the repository activity feed
+since PR creation. This distinguishes repeated visits to the same SHA.
+Missing or inconsistent branch history defers the binding for retry.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 

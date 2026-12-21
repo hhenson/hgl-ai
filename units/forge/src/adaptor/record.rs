@@ -498,6 +498,24 @@ impl Record {
                         .map_err(|_| UNAVAILABLE)?
                         .map(|d| (d.value, Some(d.revision))),
                 };
+                // A same-head Ready can follow unseen moves away and
+                // back. Commit the visible lower bound with the batch
+                // so recovery never consults a later timeline.
+                if self.body["kind"] == "pull-request-opened" {
+                    let prior = last.as_ref().map(|(v, _)| v).unwrap_or(&Value::Null);
+                    if self.about.issue.is_some()
+                        || (prior.get("progress").is_some()
+                            && prior["open_head"] != pull["head"]["sha"])
+                    {
+                        self.observed_push = sync::visible_push(
+                            repo,
+                            self.about.pr.ok_or(BAD)?,
+                            pull,
+                            &order::progress(prior)?,
+                        )
+                        .await;
+                    }
+                }
                 if let Some((mut last, revision)) = last {
                     if !explicit && last["value"] == state.value {
                         // An unchanged scan proves the missing legacy head.
@@ -512,20 +530,6 @@ impl Record {
                                 .map_err(|_| UNAVAILABLE)?;
                         }
                         return Ok(false);
-                    }
-                    // A live read may be the only observation of this
-                    // visit. Pin its timeline position in the committed
-                    // batch so recovery never consults a later timeline.
-                    if self.body["kind"] == "pull-request-opened"
-                        && revision.is_some()
-                        && last.get("progress").is_some()
-                        && last["open_head"] != pull["head"]["sha"]
-                    {
-                        let prior = order::progress(&last)?;
-                        self.observed_push =
-                            sync::current_push(repo, self.about.pr.ok_or(BAD)?, pull, &prior)
-                                .await
-                                .ok();
                     }
                     self.id = format!("forge-{}", digest(&(&self.id, &state.value, &last["id"])));
                 } else {

@@ -38,6 +38,7 @@ fn pull(number: u64, branch: &str) -> Value {
 struct Forge {
     pulls: Vec<Value>,
     timeline: Value,
+    ref_updates: Vec<&'static str>,
     posts: usize,
     lose_reply: bool,
     delay_commit: bool,
@@ -64,6 +65,7 @@ impl Default for Forge {
         Self {
             pulls: vec![pull(39, "another")],
             timeline: json!([push(81, HEAD), push(82, NEXT)]),
+            ref_updates: vec![NEXT],
             posts: 0,
             lose_reply: false,
             delay_commit: false,
@@ -90,6 +92,26 @@ impl Default for Forge {
 fn push(id: u64, head: &str) -> Value {
     json!({"type":"pull_push","id":id,"user":{"id":8},"created_at":DATE,
         "body":json!({"is_force_push":false,"commit_ids":[head]}).to_string()})
+}
+
+fn activities(updates: &[&str]) -> Vec<Value> {
+    let action = |id: usize, before: &str, after: &str| {
+        json!({"id":id, "op_type":"commit_repo","ref_name":format!("refs/heads/{BRANCH}"),
+            "content":json!({"CompareURL":format!("{REPO}/compare/{before}...{after}"),
+                "HeadCommit":{"Sha1":after}}).to_string()})
+    };
+    let mut feed = vec![
+        action(11, BASE, HEAD),
+        json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
+            "content":json!(["40","Task #12"]).to_string()}),
+    ];
+    let mut prior = HEAD;
+    for (i, head) in updates.iter().enumerate() {
+        feed.push(action(13 + i, prior, head));
+        prior = head;
+    }
+    feed.reverse();
+    feed
 }
 
 fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
@@ -139,6 +161,17 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues?state=open&limit=50" => json!([{"number":40}]),
             "issues/40" => json!({"number":40,"pull_request":{}}),
             "issues/40/timeline?page=0" => f.timeline.clone(),
+            "activities/feeds?page=1&limit=50" | "activities/feeds?page=2&limit=50" => {
+                let feed = activities(&f.ref_updates);
+                let (newer, older) = feed.split_at(feed.len() - 1);
+                let page = if path.contains("page=1") {
+                    newer
+                } else {
+                    older
+                };
+                return Ok(Reply::new(200, json!(page).to_string())
+                    .with_header("x-total-count", feed.len().to_string()));
+            }
             "pulls/40/reviews?limit=50" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
