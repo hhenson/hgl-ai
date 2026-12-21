@@ -92,6 +92,12 @@ impl Waiting {
     }
 }
 
+#[derive(Deserialize)]
+struct Archive {
+    revision: Revision,
+    row: Row,
+}
+
 impl Row {
     fn key(task: &Task) -> String {
         format!("doc.coordinator.task.{}", task.key())
@@ -99,7 +105,9 @@ impl Row {
 
     async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
         match hub.doc_get(&Self::key(task)).await? {
-            Some(doc) => crate::evidence::decode(hub, doc.value["row"].clone()).await,
+            Some(doc) => Ok(crate::evidence::decode::<Archive>(hub, doc.value)
+                .await?
+                .row),
             None => Ok(Self {
                 task: task.clone(),
                 work: Work::default(),
@@ -117,16 +125,20 @@ impl Row {
     // A crash during the copy leaves the authoritative row in the pool.
     async fn archive(&self, hub: &dyn Hub, revision: Revision) -> Result<()> {
         let key = Self::key(&self.task);
-        let value = serde_json::json!({"revision":revision, "row":crate::evidence::encode(hub,self).await?});
-        if let Some(doc) = hub.doc_get(&key).await? {
-            let saved: Revision = serde_json::from_value(doc.value["revision"].clone())?;
+        let expected = if let Some(doc) = hub.doc_get(&key).await? {
+            let saved = crate::evidence::decode::<Archive>(hub, doc.value)
+                .await?
+                .revision;
             ensure!(saved <= revision, "pool moved during admission");
-            if saved < revision {
-                hub.doc_update(&key, value, doc.revision).await?;
+            if saved == revision {
+                return Ok(());
             }
+            Some(doc.revision)
         } else {
-            hub.doc_create(&key, value).await?;
-        }
+            None
+        };
+        let value = serde_json::json!({"revision":revision, "row":self});
+        crate::evidence::save(hub, &key, expected, value).await?;
         Ok(())
     }
 }
@@ -154,11 +166,7 @@ impl Journal {
     }
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
-        let value = crate::evidence::encode(hub, self).await?;
-        Ok(match rev {
-            None => hub.doc_create(KEY, value).await?,
-            Some(r) => hub.doc_update(KEY, value, r).await?,
-        })
+        crate::evidence::save(hub, KEY, rev, serde_json::to_value(self)?).await
     }
 
     async fn snapshot(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
@@ -301,7 +309,7 @@ impl Dispatch {
         let rules = rules(hub).await?;
         let mut rows = vec![journal.row];
         for saved in documents(hub, "doc.coordinator.task.").await? {
-            let row: Row = crate::evidence::decode(hub, saved["row"].clone()).await?;
+            let row = crate::evidence::decode::<Archive>(hub, saved).await?.row;
             if row.task != rows[0].task {
                 rows.push(row);
             }

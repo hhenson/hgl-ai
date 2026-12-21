@@ -103,8 +103,8 @@ impl Writers {
                         || s.family != turn.family
                         || s.binding != turn.binding
                         || s.start_head != turn.start_head
-                        || (turn.carried.is_some()
-                            && s.carried.is_some()
+                        || ((turn.carried.is_some() || turn.wrote.is_some())
+                            && (s.carried.is_some() || s.wrote.is_some())
                             && (s.carried != turn.carried || s.wrote != turn.wrote))
                 })
             {
@@ -146,7 +146,9 @@ impl Writers {
                 .unwrap_or(turn);
             match (&origin.carried, &origin.wrote) {
                 (Some(base), Some(wrote))
-                    if base == start && wrote.iter().all(|f| valid_family(f)) =>
+                    if base == start
+                        && !wrote.is_empty()
+                        && wrote.iter().all(|f| valid_family(f)) =>
                 {
                     if carried.replace(start).is_some() {
                         return Err("conflicting carried head");
@@ -173,15 +175,35 @@ impl Writers {
         if self.starts.keys().any(|id| !completed.contains(id)) {
             return Err("missing writer end");
         }
+        let mut prior = BTreeMap::new();
         for (id, turn) in &self.ends {
             if let Some(from) = turn
                 .from_turn
                 .as_ref()
                 .or_else(|| self.starts.get(&turn.id).and_then(|s| s.from_turn.as_ref()))
-                && (from == id || tips.get(from).copied() != turn.start_head.as_deref())
             {
-                return Err("missing prior writer turn");
+                if tips.get(from).copied() != turn.start_head.as_deref() {
+                    return Err("missing prior writer turn");
+                }
+                prior.insert(id, from);
             }
+        }
+        // A no-change turn adds no SHA edge, but its predecessor must
+        // still lead to a beginning. Visit each link at most once.
+        let mut checked = BTreeSet::new();
+        for id in prior.keys() {
+            let mut path = BTreeSet::new();
+            let mut cursor = *id;
+            while let Some(&from) = prior.get(cursor) {
+                if checked.contains(cursor) {
+                    break;
+                }
+                if !path.insert(cursor) {
+                    return Err("cyclic prior writer turns");
+                }
+                cursor = from;
+            }
+            checked.extend(path);
         }
         if !tips.values().any(|end| *end == head) {
             return Err("no writer end at current head");

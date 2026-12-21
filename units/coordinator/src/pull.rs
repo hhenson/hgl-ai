@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Hub, Message, hub::is_repo};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Observation {
     pub repo: String,
@@ -18,19 +18,12 @@ pub(crate) struct Observation {
     head: Option<String>,
     seq: u64,
     change: Change,
+    files: Option<Vec<String>>,
 }
 
-enum Comparison {
-    Absent,
-    Partial,
-    Whole(Vec<String>),
-}
-
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Change {
-    Open {
-        files: Comparison,
-        push: Option<u64>,
-    },
+    Open { compared: bool, push: Option<u64> },
     Read(bool),
     Labels(Vec<String>),
     Close,
@@ -53,6 +46,7 @@ impl Observation {
         let b = &m.body;
         let head = a.head.clone();
         let known = head.as_deref().is_some_and(commit);
+        let mut files = None;
         let change = match b["kind"].as_str() {
             Some("pull-request-opened" | "pull-request-synchronized") => {
                 ensure!(
@@ -71,20 +65,20 @@ impl Observation {
                 } else {
                     None
                 };
-                let files = match (b.get("files"), b.get("whole")) {
-                    (None, None) => Comparison::Absent,
+                let compared = match (b.get("files"), b.get("whole")) {
+                    (None, None) => false,
                     (Some(paths), Some(whole)) => {
-                        let files: Vec<String> = serde_json::from_value(paths.clone())?;
-                        ensure!(files.iter().all(|p| !p.is_empty()), "invalid file");
-                        if whole.as_bool().context("invalid comparison")? {
-                            Comparison::Whole(files)
-                        } else {
-                            Comparison::Partial
-                        }
+                        let paths: Vec<String> = serde_json::from_value(paths.clone())?;
+                        ensure!(paths.iter().all(|p| !p.is_empty()), "invalid file");
+                        files = whole
+                            .as_bool()
+                            .context("invalid comparison")?
+                            .then_some(paths);
+                        true
                     }
                     _ => bail!("incomplete comparison fields"),
                 };
-                Change::Open { files, push }
+                Change::Open { compared, push }
             }
             Some("pull-request-read") => {
                 ensure!(
@@ -113,7 +107,7 @@ impl Observation {
                         && labels.iter().all(|l| l.as_u64().is_some_and(|n| n > 0)),
                     "invalid PR labels"
                 );
-                Change::Labels(names)
+                Change::Labels(crate::tier::pr_floors(&names))
             }
             Some("pull-request-closed") if timestamp(&b["closed_at"]) => Change::Close,
             Some("pull-request-merged") => {
@@ -137,6 +131,7 @@ impl Observation {
             head,
             seq: m.place.seq,
             change,
+            files,
         })
     }
 
@@ -157,26 +152,12 @@ impl Observation {
                 return Ok(Err("conflicting PR owner"));
             }
         } else {
-            let fresh = staged.pull.apply(self);
-            if fresh
-                && matches!(
-                    self.change,
-                    Change::Open { push: None, .. } | Change::Read(_)
-                )
-                && self.head == staged.pull.head
-                && !staged.pull.closed
-            {
-                staged.issue = self.issue;
+            if staged.pull.apply(self) && !staged.pull.closed {
+                staged.issue = staged.pull.current().issue;
             }
-            let value = crate::evidence::encode(hub, &staged).await?;
-            match doc {
-                None => {
-                    hub.doc_create(&key, value).await?;
-                }
-                Some(d) if value != d.value => {
-                    hub.doc_update(&key, value, d.revision).await?;
-                }
-                _ => (),
+            let value = serde_json::to_value(&staged)?;
+            if doc.as_ref().is_none_or(|d| value != d.value) {
+                crate::evidence::save(hub, &key, doc.map(|d| d.revision), value).await?;
             }
         }
         Ok(Ok(staged.issue.map(|issue| {
@@ -200,36 +181,34 @@ struct Stage {
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Pull {
     pub number: u64,
-    pub head: Option<String>,
-    pub files: Option<Vec<String>>,
     pub closed: bool,
-    pub draft: Option<bool>,
-    labels: Option<Vec<String>>,
-    pub retired: BTreeSet<String>,
-    pub returned_at: u64,
     seen: BTreeSet<String>,
-    head_at: u64,
-    comparison_at: u64,
-    draft_at: u64,
-    labels_at: u64,
-    push: u64,
+    timeline: BTreeMap<u64, Stamp>,
+    // Keep the paths separate from the small stamps needed to reconstruct
+    // return pushes. A comparison without a retained payload cannot pass.
+    files: BTreeMap<u64, Vec<String>>,
     risk_high: bool,
 }
 
-impl Pull {
-    fn invalidate(&mut self, through: u64) {
-        self.files = None;
-        self.draft = None;
-        // An edit or label without a head may already have arrived from
-        // beyond this boundary. Preserve its own cursor through recovery.
-        if self.labels_at <= through {
-            self.labels = None;
-            self.labels_at = through;
-        }
-        self.comparison_at = self.comparison_at.max(through);
-        self.draft_at = self.draft_at.max(through);
-    }
+#[derive(Debug, Serialize, Deserialize)]
+struct Stamp {
+    head: Option<String>,
+    issue: Option<u64>,
+    change: Change,
+}
 
+#[derive(Default)]
+pub(crate) struct Current<'a> {
+    pub head: Option<&'a String>,
+    pub returned_at: u64,
+    pub draft: Option<bool>,
+    issue: Option<u64>,
+    comparison: Option<u64>,
+    labels: Option<&'a [String]>,
+    pending: BTreeMap<&'a String, u64>,
+}
+
+impl Pull {
     pub fn apply(&mut self, o: &Observation) -> bool {
         if self.closed || !self.seen.insert(o.id.clone()) {
             return false;
@@ -237,90 +216,105 @@ impl Pull {
         self.number = o.number;
         if matches!(o.change, Change::Close) {
             self.closed = true;
-            self.files = None;
+            self.files.clear();
             return true;
         }
-
-        let moving = o.head.is_some() && o.head != self.head;
-        let push = match o.change {
-            Change::Open { push, .. } => push,
-            _ => None,
-        };
-        let metadata = matches!(o.change, Change::Labels(_) | Change::Edit);
         if let Change::Labels(names) = &o.change {
             self.risk_high |= crate::tier::has_label(names, "risk-high");
         }
-        if push.is_some_and(|p| p < self.push || (moving && p == self.push))
-            || (moving && o.seq <= self.head_at)
-        {
-            return true;
+        self.timeline.insert(
+            o.seq,
+            Stamp {
+                head: o.head.clone(),
+                issue: o.issue,
+                change: o.change.clone(),
+            },
+        );
+        if let Some(paths) = &o.files {
+            self.files.insert(o.seq, paths.clone());
         }
-        if moving {
-            let head = o.head.as_ref().unwrap();
-            // A distinct later push can return to a SHA. This is a new
-            // occurrence, with none of the former Ready or read evidence.
-            if self.retired.contains(head) {
-                if push.is_none() {
-                    if metadata {
-                        self.invalidate(o.seq);
-                        self.head_at = o.seq;
-                    }
-                    return true;
-                }
-                self.retired.remove(head);
-                self.returned_at = o.seq;
-            } else {
-                self.returned_at = 0;
-            }
-            if let Some(old) = self.head.replace(head.clone()) {
-                self.retired.insert(old);
-                self.invalidate(self.head_at.max(self.returned_at.saturating_sub(1)));
-            }
-        }
-        if let Some(push) = push {
-            self.push = push;
-        }
-        if o.head.is_some() {
-            self.head_at = self.head_at.max(o.seq);
-        }
-        // Each source has its own cursor. The comparison can be unskipped
-        // after a read. A webhook carrying no paths proves nothing about it.
-        match &o.change {
-            Change::Open { files, .. } if o.seq > self.comparison_at => {
-                self.files = match files {
-                    Comparison::Absent => return true,
-                    Comparison::Partial => None,
-                    Comparison::Whole(paths) => Some(paths.clone()),
-                };
-                self.comparison_at = o.seq;
-            }
-            Change::Read(draft) if o.seq > self.draft_at => {
-                self.draft = Some(*draft);
-                self.draft_at = o.seq;
-            }
-            Change::Labels(names) if o.seq > self.labels_at => {
-                self.labels = Some(names.clone());
-                self.labels_at = o.seq;
-            }
-            // The edit fingerprint covers the base. Even at the same SHA
-            // only a subsequent comparison can establish what changed.
-            Change::Edit => {
-                if o.seq > self.comparison_at {
-                    self.files = None;
-                    self.comparison_at = o.seq;
-                }
-                if o.seq > self.draft_at {
-                    self.draft = None;
-                    self.draft_at = o.seq;
-                }
-            }
-            _ => (),
-        }
+        let current = self.current();
+        let keep: BTreeSet<_> = current
+            .pending
+            .into_values()
+            .chain(current.comparison)
+            .collect();
+        self.files.retain(|at, _| keep.contains(at));
         true
     }
 
-    pub fn labels(&self) -> Option<Vec<String>> {
-        let mut names = self.labels.clone()?;
+    // Reconcile in EVT order even when a skipped push is delivered last.
+    // A non-push on a retired SHA is pending until a distinct push proves
+    // its return. Keep its latest comparison in case that push is skipped.
+    pub fn current(&self) -> Current<'_> {
+        let mut c = Current::default();
+        let mut retired = BTreeSet::new();
+        let mut last_push = 0;
+        for (&at, stamp) in &self.timeline {
+            let moving = stamp.head.is_some() && stamp.head.as_ref() != c.head;
+            let push = match stamp.change {
+                Change::Open { push, .. } => push,
+                _ => None,
+            };
+            if let Some(push) = push {
+                if push < last_push || (moving && push == last_push) {
+                    continue;
+                }
+                last_push = push;
+            }
+            if moving {
+                let head = stamp.head.as_ref().unwrap();
+                let returning = retired.contains(head);
+                if returning && push.is_none() {
+                    match stamp.change {
+                        Change::Open { compared: true, .. } => {
+                            c.pending.insert(head, at);
+                        }
+                        Change::Labels(_) | Change::Edit => {
+                            c.comparison = None;
+                            c.draft = None;
+                            c.labels = None;
+                        }
+                        _ => (),
+                    }
+                    continue;
+                }
+                if let Some(old) = c.head {
+                    retired.insert(old);
+                    c = Current::default();
+                }
+                if returning {
+                    retired.remove(head);
+                    c.returned_at = at;
+                }
+                c.head = Some(head);
+            }
+            if matches!(
+                stamp.change,
+                Change::Open { push: None, .. } | Change::Read(_)
+            ) {
+                c.issue = c.issue.or(stamp.issue);
+            }
+            match &stamp.change {
+                Change::Open { compared: true, .. } => c.comparison = Some(at),
+                Change::Read(draft) => c.draft = Some(*draft),
+                Change::Labels(names) => c.labels = Some(names),
+                Change::Edit => {
+                    c.comparison = None;
+                    c.draft = None;
+                }
+                _ => (),
+            }
+        }
+        c
+    }
+
+    pub fn paths(&self, current: &Current<'_>) -> Option<&[String]> {
+        self.files.get(&current.comparison?).map(Vec::as_slice)
+    }
+
+    pub fn labels(&self, current: &Current<'_>) -> Option<Vec<String>> {
+        let mut names = current.labels?.to_vec();
         if self.risk_high && !crate::tier::has_label(&names, "risk-high") {
             names.push("risk-high".into());
         }

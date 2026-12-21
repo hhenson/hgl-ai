@@ -387,3 +387,209 @@ async fn large_comparison_and_writer_history_fit_each_document() {
         assert!(size <= MAX_DOC_BYTES, "{name}: {size}");
     }
 }
+
+fn sync(seq: u64, head: &str, push: u64) -> Message {
+    let mut m = pr(seq, "synchronized-with-files", head, None);
+    m.body["push"] = json!(push);
+    m.body["whole"] = json!(true);
+    m
+}
+
+// Review 12112 and comment 103482. Place, not delivery order, determines
+// which occurrence of A a Ready and its independent proofs belong to.
+#[tokio::test]
+async fn recovery_of_intervening_push_invalidates_the_first_ready() {
+    let (_p, ctx) = joined().await;
+    play(&ctx, &sync(8, HEAD, 78)).await;
+    play(&ctx, &sync(7, NEXT, 77)).await;
+    let step = one(&ctx).await;
+    assert_eq!(step.head, HEAD);
+    assert!(step.choice.unwrap_err().contains("Ready"));
+    play(&ctx, &ready(9, HEAD, None)).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
+}
+
+#[tokio::test]
+async fn recovery_of_returning_push_joins_pending_proofs_by_place() {
+    let mut events = [
+        sync(7, NEXT, 77),
+        pr(8, "synchronized", HEAD, None),
+        ready(9, HEAD, None),
+        pr(10, "read", HEAD, None),
+        pr(11, "unlabelled", HEAD, None),
+        pr(12, "opened-with-files", HEAD, Some(12)),
+    ];
+    events[1].body["push"] = json!(78);
+    for order in [
+        [7, 8, 9, 10, 11, 12],
+        [7, 9, 10, 11, 12, 8],
+        [7, 10, 8, 9, 11, 12],
+        [7, 9, 8, 10, 11, 12],
+        [8, 12, 10, 11, 9, 7],
+    ] {
+        let (_p, ctx) = joined().await;
+        for seq in order {
+            play(&ctx, &events[seq - 7]).await;
+        }
+        let c = one(&ctx).await.choice.unwrap();
+        assert_eq!((c.head.as_str(), c.ready_at), (HEAD, 9));
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_the_latest_draft_read_in_both_directions() {
+    for draft in [true, false] {
+        for order in [
+            [7, 10, 8, 9, 11, 12],
+            [7, 8, 9, 10, 11, 12],
+            [10, 9, 7, 11, 12, 8],
+        ] {
+            let (p, ctx) = joined().await;
+            let mut events = [
+                sync(7, NEXT, 77),
+                sync(8, HEAD, 78),
+                pr(9, "read", HEAD, None),
+                pr(10, "read", HEAD, None),
+                pr(11, "unlabelled", HEAD, None),
+                ready(12, HEAD, None),
+            ];
+            events[2].body["draft"] = json!(!draft);
+            events[3].body["draft"] = json!(draft);
+            for seq in order {
+                play(&ctx, &events[seq - 7]).await;
+            }
+            let before = one(&ctx).await;
+            if draft {
+                assert_eq!(before.choice.as_ref().unwrap_err(), "draft PR");
+            } else {
+                assert_eq!(before.choice.as_ref().unwrap().ready_at, 12);
+            }
+            labels(&p, &ctx, 13, "other", 13, "ordinary").await;
+            for m in [&events[3], &replay(&events[2], 14)] {
+                play(&ctx, m).await;
+                assert_eq!(one(&ctx).await, before);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_checks_both_carried_stamps_and_requires_a_writer() {
+    for (start_names, end_names, complete, valid) in [
+        (json!(["previous"]), json!(["two"]), false, false),
+        (json!([]), json!([]), true, false),
+        (json!(["previous"]), json!(["two"]), true, false),
+        (json!(["previous"]), json!(["previous"]), true, true),
+    ] {
+        let (p, _, ctx, _) = setup().await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["models"]["model-a"] = json!({"family":"one"});
+        })
+        .await;
+        labels(&p, &ctx, 1, "demo", 12, "ordinary").await;
+        let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 2);
+        start.body["model"] = json!("model-a");
+        start.body["family"] = json!("one");
+        start.body["carried"] = start.body["start_head"].clone();
+        start.body["wrote"] = start_names;
+        let mut end = writer(3);
+        if complete {
+            end.body["carried"] = end.body["start_head"].clone();
+        }
+        end.body["wrote"] = end_names;
+        for m in [
+            start,
+            end,
+            ready(4, HEAD, None),
+            pr(5, "unlabelled", HEAD, None),
+            pr(6, "opened-with-files", HEAD, Some(12)),
+            pr(7, "read", HEAD, None),
+        ] {
+            play(&ctx, &m).await;
+        }
+        let choice = one(&ctx).await.choice;
+        if valid {
+            assert!(choice.unwrap().writers.contains("previous"));
+        } else {
+            assert!(choice.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_rejects_cycles_between_no_change_turns() {
+    let (_p, ctx) = joined().await;
+    for (seq, prior) in [(7, "event-8"), (8, "event-7")] {
+        let mut end = writer(seq);
+        end.body["id"] = json!(format!("20261220T090000Z-no-change-{seq}"));
+        end.body["start_head"] = json!(HEAD);
+        end.body["from_turn"] = json!(prior);
+        play(&ctx, &end).await;
+    }
+    assert!(one(&ctx).await.choice.unwrap_err().contains("cyclic"));
+}
+
+#[tokio::test]
+async fn recovery_bounds_storage_as_writers_follow_a_large_comparison() {
+    let (p, ctx) = joined().await;
+    let mut open = pr(7, "opened-with-files", HEAD, Some(12));
+    open.body["files"] = json!([""]);
+    open.body["files"] = json!(["x".repeat(1_047_279 - open.encode().len())]);
+    assert_eq!(open.encode().len(), 1_047_279);
+    play(&ctx, &open).await;
+    let parts = || ctx.hub.doc_keys("doc.coordinator.evidence.");
+    let original = parts().await.unwrap();
+    assert!(!original.is_empty());
+    for seq in 8..=208 {
+        let mut end = writer(seq);
+        end.body["id"] = json!(format!("20261220T090000Z-no-change-{seq}"));
+        end.body["start_head"] = json!(HEAD);
+        play(&ctx, &end).await;
+    }
+    let mut bytes = 0;
+    for name in ctx.hub.doc_keys("doc.coordinator.").await.unwrap() {
+        let doc = ctx.hub.doc_get(&name).await.unwrap().unwrap();
+        bytes += serde_json::to_vec(&doc.value).unwrap().len();
+    }
+    assert_eq!(parts().await.unwrap(), original);
+    assert!(bytes < MAX_DOC_BYTES + 128 * 1024, "{bytes} bytes");
+    labels(&p, &ctx, 209, "other", 13, "ordinary").await;
+    assert!(one(&ctx).await.choice.is_ok());
+}
+
+#[tokio::test]
+async fn recovery_collects_abandoned_parts_without_deleting_a_newer_revision() {
+    let (p, ctx) = joined().await;
+    let large = |seq, prefix: &str| {
+        let mut m = pr(seq, "opened-with-files", HEAD, Some(12));
+        m.body["files"] = json!([prefix.to_owned() + &"x".repeat(600_000)]);
+        m
+    };
+    let parts = || ctx.hub.doc_keys("doc.coordinator.evidence.");
+    play(&ctx, &large(7, "ordinary/")).await;
+    let first = parts().await.unwrap();
+    p.hub.cut("doc.coordinator.pool", 0);
+    let lost = large(8, "sensitive/");
+    assert!(matches!(
+        service().handle(&ctx, &lost).await,
+        Handled::Stuck(_)
+    ));
+    assert!(parts().await.unwrap().len() > first.len());
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
+
+    // The old collector resumes after the next writer has committed.
+    let gate = p.hub.gate("wrote:doc.coordinator.pool");
+    let small = pr(9, "opened-with-files", HEAD, Some(12));
+    tokio::join!(play(&ctx, &small), async {
+        gate.reached().await;
+        play(&ctx, &large(10, "sensitive/")).await;
+        gate.open();
+    });
+    let live = parts().await.unwrap();
+    assert_eq!(live.len(), first.len());
+    assert!(live.iter().all(|key| !first.contains(key)));
+    play(&ctx, &lost).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+    play(&ctx, &pr(11, "opened-with-files", HEAD, Some(12))).await;
+    assert!(parts().await.unwrap().is_empty());
+}

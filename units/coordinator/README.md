@@ -30,8 +30,10 @@ The revision of `doc.coordinator.pool` serializes admission. It holds live
 reservations and the latest task row. Before changing tasks the coordinator
 copies that row to its own document, preserving replay and closure history.
 Oversized pool, task and PR records use ordered references to immutable
-`doc.coordinator.evidence.*` parts. The parts are stored before the
-revision change, so interrupted writes can reuse them on retry.
+`doc.coordinator.evidence.*` parts. Large comparisons stay separate from
+writer history. Each document stages its own parts before the revision
+change. The successful writer reclaims obsolete parts and leftovers
+from failed attempts. A later write resumes interrupted cleanup.
 Retries keep the step and use fresh request IDs. After an uncertain attempt,
 a refused retry holds room until the bridge document shows the binding or
 confirms its number was made void. If a turn is running, the coordinator
@@ -61,7 +63,9 @@ Ready order from `candidates.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
 a forge open or read proves the owning issue at the current head. That
 snapshot then stays fixed. The task row in the pool takes over, including
 later unbound pushes and closes. A Ready can come first and need not
-name a PR. The coordinator publishes its candidate or wait as
+name a PR. A skipped push can reveal a return to an earlier head.
+Replay the PR facts in EVT order and count only Ready and read evidence
+from the current occurrence. The coordinator publishes its candidate or wait as
 `not-acted`. `review_inputs` checks the saved facts against current rules
 and orders candidates by repository priority and Ready place in EVT.
 

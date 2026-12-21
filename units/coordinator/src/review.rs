@@ -90,12 +90,9 @@ impl History {
             return Err("conflicting PR for task");
         }
         let changed = pull.apply(o);
-        self.ready.retain(|head, claims| {
-            if pull.head.as_ref() == Some(head) {
-                claims.retain(|r| r.at >= pull.returned_at);
-            }
-            !claims.is_empty() && !pull.closed && !pull.retired.contains(head)
-        });
+        if pull.closed {
+            self.ready.clear();
+        }
         Ok(first || changed)
     }
 
@@ -106,10 +103,7 @@ impl History {
             return Ok(false);
         }
         if let Some(pull) = &self.pull {
-            if pull.closed
-                || pull.retired.contains(head)
-                || (pull.head.as_ref() == Some(head) && m.place.seq < pull.returned_at)
-            {
+            if pull.closed {
                 return Ok(true);
             }
             if about.pr.is_some_and(|n| n != pull.number) {
@@ -151,13 +145,17 @@ impl History {
         if pull.closed {
             return Err("PR closed");
         }
-        let head = pull.head.as_ref().ok_or("unknown PR head")?;
-        let claims = self
+        let current = pull.current();
+        let head = current.head.ok_or("unknown PR head")?;
+        let mut claims = self
             .ready
             .get(head)
-            .ok_or("waiting for Ready at current head")?;
+            .into_iter()
+            .flatten()
+            .filter(|r| r.at >= current.returned_at)
+            .peekable();
+        claims.peek().ok_or("waiting for Ready at current head")?;
         let mut matching = claims
-            .iter()
             .filter(|r| r.pr.is_none_or(|n| n == pull.number))
             .peekable();
         matching.peek().ok_or("Ready names another PR")?;
@@ -170,15 +168,14 @@ impl History {
             .max_by_key(|r| r.at)
             .ok_or("waiting for control author")?;
         let files = pull
-            .files
-            .as_ref()
+            .paths(&current)
             .ok_or("missing complete head comparison")?;
-        if pull.draft.ok_or("unknown draft at current head")? {
+        if current.draft.ok_or("unknown draft at current head")? {
             return Err("draft PR");
         }
         let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
         let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
-        let pr_labels = pull.labels().ok_or("missing PR labels")?;
+        let pr_labels = pull.labels(&current).ok_or("missing PR labels")?;
         let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
         let writers = self.writers.chain(task, head, rules)?;
         Ok(Candidate {
@@ -201,7 +198,7 @@ impl History {
         let Some(head) = self
             .pull
             .as_ref()
-            .and_then(|p| p.head.as_ref())
+            .and_then(|p| p.current().head)
             .or_else(|| {
                 self.ready
                     .iter()

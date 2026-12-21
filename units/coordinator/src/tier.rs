@@ -117,6 +117,17 @@ pub(crate) fn has_label(labels: &[String], name: &str) -> bool {
     labels.iter().any(|label| label.eq_ignore_ascii_case(name))
 }
 
+// PR history needs only the floors, even for a large label snapshot.
+pub(crate) fn pr_floors(labels: &[String]) -> Vec<String> {
+    TIER_LABELS
+        .into_iter()
+        .map(|(_, name)| name)
+        .chain(["risk-high"])
+        .filter(|name| has_label(labels, name))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn highest_tier(labels: &[String]) -> Option<u8> {
     TIER_LABELS
         .into_iter()
@@ -194,6 +205,13 @@ mod tests {
     #[test]
     fn tier_three_prefixes_require_an_array_of_nonempty_strings() {
         use serde_json::json;
+        let file = r#"
+            [github.gate.demo]
+            tier3_paths = [""]
+            [landing]
+            overriders = []
+        "#;
+        assert!(toml::from_str::<LandingSettings>(file).is_err());
         for paths in [json!(null), json!("path"), json!([1]), json!(["ok/", ""])] {
             let file = json!({
                 "github":{"gate":{"demo":{"tier3_paths":paths}}},
