@@ -2,7 +2,7 @@
 //! complete. Path reductions await shared settings and count evidence.
 use crate::{
     evidence::{Target, carry},
-    git::parse_ls_remote_head,
+    git::{full_head, parse_ls_remote_head},
     landing::{MAIN, MARK, Remotes, landing_ref, pull_ref},
     schema,
 };
@@ -61,10 +61,6 @@ fn highest_tier(labels: &[String]) -> Option<u8> {
     TIER_LABELS
         .into_iter()
         .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
-}
-
-fn full_head(s: &str) -> bool {
-    hub::is_head(s) && s.bytes().any(|b| b != b'0')
 }
 
 impl Gate {

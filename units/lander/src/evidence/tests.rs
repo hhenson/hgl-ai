@@ -314,7 +314,10 @@ fn a_pin_worker_wrote_without_a_model() {
     pin.body["family"] = json!(null);
     pin.body["seat"]["role"] = json!("pin");
     pin.body["role"] = json!("pin-updater");
-    let facts = check(&[pin, review(41, false, MAIN)], true);
+    for key in ["model", "account", "runtime"] {
+        pin.body.as_object_mut().unwrap().remove(key);
+    }
+    let facts = check(&[pin.clone(), review(41, false, MAIN)], true);
     assert_eq!(facts.change.authors, Fact::Known(vec![]));
     for text in [DEC14, DEC19] {
         let j = judge(Ok(&policy(1, text)), &facts.change, &facts.receipts);
@@ -323,6 +326,32 @@ fn a_pin_worker_wrote_without_a_model() {
             "{j}"
         );
     }
+    for contradict in [
+        |m: &mut Message| m.body["model"] = json!("gemini-4-neon"),
+        |m: &mut Message| m.body["account"] = json!("gemini-a"),
+        |m: &mut Message| m.body["family"] = json!("gemini"),
+        |m: &mut Message| {
+            m.env.model = Some("gemini-4-neon".into());
+            m.env.account = Some("gemini-a".into());
+        },
+    ] {
+        let mut bad = pin.clone();
+        contradict(&mut bad);
+        assert_eq!(
+            Writers::chain(&target(), &[bad], |s| s == BASE).unwrap_err(),
+            HEAD
+        );
+    }
+    let mut done = evt!("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 2);
+    pin.body["forge_has"] = json!(false);
+    for key in ["id", "seat", "family", "end_head"] {
+        done.body[key] = pin.body[key].clone();
+    }
+    done.body["from_turn"] = json!(pin.env.id);
+    let chain = |done| Writers::chain(&target(), &[pin.clone(), done], |s| s == BASE);
+    assert!(chain(done.clone()).unwrap().families.is_empty());
+    done.body["account"] = json!("gemini-a");
+    assert_eq!(chain(done).unwrap_err(), HEAD);
     assert!(Writers::chain(&target(), &[], |s| s == BASE).is_err());
 }
 

@@ -95,6 +95,49 @@ fn predecessor_names_an_end_at_the_start_head_and_cannot_cycle() {
 }
 
 #[test]
+fn zero_cannot_join_two_writers_even_with_a_named_predecessor() {
+    let (_, mut end, mut next) = turns();
+    next.body["from_turn"] = json!(end.env.id);
+    for mid in [MAIN, &"0".repeat(40)] {
+        end.body["end_head"] = json!(mid);
+        next.body["start_head"] = json!(mid);
+        assert_eq!(chain(&[next.clone(), end.clone()]).is_ok(), mid == MAIN);
+    }
+}
+
+#[test]
+fn zero_cannot_replace_the_head_committed_by_an_owed_round_end() {
+    let mut failed = evt!(
+        "bridge/evt.bridge.turn.v2.examples/ok/failed-round-end-owed",
+        1
+    );
+    failed.body["start_head"] = json!(BASE);
+    failed.body.as_object_mut().unwrap().remove("end_head");
+    let mut done = evt!("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 2);
+    let mut next = writer();
+    next.place.seq = 3;
+    next.body["from_turn"] = json!(failed.env.id);
+    next.body["start_head"] = done.body["end_head"].clone();
+    assert!(chain(&[next.clone(), done.clone(), failed.clone()]).is_ok());
+    done.body["end_head"] = json!("0".repeat(40));
+    next.body["start_head"] = done.body["end_head"].clone();
+    assert!(chain(&[next, done, failed]).is_err());
+}
+
+#[test]
+fn zero_cannot_be_a_carried_root() {
+    let (mut start, mut end, _) = turns();
+    start.body["wrote"] = json!(["gemini"]);
+    end.body["end_head"] = json!(HEAD);
+    for root in [MAIN, &"0".repeat(40)] {
+        start.body["carried"] = json!(root);
+        start.body["start_head"] = json!(root);
+        end.body["start_head"] = json!(root);
+        assert_eq!(chain(&[end.clone(), start.clone()]).is_ok(), root == MAIN);
+    }
+}
+
+#[test]
 fn a_second_id_cannot_upgrade_the_answer_to_a_checkout() {
     let mut astra = sol_or_astra(53, true, "test-final");
     astra.body.as_object_mut().unwrap().remove("receipt_effort");

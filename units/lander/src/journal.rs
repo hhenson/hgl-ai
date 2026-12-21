@@ -77,7 +77,7 @@ impl Record {
                 && s.merge != s.head
                 && [&s.merge, &s.main, &s.head, &s.tree, &self.mark]
                     .iter()
-                    .all(|id| hub::is_head(id) && id.bytes().any(|b| b != b'0'))
+                    .all(|id| crate::git::full_head(id))
                 && self.valid_success(),
             "invalid landing record"
         );

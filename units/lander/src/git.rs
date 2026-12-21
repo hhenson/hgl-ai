@@ -11,6 +11,12 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::io::AsyncWriteExt;
 
 use anyhow::Result;
+
+/// The all-zero ref sentinel never names an object, even at full width.
+pub(crate) fn full_head(s: &str) -> bool {
+    hgl_ai_kit::hub::is_head(s) && s.bytes().any(|b| b != b'0')
+}
+
 fn invalid(why: impl Into<String>) -> anyhow::Error {
     anyhow::Error::msg(why.into())
 }

@@ -1,9 +1,7 @@
 //! Walk actual writer links, including a failed turn's separately committed round end.
 use super::{Target, bridge, family};
-use hgl_ai_kit::{
-    Message,
-    hub::{self, Seat},
-};
+use crate::git::full_head;
+use hgl_ai_kit::{Message, hub::Seat};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,8 +26,22 @@ fn candidate(m: &Message, t: &Target<'_>) -> bool {
 
 fn valid_turn(m: &Message, t: &Target<'_>) -> bool {
     let b = &m.body;
+    // A pin runs on the host alone. Check every phase, including the
+    // separate round end, which names the seat without repeating the role.
+    if b["seat"]["role"] == "pin"
+        && (!b.get("family").is_some_and(|v| v.is_null())
+            || b.get("model").is_some()
+            || b.get("account").is_some()
+            || m.env.model.is_some()
+            || m.env.account.is_some())
+    {
+        return false;
+    }
     b["task"]["repo"] == t.repo
         && b["task"]["issue"] == t.issue
+        && ["start_head", "end_head", "carried"]
+            .iter()
+            .all(|k| b.get(k).is_none_or(|v| v.as_str().is_some_and(full_head)))
         && m.env.about.as_ref().is_none_or(|a| {
             a.repo.as_deref().is_none_or(|repo| repo == t.repo)
                 && a.issue.is_none_or(|issue| issue == t.issue)
@@ -144,10 +156,7 @@ impl<'a> Turns<'a> {
             } else {
                 "end_head"
             };
-            let at = b[field]
-                .as_str()
-                .filter(|s| hub::is_head(s))
-                .unwrap_or(t.head);
+            let at = b[field].as_str().filter(|s| full_head(s)).unwrap_or(t.head);
             if !valid_turn(m, t) {
                 return Err(at.into());
             }
@@ -232,7 +241,7 @@ impl Writers {
         let mut carried = None;
         for m in ends {
             let b = &m.body;
-            let reported = b["end_head"].as_str().filter(|s| hub::is_head(s));
+            let reported = b["end_head"].as_str();
             let end = match b["forge_has"].as_bool() {
                 Some(true) => reported,
                 Some(false) => {
@@ -252,11 +261,8 @@ impl Writers {
                 }
                 None => None,
             };
-            let end = end.filter(|s| hub::is_head(s)).ok_or(t.head)?;
-            let start = b["start_head"]
-                .as_str()
-                .filter(|s| hub::is_head(s))
-                .ok_or(end)?;
+            let end = end.ok_or(t.head)?;
+            let start = b["start_head"].as_str().ok_or(end)?;
             let id = b["id"].as_str().ok_or(end)?;
             let began = starts.get(id).map(|s| &s.body);
             if !completed.insert(id) || began.is_some_and(|s| !consistent(s, b)) {
@@ -294,11 +300,7 @@ impl Writers {
             // when it leaves no new commit to traverse (#2658).
             let seat = writer(m, t).ok_or(end)?;
             writers.seats.insert(seat.key().map_err(|_| end)?);
-            if b["role"] == "pin-updater" {
-                if !b.get("family").is_some_and(|v| v.is_null()) {
-                    return Err(end.into());
-                }
-            } else {
+            if b["role"] != "pin-updater" {
                 writers.families.insert(
                     b["family"]
                         .as_str()
@@ -313,18 +315,10 @@ impl Writers {
             }
         }
         if let Some(done) = owed.values().next() {
-            return Err(done.body["end_head"]
-                .as_str()
-                .filter(|s| hub::is_head(s))
-                .unwrap_or(t.head)
-                .into());
+            return Err(done.body["end_head"].as_str().unwrap_or(t.head).into());
         }
         if let Some((_, m)) = starts.iter().find(|(id, _)| !completed.contains(*id)) {
-            return Err(m.body["start_head"]
-                .as_str()
-                .filter(|s| hub::is_head(s))
-                .unwrap_or(t.head)
-                .into());
+            return Err(m.body["start_head"].as_str().unwrap_or(t.head).into());
         }
         predecessors(&tips, &prior)?;
         if !tips.values().any(|&h| h == t.head) {
