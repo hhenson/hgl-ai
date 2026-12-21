@@ -306,6 +306,90 @@ async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
 }
 
 #[tokio::test]
+async fn abandoned_intents_allow_late_commit_without_consumer_capacity() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let cut = cut::Cut::new(h.clone());
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    w.finish_discovery().await;
+    let mut req = custom(&p, &built);
+    let until = message(&req).env.until.unwrap();
+    p.clock.set(until - Duration::seconds(20));
+    // More abandoned intents than the scan's concurrency. Each index
+    // lands, but expiry cancels the wait before a binding is sent.
+    for i in 0..18 {
+        let name = format!("doc.tester.request.abandoned-{i}");
+        let index = format!("{name}.intent.0.test-a");
+        let held = cut.hold_create_reply(&index);
+        let mut recorded = h.doc_watch(&index).await.unwrap();
+        let mut abandoned = req.clone();
+        abandoned["env"]["id"] = format!("abandoned-{i}").into();
+        let end = h.clock().now() + Duration::seconds(1);
+        abandoned["env"]["until"] = hgl_ai_kit::clock::utc_stamp(end).into();
+        let before = p.hub.replies().len();
+        let place = p.give_raw(RUN, &abandoned).unwrap();
+        recorded.next().await.unwrap().unwrap();
+        p.clock.set(end);
+        let reply = answer(&p, &mut service, &abandoned, before, place).await;
+        assert_eq!(reply, Reply::refused("late: request expired"));
+        assert!(held.is_closed());
+        assert!(h.doc_get(&name).await.unwrap().is_none());
+    }
+    req["env"]["id"] = "z-delayed".into();
+    let name = "doc.tester.request.z-delayed";
+    let pending = cut.delay_create(name);
+    p.give_raw(RUN, &req).unwrap();
+    let saved = pending.await.unwrap();
+    cut.empty_read.notified().await;
+    assert!(service.stop_unless(std::future::ready(())).await.is_none());
+    w.shutdown().await;
+
+    p.clock.set(until);
+    cut.deny_binding_watches
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let w = worker(dir.path());
+    w.start(cut.clone()).await.unwrap();
+    w.finish_discovery().await;
+    assert!(
+        crate::service::records(h.as_ref())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // A lost recheck must not take the delayed key out of recovery.
+    let stalled = p.hub.gate("get:doc.tester.request.abandoned-0");
+    cut.fail_next_read(name);
+    p.clock.advance(Duration::seconds(1));
+    tokio::select! {
+        biased;
+        _ = cut.watch_denied.notified() => panic!("intent required a pull consumer"),
+        _ = cut.read_failed.notified() => {}
+    }
+    // Leave one unrelated read held through publication and shutdown.
+    stalled.reached().await;
+    let key = format!("doc.tester.run.{}", saved["id"].as_str().unwrap());
+    let writes = h.doc_watch(&key).await.unwrap();
+    h.doc_create(name, saved).await.unwrap();
+    p.clock.advance(Duration::seconds(2));
+    let published = writes
+        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.value["status"], "pass");
+    w.drained().await;
+    w.shutdown().await;
+    assert_eq!(crate::service::records(h.as_ref()).await.unwrap().len(), 1);
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert_eq!(events(&p, "note.test").len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn restart_after_expiry_finishes_bound_run_without_redelivery() {
     restart_bound(RUN, false).await;
 }
@@ -386,6 +470,7 @@ async fn restart_bound(contract: &str, delayed: bool) {
             assert!(h.doc_get(&key).await.unwrap().is_none());
             let writes = h.doc_watch(&key).await.unwrap();
             h.doc_create(&binding, saved.clone()).await.unwrap();
+            p.clock.advance(Duration::seconds(1));
             let published = writes
                 .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
                 .next()
@@ -412,7 +497,7 @@ async fn restart_bound(contract: &str, delayed: bool) {
 }
 
 #[tokio::test]
-async fn restart_watches_a_renewal_of_an_expired_binding() {
+async fn restart_recovers_a_renewal_of_an_expired_binding() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -448,6 +533,7 @@ async fn restart_watches_a_renewal_of_an_expired_binding() {
     h.doc_update(&name, json!({"id":run["id"],"submission":run}), rev)
         .await
         .unwrap();
+    p.clock.advance(Duration::seconds(1));
     let published = writes
         .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
         .next()

@@ -55,13 +55,16 @@ a renewed request can replace the marker by revision.
 
 Before a binding write the tester indexes the key, host and expected
 revision in a private document. The index alone cannot start work.
-At startup the worker checks bindings concurrently, queues missing runs
-and watches unresolved writes that could still commit after discovery.
-It rechecks the current row after opening a watch to catch writes during
-setup. Shutdown cancels pending watches. Unreachable bindings retry on
-the hub clock. Invalid bindings are reported once per scan. While a run
-create awaits acknowledgement, the kit can answer renewals and reject
-collisions from the visible row. The writer still owns dispatch.
+Startup discovery and retries share a limit of 16 concurrent binding
+reads. An intent can outlive its writer even if no binding was sent.
+The worker rechecks unresolved keys on the hub clock, backing off from
+one second to one minute until a write arrives or the worker stops.
+These reads need no JetStream pull consumers. Invalid bindings are
+reported once per scan.
+
+While a run create awaits acknowledgement, the kit can answer renewals
+and reject collisions from the visible row. It rechecks the run after
+opening its watch to catch writes during setup. The writer owns dispatch.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 const RUN: &str = "doc.tester.request.";
 const AGAIN: &str = "doc.tester.again.";
+pub(super) const MAX_READS: usize = 16;
 
 // The binding key and its precondition must be discoverable even if the
 // writer dies before an in-flight create (or renewal update) lands.
@@ -153,11 +154,18 @@ impl Worker {
             .take_until(async {
                 let _ = stop.wait_for(|s| *s).await;
             })
-            .for_each_concurrent(16, |(name, intent)| async move {
-                if let Err(e) = self.restore_binding(h, &name, known, intent).await {
-                    tracing::warn!(%name, %e, "request binding needs recovery");
-                    self.retry(h.clone(), name, Recovery::Binding(known.clone(), intent));
-                }
+            .for_each_concurrent(MAX_READS, |(name, intent)| async move {
+                let snapshot = match self.restore_binding(h.as_ref(), &name, known, intent).await {
+                    Ok(Some(())) => return,
+                    // A later submission can use the normal queue collision
+                    // checks. Don't pin all startup rows for an abandoned key.
+                    Ok(None) => Arc::default(),
+                    Err(e) => {
+                        tracing::warn!(%name, %e, "request binding needs recovery");
+                        known.clone()
+                    }
+                };
+                self.retry(h.clone(), name, Recovery::Binding(snapshot, intent));
             })
             .await;
         Ok(())
@@ -165,58 +173,38 @@ impl Worker {
 
     pub(super) async fn restore_binding(
         &self,
-        h: &Bus,
+        h: &dyn Hub,
         name: &str,
         known: &BTreeSet<String>,
         intent: Option<Revision>,
-    ) -> Result<()> {
-        // Shutdown can cancel a read, but must let a queue write finish.
+    ) -> Result<Option<()>> {
+        // An index may be all that was sent. Recheck on the recovery
+        // clock without dedicating a pull consumer to an absent write.
+        // Share the read limit across both scans and all later attempts.
         let mut stop = self.stop.subscribe();
+        let read = async {
+            let _permit = self.binding_reads.acquire().await?;
+            Ok(h.doc_get(name).await?)
+        };
         let doc = tokio::select! {
             biased;
-            _ = stop.wait_for(|s| *s) => return Ok(()),
-            result = h.doc_get(name) => match result {
+            _ = stop.wait_for(|s| *s) => return Ok(Some(())),
+            result = read => match result {
                 Ok(doc) => doc,
-                Err(e) => return binding_error(name, e.into()),
+                Err(e) => return binding_error(name, e).map(Some),
             },
         };
         let current = doc.as_ref().map_or(Revision(0), |d| d.revision);
         if intent == Some(current) {
-            self.watch_binding(h.clone(), name.into(), current);
-        } else if let Some(doc) = doc
-            && let Err(e) = self.queue_saved(h.as_ref(), doc, known).await
-        {
-            return binding_error(name, e);
+            return Ok(None);
         }
-        Ok(())
-    }
-
-    // Wait only for unresolved writes, outside the bounded startup scan.
-    // The binding is immutable once a submission wins.
-    fn watch_binding(&self, h: Bus, name: String, current: Revision) {
-        let worker = self.clone();
-        let mut stop = self.stop.subscribe();
-        self.watches.lock().unwrap().spawn(async move {
-            let read = retry_unreachable(h.as_ref(), &name, || {
-                after_revision(h.as_ref(), &name, current)
-            });
-            let row = tokio::select! {
-                biased;
-                _ = stop.wait_for(|s| *s) => return,
-                result = read => result,
-            };
-            let known = BTreeSet::new();
-            let result = match row {
-                Ok(doc) => worker.queue_saved(h.as_ref(), doc, &known).await,
-                Err(e) => Err(e),
-            };
-            if let Err(e) = result
-                && let Err(e) = binding_error(&name, e)
-            {
-                tracing::warn!(%name, %e, "late request binding needs recovery");
-                worker.retry(h, name, Recovery::Binding(Arc::new(known), None));
-            }
-        });
+        // Once a binding lands, let its queue write finish even on stop.
+        if let Some(doc) = doc
+            && let Err(e) = self.queue_saved(h, doc, known).await
+        {
+            return binding_error(name, e).map(Some);
+        }
+        Ok(Some(()))
     }
 
     async fn queue_saved(&self, h: &dyn Hub, mut doc: Doc, known: &BTreeSet<String>) -> Result<()> {

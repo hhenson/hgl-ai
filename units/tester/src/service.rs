@@ -236,7 +236,8 @@ enum Recovery {
 
 // Set the first deadline before spawning background work. A stop can
 // interrupt a wait, but must not cancel a write already in progress.
-async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
+// An unchanged revision (None) needs another attempt without a warning.
+async fn retry_on_clock<T, F: Future<Output = Result<Option<T>>>>(
     clock: Arc<dyn hgl_ai_kit::Clock>,
     start: hgl_ai_kit::Time,
     id: &str,
@@ -253,7 +254,8 @@ async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
             _ = clock.until(next) => {}
         }
         match attempt().await {
-            Ok(value) => return value,
+            Ok(Some(value)) => return value,
+            Ok(None) => {}
             Err(e) => tracing::warn!(%id,%e,"still recovering run"),
         }
         delay = (delay * 2).min(chrono::Duration::minutes(1));
@@ -293,7 +295,7 @@ async fn retry_failed<T, F: Future<Output = Result<T>>>(
     retry_on_clock(h.clock(), start, id, std::future::pending(), || async {
         match operation().await {
             Err(e) if unreachable(&e) => Err(e),
-            result => Ok(result),
+            result => Ok(Some(result)),
         }
     })
     .await
@@ -346,7 +348,8 @@ pub struct Worker {
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-    watches: Arc<Mutex<tokio::task::JoinSet<()>>>,
+    binding_reads: Arc<tokio::sync::Semaphore>,
+    binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
     stop: tokio::sync::watch::Sender<bool>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
@@ -366,7 +369,8 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             discovery: Default::default(),
-            watches: Default::default(),
+            binding_reads: Arc::new(tokio::sync::Semaphore::new(request::MAX_READS)),
+            binding_retries: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
         }
@@ -428,7 +432,8 @@ impl Worker {
         let mut stop = self.stop.subscribe();
         let clock = h.clock();
         let start = clock.now();
-        tokio::spawn(async move {
+        let binding = matches!(work, Recovery::Binding(..));
+        let task = async move {
             retry_on_clock(
                 clock,
                 start,
@@ -440,7 +445,9 @@ impl Worker {
                     match &work {
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
                         Recovery::Binding(known, intent) => {
-                            worker.restore_binding(&h, &id, known, *intent).await
+                            return worker
+                                .restore_binding(h.as_ref(), &id, known, *intent)
+                                .await;
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
@@ -448,10 +455,16 @@ impl Worker {
                             worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
                         }
                     }
+                    .map(Some)
                 },
             )
             .await
-        });
+        };
+        if binding {
+            self.binding_retries.lock().unwrap().spawn(task);
+        } else {
+            tokio::spawn(task);
+        }
     }
 
     pub async fn drained(&self) {
@@ -476,10 +489,10 @@ impl Worker {
             cancel.cancel()
         }
         self.finish_discovery().await;
-        let mut watches = std::mem::take(&mut *self.watches.lock().unwrap());
-        while let Some(result) = watches.join_next().await {
+        let mut retries = std::mem::take(&mut *self.binding_retries.lock().unwrap());
+        while let Some(result) = retries.join_next().await {
             if let Err(e) = result {
-                tracing::error!(%e, "request watch failed");
+                tracing::error!(%e, "request recovery failed");
             }
         }
         self.drained().await;
@@ -874,7 +887,10 @@ impl Worker {
                         tracing::warn!(%id, %e, %read, "replacement commit uncertain");
                         let clock = h.clock();
                         let start = clock.now();
-                        retry_on_clock(clock, start, &id, std::future::pending(), read_leader).await
+                        retry_on_clock(clock, start, &id, std::future::pending(), || async {
+                            read_leader().await.map(Some)
+                        })
+                        .await
                     }
                 };
                 reserved = self.intake.lock().await;
