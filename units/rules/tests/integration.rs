@@ -28,11 +28,18 @@ fn example(name: &str) -> Value {
     serde_json::from_slice(&fs::read(format!("../../contracts/{name}.json")).unwrap()).unwrap()
 }
 #[tokio::test]
-async fn hold_commands() {
+async fn hold_commands_and_review_history() {
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
     let live = LaidOut::start(
         &layout,
-        &["rules", "operator", "scheduler", "bridge.host-a"],
+        &[
+            "rules",
+            "operator",
+            "scheduler",
+            "bridge.host-a",
+            "lander",
+            "coordinator",
+        ],
     )
     .await;
     let dir = OwnedDir::new("rules").unwrap();
@@ -192,4 +199,73 @@ async fn hold_commands() {
     assert_eq!(scoped["covers"]["role"], "impl");
     run(&["hold", "clear", "--all"]);
     assert_eq!(run(&["hold", "list"])["holds"], json!([]));
+
+    let lander = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
+    let coordinator = live
+        .connect("coordinator", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let first = example("rules/doc.rules.v2.examples/ok/review-2026-12-14");
+    let second = example("rules/doc.rules.v2.examples/ok/review-2026-12-19");
+    let set = |doc: &Value| {
+        run(&[
+            "rules",
+            "set",
+            "review",
+            &doc["review"].to_string(),
+            "--reason",
+            "change policy",
+        ])
+    };
+    let a = set(&first);
+    let original = run(&["rules", "show"]);
+    published(&lander, &a, &first).await;
+    let b = set(&second);
+    published(&coordinator, &b, &second).await;
+    let n = a["revision"].to_string();
+    let restored = run(&[
+        "rules",
+        "revert",
+        &n,
+        "--by",
+        "owner",
+        "--reason",
+        "restore policy",
+        "--thread",
+        "q-1234abcd",
+    ]);
+    let event = published(&lander, &restored, &first).await;
+    assert!(restored["revision"].as_u64().unwrap() > b["revision"].as_u64().unwrap());
+    assert_eq!(event["reverted_to"], a["revision"]);
+    assert_eq!(event["keys"], json!(["review"]));
+    assert_eq!(event["by"], "owner");
+    assert_eq!(event["reason"], "restore policy");
+    assert_eq!(event["thread"], "q-1234abcd");
+    assert_eq!(
+        run(&["rules", "log"]).as_array().unwrap().last(),
+        Some(&event)
+    );
+    assert_eq!(run(&["rules", "show", "--revision", &n]), original);
+}
+
+// Public contracts only, under the consuming unit's own identity.
+async fn published(reader: &dyn Hub, reply: &Value, fixture: &Value) -> Value {
+    use hgl_ai_rules::RULES;
+    let now = reader.doc_get(RULES).await.unwrap().unwrap();
+    let n = now.revision;
+    assert_eq!(reply["revision"], n.0);
+    let event = reader
+        .fetch(&format!("rules-rev-{n}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.env.sender, "rules");
+    assert_eq!(event.env.kind, "evt.rules.changed");
+    assert_eq!(event.env.v, 1);
+    assert_eq!(event.body["revision"], n.0);
+    let kept = reader.doc_get_at(RULES, n).await.unwrap().unwrap();
+    assert_eq!(kept.revision, n);
+    assert_eq!(kept.value, now.value);
+    assert_eq!(kept.value["review"], fixture["review"]);
+    event.body
 }

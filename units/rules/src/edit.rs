@@ -27,8 +27,8 @@ fn owner(m: &Message) -> bool {
 }
 
 /// Whole sections only an owner channel changes: runbook policy, control
-/// seats, role context and screen policy (docs/owner.md §5).
-const OWNER_SECTIONS: [&str; 4] = ["runbook", "seat", "context", "screen_rules"];
+/// seats, role context, screen policy and review policy.
+const OWNER_SECTIONS: [&str; 5] = ["runbook", "seat", "context", "screen_rules", "review"];
 
 /// A request key the controller may not name at all.
 fn owner_key(key: &str) -> bool {
@@ -74,7 +74,7 @@ pub fn authorize(m: &Message) -> Result<()> {
         {
             ensure!(
                 !owner_key(key),
-                "only the owner can set runbook, seat, context, screen_rules, fleet.bridge_hosts or fleet.owner_only"
+                "only the owner can set runbook, seat, context, screen_rules, review, fleet.bridge_hosts or fleet.owner_only"
             );
         }
         _ => bail!("sender may not change rules"),
@@ -254,6 +254,10 @@ fn owner_view(doc: &Value) -> Vec<(&'static str, Value)> {
     let mut out: Vec<_> = OWNER_SECTIONS
         .iter()
         .map(|s| {
+            // An empty reviewer group is a valid named selector. Never prune it.
+            if *s == "review" {
+                return (*s, doc[*s].clone());
+            }
             let typed = (*s == "screen_rules")
                 .then(|| screen_rules(doc.get(*s)))
                 .flatten();

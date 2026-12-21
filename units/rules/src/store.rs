@@ -58,18 +58,33 @@ async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<bool> {
     }
     Ok(true)
 }
+// A bucket write can be visible before finish archives it. Never restore a
+// review policy from that write alone, or from a different revision's event.
+fn check_archive(n: u64, document: &Value, archive: Option<&Doc>) -> Result<()> {
+    if document.get("review").is_some() {
+        let event = &archive.context("missing review history")?.value["event"];
+        ensure!(
+            event["revision"] == n && schema::accepts("evt.rules.changed.v1", event),
+            "invalid review history"
+        );
+    }
+    ensure!(
+        archive.is_none_or(|d| d.value["document"] == *document),
+        "revision differs from archive"
+    );
+    Ok(())
+}
+
 pub async fn at(h: &dyn Hub, n: u64) -> Result<Value> {
     let archived = h.doc_get(&revision_key(n)).await?;
-    if let Some(doc) = h.doc_get_at(RULES, Revision(n)).await? {
-        ensure!(
-            archived.is_none_or(|d| d.value["document"] == doc.value),
-            "revision differs from archive"
-        );
-        return Ok(doc.value);
-    }
-    archived
-        .and_then(|d| d.value.get("document").cloned())
-        .context("unknown rules revision")
+    let document = h
+        .doc_get_at(RULES, Revision(n))
+        .await?
+        .map(|d| d.value)
+        .or_else(|| archived.as_ref()?.value.get("document").cloned())
+        .context("unknown rules revision")?;
+    check_archive(n, &document, archived.as_ref())?;
+    Ok(document)
 }
 pub async fn log(h: &dyn Hub) -> Result<Vec<Value>> {
     let mut revisions: Vec<_> = h
@@ -246,14 +261,9 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             }
             bail!("rules changed outside the journal")
         }
-        if base.0 != 0
-            && journal.is_some()
-            && let Some(archive) = h.doc_get(&revision_key(base.0)).await?
-        {
-            ensure!(
-                archive.value["document"] == old,
-                "current rules differ from archive"
-            );
+        if base.0 != 0 && journal.is_some() {
+            let archive = h.doc_get(&revision_key(base.0)).await?;
+            check_archive(base.0, &old, archive.as_ref())?;
         }
         let mut stamp = utc_stamp(h.clock().now());
         let (document, mut event) = match input {
