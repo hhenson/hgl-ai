@@ -948,6 +948,8 @@ fn malformed_attribute_ending_in_equals_keeps_the_tag_boundary() {
         r#"<detail example="</detail><testcase classname='x > y'/> name="/>expected ">""#,
         r#"<detail example="<!-- </detail> --><testcase name="/>expected ">""#,
         r#"<detail example="<![CDATA[</detail>]]><testcase name="/>expected ">""#,
+        r#"<detail example="<?hint </detail>?><testcase name="/>expected ">""#,
+        r#"<detail example="<detail></detail><testcase name="/>expected ">""#,
         r#"<detail example="x < y </sample><sample attr="/>"#,
         r#"<detail example='<sample attr='/>"#,
         r#"<detail example="<sample attr=" kind='trace'/>"#,
@@ -973,6 +975,24 @@ fn unterminated_attribute_cannot_borrow_a_sibling_quote() {
     ] {
         check_recovered_suite(tag);
         check_diagnostic_in_report(tag);
+    }
+}
+
+#[test]
+fn inner_diagnostic_closes_survive_a_later_paired_report_attribute() {
+    let real = r#"<testcase name="real"><failure/></testcase>"#;
+    let threshold = r#"<testcase name="> threshold"><failure/></testcase>"#;
+    for tag in [
+        r#"<detail><detail attr="unterminated</detail><testcase name="> example"/></detail>"#,
+        r#"<detail><detail attr="unterminated</detail><testcase name="> example"><failure/></testcase></detail>"#,
+        r#"<detail><row><row><part attr="unterminated</row><testcase name="> example"/></row></detail>"#,
+        r#"<detail><detail attr="unterminated</detail></other></detail>"#,
+        r#"<detail><detail attr="unterminated</detail><other></detail>"#,
+        r#"<detail><detail attr="unterminated</other></detail></detail>"#,
+        r#"<detail><detail attr="unterminated<other></detail></detail>"#,
+    ] {
+        check_report_failure(tag, real, "");
+        check_report_failure(tag, threshold, "");
     }
 }
 

@@ -62,12 +62,13 @@ source at a DTD or other unsupported declaration and never expands
 declared entities.
 
 A raw `<` in an attribute always makes the evidence incomplete. The
-reader keeps an explicit tag end unless the diagnostic already closed
-and a following report tag owns a pair of attribute quotes, or a complete
-same-line diagnostic encloses the apparent cases. For an escaped quote
-the reader treats the damaged prefix as text and checks the disputed
-span and the diagnostic's end. Each element opened in that span must
-close there. A nonempty diagnostic needs its own matching close.
+reader preserves the first close of the damaged element or an ancestor
+when a following report tag owns a pair of attribute quotes. The outer
+diagnostic can still be open, so any examples inside it stay hidden.
+For an escaped quote the reader treats the damaged prefix as text and
+checks the disputed span and the diagnostic's end on the same line.
+Each element opened in that span must close there. A nonempty diagnostic
+needs its own matching close.
 
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use

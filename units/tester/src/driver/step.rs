@@ -762,6 +762,18 @@ fn completed_failures_after_unterminated_diagnostic_attributes_keep_their_ranges
         )).unwrap();
         for (prefix, case) in [
             (
+                r#"<detail><detail attr="unterminated</detail><testcase name="> example"/></detail>"#,
+                r#"<testcase name="real"><failure/></testcase>"#,
+            ),
+            (
+                r#"<detail><detail attr="unterminated</detail></other></detail>"#,
+                r#"<testcase name="> threshold"><failure/></testcase>"#,
+            ),
+            (
+                r#"<detail><detail attr="unterminated</detail><other></detail>"#,
+                r#"<testcase name="> threshold"><failure/></testcase>"#,
+            ),
+            (
                 r#"<detail attr="unterminated</detail>"#,
                 r#"<testcase classname='x > y' name="> threshold"><failure/></testcase>"#,
             ),

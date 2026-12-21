@@ -330,17 +330,13 @@ enum Tok {
 /// Already open when a malformed child attribute reaches the next tag.
 #[derive(Clone, Copy)]
 struct Diagnostic<'a> {
-    root: &'a str,
-    children: &'a [(String, Option<usize>)],
+    root: &'a [u8],
+    nearest: &'a HashMap<String, usize>,
 }
 
-impl<'a> Diagnostic<'a> {
-    fn ancestors(self) -> impl Iterator<Item = &'a [u8]> {
-        self.children
-            .iter()
-            .rev()
-            .map(|(name, _)| name.as_bytes())
-            .chain([self.root.as_bytes()])
+impl Diagnostic<'_> {
+    fn contains(self, name: &str) -> bool {
+        matches_boundary(self.root, name) || self.nearest.contains_key(name)
     }
 }
 
@@ -489,6 +485,18 @@ impl<'a> Reader<'a> {
         &mut self,
         root: &str,
         incomplete: &mut bool,
+        text: Option<&mut String>,
+    ) -> bool {
+        self.consume_until_close(root.as_bytes(), None, incomplete, text)
+    }
+
+    /// A literal lookahead can also stop at any enclosing diagnostic
+    /// close. It borrows the live index without popping or copying it.
+    fn consume_until_close(
+        &mut self,
+        root: &[u8],
+        outer: Option<Diagnostic<'_>>,
+        incomplete: &mut bool,
         mut text: Option<&mut String>,
     ) -> bool {
         // Every opener, even a broken one, belongs to its parent. Closing
@@ -499,7 +507,7 @@ impl<'a> Reader<'a> {
         let mut nearest = HashMap::new();
         while let Some(token) = self.next(Some(Diagnostic {
             root,
-            children: &children,
+            nearest: &nearest,
         })) {
             let child = match token {
                 Tok::Open { name, empty, .. } => {
@@ -511,7 +519,8 @@ impl<'a> Reader<'a> {
                 }
                 Tok::Close { name, .. } => {
                     let Some(&depth) = nearest.get(&name) else {
-                        if name == root {
+                        if matches_boundary(root, &name) || outer.is_some_and(|d| d.contains(&name))
+                        {
                             *incomplete |= !children.is_empty();
                             return true;
                         }
@@ -775,21 +784,20 @@ impl<'a> Reader<'a> {
             }
         }
         let tail = &self.b[literal_end..];
-        let ancestors =
-            std::iter::once(owner).chain(diagnostic.into_iter().flat_map(Diagnostic::ancestors));
-        self.pos =
-            if attribute_boundary(tail) && !opens_report_attribute(ancestors, value, quote, tail) {
-                literal_end
-            } else {
-                start + markup
-            };
+        self.pos = if attribute_boundary(tail)
+            && !opens_report_attribute(owner, diagnostic, value, quote, tail)
+        {
+            literal_end
+        } else {
+            start + markup
+        };
     }
 
     /// The contested span and its enclosing diagnostic must both close
     /// on this line. No parsing or repair of the damaged prefix is needed.
     fn complete_diagnostic(&mut self, root: &[u8], literal_end: usize, quote: u8) -> bool {
         if !attribute_boundary(&self.b[self.pos..])
-            || !Reader::literal(&self.b[literal_end..self.pos - 1]).complete_span([])
+            || !Reader::literal(&self.b[literal_end..self.pos - 1]).complete_span(None)
         {
             return false;
         }
@@ -810,7 +818,7 @@ impl<'a> Reader<'a> {
             // A quoted '/>' in ordinary text is not an empty element.
             return r.b[r.pos..].trim_ascii_start().first() != Some(&quote);
         }
-        r.complete_span([root])
+        r.complete_span(Some(root))
     }
 
     fn literal(b: &'a [u8]) -> Self {
@@ -821,14 +829,10 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Elements opened in the span must balance. For a diagnostic body,
-    /// consume the existing ancestry inside out. As in consume_element,
-    /// an explicit ancestor close also retires its broken descendants.
-    /// In a quotation a foreign close can finish an example from the
-    /// opaque prefix, never a report.
-    fn complete_span<'b>(&mut self, ancestors: impl IntoIterator<Item = &'b [u8]>) -> bool {
-        let mut ancestors = ancestors.into_iter().peekable();
-        let in_body = ancestors.peek().is_some();
+    /// Elements opened in the span must balance. A diagnostic body must
+    /// reach its own close. In a quotation a foreign close can finish an
+    /// example from the opaque prefix, never a report.
+    fn complete_span(&mut self, body: Option<&[u8]>) -> bool {
         let mut saw_element = false;
         let mut elements = Vec::new();
         while let Some(token) = self.next(None) {
@@ -841,14 +845,7 @@ impl<'a> Reader<'a> {
                 }
                 Tok::Close { name, .. } => match elements.pop() {
                     Some(open) if open != name => return false,
-                    None if in_body => {
-                        if !ancestors.any(|open| open == name.as_bytes()) {
-                            return false;
-                        }
-                        if ancestors.peek().is_none() {
-                            return true;
-                        }
-                    }
+                    None if body.is_some() => return body == Some(name.as_bytes()),
                     None if report_element(name.as_bytes()) => return false,
                     _ => {}
                 },
@@ -856,7 +853,7 @@ impl<'a> Reader<'a> {
                 Tok::Text(_) => {}
             }
         }
-        !in_body && saw_element && elements.is_empty() && self.pos == self.b.len()
+        body.is_none() && saw_element && elements.is_empty() && self.pos == self.b.len()
     }
 }
 
@@ -866,10 +863,43 @@ fn tag_name(tag: &[u8]) -> &[u8] {
         .unwrap_or_default()
 }
 
-/// Only a paired attribute on a report tag beyond the diagnostic's
-/// own close can borrow the literal delimiter.
-fn opens_report_attribute<'a>(
-    ancestors: impl Iterator<Item = &'a [u8]>,
+fn matches_boundary(open: &[u8], close: &str) -> bool {
+    #[cfg(test)]
+    BOUNDARY_COMPARISONS.with(|count| count.set(count.get() + 1));
+    open == close.as_bytes()
+}
+
+#[cfg(test)]
+thread_local! {
+    static BOUNDARY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn unmatched_attribute_closes_use_bounded_name_comparisons() {
+    let fragment = r#"<p a="</other><testcase name="> text">"#;
+    let comparisons = [1024, 2048].map(|n| {
+        let xml = format!(
+            "<testsuite><detail>{}</detail></testsuite>",
+            fragment.repeat(n)
+        );
+        BOUNDARY_COMPARISONS.set(0);
+        let parsed = parse(xml.as_bytes(), None);
+        assert!(parsed.incomplete_xml && parsed.tests.is_empty());
+        BOUNDARY_COMPARISONS.get()
+    });
+    for (n, count) in [1024, 2048].into_iter().zip(comparisons) {
+        // Compare the owner and outer root per fragment, plus the final
+        // live root close. Child membership uses the nearest-opener index.
+        assert!((n..=2 * n + 1).contains(&count), "{comparisons:?}");
+    }
+}
+
+/// Preserve the first close of the damaged element or an ancestor before
+/// a paired report attribute. The live stack still decides whether that
+/// report is an example inside an outer diagnostic.
+fn opens_report_attribute(
+    owner: &[u8],
+    diagnostic: Option<Diagnostic<'_>>,
     value: &[u8],
     quote: u8,
     tail: &[u8],
@@ -884,10 +914,16 @@ fn opens_report_attribute<'a>(
     if !report_attribute_pending(tag) {
         return false;
     }
+    let mut ignored = false;
     tail.iter()
         .position(|&b| b == quote || b == b'<')
         .is_some_and(|i| tail[i] == quote && attribute_boundary(&tail[i + 1..]))
-        && Reader::literal(&value[..start]).complete_span(ancestors)
+        && Reader::literal(&value[..start]).consume_until_close(
+            owner,
+            diagnostic,
+            &mut ignored,
+            None,
+        )
 }
 
 /// Consume complete attributes up to the disputed quote. A '>' or '/>'
