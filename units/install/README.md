@@ -199,9 +199,9 @@ app_ini_sha256 = "<reviewed app.ini digest>"
 unit_sha256 = "<reviewed forge.service digest>"
 
 [server]
-listen = "127.0.0.1:3000"
+listen = "forge.example:3000"
 run_user = "forgejo"
-data_dir = "/var/lib/forgejo"
+data_dir = "/opt/example/data"
 database = "sqlite3" # or postgres
 ```
 
