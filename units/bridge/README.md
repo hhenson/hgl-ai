@@ -38,8 +38,15 @@ id limit. The control seat has no topic here.
   `doc.bridge.drains.<host>` keeps the decisions and publication marks.
 
 A host recovers its retired seat documents under the same lock and
-revision check, without subscribing to their inboxes. Retirement records
-its replay owner in `doc.bridge.recovery.<seat>` and removes `serving` from
+revision check, without subscribing to their inboxes. For an admitted turn
+without a saved start, the bridge checks the retained start, note and
+notices before claiming the seat. Conflicts leave the seat pending without
+renewing its lease on retry. A published start supplies the binding even
+if it wins during takeover. With no start or assignment, recovery stamps
+the recovering host and a null family.
+
+Retirement records its replay owner in `doc.bridge.recovery.<seat>`
+and removes `serving` from
 the seat by revision when there is space for a successor's claim, including
 the JetStream CAS header. A full seat keeps its existing lease while replay
 uses the recovery journal. The lease ages across retries, and settlement
