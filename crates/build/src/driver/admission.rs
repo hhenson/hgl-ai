@@ -79,6 +79,10 @@ pub(super) struct PoolView {
     /// Running steps with both RSS reads, and those without (charged whole).
     pub read: u32,
     pub unread: u32,
+    /// A peer's step count and RSS are unknown. A whole-pool hold also
+    /// conceals how much of its ledger is charged to steps.
+    missing_peer_rss: bool,
+    unmapped_full_hold: bool,
     /// The pool left after the charges.
     pub pool: u64,
     /// The live sample less the running steps' expected growth: MemAvailable
@@ -137,9 +141,9 @@ impl Blocked {
             request_bytes: self.request,
             ahead_bytes: self.ahead,
             pool_bytes: self.total,
-            charged_bytes: view.map(|v| v.charged),
+            charged_bytes: view.filter(|v| !v.unmapped_full_hold).map(|v| v.charged),
             resident_bytes: view
-                .filter(|v| v.read > 0 || v.unread == 0)
+                .filter(|v| v.read > 0 || (v.unread == 0 && !v.missing_peer_rss))
                 .map(|v| v.resident),
             unread_steps: view.map_or(0, |v| v.unread),
             available_bytes: view.filter(|v| v.mem_available).map(|v| v.available),
@@ -281,9 +285,6 @@ struct Running {
     /// cleans up or holds a macOS profile, not a step (hgl-ai#2904).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hold: bool,
-    /// One row for a peer whose step details are unreadable, not a step.
-    #[serde(skip)]
-    stand_in: bool,
 }
 
 impl Running {
@@ -775,9 +776,23 @@ impl Host {
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
         let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
-        let mut free = self.capacity()?;
+        let mut free = self.capacity().inspect_err(|_| {
+            // A failed sample pauses this check, but the next check still
+            // owes any peak observed before the failure.
+            for (r, first) in running.iter().zip(&before) {
+                if let (Some(slice), Some(bytes)) = (&r.slice, first) {
+                    let peak = state.reached.entry(slice.clone()).or_default();
+                    *peak = (*peak).max(*bytes);
+                }
+            }
+        })?;
+        // Without step details the durable charge gets no RSS credit.
+        free.deduct(&mut pool, Hold::new(peers.unitemized, 0, None, None), 0);
         let mut view = PoolView {
             total: self.total,
+            charged: peers.unitemized,
+            missing_peer_rss: peers.unitemized > 0 || peers.unmapped_full_hold,
+            unmapped_full_hold: peers.unmapped_full_hold,
             cores: free.cores,
             mem_available: self.measures.mem_available,
             idle_cores: free.idle_measured,
@@ -800,8 +815,6 @@ impl Host {
             }
             view.charged = view.charged.saturating_add(hold.charged);
             match hold.resident {
-                // One stand-in for a peer's unreadable steps is no step.
-                _ if r.stand_in => {}
                 Some(bytes) => {
                     view.resident = view.resident.saturating_add(bytes);
                     view.read += 1;
@@ -1399,7 +1412,6 @@ impl Client {
                 profile: None,
                 launched: None,
                 hold: false,
-                stand_in: false,
             },
         );
         state.reserved += bytes;
@@ -1791,7 +1803,8 @@ struct Peers {
     held: bool,
     #[cfg(target_os = "macos")]
     draining: bool,
-    #[cfg(target_os = "macos")]
+    /// Durable reservations from peers without readable step details.
+    unitemized: u64,
     unmapped_full_hold: bool,
     #[cfg(target_os = "macos")]
     missing_details: std::collections::BTreeSet<u32>,
@@ -1878,7 +1891,6 @@ impl Ledger {
                 profile: None,
                 launched: None,
                 hold: true,
-                stand_in: false,
             };
             entries.push(&remainder);
         }
@@ -2001,12 +2013,6 @@ impl Ledger {
                 }
             } else {
                 #[cfg(target_os = "macos")]
-                {
-                    // The same live ledger must have both the full byte
-                    // reservation and the missing profile mappings.
-                    peers.unmapped_full_hold |= bytes >= MAX_POOL_BYTES;
-                }
-                #[cfg(target_os = "macos")]
                 if let Some(pid) = entry
                     .file_name()
                     .to_str()
@@ -2018,17 +2024,9 @@ impl Ledger {
                 }
                 if whole {
                     peers.held = true;
+                    peers.unmapped_full_hold = true;
                 } else {
-                    running.push(Running {
-                        client: 0,
-                        bytes,
-                        jobs: 0,
-                        slice: None,
-                        profile: None,
-                        launched: None,
-                        hold: false,
-                        stand_in: true,
-                    });
+                    peers.unitemized = peers.unitemized.saturating_add(bytes);
                 }
             }
         }
@@ -2386,6 +2384,68 @@ mod tests {
         drop(held);
     }
 
+    #[test]
+    fn a_failed_capacity_sample_keeps_the_first_local_rss() {
+        check_failed_sample(false);
+    }
+
+    #[test]
+    fn a_failed_capacity_sample_keeps_the_first_peer_rss() {
+        check_failed_sample(true);
+    }
+
+    fn check_failed_sample(peer: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Arc::new(AtomicBool::new(false));
+        let failing = fail.clone();
+        let mut host = Host::with_ledger(
+            100,
+            move || {
+                if failing.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::other("scripted sample failure"));
+                }
+                Ok(Capacity {
+                    bytes: 200,
+                    cores: 16,
+                    idle_measured: true,
+                    since: None,
+                })
+            },
+            true,
+            peer.then(|| Ledger::open(dir.path()).unwrap()),
+        );
+        Arc::get_mut(&mut host).unwrap().rss = resident;
+        let owner = if peer {
+            shared_pool(dir.path())
+        } else {
+            host.clone()
+        };
+        let running = owner.build().client(|| {});
+        let waiting = host.build().client(|| {});
+        let held = running.take(60, false).unwrap();
+        held.registration()
+            .record_start(Some("spike".into()), Duration::ZERO);
+        set_resident("spike", 55);
+        assert!(waiting.take(100, false).is_none());
+        assert_eq!(waiting.blocked().unwrap().view.unwrap().resident, 55);
+
+        set_resident("spike", 80);
+        fail.store(true, Ordering::SeqCst);
+        assert!(waiting.take(40, false).is_none());
+        let why = waiting.blocked().unwrap();
+        assert_eq!((why.reason, why.view), (AdmissionBlock::Paused, None));
+
+        unread("spike");
+        fail.store(false, Ordering::SeqCst);
+        assert!(waiting.take(40, false).is_none(), "peer={peer}");
+        let report = waiting.blocked().unwrap().report("compile");
+        assert_eq!(report.reason, AdmissionBlock::MemoryPool);
+        assert_eq!(report.charged_bytes, Some(80));
+        assert_eq!(report.available_bytes, Some(120));
+        assert_eq!((report.resident_bytes, report.unread_steps), (None, 1));
+        assert!(waiting.take(20, false).is_some());
+    }
+
     /// r5 on #2914: a peer's whole-pool hold (cleanup, or a macOS profile
     /// handover) still closes admission, reported as paused, and is neither a
     /// step nor usage, flagged or from an older pool without the flag.
@@ -2449,6 +2509,12 @@ mod tests {
                 (8, 6, 1, 0, 0),
                 "legacy {legacy}"
             );
+            std::fs::write(details(&ledger.path), b"[").unwrap();
+            assert!(new.take(1, false).is_none());
+            let report = new.blocked().unwrap().report("compile");
+            assert_eq!(report.reason, AdmissionBlock::Paused);
+            assert_eq!(report.charged_bytes, None);
+            assert_eq!((report.resident_bytes, report.unread_steps), (None, 0));
             outgoing.state.lock().unwrap().draining = false;
             drop(held);
         }
@@ -3421,6 +3487,9 @@ mod tests {
             .record_start(Some("resident".into()), Duration::ZERO);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "80\n");
         assert!(peer.take(21, false).is_none());
+        let report = peer.blocked().unwrap().report("compile");
+        assert_eq!(report.charged_bytes, Some(80));
+        assert_eq!((report.resident_bytes, report.unread_steps), (None, 0));
         assert!(peer.take(20, false).is_some());
         std::fs::remove_dir(details(path)).unwrap();
     }

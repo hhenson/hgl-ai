@@ -17,7 +17,7 @@ use crate::exec::{Cancel, HostError, StepSpec};
 pub(super) const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How far a waiting step's pool figures move before its build record shows them again.
 const WAIT_REPORT_BYTES: u64 = 4 << 30;
-const WAIT_REPORT_CORES: u32 = 16;
+const WAIT_CORE_DELTA: u32 = 16;
 use crate::recipe::{Need, Step};
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -363,7 +363,7 @@ impl<'a> Schedule<'a> {
                     || new.ahead_bytes != old.ahead_bytes
                     || new.unread_steps != old.unread_steps
                     || match (new.idle_cores, old.idle_cores) {
-                        (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_REPORT_CORES,
+                        (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_CORE_DELTA,
                         (a, b) => a.is_some() != b.is_some(),
                     }
                     || moved(new.charged_bytes, old.charged_bytes)
