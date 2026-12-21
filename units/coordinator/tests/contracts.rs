@@ -1515,49 +1515,64 @@ async fn try_start(p: &Player, ctx: &Ctx, label: &mut Message, limit: Option<&st
     }
 }
 
+async fn bound_helpers(
+    p: &Player,
+    ctx: &Ctx,
+    m: &Message,
+    role: &str,
+) -> (Worker, Worker, Message) {
+    let (other, completion) = match role {
+        "debug" => ("test", "debug"),
+        "test" => ("debug", "tests"),
+        _ => unreachable!(),
+    };
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["seat"] = json!([]);
+        let author = &mut r["mix"][0];
+        author["models"].as_array_mut().unwrap().truncate(1);
+        author["models"][0]["accounts"] = json!(["claude-a"]);
+        let models = author["models"].clone();
+        for role in ["debug", "test"] {
+            r["mix"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":role, "class":"complex", "models":models}));
+        }
+    })
+    .await;
+    helper_limits(p, 2, 3).await;
+    assert_eq!(dispatch().handle(ctx, m).await, Handled::Done);
+    let bind = p.hub.stored()[0].decode().unwrap().body;
+    let author: Worker = serde_json::from_value(bind["worker"].clone()).unwrap();
+    let helper = author.task.worker(role);
+    let peer = author.task.worker(other);
+    // The author and both idle helpers have visible binding 1.
+    for worker in [&author, &helper, &peer] {
+        p.connect("bridge.host-a")
+            .doc_create(
+                &format!("doc.bridge.seat.{}", worker.address()),
+                json!({"seat":worker.parts(),"bindings":[bind]}),
+            )
+            .await
+            .unwrap();
+    }
+    let mut event = example(&format!(
+        "roles/evt.roles.done.v2.examples/ok/{completion}.json"
+    ));
+    event["env"]["about"]["repo"] = json!(helper.task.repo);
+    event["env"]["about"]["issue"] = json!(helper.task.issue);
+    let done =
+        Message::decode(&serde_json::to_vec(&event).unwrap(), Place::new("EVT", 10)).unwrap();
+    (helper, peer, done)
+}
+
 #[tokio::test]
 async fn later_helper_ask_holds_one_slot_across_rereads_until_done_or_cancelled() {
-    for (role, other, completion) in [("debug", "test", "debug"), ("test", "debug", "tests")] {
+    for role in ["debug", "test"] {
         let (p, unit, ctx, m) = setup().await;
         let hub = ctx.hub.as_ref();
         let answering = p.answer_requests(&unit).await;
-        revise(&p, "rules", "doc.rules.rules", |r| {
-            r["seat"] = json!([]);
-            let author = &mut r["mix"][0];
-            author["models"].as_array_mut().unwrap().truncate(1);
-            author["models"][0]["accounts"] = json!(["claude-a"]);
-            let models = author["models"].clone();
-            for role in ["debug", "test"] {
-                r["mix"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"role":role, "class":"complex", "models":models}));
-            }
-        })
-        .await;
-        helper_limits(&p, 2, 3).await;
-        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
-        let bind = p.hub.stored()[0].decode().unwrap().body;
-        let author: Worker = serde_json::from_value(bind["worker"].clone()).unwrap();
-        let helper = author.task.worker(role);
-        let peer = author.task.worker(other);
-        // The author and both idle helpers have visible binding 1.
-        for worker in [&author, &helper, &peer] {
-            p.connect("bridge.host-a")
-                .doc_create(
-                    &format!("doc.bridge.seat.{}", worker.address()),
-                    json!({"seat":worker.parts(),"bindings":[bind]}),
-                )
-                .await
-                .unwrap();
-        }
-        let mut event = example(&format!(
-            "roles/evt.roles.done.v2.examples/ok/{completion}.json"
-        ));
-        event["env"]["about"]["repo"] = json!(helper.task.repo);
-        event["env"]["about"]["issue"] = json!(helper.task.issue);
-        let done =
-            Message::decode(&serde_json::to_vec(&event).unwrap(), Place::new("EVT", 10)).unwrap();
+        let (helper, peer, done) = bound_helpers(&p, &ctx, &m, role).await;
         let ask = done.body["ask"].as_str().unwrap();
         let binding = dispatch().reserve_ask(hub, &helper, ask).await.unwrap();
         assert_eq!(binding.number, 1);
@@ -1611,5 +1626,52 @@ async fn later_helper_ask_holds_one_slot_across_rereads_until_done_or_cancelled(
                 .count(),
             2
         );
+    }
+}
+
+#[tokio::test]
+async fn replay_after_a_task_switch_cannot_reserve_an_ended_ask() {
+    for role in ["debug", "test"] {
+        let (p, unit, ctx, m) = setup().await;
+        let hub = ctx.hub.as_ref();
+        let answering = p.answer_requests(&unit).await;
+        let (helper, _, mut done) = bound_helpers(&p, &ctx, &m, role).await;
+        helper_limits(&p, 2, 2).await;
+        let mut switch = m;
+        for (open, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ask = format!("ask-{open}-{cancel}");
+            let binding = dispatch().reserve_ask(hub, &helper, &ask).await.unwrap();
+            if open {
+                dispatch().open_ask(hub, &helper, &ask).await.unwrap();
+            }
+            if cancel {
+                dispatch().cancel_ask(hub, &helper, &ask).await.unwrap();
+            } else {
+                done.env.about.as_mut().unwrap().ask = Some(ask.clone());
+                done.body["ask"] = json!(ask);
+                done.env.id.push('x');
+                assert_eq!(dispatch().handle(&ctx, &done).await, Handled::Done);
+            }
+
+            // Archive the helper's row, leaving the last slot free.
+            switch.place.seq = done.place.seq + 1;
+            switch.env.id.push('x');
+            switch.body = json!({"kind":"issue-closed","number":switch.place.seq,
+                "closed_at":"2026-12-18T10:00:00Z"});
+            assert_eq!(dispatch().handle(&ctx, &switch).await, Handled::Done);
+            done.place.seq += 2;
+            let replay = dispatch()
+                .reserve_ask(hub, &helper, &ask)
+                .await
+                .unwrap_err();
+            assert_eq!(replay.to_string(), "ask already ended", "{role} {ask}");
+            let fresh = format!("fresh-{ask}");
+            assert_eq!(
+                dispatch().reserve_ask(hub, &helper, &fresh).await.unwrap(),
+                binding
+            );
+            dispatch().cancel_ask(hub, &helper, &fresh).await.unwrap();
+        }
+        assert!(answering.findings().is_empty());
     }
 }

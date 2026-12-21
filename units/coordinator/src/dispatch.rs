@@ -64,6 +64,9 @@ struct ReservedAsk {
 struct Row {
     task: Task,
     work: Work,
+    // A redelivered ask must stay ended when this task returns from the archive.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
@@ -98,6 +101,7 @@ impl Row {
             None => Ok(Self {
                 task: task.clone(),
                 work: Work::default(),
+                ended_asks: BTreeMap::new(),
                 label_id: None,
                 pending: None,
                 deferred: None,
@@ -183,9 +187,19 @@ impl Journal {
     }
 
     fn end_ask(&mut self, worker: &Worker, ask: &str) {
-        self.release_ask(worker, ask);
-        if let Some(asks) = self.row.work.asks.get_mut(&worker.role) {
-            asks.remove(ask);
+        let reserved = self.release_ask(worker, ask);
+        let open = self
+            .row
+            .work
+            .asks
+            .get_mut(&worker.role)
+            .is_some_and(|ids| ids.remove(ask));
+        if reserved || open {
+            self.row
+                .ended_asks
+                .entry(worker.role.clone())
+                .or_default()
+                .insert(ask.into());
         }
     }
 }
@@ -420,6 +434,14 @@ impl Dispatch {
             "invalid helper ask"
         );
         let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        ensure!(
+            !journal
+                .row
+                .ended_asks
+                .get(&worker.role)
+                .is_some_and(|ids| ids.contains(ask)),
+            "ask already ended"
+        );
         if let Some(r) = journal
             .reserved_asks
             .iter()
@@ -669,6 +691,7 @@ impl Dispatch {
             Fact::Closed(task) => {
                 journal.reservations.retain(|(w, _)| w.task != task);
                 journal.reserved_asks.retain(|r| r.worker.task != task);
+                row.ended_asks.clear();
                 row.pending = None;
                 row.deferred = None;
                 row.work = Work {
