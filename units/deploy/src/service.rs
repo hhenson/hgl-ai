@@ -148,10 +148,8 @@ impl Deploy {
         if m.env.kind == "evt.scheduler.tick"
             && let Err(e) = self.round(h, &mut p).await
         {
-            if let Some(r) = e.downcast_ref::<Replaced>()
-                && !p.retried.contains_key(&r.id)
-            {
-                p.retries.insert(r.id.clone(), r.kind.clone());
+            if let Some(r) = e.downcast_ref::<Replaced>() {
+                r.recover(&mut p);
             }
             p.blocked = Some(e.to_string());
         }
@@ -221,11 +219,17 @@ impl Deploy {
             }
             p.flight = None;
         }
+        proof.refresh_waits(p).await;
         let request = p
             .asks
             .iter()
-            .find(|(_, r)| r.force.is_some())
-            .or_else(|| p.asks.iter().next())
+            .filter(|(_, r)| {
+                !r.builds.values().any(|id| p.waiting_for(id, false))
+                    && r.signed
+                        .as_ref()
+                        .is_none_or(|s| !p.waiting_for(&s.order.operation.build, true))
+            })
+            .min_by_key(|(_, r)| r.force.is_none())
             .map(|(id, r)| (id.clone(), r.clone()));
         let override_roll = request
             .as_ref()
@@ -309,7 +313,12 @@ impl Deploy {
             proof.check(p).await?;
         }
         let mut stalled = None;
-        let mut targets = p.wanted.clone();
+        let mut targets: Map<_, _> = p
+            .release
+            .units
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.version.clone()))
+            .collect();
         if (forced || signed_target.is_some())
             && let Some((_, r)) = &request
         {
@@ -438,69 +447,59 @@ impl Proof<'_> {
         if p.retries.is_empty() {
             return Ok(());
         }
-        let mut selected = Set::new();
-        if let Some(op) = signed {
-            selected.insert(op.build.clone());
+        let selected = if let Some(op) = signed {
+            Set::from([op.build.clone()])
         } else if let Some(roll) = override_roll {
-            selected.extend(roll.builds.values().cloned());
+            roll.builds.values().cloned().collect()
         } else {
-            for (unit, version) in &p.wanted {
-                let Some(platforms) = p.landed.get(unit).and_then(|v| v.get(version)) else {
-                    continue;
-                };
-                for platform in platforms {
-                    if let Some((id, _)) = p.latest_attempt(unit, version, platform, None) {
-                        selected.insert(id.clone());
-                    }
-                }
-            }
-        }
-        // Old plans could queue a replacement without indexing it as a
-        // later build. Follow dispatches from the selected roots only.
-        let mut needed = Set::new();
-        let mut include_chain = |root: &str| {
-            let mut id = root;
-            while needed.insert(id.to_owned()) {
-                let Some(next) = p.retried.get(id) else { break };
-                id = next;
-            }
+            p.wanted_builds()
         };
-        if p.retries.values().any(|unit| unit == "builder") {
-            for build in &selected {
-                include_chain(build);
-                if !p
-                    .builds
-                    .get(build)
-                    .is_some_and(|a| a.unit == "release" && a.passed)
-                {
-                    continue;
-                }
-                let key = format!("doc.builder.build.{build}");
-                let package = self
-                    .schemas
-                    .doc(self.hub, &key, "doc.builder.build.v2")
-                    .await?;
-                for row in package.value["packed"].as_array().into_iter().flatten() {
-                    let Some(input) = self.packed_artifact(p, row).await? else {
+        // Recompute the invalid dependency from live proof. Older queues
+        // can name a still-current package or verdict instead.
+        let mut needed = Map::new();
+        let queued = p.retries.clone();
+        for build in &selected {
+            let run = p
+                .runs
+                .get(build)
+                .filter(|_| override_roll.is_none())
+                .cloned();
+            let root = match self.retry_root(p, build, run.as_ref()).await {
+                Ok(root) => root,
+                Err(e) => {
+                    let Some(r) = e.downcast_ref::<Replaced>() else {
+                        // Proof admission reports the error. No retry is justified.
                         continue;
                     };
-                    // Once a replacement exists, packed() requests a repack.
-                    // Until then even a retry of this input can need a retry.
-                    if p.artifact(
-                        string(&row["unit"]),
-                        string(&row["version"]),
-                        &proof::platform(row),
-                        None,
-                    )
-                    .is_ok_and(|(latest, _)| latest != input)
-                    {
-                        continue;
-                    }
-                    include_chain(&input);
+                    // A missing verdict can prevent candidate construction
+                    // from reaching this replaced build.
+                    r.recover(p);
+                    r.retry().then(|| r.id.clone())
+                }
+            };
+            for id in
+                std::iter::once(build).chain(run.as_ref().filter(|id| p.verdicts.contains_key(*id)))
+            {
+                if root.as_ref() != Some(id) {
+                    p.retries.remove(id);
                 }
             }
+            let Some(root) = root else { continue };
+            // Older plans may only identify the next not-run attempt
+            // through a prior dispatch, even for historical packed inputs.
+            let mut id = &root;
+            while !needed.contains_key(id) {
+                needed.insert(id.clone(), root.clone());
+                let Some(next) = p.retried.get(id) else {
+                    break;
+                };
+                id = next;
+            }
         }
-        for (id, unit) in p.retries.clone() {
+        for (id, unit) in queued {
+            if !p.retries.contains_key(&id) {
+                continue;
+            }
             let tested = if unit == "tester" {
                 if override_roll.is_some() {
                     continue;
@@ -513,11 +512,11 @@ impl Proof<'_> {
                     p.retries.remove(&id);
                     continue;
                 }
-                if !selected.contains(&build) {
+                if !selected.contains(&build) || !needed.contains_key(&id) {
                     continue;
                 }
                 Some(build)
-            } else if needed.contains(&id) {
+            } else if needed.contains_key(&id) {
                 None
             } else {
                 continue;
@@ -525,7 +524,23 @@ impl Proof<'_> {
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest((&p.tick, &id, &unit)));
-            let reply = ask(self.hub, draft).await?;
+            let reply = request_reply(self.hub, draft).await?;
+            if reply.state == hgl_ai_kit::State::Refused {
+                if matches!(
+                    reply.reason.as_deref(),
+                    Some("build is still in force" | "run is still in force")
+                ) {
+                    p.retries.remove(&id);
+                    // A legacy selection can still point at the start of
+                    // the chain. It must yield on the same refusal.
+                    let root = &needed[&id];
+                    p.waiting.insert(root.clone(), root.clone());
+                    p.waiting.insert(id.clone(), id);
+                    continue;
+                }
+                bail!("req.{unit}.again refused");
+            }
+            let reply = reply.value.unwrap_or_default();
             let new = reply["id"]
                 .as_str()
                 .filter(|s| build_id(s))

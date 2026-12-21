@@ -37,6 +37,10 @@ pub struct Plan {
     pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
+    // Exact build/run that needs fresh evidence -> work that prevented
+    // retry. A self-reference records a permanent "still in force" reply.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub waiting: Map<String, String>,
     pub up: Map<String, Map<String, Value>>,
     pub drains: Map<String, Map<u64, Value>>,
     pub asks: Map<String, Roll>,
@@ -260,6 +264,9 @@ impl Plan {
                     self.retries.insert(id.into(), "builder".into());
                 } else {
                     self.retries.remove(id);
+                    if self.builds.get(id).is_some_and(|a| !a.passed) {
+                        self.waiting.remove(id);
+                    }
                 }
                 // Redelivering an old result must not promote it over a later attempt.
                 let seq = self.builds.get(id).map_or(self.seq, |a| a.seq);
@@ -275,6 +282,7 @@ impl Plan {
                     .insert(id.into(), counted_key(b, verdict_key(b, &b["word"])))
                     .is_none()
                 {
+                    self.waiting.remove(id);
                     self.select_run(string(&b["build"]), id);
                 }
             }
@@ -284,6 +292,7 @@ impl Plan {
                 if !self.verdicts.contains_key(id)
                     && !self.retries.contains_key(id)
                     && !self.retried.contains_key(id)
+                    && !self.waiting.contains_key(id)
                     && !self.superseded_runs.contains(id)
                 {
                     self.select_run(string(&b["build"]), id);
@@ -348,6 +357,30 @@ impl Plan {
             .max_by_key(|(_, a)| a.seq)
     }
 
+    pub(crate) fn wanted_builds(&self) -> Set<String> {
+        let mut selected = Set::new();
+        for (unit, version) in &self.wanted {
+            let Some(platforms) = self.landed.get(unit).and_then(|v| v.get(version)) else {
+                continue;
+            };
+            for platform in platforms {
+                if let Some((id, _)) = self.latest_attempt(unit, version, platform, None) {
+                    selected.insert(id.clone());
+                }
+            }
+        }
+        selected
+    }
+
+    pub(crate) fn waiting_for(&self, build: &str, tests: bool) -> bool {
+        self.waiting.contains_key(build)
+            || (tests
+                && self
+                    .runs
+                    .get(build)
+                    .is_some_and(|id| self.waiting.contains_key(id)))
+    }
+
     // An ordinary roll proves each unit's entire gate. An incoming signed
     // order pins one build, which must still belong to its landing.
     pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
@@ -377,6 +410,15 @@ impl Plan {
                 );
                 std::slice::from_ref(platform)
             } else {
+                // Hold the entire unit, never just a platform or an attempt.
+                // A new build or verdict has its own identity and must prove
+                // itself from scratch, including on the agent.
+                if platforms.iter().any(|key| {
+                    self.latest_attempt(unit, version, key, None)
+                        .is_some_and(|(id, _)| self.waiting_for(id, true))
+                }) {
+                    continue;
+                }
                 platforms.as_slice()
             };
             for platform in platforms {
@@ -502,6 +544,7 @@ impl Proof<'_> {
                     kind: kind.into(),
                     id: id.to_owned(),
                     current,
+                    dependency: Dependency::Direct,
                 }
                 .into());
             }
@@ -577,6 +620,35 @@ impl Proof<'_> {
         })
     }
 
+    // A package or test waiting on a dependency can itself be replaced
+    // later. Its own ask then becomes retryable, even for a signed target.
+    pub(crate) async fn refresh_waits(&self, p: &mut Plan) {
+        if p.waiting.is_empty() {
+            return;
+        }
+        let mut selected = p.wanted_builds();
+        for roll in p.asks.values() {
+            selected.extend(roll.builds.values().cloned());
+            if let Some(signed) = &roll.signed {
+                selected.insert(signed.order.operation.build.clone());
+            }
+        }
+        for build in selected {
+            let run = p.runs.get(&build).cloned();
+            for (kind, id) in [("builder", Some(build)), ("tester", run)] {
+                if let Some(id) = id
+                    && p.waiting.get(&id).is_some_and(|cause| cause != &id)
+                    && self
+                        .work(p, kind, &id)
+                        .await
+                        .is_err_and(|e| e.is::<Replaced>())
+                {
+                    p.waiting.remove(&id);
+                }
+            }
+        }
+    }
+
     pub async fn build(
         &self,
         plan: &Plan,
@@ -609,7 +681,7 @@ impl Proof<'_> {
     // Builder packs the maker's ID. For gate or Ready work, recover the
     // landed ask that states that exact work, including for an older version
     // or a signed roll that selects only the package. Retry that ask, too.
-    pub(crate) async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
+    async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
         let id = string(&row["build"]);
         if plan.builds.contains_key(id) {
             return Ok(Some(id.into()));
@@ -685,6 +757,7 @@ impl Proof<'_> {
             }
         }
         let mut ids = Set::from([op.build.as_str()]);
+        let mut repack = None;
         for row in build["packed"]
             .as_array()
             .context("missing packed inputs")?
@@ -704,21 +777,28 @@ impl Proof<'_> {
                 .packed_artifact(plan, row)
                 .await?
                 .with_context(|| format!("no landed artifact for packed work {id}"))?;
-            let input = self
-                .work(plan, "builder", &artifact)
-                .await
-                .map_err(|mut e| {
-                    // Rebuild the input first, even when this tree packs an older
-                    // version. Repack only once another complete artifact exists.
-                    if let Some(r) = e.downcast_mut::<Replaced>()
-                        && plan
-                            .artifact(unit, version, key, None)
-                            .is_ok_and(|(latest, _)| latest != artifact)
+            let input = match self.work(plan, "builder", &artifact).await {
+                Ok(input) => input,
+                Err(e) => {
+                    let mut r = e.downcast::<Replaced>()?;
+                    // A new input never repairs the old package. Check for
+                    // further missing inputs before waiting for a repack.
+                    if let Ok((latest, _)) = plan.artifact(unit, version, key, None)
+                        && latest != artifact
                     {
-                        r.id.clone_from(&op.build);
+                        match self.work(plan, "builder", latest).await {
+                            Ok(_) => {
+                                r.dependency = Dependency::Repack(op.build.clone());
+                                repack = Some(r);
+                                continue;
+                            }
+                            Err(next) => r = next.downcast::<Replaced>()?,
+                        }
                     }
-                    e
-                })?;
+                    r.dependency = Dependency::Input(op.build.clone());
+                    return Err(r.into());
+                }
+            };
             ensure!(
                 artifact_matches(&input.record, unit, version, key)
                     && input.record["without"].is_null(),
@@ -737,6 +817,9 @@ impl Proof<'_> {
             }
         }
         ensure!(expected.is_empty(), "missing packed units {expected:?}");
+        if let Some(r) = repack {
+            return Err(r.into());
+        }
         Ok(())
     }
 
@@ -764,6 +847,35 @@ impl Proof<'_> {
         Ok(())
     }
 
+    // The same proof walk identifies the prerequisite for a queued retry.
+    // Only not-run attempts can be retried without a replacement marker.
+    pub(crate) async fn retry_root(
+        &self,
+        p: &Plan,
+        build: &str,
+        run: Option<&String>,
+    ) -> Result<Option<String>> {
+        let a = p.builds.get(build).context("unknown retry build")?;
+        if !a.passed {
+            return Ok(Some(build.into()));
+        }
+        let op = Operation {
+            unit: a.unit.clone(),
+            version: a.version.clone(),
+            host: String::new(),
+            prior: String::new(),
+            build: build.into(),
+        };
+        let work = self.build(p, &op, &a.platform, &a.without).await?;
+        if let Some(id) = run {
+            if !p.verdicts.contains_key(id) {
+                return Ok(Some(id.clone()));
+            }
+            self.verdict(p, id, &work).await?;
+        }
+        Ok(None)
+    }
+
     async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<()> {
         ensure!(p.verdicts.contains_key(id), "waiting for verdict {id}");
         let run = self.work(p, "tester", id).await?;
@@ -775,12 +887,11 @@ impl Proof<'_> {
             if tested == build.record["id"] {
                 check_tested_build(&source, &build.record)?;
             } else {
-                // The artifact itself is still current. Only its test
-                // restatement depends on this replaced side build.
+                // The tester's work is still in force. Retry the side
+                // build and wait for a verdict with current provenance.
                 let original = self.work(p, "builder", tested).await.map_err(|mut e| {
                     if let Some(r) = e.downcast_mut::<Replaced>() {
-                        r.kind = "tester".into();
-                        r.id = id.into();
+                        r.dependency = Dependency::SideBuild(id.into());
                     }
                     e
                 })?;
@@ -819,6 +930,38 @@ pub struct Replaced {
     pub current: String,
     pub kind: String,
     pub id: String,
+    dependency: Dependency,
+}
+
+#[derive(Debug)]
+enum Dependency {
+    Direct,
+    Input(String),
+    Repack(String),
+    SideBuild(String),
+}
+
+impl Replaced {
+    pub fn retry(&self) -> bool {
+        !matches!(self.dependency, Dependency::Repack(_))
+    }
+
+    pub fn recover(&self, p: &mut Plan) {
+        let refused = p.waiting.contains_key(&self.id);
+        if self.retry() && !refused && !p.retried.contains_key(&self.id) {
+            p.retries.insert(self.id.clone(), self.kind.clone());
+            return;
+        }
+        // Keep following an accepted input retry until there is a
+        // complete replacement. The next attempt can itself be not-run.
+        let parent = match &self.dependency {
+            Dependency::Input(package) if refused => package,
+            Dependency::Repack(package) => package,
+            Dependency::SideBuild(run) => run,
+            _ => return,
+        };
+        p.waiting.insert(parent.clone(), self.id.clone());
+    }
 }
 
 // Include the event's planned count whenever present. Removing or

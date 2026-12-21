@@ -1991,7 +1991,7 @@ async fn builder_reuse_without_tree_requires_both_commits_to_match() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replaced_build_under_reused_tests_retries_the_artifact_run() {
+async fn replaced_build_under_reused_tests_recovers_the_build_before_fresh_tests() {
     let (f, running) = memory().await;
     f.seed().await;
     let side = "20261218-161005-100005";
@@ -2013,21 +2013,81 @@ async fn replaced_build_under_reused_tests_retries_the_artifact_run() {
     run["id"] = json!(artifact_run);
     run["reused"] = json!({"from":source["id"],"how":"pass","host":"test-a"});
     f.result(source).await;
+    f.result(run.clone()).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(side));
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [side]);
+    assert_eq!(p.retries[side], "builder");
+    // Resume an old writer's queue, which targeted the artifact run.
+    let h = f.hub("deploy");
+    let (mut saved, rev) = Plan::load(h).await.unwrap();
+    saved.retries.clear();
+    saved.retries.insert(artifact_run.into(), "tester".into());
+    saved.save(h, rev).await.unwrap();
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.reply("tester", "req.tester.again", Reply::refused("run is still in force")) =>
+            panic!("retried the test before its side build"),
+    };
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [side]);
+    let next = "20261218-190000-101010";
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("builder", "req.builder.again", json!({"id":next}))
+    );
+    assert_eq!(retry.body["id"], side);
+    assert!(p.retries.is_empty() && p.flight.is_none());
+    assert_eq!(p.waiting[artifact_run], side);
+    let mut repaired = f.work("builder", "build", side).await;
+    repaired.as_object_mut().unwrap().remove("replaced");
+    repaired["id"] = json!(next);
+    f.result(repaired).await;
+    // A new ID restating the same stale verdict is no better.
+    run["id"] = json!("20261218-190001-101010");
     f.result(run).await;
     let p = f.tick().await;
     assert!(p.flight.is_none() && p.blocked.unwrap().contains(side));
-    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [artifact_run]);
-    assert_eq!(p.retries[artifact_run], "tester");
-    let (p, retry) = tokio::join!(
-        f.tick(),
-        f.answer(
+    assert!(p.retries.is_empty());
+    let mut fresh = f.work("tester", "run", RUN).await;
+    fresh["id"] = json!("20261218-190002-101010");
+    f.result(fresh).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn still_in_force_retires_only_the_refused_attempt() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert_eq!(f.tick().await.retries[RUN], "tester");
+    let refuse = || {
+        f.reply(
             "tester",
             "req.tester.again",
-            json!({"id":"20261218-190000-101010"})
+            Reply::refused("run is still in force"),
         )
-    );
-    assert_eq!(retry.body["id"], artifact_run);
-    assert!(p.retries.is_empty() && p.flight.is_none());
+    };
+    let (p, retry) = tokio::join!(f.tick(), refuse());
+    assert_eq!(retry.body["id"], RUN);
+    assert!(p.retries.is_empty() && p.retried.is_empty());
+    assert_eq!(p.waiting[RUN], RUN);
+    assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = refuse() => panic!("retried a permanent refusal"),
+    };
+    assert!(p.flight.is_none() && p.retries.is_empty());
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    let mut fresh = f.work("tester", "run", RUN).await;
+    fresh.as_object_mut().unwrap().remove("replaced");
+    fresh["id"] = json!(FRESH_RUN);
+    f.result(fresh).await;
+    assert_eq!(f.tick().await.flight.unwrap().op().build, BUILD);
     running.stop().await.unwrap();
 }
 
@@ -2539,7 +2599,7 @@ async fn packed_maker_requires_a_gate_with_base_or_ready_without_base() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn replaced_packed_maker_retries_the_landed_ask_then_the_package() {
+async fn replaced_packed_maker_retries_the_landed_ask_and_waits_for_repacking() {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
     let (artifact, _) = packed_reuse(&f, "gate").await;
@@ -2559,9 +2619,51 @@ async fn replaced_packed_maker_retries_the_landed_ask_then_the_package() {
     let mut replacement = f.work("builder", "build", BUILD).await;
     replacement["id"] = json!(next);
     f.result(replacement).await;
-    let p = f.tick().await;
+    // The previous deploy queued the package even though only its input
+    // was replaced. Loading that queue must not ask for the package.
+    let h = f.hub("deploy");
+    let (mut saved, rev) = Plan::load(h).await.unwrap();
+    saved.retries.insert(PACKAGE.into(), "builder".into());
+    saved.save(h, rev).await.unwrap();
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.reply("builder", "req.builder.again", Reply::refused("build is still in force")) =>
+            panic!("retried the still-current package"),
+    };
     assert!(p.flight.is_none());
+    assert!(p.retries.is_empty());
+    assert_eq!(p.waiting[PACKAGE], FRESH_BUILD);
+    // Now a fresh override replaced the package itself. It is finally
+    // eligible for again. A signed order cannot change to the new build.
+    replace(f.hub("builder"), &format!("doc.builder.build.{PACKAGE}")).await;
+    let p = f.tick().await;
     assert_eq!(p.retries.keys().collect::<Vec<_>>(), [PACKAGE]);
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.reply(
+            "builder",
+            "req.builder.again",
+            Reply::refused("build is still in force")
+        )
+    );
+    assert_eq!(retry.body["id"], PACKAGE);
+    assert!(p.flight.is_none() && p.retries.is_empty());
+    assert_eq!(p.waiting[PACKAGE], PACKAGE);
+    let mut pass = f.work("tester", "run", RUN).await;
+    pass["id"] = json!(FRESH_RUN);
+    pass["build"] = json!(next);
+    pass["asked"]["event"]["build"] = json!(next);
+    f.result(pass).await;
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.reply("builder", "req.builder.again", Reply::refused("build is still in force")) =>
+            panic!("a signed package retry blocked another rollout"),
+    };
+    let flight = p.flight.as_ref().unwrap();
+    assert_eq!(flight.op().build, next);
+    assert!(flight.request.is_none());
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["release"]["build"], BASE);
     running.stop().await.unwrap();
 }
 
@@ -2622,7 +2724,8 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains(maker));
-    assert!(p.retries.contains_key(PACKAGE));
+    assert!(p.retries.is_empty());
+    assert_eq!(p.waiting[PACKAGE], input);
     running.stop().await.unwrap();
 }
 
@@ -2725,10 +2828,35 @@ async fn retry_the_packed_version_even_after_the_unit_moves_on() {
     assert_eq!(retry.body["id"], replacement);
     assert!(tick.await.flight.is_none());
     old["id"] = json!(next);
-    f.publish("builder", "built", old).await;
+    old["asked"] = f.work("builder", "build", input).await["asked"].clone();
+    f.result(old).await;
     let p = f.tick().await;
-    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [PACKAGE]);
+    assert!(p.retries.is_empty());
+    assert_eq!(p.waiting[PACKAGE], input);
     assert!(p.flight.is_none());
+    // Only a new package naming the fresh input and its own verdict
+    // permit the release. Replaying the old package cannot change that.
+    let mut package = f.work("builder", "build", PACKAGE).await;
+    let repacked = "20261218-191003-abcdef";
+    package["id"] = json!(repacked);
+    package["packed"][0]["build"] = json!(next);
+    f.result(package).await;
+    assert!(f.tick().await.flight.is_none());
+    let mut pass = f.work("tester", "run", "20261218-172235-123456").await;
+    pass["id"] = json!("20261218-191004-abcdef");
+    pass["build"] = json!(repacked);
+    pass["asked"]["event"]["build"] = json!(repacked);
+    f.result(pass).await;
+    let mut replay = f.work("builder", "build", PACKAGE).await;
+    replay.as_object_mut().unwrap().remove("asked");
+    f.publish("builder", "built", replay).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, repacked);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["release"]["build"], repacked);
     running.stop().await.unwrap();
 }
 
