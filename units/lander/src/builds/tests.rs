@@ -443,3 +443,109 @@ async fn worker_role_and_binding_are_part_of_the_original_ask() {
     env.remove("model");
     assert!(g.pass().await.is_err());
 }
+
+fn landed_artifact(maker: &Value, version: &str) -> Value {
+    let mut a = fixture!("builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed");
+    for k in [
+        "repo",
+        "unit",
+        "host",
+        "tree",
+        "steps",
+        "status",
+        "recipe_rev",
+    ] {
+        a[k] = maker[k].clone();
+    }
+    a["version"] = json!(version);
+    a["reused"] = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
+    for k in ["repo", "unit"] {
+        a["asked"]["event"]["body"][k] = a[k].clone();
+    }
+    a["asked"]["event"]["body"]["cold"] = json!(false);
+    a
+}
+
+async fn packed_proof(id: &Value, version: &str, docs: &[&Value]) -> Result<DispatchPass> {
+    let (hub, _) = MemoryHub::scripted();
+    let builder = hub.connect("builder");
+    for d in docs {
+        builder
+            .doc_create(&format!("{BUILD}.{}", string(&d["id"])), (*d).clone())
+            .await
+            .unwrap();
+    }
+    let build = json!({"id":"release","host":"build-a","packed":[{"unit":"demo","version":version,"build":id,"platform":"linux","arch":"x86_64"}]});
+    let want = Want {
+        target: Target {
+            repo: "demo",
+            issue: 11,
+            pr: 11,
+            head: "",
+            main: "",
+        },
+        unit: "release",
+        platform: "linux-x86_64",
+        tree: "",
+        build_recipe: 1,
+        test_recipe: 1,
+        packed: &BTreeMap::from([("demo".into(), version.into())]),
+    };
+    let mut proof = DispatchPass::default();
+    proof
+        .packed_inputs(&hub.connect("lander"), &want, &build)
+        .await?;
+    Ok(proof)
+}
+
+#[tokio::test]
+async fn packed_work_id_requires_a_current_landed_artifact_and_its_producer() {
+    let mut gate = Gate::new();
+    gate.direct();
+    let version = "c".repeat(40);
+    for maker in [&gate.build, &gate.maker] {
+        let artifact = landed_artifact(maker, &version);
+        assert_ne!(artifact["head"], version);
+        assert_ne!(artifact["head"], maker["head"]);
+        assert_ne!(artifact["base_sha"], maker["base_sha"]);
+        let work = &maker["id"];
+        for id in [work, &artifact["id"]] {
+            let pass = packed_proof(id, &version, &[maker, &artifact])
+                .await
+                .unwrap();
+            assert_eq!(pass.records.len(), 2);
+            for doc in [maker, &artifact] {
+                assert!(
+                    pass.records
+                        .contains_key(&format!("{BUILD}.{}", string(&doc["id"])))
+                );
+            }
+            for replaced in [0, 1] {
+                let mut docs = [maker.clone(), artifact.clone()];
+                docs[replaced]["replaced"] = json!({"by":"20261218-190000-1f2e3d"});
+                assert!(
+                    packed_proof(id, &version, &[&docs[0], &docs[1]])
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        assert!(packed_proof(work, &version, &[maker]).await.is_err());
+        for (path, val) in [
+            ("/version", json!("b".repeat(40))),
+            ("/base_sha", json!("b".repeat(40))),
+            ("/tree", json!("b".repeat(40))),
+            ("/host", json!("different")),
+            ("/reused/from", json!("20261218-190000-1f2e3d")),
+        ] {
+            let mut wrong = artifact.clone();
+            *wrong.pointer_mut(path).unwrap() = val;
+            assert!(
+                packed_proof(work, &version, &[maker, &wrong])
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+    }
+}

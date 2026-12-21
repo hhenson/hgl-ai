@@ -198,6 +198,35 @@ struct Work {
     original: Value,
 }
 
+// The builder packs work(found), so a package can name the producing
+// gate or Ready build. Scan once per release, only when a reverse lookup
+// is needed. These are candidates; work() rereads both records for proof.
+async fn landed_artifacts(h: &dyn Hub, w: &Want<'_>) -> Result<BTreeMap<String, String>> {
+    let prefix = format!("{BUILD}.");
+    let mut by_work = BTreeMap::new();
+    for key in h.doc_keys(&prefix).await? {
+        let Some(doc) = h.doc_get(&key).await? else {
+            continue;
+        };
+        let d = &doc.value;
+        if d["purpose"] == "artifact"
+            && let Some(from) = d["reused"]["from"].as_str()
+            && let Some(id) = key.strip_prefix(&prefix)
+            && d["id"] == id
+            && d["repo"] == w.target.repo
+            && platform(d) == w.platform
+            && w.packed
+                .get(string(&d["unit"]))
+                .is_some_and(|v| d["version"] == *v)
+            && d["head"] == d["base_sha"]
+            && complete(d)
+        {
+            by_work.insert(from.to_owned(), id.to_owned());
+        }
+    }
+    Ok(by_work)
+}
+
 impl DispatchPass {
     async fn read(&mut self, h: &dyn Hub, kind: &str, id: &str) -> Result<Value> {
         ensure!(valid_id(id), "invalid work id");
@@ -268,6 +297,7 @@ impl DispatchPass {
         }
         let mut expected = w.packed.clone();
         let mut ids = BTreeSet::from([string(&build["id"])]);
+        let mut artifacts = None;
         for row in build["packed"]
             .as_array()
             .context("missing packed inputs")?
@@ -284,13 +314,33 @@ impl DispatchPass {
                     && row["without"].is_null(),
                 "wrong packed input"
             );
-            let input = self.work(h, BUILD, id).await?.record;
+            let named = self.work(h, BUILD, id).await?;
+            let artifact =
+                if named.record["purpose"] == "artifact" && named.record["version"] == version {
+                    named
+                } else {
+                    let index = match &artifacts {
+                        Some(index) => index,
+                        None => artifacts.insert(landed_artifacts(h, w).await?),
+                    };
+                    let statement = index
+                        .get(id)
+                        .context("missing landed artifact for packed work")?;
+                    let found = self.work(h, BUILD, statement).await?;
+                    ensure!(found.original["id"] == id, "packed work changed");
+                    found
+                };
+            let input = artifact.record;
+            // The unit version is the last change to its directory. It can
+            // predate the main commit at which the artifact was built.
             ensure!(
                 input["repo"] == w.target.repo
                     && input["purpose"] == "artifact"
                     && input["unit"] == unit
-                    && input["head"] == version
-                    && input["base_sha"] == version
+                    && input["head"].is_string()
+                    && input["base_sha"] == input["head"]
+                    && input["host"] == artifact.original["host"]
+                    && build.get("host").is_none_or(|host| host == &input["host"])
                     && input["version"] == version
                     && platform(&input) == w.platform,
                 "wrong artifact"
