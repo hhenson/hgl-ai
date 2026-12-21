@@ -68,10 +68,12 @@ the command line.
    deploy roles. Leave the `manifests` setting out of their profiles.
    The two roles need different versions:
 
-   - The agent checks each order's target version of its own units, and
-     the release list of a target package. Its profile needs the complete
-     `[agent]` table with this host's platform. Each unit in `agent.units`
-     needs a version for that platform before the agent is staged.
+   - The agent checks each order's target version of its own units.
+     Whenever the wanted set includes `release`, an ordinary order for
+     any unit rechecks that whole set, so an agent with only `tree` also
+     needs the wanted release pair. A signed or override order of
+     `release` needs its own. Each unit in `agent.units` needs a version
+     for this host's platform before the agent is staged.
    - The service makes the same checks for the whole fleet, and checks
      compatibility between units. Supply the target's wanted version and
      the version it replaces on each host. For every other unit on any
@@ -79,15 +81,22 @@ the command line.
      Staging cannot see the fleet, so compare the archive with
      `doc.deploy.set` and the host reports before a roll.
 
-   Before a rollout stage a table with only the new versions. A staged
-   version never changes. Take the files from the landing commit:
-   staging checks the digest, contract and unit but cannot confirm the
-   commit. An archived file without a review stops staging and fails
-   doctor. After an interruption repeat the same table. A deploy role
-   staged before this archive receives the location with the first
-   versions. Restart it afterwards. If its `manifests` was set by hand,
-   stage every version it needs together with its program and without
-   that setting. The deploy agent on macOS remains refused (#2777).
+   Both profiles need `repo` and `keys.install`. The service needs
+   `signer` and the agent its complete `[agent]` table. A pinned profile
+   cannot be completed later. Before a rollout stage a table with only
+   the new versions. A staged version never changes. Take the files from
+   the landing commit: staging checks the digest, contract and unit but
+   cannot confirm the commit. An archived file without a review stops
+   staging and fails doctor. After an interruption repeat the same
+   table.
+
+   A deploy role staged before this archive receives the location with
+   the first versions, so supply every version it needs in that table
+   and restart the role afterwards. Until then repeating the service's
+   program leaves it unchanged, and the agent's is refused. If
+   `manifests` was set by hand, stage the versions together with the
+   program and without that setting. The deploy agent on macOS remains
+   refused (#2777).
 
    The command tree is `.local/bin/v3` under the role home, inside cap's
    existing read grant. Only commands, manifests and reviewed skills go

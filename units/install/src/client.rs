@@ -483,7 +483,12 @@ impl Host {
     /// Deploy reads any version it finds, so each file needs a pin, and each
     /// staged reader has to look there.
     pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
-        launch::Bundle::default().reconcile(self, settings)?;
+        let staged = launch::Bundle::default();
+        staged.reconcile(self, settings)?;
+        ensure!(
+            staged.has_manifests(self, settings),
+            "no archived manifests"
+        );
         for app in launch::READERS {
             ensure!(
                 !settings.program.contains_key(app) || launch::located(self, app)?,

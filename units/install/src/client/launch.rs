@@ -37,6 +37,48 @@ pub(super) fn located(host: &Host, app: &str) -> Result<bool> {
     Ok(location(&reader_settings(host, app)?).and_then(|v| v.as_str()) == root.to_str())
 }
 
+fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
+    table
+        .get(key)
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("missing deploy setting {key}"))
+}
+
+// A pinned profile cannot be completed later. Without these deploy either
+// does not load or rejects every order.
+fn check_deploy(settings: &toml::Table) -> Result<()> {
+    setting(settings, "repo")?;
+    let keys = settings.get("keys").and_then(|v| v.as_table());
+    let list = |name: &str| -> Result<Vec<&str>> {
+        let Some(value) = keys.and_then(|t| t.get(name)) else {
+            return Ok(vec![]);
+        };
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|key| key.as_str().filter(|key| is_user_key(key)))
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| value.is_array())
+            .with_context(|| format!("deploy setting keys.{name} needs public user keys"))
+    };
+    let install = list("install")?;
+    ensure!(!install.is_empty(), "missing deploy setting keys.install");
+    let restart = list("restart")?;
+    ensure!(
+        !install.iter().any(|key| restart.contains(key)),
+        "deploy install and restart keys overlap"
+    );
+    Ok(())
+}
+
+fn is_user_key(key: &str) -> bool {
+    key.len() == 56
+        && key.starts_with('U')
+        && key.bytes().all(|c| matches!(c, b'A'..=b'Z' | b'2'..=b'7'))
+}
+
 // Deploy's required `[deploy.agent]` fields. Its platform is what the host
 // reports and what deploy checks a manifest against.
 fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
@@ -44,22 +86,15 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
         .get("agent")
         .and_then(|v| v.as_table())
         .context("missing agent settings")?;
-    let text = |t: &toml::Table, key: &str| {
-        t.get(key)
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .with_context(|| format!("missing agent setting {key}"))
-    };
     let absolute = |t: &toml::Table, key: &str| -> Result<()> {
         ensure!(
-            Path::new(&text(t, key)?).is_absolute(),
+            Path::new(setting(t, key)?).is_absolute(),
             "agent setting {key} must be absolute"
         );
         Ok(())
     };
     ensure!(
-        text(agent, "platform")? == platform(),
+        setting(agent, "platform")? == platform(),
         "agent platform is not {}",
         platform()
     );
@@ -74,10 +109,10 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
         for key in ["helper", "stage", "binary"] {
             absolute(unit, key)?;
         }
-        text(unit, "artifact")?;
+        setting(unit, "artifact")?;
         ensure!(
             unit.get("service").is_some_and(|v| v.is_bool()),
-            "missing agent setting service"
+            "missing deploy setting service"
         );
     }
     Ok(units.keys().cloned().collect())
@@ -330,6 +365,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
                         file.strip_prefix(&root)?
                     );
                 }
+                host.managed.release_below(&root);
             }
             host.managed.release_below(&root);
         }
@@ -370,6 +406,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
     }
 
     fn check_agent(&self, host: &Host, settings: &Settings, table: &toml::Table) -> Result<()> {
+        check_deploy(table)?;
         for unit in agent_units(table)? {
             ensure!(
                 self.archived(host, settings, &unit)?,
@@ -378,6 +415,16 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
             );
         }
         Ok(())
+    }
+
+    pub(super) fn has_manifests(&self, host: &Host, settings: &Settings) -> bool {
+        let root = host.base.join(MANIFESTS);
+        let staged = settings.files.keys().map(|key| host.home.join(key));
+        self.0
+            .keys()
+            .cloned()
+            .chain(staged)
+            .any(|path| path.starts_with(&root))
     }
 
     // Look at this input and at versions staged before it.
@@ -488,6 +535,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
                     self.check_agent(host, settings, &p.settings)?;
                     " agent"
                 } else {
+                    check_deploy(&p.settings)?;
+                    setting(&p.settings, "signer")?;
                     " serve"
                 }
             }
@@ -527,6 +576,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
     // A retry reuses matching files.
     pub(super) fn check(self, host: &Host, s: &mut Settings) -> Result<Ready> {
         let archive = host.base.join(MANIFESTS);
+        let has_manifests = self.has_manifests(host, s);
         let mut pending = vec![];
         let mut moved = BTreeMap::new();
         for (path, input) in self.0 {
@@ -562,6 +612,18 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
                 && old != pin
             {
                 ensure!(relocated(host, &path, &input)?, "staged artifact changed");
+                // Nothing to read at the new location yet. A repeated stage
+                // leaves the reader as it is.
+                if !has_manifests {
+                    let app = path.file_stem().and_then(|v| v.to_str());
+                    let current = reader_settings(host, app.context("invalid destination")?)?;
+                    ensure!(
+                        location(&current).is_none(),
+                        "supply the reviewed manifests to move a deploy location set by hand"
+                    );
+                    s.files.insert(key, old);
+                    continue;
+                }
                 moved.insert(key, pin.sha);
                 pending.push((path, input));
                 continue;
@@ -867,10 +929,15 @@ pub(crate) mod fixtures {
         Ok(())
     }
 
+    fn fixture_key() -> String {
+        format!("U{}", "A".repeat(55))
+    }
+
     // Every field deploy requires of an agent (units/deploy/src/local.rs).
     fn agent_profile(platform: &str) -> String {
         format!(
-            "repo='example'\n[keys]\ninstall=['UFIXTURE']\nrestart=[]\n[agent]\nplatform='{platform}'\nlock='/fixture/lock'\nreboot='/fixture/reboot'\n[agent.units.tree]\nhelper='/fixture/helper'\nstage='/fixture/stage'\nbinary='/fixture/tree'\nartifact='compile/hgl-ai-tree'\nservice=false\n"
+            "repo='example'\n[keys]\ninstall=['{key}']\nrestart=[]\n[agent]\nplatform='{platform}'\nlock='/fixture/lock'\nreboot='/fixture/reboot'\n[agent.units.tree]\nhelper='/fixture/helper'\nstage='/fixture/stage'\nbinary='/fixture/tree'\nartifact='compile/hgl-ai-tree'\nservice=false\n",
+            key = fixture_key(),
         )
     }
 
@@ -906,7 +973,14 @@ pub(crate) mod fixtures {
                 path: write("entry", code)?,
                 manifest: "unit.toml".into(),
                 sha256: digest(code.as_bytes()),
-                settings: toml::from_str(&agent_profile(platform()))?,
+                settings: {
+                    let signer = if app == "deploy" {
+                        "signer='/fixture/signer'\n"
+                    } else {
+                        ""
+                    };
+                    toml::from_str(&format!("{signer}{}", agent_profile(platform())))?
+                },
             };
             // The file as staged before the archive existed.
             let file = reader_file(&host, app);
@@ -1032,7 +1106,26 @@ pub(crate) mod fixtures {
         let other = agent_profile("linux-riscv");
         for (text, reason) in [
             (other.as_str(), "agent platform is not"),
-            ("repo='example'\n", "missing agent settings"),
+            (
+                profile.split("[agent]").next().unwrap(),
+                "missing agent settings",
+            ),
+            (
+                &profile.replace("repo='example'\n", ""),
+                "missing deploy setting repo",
+            ),
+            (
+                &profile.replace("install=", "# "),
+                "missing deploy setting keys.install",
+            ),
+            (
+                &profile.replace("install=['U", "install=['S"),
+                "needs public user keys",
+            ),
+            (
+                &profile.replace("restart=[]", &format!("restart=['{}']", fixture_key())),
+                "keys overlap",
+            ),
             (
                 profile.split("[agent.units").next().unwrap(),
                 "missing agent units",
@@ -1043,7 +1136,7 @@ pub(crate) mod fixtures {
             ),
             (
                 &profile.replace("service=false\n", ""),
-                "agent setting service",
+                "deploy setting service",
             ),
         ] {
             let mut bundle = Bundle::default();

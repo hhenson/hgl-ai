@@ -501,6 +501,16 @@ fn a_growing_archive_stays_within_a_fixed_descriptor_budget() {
         ok(&limited(&["install", "stage"], &profile));
     }
     assert_eq!(fs::read_dir(f.base.join("manifests")).unwrap().count(), 150);
+    // One version with as many units, staged and then only reconciled.
+    let units = (0..64)
+        .map(|n| {
+            let name = format!("unit{n}");
+            a.entry(&format!("{name}/unit.toml"), &Archive::unit(&name))
+        })
+        .collect::<String>();
+    let profile = a.profile(&"e".repeat(40), &units);
+    ok(&limited(&["install", "stage"], &profile));
+    ok(&limited(&["install", "stage"], &profile));
     let out = limited(&["doctor", "--json"], "");
     let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert!(checks.iter().any(|c| c["name"] == "disk"));
@@ -535,8 +545,10 @@ cat "$root/$VERSION/tree/unit.toml"
             .stage("deploy", PLAYED)
             .replace("[program.'deploy']", &format!("[program.{app}]"));
         let settings = format!("[program.{app}.settings");
-        let common =
-            format!("{settings}]\nrepo='example'\nkeys={{install=['UFIXTURE'],restart=[]}}\n");
+        let common = format!(
+            "{settings}]\nrepo='example'\nkeys={{install=['U{}'],restart=[]}}\n",
+            "A".repeat(55)
+        );
         if app == "deploy" {
             return format!("{base}{common}signer='/fixture/signer'\n");
         }
@@ -633,6 +645,70 @@ cat "$root/$VERSION/tree/unit.toml"
             "stray",
         );
         assert_eq!(doctor(&f), "fail");
+    }
+
+    #[test]
+    fn incomplete_deploy_profiles_are_refused_before_they_are_pinned() {
+        for app in ["deploy", "deploy-agent"] {
+            let f = Fixture::new();
+            let a = Archive(&f);
+            let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+            let complete = format!("{}[manifests.{}]\n{tree}", profile(&f, app), "a".repeat(40));
+            for (setting, reason) in [
+                ("repo=", "deploy setting repo"),
+                ("keys=", "deploy setting keys.install"),
+            ] {
+                let cut = complete
+                    .lines()
+                    .filter(|line| !line.starts_with(setting))
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>();
+                let e = a.stage(&cut).unwrap_err();
+                assert!(e.contains(reason), "{e}");
+                assert!(!f.base.join(format!("services/{app}.toml")).exists());
+            }
+            a.stage(&complete).unwrap();
+        }
+    }
+
+    // Moving a reader to an archive with no versions would take away the
+    // manifests it finds today.
+    #[test]
+    fn a_program_retry_before_the_first_archive_keeps_the_reader() {
+        for (app, location) in [
+            ("deploy", None),
+            ("deploy", Some("/elsewhere")),
+            ("deploy-agent", None),
+        ] {
+            let f = Fixture::new();
+            let a = Archive(&f);
+            let version = "a".repeat(40);
+            let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+            let program = profile(&f, app);
+            let both = format!("{program}[manifests.{version}]\n{tree}");
+            a.stage(&both).unwrap();
+            rewind(&f, app, location);
+            let config = f.base.join(format!("services/{app}.toml"));
+            let before = fs::read_to_string(&config).unwrap();
+            let host = fs::read_to_string(&f.file).unwrap();
+            let result = a.stage(&program);
+            match (app, location) {
+                ("deploy", None) => result.unwrap(),
+                ("deploy", _) => {
+                    let e = result.unwrap_err();
+                    assert!(e.contains("supply the reviewed manifests"), "{e}");
+                }
+                _ => {
+                    let e = result.unwrap_err();
+                    assert!(e.contains("manifest for tree"), "{e}");
+                }
+            }
+            assert_eq!(fs::read_to_string(&config).unwrap(), before);
+            assert_eq!(fs::read_to_string(&f.file).unwrap(), host);
+            assert_eq!(doctor(&f), "fail");
+            a.stage(&both).unwrap();
+            ok(&start(&f, app, &version));
+        }
     }
 
     #[test]
