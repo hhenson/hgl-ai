@@ -100,14 +100,40 @@ struct Assignment {
     ended: bool,
     row: Value,
 }
+struct ActiveTurn {
+    seat: String,
+    legacy: Option<String>,
+    state: &'static str,
+    question: Option<String>,
+}
+
+struct ResultRequest {
+    ask: String,
+    pr: Option<u64>,
+    head: Option<String>,
+}
+
+impl ResultRequest {
+    fn matches(&self, selected: &Value) -> bool {
+        !selected.is_object()
+            || (self.pr.is_none_or(|n| selected["number"] == n)
+                && self.head.as_deref().is_none_or(|h| selected["head"] == h))
+    }
+}
+
 // The decision, delivery and admission can describe the same work.
 // Keep its first EVT place even when the seat changes.
 enum NoteState {
-    Pending { place: u64, ask: Option<String> },
+    Pending {
+        place: u64,
+        request: Option<Box<ResultRequest>>,
+    },
     Stale,
     // Admission retires the turn wait. A later decision can still
     // confirm the work at the note's original EVT place.
-    Retired { unconfirmed: Option<u64> },
+    Retired {
+        unconfirmed: Option<u64>,
+    },
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -146,7 +172,7 @@ pub(super) struct Work {
     note_states: BTreeMap<String, NoteState>,
     sendbacks: BTreeSet<String>,
     closed_notes: BTreeSet<u64>,
-    turns: BTreeMap<String, (String, String)>,
+    turns: BTreeMap<String, ActiveTurn>,
     progress: BTreeMap<(String, String), Value>,
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
@@ -289,7 +315,13 @@ impl Work {
             .entry(id.into())
             .or_insert_with(|| NoteState::Pending {
                 place: e.msg.place.seq,
-                ask: e.about["ask"].as_str().map(str::to_owned),
+                request: e.about["ask"].as_str().map(|ask| {
+                    Box::new(ResultRequest {
+                        ask: ask.into(),
+                        pr: e.about["pr"].as_u64(),
+                        head: e.head().map(str::to_owned),
+                    })
+                }),
             });
         if matches!(state, NoteState::Retired { .. }) {
             return;
@@ -342,6 +374,20 @@ impl Work {
         let place = e.msg.place.seq;
         self.unblock(place);
         let ask = e.about["ask"].as_str().map(str::to_owned);
+        if e.kind == "evt.roles.blocked" {
+            // The role event has no turn id. Match only a unique active seat.
+            let env = &e.msg.env;
+            let parts = env.seat_parts.as_ref().map(|s| fleet::address(&json!(s)));
+            let mut turns = self.turns.values_mut().filter(|turn| {
+                let names = env.seat.as_ref().zip(turn.legacy.as_ref());
+                parts.as_ref().is_none_or(|s| s == &turn.seat) && names.is_none_or(|(a, b)| a == b)
+            });
+            if let Some(turn) = turns.next()
+                && turns.next().is_none()
+            {
+                turn.question = ask.clone();
+            }
+        }
         self.wait(Wait::Owner { place, ask }, "owner", detail);
     }
     fn unblock(&mut self, origin: u64) {
@@ -356,7 +402,17 @@ impl Work {
     fn take_origin(&mut self, id: &str, place: u64) -> Option<(u64, Option<String>)> {
         match self.note_states.get_mut(id) {
             Some(NoteState::Retired { .. } | NoteState::Stale) => None,
-            Some(NoteState::Pending { place, ask }) => Some((*place, ask.take())),
+            Some(NoteState::Pending { place, request }) => {
+                // Recheck the result's own target at admission, even if the
+                // selected PR changed since the bridge took the note.
+                if request
+                    .as_ref()
+                    .is_some_and(|r| !r.matches(&self.row["pr"]))
+                {
+                    return None;
+                }
+                Some((*place, request.take().map(|r| r.ask)))
+            }
             None => Some((place, None)),
         }
     }
@@ -473,6 +529,13 @@ impl Work {
                     {
                         unconfirmed = Some(origin)
                     }
+                    "answer" | "report" | "build" | "test" if worker && (!primary || current) => {
+                        if let Some(ask) = ask.as_deref() {
+                            self.resolve_ask(ask, origin);
+                        } else if primary && let Some(ask) = e.about["ask"].as_str() {
+                            self.resolve_ask(ask, origin);
+                        }
+                    }
                     _ if !current => {}
                     // A binding's assign note follows its decision. Only a
                     // separate decision naming this note proves a later assignment.
@@ -480,13 +543,6 @@ impl Work {
                         let bound = fleet.binding(&b["seat"]).map_or(origin, |v| v.place);
                         self.unblock(origin.min(bound));
                         unconfirmed = Some(origin);
-                    }
-                    "answer" | "report" | "build" | "test" if worker => {
-                        if let Some(ask) = ask.as_deref() {
-                            self.resolve_ask(ask, origin);
-                        } else if primary && let Some(ask) = e.about["ask"].as_str() {
-                            self.resolve_ask(ask, origin);
-                        }
                     }
                     _ if directed(kind) => self.unblock(origin),
                     _ => {}
@@ -513,10 +569,18 @@ impl Work {
                 if name == "REVIEWING" {
                     self.waiting.remove(&Wait::Ready);
                 }
-                self.turns.insert(id, (seat, name.into()));
+                self.turns.insert(
+                    id,
+                    ActiveTurn {
+                        seat,
+                        legacy: e.msg.env.seat.clone(),
+                        state: name,
+                        question: None,
+                    },
+                );
             }
             "ended" | "failed" => {
-                self.turns.remove(&id);
+                let question = self.turns.remove(&id).and_then(|turn| turn.question);
                 if b["forge_has"] == false {
                     self.wait(
                         Wait::Push {
@@ -531,13 +595,17 @@ impl Work {
                 } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
                     self.wait(Wait::Allowance(seat), "allowance", "");
                 } else if b["outcome"] == "blocked" {
-                    // An end without a question confirms the existing block.
-                    // Keep the original question and its event position.
+                    // An end confirming the role's block must not recreate it
+                    // if the answer already arrived during this turn.
+                    let ask = e.about["ask"].as_str();
+                    if question.is_some_and(|q| ask.is_none_or(|id| id == q)) {
+                        return;
+                    }
                     let blocked = self
                         .waiting
                         .keys()
                         .any(|key| matches!(key, Wait::Owner { .. }));
-                    if !blocked || e.about["ask"].is_string() {
+                    if !blocked || ask.is_some() {
                         self.block(e, "");
                     }
                 }
@@ -591,7 +659,7 @@ impl Work {
                             self.unblock(binding.place);
                             self.bind(&b["seat"], &binding.row);
                         }
-                        self.turns.retain(|_, (s, _)| *s != seat);
+                        self.turns.retain(|_, turn| turn.seat != seat);
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.waiting
                             .entry(Wait::Bound(seat))
@@ -604,7 +672,7 @@ impl Work {
                         self.end(&seat);
                         self.waiting.remove(&Wait::Bound(seat.clone()));
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
-                        self.turns.retain(|_, (s, _)| *s != seat);
+                        self.turns.retain(|_, turn| turn.seat != seat);
                     }
                     "limited" => self.wait(Wait::Allowance(seat), "allowance", ""),
                     _ => {}
@@ -749,7 +817,7 @@ impl Work {
             return ("LANDING", "", "");
         }
         for state in ["CODING", "FIXING", "REVIEWING", "DEBUGGING", "TESTING"] {
-            if self.turns.values().any(|(_, s)| s == state) {
+            if self.turns.values().any(|turn| turn.state == state) {
                 return (
                     if state == "CODING" && self.fixing {
                         "FIXING"

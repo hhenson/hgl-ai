@@ -872,6 +872,42 @@ async fn owner_wait_keeps_the_blocked_question_through_turn_end() {
 }
 
 #[tokio::test]
+async fn owner_wait_stays_resolved_when_the_blocked_turn_ends_after_the_answer() {
+    for (seat, end_ask) in [
+        ("seat-a", None),
+        ("seat-a", Some("q-0123abcd")),
+        ("seat-a", Some("q-1234abcd")),
+        ("seat-b", None),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, mut end] = worker_turn("assign", "coordinator");
+        let mut blocked = example("evt.roles.blocked.v1", "blocked");
+        blocked["env"]["seat"] = json!(seat);
+        let mut answer = example("evt.owner.answer.v1", "accept");
+        answer["env"]["about"] = json!({"repo":"demo","issue":12});
+        blocked["env"]["about"]["ask"] = answer["body"]["id"].clone();
+        end["body"]["outcome"] = json!("blocked");
+        if let Some(ask) = end_ask {
+            end["env"]["about"]["ask"] = json!(ask);
+        }
+        for (i, event) in [taken, start, blocked, answer].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), 5).await;
+            let task = get(&c, "task.demo.12").await;
+            if seat != "seat-a" || end_ask == Some("q-1234abcd") {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_wait_does_not_return_after_review() {
     let mut review = decision("review", 115924);
     review["body"]["to"] = json!("seat-r");
@@ -1285,6 +1321,54 @@ async fn owner_wait_uses_each_coalesced_result_at_its_own_place() {
                 assert_eq!(task["state"]["for"], "owner");
             } else {
                 assert_eq!(task["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for (primary, secondary) in [(&a, &b), (&b, &b), (&b, &a)] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut block = park();
+        block["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":b,"ask":"second"});
+        let [mut first, mut start, mut end] = worker_turn("test", "tester");
+        let mut second = first.clone();
+        second["body"]["note"] = json!("note-0008-7c1e");
+        first["env"]["about"] =
+            json!({"repo":"demo","issue":12,"pr":18,"head":primary,"ask":"first"});
+        start["env"]["about"] = first["env"]["about"].clone();
+        second["env"]["about"] = json!({"repo":"demo","issue":12,"head":secondary,"ask":"second"});
+        if secondary == &b {
+            second["env"]["about"]["pr"] = json!(18);
+        }
+        for turn in [&mut start, &mut end] {
+            turn["body"]["notes"].as_array_mut().unwrap().push(json!({
+                "id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"
+            }));
+        }
+        let events = [
+            forge_pr_at("opened", &a),
+            ready_for(12, &a),
+            forge_pr_at("synchronized", &b),
+            block,
+            first,
+            second,
+            start,
+        ];
+        for (i, event) in events.into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), 8).await;
+            let task = get(&c, "task.demo.12").await;
+            if secondary == &b {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            } else {
+                assert_eq!(task["state"]["for"], "owner");
             }
         }
     }
