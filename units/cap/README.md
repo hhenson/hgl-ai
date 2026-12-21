@@ -51,3 +51,9 @@ warnings, checks tree shutdown and tries forbidden writes. Scope tests require
 user systemd. Set `HGL_AI_OOM_TESTS=1` for v2's optional over-limit cases.
 Inside a macOS builder the tests check the generated grants and refusal of
 nested launches. The same tests exercise live grants on an unconfined Mac.
+
+`tests.toml` runs `tests/hgl_ai_cap`, `tests/contracts`, `tests/cap` and
+`tests/integration` from an extracted pack, with `bin/hgl-ai` beside `tests/`.
+The test programs embed the contracts (`build.rs`) and `unit.toml`, so they need
+no checkout or compiler. Library cases behind the integration feature belong in
+a module named `integration`: the unit and integration steps select them by it.
