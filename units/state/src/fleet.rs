@@ -409,20 +409,32 @@ impl Fleet {
         let Some(ask) = e.about["ask"].as_str() else {
             return;
         };
-        let key = address(&b["notify"]);
-        if key.is_empty() {
-            return;
-        }
-        let test = e.unit == "tester";
+        // A bare notify names a control seat. Workers and topics carry
+        // their parts, so results can use the same key before a seat exists.
+        let key = match (e.field("notify").as_str(), e.field("notify_parts")) {
+            (Some(name), Value::Null) => format!("control.{}", token(name)),
+            (None, parts) if parts.is_object() => address(parts),
+            _ => return,
+        };
+        let (on, id) = if e.unit == "tester" {
+            ("test", "run_id")
+        } else {
+            ("build", "build_id")
+        };
         if e.kind.ends_with("not_run") {
-            let mut wait = json!({"on":if test{"test"}else{"build"},"result":"not-run","since":e.stamp,"ask":ask,"reason":b["reason"]});
-            wait[if test { "run_id" } else { "build_id" }] = b["id"].clone();
+            let mut wait =
+                json!({"on":on,"result":"not-run","since":e.stamp,"ask":ask,"reason":b["reason"]});
+            wait[id] = b["id"].clone();
             wait[e.unit] = b["host"].clone();
             if let Some(c) = b.get("not_run_cause") {
                 wait["cause"] = c.clone();
             }
             self.waits.insert(key.clone(), wait);
-        } else if self.waits.get(&key).is_some_and(|v| v["ask"] == ask) {
+        } else if self
+            .waits
+            .get(&key)
+            .is_some_and(|v| v["ask"] == ask && v["on"] == on)
+        {
             self.waits.remove(&key);
         } else {
             return;
@@ -574,4 +586,136 @@ fn host_tree(tree: &Value) -> Option<Value> {
         v["review"] = json!(false);
     }
     Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fold(fleet: &mut Fleet, docs: &mut BTreeMap<String, Value>, wire: &Value, seq: u64) {
+        let msg =
+            Message::decode(&serde_json::to_vec(wire).unwrap(), Place::new(EVENTS, seq)).unwrap();
+        let event = Event::new(&msg, utc_stamp(msg.env.time));
+        assert!(event.valid(), "invalid fixture for {}", event.kind);
+        fleet.fold(&event, docs);
+    }
+
+    fn check_result_wait(seat: &Value, key: &str, blocked: &Value, complete: &Value, on: &str) {
+        let ask = &blocked["env"]["about"]["ask"];
+        let mut other = complete.clone();
+        other["env"]["id"] = json!("completion-for-another-ask");
+        other["env"]["about"]["ask"] = json!("another-ask");
+        for before_seat in [false, true] {
+            let mut fleet = Fleet::default();
+            let mut docs = BTreeMap::new();
+            let pair = if before_seat {
+                [blocked, seat]
+            } else {
+                [seat, blocked]
+            };
+            fold(&mut fleet, &mut docs, pair[0], 1);
+            if before_seat {
+                assert!(!docs.contains_key(key));
+            } else {
+                assert!(docs[key].get("waits").is_none());
+            }
+            fold(&mut fleet, &mut docs, pair[1], 2);
+            let wait = docs[key]["waits"].clone();
+            assert_eq!(wait["on"], on);
+            assert_eq!(wait["result"], "not-run");
+            assert_eq!(&wait["ask"], ask);
+            let id = if on == "build" { "build_id" } else { "run_id" };
+            assert_eq!(wait[id], blocked["body"]["id"]);
+
+            fold(&mut fleet, &mut docs, &other, 3);
+            assert_eq!(docs[key]["waits"], wait);
+            fold(&mut fleet, &mut docs, complete, 4);
+            assert!(docs[key].get("waits").is_none());
+        }
+
+        let mut fleet = Fleet::default();
+        let mut docs = BTreeMap::new();
+        fold(&mut fleet, &mut docs, blocked, 1);
+        fold(&mut fleet, &mut docs, complete, 2);
+        assert!(!docs.contains_key(key));
+        fold(&mut fleet, &mut docs, seat, 3);
+        assert!(docs[key].get("waits").is_none());
+    }
+
+    #[test]
+    fn legacy_result_names_project_build_and_test_waits_to_control_seats() {
+        let seat = json!({
+            "env": {"id":"seat-online","kind":"evt.bridge.seat","v":1,
+                "time":"20261220T020000Z","sender":"bridge.host-a"},
+            "body": {"seat":{"kind":"control","name":"seat_a"},"host":"host-a",
+                "role":"controller","runtime":"codex","family":"gpt","model":"gpt-6.2-sol",
+                "state":"idle"}
+        });
+        for (on, blocked, complete) in [
+            (
+                "build",
+                include_str!(
+                    "../../../contracts/builder/evt.builder.not_run.v1.examples/ok/ready-worker.json"
+                ),
+                include_str!(
+                    "../../../contracts/builder/evt.builder.built.v1.examples/ok/ready-pass-asked.json"
+                ),
+            ),
+            (
+                "test",
+                include_str!(
+                    "../../../contracts/tester/evt.tester.not_run.v1.examples/ok/custom-topic.json"
+                ),
+                include_str!(
+                    "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/ready-worker.json"
+                ),
+            ),
+        ] {
+            let mut blocked: Value = serde_json::from_str(blocked).unwrap();
+            let mut complete: Value = serde_json::from_str(complete).unwrap();
+            if on == "test" {
+                blocked["body"]["kind"] = json!("release");
+            }
+            complete["env"]["about"] = blocked["env"]["about"].clone();
+            for event in [&mut blocked, &mut complete] {
+                remove(&mut event["body"], &["notify_parts"]);
+                event["body"]["notify"] = json!("seat_a");
+            }
+            check_result_wait(
+                &seat,
+                "doc.state.seat.control.seat_5fa",
+                &blocked,
+                &complete,
+                on,
+            );
+        }
+    }
+
+    #[test]
+    fn typed_tester_results_project_waits_to_the_named_worker() {
+        let mut seat: Value = serde_json::from_str(include_str!(
+            "../../../contracts/bridge/evt.bridge.seat.v1.examples/ok/bound.json"
+        ))
+        .unwrap();
+        let mut blocked: Value = serde_json::from_str(include_str!(
+            "../../../contracts/tester/evt.tester.not_run.v1.examples/ok/custom-topic.json"
+        ))
+        .unwrap();
+        let complete: Value = serde_json::from_str(include_str!(
+            "../../../contracts/tester/evt.tester.verdict.v1.examples/ok/ready-worker.json"
+        ))
+        .unwrap();
+        seat["body"]["seat"]["issue"] = json!(7);
+        seat["body"]["task"]["issue"] = json!(7);
+        blocked["env"]["about"] = complete["env"]["about"].clone();
+        blocked["body"]["notify_parts"] = complete["body"]["notify_parts"].clone();
+        blocked["body"]["kind"] = json!("release");
+        check_result_wait(
+            &seat,
+            "doc.state.seat.worker.impl.demo.7",
+            &blocked,
+            &complete,
+            "test",
+        );
+    }
 }
