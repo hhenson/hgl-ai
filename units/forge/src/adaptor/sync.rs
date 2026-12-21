@@ -10,7 +10,7 @@ use super::super::{ForgejoForge, MAX_JSON, MAX_LIST};
 use super::normalize::id;
 
 mod creation;
-pub(super) use creation::{activity_position, opening_head};
+pub(super) use creation::{activity_position, opening_head, reopen_boundary};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -141,6 +141,10 @@ pub(super) struct Progress {
     /// reads can raise the lower bound without moving this pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_position: Option<(u64, u64)>,
+    /// Reopen row and last branch activity already visible at reopen.
+    /// The two IDs live in separate provider histories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reopen_boundary: Option<(u64, u64)>,
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,
@@ -191,7 +195,7 @@ struct Target {
     head: Option<String>,
     created: DateTime<FixedOffset>,
     title_change: Option<DateTime<FixedOffset>>,
-    after_reopen: bool,
+    reopen: Option<u64>,
 }
 
 enum Source {
@@ -296,9 +300,10 @@ async fn pushes(
         let author = actor(&row["user"]).ok_or(UPSTREAM)?;
         let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
         close = None;
-        let after_reopen = reopen
+        let preceding_reopen = reopen
             .take()
-            .is_some_and(|(status, at)| status < row_id && at <= created);
+            .filter(|&(status, at)| status < row_id && at <= created)
+            .map(|(status, _)| status);
         // Forgejo inserts the comment and updates the issue in separate
         // writes. The signed revision bounds the read. The record itself
         // supplies the durable identity and exact target.
@@ -322,7 +327,7 @@ async fn pushes(
                 before: push.is_force_push.then(|| push.commit_ids[0].clone()),
                 head: push.commit_ids.last().cloned(),
                 created,
-                after_reopen,
+                reopen: preceding_reopen,
                 title_change: title_change
                     .take()
                     .filter(|(id, _)| *id > progress.through && *id < row_id)
@@ -341,7 +346,7 @@ async fn pushes(
                     && author == opener
                     && !push.is_force_push
                 {
-                    first_by_opener = Some((row_id, after_reopen));
+                    first_by_opener = Some((row_id, preceding_reopen.is_some()));
                 } else {
                     exact.push((row_id, commit.clone()));
                 }

@@ -67,32 +67,87 @@ pub(super) async fn prove_first_push(
     Err(UPSTREAM)
 }
 
+// A round trip while closed can have exactly the same endpoints as
+// the first push after reopening. Read the activity before checking
+// that this closure has reopened and no push row follows it yet.
+// Use the action ID so a late opening correction cannot shift the bound.
+pub(in crate::adaptor) async fn reopen_boundary(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    close: u64,
+) -> Option<(u64, u64)> {
+    let api = repo.repo_api(&repo.repo).ok()?;
+    let opener = super::actor(&pull["user"])?;
+    let feed = history(repo, &api, pr, opener, pull).await.ok()?;
+    let mut tip = feed.initial;
+    for action in &feed.updates {
+        tip = transition(action, &tip).ok()?;
+    }
+    if pull["head"]["sha"] != tip {
+        return None;
+    }
+    let activity = feed.updates.last()?["id"].as_u64()?;
+    let timeline = super::timeline(repo, &api, pr).await.ok()?;
+    let mut rows = timeline
+        .as_array()?
+        .iter()
+        .rev()
+        .filter(|row| matches!(row["type"].as_str(), Some("close" | "reopen" | "pull_push")));
+    let reopened = rows.next()?;
+    let closed = rows.next()?;
+    let id = reopened["id"].as_u64()?;
+    (closed["type"] == "close"
+        && closed["id"] == close
+        && reopened["type"] == "reopen"
+        && id > close)
+        .then_some((id, activity))
+}
+
 // Open periods have one row per update, including empty ranges. Only
 // between periods can activity lack a row. Match entire contiguous runs,
 // leaving enough edges for every later run. The final run must end at
 // the live tip, including when it already contains a published push.
 fn positions(
     tips: &[String],
+    updates: &[Value],
     targets: &[Target],
     progress: &super::Progress,
 ) -> Result<Vec<usize>, StatusCode> {
-    let updates = tips.len() - 1;
     let mut positions = Vec::with_capacity(targets.len());
     let mut consumed = 0;
-    for run in targets.chunk_by(|_, next| !next.after_reopen) {
+    for run in targets.chunk_by(|_, next| next.reopen.is_none()) {
         let remaining = targets.len() - positions.len();
-        let latest = updates.checked_sub(remaining).ok_or(UPSTREAM)?;
+        let latest = updates.len().checked_sub(remaining).ok_or(UPSTREAM)?;
         // A hook or scan can publish a timeline ID before its activity
         // position is verified. Locate the earliest complete match for
         // a published run independently of the live tip. The final
         // length check then rejects activity beyond that match until
         // the missing timeline rows arrive.
-        let first = if remaining == run.len() && run[0].id > progress.through {
+        let first = if remaining != run.len() {
+            consumed
+        } else if run[0].id > progress.through {
             latest
+        } else if let Some((reopen, activity)) = progress.reopen_boundary
+            && run[0].reopen == Some(reopen)
+        {
+            // Never trust a feed shorter than the one seen at reopen.
+            // A delayed reopen can already see open-period activity,
+            // so skip the prefix only if the full run fits after it.
+            // Earlier edges still count as visits below.
+            if updates.last().and_then(|row| row["id"].as_u64()) < Some(activity) {
+                return Err(UPSTREAM);
+            }
+            let prefix = updates.partition_point(|row| row["id"].as_u64() <= Some(activity));
+            if prefix <= latest {
+                consumed.max(prefix)
+            } else {
+                consumed
+            }
         } else {
             consumed
         };
-        let last = if run[0].after_reopen { latest } else { 0 };
+        let last = if run[0].reopen.is_some() { latest } else { 0 };
         let start = (first..=last)
             .find(|&start| {
                 run.iter().enumerate().all(|(offset, row)| {
@@ -108,7 +163,7 @@ fn positions(
         consumed = start + run.len();
         positions.extend(start..consumed);
     }
-    if consumed != updates {
+    if consumed != updates.len() {
         return Err(UPSTREAM);
     }
     Ok(positions)
@@ -133,7 +188,7 @@ pub(super) async fn prove_current(
     // An empty range occupies a row but supplies no target.
     let targets = match targets {
         [opening, rest @ ..]
-            if !opening.after_reopen
+            if opening.reopen.is_none()
                 && opening.before.is_none()
                 && (opening.head.as_ref() == Some(&initial)
                     || (opening.head.is_none() && rest.len() == updates.len())) =>
@@ -150,7 +205,7 @@ pub(super) async fn prove_current(
     if pull["head"]["sha"] != *tip {
         return Err(UPSTREAM);
     }
-    let positions = positions(&tips, targets, progress)?;
+    let positions = positions(&tips, &updates, targets, progress)?;
     let mut remaining = targets.iter().zip(positions).peekable();
     let mut visits = 0;
     let mut pending = progress.moves.as_slice();

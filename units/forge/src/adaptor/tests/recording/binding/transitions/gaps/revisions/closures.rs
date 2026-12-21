@@ -147,8 +147,11 @@ async fn a_verified_post_reopen_row_cannot_slide_to_a_later_visit() {
     assert_eq!(saved_progress(&restarted).await["through"], 87);
 }
 
-async fn published_after_reopen(scan: bool) -> (MemoryHub, Arc<StdMutex<Forge>>) {
-    let (bus, state, ingress, _) = reopened_with_push(&[], E, range(false, &[E])).await;
+async fn published_after_reopen(
+    scan: bool,
+    closed: &[&'static str],
+) -> (MemoryHub, Arc<StdMutex<Forge>>) {
+    let (bus, state, ingress, _) = reopened_with_push(closed, E, range(false, &[E])).await;
     if scan {
         assert!(ingress.reconcile().await.unwrap().is_empty());
     } else {
@@ -165,6 +168,102 @@ async fn published_after_reopen(scan: bool) -> (MemoryHub, Arc<StdMutex<Forge>>)
     (bus, state)
 }
 
+async fn bind_after_closed_round_trip(scan: bool, intermediate: &'static str) {
+    let (bus, state) = published_after_reopen(scan, &[intermediate, NEXT]).await;
+    let restarted = start(&bus, &state);
+    let ready = at(&restarted, &state, E);
+    let before = snapshots(&bus).len();
+    assert_eq!(apply(&restarted, &ready).await, Handled::Done);
+    let stored = bus.stored().len();
+    let retry = start(&bus, &state);
+    assert_eq!(apply(&retry, &ready).await, Handled::Done);
+    assert_eq!(bus.stored().len(), stored);
+    assert_eq!(
+        saved_progress(&retry).await["verified_position"],
+        json!([85, 4])
+    );
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), before + 1);
+    let bound = events.last().unwrap();
+    assert_eq!(bound.env.about.as_ref().unwrap().head.as_deref(), Some(E));
+    assert_eq!(bound.env.about.as_ref().unwrap().issue, Some(12));
+    assert_eq!(bound.body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_push_revisiting_a_closed_head_binds_after_restart() {
+    bind_after_closed_round_trip(false, E).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn scanned_push_revisiting_a_closed_head_binds_after_restart() {
+    bind_after_closed_round_trip(true, E).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_different_closed_head_does_not_block_the_first_published_push() {
+    for scan in [false, true] {
+        bind_after_closed_round_trip(scan, D).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_round_trip_does_not_hide_the_next_incomplete_open_round_trip() {
+    for scan in [false, true] {
+        let (bus, state) = published_after_reopen(scan, &[E, NEXT]).await;
+        // Even a feed regressing to the closed E still matches the live SHA.
+        state.lock().unwrap().ref_updates.truncate(3);
+        let restarted = start(&bus, &state);
+        let ready = at(&restarted, &state, E);
+        assert!(matches!(apply(&restarted, &ready).await, Handled::Stuck(_)));
+        state.lock().unwrap().ref_updates.extend([NEXT, E, NEXT, E]);
+        assert!(matches!(apply(&restarted, &ready).await, Handled::Stuck(_)));
+        assert_eq!(
+            saved_progress(&restarted).await["verified_position"],
+            json!([82, 1])
+        );
+        state
+            .lock()
+            .unwrap()
+            .timeline
+            .as_array_mut()
+            .unwrap()
+            .extend([push(86, NEXT), push(87, E)]);
+        let caught_up = start(&bus, &state);
+        assert_eq!(apply(&caught_up, &ready).await, Handled::Done);
+        assert_eq!(
+            saved_progress(&caught_up).await["verified_position"],
+            json!([87, 6])
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_reopen_can_already_see_the_first_push_in_activity() {
+    let (bus, state, ingress) = bound_after_empty_opening(8).await;
+    delivery(&ingress, lifecycle(&state, "closed"))
+        .await
+        .unwrap();
+    let reopen = lifecycle(&state, "reopened");
+    let ready = at(&ingress, &state, E);
+    update(&state, E, None);
+    delivery(&ingress, reopen).await.unwrap();
+    state
+        .lock()
+        .unwrap()
+        .timeline
+        .as_array_mut()
+        .unwrap()
+        .push(push(85, E));
+    let restarted = start(&bus, &state);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(apply(&start(&bus, &state), &ready).await, Handled::Done);
+    assert_eq!(
+        saved_progress(&restarted).await["verified_position"],
+        json!([85, 2])
+    );
+}
+
 fn catch_up_return(state: &StdMutex<Forge>) {
     state
         .lock()
@@ -177,7 +276,7 @@ fn catch_up_return(state: &StdMutex<Forge>) {
 
 async fn lag_after_publication(scan: bool) {
     for retry_return in [true, false] {
-        let (bus, state) = published_after_reopen(scan).await;
+        let (bus, state) = published_after_reopen(scan, &[]).await;
         // E85 was already published. The feed now ends at E87, while
         // the two new timeline rows are still waiting to be written.
         update(&state, HEAD, None);
@@ -231,7 +330,7 @@ async fn scan_publication_before_ready_keeps_its_post_reopen_position() {
 
 #[tokio::test(start_paused = true)]
 async fn a_partial_timeline_cannot_move_the_published_row_and_its_successor_together() {
-    let (bus, state) = published_after_reopen(false).await;
+    let (bus, state) = published_after_reopen(false, &[]).await;
     update(&state, HEAD, Some(86));
     update(&state, E, None);
     update(&state, HEAD, None);
@@ -263,7 +362,7 @@ async fn a_partial_timeline_cannot_move_the_published_row_and_its_successor_toge
 async fn published_reopen_row_allows_ready_when_the_histories_agree() {
     for scan in [false, true] {
         for returned in [false, true] {
-            let (bus, state) = published_after_reopen(scan).await;
+            let (bus, state) = published_after_reopen(scan, &[]).await;
             if returned {
                 update(&state, HEAD, None);
                 update(&state, E, None);

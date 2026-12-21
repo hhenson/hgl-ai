@@ -264,6 +264,18 @@ pub(in crate::adaptor) async fn observe_cursor(
     if !tracked && !assigned {
         return Ok((false, seen));
     }
+    // An unchanged reopen can hide a closed-period round trip. Save
+    // the first matching boundary even if the head itself is unchanged.
+    let mut observed_reopen = false;
+    if tracked
+        && let Observation::Snapshot { pull, .. } = observation
+        && let Some(close) = cursor["close_id"].as_u64()
+        && seen.reopen_boundary.is_none_or(|(id, _)| id < close)
+        && let Some(boundary) = sync::reopen_boundary(repo, pr, pull, close).await
+    {
+        seen.reopen_boundary = Some(boundary);
+        observed_reopen = true;
+    }
     let unpublished = cursor["unpublished"] == true;
     let legacy = !closed && !unpublished && cursor.get("open_head").is_none();
     let mut recovered = None;
@@ -367,7 +379,12 @@ pub(in crate::adaptor) async fn observe_cursor(
             None => false,
         };
         if last == Some(head) {
-            if !indexed && tracked && !legacy && !matches!(observation, Observation::Claim { .. }) {
+            if !indexed
+                && !observed_reopen
+                && tracked
+                && !legacy
+                && !matches!(observation, Observation::Claim { .. })
+            {
                 return Ok((moved, seen));
             }
         } else if seen.moves.is_empty() && first.is_none() {
