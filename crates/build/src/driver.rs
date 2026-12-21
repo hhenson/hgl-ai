@@ -220,8 +220,10 @@ pub struct Driven {
 
 /// The variables every step sees: `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR`,
 /// plus `CARGO_TARGET_DIR` and `TMPDIR` inside its build workspace.
+/// Set `HGL_AI_STRUCTURE_BASE` when the checkout has a base so stacked gates
+/// compare only the change on top of the projection.
 pub fn build_env(id: &str, ws: &Workspace) -> Vec<(String, String)> {
-    vec![
+    let mut env = vec![
         ("HGL_AI_BUILD_ID".to_string(), id.to_string()),
         ("HGL_AI_SRC".into(), ws.src.clone()),
         ("HGL_AI_BUILD_DIR".into(), ws.build.clone()),
@@ -231,7 +233,11 @@ pub fn build_env(id: &str, ws: &Workspace) -> Vec<(String, String)> {
             format!("{}/intermediates", ws.build),
         ),
         ("TMPDIR".into(), ws.tmp.clone()),
-    ]
+    ];
+    if let Some(base) = &ws.base_sha {
+        env.push(("HGL_AI_STRUCTURE_BASE".into(), base.clone()));
+    }
+    env
 }
 
 /// Local Cargo outputs are stable for a checkout and its selected toolchain. Cargo

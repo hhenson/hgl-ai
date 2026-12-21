@@ -521,6 +521,56 @@ fn another_checkout_cannot_publish_a_pass() {
 }
 
 #[test]
+fn projected_gate_steps_compare_against_the_prepared_base() {
+    let recipe = Recipe::parse(include_str!("../../../../recipes/hgl-ai.toml")).unwrap();
+    let mut build = Build::from_recipe(recipe);
+    let path = build.tmp.path().display().to_string();
+    let mut ws = Workspace {
+        src: path.clone(),
+        build: path.clone(),
+        tmp: path.clone(),
+        job: Some(path),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let key = "HGL_AI_STRUCTURE_BASE";
+    assert!(!super::build_env("gate", &ws).iter().any(|(k, _)| k == key));
+
+    let projected = "b".repeat(40);
+    ws.base_sha = Some(projected.clone());
+    build.opts.env = super::build_env("gate", &ws);
+    build.opts.gate = true;
+    build.opts.trigger = Trigger::PullRequest {
+        base: ws.base_sha.clone(),
+        full: true,
+    };
+    build.opts.only = Some(["structure", "v3", "v3-hub"].map(String::from).to_vec());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        let mut bases = step.env.iter().filter(|(k, _)| k == key).map(|(_, v)| v);
+        assert_eq!(bases.next(), Some(&projected), "{}", step.name);
+        assert_eq!(bases.next(), None);
+        pass()
+    });
+    let meta = Meta {
+        builder_job: true,
+        head: Some("a".repeat(40)),
+        base_sha: ws.base_sha.clone(),
+        ..Default::default()
+    };
+    let done = super::drive(
+        &exec,
+        &ws,
+        &build.recipe,
+        &meta,
+        &build.opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(statuses(&done.summary), [StepStatus::Pass; 3]);
+}
+
+#[test]
 fn a_marked_step_gets_the_prepared_base_or_the_local_pr_base() {
     let mut build = Build::new(&[("compare", &[])]);
     let env = &mut build.recipe.steps[0].env;
