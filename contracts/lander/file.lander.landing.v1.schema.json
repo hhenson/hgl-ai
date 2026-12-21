@@ -245,6 +245,28 @@
             "description": "A hub identity, as v2's check_publisher (crates/proto/src/events.rs) has it."
           },
           "description": "Who may override: the hub identities the lander obeys req.lander.override from."
+        },
+        "revoked": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "identity": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+                "description": "A hub identity, as in overriders: the sender of an evt.roles.receipt or evt.roles.signoff, as the hub stamped it."
+              },
+              "through_seq": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "A stream sequence of the EVT stream, inclusive: the lander leaves out this identity's messages at or before it and counts later ones. Absent leaves out all of them. The owner sets it to the sequence at which the new credential was issued, so the entry can stay for good."
+              }
+            },
+            "required": [
+              "identity"
+            ]
+          },
+          "description": "Added (hgl-ai#2420 comment 85928, point 1; replaces v2's publishers_current): optional, absent by default. Hub identities whose evt.roles.receipt and evt.roles.signoff the lander does not count, for an identity revoked for cause. A replaced key is not an entry: the receipt stands. A message left out shows as a missing review, and the status says why. The lander reads it with the rest of the settings at each gate and again before it merges. It stays here and out of doc.rules, which an agent can write."
         }
       },
       "required": [
