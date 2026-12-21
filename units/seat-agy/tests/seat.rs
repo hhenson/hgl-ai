@@ -741,8 +741,13 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
 }
 
 #[test]
-fn stale_sibling_credentials_cannot_sign_in_an_empty_active_layout() {
-    for (active, stale) in [(UNIFIED, LEGACY), (LEGACY, UNIFIED)] {
+fn stale_sibling_credentials_cannot_replace_a_missing_or_blank_active_token() {
+    for (active, stale, missing) in [
+        (UNIFIED, LEGACY, true),
+        (LEGACY, UNIFIED, true),
+        (UNIFIED, LEGACY, false),
+        (LEGACY, UNIFIED, false),
+    ] {
         let h = Host::new();
         let native = h.signed_in("agy-a");
         if active == LEGACY {
@@ -753,7 +758,11 @@ fn stale_sibling_credentials_cannot_sign_in_an_empty_active_layout() {
         fs::set_permissions(native.join(LEGACY), fs::Permissions::from_mode(0o600)).unwrap();
         let existing = h.where_("agy-a", 1).join(NATIVE);
         assert!(existing.join(active).is_symlink());
-        fs::write(native.join(active), " ").unwrap();
+        if missing {
+            fs::remove_file(native.join(active)).unwrap();
+        } else {
+            fs::write(native.join(active), " ").unwrap();
+        }
         fs::write(h.root.join("unchanged-login"), "").unwrap();
         fs::write(h.root.join("record-models"), "").unwrap();
         let login = h.pasted_login();
@@ -904,6 +913,36 @@ fn reimport_clears_only_the_restored_name_and_id_from_forgotten_sessions() {
         let req = json!({"account":"agy-a","binding":binding(1),"session":session,"out":h.root.join("out")});
         assert_eq!(h.request("export", req).result()["code"], code);
     }
+}
+
+#[test]
+fn failed_forgotten_record_cleanup_keeps_the_original_session() {
+    use hgl_ai_seat_agy::agy::session::TAG;
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1);
+    assert_eq!(h.run("agy-a", 1, NEON, None, "first").code, 0);
+    let conversation = dir.join(NATIVE).join("conversations/C1.pb");
+    let original = fs::read(&conversation).unwrap();
+    let tag = fs::read(dir.join(TAG)).unwrap();
+    let mark = dir
+        .parent()
+        .unwrap()
+        .join(".forgotten")
+        .join(dir.file_name().unwrap());
+    fs::create_dir_all(&mark).unwrap();
+    let file = h.root.join("bundle");
+    fs::write(&file, "C1\nreplacement").unwrap();
+    let tags = json!({"runtime":"agy","runtime_version":"1.6.2","account":"agy-a","model":NEON});
+    let req = json!({"account":"agy-a","binding":binding(1),"tags":tags,"model":NEON,"level":"full","in":file});
+    let out = h.request("import", req.clone());
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert_eq!(fs::read(&conversation).unwrap(), original);
+    assert_eq!(fs::read(dir.join(TAG)).unwrap(), tag);
+    assert_eq!(h.run("agy-a", 1, NEON, Some("C1"), "resume").code, 0);
+    fs::remove_dir(&mark).unwrap();
+    assert_eq!(h.request("import", req).code, 0);
+    assert_eq!(fs::read(conversation).unwrap(), b"replacement");
 }
 
 #[test]

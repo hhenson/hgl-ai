@@ -63,7 +63,7 @@ pub(super) fn nonblank(path: &Path) -> bool {
 /// Login, where and usage must all agree with the layout exposed to run.
 pub async fn active(cfg: &super::Config) -> Result<Option<&'static str>, super::NoVersion> {
     let dir = cfg.home.join(NATIVE);
-    let version = if both_layouts(&dir) {
+    let version = if has_candidate(&dir) {
         Some(super::version(cfg).await?)
     } else {
         None
@@ -71,10 +71,11 @@ pub async fn active(cfg: &super::Config) -> Result<Option<&'static str>, super::
     token(&dir, version.as_deref()).map_err(|e| super::NoVersion::other(e.to_string()))
 }
 
-pub fn both_layouts(dir: &Path) -> bool {
+// Even a sole remaining token can belong to an older or newer CLI.
+pub fn has_candidate(dir: &Path) -> bool {
     AGY_TOKEN_FILES
         .into_iter()
-        .all(|name| dir.join(name).symlink_metadata().is_ok())
+        .any(|name| dir.join(name).symlink_metadata().is_ok())
 }
 
 pub(super) fn for_version(version: Option<&str>) -> io::Result<&'static str> {
@@ -95,13 +96,10 @@ pub fn token(dir: &Path, version: Option<&str>) -> io::Result<Option<&'static st
     if !safe_login(dir) {
         return Err(io::Error::other("unsafe native login"));
     }
-    let name = if both_layouts(dir) {
-        for_version(version)?
-    } else if dir.join(UNIFIED).exists() {
-        UNIFIED
-    } else {
-        LEGACY
-    };
+    if !has_candidate(dir) {
+        return Ok(None);
+    }
+    let name = for_version(version)?;
     let source = if name == LEGACY && migration_alias(dir) {
         UNIFIED
     } else {
@@ -159,7 +157,12 @@ mod tests {
             hgl_ai_kit::adaptor::login::private_dir(&agy).unwrap();
             fs::write(agy.join(SIDECAR), "s").unwrap();
             fs::set_permissions(agy.join(SIDECAR), fs::Permissions::from_mode(0o600)).unwrap();
-            let present = |dir: &Path| token(dir, None).is_ok_and(|t| t.is_some());
+            let (version, other) = if name == UNIFIED {
+                ("1.6.1", "1.5.29")
+            } else {
+                ("1.5.29", "1.6.1")
+            };
+            let present = |dir: &Path| token(dir, Some(version)).is_ok_and(|t| t.is_some());
             assert!(!present(&agy));
             fs::write(agy.join(name), " \n").unwrap();
             use std::os::unix::fs::PermissionsExt as _;
@@ -167,6 +170,8 @@ mod tests {
             assert!(!present(&agy));
             fs::write(agy.join(name), "fixture").unwrap();
             assert!(present(&agy));
+            assert!(token(&agy, None).is_err());
+            assert_eq!(token(&agy, Some(other)).unwrap(), None);
             fs::remove_file(agy.join(name)).unwrap();
             assert!(!present(&agy));
             std::os::unix::fs::symlink("antigravity-oauth-token-unified-session", agy.join(name))

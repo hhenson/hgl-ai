@@ -98,13 +98,17 @@ pub struct Ready {
     pub capture: bool,
 }
 
-/// Validate all arguments before any CLI probe. Only coexisting native
-/// layouts need a version probe before preparing a new binding.
+/// Validate all arguments before probing the installed CLI's token layout.
 pub async fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
-    check_with_policy(cfg, a, super::command::seatbelt()).await
+    check_with_policy(cfg, a, super::command::seatbelt(), probe_version).await
 }
 
-async fn check_with_policy(cfg: &Config, a: &Args, seatbelt: bool) -> Result<Ready, String> {
+async fn check_with_policy(
+    cfg: &Config,
+    a: &Args,
+    seatbelt: bool,
+    probe: impl AsyncFnOnce(&Config, &Path) -> Result<String, String>,
+) -> Result<Ready, String> {
     let account = a
         .account
         .as_deref()
@@ -158,9 +162,9 @@ async fn check_with_policy(cfg: &Config, a: &Args, seatbelt: bool) -> Result<Rea
         if !auth::safe_login(&native) {
             return Err("unsafe native login".into());
         }
-        if auth::both_layouts(&native) {
+        if auth::has_candidate(&native) {
             let parent = if dir.is_dir() { &dir } else { &login };
-            version = Some(probe_version(cfg, parent).await?);
+            version = Some(probe(cfg, parent).await?);
         }
         if auth::token(&native, version.as_deref())
             .map_err(|e| e.to_string())?
@@ -413,6 +417,10 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
+    async fn fixture_check(cfg: &Config, args: &Args) -> Result<Ready, String> {
+        check_with_policy(cfg, args, false, async |_, _| Ok("1.6.1".into())).await
+    }
+
     fn config(root: &Path) -> Config {
         Config::resolve(
             &Settings {
@@ -495,7 +503,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (cfg, binding) = setup(d.path());
         let all = full(d.path(), &binding);
-        let ready = check(&cfg, &Args::parse(&all).unwrap()).await.unwrap();
+        let ready = fixture_check(&cfg, &Args::parse(&all).unwrap())
+            .await
+            .unwrap();
         assert_eq!(ready.binding.written(), "impl-demo#12");
         for (flag, why) in [
             ("--account", "run needs --account"),
@@ -505,7 +515,9 @@ mod tests {
             let i = all.iter().position(|a| a == flag).unwrap();
             let mut less = all.clone();
             less.drain(i..i + 2);
-            let err = check(&cfg, &Args::parse(&less).unwrap()).await.unwrap_err();
+            let err = fixture_check(&cfg, &Args::parse(&less).unwrap())
+                .await
+                .unwrap_err();
             assert!(err.starts_with(why), "{flag}: {err}");
         }
         // A binding that is not one, another's serves, a control seat alone.
@@ -513,7 +525,7 @@ mod tests {
         let i = other.iter().position(|a| a == "--serves").unwrap();
         other[i + 1] = "impl-demo#13".into();
         assert!(
-            check(&cfg, &Args::parse(&other).unwrap())
+            fixture_check(&cfg, &Args::parse(&other).unwrap())
                 .await
                 .unwrap_err()
                 .contains("not the binding's")
@@ -523,10 +535,16 @@ mod tests {
             r#"{"seat":{"kind":"control","name":"controller"},"number":1}"#,
         )
         .unwrap();
-        let err = check(&cfg, &Args::parse(&all).unwrap()).await.unwrap_err();
+        let err = fixture_check(&cfg, &Args::parse(&all).unwrap())
+            .await
+            .unwrap_err();
         assert!(err.contains("a control seat alone"), "{err}");
         std::fs::write(&binding, "not json").unwrap();
-        assert!(check(&cfg, &Args::parse(&all).unwrap()).await.is_err());
+        assert!(
+            fixture_check(&cfg, &Args::parse(&all).unwrap())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -537,7 +555,7 @@ mod tests {
         let i = a.iter().position(|x| x == "agy-a").unwrap();
         a[i] = "agy-b".into();
         assert!(
-            check(&cfg, &Args::parse(&a).unwrap())
+            fixture_check(&cfg, &Args::parse(&a).unwrap())
                 .await
                 .unwrap_err()
                 .contains("no login")
@@ -548,7 +566,7 @@ mod tests {
                 .join("antigravity-oauth-token-unified"),
         )
         .unwrap();
-        let err = check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap())
+        let err = fixture_check(&cfg, &Args::parse(&full(d.path(), &binding)).unwrap())
             .await
             .unwrap_err();
         assert!(err.contains("not signed in"), "{err}");
@@ -562,7 +580,9 @@ mod tests {
         let (cfg, binding) = setup(d.path());
         let mut a = full(d.path(), &binding);
         a.extend(["--resume".to_string(), "../elsewhere".to_string()]);
-        let ready = check(&cfg, &Args::parse(&a).unwrap()).await.unwrap();
+        let ready = fixture_check(&cfg, &Args::parse(&a).unwrap())
+            .await
+            .unwrap();
         let mut lines = Vec::new();
         let (ok, result) = run(&cfg, &ready, b"go on", |v| lines.push(v.clone())).await;
         assert!(!ok);
@@ -600,14 +620,23 @@ mod tests {
             fs::create_dir(native.join(auth::LEGACY)).unwrap();
             fs::create_dir(native.join(auth::SIDECAR)).unwrap();
             assert!(!auth::safe_login(&native));
-            let ready = check_with_policy(&cfg, &args, true).await.unwrap();
+            let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
+                panic!("prepared login must not need a native layout probe")
+            };
+            let ready = check_with_policy(&cfg, &args, true, no_probe)
+                .await
+                .unwrap();
             assert_eq!(ready.pinned, Some(name));
             verify_login(&cfg, &dir, Some(version), ready.pinned).unwrap();
             let link = dir.join(auth::NATIVE).join(auth::UNIFIED);
             fs::remove_file(&link).unwrap();
             symlink(&file, &link).unwrap();
             assert!(verify_login(&cfg, &dir, Some(version), ready.pinned).is_err());
-            assert!(check_with_policy(&cfg, &args, true).await.is_err());
+            assert!(
+                check_with_policy(&cfg, &args, true, no_probe)
+                    .await
+                    .is_err()
+            );
         }
     }
 }

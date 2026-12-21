@@ -195,10 +195,14 @@ fn read(file: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<tempfile::NamedTempFile> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     tmp.write_all(bytes)?;
-    tmp.persist(path)?;
+    Ok(tmp)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    stage(path, bytes)?.persist(path)?;
     Ok(())
 }
 
@@ -363,11 +367,17 @@ pub fn import(
     // Check the encoded size before replacing even an existing conversation.
     let encoded = encode_tag(&tag).map_err(|e| Refusal::new("not-accepted", e.to_string()))?;
     let dir = prepare(login, b).map_err(|e| Refusal::io("binding", e))?;
-    conversation(&dir, &tag.id)
-        .and_then(|file| write(&file, &data))
-        .and_then(|()| write(&dir.join(TAG), &encoded))
-        .map_err(|e| Refusal::io("saving conversation", e))?;
+    let saving = |e: io::Error| Refusal::io("saving conversation", e);
+    let file = conversation(&dir, &tag.id).map_err(saving)?;
+    let tag_file = dir.join(TAG);
+    // Stage both replacements first. The mark is itself replaced atomically.
+    // If its lookup, staging or publication fails, drop the temporary files
+    // without changing the binding's existing conversation or tag.
+    let staged_data = stage(&file, &data).map_err(saving)?;
+    let staged_tag = stage(&tag_file, &encoded).map_err(saving)?;
     clear_forgotten(login, b, &tag).map_err(|e| Refusal::io("the forgotten mark", e))?;
+    staged_data.persist(file).map_err(|e| saving(e.error))?;
+    staged_tag.persist(tag_file).map_err(|e| saving(e.error))?;
     Ok(tag)
 }
 
@@ -384,7 +394,10 @@ fn clear_forgotten(login: &Path, b: &Binding, tag: &Tag) -> io::Result<()> {
         .filter(|l| *l != tag.name && *l != tag.id)
         .map(|l| format!("{l}\n"))
         .collect();
-    write(&mark, kept.as_bytes())
+    if kept != text {
+        write(&mark, kept.as_bytes())?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
