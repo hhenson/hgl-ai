@@ -67,7 +67,37 @@ struct LaunchOptions {
     role: Role,
     writable: Vec<PathBuf>,
     read: Vec<PathBuf>,
+    credential: Option<PathBuf>,
     host: Option<PathBuf>,
+}
+
+// Derive the grant from the selected binding's parent, never from the link.
+fn login_file(
+    profile: Profile,
+    writable: &[PathBuf],
+    program: &Path,
+    args: &[OsString],
+) -> Option<PathBuf> {
+    let binding = match (profile, writable) {
+        (Profile::Reviewer, [session]) => session,
+        _ => writable.get(1)?,
+    };
+    let sessions = binding.parent()?;
+    if sessions.file_name()? != "sessions" {
+        return None;
+    }
+    let name = if program.file_name()? == "seat-codex" {
+        if args.first()? != "run" {
+            return None;
+        }
+        "auth.json"
+    } else {
+        ".credentials.json"
+    };
+    let file = sessions.parent()?.join(name);
+    let target = binding.join(name).read_link().ok()?;
+    (target.as_os_str() == file.as_os_str() && file.symlink_metadata().ok()?.is_file())
+        .then_some(file)
 }
 
 impl LaunchOptions {
@@ -99,6 +129,7 @@ impl LaunchOptions {
             .collect::<io::Result<Vec<_>>>()?;
         let role = profile.role();
         let mut read = vec![program.canonicalize()?];
+        let mut credential = None;
         let mut host = None;
         // The seat adaptor needs its binding document and checkout. A reviewer's
         // checkout can differ from the writable test tree.
@@ -107,6 +138,7 @@ impl LaunchOptions {
                 .file_name()
                 .is_some_and(|s| s.as_encoded_bytes().starts_with(b"seat-"))
         {
+            credential = login_file(profile, &writable, program, args);
             let mut args = args.iter();
             while let Some(arg) = args.next() {
                 if arg == "--" {
@@ -125,24 +157,6 @@ impl LaunchOptions {
                     read.push(Path::new(path).canonicalize()?);
                 }
             }
-            // The adaptor links its binding to the login's credential.
-            // Never follow a binding-controlled link to some other session.
-            let binding = match (profile, writable.as_slice()) {
-                (Profile::Reviewer, [session]) => Some(session),
-                _ => writable.get(1),
-            };
-            if let Some(dir) = binding
-                && let Some(sessions) = dir.parent()
-                && sessions.file_name() == Some(OsStr::new("sessions"))
-                && let Some(login) = sessions.parent()
-            {
-                let credential = login.join(".credentials.json");
-                if credential.symlink_metadata().is_ok_and(|m| m.is_file())
-                    && dir.join(".credentials.json").read_link().ok().as_ref() == Some(&credential)
-                {
-                    read.push(credential);
-                }
-            }
             if let Ok(path) = hgl_ai_kit::settings::default_path()
                 && path.is_file()
             {
@@ -153,6 +167,7 @@ impl LaunchOptions {
             role,
             writable,
             read,
+            credential,
             host,
         })
     }
@@ -273,6 +288,9 @@ impl Launch {
         for path in &opts.read {
             run.grant(path, false)?;
         }
+        if let Some(path) = &opts.credential {
+            run.grant_login_file(path);
+        }
         if let Some(host) = &opts.host {
             let granted = run.grant(host, false)?;
             run.set_env(hgl_ai_kit::settings::HOST_FILE_ENV, granted);
@@ -292,14 +310,20 @@ impl Launch {
 
 #[cfg(test)]
 #[test]
-fn reviewer_only_reads_a_regular_login_file_linked_from_its_binding() {
+fn seats_only_read_a_regular_login_file_linked_from_their_binding() {
+    check_login_file("seat-example", ".credentials.json");
+    check_login_file("seat-codex", "auth.json");
+}
+
+#[cfg(test)]
+fn check_login_file(adaptor: &str, name: &str) {
     use std::fs;
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().unwrap();
     let login = dir.path().canonicalize().unwrap();
-    let program = login.join("seat-example");
-    let credential = login.join(".credentials.json");
+    let program = login.join(adaptor);
+    let credential = login.join(name);
     let mine = login.join("sessions/mine");
     let other = login.join("sessions/other");
     let tree = login.join("trees/mine");
@@ -308,50 +332,76 @@ fn reviewer_only_reads_a_regular_login_file_linked_from_its_binding() {
     }
     fs::write(&program, []).unwrap();
     fs::write(&credential, "fixture").unwrap();
-    let link = mine.join(".credentials.json");
+    let link = mine.join(name);
     symlink(&credential, &link).unwrap();
-    symlink(&credential, tree.join(".credentials.json")).unwrap();
+    symlink(&credential, tree.join(name)).unwrap();
     let reads = |profile, grants: &[PathBuf]| {
-        LaunchOptions::new(profile, grants, &program, &[])
-            .unwrap()
-            .read
+        let opts = LaunchOptions::new(profile, grants, &program, &["run".into()]).unwrap();
+        assert_eq!(opts.read, std::slice::from_ref(&program));
+        opts.credential
     };
     let sole = std::slice::from_ref(&mine);
-    let program_only = std::slice::from_ref(&program);
-    assert_eq!(
-        reads(Profile::Reviewer, sole),
-        [program.clone(), credential.clone()]
-    );
-    assert_eq!(reads(Profile::Implementor, sole), program_only);
+    let both = &[tree.clone(), mine.clone()];
+    let selected = |expected| {
+        assert_eq!(reads(Profile::Reviewer, sole), expected);
+        assert_eq!(reads(Profile::Reviewer, both), expected);
+        assert_eq!(reads(Profile::Implementor, both), expected);
+    };
+    selected(Some(credential.clone()));
+    assert_eq!(reads(Profile::Implementor, sole), None);
     assert_eq!(
         reads(Profile::Reviewer, &[mine.clone(), tree.clone()]),
-        program_only
+        None
     );
-    assert_eq!(reads(Profile::Reviewer, &[tree]), program_only);
+    assert_eq!(reads(Profile::Reviewer, &[tree]), None);
+    if adaptor == "seat-codex" {
+        assert_eq!(
+            login_file(Profile::Reviewer, sole, &program, &["usage".into()]),
+            None
+        );
+        assert_eq!(reads(Profile::Build, both), None);
+    }
 
-    let sibling = other.join(".credentials.json");
+    let sibling = other.join(name);
     fs::write(&sibling, "other").unwrap();
     fs::remove_file(&link).unwrap();
+    selected(None);
     symlink(&sibling, &link).unwrap();
-    assert_eq!(reads(Profile::Reviewer, sole), program_only);
+    selected(None);
+    fs::remove_file(&link).unwrap();
+    symlink(login.join("sessions/..").join(name), &link).unwrap();
+    selected(None);
     fs::remove_file(&link).unwrap();
     symlink(&credential, &link).unwrap();
+    #[cfg(target_os = "linux")]
+    let checked = reads(Profile::Reviewer, sole).unwrap();
     fs::remove_file(&credential).unwrap();
     symlink(&sibling, &credential).unwrap();
-    assert_eq!(reads(Profile::Reviewer, sole), program_only);
+    selected(None);
+    #[cfg(target_os = "linux")]
+    assert!(linux::open_login_file(&checked).is_err());
+    fs::remove_file(&credential).unwrap();
+    fs::create_dir(&credential).unwrap();
+    selected(None);
 }
 
 // Inspect the actual sandbox-exec arguments even in a confined builder step,
 // where the kernel will not let the test apply a second profile.
 #[cfg(all(test, target_os = "macos"))]
 #[test]
-fn reviewer_seatbelt_grants_the_checkout_read_only() {
-    check_reviewer_seatbelt(false);
-    check_reviewer_seatbelt(true);
+fn seatbelt_grants_only_the_login_file_and_keeps_review_checkouts_read_only() {
+    for (program, name) in [
+        ("seat-example", ".credentials.json"),
+        ("seat-codex", "auth.json"),
+    ] {
+        check_seatbelt(program, name, Profile::Reviewer, false);
+        check_seatbelt(program, name, Profile::Reviewer, true);
+        check_seatbelt(program, name, Profile::Implementor, true);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
-fn check_reviewer_seatbelt(with_test_tree: bool) {
+fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let task = root.join("task");
@@ -362,27 +412,25 @@ fn check_reviewer_seatbelt(with_test_tree: bool) {
     for path in [&task, &test, &mine, &other] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let program = root.join("seat-example");
+    let program = root.join(adaptor);
     std::fs::write(&program, []).unwrap();
-    let credential = root.join(".credentials.json");
+    let credential = root.join(name);
     std::fs::write(&credential, "fixture").unwrap();
-    std::os::unix::fs::symlink(&credential, mine.join(".credentials.json")).unwrap();
-    let grants = [test, mine.clone()];
-    let writable = if with_test_tree {
-        &grants[..]
-    } else {
-        &grants[1..]
-    };
-    let mut opts = LaunchOptions::new(
-        Profile::Reviewer,
-        writable,
-        &program,
-        &["run".into(), "--cwd".into(), task.clone().into_os_string()],
-    )
-    .unwrap();
+    let link = mine.join(name);
+    std::os::unix::fs::symlink(&credential, &link).unwrap();
+    let reviewer = matches!(role, Profile::Reviewer);
+    let grants = [if reviewer { test } else { task.clone() }, mine.clone()];
+    let writable = if with_tree { &grants[..] } else { &grants[1..] };
+    let flags = ["run".into(), "--cwd".into(), task.clone().into_os_string()];
+    let mut opts = LaunchOptions::new(role, writable, &program, &flags).unwrap();
     let host = root.join("host.toml");
     std::fs::write(&host, []).unwrap();
     opts.host = Some(host.clone());
+    // A swap after validation must not change the literal Seatbelt grant.
+    let sibling = other.join(name);
+    std::fs::write(&sibling, "other").unwrap();
+    std::fs::remove_file(&credential).unwrap();
+    std::os::unix::fs::symlink(&sibling, &credential).unwrap();
     let launch = Launch::seat(&opts, &program).unwrap();
     let command = launch.command(&program).unwrap();
     assert!(
@@ -404,19 +452,23 @@ fn check_reviewer_seatbelt(with_test_tree: bool) {
         let (key, value) = assignment.split_once('=').unwrap();
         let path = Path::new(value);
         assert!(path != root && path != sessions && !path.starts_with(&other));
-        if path == task || path == host || path == credential {
+        if path == credential {
+            readable.push(path);
+            assert!(profile.contains(&format!(r#"(allow file-read* (literal (param "{key}")))"#)));
+        } else if path == host || (path == task && reviewer) {
             readable.push(path);
             assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
         }
     }
-    for path in [&task, &host, &credential] {
+    assert_eq!(readable.contains(&task.as_path()), reviewer);
+    for path in [&host, &credential] {
         assert!(
             readable.contains(&path.as_path()),
             "missing read grant for {path:?}"
         );
     }
     let work = &writable[0];
-    let state = if with_test_tree {
+    let state = if with_tree {
         mine
     } else {
         let tmp = params
@@ -428,6 +480,20 @@ fn check_reviewer_seatbelt(with_test_tree: bool) {
     for (key, path) in [("WORK", work), ("CACHE", work), ("CLI_STATE", &state)] {
         let param = format!("{key}={}", path.display());
         assert!(params.contains(&param.as_str()));
+    }
+
+    std::fs::remove_file(&credential).unwrap();
+    std::fs::write(&credential, "fixture").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&sibling, link).unwrap();
+    let mut opts = LaunchOptions::new(role, writable, &program, &flags).unwrap();
+    opts.host = Some(host);
+    let launch = Launch::seat(&opts, &program).unwrap();
+    let command = launch.command(&program).unwrap();
+    for arg in command.get_args().filter_map(OsStr::to_str) {
+        assert!(!arg.contains("LOGIN_FILE"));
+        assert!(!arg.contains(credential.to_str().unwrap()));
+        assert!(!arg.contains(other.to_str().unwrap()));
     }
 }
 
