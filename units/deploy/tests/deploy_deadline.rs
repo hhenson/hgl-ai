@@ -28,6 +28,9 @@ fn launcher() {
     let mut msg = SendAncillaryBuffer::new(&mut space);
     assert!(msg.push(SendAncillaryMessage::ScmRights(&fds)));
     sendmsg(&conn, &[IoSlice::new(b"s")], &mut msg, SendFlags::empty()).unwrap();
+    // Drop the launcher's copy before signalling readiness. Control socket
+    // EOF alone doesn't order the close of other descriptors on exit.
+    rustix::stdio::dup2_stdin(File::open("/dev/null").unwrap()).unwrap();
     let mut ready = [0];
     conn.read_exact(&mut ready).unwrap();
     fs::write("result/ready", ready).unwrap();
@@ -43,9 +46,18 @@ fn deploy() {
         .env(ROLE, "launcher");
     let end = Instant::now() + Duration::from_secs(5);
     let out = if std::env::var("HGL_TEST_VERB").unwrap() == "install" {
-        let binary = File::open(BINARY).unwrap();
-        binary.try_lock().unwrap();
-        sys::run_reserved_fixture(cmd, binary, end)
+        let reserve = || {
+            let binary = File::open(BINARY).unwrap();
+            binary.try_lock().unwrap();
+            binary
+        };
+        // Reopen stdin on a fresh file description. The child can take a
+        // shared lock before exiting only if the worker dropped its copy.
+        let relock =
+            Cmd::new("/bin/sh").args(["-c", r#"exec /usr/bin/flock -s 0 <"$1""#, "sh", BINARY]);
+        let result = sys::run_reserved_fixture(relock, reserve(), end).unwrap();
+        assert!(result.ok(), "worker retained the reservation: {result:?}");
+        sys::run_reserved_fixture(cmd, reserve(), end)
     } else {
         sys::run_deadline_fixture(cmd, end)
     }
