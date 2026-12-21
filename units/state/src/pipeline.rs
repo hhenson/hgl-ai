@@ -6,6 +6,9 @@ use crate::redact::single_line;
 #[derive(Default)]
 pub struct Table {
     rows: BTreeMap<(String, u64), Row>,
+    // Publish gate_replaced even before a live head is known. These
+    // documents cannot participate in PR selection or task attribution.
+    replacement_only: BTreeMap<(String, u64), Row>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
     pending_ready: BTreeMap<(String, u64), BTreeMap<String, Task>>,
@@ -249,7 +252,7 @@ impl Table {
         }
         let pr = e.pr();
         if let Some(replaced) = self.heads.record_replacement(e) {
-            for ((r, _), row) in &mut self.rows {
+            for ((r, _), row) in self.rows.iter_mut().chain(&mut self.replacement_only) {
                 if r == repo {
                     row.items.retain(|i| {
                         !replaced.contains(&i["id"]) && !replaced.contains(&i["build"])
@@ -265,13 +268,14 @@ impl Table {
             if let (Some(key), Some(head)) = (pr, e.head())
                 && !self.closed.contains(&key)
                 && !self.rows.contains_key(&key)
+                && !self.replacement_only.contains_key(&key)
             {
                 let mut row = Row {
                     doc: json!({"repo":repo,"number":key.1,"head":head}),
                     ..Default::default()
                 };
                 row.publish(e, self.replaced(repo), out);
-                self.rows.insert(key, row);
+                self.replacement_only.insert(key, row);
             }
             return None;
         }
@@ -310,8 +314,7 @@ impl Table {
             self.closed.remove(&key);
         }
         let stale = self.rows.get(&key).is_some_and(|row| {
-            row.opened != 0
-                && e.head().is_some_and(|h| row.doc["head"] != h)
+            e.head().is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
         });
         if (was_closed && !opens && !closes) || stale {
@@ -379,8 +382,9 @@ impl Table {
             self.orphans.insert(key.clone());
         }
         if let Some(head) = head {
+            self.replacement_only.remove(&key);
             let row = self.rows.entry(key.clone()).or_default();
-            if row.opened == 0 || row.doc["head"] != head || (opens && was_closed) {
+            if row.doc["head"] != head || (opens && was_closed) {
                 let opened = if row.opened == 0 || opens {
                     e.msg.place.seq
                 } else {
@@ -394,12 +398,24 @@ impl Table {
             }
             row.authoritative |= authoritative;
         }
-        let Some(row) = self.rows.get_mut(&key) else {
+        let row = if let Some(row) = self.rows.get_mut(&key) {
+            if let Some(t) = &task {
+                row.doc["task"] = t.value();
+            }
+            // A headless reopen also changes which PR wins. The next
+            // headed read can then confirm its pending Ready in place.
+            if head.is_none() && opens && was_closed {
+                row.opened = e.msg.place.seq;
+            }
+            row
+        } else if (opens || closes)
+            && let Some(row) = self.replacement_only.get_mut(&key)
+        {
+            // Headless lifecycle events still update the visible closed flag.
+            row
+        } else {
             return historical.or(task);
         };
-        if let Some(t) = &task {
-            row.doc["task"] = t.value();
-        }
         if opens {
             remove(&mut row.doc, &["closed", "landed"]);
         }

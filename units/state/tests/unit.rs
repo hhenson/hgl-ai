@@ -4115,3 +4115,133 @@ async fn headless_reopen_prefers_a_newer_ready_before_confirmation() {
         assert!(get(&c, "task.demo.12").await.get("pr").is_none());
     }
 }
+
+#[tokio::test]
+async fn reopening_order_does_not_depend_on_a_head_in_the_opening() {
+    for headless in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        for (i, event) in [
+            forge_pr_at("opened", &a),
+            ready(18, &a),
+            close_at(&a),
+            ready(19, &b),
+            ready(18, &a),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        let task = "task.demo.17";
+        assert_eq!(get(&c, task).await["pr"]["number"], 19);
+        if headless {
+            let mut reopen = forge_pr_at("opened", &a);
+            reopen["env"]["about"]
+                .as_object_mut()
+                .unwrap()
+                .remove("head");
+            apply(&p, &c, reopen, 6).await;
+            assert_eq!(get(&c, task).await["pr"]["number"], 18);
+            assert!(get(&c, task).await.get("waits").is_none());
+        }
+        let mut close = close_at(&b);
+        close["env"]["about"]["pr"] = json!(19);
+        for (i, event) in [forge_pr_at("read", &a), close].into_iter().enumerate() {
+            for handler in [&p, &Projector::default()] {
+                apply(
+                    handler,
+                    &c,
+                    event.clone(),
+                    6 + u64::from(headless) + i as u64,
+                )
+                .await;
+                let row = get(&c, task).await;
+                assert_eq!(row["pr"], json!({"number":18,"head":a}));
+                assert_eq!(row["state"]["name"], "WAITING");
+                assert_eq!(row["state"]["for"], "review");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn replacement_only_head_cannot_bind_a_headless_test_wait() {
+    for obsolete in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut late = example("evt.builder.not_run.v1", "no-builder");
+        late["env"]["about"]["issue"] = json!(17);
+        let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+        replacement["env"]["about"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pr");
+        replacement["body"]["replaces"] = late["body"]["id"].clone();
+        apply(&p, &c, replacement, 1).await;
+        if obsolete {
+            apply(&p, &c, late, 2).await;
+        }
+        let mut test = example("evt.tester.not_run.v1", "no-tester");
+        test["env"]["about"]["issue"] = json!(12);
+        test["env"]["about"].as_object_mut().unwrap().remove("head");
+        test["body"].as_object_mut().unwrap().remove("head");
+        let seq = 2 + u64::from(obsolete);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, test.clone(), seq).await;
+            let task = get(&c, "task.hgl-ai.12").await;
+            assert_eq!(task["state"]["for"], "test");
+            assert!(task.get("pr").is_none());
+            if obsolete {
+                assert!(get(&c, "pr.hgl-ai.2420").await.get("task").is_none());
+            }
+        }
+        let b = "b".repeat(40);
+        let mut read = example("evt.forge.pr.v1", "read");
+        read["env"]["about"] = json!({"repo":"hgl-ai","pr":2420,"head":b});
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, read.clone(), seq + 1).await;
+            let task = get(&c, "task.hgl-ai.12").await;
+            assert_eq!(task["pr"], json!({"number":2420,"head":b}));
+            assert_eq!(task["state"]["for"], "test");
+            assert_eq!(task["state"]["place"], seq);
+            let pr = get(&c, "pr.hgl-ai.2420").await;
+            assert_eq!(pr["task"]["issue"], 12);
+            assert_eq!(pr["gate_replaced"][0], "20261218-172959-0c1d2e");
+        }
+    }
+}
+
+#[tokio::test]
+async fn replacement_only_document_tracks_headless_closure_without_an_owner() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let a = "a".repeat(40);
+    let mut late = example("evt.builder.not_run.v1", "no-builder");
+    late["env"]["about"] = ready(18, &a)["env"]["about"].clone();
+    late["body"]["repo"] = json!("demo");
+    late["body"]["head"] = json!(a);
+    let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+    replacement["env"]["about"] = json!({"repo":"demo","head":replacement["body"]["head"]});
+    replacement["body"]["repo"] = json!("demo");
+    replacement["body"]["replaces"] = late["body"]["id"].clone();
+    apply(&p, &c, replacement, 1).await;
+    apply(&p, &c, late, 2).await;
+    for (i, mut event) in [close_at(&a), forge_pr_at("opened", &a)]
+        .into_iter()
+        .enumerate()
+    {
+        event["env"]["about"]
+            .as_object_mut()
+            .unwrap()
+            .remove("head");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, event.clone(), 3 + i as u64).await;
+            let pr = get(&c, "pr.demo.18").await;
+            assert_eq!(pr["closed"] == true, i == 0);
+            assert!(pr.get("task").is_none());
+            assert!(get(&c, "task.demo.17").await.get("pr").is_none());
+        }
+    }
+}
