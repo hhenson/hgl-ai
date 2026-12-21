@@ -4,6 +4,15 @@ use super::*;
 
 pub(super) const CONTROL: &str = "doc.bridge.seat.control.";
 
+pub(super) fn replay_owner(value: &Value) -> Option<&str> {
+    // A legacy claim preserves unknown fields. Its serving host takes
+    // precedence over any older retirement owner copied into the claim.
+    value
+        .get("serving")
+        .or_else(|| value.get("retired"))?
+        .as_str()
+}
+
 impl Bridge {
     // Only the initial key list is needed. Later removals pass through the
     // live seat loop. Never open a consumer for these retired seats.
@@ -21,7 +30,7 @@ impl Bridge {
             let Some(old) = self.bus.hub.doc_get(&key).await? else {
                 continue;
             };
-            if old.value["serving"] != self.opts.host {
+            if replay_owner(&old.value) != Some(self.opts.host.as_str()) {
                 continue;
             }
             ensure!(
@@ -95,13 +104,16 @@ impl Bridge {
             }
             return Ok(());
         }
-        if doc.value["retiring"] != true {
+        if doc.value.get("serving").is_some() {
             ensure!(
                 doc.value.get("turn").is_none(),
                 "retiring seat still has a turn"
             );
             let mut next = doc.value.clone();
-            next["retiring"] = json!(true);
+            let fields = next.as_object_mut().unwrap();
+            let owner = fields.remove("serving").unwrap();
+            fields.insert("retired".into(), owner);
+            fields.remove("retiring");
             if !doc.save_if_current(&self.bus, next).await? {
                 self.state.retiring_docs.push(doc.name.clone());
                 return Ok(());
@@ -142,6 +154,7 @@ impl Record {
         let mut released = self.value.clone();
         let fields = released.as_object_mut().unwrap();
         fields.remove("serving");
+        fields.remove("retired");
         fields.remove("retiring");
         self.save_if_current(bus, released).await
     }
@@ -290,16 +303,15 @@ impl SeatRt {
         // host waits for retirement, release or expiry, then fences by revision.
         if let Some(d) = &old
             && value.get("serving").is_some()
-            && value["retiring"] != true
             && value["serving"] != opts.host
             && now - d.created < activity::GAP
         {
             return Ok(None);
         }
         value["serving"] = json!(opts.host);
-        if let Some(retiring) = value.get_mut("retiring") {
-            *retiring = json!(false);
-        }
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("retired");
+        fields.remove("retiring");
         let mut record = Record {
             name,
             revision: old.map(|d| d.revision),
@@ -556,6 +568,82 @@ pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_retirement_state_cannot_displace_a_legacy_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            host: "third".into(),
+            roles: "roles".into(),
+            data_dir: dir.path().into(),
+            contracts: "../../contracts".into(),
+            models: Default::default(),
+        };
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let old = p.connect("bridge.first");
+        let legacy = p.connect("bridge.second");
+        let bus = Bus {
+            hub: p.connect("bridge.third"),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+        };
+        let mut cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            binding: json!({"host":"second","account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+            text: String::new(),
+        };
+        let key = "doc.bridge.seat.control.desk";
+        old.doc_create(
+            key,
+            json!({"seat":cfg.seat(),"serving":"first","retiring":true}),
+        )
+        .await
+        .unwrap();
+        p.clock.advance(activity::GAP);
+
+        let old = legacy.doc_get(key).await.unwrap().unwrap();
+        assert!(legacy.clock().now() - old.created >= activity::GAP);
+        let mut claimed = old.value;
+        claimed["serving"] = json!("second");
+        let claim = legacy
+            .doc_update(key, claimed.clone(), old.revision)
+            .await
+            .unwrap();
+        p.hub
+            .connect("coordinator")
+            .send_note(
+                "desk",
+                Draft::new("note.assign", json!({"text":"work"})).id("work"),
+            )
+            .await
+            .unwrap();
+        let note = legacy.fetch("work").await.unwrap().unwrap();
+        let job = Job::new(&cfg, 1, &note, 1, legacy.clock().now());
+        claimed["turn"] = job.turn;
+        let running = legacy
+            .doc_update(key, claimed.clone(), claim)
+            .await
+            .unwrap();
+        legacy
+            .doc_create(
+                &note_key("work"),
+                json!({"seat":cfg.seat(),"note":"work","seq":note.place.seq,
+            "end":{"kind":"turn","turn":job.id,"at":claimed["turn"]["started_at"]}}),
+            )
+            .await
+            .unwrap();
+        let refreshed = legacy
+            .doc_update(key, claimed.clone(), running)
+            .await
+            .unwrap();
+
+        cfg.binding["host"] = json!("third");
+        assert!(SeatRt::take_seat(&opts, &bus, cfg).await.unwrap().is_none());
+        let live = bus.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(live.revision, refreshed);
+        assert_eq!(live.value, claimed);
+    }
 
     #[test]
     fn answering_a_question_does_not_bypass_a_build() {

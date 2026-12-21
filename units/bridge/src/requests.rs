@@ -149,16 +149,30 @@ async fn resend(bus: &Bus, reference: &Value, until: Time) -> Result<Value> {
             "event replay protocol unavailable"
         );
         let owner = reference["owner"].as_str().context("missing owner")?;
-        let revision = if reference["prepare"] == true {
+        let authorization = if reference["prepare"] == true {
             None
         } else {
-            Some(Revision(
+            let revision = Revision(
                 reference["revision"]
                     .as_u64()
                     .context("missing replay revision")?,
-            ))
+            );
+            let seat_revision = reference
+                .get("seat_revision")
+                .map(|at| {
+                    at.as_u64()
+                        .map(Revision)
+                        .filter(|at| *at > revision)
+                        .context("invalid replay seat revision")
+                })
+                .transpose()?;
+            Some(events::Authorization {
+                revision,
+                seat_revision,
+            })
         };
-        let refused = events::Event::at_sender(bus, seat, owner, id, revision, Some(until)).await?;
+        let refused =
+            events::Event::at_sender(bus, seat, owner, id, authorization, Some(until)).await?;
         return Ok(json!({"event":id,"protocol":events::REPLAY_PROTOCOL,"refused":refused}));
     }
     let key = format!("{}{seat}", dispatch::CONTROL);

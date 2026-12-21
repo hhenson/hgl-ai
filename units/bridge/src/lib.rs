@@ -135,7 +135,10 @@ impl Record {
             .identity()
             .strip_prefix("bridge.")
             .context("wrong bridge")?;
-        ensure!(self.value["serving"] == host, "seat not held");
+        ensure!(
+            dispatch::replay_owner(&self.value) == Some(host),
+            "seat not held"
+        );
         let mut live = bus.hub.doc_get(&self.name).await?;
         if live.as_ref().map(|d| d.revision) == self.revision {
             // The fence can itself lose a reply. Remember both possible
@@ -164,7 +167,7 @@ impl Record {
         let live = live.context("seat disappeared")?;
         ensure!(
             Some(live.revision) > self.revision
-                && live.value["serving"] == host
+                && dispatch::replay_owner(&live.value) == Some(host)
                 && (live.value == writing.value
                     || (writing.fence_pending && live.value == self.value)),
             "seat changed during save"

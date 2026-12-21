@@ -712,7 +712,16 @@ mod relay_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_stale_publish_phase_cannot_send_after_refusal() {
+        for legacy in [false, true] {
+            stale_publish_after_refusal(legacy).await;
+        }
+    }
+
+    async fn stale_publish_after_refusal(legacy: bool) {
         let (hub, handler, key, id) = interrupted_refusal().await;
+        if legacy {
+            fill_legacy_seat(&handler).await;
+        }
         let message = question();
 
         let read = format!("get:{key}");
@@ -740,7 +749,16 @@ mod relay_tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_old_denial_cannot_settle_a_newer_authorization() {
+        for legacy in [false, true] {
+            old_denial_after_newer_authorization(legacy).await;
+        }
+    }
+
+    async fn old_denial_after_newer_authorization(legacy: bool) {
         let (hub, handler, key, id) = interrupted_refusal().await;
+        if legacy {
+            fill_legacy_seat(&handler).await;
+        }
         let message = question();
         let read = format!("get:{key}");
         hub.gate(&read).open(); // The first retry's prepare phase.
@@ -814,6 +832,42 @@ mod relay_tests {
         assert_eq!(retired.value["asks"], json!([]));
         assert!(retired.value.get("events").is_none());
         assert!(hub.sent_calls().is_empty());
+    }
+
+    async fn fill_legacy_seat(handler: &Handler) -> (usize, Revision) {
+        let mut doc = handler.doc.lock().await;
+        let mut legacy = doc.value.clone();
+        legacy["events"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("authorization");
+        legacy["padding"] = json!("");
+        let limit = kit::hub::nats::MAX_DOC_BYTES - 64;
+        let size = serde_json::to_vec(&legacy).unwrap().len();
+        legacy["padding"] = json!("a".repeat(limit - size));
+        doc.save(&handler.bus, legacy).await.unwrap();
+        (limit, doc.revision.unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_of_a_full_legacy_seat_does_not_grow_the_document() {
+        let (hub, handler, key, id) = interrupted_refusal().await;
+        let (limit, filled) = fill_legacy_seat(&handler).await;
+
+        hub.grant("bridge", "evt.roles.>");
+        assert_eq!(handler.send(&question()).await.unwrap()["id"], id);
+        let writes = hub.writes();
+        let mut replay = writes
+            .iter()
+            .filter(|write| write.name == key && write.revision > filled);
+        let authorized = replay.next().unwrap();
+        assert_eq!(authorized.value["events"][0]["publishing"], true);
+        assert!(authorized.value["events"][0].get("authorization").is_none());
+        assert_eq!(serde_json::to_vec(&authorized.value).unwrap().len(), limit);
+        let settled = replay.next().unwrap();
+        assert!(settled.value.get("events").is_none());
+        assert_eq!(settled.value["asks"][0]["event_id"], id);
+        assert_eq!(hub.sent_calls(), vec![("evt.roles.question".into(), id)]);
     }
 
     #[tokio::test(start_paused = true)]

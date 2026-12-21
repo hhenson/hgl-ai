@@ -1699,7 +1699,9 @@ async fn retire_with_a_pending_withdrawal(restart: bool) {
                 .iter()
                 .rev()
                 .find(|w| w.name == SEAT)
-                .is_some_and(|w| w.value.get("serving").is_none())
+                .is_some_and(|w| {
+                    w.value.get("serving").is_none() && w.value.get("retired").is_none()
+                })
         })
         .await;
     let released = h.record().await;

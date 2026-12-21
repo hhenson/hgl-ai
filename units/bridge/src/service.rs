@@ -374,7 +374,16 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn a_successor_inherits_a_retiring_seat_after_failed_publish_retries() {
+    async fn a_legacy_successor_can_claim_during_retirement_retries() {
+        retire_legacy_seat(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_legacy_seat_can_retire_an_already_published_event() {
+        retire_legacy_seat(true).await;
+    }
+
+    async fn retire_legacy_seat(retained: bool) {
         use kit::testing::player::{PLAYED_HOST, Player};
         let dir = tempfile::tempdir().unwrap();
         let opts = Options {
@@ -390,14 +399,9 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
         };
-        let sender = Bus {
-            hub: Arc::new(p.hub.connect("bridge.first")),
-            contracts: bus.contracts.clone(),
-            publications: Default::default(),
-        };
         let mut bridge = Bridge {
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
-            opts: opts.clone(),
+            opts,
             boot: utc_stamp(bus.hub.clock().now()),
             seats: BTreeMap::new(),
             state: RunState::default(),
@@ -408,69 +412,79 @@ mod tests {
         let task = json!({"repo":"demo","issue":12});
         let ask = json!({"id":"pending","event_id":"pending","kind":"debug","task":task});
         let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
-            "sender":"bridge.first","turn":"20261219T120000Z-first-desk-1",
+            "sender":bridge.bus.hub.identity(),"turn":"20261219T120000Z-first-desk-1",
             "about":{"repo":"demo","issue":12,"ask":"pending"},
             "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
-        let initial = bridge
-            .bus
-            .hub
-            .doc_create(
-                key,
-                json!({"seat":{"kind":"control","name":"desk"},
-            "serving":PLAYED_HOST,"asks":[ask],"events":[event]}),
+        let mut value = json!({"seat":{"kind":"control","name":"desk"},
+            "serving":PLAYED_HOST,"asks":[ask],"events":[event]});
+        let hub = &bridge.bus.hub;
+        let limit = kit::hub::nats::MAX_DOC_BYTES - 64;
+        if retained {
+            value["padding"] = json!("");
+            let size = serde_json::to_vec(&value).unwrap().len();
+            value["padding"] = json!("a".repeat(limit - size));
+            let about = serde_json::from_value(event["about"].clone()).unwrap();
+            hub.publish(
+                Draft::new("evt.roles.asked", event["body"].clone())
+                    .id("pending")
+                    .from_seat("desk", "designer")
+                    .about(about),
             )
             .await
             .unwrap();
+        }
+        let initial = hub.doc_create(key, value).await.unwrap();
+        if retained {
+            bridge.state.retiring_docs.push(key.into());
+            bridge.recover_retired().await.unwrap();
+            let (_, result) = bridge.state.retirements.join_next().await.unwrap().unwrap();
+            result.unwrap();
+            let released = bridge.bus.hub.doc_get(key).await.unwrap().unwrap().value;
+            assert!(released.get("serving").is_none());
+            assert!(released.get("retired").is_none());
+            assert!(released.get("events").is_none());
+            assert_eq!(released["asks"], json!([ask]));
+            assert!(
+                p.hub
+                    .writes()
+                    .iter()
+                    .filter(|w| w.name == key)
+                    .all(|w| serde_json::to_vec(&w.value).unwrap().len() <= limit)
+            );
+            return;
+        }
 
         let mut last = initial;
         bridge.state.retiring_docs.push(key.into());
         for _ in 0..2 {
             p.hub.cut("evt.roles.asked", 0);
             bridge.recover_retired().await.unwrap();
-            tokio::select! {
-                result = bridge.state.retirements.join_next() => {
-                    let (key, result) = result.unwrap().unwrap();
-                    assert!(result.is_err());
-                    bridge.state.retiring_docs.push(key);
-                }
-                result = requests::serve_replays(sender.clone()) => panic!("sender stopped: {result:?}"),
-            }
-            let live = bridge.bus.hub.doc_get(key).await.unwrap().unwrap();
+            let (key, result) = bridge.state.retirements.join_next().await.unwrap().unwrap();
+            assert!(result.is_err());
+            bridge.state.retiring_docs.push(key.clone());
+            let live = bridge.bus.hub.doc_get(&key).await.unwrap().unwrap();
             assert!(live.revision > last);
-            assert_eq!(live.value["serving"], PLAYED_HOST);
             assert_eq!(live.value["events"][0]["publishing"], true);
             last = live.revision;
             p.clock.advance(chrono::Duration::seconds(30));
         }
 
-        let opts = Options {
-            host: "second".into(),
-            data_dir: dir.path().join("second"),
-            ..opts
-        };
-        let successor = Bus {
-            hub: Arc::new(p.hub.connect("bridge.second")),
-            publications: Default::default(),
-            contracts: bridge.bus.contracts.clone(),
-        };
-        let cfg = SeatConfig {
-            name: "desk".into(),
-            role: "designer".into(),
-            binding: json!({"host":"second","account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
-            text: String::new(),
-        };
-        let live = successor.hub.doc_get(key).await.unwrap().unwrap();
-        assert!(successor.hub.clock().now() - live.created < activity::GAP);
-        let mut seat = SeatRt::take_seat(&opts, &successor, cfg)
+        let legacy = p.hub.connect("bridge.second");
+        let live = legacy.doc_get(key).await.unwrap().unwrap();
+        assert!(legacy.clock().now() - live.created < activity::GAP);
+        // Main can claim a fresh record only if it has no serving host.
+        assert!(live.value.get("serving").is_none());
+        let mut claimed = live.value;
+        claimed["serving"] = json!("second");
+        legacy
+            .doc_update(key, claimed, live.revision)
             .await
-            .unwrap()
-            .expect("retirement retries must not hold the seat lease");
-        let live = successor.hub.doc_get(key).await.unwrap().unwrap();
+            .unwrap();
+        let live = legacy.doc_get(key).await.unwrap().unwrap();
         assert_eq!(live.value["serving"], "second");
-        assert_eq!(live.value["retiring"], false);
+        assert_eq!(live.value["retired"], PLAYED_HOST);
         assert_eq!(live.value["asks"], json!([ask]));
         assert_eq!(live.value["events"][0]["id"], "pending");
-        seat.replays.shutdown().await;
         bridge.recover_retired().await.unwrap();
         assert!(bridge.state.retiring_docs.is_empty());
         assert!(bridge.state.retirements.is_empty());
