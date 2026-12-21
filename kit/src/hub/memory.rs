@@ -71,6 +71,7 @@ pub enum Ev {
 pub struct Stored {
     pub subject: String,
     pub place: Place,
+    pub accepted_at: Time,
     pub bytes: Vec<u8>,
     /// The identity that published it; `None`, given by [`MemoryHub::inject`].
     pub by: Option<String>,
@@ -80,13 +81,12 @@ pub struct Stored {
 
 impl Stored {
     pub fn decode(&self) -> std::result::Result<Message, Malformed> {
-        Message::decode_on(&self.subject, &self.bytes, self.place.clone()).map_err(|reason| {
-            Malformed {
-                subject: self.subject.clone(),
-                place: self.place.clone(),
-                bytes: self.bytes.clone(),
-                reason,
-            }
+        let place = self.place.clone().with_accepted_at(self.accepted_at);
+        Message::decode_on(&self.subject, &self.bytes, place).map_err(|reason| Malformed {
+            subject: self.subject.clone(),
+            place: self.place.clone(),
+            bytes: self.bytes.clone(),
+            reason,
         })
     }
 }
@@ -180,6 +180,7 @@ impl State {
         bytes: Vec<u8>,
         stream: &'static str,
         by: Option<&str>,
+        accepted_at: Time,
     ) -> Stored {
         self.order += 1;
         let seq = self.places.entry(stream).or_default();
@@ -187,6 +188,7 @@ impl State {
         let stored = Stored {
             subject: subject.to_owned(),
             place: Place::new(stream, *seq),
+            accepted_at,
             bytes,
             by: by.map(str::to_owned),
             order: self.order,
@@ -451,7 +453,7 @@ impl MemoryHub {
         let stream = stream_of(subject).expect("evt., note. or req.");
         let place = {
             let mut state = self.lock();
-            let stored = state.store(subject, bytes, stream, None);
+            let stored = state.store(subject, bytes, stream, None, self.clock.now());
             if stream != REQUESTS
                 && let Ok(m) = Message::decode(&stored.bytes, stored.place.clone())
             {
@@ -828,7 +830,13 @@ impl MemoryClient {
                     duplicate: true,
                 },
                 None => {
-                    let stored = state.store(subject, msg.encode(), stream, Some(&self.identity));
+                    let stored = state.store(
+                        subject,
+                        msg.encode(),
+                        stream,
+                        Some(&self.identity),
+                        self.hub.clock.now(),
+                    );
                     state.ids.insert(key, (stored.place.clone(), stored.order));
                     SendReceipt {
                         id,
@@ -1307,6 +1315,38 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn request_time_belongs_to_storage_even_before_the_first_reader() {
+        let (hub, clock) = MemoryHub::scripted();
+        let wire = json!({
+            "env": {"kind": "req.a.x", "id": "r", "sender": "op", "v": 1,
+                    "time": "20261217T010203Z", "accepted_at": "20261217T010203Z"},
+            "body": {}
+        });
+        let accepted = clock.now();
+        let place = hub.inject("req.a.x", serde_json::to_vec(&wire).unwrap());
+        clock.advance(chrono::Duration::hours(1));
+        let mut requests = hub.connect("a").requests("a").await.unwrap();
+        let d = requests.next().await.unwrap().unwrap();
+        let m = d.message.as_ref().unwrap();
+        assert_eq!(m.accepted_at(), Some(accepted));
+        assert_ne!(m.env.time, accepted);
+        assert_eq!(m.to_json(), wire);
+        assert_eq!(
+            Message::decode(&m.encode(), place.clone())
+                .unwrap()
+                .accepted_at(),
+            None
+        );
+        assert_eq!(
+            serde_json::to_value(&m.place).unwrap(),
+            json!({"stream":"REQ", "seq":1})
+        );
+        assert_eq!(m.place.cmp(&place), std::cmp::Ordering::Equal);
+        assert!(std::collections::HashSet::from([place]).contains(&m.place));
+        d.ack().await.unwrap();
     }
 
     #[tokio::test]
