@@ -28,6 +28,16 @@ fn make() -> Value {
 fn copy(purpose: &str, at: &str) -> Value {
     json!({"task":task(),"purpose":purpose,"user":turn(purpose),"at":at})
 }
+/// The built program: `bin/tree` beside the pack's `tests/`, else Cargo's. A pack
+/// without it fails; it never falls back to the build that made it.
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/tree");
+    }
+    env!("CARGO_BIN_EXE_tree").into()
+}
 fn dir(v: &Value) -> PathBuf {
     PathBuf::from(v["dir"].as_str().unwrap())
 }
@@ -70,7 +80,7 @@ impl Fixture {
         }
     }
     fn call(&self, args: &[&str], request: Value) -> (i32, Value) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tree"));
+        let mut cmd = Command::new(binary());
         cmd.env("HGL_AI_HOST_FILE", self.root.join("host.toml"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")

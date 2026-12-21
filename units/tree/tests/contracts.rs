@@ -1,6 +1,6 @@
 use hgl_ai_kit::command::{Command, Ctx, Done};
 use hgl_ai_tree::command::Tree;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 struct ExampleHost(PathBuf);
 
@@ -23,7 +23,17 @@ impl Command for ExampleHost {
 
 #[test]
 fn command_examples() {
-    let unit = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // What the player reads is embedded (build.rs): a tester has no checkout.
+    let data = tempfile::tempdir().unwrap();
+    let contracts = data.path().join("contracts");
+    let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+    for (name, bytes) in files {
+        let path = contracts.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let unit_toml = data.path().join("unit.toml");
+    std::fs::write(&unit_toml, include_bytes!("../unit.toml")).unwrap();
     // Never run the examples against the operator's configured work root.
     // Leave Git unavailable here. The integration tier uses a real remote.
     let root = tempfile::tempdir().unwrap();
@@ -38,11 +48,8 @@ fn command_examples() {
         ),
     )
     .unwrap();
-    let report = hgl_ai_kit::testing::contract::command(
-        &[unit.join("../../contracts")],
-        &unit.join("unit.toml"),
-        &ExampleHost(host),
-    );
+    let report =
+        hgl_ai_kit::testing::contract::command(&[contracts], &unit_toml, &ExampleHost(host));
     report.assert_clean();
     for cmd in [
         "make.v1",
@@ -62,21 +69,37 @@ fn command_examples() {
 }
 
 #[test]
-fn release_tests_run_the_contracts_before_real_git() {
+fn release_tests_run_each_tier_with_its_tools() {
     let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
+    // Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
+    // The three filters of the library select every case once.
+    let expected = [
+        ("unit", "tests/hgl_ai_tree --skip integration::", &[][..]),
+        ("contracts", "tests/contracts", &["step:unit"]),
+        (
+            "integration-library",
+            "tests/hgl_ai_tree integration:: --skip integration::podman::",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "integration",
+            "tests/integration",
+            &["tool:git", "step:contracts"],
+        ),
+        (
+            "integration-podman",
+            "tests/hgl_ai_tree integration::podman::",
+            &["tool:git", "tool:podman", "step:contracts"],
+        ),
+    ];
     let steps = recipe["step"].as_array().unwrap();
-    let step = |name: &str| steps.iter().find(|step| step["name"] == name).unwrap();
-    let contracts = step("contracts");
-    assert_eq!(contracts["run"], "tests/contracts --format=json");
-    assert!(
-        contracts["needs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n == "step:unit")
-    );
-    let needs = step("integration")["needs"].as_array().unwrap();
-    for required in ["tool:git", "step:contracts"] {
-        assert!(needs.iter().any(|n| n == required), "{required}");
+    assert_eq!(steps.len(), expected.len());
+    for (step, (name, run, needs)) in steps.iter().zip(expected) {
+        assert_eq!(step["name"], name);
+        assert_eq!(step["run"], run, "{name}");
+        let found = step["needs"].as_array().cloned().unwrap_or_default();
+        assert_eq!(found, needs, "{name}");
+        let linux = (name == "integration-podman").then(|| serde_json::json!(["linux"]));
+        assert_eq!(step.get("platforms"), linux.as_ref(), "{name}");
     }
 }
