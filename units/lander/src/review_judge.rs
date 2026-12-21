@@ -202,6 +202,12 @@ pub(crate) fn judge_with(
             };
         }
     };
+    if doc.revision == 0 || parsed.validate().is_err() {
+        return Judgement {
+            revision,
+            outcome: Outcome::Unreadable("invalid rules revision or review rows".into()),
+        };
+    }
     let change = Normal::of(change, receipts);
     let mut misses = Vec::new();
     for rule in &parsed.rule {

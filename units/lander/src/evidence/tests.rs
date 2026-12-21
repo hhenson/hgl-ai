@@ -53,7 +53,7 @@ fn review(seq: u64, final_stage: bool, main: &str) -> Message {
     m
 }
 
-fn check(events: &[Message], disjoint: bool) -> Checked {
+fn check(events: &[Message], disjoint: bool) -> Checked<'static> {
     Checked::check(
         target(),
         events,

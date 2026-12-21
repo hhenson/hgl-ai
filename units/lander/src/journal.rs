@@ -93,8 +93,17 @@ impl Journal {
         staged: Staged,
         mark: String,
         policy: Result<&PolicyDoc, &str>,
-        facts: &Checked,
+        facts: &Checked<'_>,
     ) -> Result<Self> {
+        let t = facts.target;
+        ensure!(
+            t.repo == ask.repo
+                && t.pr == ask.pr
+                && t.issue == ask.pr
+                && t.head == staged.head
+                && t.main == staged.main,
+            "review target changed"
+        );
         let review = judge(policy, &facts.change, &facts.receipts);
         ensure!(review.holds(), "{review}");
         let record = Record {

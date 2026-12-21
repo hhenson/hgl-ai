@@ -137,15 +137,15 @@ async fn a_new_base_or_head_blocks_both_updates() -> Result<()> {
 
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_lander::{
-    evidence::Checked,
+    evidence::{Checked, Target},
     journal::Journal,
     queue::LandAsk,
-    review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
+    review_facts::MainFact,
     review_judge::judge,
     review_policy::PolicyDoc,
 };
 
-fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked) {
+fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked<'_>) {
     let ask = LandAsk {
         repo: "demo".into(),
         pr: 34,
@@ -155,37 +155,51 @@ fn dispatch_inputs(r: &Rig) -> (LandAsk, Checked) {
         revision: 2,
         under_way: true,
     };
-    let change = Change {
-        repo: Fact::Known("demo".into()),
-        authors: Fact::Known(vec!["gpt".into()]),
-        contributors: Fact::Known(vec!["worker.impl.demo.34".into()]),
-        signers: Fact::Known(vec![]),
-        class: Fact::Known("complex".into()),
-        risk: Fact::Known("ordinary".into()),
-        last_finding: Fact::Known(None),
-    };
-    let receipt = Receipt {
-        seq: 41,
-        seat: "worker.review.demo.34".into(),
-        family: "gemini".into(),
-        model: "gemini-4-neon".into(),
-        effort: Fact::Unknown("not recorded".into()),
-        runtime: Fact::Unknown("not recorded".into()),
-        verdict: "clean".into(),
-        proof: ProofFact::Proven {
-            kind: Proof::Bridge,
-            note: None,
-        },
-        main: MainFact::Current,
-        carry: Carry::Exact,
-    };
-    (
-        ask,
-        Checked {
-            change,
-            receipts: vec![receipt],
-        },
+    use hgl_ai_kit::{Message, Place};
+    use serde_json::json;
+    let mut writer = Message::decode(
+        include_bytes!("../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/ended.json"),
+        Place::new("EVT", 5),
     )
+    .unwrap();
+    let mut review = Message::decode(
+        include_bytes!("../../../contracts/roles/evt.roles.receipt.v2.examples/ok/findings.json"),
+        Place::new("EVT", 41),
+    )
+    .unwrap();
+    writer.env.about.as_mut().unwrap().issue = Some(34);
+    writer.body["seat"]["issue"] = json!(34);
+    writer.body["task"]["issue"] = json!(34);
+    writer.body["target"]["issue"] = json!(34);
+    writer.body["family"] = json!("gpt");
+    writer.body["start_head"] = json!(r.staged.main);
+    writer.body["end_head"] = json!(r.staged.head);
+    let about = review.env.about.as_mut().unwrap();
+    about.issue = Some(34);
+    about.pr = Some(34);
+    about.head = Some(r.staged.head.clone());
+    let seat = json!({"kind":"worker","role":"review","repo":"demo","issue":34});
+    review.env.seat = None;
+    review.env.seat_parts = Some(serde_json::from_value(seat.clone()).unwrap());
+    review.body = json!({"pr":34,"repo":"demo","head":r.staged.head,"main":r.staged.main,
+        "reviewer":seat,"family":"gemini","model":"gemini-4-neon","verdict":"clean",
+        "evidence":"reviewed merge","receipt_checkout":{"base":"main","request":20,"main":r.staged.main}});
+    let t = Target {
+        repo: "demo",
+        pr: 34,
+        issue: 34,
+        head: &r.staged.head,
+        main: &r.staged.main,
+    };
+    let facts = Checked::check(
+        t,
+        &[writer, review],
+        |s| s == r.staged.main,
+        |_| unreachable!(),
+        |_, _| false,
+    )
+    .unwrap();
+    (ask, facts)
 }
 
 #[tokio::test]
@@ -208,6 +222,14 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     };
     let check = judge(Ok(&old), &facts.change, &facts.receipts);
     assert!(check.holds());
+    let mut stale = r.staged.clone();
+    stale.main = "f".repeat(40);
+    assert!(
+        Journal::prepare(&h, ask.clone(), stale, r.mark.clone(), Ok(&old), &facts)
+            .await
+            .is_err()
+    );
+    assert!(Journal::reload(&h, "demo").await?.is_none());
     let saved = Journal::prepare(
         &h,
         ask.clone(),
@@ -243,12 +265,68 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     assert!(first.finish(&h).await.is_err());
     let mut finished = Journal::reload(&h, "demo").await?.unwrap();
     assert!(finished.recover(&h, &restarted).await?.is_none());
-    let refusal = Journal::prepare(&h, ask, r.staged, r.mark, Ok(&new), &facts)
+    let refusal = Journal::prepare(&h, ask, r.staged.clone(), r.mark.clone(), Ok(&new), &facts)
         .await
         .err()
         .unwrap()
         .to_string();
     assert_eq!(refusal, current.to_string());
     assert!(refusal.contains("policy r12") && refusal.contains("final missing"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn main_disjoint_global_overlap_shared_then_reverted_and_renamed() -> Result<()> {
+    use hgl_ai_lander::evidence::main_carries;
+    let ws = GitWorkspace::new().await?;
+    let author = CommitIdentity {
+        name: "test".into(),
+        email: "test@example.invalid".into(),
+    };
+    let tree = ws.run_checked(&["mktree"], None, Some(b"")).await?;
+    let base = ws
+        .commit_tree(tree.trim(), &[], "base", &author, Time::UNIX_EPOCH)
+        .await?;
+    let head = commit(&ws, &[&base], "mine").await?;
+    let main = commit(&ws, &[&base], "other").await?;
+    assert_eq!(
+        main_carries(&ws, &head, &base, &main, &[]).await?,
+        MainFact::Disjoint
+    );
+    assert!(matches!(
+        main_carries(&ws, &head, &base, &main, &["other".into()]).await?,
+        MainFact::NotCarried(_)
+    ));
+    let touched = ws
+        .commit_tree(
+            &ws.tree_of(&head).await?,
+            &[&base],
+            "also touched",
+            &author,
+            Time::UNIX_EPOCH,
+        )
+        .await?;
+    assert!(matches!(
+        main_carries(&ws, &head, &base, &touched, &[]).await?,
+        MainFact::NotCarried(_)
+    ));
+    let reverted = ws
+        .commit_tree(tree.trim(), &[&head], "reverted", &author, Time::UNIX_EPOCH)
+        .await?;
+    assert!(matches!(
+        main_carries(&ws, &head, &base, &reverted, &[]).await?,
+        MainFact::NotCarried(_)
+    ));
+    // Removing a file of the head before the reviewed base can still move
+    // the head's edits, even if the next diff shows only a new name.
+    let deleted = ws
+        .commit_tree(tree.trim(), &[&head], "removed", &author, Time::UNIX_EPOCH)
+        .await?;
+    let renamed = commit(&ws, &[&head], "new-name").await?;
+    let later = commit(&ws, &[&renamed], "newer-name").await?;
+    assert!(matches!(
+        main_carries(&ws, &deleted, &renamed, &later, &[]).await?,
+        MainFact::NotCarried(_)
+    ));
     Ok(())
 }

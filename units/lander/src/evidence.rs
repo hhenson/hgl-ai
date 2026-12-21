@@ -1,4 +1,6 @@
 //! One fact per original authenticated EVT place (#2630). No routed copies.
+mod carry;
+pub use carry::main_carries;
 mod writers;
 pub use writers::Writers;
 
@@ -52,7 +54,8 @@ fn label(issue: Option<&Message>, prefix: &str) -> Fact<String> {
     }
 }
 
-pub struct Checked {
+pub struct Checked<'a> {
+    pub(crate) target: Target<'a>,
     pub change: Change,
     pub receipts: Vec<Receipt>,
 }
@@ -108,11 +111,11 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
     Ok(s)
 }
 
-impl Checked {
+impl<'a> Checked<'a> {
     /// A missing writer link prevents judgement even if a policy does not
     /// name authors. Each proof belongs to its own original, never its seat's latest.
     pub fn check(
-        t: Target<'_>,
+        t: Target<'a>,
         events: &[Message],
         on_main: impl Fn(&str) -> bool,
         main_fact: impl Fn(&str) -> MainFact,
@@ -223,7 +226,11 @@ impl Checked {
                     .max(),
             ),
         };
-        Ok(Self { change, receipts })
+        Ok(Self {
+            target: t,
+            change,
+            receipts,
+        })
     }
 }
 
