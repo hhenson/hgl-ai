@@ -1,0 +1,258 @@
+//! Seven-day rates. Run documents stay on the hub, including after task removal.
+use crate::{
+    build::{BuildStatus, Platform, StepStatus, Summary, check_build_id, check_repo},
+    parse_stamp,
+    recipe::{FlakePolicy, name_ok},
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+type Samples = BTreeMap<String, Sample>;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Sample {
+    ended: i64,
+    repo: String,
+    platform: Platform,
+    steps: BTreeMap<String, bool>,
+    /// Older archives omitted gate identity, so their matching rows are possible gates.
+    #[serde(default)]
+    possible_gate: Option<bool>,
+}
+
+impl Sample {
+    fn of(s: &Summary) -> Option<Self> {
+        if !s.status.is_final()
+            || s.reused.is_some()
+            || check_build_id(&s.id).is_err()
+            || check_repo(&s.repo).is_err()
+        {
+            return None;
+        }
+        let ended = parse_stamp(s.ended_at.as_deref()?)?.timestamp();
+        let steps: BTreeMap<_, _> = s
+            .steps
+            .iter()
+            .filter(|st| {
+                matches!(st.status, StepStatus::Pass | StepStatus::Fail) && name_ok(&st.name)
+            })
+            .map(|st| (st.name.clone(), st.status == StepStatus::Pass && st.flaky))
+            .collect();
+        let possible_gate = s.builder_job
+            && !s.worktree
+            && s.base.is_some()
+            && s.issue.is_some_and(|issue| issue > 0)
+            && matches!(s.status, BuildStatus::Pass | BuildStatus::Fail);
+        (possible_gate || !steps.is_empty()).then(|| Self {
+            ended,
+            repo: s.repo.clone(),
+            platform: s.platform,
+            steps,
+            possible_gate: Some(possible_gate),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rate {
+    pub repo: String,
+    pub platform: Platform,
+    pub step: String,
+    pub flakes: u64,
+    pub runs: u64,
+    pub move_to_integration: bool,
+}
+
+impl Rate {
+    pub fn percent(&self) -> f64 {
+        100.0 * self.flakes as f64 / self.runs as f64
+    }
+}
+
+struct Window(DateTime<Utc>);
+impl Window {
+    fn contains(&self, ended: i64) -> bool {
+        (self.0.timestamp() - 7 * 86400 + 1..=self.0.timestamp()).contains(&ended)
+    }
+}
+pub fn rates(
+    rows: Vec<serde_json::Value>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut units = BTreeMap::<String, (Samples, FlakePolicy)>::new();
+    let mut latest = BTreeMap::new();
+    for r in rows {
+        let s: Summary = serde_json::from_value(r.clone())?;
+        if let Some(sample) = Sample::of(&s)
+            && Window(now).contains(sample.ended)
+        {
+            let key = format!("{}/{}", s.repo, r["unit"].as_str().unwrap_or_default());
+            let stamp = (sample.ended, s.id.clone());
+            let (samples, policy) = units.entry(key.clone()).or_default();
+            if let Some(p) = r.get("flakes")
+                && latest.get(&key).is_none_or(|prev| prev < &stamp)
+            {
+                latest.insert(key, stamp);
+                *policy = serde_json::from_value(p.clone())?;
+            }
+            samples.insert(s.id, sample);
+        }
+    }
+    let mut groups = BTreeMap::new();
+    for (unit, (samples, policy)) in units {
+        let mut rows = aggregate(samples, Window(now), |_| true);
+        for rate in &mut rows {
+            rate.move_to_integration = exceeds(rate, policy)
+        }
+        groups.insert(unit, rows);
+    }
+    Ok(serde_json::to_value(groups)?)
+}
+fn aggregate(samples: Samples, window: Window, include: impl Fn(&str) -> bool) -> Vec<Rate> {
+    let mut rates = BTreeMap::new();
+    for sample in samples.into_values() {
+        if !window.contains(sample.ended)
+            || check_repo(&sample.repo).is_err()
+            || !include(&sample.repo)
+        {
+            continue;
+        }
+        for (step, flaky) in sample.steps {
+            if !name_ok(&step) {
+                continue;
+            }
+            let rate = rates
+                .entry((sample.repo.clone(), sample.platform, step.clone()))
+                .or_insert_with(|| Rate {
+                    repo: sample.repo.clone(),
+                    platform: sample.platform,
+                    step,
+                    flakes: 0,
+                    runs: 0,
+                    move_to_integration: false,
+                });
+            rate.runs += 1;
+            rate.flakes += u64::from(flaky);
+        }
+    }
+    rates.into_values().collect()
+}
+
+fn exceeds(rate: &Rate, policy: FlakePolicy) -> bool {
+    rate.runs >= u64::from(policy.min_runs)
+        && rate.flakes * 100 > rate.runs * u64::from(policy.percent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{ReuseKind, Reused, StepSummary};
+
+    #[test]
+    fn one_outcome_per_step_and_execution_in_the_window() {
+        let mut run: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "20261127-083000-3fa9c1", "repo": "demo", "host": "lab1", "platform": "linux",
+            "executor": "local", "status": "fail", "started_at": "20261127T083000Z", "log_dir": "", "steps": []
+        })).unwrap();
+        run.ended_at = Some("20261201T080000Z".into());
+        let mut flaky = StepSummary::new("unit", StepStatus::Pass);
+        flaky.flaky = true;
+        run.steps = vec![
+            flaky,
+            StepSummary::new("lint", StepStatus::Fail),
+            StepSummary::new("skip", StepStatus::Skipped),
+            StepSummary::new("stop", StepStatus::Stopped),
+            StepSummary::new("blocked", StepStatus::NotRun),
+        ];
+        let sample = Sample::of(&run).unwrap();
+        run.reused = Some(Reused {
+            from: run.id.clone(),
+            host: run.host.clone(),
+            how: ReuseKind::Pass,
+        });
+        assert!(Sample::of(&run).is_none());
+        let mut samples = Samples::new();
+        samples.insert("a".into(), sample.clone());
+        samples.insert(
+            "b".into(),
+            Sample {
+                repo: "other".into(),
+                ..sample.clone()
+            },
+        );
+        samples.insert(
+            "c".into(),
+            Sample {
+                platform: Platform::Macos,
+                ..sample.clone()
+            },
+        );
+        samples.insert(
+            "d".into(),
+            Sample {
+                ended: sample.ended - 7 * 86400,
+                ..sample.clone()
+            },
+        );
+        samples.insert(
+            "e".into(),
+            Sample {
+                ended: sample.ended + 1,
+                ..sample.clone()
+            },
+        );
+        let now = parse_stamp("20261201T080000Z").unwrap();
+        let rows = aggregate(samples.clone(), Window(now), |repo| repo == "demo");
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            assert_eq!(row.runs, 1);
+            assert_eq!(row.flakes, u64::from(row.step == "unit"));
+        }
+    }
+    #[test]
+    fn newest_policy_in_window_wins_in_either_order() {
+        let row = |id: &str, ended: &str, min: u32| {
+            serde_json::json!({
+                "v":1,"id":id,"repo":"demo","unit":"demo","host":"lab1","platform":"linux",
+                "executor":"local","status":"pass","started_at":ended,"ended_at":ended,"log_dir":"",
+                "steps":[{"name":"suite","status":"pass","flaky":true}],
+                "flakes":{"percent":5,"min_runs":min}
+            })
+        };
+        let mut rows = vec![
+            row("20261201-000000-001100", "20261201T000000Z", 50),
+            row("20261217-000000-001101", "20261217T000000Z", 40),
+            row("20261218-000000-001102", "20261218T000000Z", 2),
+        ];
+        let now = parse_stamp("20261218T000000Z").unwrap();
+        let first = rates(rows.clone(), now).unwrap();
+        rows.reverse();
+        assert_eq!(first, rates(rows, now).unwrap());
+        assert_eq!(first["demo/demo"][0]["move_to_integration"], true);
+    }
+
+    #[test]
+    fn flag_only_above_the_recipe_threshold_with_enough_runs() {
+        let policy = FlakePolicy::default();
+        let mut rate = Rate {
+            repo: "demo".into(),
+            platform: Platform::Linux,
+            step: "test".into(),
+            runs: 19,
+            flakes: 2,
+            move_to_integration: false,
+        };
+        assert!(!exceeds(&rate, policy));
+        rate.runs = 20;
+        assert!(exceeds(&rate, policy));
+        rate.flakes = 1;
+        assert!(!exceeds(&rate, policy));
+        let parse = |fields| {
+            crate::Recipe::parse(&format!(
+                "repo='demo'\nflakes={{ {fields} }}\n[[step]]\nname='test'\nrun='true'"
+            ))
+        };
+        assert!(exceeds(&rate, parse("percent=4").unwrap().flakes.unwrap()));
+        assert!(parse("percent=101").is_err());
+        assert!(parse("min_runs=0").is_err());
+    }
+}

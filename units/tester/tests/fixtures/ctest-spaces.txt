@@ -1,0 +1,19 @@
+  28/2802 Test   #35: CHECK_OUTPUT passes when an eval_node result matches the expected sequence .....................................   Passed    0.01 sec
+          Start   36: CHECK_OUTPUT also compares against an existing vector
+  29/2802 Test   #36: CHECK_OUTPUT also compares against an existing vector ..........................................................   Passed    0.01 sec
+          Start   37: testing::values builds typed optional sequences
+  30/2802 Test   #37: testing::values builds typed optional sequences ................................................................   Passed    0.01 sec
+          Start   38: output delta message pinpoints a value difference
+  31/2802 Test   #38: output delta message pinpoints a value difference ..............................................................   Passed    0.01 sec
+          Start  798: type arguments: a deferred size carrier materialises from the size the input bound
+ 791/2802 Test  #794: type arguments: a supplied time-series carrier binds the carried pattern's variables ...........................   Passed    0.02 sec
+          Start  799: type arguments: a deferred carrier materialises after the resolver and before requires_
+ 792/2802 Test  #795: type arguments: the more specific carried pattern wins at equal inputs .........................................   Passed    0.02 sec
+2802/2802 Test    #1: hgraph_kafka_tests .............................................................................................   Passed   26.94 sec
+
+100% tests passed out of 2802
+
+Label Time Summary:
+debugger    =   1.38 sec*proc (1 test)
+
+Total Test time (real) =  27.00 sec

@@ -1,0 +1,15 @@
+name = "tester"
+job = "Runs a unit's tests on its built artifacts and states the result."
+platforms = ["linux-x86_64", "macos-arm64"]
+provides = [
+  "req.tester.run.v1", "req.tester.again.v1", "req.tester.log.v1",
+  "override.tester.v2", "evt.tester.run.v1", "evt.tester.progress.v1",
+  "evt.tester.verdict.v1", "evt.tester.not_run.v1", "doc.tester.run.v1",
+  "file.tester.tests.v1", "run-log.v1", "note.test.v1",
+]
+consumes = [
+  "evt.builder.built.v1", "doc.builder.build.v2", "req.builder.artifact.v1",
+  "evt.scheduler.tick.v1", "evt.coordinator.decision.v2",
+  "cmd.cap.run.v1", "cmd.tree.make.v1", "cmd.tree.free.v1", "cmd.tree.remove.v2",
+]
+commands = ["test"]

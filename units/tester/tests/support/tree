@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+case "$1" in
+make)
+  grep -q '"issue":12' "$4"
+  grep -q '"kind":"run"' "$4"
+  dir="$(dirname "$4")/task"
+  mkdir -p "$dir"
+  printf '{"key":"test-a=demo=12","dir":"%s"}\n' "$dir"
+  ;;
+free)
+  flag="$(dirname "$4")/fail-free"
+  if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"in-use"}'; exit 1; fi
+  grep -q '"kind":"run"' "$4"
+  touch "$(dirname "$4")/free-succeeded"
+  echo '{"key":"test-a=demo=12","freed":true}'
+  ;;
+remove)
+  [ "$2" = test-a=demo=12 ] && [ "$3" = --json ] && [ "$#" = 3 ] || exit 2
+  echo '{"marked":true,"deregistered":true}'
+  ;;
+*) exit 2;;
+esac
