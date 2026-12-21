@@ -155,7 +155,9 @@ impl Observation {
         } else if staged.pull.apply(hub, self).await? {
             if !staged.pull.closed {
                 let current = staged.pull.current();
-                staged.issue = current.issue.filter(|&issue| current.agrees(issue));
+                staged.issue = current
+                    .issue
+                    .filter(|&issue| !current.awaiting_push && current.agrees(issue));
             }
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -203,6 +205,7 @@ struct Stamp {
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
+    pub awaiting_push: bool,
     issue: Option<u64>,
     push_issue: Option<u64>,
     read: Option<&'a Stamp>,
@@ -211,6 +214,21 @@ pub(crate) struct Current<'a> {
 }
 
 impl Current<'_> {
+    fn interrupt(&mut self, stamp: &Stamp) {
+        // A contradictory snapshot cannot establish the next visit. A
+        // visit with a read or a named task now needs a distinct push.
+        if self.read.is_some() || self.issue.is_some() || self.push_issue.is_some() {
+            self.awaiting_push = true;
+        } else if stamp.issue.is_none() && matches!(stamp.change, Change::Read(_)) {
+            // A provisional unbound comparison can still get its first
+            // read after an unbound read of an earlier head.
+            return;
+        }
+        self.comparison = None;
+        self.read = None;
+        self.labels = None;
+    }
+
     // Only opens and reads prove ownership. Other evidence may omit
     // the task, but cannot name a different one, even before binding.
     pub fn agrees(&self, issue: u64) -> bool {
@@ -329,30 +347,31 @@ impl Pull {
             {
                 pending_read = None;
             }
-            let moving = stamp.head.is_some() && stamp.head.as_ref() != c.head;
+            // An interrupted visit keeps its head for the wait decision,
+            // but needs a distinct push just like any other retired head.
+            let moving = stamp.head.is_some() && (stamp.head.as_ref() != c.head || c.awaiting_push);
             let push = match stamp.change {
                 Change::Open { push, .. } => push,
                 _ => None,
             };
             if push.is_some_and(|n| n < last_push || (moving && n == last_push)) {
+                // ID replays were removed before this fold. A new snapshot
+                // on another head still contradicts the current visit.
+                if stamp.head.as_ref() != c.head {
+                    c.interrupt(stamp);
+                }
                 continue;
             }
             if moving {
                 let head = stamp.head.as_ref().unwrap();
-                let returning = retired.contains(head);
+                let returning = retired.contains(head) || Some(head) == c.head;
                 if returning && push.is_none() {
                     match stamp.change {
                         Change::Read(_) => pending_read = Some(stamp),
-                        Change::Labels(_) | Change::Edit => {
-                            if matches!(stamp.change, Change::Edit) {
-                                pending_read = None;
-                            }
-                            c.comparison = None;
-                            c.read = None;
-                            c.labels = None;
-                        }
+                        Change::Edit => pending_read = None,
                         _ => (),
                     }
+                    c.interrupt(stamp);
                     continue;
                 }
                 if let Some(old) = c.head {

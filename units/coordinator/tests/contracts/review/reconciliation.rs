@@ -461,3 +461,126 @@ async fn late_push_refetches_reclaimed_paths_by_original_event_id() {
     }
     assert_eq!(one(&ctx).await, step);
 }
+
+// A new observation of B after the proved return to A interrupts the
+// visit even though the observation cannot establish B on its own.
+#[tokio::test]
+async fn contradictory_snapshot_after_return_requires_another_push() {
+    let mut b = pr(12, "read", NEXT, Some(12));
+    b.body["unresolved"] = json!(0);
+    let mut draft = b.clone();
+    draft.body["draft"] = json!(true);
+    let mut replay = bound_push(9, NEXT, 72);
+    replay.place.seq = 12;
+    for (snapshot, interrupted) in [
+        (b, true),
+        (draft, true),
+        (pr(12, "opened", NEXT, Some(12)), true),
+        (pr(12, "opened-with-files", NEXT, Some(12)), true),
+        (tier_two(12, NEXT), true),
+        (bound_push(12, NEXT, 72), true),
+        (pr(12, "read", &"c".repeat(40), Some(12)), true),
+        (pr(12, "read", NEXT, None), true),
+        (read_a(12), false),
+        (replay, false),
+    ] {
+        for (first, second) in [
+            (read_a(10), bound_push(11, HEAD, 73)),
+            (bound_push(10, HEAD, 73), read_a(11)),
+        ] {
+            for order in [
+                [9, 10, 11, 12, 13, 14],
+                [14, 13, 12, 11, 10, 9],
+                [9, 10, 11, 13, 14, 12],
+            ] {
+                let (p, ctx) = joined().await;
+                let mut events = [
+                    bound_push(7, HEAD, 71),
+                    read_a(8),
+                    bound_push(9, NEXT, 72),
+                    first.clone(),
+                    second.clone(),
+                    snapshot.clone(),
+                    tier_two(13, HEAD),
+                    ready(14, HEAD, None),
+                ];
+                index(&p, &mut events);
+                for seq in [7, 8].into_iter().chain(order) {
+                    play(&ctx, &events[seq - 7]).await;
+                }
+                let step = one(&ctx).await;
+                assert_eq!(
+                    step.choice.is_err(),
+                    interrupted,
+                    "{order:?} {:?}",
+                    snapshot.body
+                );
+                if !interrupted {
+                    let c = step.choice.as_ref().unwrap();
+                    assert_eq!(
+                        (c.ready_at, c.assessment.tier, c.assessment.review_receipt),
+                        (14, 2, false)
+                    );
+                } else if snapshot.env.about.as_ref().unwrap().head.as_deref() == Some(NEXT) {
+                    assert!(step.choice.as_ref().unwrap_err().contains("new push"));
+                }
+                labels(&p, &ctx, 15, "other", 13, "ordinary").await;
+                for m in &events {
+                    play(&ctx, m).await;
+                }
+                assert_eq!(one(&ctx).await, step);
+                play(&ctx, &read_a(16)).await;
+                assert_eq!(one(&ctx).await.choice.is_err(), interrupted);
+                for event in [
+                    bound_push(17, HEAD, 74),
+                    read_a(18),
+                    tier_two(19, HEAD),
+                    ready(20, HEAD, None),
+                ] {
+                    play(&ctx, &event).await;
+                }
+                assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 20);
+                for stored in p.hub.stored() {
+                    let m = stored.decode().unwrap();
+                    if m.env.kind == "evt.coordinator.decision" {
+                        assert_eq!(m.body["state"], "not-acted");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
+    let (_p, ctx) = joined().await;
+    for event in [
+        bound_push(7, HEAD, 71),
+        read_a(8),
+        bound_push(9, NEXT, 72),
+        bound_push(10, HEAD, 73),
+        read_a(11),
+        tier_two(12, HEAD),
+        ready(13, HEAD, None),
+    ] {
+        play(&ctx, &event).await;
+    }
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 13);
+    for event in [
+        pr(14, "read", NEXT, Some(12)),
+        pr(15, "opened-with-files", HEAD, Some(12)),
+        bound_push(16, HEAD, 73),
+        read_a(17),
+        tier_two(18, HEAD),
+        ready(19, HEAD, None),
+    ] {
+        play(&ctx, &event).await;
+        assert!(one(&ctx).await.choice.is_err());
+    }
+    // The uninterrupted read at 17 may precede the distinct return.
+    play(&ctx, &bound_push(20, HEAD, 74)).await;
+    assert!(one(&ctx).await.choice.is_err());
+    play(&ctx, &tier_two(21, HEAD)).await;
+    play(&ctx, &ready(22, HEAD, None)).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 22);
+}

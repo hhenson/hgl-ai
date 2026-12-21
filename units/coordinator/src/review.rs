@@ -163,6 +163,9 @@ impl History {
             .filter(|r| r.at > current.ready_after)
             .peekable();
         claims.peek().ok_or("waiting for Ready at current head")?;
+        if current.awaiting_push {
+            return Err("waiting for a new push after conflicting PR heads");
+        }
         let mut matching = claims
             .filter(|r| r.pr.is_none_or(|n| n == pull.number))
             .peekable();

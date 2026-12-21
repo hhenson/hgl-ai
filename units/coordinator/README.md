@@ -69,7 +69,9 @@ The coordinator looks up the first EVT place by ID before folding
 the facts. A different head invalidates earlier Ready claims even before
 binding. A new push to the same SHA needs a fresh draft read. After a
 move, a read for the returning head can precede the push that proves
-the return. A different observed head interrupts that read. The read,
+the return. A different observed head interrupts that read. After the
+return, a new contradictory snapshot suspends the visit until a distinct
+push. A replay of the original event ID leaves it intact. The read,
 push and selected comparison must agree on any named task before binding.
 If a skipped push makes a supplement stale, the coordinator recovers the
 selected whole comparison by its original EVT ID. It keeps unindexed
