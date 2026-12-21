@@ -182,7 +182,9 @@ async fn pushes(
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
     };
-    if latest_omitted >= latest_exact {
+    // Ready already verified the order across all authors and the
+    // exact target of the last row. Only a signed delivery is ambiguous.
+    if sender.is_some() && latest_omitted >= latest_exact {
         return Err(UPSTREAM);
     }
     if first_by_opener == Some(last) {

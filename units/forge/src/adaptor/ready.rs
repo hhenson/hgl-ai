@@ -484,7 +484,7 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    let fact = if record::head_changed(hub, name, number, head)
+    let fact = if record::requires_push(hub, name, number, &pull)
         .await
         .map_err(|_| retry())?
     {

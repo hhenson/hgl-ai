@@ -101,9 +101,10 @@ A fresh PR snapshot carries the issue, PR and head together, with
 `files` and `whole`. A prior webhook stays in the stream. Ready publishes
 an opening for a new PR or a supplement at the same head. A head move
 requires a synchronized event with the latest verified timeline push ID.
-If the timeline disagrees with the live PR, Ready retries. The snapshot
-uses the same ordered batch and recovery as an explicit read. Only
-this verified snapshot supplies the association.
+Ready and signed webhooks share the push receipt. A return to an older
+head needs a new push ID. If the timeline lags the live PR, Ready retries.
+The snapshot uses the same ordered batch and recovery as an explicit read.
+Only this verified snapshot supplies the association.
 
 ## Webhooks
 
