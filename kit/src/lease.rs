@@ -178,6 +178,12 @@ pub struct Lease {
     refreshing: Option<Time>,
 }
 
+enum Change<'a> {
+    Refresh(&'a LockRecord),
+    Write(&'a Value),
+    Release,
+}
+
 impl Lease {
     pub fn name(&self) -> &str {
         &self.name
@@ -212,9 +218,8 @@ impl Lease {
     }
 
     // Check the token too, even at an equal revision (a recreated bucket).
-    // Only refresh and release can adopt a committed refresh whose answer
-    // never came. Never adopt another acquisition or an ambiguous data write.
-    async fn confirm(&mut self, adopt: bool) -> Result<()> {
+    // Only adopt a pending refresh with the same token and unchanged data.
+    async fn confirm(&mut self) -> Result<()> {
         let doc = self
             .hub
             .doc_get(&self.name)
@@ -224,7 +229,7 @@ impl Lease {
         let (value, record) = split(doc)?;
         let mut expected = self.record.clone();
         let later = revision > self.revision;
-        if adopt && later {
+        if later {
             expected.until = self.refreshing.ok_or_else(|| self.lost())?;
         } else if revision != self.revision {
             return Err(self.lost());
@@ -258,43 +263,51 @@ impl Lease {
     }
 
     async fn write_refresh(&mut self) -> Result<(Revision, LockRecord)> {
-        self.confirm(true).await?;
+        self.confirm().await?;
         let until = deadline(self.hub.clock().now(), self.ttl)?;
         let record = LockRecord {
             until,
             ..self.record.clone()
         };
-        Ok((self.change_lease(Some(&record)).await?, record))
+        Ok((self.update(Change::Refresh(&record)).await?, record))
     }
 
     // A cancelled refresh can also commit *between* confirm and the CAS.
-    // As in v2, adopt just that refresh once, only for renewal or release.
-    async fn change_lease(&mut self, next: Option<&LockRecord>) -> Result<Revision> {
-        let body = |lease: &Self| match next {
-            Some(record) => encode(&lease.name, lease.value.clone(), record),
-            None => Ok(lease.value.clone()),
+    // Retry only a definite conflict, once, rebuilding the body with the
+    // adopted deadline. A data write keeps the pending refresh until success.
+    async fn update(&mut self, change: Change<'_>) -> Result<Revision> {
+        let body = |lease: &mut Self| match change {
+            Change::Refresh(record) => {
+                lease.refreshing = Some(record.until);
+                encode(&lease.name, lease.value.clone(), record)
+            }
+            Change::Write(value) => encode(&lease.name, value.clone(), &lease.record),
+            Change::Release => Ok(lease.value.clone()),
         };
         let pending = self.refreshing;
-        self.refreshing = next.map(|r| r.until);
-        let written = self.replace(body(self)?).await;
+        let first = body(self)?;
+        let written = self.replace(first).await;
         if pending.is_none() || !matches!(written, Err(LeaseError::LeaseLost { .. })) {
             return written;
         }
         self.refreshing = pending;
         let before = self.revision;
-        self.confirm(true).await?;
+        self.confirm().await?;
         if self.revision == before {
             return Err(self.lost());
         }
-        self.refreshing = next.map(|r| r.until);
-        self.replace(body(self)?).await
+        let retry = body(self)?;
+        self.replace(retry).await
     }
 
-    /// Clear only our lease, retaining the protected fields. False if superseded.
+    /// Clear only our lease, retaining the protected fields. False means this
+    /// handle could not clear it. After an unanswered data write our record may
+    /// still be live at a later revision. Save [Self::record] before releasing
+    /// if you may need to recover with [lock_take_over].
     pub async fn release(mut self) -> Result<bool> {
         let result = async {
-            self.confirm(true).await?;
-            self.change_lease(None).await
+            self.confirm().await?;
+            self.update(Change::Release).await
         }
         .await;
         match result {
@@ -305,9 +318,13 @@ impl Lease {
     }
 }
 
-/// Replace the protected fields at exactly `token`, returning the next token.
-/// Omit a field to remove it. Writes do not renew the lease. Never retry an
-/// unanswered write here. Reconcile the stored document before doing more work.
+/// Replace the fields read at `token`, returning the next token. Only our own
+/// pending refresh with unchanged fields may advance that revision first.
+/// Omit a field to remove it. Writes do not renew the lease.
+///
+/// After an unanswered data write, stop using this handle. Check [Hub::doc_get]
+/// and use [lock_take_over] only for your own abandoned acquisition. Check the
+/// new lease's [Lease::value] for the operation before deciding whether to retry.
 pub async fn fenced_write(lease: &mut Lease, token: Revision, value: Value) -> Result<Revision> {
     if token != lease.revision {
         return Err(HubError::Conflict {
@@ -316,10 +333,9 @@ pub async fn fenced_write(lease: &mut Lease, token: Revision, value: Value) -> R
         }
         .into());
     }
-    let body = encode(&lease.name, value.clone(), &lease.record)?;
-    lease.confirm(false).await?;
+    lease.confirm().await?;
+    lease.revision = lease.update(Change::Write(&value)).await?;
     lease.refreshing = None;
-    lease.revision = lease.replace(body).await?;
     lease.value = value;
     Ok(lease.revision)
 }
@@ -338,6 +354,8 @@ mod tests {
         let a = Arc::new(memory.connect("docs"));
         let b = Arc::new(memory.connect("docs"));
         let mut old = lock_acquire(a, NAME, "old", TTL).await.unwrap();
+        // Even with a pending refresh, a successor's revision cannot be adopted.
+        cancel_before_commit(&memory, &mut old).await;
         let token = old.revision();
         let gate = memory.gate(&format!("put:{NAME}"));
         let (result, next) = tokio::join!(
@@ -388,8 +406,80 @@ mod tests {
             lease.refresh().await,
             Err(LeaseError::LeaseLost { .. })
         ));
+        let saved = lease.record().clone();
         assert!(!lease.release().await.unwrap());
         assert_eq!(hub.doc_get(NAME).await.unwrap().unwrap().value["count"], 1);
+        assert_eq!(
+            lock_get(hub.as_ref(), NAME).await.unwrap().as_ref(),
+            Some(&saved)
+        );
+        let recovered = lock_take_over(hub, NAME, "writer", TTL, &saved)
+            .await
+            .unwrap();
+        assert_ne!(recovered.record().token, saved.token);
+        assert_eq!(recovered.value()["count"], 1);
+        assert!(recovered.release().await.unwrap());
+    }
+
+    async fn cancel_before_commit(memory: &MemoryHub, lease: &mut Lease) -> LockRecord {
+        let gate = memory.gate(&format!("put:{NAME}"));
+        tokio::select! {
+            r = lease.refresh() => panic!("early refresh reply: {r:?}"),
+            () = gate.reached() => {}
+        }
+        let mut delayed = lease.record().clone();
+        delayed.until = lease.refreshing.unwrap();
+        delayed
+    }
+
+    #[tokio::test]
+    async fn delayed_refresh_commits_during_fenced_write() {
+        let (memory, clock) = MemoryHub::scripted();
+        let hub = Arc::new(memory.connect("docs"));
+        let mut lease = lock_acquire(hub.clone(), NAME, "writer", TTL)
+            .await
+            .unwrap();
+        clock.advance(TTL / 2);
+        let delayed = cancel_before_commit(&memory, &mut lease).await;
+        let body = encode(NAME, lease.value().clone(), &delayed).unwrap();
+        let token = lease.revision();
+        let gate = memory.gate(&format!("put:{NAME}"));
+        let (written, refreshed) =
+            tokio::join!(fenced_write(&mut lease, token, json!({"count":1})), async {
+                gate.reached().await;
+                let revision = hub.doc_update(NAME, body, token).await.unwrap();
+                gate.open();
+                revision
+            });
+        assert!(written.unwrap() > refreshed);
+        assert_eq!(lease.record(), &delayed);
+        let doc = hub.doc_get(NAME).await.unwrap().unwrap();
+        assert_eq!(doc.revision, lease.revision());
+        assert_eq!(split(doc).unwrap(), (json!({"count":1}), Some(delayed)));
+        lease.refresh().await.unwrap();
+        assert!(lease.release().await.unwrap());
+        let next = lock_acquire(hub, NAME, "next", TTL).await.unwrap();
+        assert_eq!(next.value()["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn pending_refresh_cannot_cover_a_change_to_the_data() {
+        let (memory, clock) = MemoryHub::scripted();
+        let hub = Arc::new(memory.connect("docs"));
+        let mut lease = lock_acquire(hub.clone(), NAME, "writer", TTL)
+            .await
+            .unwrap();
+        clock.advance(TTL / 2);
+        let delayed = cancel_before_commit(&memory, &mut lease).await;
+        let token = lease.revision();
+        let body = encode(NAME, json!({"count":1}), &delayed).unwrap();
+        let changed = hub.doc_update(NAME, body, token).await.unwrap();
+        assert!(matches!(
+            fenced_write(&mut lease, token, json!({"count":2})).await,
+            Err(LeaseError::LeaseLost { .. })
+        ));
+        assert!(!lease.release().await.unwrap());
+        assert_eq!(hub.doc_get(NAME).await.unwrap().unwrap().revision, changed);
     }
 
     #[tokio::test]
@@ -400,14 +490,8 @@ mod tests {
             .await
             .unwrap();
         clock.advance(TTL / 2);
-        let gate = memory.gate(&format!("put:{NAME}"));
-        tokio::select! {
-            r = lease.refresh() => panic!("early refresh reply: {r:?}"),
-            () = gate.reached() => {}
-        }
+        let delayed = cancel_before_commit(&memory, &mut lease).await;
         // Submit the cancelled call's update after release has read its revision.
-        let mut delayed = lease.record().clone();
-        delayed.until = lease.refreshing.unwrap();
         let body = encode(NAME, lease.value().clone(), &delayed).unwrap();
         let revision = lease.revision();
         let gate = memory.gate(&format!("put:{NAME}"));

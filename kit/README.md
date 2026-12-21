@@ -84,8 +84,23 @@ guarantee. All writers must follow the protocol.
 Refresh well within the TTL. Expiry uses `Hub::clock` and assumes synchronized
 clocks. At expiry another holder can take over. An update already in flight
 can still win before that takeover. A data write never extends the lease.
-After an unanswered write, reconcile the document before proceeding.
-`release` clears the lease and keeps the data.
+If a refresh reply was lost, the next operation can adopt that refresh
+only when its token, deadline and protected fields match.
+
+### Recovering an unanswered data write
+
+Stop the writer and its refreshes. Save `lease.record().clone()` and read
+the document with `hub.doc_get(name)`. An unanswered write may have committed
+and left your record live at a revision the old handle cannot use.
+`release()` consumes the handle and keeps the data. A result of `false`
+means it cleared nothing, even if your own record is still live.
+
+If the live record matches your saved record, call
+`lock_take_over(hub, name, holder, ttl, &saved)` to fence the abandoned writer.
+If free or expired, use `lock_acquire`. Leave a different live holder alone.
+On a conflict, read again. Check the new lease's `value()` for the operation
+before retrying it. The old write could have arrived after the first read.
+Use an operation id in the protected data if the result would be ambiguous.
 
 ## Kit documents
 

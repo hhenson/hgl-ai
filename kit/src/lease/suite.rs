@@ -16,6 +16,7 @@ pub(crate) async fn run(f: &dyn Fixture) {
     release_and_takeover(&a, &b).await;
     expiry_and_fencing(f, &a, &b).await;
     late_refresh_reply(f, &a, &b).await;
+    write_after_lost_refresh_reply(f, &a, &b).await;
     same_holder_and_second(&a, &b).await;
 }
 
@@ -123,7 +124,7 @@ async fn expiry_and_fencing(f: &dyn Fixture, a: &Arc<dyn Hub>, b: &Arc<dyn Hub>)
         fenced_write(&mut old, token, json!({})).await,
         Err(LeaseError::Hub(HubError::Conflict { .. }))
     ));
-    old.confirm(false).await.unwrap();
+    old.confirm().await.unwrap();
     let delayed = encode(name, json!({"asks": [2]}), old.record()).unwrap();
 
     f.clock().advance(TTL);
@@ -173,6 +174,29 @@ async fn late_refresh_reply(f: &dyn Fixture, a: &Arc<dyn Hub>, b: &Arc<dyn Hub>)
     lease.write_refresh().await.unwrap();
     assert!(lease.release().await.unwrap());
     assert_eq!(lock_get(b.as_ref(), name).await.unwrap(), None);
+}
+
+async fn write_after_lost_refresh_reply(f: &dyn Fixture, a: &Arc<dyn Hub>, b: &Arc<dyn Hub>) {
+    let name = "doc.docs.write-after-refresh";
+    let mut lease = lock_acquire(a.clone(), name, "writer", TTL).await.unwrap();
+    let token = lease.revision();
+    f.clock().advance(TTL / 2);
+    let (committed, renewed) = lease.write_refresh().await.unwrap();
+    // The original deadline has passed. Only the unanswered refresh is live.
+    f.clock().advance(TTL / 2);
+    let written = fenced_write(&mut lease, token, json!({"count":1}))
+        .await
+        .unwrap();
+    assert!(written > committed);
+    assert_eq!(lease.record(), &renewed);
+    let doc = b.doc_get(name).await.unwrap().unwrap();
+    assert_eq!(doc.revision, written);
+    assert_eq!(split(doc).unwrap(), (json!({"count":1}), Some(renewed)));
+    assert!(matches!(
+        fenced_write(&mut lease, token, json!({})).await,
+        Err(LeaseError::Hub(HubError::Conflict { .. }))
+    ));
+    assert!(lease.release().await.unwrap());
 }
 
 async fn same_holder_and_second(a: &Arc<dyn Hub>, b: &Arc<dyn Hub>) {
