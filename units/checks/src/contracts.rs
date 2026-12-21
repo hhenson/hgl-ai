@@ -473,6 +473,40 @@ mod tests {
     }
 
     #[test]
+    fn exclusion_branches_of_a_new_one_of_need_no_example() {
+        let base = contract(&schema(""));
+        let head = |exclusions: Value, example: &str| {
+            let mut new: Value =
+                serde_json::from_str(&schema(r#","b":{"type":"string"}"#)).unwrap();
+            let mut branches = vec![json!({})];
+            branches.extend(exclusions.as_array().unwrap().iter().cloned());
+            new["oneOf"] = Value::Array(branches);
+            let mut files = with(base.clone(), &format!("{ID}.schema.json"), &new.to_string());
+            files.push((format!("{ID}.examples/ok/two.json"), example.into()));
+            files
+        };
+        // (a) An exclusion branch that mentions an old optional property, and
+        // (b) one that forbids a value of an old property: neither needs an example
+        // that carries it, and (b) could not have one.
+        let exclusions = json!([
+            {"required": ["b"], "properties": {"n": {"minimum": 10}}},
+            {"required": ["b"], "properties": {"id": {"const": "forbidden"}}},
+        ]);
+        assert!(
+            rules(
+                head(exclusions.clone(), r#"{"id":"a","b":"y"}"#),
+                Some(base.clone())
+            )
+            .is_empty()
+        );
+        // The new top-level property still needs an example that carries it.
+        assert_eq!(
+            rules(head(exclusions, r#"{"id":"a"}"#), Some(base)),
+            ["no-example"]
+        );
+    }
+
+    #[test]
     fn a_referrer_can_already_declare_the_new_field() {
         let old = json!({"type": "object", "properties": {"a": {}}});
         let mut new = old.clone();
