@@ -399,16 +399,19 @@ impl Plan {
     pub(crate) fn wanted_builds(&self) -> Set<String> {
         let mut selected = Set::new();
         for (unit, version) in &self.wanted {
-            let Some(platforms) = self.landed.get(unit).and_then(|v| v.get(version)) else {
-                continue;
-            };
+            self.select_builds(unit, version, &mut selected);
+        }
+        selected
+    }
+
+    pub(crate) fn select_builds(&self, unit: &str, version: &str, selected: &mut Set<String>) {
+        if let Some(platforms) = self.landed.get(unit).and_then(|v| v.get(version)) {
             for platform in platforms {
                 if let Some((id, _)) = self.latest_attempt(unit, version, platform, None) {
                     selected.insert(id.clone());
                 }
             }
         }
-        selected
     }
 
     pub(crate) fn waiting_for(&self, build: &str, tests: bool) -> bool {
@@ -430,64 +433,58 @@ impl Plan {
         Ok(id)
     }
 
-    // An ordinary roll proves each unit's entire gate. An incoming signed
-    // order pins one build, which must still belong to its landing.
-    pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
-        let mut candidate = Release::default();
-        let target = signed.map(|op| Map::from([(op.unit.clone(), op.version.clone())]));
-        for (unit, version) in target.as_ref().unwrap_or(&self.wanted) {
-            let mut e = Entry {
-                version: version.clone(),
-                commit: Some(version.clone()),
-                ..Default::default()
-            };
-            let platforms = self
-                .landed
-                .get(unit)
-                .and_then(|versions| versions.get(version))
-                .filter(|platforms| !platforms.is_empty())
-                .with_context(|| format!("no landed platforms for {unit} {version}"))?;
-            let platforms = if let Some(op) = signed {
-                let platform = &self
-                    .builds
-                    .get(&op.build)
-                    .context("unknown signed build")?
-                    .platform;
-                ensure!(
-                    platforms.contains(platform),
-                    "no landing for {unit} on {platform}"
-                );
-                std::slice::from_ref(platform)
-            } else {
-                // Hold the entire unit, never just a platform or an attempt.
-                // A new build or verdict has its own identity and must prove
-                // itself from scratch, including on the agent.
-                if platforms.iter().any(|key| {
-                    self.latest_attempt(unit, version, key, None)
-                        .is_some_and(|(id, _)| self.waiting_for(id, true))
-                }) {
-                    continue;
-                }
-                platforms.as_slice()
-            };
-            for platform in platforms {
-                ensure!(
-                    !e.builds.contains_key(platform),
-                    "duplicate platform for {unit}"
-                );
-                let explicit = signed.map(|op| &op.build);
-                let (id, _) = self.artifact(unit, version, platform, explicit)?;
-                let run = self
-                    .runs
-                    .get(id)
-                    .filter(|run| self.verdicts.contains_key(*run))
-                    .with_context(|| format!("waiting for release tests of {id}"))?;
-                e.builds.insert(platform.clone(), id.into());
-                e.runs.insert(platform.clone(), run.clone());
-            }
-            candidate.units.insert(unit.clone(), e);
+    // Ordinary orders follow the wanted version and its entire landing gate.
+    // An incoming signed order pins one landed build on a single platform.
+    pub(crate) fn candidate(&self, unit: &str, signed: Option<&Operation>) -> Result<Entry> {
+        let version = match signed {
+            Some(op) => &op.version,
+            None => self.wanted.get(unit).context("target no longer wanted")?,
+        };
+        let mut e = Entry {
+            version: version.clone(),
+            commit: Some(version.clone()),
+            ..Default::default()
+        };
+        let platforms = self
+            .landed
+            .get(unit)
+            .and_then(|versions| versions.get(version))
+            .filter(|platforms| !platforms.is_empty())
+            .with_context(|| format!("no landed platforms for {unit} {version}"))?;
+        let platforms = if let Some(op) = signed {
+            let platform = &self
+                .builds
+                .get(&op.build)
+                .context("unknown signed build")?
+                .platform;
+            ensure!(
+                platforms.contains(platform),
+                "no landing for {unit} on {platform}"
+            );
+            std::slice::from_ref(platform)
+        } else {
+            platforms.as_slice()
+        };
+        for platform in platforms {
+            ensure!(
+                !e.builds.contains_key(platform),
+                "duplicate platform for {unit}"
+            );
+            let explicit = signed.map(|op| &op.build);
+            let (id, _) = self.artifact(unit, version, platform, explicit)?;
+            ensure!(
+                !self.waiting_for(id, true),
+                "waiting for fresh proof of {id}"
+            );
+            let run = self
+                .runs
+                .get(id)
+                .filter(|run| self.verdicts.contains_key(*run))
+                .with_context(|| format!("waiting for release tests of {id}"))?;
+            e.builds.insert(platform.clone(), id.into());
+            e.runs.insert(platform.clone(), run.clone());
         }
-        Ok(candidate)
+        Ok(e)
     }
 }
 
@@ -902,26 +899,18 @@ impl Proof<'_> {
         Ok(())
     }
 
-    pub async fn check(&self, p: &Plan) -> Result<()> {
-        // Check the current inputs before their package regardless of unit name.
-        let units = &p.release.units;
-        for (name, entry) in units
-            .iter()
-            .filter(|(name, _)| name.as_str() != "release")
-            .chain(units.get_key_value("release"))
-        {
-            for (key, id) in &entry.builds {
-                let op = Operation {
-                    unit: name.clone(),
-                    host: String::new(),
-                    version: entry.version.clone(),
-                    prior: String::new(),
-                    build: id.clone(),
-                };
-                let work = self.build(p, &op, key, &[]).await?;
-                let run = entry.runs.get(key).context("missing release tests")?;
-                self.verdict(p, run, &work).await?;
-            }
+    pub async fn check(&self, p: &Plan, name: &str, entry: &Entry) -> Result<()> {
+        for (key, id) in &entry.builds {
+            let op = Operation {
+                unit: name.into(),
+                host: String::new(),
+                version: entry.version.clone(),
+                prior: String::new(),
+                build: id.clone(),
+            };
+            let work = self.build(p, &op, key, &[]).await?;
+            let run = entry.runs.get(key).context("missing release tests")?;
+            self.verdict(p, run, &work).await?;
         }
         Ok(())
     }

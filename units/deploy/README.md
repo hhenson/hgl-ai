@@ -16,9 +16,12 @@ a separate signing credential at `signer`. Both service and agents read
 the versions at that landing.
 
 The service stores the current set, proof references, pending requests and
-one signed order in `doc.deploy.set`. On a scheduler tick an ordinary roll needs
-a complete artifact and full release-test pass for every platform in each
-unit's landing. An incoming signed order needs that proof for the specified
+one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary
+rolls independently. A unit needs a complete artifact and full release-test
+pass for every platform in its landing. Missing proof for another unit
+does not block it. The agent rechecks the reserved unit's entire gate,
+including packed inputs and reused work, even if another unit lands during
+staging. An incoming signed order needs that proof for the specified
 build on the target host's platform, which must be in the landing.
 The gate may cover more platforms than the unit can run on. Installation
 also requires the target platform in that version's archived `unit.toml`.
