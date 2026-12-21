@@ -284,3 +284,42 @@ async fn without_idle_pool_completes_a_request() {
     assert_eq!(reply.status, 200);
     assert_eq!(reply.body, "ok");
 }
+
+#[tokio::test]
+async fn stalled_tls_setup_does_not_spend_a_create() {
+    assert!(matches!(stalled_create("https").await, Error::NotSent));
+}
+
+#[tokio::test]
+async fn stalled_response_after_transmission_keeps_creation_uncertain() {
+    assert!(matches!(
+        stalled_create("http").await,
+        Error::Response { msg, .. } if msg == "timed out"
+    ));
+}
+
+async fn stalled_create(scheme: &str) -> Error {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("{scheme}://{}", listener.local_addr().unwrap());
+    let http = Http::new().unwrap();
+    let mut post = http.send_create(Request::write(Method::Post, &url, None, None, 1024));
+    let receive = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut prefix = [0; 5];
+        stream.read_exact(&mut prefix).await.unwrap();
+        if scheme == "https" {
+            assert_eq!(prefix[0], 22); // TLS handshake
+        } else {
+            assert_eq!(&prefix, b"POST ");
+        }
+        stream
+    };
+    // Keep the socket open. Let virtual time advance only once the peer
+    // has seen the handshake or the HTTP request, respectively.
+    let _peer = tokio::select! {
+        stream = receive => stream,
+        result = &mut post => panic!("create ended before peer read: {result:?}"),
+    };
+    tokio::time::pause();
+    post.await.unwrap_err()
+}

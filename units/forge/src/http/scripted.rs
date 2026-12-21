@@ -168,35 +168,23 @@ impl Scripted {
     pub fn all_authenticated(&self) -> bool {
         self.calls.lock().unwrap().iter().all(|(_, t)| *t)
     }
-}
 
-impl Transport for Scripted {
-    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
-        let result = if let Some(handler) = &self.handler {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((request.url.to_owned(), request.authorization.is_some()));
-            self.seen
-                .lock()
-                .unwrap()
-                .push(Recorded::from_request(&request));
-            match handler(&request) {
-                Ok(r) if r.body.len() > request.max => Err(Error::ResponseTooLarge),
-                result => result,
-            }
-        } else if request.method != Method::Get {
-            Err(Error::Unsupported("forge write".into()))
+    fn respond(&self, request: Request<'_>, create: bool) -> Result<Reply> {
+        if self.handler.is_none() && request.method != Method::Get {
+            return Err(Error::Unsupported("forge write".into()));
+        }
+        let url = request.url;
+        self.calls
+            .lock()
+            .unwrap()
+            .push((url.to_owned(), request.authorization.is_some()));
+        self.seen
+            .lock()
+            .unwrap()
+            .push(Recorded::from_request(&request));
+        let reply = if let Some(handler) = &self.handler {
+            handler(&request)?
         } else {
-            let url = request.url;
-            self.calls
-                .lock()
-                .unwrap()
-                .push((url.to_owned(), request.authorization.is_some()));
-            self.seen
-                .lock()
-                .unwrap()
-                .push(Recorded::from_request(&request));
             let step = {
                 let mut routes = self.routes.lock().unwrap();
                 match routes.get_mut(url) {
@@ -206,12 +194,27 @@ impl Transport for Scripted {
                 }
             };
             match step {
-                Some(Step::Reply(r)) if r.body.len() > request.max => Err(Error::ResponseTooLarge),
-                Some(Step::Reply(r)) => Ok(r),
-                Some(Step::Unsupported(op)) => Err(Error::Unsupported(op)),
-                None => Ok(Reply::new(599, format!("unscripted {url}"))),
+                Some(Step::Reply(r)) => r,
+                Some(Step::Unsupported(op)) => return Err(Error::Unsupported(op)),
+                None => Reply::new(599, format!("unscripted {url}")),
             }
         };
-        Box::pin(async move { result })
+        if create && reply.status != 201 {
+            return Ok(Reply::new(reply.status, ""));
+        }
+        if reply.body.len() > request.max {
+            return Err(Error::ResponseTooLarge);
+        }
+        Ok(reply)
+    }
+}
+
+impl Transport for Scripted {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        Box::pin(std::future::ready(self.respond(request, false)))
+    }
+
+    fn send_create<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        Box::pin(std::future::ready(self.respond(request, true)))
     }
 }

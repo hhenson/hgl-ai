@@ -150,34 +150,54 @@ async fn uncertain_reply_after_creation_never_reposts_despite_a_stale_list() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_transient_hub_failure_retries_the_reset_without_repeating_the_post() {
-    let (bus, clock) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        rejected: Some(Ok(Reply::new(422, ""))),
-        ..Default::default()
-    }));
-    let service = start(&bus, &state);
-    let msg = ready_note(&service);
-    let key = binding_key();
-    bus.cut(&key, 2); // create and claim succeed, reset fails
-    let attempt = apply(&service, &msg);
-    tokio::pin!(attempt);
-    assert!(futures::poll!(&mut attempt).is_pending());
-    assert_eq!(
-        service.hub.doc_get(&key).await.unwrap().unwrap().value["unsent"],
-        false
-    );
-    clock.advance(chrono::Duration::seconds(1));
-    assert!(matches!(attempt.await, Handled::Refused(_)));
-    assert_eq!(
-        service.hub.doc_get(&key).await.unwrap().unwrap().value["unsent"],
-        true
-    );
-    assert_eq!(state.lock().unwrap().posts, 1);
+async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
+    for committed in [false, true] {
+        let (bus, clock) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            rejected: Some(Ok(Reply::new(422, ""))),
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let hub = service.hub.as_ref();
+        let msg = ready_note(&service);
+        let key = binding_key();
+        bus.cut(&key, 2); // create and claim succeed, reset gets no acknowledgement
+        let attempt = ready::handle(&service, hub, &msg);
+        tokio::pin!(attempt);
+        assert!(futures::poll!(&mut attempt).is_pending());
+        let mut claim = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(claim.value["unsent"], false);
+        claim.value["unsent"] = json!(true);
+        // Model the server committing the interrupted write before the retry.
+        let written = if committed {
+            Some(
+                hub.doc_update(&key, claim.value.clone(), claim.revision)
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(matches!(attempt.await, Handled::Refused(_)));
+        let saved = hub.doc_get(&key).await.unwrap().unwrap();
+        assert_eq!(saved.value, claim.value);
+        if let Some(revision) = written {
+            assert_eq!(saved.revision, revision);
+        }
+        assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn rejected_creation_cannot_reset_a_newer_claim() {
+    for other_assignment in [false, true] {
+        concurrent_claim(other_assignment).await;
+    }
+}
+
+async fn concurrent_claim(other_assignment: bool) {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {
         rejected: Some(Ok(Reply::new(422, ""))),
@@ -190,7 +210,13 @@ async fn rejected_creation_cannot_reset_a_newer_claim() {
     let intervene = async {
         claimed.reached().await;
         let mut newer = service.hub.doc_get(&key).await.unwrap().unwrap();
-        newer.value["tips"] = json!([HEAD]);
+        if other_assignment {
+            // An unsent binding for a different writer is not our reset.
+            newer.value["unsent"] = json!(true);
+            newer.value["writer_id"] = json!(8);
+        } else {
+            newer.value["tips"] = json!([HEAD]);
+        }
         service
             .hub
             .doc_update(&key, newer.value.clone(), newer.revision)
@@ -205,9 +231,11 @@ async fn rejected_creation_cannot_reset_a_newer_claim() {
         service.hub.doc_get(&key).await.unwrap().unwrap().value,
         newer
     );
-    assert!(matches!(
-        apply(&start(&bus, &state), &msg).await,
-        Handled::Stuck(_)
-    ));
+    let replay = apply(&start(&bus, &state), &msg).await;
+    if other_assignment {
+        assert!(matches!(replay, Handled::Refused(_)));
+    } else {
+        assert!(matches!(replay, Handled::Stuck(_)));
+    }
     assert_eq!(state.lock().unwrap().posts, 1);
 }

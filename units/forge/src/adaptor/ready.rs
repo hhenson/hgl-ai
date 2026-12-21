@@ -143,10 +143,20 @@ impl Intent {
     // Retry an interrupted reset only at the original claim revision.
     async fn restore(&mut self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
         self.unsent = true;
+        let reset = json!(self);
         loop {
-            match hub.doc_update(key, json!(self), claim).await {
+            match hub.doc_update(key, reset.clone(), claim).await {
                 Ok(_) => return Ok(()),
                 Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
+                Err(hgl_ai_kit::HubError::Conflict { .. }) => {
+                    // A lost acknowledgement can hide a committed reset.
+                    // Verify the entire binding without taking a newer revision.
+                    let current = lookup(hub, key).await?.ok_or_else(retry)?;
+                    if current.revision > claim && current.value == reset {
+                        return Ok(());
+                    }
+                    return Err(retry());
+                }
                 Err(_) => return Err(retry()),
             }
         }

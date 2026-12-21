@@ -238,9 +238,7 @@ pub trait Transport: Send + Sync {
 
     /// A create needs the body only on 201. Keep a rejection status even
     /// if the server drops the connection before sending its error page.
-    fn send_create<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
-        self.send(request)
-    }
+    fn send_create<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>>;
 
     /// For writes whose effect is checked separately. The status is the
     /// acknowledgement even if the response body never arrives.
@@ -269,6 +267,9 @@ impl Http {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .user_agent(concat!("hgl-ai/", env!("CARGO_PKG_VERSION")))
+            // Let the connector report a stalled TCP/TLS setup before
+            // the overall deadline loses the phase of the failure.
+            .connect_timeout(TIMEOUT / 2)
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(n) = max_idle_per_host {
