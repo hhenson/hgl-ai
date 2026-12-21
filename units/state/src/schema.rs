@@ -42,6 +42,25 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
     } else {
         FILES.get(file.rsplit('/').next()?.strip_suffix(".schema.json")?)?
     };
+    // As in the kit's schema_at, a schema collection needs a name or index.
+    let mut steps = pointer.split('/').skip(1);
+    while let Some(step) = steps.next() {
+        match step {
+            "items"
+            | "additionalProperties"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames" => {}
+            "properties" | "$defs" | "definitions" | "patternProperties" | "anyOf" | "oneOf"
+            | "allOf" | "prefixItems" => {
+                steps.next()?;
+            }
+            _ => return None,
+        }
+    }
     let target = root.pointer(pointer)?;
     (target.is_object() || target.is_boolean()).then_some((root, target))
 }
@@ -75,7 +94,7 @@ fn declares_in(root: &Value, schema: &Value, field: &str, body: &Value, depth: u
             .is_some_and(|(doc, target)| declares_in(doc, target, field, body, depth + 1))
         || super::rows(&schema["oneOf"])
             .iter()
-            .any(|arm| arm["properties"].get(field).is_some() && check(root, arm, body, depth))
+            .any(|arm| check(root, arm, body, depth) && declares_in(root, arm, field, body, depth))
 }
 pub fn field(id: &str, k: &str, v: &Value) -> bool {
     let root = &FILES[id];
@@ -214,6 +233,26 @@ mod tests {
         assert!(accepts("doc.state.unit.v1", &doc));
         doc["aside"][0]["message"]["env"]["seat_parts"]["issue"] = json!(0);
         assert!(!accepts("doc.state.unit.v1", &doc));
+    }
+
+    #[test]
+    fn only_matching_referenced_arms_declare_fields() {
+        let schema = json!({
+            "properties": {
+                "variant": {"properties": {"repo": {"type": "string"}}, "required": ["repo"]}
+            },
+            "oneOf": [{"$ref": "#/properties/variant"}, {"required": ["other"]}]
+        });
+        for (body, declared) in [(json!({"repo":"r"}), true), (json!({"other":1}), false)] {
+            assert!(check(&schema, &schema, &body, 0));
+            assert_eq!(declares_in(&schema, &schema, "repo", &body, 0), declared);
+        }
+    }
+
+    #[test]
+    fn a_property_map_is_not_a_schema_target() {
+        let schema = json!({"properties": {"role": {"type":"string"}}, "$ref": "#/properties"});
+        assert!(!check(&schema, &schema, &json!(1), 0));
     }
 
     #[test]
