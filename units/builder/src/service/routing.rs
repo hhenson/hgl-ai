@@ -244,6 +244,16 @@ impl Worker {
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
+        // A peer may have seen SDK requirements we haven't fetched yet.
+        // Sibling affinity alone cannot undo its election. Releases still
+        // need their required inputs checked even without a recipe.
+        if let Target::Claim(owner) = target
+            && recipe.is_none()
+            && b["unit"] != "release"
+            && rows.iter().any(|r| r.label == owner)
+        {
+            return Ok(Placement::Run(owner.to_owned()));
+        }
         let mut missing = false;
         // Only a choice among several candidates needs the saved load
         // and slot history. In particular, named validation is local.
