@@ -77,6 +77,25 @@ struct Build {
     work: String,
 }
 
+enum Successor {
+    Verdict(String),
+    NotRun(Value),
+}
+
+fn retry_wait(e: &Event) -> Value {
+    let b = e.b;
+    let test = e.unit == "tester";
+    let on = if test { "test" } else { "build" };
+    let mut wait = json!({"on":on, "since":e.stamp, "ask":e.about["ask"],
+        "result":"not-run", "reason":b["reason"]});
+    wait[if test { "run_id" } else { "build_id" }] = b["id"].clone();
+    wait[e.unit] = b["host"].clone();
+    if let Some(cause) = b.get("not_run_cause") {
+        wait["cause"] = cause.clone();
+    }
+    wait
+}
+
 // Either producer can publish a not-run after its retry has finished.
 // Keep judged work past settlement so only a fresh replacement can reopen it.
 #[derive(Default)]
@@ -84,10 +103,11 @@ struct Attempts {
     build: Option<Build>,
     verdict: Option<String>,
     replaced: BTreeSet<String>,
+    successors: BTreeMap<String, Successor>,
 }
 
 impl Attempts {
-    fn accepts(&self, e: &Event, pending: Option<&Pending>) -> bool {
+    fn accept_or_defer(&mut self, e: &Event, pending: Option<&Pending>) -> bool {
         let b = e.b;
         let work = pipeline::ResultWork::read(e);
         if self.replaced.iter().any(|id| work.uses(id)) {
@@ -109,16 +129,33 @@ impl Attempts {
         {
             return false;
         }
-        match pending {
-            Some(p) => p.wait["on"] == "test" && p.custom == (b["kind"] == "custom"),
-            // Tester again drops replaces. A verdict on the same build
-            // can supersede the old verdict before the intervening fresh
-            // not-run arrives. An unlinked not-run cannot do that.
-            None => self.verdict.as_ref().is_some_and(|id| {
-                b["replaces"] == *id
-                    || (e.kind == "evt.tester.verdict" && b["replaces"].is_null() && work.id != *id)
-            }),
+        if let Some(p) = pending {
+            return p.wait["on"] == "test" && p.custom == (b["kind"] == "custom");
         }
+        let Some(current) = &self.verdict else {
+            return false;
+        };
+        if b["kind"] != "release" || work.id == *current {
+            return false;
+        }
+        let Some(parent) = b["replaces"].as_str() else {
+            // Tester again drops replaces. Its verdict can supersede the
+            // old one before the intervening fresh not-run arrives.
+            return e.kind == "evt.tester.verdict";
+        };
+        if parent == current {
+            return true;
+        }
+        // Tester can accept fresh against a saved verdict before that
+        // verdict reaches EVT. Keep the link within this request and build.
+        self.successors.entry(parent.into()).or_insert_with(|| {
+            if e.kind == "evt.tester.verdict" {
+                Successor::Verdict(work.id)
+            } else {
+                Successor::NotRun(retry_wait(e))
+            }
+        });
+        false
     }
 
     fn record(&mut self, e: &Event) {
@@ -131,6 +168,7 @@ impl Attempts {
                 self.replaced.insert(old.id.clone());
             }
             self.verdict = None;
+            self.successors.clear();
             // Again carries the same replaces as a fresh build that did
             // not run. Keep requiring that link until the retry runs.
             if e.kind == "evt.builder.built" {
@@ -154,6 +192,23 @@ impl Attempts {
             self.verdict =
                 (e.kind == "evt.tester.verdict").then(|| pipeline::ResultWork::read(e).id);
         }
+    }
+
+    fn resolve_successors(&mut self) -> Option<Value> {
+        // Each link is consumed once. A chain can arrive in reverse order.
+        while let Some(parent) = &self.verdict
+            && let Some(next) = self.successors.remove(parent)
+        {
+            self.replaced.insert(parent.clone());
+            match next {
+                Successor::Verdict(id) => self.verdict = Some(id),
+                Successor::NotRun(wait) => {
+                    self.verdict = None;
+                    return Some(wait);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -286,32 +341,29 @@ impl Requests {
         let previous = waits.iter().position(|p| p.request == request);
         if self
             .attempts
-            .get(&request)
-            .is_some_and(|a| !a.accepts(e, previous.map(|i| &waits[i])))
+            .get_mut(&request)
+            .is_some_and(|a| !a.accept_or_defer(e, previous.map(|i| &waits[i])))
         {
             return false;
         }
-        self.attempts.entry(request.clone()).or_default().record(e);
+        let attempts = self.attempts.entry(request.clone()).or_default();
+        attempts.record(e);
         let test = e.unit == "tester";
-        let retry = e.kind.ends_with("not_run");
         let handoff = !test && b["status"] == "pass" && b["test"].is_object();
         if let Some(i) = previous {
             waits.remove(i);
         }
-        if !retry && !handoff {
+        let wait = if handoff {
+            json!({"on":"test", "since":e.stamp, "ask":request.ask, "result":"running"})
+        } else if e.kind.ends_with("not_run") {
+            retry_wait(e)
+        } else if let Some(wait) = attempts.resolve_successors() {
+            // Both projections learn of the retry at this EVT place,
+            // but its time, reason and run ID belong to the earlier event.
+            wait
+        } else {
             return previous.is_some();
-        }
-        let on = if test || handoff { "test" } else { "build" };
-        let mut wait = json!({"on":on, "since":e.stamp, "ask":request.ask, "result":"running"});
-        if retry {
-            wait["result"] = json!("not-run");
-            wait["reason"] = b["reason"].clone();
-            wait[if test { "run_id" } else { "build_id" }] = b["id"].clone();
-            wait[e.unit] = b["host"].clone();
-            if let Some(cause) = b.get("not_run_cause") {
-                wait["cause"] = cause.clone();
-            }
-        }
+        };
         waits.push(Pending {
             request,
             wait,

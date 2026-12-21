@@ -1010,9 +1010,12 @@ async fn replay(
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
             }
         }
-        // Older indexes could admit a result with conflicting targets.
-        // Keep it out of both PR discovery and the requester fold.
-        if *applied && pipeline::is_result(&msg.env.kind) {
+        // Older indexes could admit conflicting targets or helper asks.
+        // Apply the live checks before discovery and the requester fold.
+        if *applied
+            && (pipeline::is_result(&msg.env.kind)
+                || matches!(msg.env.kind.as_str(), "evt.roles.asked" | "evt.roles.done"))
+        {
             let event = Event::new(msg, at.clone());
             if !event.valid() {
                 *applied = false;
