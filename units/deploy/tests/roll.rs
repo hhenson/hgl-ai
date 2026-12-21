@@ -548,6 +548,63 @@ async fn pre_upgrade_proofs_roll_without_replaying_result_events() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn legacy_pending_attempt_requires_fresh_proof_before_signing() {
+    let (f, running) = memory().await;
+    restore_pre_upgrade(&f, false).await;
+    let missing = "20261218-181000-010101";
+    install_legacy_retry(&f, missing).await;
+    let tick = f.tick();
+    tokio::pin!(tick);
+    let retry = tokio::select! {
+        p = &mut tick => panic!("no retry for ambiguous proof: {:?}", p.flight),
+        retry = f.reply("tester", "req.tester.again", Reply::refused("unavailable")) => retry,
+    };
+    let p = tick.await;
+    assert!(p.flight.is_none());
+    assert_eq!(retry.body["id"], missing);
+    assert_eq!(p.runs[BUILD], missing);
+    let fresh = "20261218-181500-101010";
+    let (waiting, _) = tokio::join!(
+        f.tick(),
+        f.answer("tester", "req.tester.again", json!({"id":fresh}))
+    );
+    assert!(waiting.flight.is_none());
+    assert!(f.tick().await.flight.is_none());
+    let mut pass = f.work("tester", "run", RUN).await;
+    pass["id"] = json!(fresh);
+    f.result(pass).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    assert_eq!(p.release.units["builder"].runs["linux-x86_64"], fresh);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_pending_attempt_invalidates_a_saved_order_on_the_agent() {
+    let (f, running) = memory().await;
+    restore_pre_upgrade(&f, false).await;
+    let p = f.tick().await;
+    install_legacy_retry(&f, "20261218-181000-010101").await;
+    let local = Fake::new(false);
+    f.apply(&p, &local).await.unwrap();
+    assert!(local.calls.lock().unwrap().is_empty());
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    running.stop().await.unwrap();
+}
+
+async fn install_legacy_retry(f: &Fleet, id: &str) {
+    // The old writer queued not_run without changing runs or verdicts.
+    // Restore that state directly, with the cursor past the event.
+    store_not_run(f, id).await;
+    let h = f.hub("deploy");
+    let mut doc = h.doc_get(SET).await.unwrap().unwrap();
+    assert_eq!(doc.value["runs"][BUILD], RUN);
+    doc.value["retries"][id] = json!("tester");
+    f.check("doc.deploy.set.v1", &doc.value);
+    h.doc_update(SET, doc.value, doc.revision).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn pre_upgrade_proofs_still_reject_changed_work() {
     for (unit, kind, id) in [("builder", "build", BUILD), ("tester", "run", RUN)] {
         let (f, running) = memory().await;
@@ -1267,6 +1324,81 @@ async fn target_manifest_is_required_at_signing_and_on_both_sides_of_staging() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ordinary_roll_still_retries_missing_builds_after_upgrade() {
+    for legacy in [false, true] {
+        let (f, running) = memory().await;
+        restore_pre_upgrade(&f, false).await;
+        let mut b =
+            example("builder/evt.builder.not_run.v1.examples/ok/no-builder")["body"].clone();
+        let id = b["id"].as_str().unwrap().to_owned();
+        b["purpose"] = json!("artifact");
+        b["head"] = json!(MAIN);
+        b["arch"] = json!("x86_64");
+        let mut doc = b.clone();
+        doc["asked"] = f.work("builder", "build", BUILD).await["asked"].clone();
+        doc["asked"]["event"]["body"]["id"] = json!(id);
+        f.check("doc.builder.build.v2", &doc);
+        f.hub("builder")
+            .doc_create(&format!("doc.builder.build.{id}"), doc)
+            .await
+            .unwrap();
+        if legacy {
+            let h = f.hub("deploy");
+            let (mut p, rev) = Plan::load(h).await.unwrap();
+            p.builds.remove(BUILD);
+            p.retries.insert(id.clone(), "builder".into());
+            p.save(h, rev).await.unwrap();
+        } else {
+            f.publish("builder", "not_run", b).await;
+        }
+        let tick = f.tick();
+        tokio::pin!(tick);
+        let retry = tokio::select! {
+            p = &mut tick => panic!("no build retry: {:?}", p.blocked),
+            retry = f.answer("builder", "req.builder.again", json!({"id":"20261218-181500-101010"})) => retry,
+        };
+        assert_eq!(retry.body["id"], id);
+        assert!(tick.await.flight.is_none());
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_roll_defers_tests_of_a_replaced_artifact() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let missing = "20261218-181000-010101";
+    queue_not_run(&f, missing).await;
+    let (p, _) = tokio::join!(
+        f.tick(),
+        f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
+    );
+    assert!(p.flight.is_none() && p.retries.contains_key(missing));
+    let replacement = "20261218-190000-1f2e3d";
+    replace(f.hub("builder"), &format!("doc.builder.build.{BUILD}")).await;
+    let mut b = f.work("builder", "build", BUILD).await;
+    b.as_object_mut().unwrap().remove("replaced");
+    b["id"] = json!(replacement);
+    b["asked"]["event"]["body"]["id"] = json!(replacement);
+    f.result(b).await;
+    let mut pass = f.work("tester", "run", RUN).await;
+    pass["id"] = json!("20261218-191000-101010");
+    pass["build"] = json!(replacement);
+    pass["asked"]["event"]["build"] = json!(replacement);
+    f.result(pass).await;
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.reply("tester", "req.tester.again", Reply::refused("unavailable")) =>
+            panic!("retried tests of the replaced artifact"),
+    };
+    assert_eq!(p.flight.as_ref().unwrap().op().build, replacement);
+    assert!(p.retries.contains_key(missing));
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], replacement);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
     let (f, running) = memory().await;
     f.seed().await;
@@ -1281,6 +1413,83 @@ async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
     let p = f.tick().await;
     assert!(p.flight.is_none() && p.blocked.unwrap().contains("failed"));
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_requires_complete_final_steps_in_both_records() {
+    for builder in [true, false] {
+        for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
+            let (f, running) = memory().await;
+            f.seed().await;
+            let mut build = f.work("builder", "build", BUILD).await;
+            build["id"] = json!("20261218-181001-aabbcc");
+            build["asked"]["event"]["body"]["id"] = build["id"].clone();
+            let mut run = f.work("tester", "run", RUN).await;
+            run["id"] = json!("20261218-181002-aabbcc");
+            run["build"] = build["id"].clone();
+            run["asked"]["event"]["build"] = run["build"].clone();
+            // The fixture's successful compile includes a failed first attempt.
+            let doc = if builder { &mut build } else { &mut run };
+            let n = doc["steps"].as_array().unwrap().len();
+            doc["total_steps"] = json!(n);
+            if status == "short" {
+                doc["steps"] = json!([]);
+            } else {
+                doc["steps"][n - 1]["status"] = json!(status);
+            }
+            f.result(build).await;
+            f.result(run).await;
+            let p = f.tick().await;
+            assert_eq!(
+                p.flight.is_some(),
+                status == "skipped",
+                "builder={builder} {status} {:?}",
+                p.blocked
+            );
+            if status != "skipped" {
+                assert!(p.blocked.unwrap().contains("incomplete work"));
+            }
+            running.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_agent_rechecks_step_counts_on_reused_work() {
+    for (unit, kind, id) in [("builder", "build", BUILD), ("tester", "run", RUN)] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let source = "20261218-161005-100005";
+        let mut original = f.work(unit, kind, id).await;
+        original["id"] = json!(source);
+        let h = f.hub(unit);
+        let key = format!("doc.{unit}.{kind}.{source}");
+        let rev = h.doc_create(&key, original.clone()).await.unwrap();
+        let mut b = f.work("builder", "build", BUILD).await;
+        let mut run = f.work("tester", "run", RUN).await;
+        run["id"] = json!("20261218-181002-aabbcc");
+        let reuse = json!({"from":source,"how":"pass","host":original["host"]});
+        if unit == "builder" {
+            b["id"] = json!("20261218-181001-aabbcc");
+            b["asked"]["event"]["body"]["id"] = b["id"].clone();
+            b["reused"] = reuse;
+            run["build"] = b["id"].clone();
+            run["asked"]["event"]["build"] = run["build"].clone();
+            f.result(b).await;
+        } else {
+            run["reused"] = reuse;
+        }
+        f.result(run).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_some(), "{:?}", p.blocked);
+        original["total_steps"] = json!(original["steps"].as_array().unwrap().len() + 1);
+        h.doc_update(&key, original, rev).await.unwrap();
+        let local = Fake::new(false);
+        f.apply(&p, &local).await.unwrap();
+        assert!(local.calls.lock().unwrap().is_empty());
+        assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1600,6 +1809,11 @@ async fn retry_of_reused_tests_names_the_artifact_run_and_waits_for_its_answer()
 }
 
 async fn queue_not_run(f: &Fleet, id: &str) {
+    let missing = store_not_run(f, id).await;
+    f.publish("tester", "not_run", missing).await;
+}
+
+async fn store_not_run(f: &Fleet, id: &str) -> Value {
     let mut missing = example("tester/evt.tester.not_run.v1.examples/ok/no-tester")["body"].clone();
     missing["id"] = json!(id);
     missing["head"] = json!(MAIN);
@@ -1612,7 +1826,7 @@ async fn queue_not_run(f: &Fleet, id: &str) {
         .doc_create(&format!("doc.tester.run.{id}"), record)
         .await
         .unwrap();
-    f.publish("tester", "not_run", missing).await;
+    missing
 }
 
 #[tokio::test(start_paused = true)]
@@ -1866,7 +2080,23 @@ async fn retry_the_packed_version_even_after_the_unit_moves_on() {
     );
     assert_eq!(retry.body["id"], input);
     assert!(p.retries.is_empty());
-    old["id"] = json!(replacement);
+    let mut missing =
+        example("builder/evt.builder.not_run.v1.examples/ok/no-builder")["body"].clone();
+    for field in ["unit", "purpose", "version", "head", "arch"] {
+        missing[field] = old[field].clone();
+    }
+    missing["id"] = json!(replacement);
+    f.publish("builder", "not_run", missing).await;
+    let next = "20261218-191002-abcdef";
+    let tick = f.tick();
+    tokio::pin!(tick);
+    let retry = tokio::select! {
+        p = &mut tick => panic!("lost packed input retry: {:?}", p.blocked),
+        retry = f.answer("builder", "req.builder.again", json!({"id":next})) => retry,
+    };
+    assert_eq!(retry.body["id"], replacement);
+    assert!(tick.await.flight.is_none());
+    old["id"] = json!(next);
     f.publish("builder", "built", old).await;
     let p = f.tick().await;
     assert_eq!(

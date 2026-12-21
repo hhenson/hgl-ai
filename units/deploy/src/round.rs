@@ -270,6 +270,7 @@ impl Deployer<'_, '_> {
         self.proof
             .target_manifest(&p, &op.unit, &op.version, &f.platform)?;
         if f.force.is_none() {
+            p.restore_attempts(self.proof.hub, self.proof.repo).await?;
             let rules = self
                 .proof
                 .schemas

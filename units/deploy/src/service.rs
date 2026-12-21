@@ -143,6 +143,7 @@ impl Deploy {
         if m.place.seq <= p.seq {
             return Ok(());
         }
+        p.restore_attempts(h, &self.options.repo).await?;
         p.ingest(m, &self.options.repo);
         if m.env.kind == "evt.scheduler.tick"
             && let Err(e) = self.round(h, &mut p).await
@@ -235,7 +236,9 @@ impl Deploy {
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
-        proof.retry_pending(p, signed_target, override_roll).await?;
+        if forced || signed_target.is_some() {
+            proof.retry_pending(p, signed_target, override_roll).await?;
+        }
         p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if let Some(roll) = override_roll {
@@ -282,6 +285,9 @@ impl Deploy {
                 if signed_target.is_none() && p.wanted.get(&r.unit) != Some(&r.version) {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
                 }
+            }
+            if signed_target.is_none() {
+                proof.retry_pending(p, None, None).await?;
             }
             let candidate = p.candidate(signed_target)?;
             for (name, host) in &hosts {
@@ -421,30 +427,68 @@ impl Proof<'_> {
         Ok(serde_json::from_value(doc.value)?)
     }
 
-    // Signed orders and overrides pin their builds. Leave unrelated retries
-    // queued for the next fleet round, including tests an override set aside.
+    // Select retries without requiring a complete candidate: a missing
+    // build or verdict can itself be the reason we need a retry.
     async fn retry_pending(
         &self,
         p: &mut Plan,
         signed: Option<&Operation>,
         override_roll: Option<&Roll>,
     ) -> Result<()> {
-        let selected = signed
-            .map(|op| (&op.unit, Set::from([&op.build])))
-            .or_else(|| override_roll.map(|r| (&r.unit, r.builds.values().collect())));
+        if p.retries.is_empty() {
+            return Ok(());
+        }
+        let mut selected = Set::new();
+        if let Some(op) = signed {
+            selected.insert(op.build.clone());
+        } else if let Some(roll) = override_roll {
+            selected.extend(roll.builds.values().cloned());
+        } else {
+            for (unit, version) in &p.wanted {
+                let Some(platforms) = p.landed.get(unit).and_then(|v| v.get(version)) else {
+                    continue;
+                };
+                for platform in platforms {
+                    if let Some((id, _)) = p.latest_attempt(unit, version, platform, None) {
+                        selected.insert(id.clone());
+                    }
+                }
+            }
+        }
         let mut packed = Set::new();
-        if let Some((unit, builds)) = &selected
-            && *unit == "release"
-            && p.retries.values().any(|unit| unit == "builder")
-        {
-            for build in builds {
+        if p.retries.values().any(|unit| unit == "builder") {
+            for build in &selected {
+                if !p
+                    .builds
+                    .get(build)
+                    .is_some_and(|a| a.unit == "release" && a.passed)
+                {
+                    continue;
+                }
                 let key = format!("doc.builder.build.{build}");
                 let package = self
                     .schemas
                     .doc(self.hub, &key, "doc.builder.build.v2")
                     .await?;
                 for row in package.value["packed"].as_array().into_iter().flatten() {
-                    packed.insert(string(&row["build"]).to_owned());
+                    let input = string(&row["build"]);
+                    // Once a replacement exists, packed() requests a repack.
+                    // Until then even a retry of this input can need a retry.
+                    if p.artifact(
+                        string(&row["unit"]),
+                        string(&row["version"]),
+                        &proof::platform(row),
+                        None,
+                    )
+                    .is_ok_and(|(latest, _)| latest != input)
+                    {
+                        continue;
+                    }
+                    let mut id = input;
+                    while packed.insert(id.to_owned()) {
+                        let Some(next) = p.retried.get(id) else { break };
+                        id = next;
+                    }
                 }
             }
         }
@@ -453,41 +497,18 @@ impl Proof<'_> {
                 if override_roll.is_some() {
                     continue;
                 }
-                // Older queues also contain custom runs and rehearsals, even
-                // after the set stopped naming them. Again replays the live run.
-                let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
-                let Some(run) = run.filter(|d| {
-                    d.value["id"] == id
-                        && d.value["repo"] == self.repo
-                        && d.value["kind"] == "release"
-                        && d.value["purpose"] == "artifact"
-                }) else {
+                let Some(build) = proof::retry_build(self.hub, self.repo, &id).await? else {
                     p.retries.remove(&id);
                     continue;
                 };
-                let build = string(&run.value["build"]);
-                // A different selected attempt supersedes this retry, even
-                // when the old attempt never produced a verdict. The service
-                // and agent still validate the selected proof before use.
-                // Older plans may still point at a retried verdict while
-                // its not-run successor is waiting in the queue.
-                if let Some(current) = p.runs.get(build)
-                    && current != &id
-                    && !p.retried.contains_key(current)
-                {
+                if p.runs.get(&build) != Some(&id) {
                     p.retries.remove(&id);
-                    if !p.verdicts.contains_key(&id) {
-                        p.superseded_runs.insert(id);
-                    }
                     continue;
                 }
-                if signed.is_some_and(|op| build != op.build) {
+                if !selected.contains(&build) {
                     continue;
                 }
-            } else if selected
-                .as_ref()
-                .is_some_and(|(_, builds)| !builds.contains(&id) && !packed.contains(&id))
-            {
+            } else if !selected.contains(&id) && !packed.contains(&id) {
                 continue;
             }
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))

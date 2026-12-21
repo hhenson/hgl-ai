@@ -59,6 +59,26 @@ pub struct Artifact {
     pub evidence: String,
     pub seq: u64,
 }
+impl Artifact {
+    fn from_summary(b: &Value, seq: u64) -> Self {
+        Self {
+            unit: string(&b["unit"]).into(),
+            version: b["version"]
+                .as_str()
+                .unwrap_or_else(|| string(&b["head"]))
+                .into(),
+            platform: platform(b),
+            without: b["without"]
+                .as_str()
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            passed: b["status"] == "pass",
+            evidence: build_key(b),
+            seq,
+        }
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Roll {
     pub unit: String,
@@ -106,6 +126,61 @@ impl Plan {
         put(h, SET, serde_json::to_value(self)?, rev).await
     }
 
+    // Old writers queued not-run IDs without advancing runs[build]. No
+    // ordering survives between that attempt and the indexed verdict. Require
+    // fresh proof before ingesting later events or acting on a saved flight.
+    pub(crate) async fn restore_attempts(&mut self, h: &dyn Hub, repo: &str) -> Result<()> {
+        // Old queues also lack an index for builds that never ran. Recover
+        // missing slots without displacing any sequenced build result.
+        for (id, kind) in &self.retries {
+            if kind == "builder"
+                && !self.builds.contains_key(id)
+                && let Some(doc) = h.doc_get(&format!("doc.builder.build.{id}")).await?
+            {
+                let b = &doc.value;
+                if b["id"] == *id
+                    && b["repo"] == repo
+                    && b["purpose"] == "artifact"
+                    && matches!(string(&b["status"]), "not-run" | "stopped")
+                {
+                    self.builds.insert(id.clone(), Artifact::from_summary(b, 0));
+                }
+            }
+        }
+        let unknown: Vec<_> = self
+            .retries
+            .iter()
+            .filter(|(id, kind)| {
+                *kind == "tester"
+                    && !self.verdicts.contains_key(*id)
+                    && !self.runs.values().any(|run| run == *id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in unknown {
+            if let Some(build) = retry_build(h, repo, &id).await? {
+                self.select_run(&build, &id);
+            } else {
+                self.retries.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    // Retire the previous retry while the event order is known. A later
+    // reader cannot infer that order from two different IDs.
+    fn select_run(&mut self, build: &str, id: &str) {
+        if let Some(old) = self.runs.insert(build.into(), id.into())
+            && old != id
+            && self.retries.get(&old).is_some_and(|kind| kind == "tester")
+        {
+            self.retries.remove(&old);
+            if !self.verdicts.contains_key(&old) {
+                self.superseded_runs.insert(old);
+            }
+        }
+    }
+
     pub fn ingest(&mut self, m: &Message, repo: &str) {
         let b = &m.body;
         let id = string(&b["id"]);
@@ -133,28 +208,24 @@ impl Plan {
                         .insert(head.into(), self.main_versions.clone());
                 }
             }
-            "evt.builder.built"
-                if b["repo"] == repo && b["purpose"] == "artifact" && b["version"] == b["head"] =>
+            "evt.builder.built" | "evt.builder.not_run"
+                if b["repo"] == repo
+                    && b["purpose"] == "artifact"
+                    && (m.env.kind == "evt.builder.not_run" || b["version"] == b["head"]) =>
             {
-                self.retries.remove(id);
+                let missing = m.env.kind == "evt.builder.not_run";
+                if missing {
+                    if self.builds.contains_key(id) || self.retried.contains_key(id) {
+                        return;
+                    }
+                    self.retries.insert(id.into(), "builder".into());
+                } else {
+                    self.retries.remove(id);
+                }
                 // Redelivering an old result must not promote it over a later attempt.
                 let seq = self.builds.get(id).map_or(self.seq, |a| a.seq);
-                self.builds.insert(
-                    id.into(),
-                    Artifact {
-                        unit: string(&b["unit"]).into(),
-                        version: string(&b["version"]).into(),
-                        platform: platform(b),
-                        without: b["without"]
-                            .as_str()
-                            .map(String::from)
-                            .into_iter()
-                            .collect(),
-                        passed: b["status"] == "pass",
-                        evidence: build_key(b),
-                        seq,
-                    },
-                );
+                self.builds
+                    .insert(id.into(), Artifact::from_summary(b, seq));
             }
             "evt.tester.verdict"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
@@ -165,11 +236,8 @@ impl Plan {
                     .insert(id.into(), verdict_key(b, &b["word"]))
                     .is_none()
                 {
-                    self.runs.insert(string(&b["build"]).into(), id.into());
+                    self.select_run(string(&b["build"]), id);
                 }
-            }
-            "evt.builder.not_run" if b["purpose"] == "artifact" && b["repo"] == repo => {
-                self.retries.insert(id.into(), "builder".into());
             }
             "evt.tester.not_run"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
@@ -179,7 +247,7 @@ impl Plan {
                     && !self.retried.contains_key(id)
                     && !self.superseded_runs.contains(id)
                 {
-                    self.runs.insert(string(&b["build"]).into(), id.into());
+                    self.select_run(string(&b["build"]), id);
                     self.retries.insert(id.into(), "tester".into());
                 }
             }
@@ -215,7 +283,22 @@ impl Plan {
         explicit: Option<&String>,
     ) -> Result<(&str, &Artifact)> {
         let (id, a) = self
-            .builds
+            .latest_attempt(unit, version, platform, explicit)
+            .with_context(|| format!("waiting for artifact {unit} {version} {platform}"))?;
+        ensure!(a.passed, "artifact {id} failed");
+        Ok((id, a))
+    }
+
+    // Retry selection needs the same attempt as the candidate even when
+    // that attempt has not produced a passing build or a test verdict yet.
+    pub(crate) fn latest_attempt(
+        &self,
+        unit: &str,
+        version: &str,
+        platform: &str,
+        explicit: Option<&String>,
+    ) -> Option<(&String, &Artifact)> {
+        self.builds
             .iter()
             .filter(|(id, a)| {
                 a.unit == unit
@@ -224,9 +307,6 @@ impl Plan {
                     && explicit.map_or(a.without.is_empty(), |wanted| *id == wanted)
             })
             .max_by_key(|(_, a)| a.seq)
-            .with_context(|| format!("waiting for artifact {unit} {version} {platform}"))?;
-        ensure!(a.passed, "artifact {id} failed");
-        Ok((id, a))
     }
 
     // An ordinary roll proves each unit's entire gate. An incoming signed
@@ -281,6 +361,20 @@ impl Plan {
     }
 }
 
+// Legacy queues included custom runs and rehearsals. Only an artifact
+// release run for this repository can be retried as deployment proof.
+pub(crate) async fn retry_build(h: &dyn Hub, repo: &str, id: &str) -> Result<Option<String>> {
+    Ok(h.doc_get(&format!("doc.tester.run.{id}"))
+        .await?
+        .filter(|d| {
+            d.value["id"] == id
+                && d.value["repo"] == repo
+                && d.value["kind"] == "release"
+                && d.value["purpose"] == "artifact"
+        })
+        .and_then(|d| d.value["build"].as_str().map(str::to_owned)))
+}
+
 pub struct Proof<'a> {
     pub hub: &'a dyn Hub,
     pub schemas: &'a Schemas,
@@ -330,9 +424,15 @@ impl Proof<'_> {
             ensure!(
                 d["dirty"] != true
                     && d["worktree"] != true
-                    && d["steps"]
-                        .as_array()
-                        .is_some_and(|rows| rows.iter().all(|row| row["changed_paths"].is_null())),
+                    && d["steps"].as_array().is_some_and(|rows| {
+                        d["total_steps"]
+                            .as_u64()
+                            .is_none_or(|n| n == rows.len() as u64)
+                            && rows.iter().all(|row| {
+                                row["changed_paths"].is_null()
+                                    && matches!(string(&row["status"]), "pass" | "skipped")
+                            })
+                    }),
                 "incomplete work at {current}"
             );
             if kind == "tester" {
