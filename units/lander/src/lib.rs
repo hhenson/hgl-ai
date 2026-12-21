@@ -9,3 +9,4 @@ mod redact;
 pub mod review_facts;
 pub mod review_judge;
 pub mod review_policy;
+mod schema;

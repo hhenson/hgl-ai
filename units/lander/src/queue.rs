@@ -1,12 +1,13 @@
 //! Open land asks. A request id replaces the retained note's stream and sequence.
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Message,
+    Hub, Message, Revision,
     clock::{Time, compact},
     hub,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const OVERDUE_AFTER: u64 = 30 * 60;
 
@@ -23,10 +24,78 @@ pub struct LandAsk {
     pub under_way: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Private dispatch state. The public queue is a sorted projection and
+/// cannot be used to recover delivery order or an outstanding withdrawal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Queue {
-    pub repo: String,
-    pub asks: Vec<LandAsk>,
+    repo: String,
+    asks: Vec<LandAsk>,
+    through: u64,
+    dropping: Option<LandAsk>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settlement {
+    Landed,
+    Dropped,
+    Retry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Withdrawal {
+    Removed,
+    Reconcile,
+}
+
+fn key(repo: &str) -> Result<String> {
+    ensure!(hub::is_repo(repo), "invalid queue repository");
+    Ok(format!(
+        "doc.lander.dispatch.{}",
+        hub::key_token(repo).map_err(anyhow::Error::msg)?
+    ))
+}
+
+fn entries(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
+    ensure!(
+        value.is_object() && hub::is_repo(repo) && value["repo"] == repo,
+        "wrong queue"
+    );
+    let mut prs = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let mut active = false;
+    value["asks"]
+        .as_array()
+        .context("missing queue entries")?
+        .iter()
+        .map(|row| {
+            ensure!(row.is_object(), "invalid queue entry shape");
+            let a = LandAsk::deserialize(row)?;
+            ensure!(
+                a.repo == repo
+                    && a.pr > 0
+                    && prs.insert(a.pr)
+                    && hub::is_head(&a.head)
+                    && hub::is_id(&a.request)
+                    && ids.insert(a.request.clone())
+                    && a.revision > 0
+                    && !(active && a.under_way),
+                "invalid queue entry"
+            );
+            active |= a.under_way;
+            Ok(a)
+        })
+        .collect()
+}
+
+/// Read a public queue for display. The active ask can sort after another
+/// entry when both arrived in one second.
+pub fn read_document(repo: &str, value: &Value) -> Result<Vec<LandAsk>> {
+    let asks = entries(repo, value)?;
+    ensure!(
+        asks.is_sorted_by_key(|a| (a.asked_at, a.pr)),
+        "unsorted queue"
+    );
+    Ok(asks)
 }
 
 #[derive(Debug, Serialize)]
@@ -55,10 +124,88 @@ impl LandAsk {
 }
 
 impl Queue {
+    pub fn new(repo: &str) -> Result<Self> {
+        ensure!(hub::is_repo(repo), "invalid queue repository");
+        Ok(Self {
+            repo: repo.into(),
+            asks: vec![],
+            through: 0,
+            dropping: None,
+        })
+    }
+
+    pub fn asks(&self) -> &[LandAsk] {
+        &self.asks
+    }
+
+    pub fn restore(repo: &str, value: &Value) -> Result<Self> {
+        let asks = entries(repo, value)?;
+        let through = value["through"].as_u64().context("missing REQ position")?;
+        ensure!(
+            through >= asks.len() as u64 && !asks.iter().skip(1).any(|a| a.under_way),
+            "invalid dispatch order"
+        );
+        let drop_state = value.get("dropping").context("missing drop state")?;
+        let dropping = Option::<LandAsk>::deserialize(drop_state)?;
+        if let Some(target) = &dropping {
+            ensure!(
+                drop_state.is_object() && target.under_way && asks.first() == Some(target),
+                "drop target changed"
+            );
+        }
+        Ok(Self {
+            repo: repo.into(),
+            asks,
+            through,
+            dropping,
+        })
+    }
+
+    pub async fn load(h: &dyn Hub, repo: &str) -> Result<(Self, Revision)> {
+        match h.doc_get(&key(repo)?).await? {
+            Some(d) => Ok((Self::restore(repo, &d.value)?, d.revision)),
+            None => Ok((Self::new(repo)?, Revision(0))),
+        }
+    }
+
+    /// Commit the entire transition before acting on it. On conflict reload
+    /// and reconcile the winning state, including any accepted drop.
+    pub async fn save(&self, h: &dyn Hub, expected: Revision) -> Result<Revision> {
+        let name = key(&self.repo)?;
+        let value = serde_json::to_value(self)?;
+        Ok(if expected.0 == 0 {
+            h.doc_create(&name, value).await?
+        } else {
+            h.doc_update(&name, value, expected).await?
+        })
+    }
+
+    fn display_order(&self) -> Vec<&LandAsk> {
+        let mut sorted: Vec<_> = self.asks.iter().collect();
+        sorted.sort_by_key(|a| (a.asked_at, a.pr));
+        sorted
+    }
+
+    pub fn document(&self) -> Value {
+        json!({"repo":self.repo,"asks":self.display_order()})
+    }
+
     /// Fold only after request deduplication. While a push is unresolved, settle it
-    /// before accepting a replacement, a withdrawal or another dispatch.
-    pub fn apply(&mut self, m: &Message) -> Result<()> {
+    /// before accepting a replacement or another dispatch.
+    pub fn apply(&mut self, m: &Message, intake: Time) -> Result<()> {
         let env = &m.env;
+        ensure!(
+            crate::schema::accepts("req.lander.land.v1", &m.body),
+            "invalid Land body"
+        );
+        ensure!(
+            m.place.stream == hub::memory::REQUESTS && m.place.seq > self.through,
+            "invalid REQ position"
+        );
+        ensure!(
+            !self.asks.iter().any(|a| a.request == env.id),
+            "duplicate Land request"
+        );
         ensure!(
             env.check().is_ok() && env.kind == "req.lander.land" && env.v == 1,
             "invalid Land request"
@@ -84,20 +231,22 @@ impl Queue {
             "settle the pending push first"
         );
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
-            return current.bump();
+            current.bump()?;
+            self.through = m.place.seq;
+            return Ok(());
         }
         self.asks.retain(|ask| ask.pr != pr);
         self.asks.push(LandAsk {
             repo: self.repo.clone(),
             pr,
             head: head.clone(),
-            asked_at: env.time,
+            asked_at: Time::from_timestamp(intake.timestamp(), 0)
+                .expect("whole second of valid intake"),
             request: env.id.clone(),
             revision: 1,
             under_way: false,
         });
-        self.asks
-            .sort_by(|a, b| (a.asked_at, &a.repo, a.pr).cmp(&(b.asked_at, &b.repo, b.pr)));
+        self.through = m.place.seq;
         Ok(())
     }
 
@@ -109,49 +258,48 @@ impl Queue {
         Ok(())
     }
 
-    pub fn settle(&mut self, expected: &LandAsk, landed: bool) -> Result<()> {
+    /// Reconcile against fenced Git history before this transition. A
+    /// successful move still owes its landed event even if a drop arrived.
+    pub fn settle(&mut self, expected: &LandAsk, landed: bool) -> Result<Settlement> {
         ensure!(
             expected.under_way && self.asks.first() == Some(expected),
             "attempt changed"
         );
-        if landed {
+        if landed || self.dropping.is_some() {
+            self.dropping = None;
             self.asks.remove(0);
+            Ok(if landed {
+                Settlement::Landed
+            } else {
+                Settlement::Dropped
+            })
         } else {
             let first = &mut self.asks[0];
             first.bump()?;
             first.under_way = false;
+            Ok(Settlement::Retry)
         }
-        Ok(())
     }
 
-    /// Only after fencing and reconciling the attempt. A landed attempt
-    /// follows settle instead. A miss is dropped without a retry.
-    pub fn withdraw_missed(&mut self, expected: &LandAsk, item: &Value) -> Result<()> {
-        ensure!(
-            expected.under_way
-                && expected.matches_item(item)
-                && self.asks.first() == Some(expected),
-            "attempt changed"
-        );
-        self.asks.remove(0);
-        Ok(())
-    }
-
-    /// Ordinary withdrawal never displaces an unresolved push.
-    pub fn withdraw(&mut self, item: &Value) -> Result<()> {
+    /// Match before reconciliation, while the revision is still the one
+    /// named by the operator. Save the obligation with the active front.
+    pub fn withdraw(&mut self, item: &Value) -> Result<Withdrawal> {
         let i = self
             .asks
             .iter()
             .position(|a| a.matches_item(item))
             .context("entry changed")?;
-        ensure!(!self.asks[i].under_way, "settle the pending push first");
+        if self.asks[i].under_way {
+            self.dropping = Some(self.asks[i].clone());
+            return Ok(Withdrawal::Reconcile);
+        }
         self.asks.remove(i);
-        Ok(())
+        Ok(Withdrawal::Removed)
     }
 
     pub fn pending(&self, now: Time) -> Vec<PendingLandAsk<'_>> {
-        self.asks
-            .iter()
+        self.display_order()
+            .into_iter()
             .map(|entry| {
                 let age_seconds = (now - entry.asked_at).num_seconds().max(0) as u64;
                 PendingLandAsk {
@@ -161,30 +309,5 @@ impl Queue {
                 }
             })
             .collect()
-    }
-
-    pub fn check(&self, repo: &str) -> Result<()> {
-        ensure!(
-            self.repo == repo && hub::is_repo(repo),
-            "invalid queue repository"
-        );
-        let mut seen = std::collections::BTreeSet::new();
-        for (i, a) in self.asks.iter().enumerate() {
-            ensure!(
-                a.repo == repo
-                    && a.pr > 0
-                    && seen.insert(a.pr)
-                    && hub::is_head(&a.head)
-                    && hub::is_id(&a.request)
-                    && a.revision > 0
-                    && (!a.under_way || i == 0),
-                "invalid queue entry"
-            );
-        }
-        ensure!(
-            self.asks.is_sorted_by_key(|a| (a.asked_at, a.pr)),
-            "unsorted queue"
-        );
-        Ok(())
     }
 }

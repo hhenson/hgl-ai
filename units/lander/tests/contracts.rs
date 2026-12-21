@@ -1,25 +1,31 @@
 use hgl_ai_kit::{Message, Place, clock::parse_stamp};
-use hgl_ai_lander::queue::Queue;
+use hgl_ai_lander::queue::{Queue, Settlement, Withdrawal, read_document};
 use serde_json::{Value, json};
 
 fn request() -> Message {
     Message::decode(
         include_bytes!("../../../contracts/lander/req.lander.land.v1.examples/ok/coordinator.json"),
-        Place::new("REQ", 1),
+        Place::new("REQ", 3),
     )
     .unwrap()
 }
+fn intake() -> hgl_ai_kit::Time {
+    parse_stamp("20261218T201000Z").unwrap()
+}
 fn queue() -> Queue {
-    serde_json::from_str(include_str!(
+    let mut value: Value = serde_json::from_str(include_str!(
         "../../../contracts/lander/doc.lander.queue.v1.examples/ok/two-asks.json"
     ))
-    .unwrap()
+    .unwrap();
+    read_document("hgl-ai", &value).unwrap();
+    value["through"] = json!(2);
+    value["dropping"] = Value::Null;
+    Queue::restore("hgl-ai", &value).unwrap()
 }
 
 #[test]
 fn pending_matches_the_fold_at_a_scripted_time() {
     let queue = queue();
-    queue.check("hgl-ai").unwrap();
     let expected: Value = serde_json::from_str(include_str!(
         "../../../contracts/lander/cmd.lander.pending.v1.examples/ok/two-asks.json"
     ))
@@ -41,50 +47,54 @@ fn withdrawal_matches_the_original_request_even_after_a_retry() {
     .unwrap();
     let item = &drop["body"]["item"];
     q.withdraw(item).unwrap();
-    let mut retried = queue().asks[1].clone();
-    retried.request = "land-2376-7".into();
-    q.asks.push(retried);
+    let mut state = json!(q);
+    let mut retried = json!(queue().asks()[1]);
+    retried["request"] = json!("land-2376-7");
+    state["asks"].as_array_mut().unwrap().push(retried);
+    let mut q = Queue::restore("hgl-ai", &state).unwrap();
     assert!(q.withdraw(item).is_err());
-    assert_eq!(q.asks.len(), 2);
+    assert_eq!(q.asks().len(), 2);
 }
 
 #[test]
 fn only_the_front_begins_and_a_lost_response_freezes_it() {
     let mut q = queue();
     let mut m = request();
-    let front = q.asks[0].clone();
-    assert!(q.apply(&m).is_err());
-    q.settle(&front, false).unwrap();
     m.env.id = "another".into();
-    q.apply(&m).unwrap();
-    assert_eq!(q.asks[0].revision, 5);
-    assert_eq!(q.asks[0].request, front.request);
-    assert_eq!(q.asks[0].asked_at, front.asked_at);
+    let front = q.asks()[0].clone();
+    assert!(q.apply(&m, intake()).is_err());
+    q.settle(&front, false).unwrap();
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks()[0].revision, 5);
+    assert_eq!(q.asks()[0].request, front.request);
+    assert_eq!(q.asks()[0].asked_at, front.asked_at);
     assert!(q.begin(&front).is_err());
-    assert!(q.begin(&q.asks[1].clone()).is_err());
-    q.begin(&q.asks[0].clone()).unwrap();
-    let active = q.asks[0].clone();
+    assert!(q.begin(&q.asks()[1].clone()).is_err());
+    q.begin(&q.asks()[0].clone()).unwrap();
+    let active = q.asks()[0].clone();
     q.settle(&active, true).unwrap();
     assert!(q.settle(&active, true).is_err());
-    assert_eq!(q.asks[0].pr, 2376);
+    assert_eq!(q.asks()[0].pr, 2376);
 }
 
 #[test]
 fn a_push_replaces_the_ask_and_a_foreign_request_changes_nothing() {
     let mut q = queue();
     let mut m = request();
-    q.settle(&q.asks[0].clone(), false).unwrap();
+    q.settle(&q.asks()[0].clone(), false).unwrap();
     m.env.id = "new-head".into();
     m.env.about.as_mut().unwrap().head = Some("b".repeat(40));
-    q.apply(&m).unwrap();
-    assert_eq!(q.asks.len(), 2);
-    assert_eq!(q.asks[0].request, "new-head");
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks().len(), 2);
+    assert_eq!(q.asks()[1].request, "new-head");
+    m.place.seq += 1;
+    m.env.id = "foreign".into();
     let before = q.clone();
     m.env.sender = "bridge.host-a".into();
-    assert!(q.apply(&m).is_err());
+    assert!(q.apply(&m, intake()).is_err());
     m.env.sender = "coordinator".into();
     m.env.about.as_mut().unwrap().pr = None;
-    assert!(q.apply(&m).is_err());
+    assert!(q.apply(&m, intake()).is_err());
     assert_eq!(q, before);
 }
 
@@ -185,16 +195,132 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
     }
 }
 
+#[tokio::test]
+async fn active_drop_survives_restart_and_racing_settlement() {
+    for landed in [true, false] {
+        let (hub, _) = MemoryHub::scripted();
+        let h = hub.connect("lander");
+        let mut q = queue();
+        let front = q.asks()[0].clone();
+        let mut item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":front.revision-1});
+        assert!(q.withdraw(&item).is_err());
+        let rev = q.save(&h, hgl_ai_kit::Revision(0)).await.unwrap();
+        let mut stale = q.clone();
+        item["at"] = json!(front.revision);
+        assert_eq!(q.withdraw(&item).unwrap(), Withdrawal::Reconcile);
+        let mut corrupt = json!(q);
+        corrupt["dropping"]["revision"] = json!(front.revision + 1);
+        assert!(Queue::restore(&front.repo, &corrupt).is_err());
+        q.save(&h, rev).await.unwrap();
+        assert_eq!(stale.settle(&front, false).unwrap(), Settlement::Retry);
+        assert!(stale.save(&h, rev).await.is_err());
+        let (mut restarted, rev) = Queue::load(&h, &front.repo).await.unwrap();
+        assert_eq!(restarted.asks()[0], front);
+        assert!(restarted.begin(&front).is_err());
+        assert_eq!(
+            restarted.settle(&front, landed).unwrap(),
+            if landed {
+                Settlement::Landed
+            } else {
+                Settlement::Dropped
+            }
+        );
+        restarted.save(&h, rev).await.unwrap();
+        let (mut after, _) = Queue::load(&h, &front.repo).await.unwrap();
+        assert_eq!(after.asks().len(), 1);
+        assert!(after.settle(&front, landed).is_err());
+        assert!(after.withdraw(&item).is_err());
+        assert!(after.begin(&front).is_err());
+    }
+}
+
+#[tokio::test]
+async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
+    let (hub, _) = MemoryHub::scripted();
+    let h = hub.connect("lander");
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let mut m = request();
+    for (seq, pr, when) in [(10, 50, "20261219T120000Z"), (11, 12, "20261217T120000Z")] {
+        m.env.id = format!("ask-{pr}");
+        m.env.about.as_mut().unwrap().pr = Some(pr);
+        m.place.seq = seq;
+        m.env.time = parse_stamp(when).unwrap();
+        q.apply(&m, intake()).unwrap();
+    }
+    q.begin(&q.asks()[0].clone()).unwrap();
+    q.save(&h, hgl_ai_kit::Revision(0)).await.unwrap();
+    let (mut restarted, _) = Queue::load(&h, "hgl-ai").await.unwrap();
+    assert_eq!(restarted.asks()[0].pr, 50);
+    assert_eq!(restarted.asks()[1].pr, 12);
+    let doc = restarted.document();
+    assert_eq!(read_document("hgl-ai", &doc).unwrap()[0].pr, 12);
+    assert_eq!(doc["asks"][1]["under_way"], true);
+    assert!(doc.get("through").is_none());
+    assert!(Queue::restore("hgl-ai", &doc).is_err());
+    let pending = restarted.pending(parse_stamp("20261218T204001Z").unwrap());
+    assert_eq!(pending[0].entry.pr, 12);
+    assert!(pending.iter().all(|p| p.age_seconds == 1801 && p.overdue));
+    restarted.settle(&q.asks()[0], true).unwrap();
+    m.place.seq = 9;
+    m.env.id = "older".into();
+    assert!(restarted.apply(&m, intake()).is_err());
+}
+
 #[test]
-fn a_drop_after_a_missed_push_matches_the_pre_recovery_entry() {
-    let mut q = queue();
-    let front = q.asks[0].clone();
-    let mut item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":front.revision});
-    assert!(q.withdraw(&item).is_err());
-    item["at"] = json!(front.revision - 1);
-    assert!(q.withdraw_missed(&front, &item).is_err());
-    item["at"] = json!(front.revision);
-    q.withdraw_missed(&front, &item).unwrap();
-    assert_eq!(q.asks.len(), 1);
-    assert!(q.withdraw_missed(&front, &item).is_err());
+fn bad_land_bodies_cannot_change_the_front() {
+    let mut m = Message::decode(
+        include_bytes!(
+            "../../../contracts/lander/req.lander.land.v1.examples/bad/build-not-an-id.json"
+        ),
+        Place::new("REQ", 4),
+    )
+    .unwrap();
+    let mut q = Queue::new("hgl-ai").unwrap();
+    q.apply(&request(), intake()).unwrap();
+    let before = q.clone();
+    m.env.id = "retry".into();
+    for body in [
+        m.body.clone(),
+        Value::Null,
+        json!([]),
+        json!({"builds":null}),
+        json!({"builds":["abcdef","ABCDEF"]}),
+        json!({"builds":[1]}),
+        json!({"thread":""}),
+        json!({"thread":null}),
+        json!({"thread":"x".repeat(129)}),
+    ] {
+        m.body = body;
+        assert!(q.apply(&m, intake()).is_err());
+        assert_eq!(q, before);
+    }
+    m.body = json!({"builds":["abc123"],"thread":"x".repeat(128),"future":true});
+    q.apply(&m, intake()).unwrap();
+    assert_eq!(q.asks()[0].revision, 2);
+    m.place.seq += 1;
+    m.env.id = request().env.id;
+    m.env.about.as_mut().unwrap().pr = Some(5);
+    assert!(q.apply(&m, intake()).is_err());
+}
+
+#[test]
+fn restart_refuses_positional_records_and_duplicate_requests() {
+    let state = json!(queue());
+    let mut duplicate = state.clone();
+    duplicate["asks"][1]["request"] = state["asks"][0]["request"].clone();
+    let mut positional = state.clone();
+    let a = &state["asks"][0];
+    positional["asks"][0] = json!([
+        a["repo"],
+        a["pr"],
+        a["head"],
+        a["asked_at"],
+        a["request"],
+        a["revision"],
+        true
+    ]);
+    for bad in [duplicate, positional, json!(["hgl-ai", state["asks"]])] {
+        assert!(Queue::restore("hgl-ai", &bad).is_err());
+        assert!(read_document("hgl-ai", &bad).is_err());
+    }
 }
