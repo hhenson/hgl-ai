@@ -249,21 +249,51 @@ async fn a_topic_ready_requires_the_control_author_on_this_task() {
 async fn missing_tier_three_defaults_are_not_empty_prefixes() {
     let (_p, ctx) = joined().await;
     let mut d = service();
-    for gate in [
-        json!({"review_receipt":false}),
-        json!({"review_receipt":false,"tier3_paths":[]}),
+    // The owner supplies the effective prefixes. Use the relevant entry
+    // from default_tier3_paths on a neutral repository, in either path order.
+    let sensitive = "crates/gh/src/gate.rs";
+    let mut low = pr(7, "labelled", HEAD, None);
+    low.body["names"] = json!(["tier-1"]);
+    play(&ctx, &low).await;
+    for (seq, paths, resolved_tier) in [
+        (8, vec!["src/lib.rs"], 2),
+        (9, vec![sensitive, "docs/guide.md"], 3),
+        (10, vec!["docs/guide.md", sensitive], 3),
     ] {
-        d.landing = serde_json::from_value(
-            json!({"github":{"gate":{"demo":gate}},"landing":{"overriders":[]}}),
-        )
-        .unwrap();
-        let step = d
-            .review_inputs(ctx.hub.as_ref())
-            .await
-            .unwrap()
-            .pop()
+        let mut open = pr(seq, "opened-with-files", HEAD, Some(12));
+        open.body["files"] = json!(paths);
+        play(&ctx, &open).await;
+        // Reload settings against the same saved comparison before routing.
+        for (prefixes, expected) in [
+            (None, None),
+            (Some(vec![]), Some(2)),
+            (Some(vec!["other/"]), Some(2)),
+            (Some(vec![sensitive]), Some(resolved_tier)),
+        ] {
+            let mut gate = json!({"review_receipt":false,"tiers":{"3":{"review_receipt":true}}});
+            if let Some(prefixes) = prefixes {
+                gate["tier3_paths"] = json!(prefixes);
+            }
+            d.landing = serde_json::from_value(
+                json!({"github":{"gate":{"demo":gate}},"landing":{"overriders":[]}}),
+            )
             .unwrap();
-        assert_eq!(step.choice.is_ok(), gate.get("tier3_paths").is_some());
+            let step = d
+                .review_inputs(ctx.hub.as_ref())
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            if let Some(tier) = expected {
+                let assessment = step.choice.unwrap().assessment;
+                assert_eq!(
+                    (assessment.tier, assessment.review_receipt),
+                    (tier, tier == 3)
+                );
+            } else {
+                assert!(step.choice.unwrap_err().contains("tier3_paths"));
+            }
+        }
     }
 }
 
@@ -271,21 +301,46 @@ async fn missing_tier_three_defaults_are_not_empty_prefixes() {
 async fn risk_high_survives_removal_without_owner_evidence() {
     for issue in [false, true] {
         let (p, ctx) = joined().await;
-        if issue {
+        let baseline = one(&ctx).await.choice.unwrap().assessment;
+        assert_eq!((baseline.tier, baseline.review_receipt), (2, false));
+        let cleared = if issue {
             let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", 7);
             m.env.about.as_mut().unwrap().repo = Some("demo".into());
             m.body["number"] = json!(12);
             m.body["names"][3] = json!("risk-high");
             fold(&p, &m).await;
             play(&ctx, &m).await;
-            labels(&p, &ctx, 8, "demo", 12, "ordinary").await;
+            let mut ordinary = event("forge/evt.forge.issue.v1.examples/ok/labelled", 8);
+            ordinary.env.about = m.env.about;
+            ordinary.body["number"] = json!(12);
+            fold(&p, &ordinary).await;
+            ordinary
         } else {
             let mut m = pr(7, "labelled", HEAD, None);
             m.body["names"] = json!(["risk-high"]);
             play(&ctx, &m).await;
-            play(&ctx, &pr(8, "unlabelled", HEAD, None)).await;
+            pr(8, "unlabelled", HEAD, None)
+        };
+        play(&ctx, &cleared).await;
+        let raised = one(&ctx).await.choice.unwrap().assessment;
+        assert_eq!((raised.tier, raised.review_receipt), (3, true));
+        labels(&p, &ctx, 9, "other", 13, "ordinary").await;
+        let mut push = pr(10, "synchronized-with-files", NEXT, None);
+        push.body["whole"] = json!(true);
+        for m in [
+            push,
+            pr(11, "unlabelled", NEXT, None),
+            pr(12, "read", NEXT, None),
+            next_writer(13),
+            ready(14, NEXT, None),
+        ] {
+            play(&ctx, &m).await;
         }
-        assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+        let current = one(&ctx).await.choice.unwrap();
+        assert_eq!(current.head, NEXT);
+        assert_eq!(current.assessment, raised);
+        play(&ctx, &replay(&cleared, 15)).await;
+        assert_eq!(one(&ctx).await.choice.unwrap(), current);
     }
 }
 

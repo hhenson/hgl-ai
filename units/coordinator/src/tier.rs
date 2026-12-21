@@ -24,6 +24,7 @@ struct Github {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Gate {
+    #[serde(deserialize_with = "tier3_paths")]
     tier3_paths: Option<Vec<String>>,
     review_receipt: Option<bool>,
     tiers: BTreeMap<String, Tier>,
@@ -38,6 +39,18 @@ struct Gate {
     _hosted: Option<Hosted>,
     #[serde(rename = "units")]
     _units: BTreeMap<String, Unit>,
+}
+
+// Only an omitted field leaves the defaults unresolved. An explicit
+// array replaces them, including when it has no entries.
+fn tier3_paths<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let paths = Vec::<String>::deserialize(input)?;
+    if paths.iter().any(String::is_empty) {
+        return Err(serde::de::Error::custom("empty tier3_paths prefix"));
+    }
+    Ok(Some(paths))
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +190,21 @@ impl LandingSettings {
 mod tests {
     use super::*;
     use crate::Complexity;
+
+    #[test]
+    fn tier_three_prefixes_require_an_array_of_nonempty_strings() {
+        use serde_json::json;
+        for paths in [json!(null), json!("path"), json!([1]), json!(["ok/", ""])] {
+            let file = json!({
+                "github":{"gate":{"demo":{"tier3_paths":paths}}},
+                "landing":{"overriders":[]}
+            });
+            assert!(
+                serde_json::from_value::<LandingSettings>(file).is_err(),
+                "{paths}"
+            );
+        }
+    }
 
     #[test]
     fn tier_paths_and_precedence() {
