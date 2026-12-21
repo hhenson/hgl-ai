@@ -515,6 +515,17 @@ async fn restore_pre_upgrade(f: &Fleet, pending_retry: bool) {
     if pending_retry {
         let run = old["rehearsal"]["run"].as_str().unwrap().to_owned();
         old["retries"][run] = json!("tester");
+        // An earlier rehearsal can outlive its pointer. The old writer
+        // also queued artifact test retries without checking their kind.
+        for fixture in ["queued-rehearsal", "custom-from-built"] {
+            let doc = example(&format!("tester/doc.tester.run.v1.examples/ok/{fixture}"));
+            let id = doc["id"].as_str().unwrap();
+            old["retries"][id] = json!("tester");
+            f.hub("tester")
+                .doc_create(&format!("doc.tester.run.{id}"), doc)
+                .await
+                .unwrap();
+        }
     }
     f.check("doc.deploy.set.v1", &old);
     let h = f.hub("deploy");
@@ -551,12 +562,12 @@ async fn pre_upgrade_proofs_still_reject_changed_work() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pre_upgrade_rehearsal_retry_is_discarded_before_the_next_request() {
+async fn pre_upgrade_non_release_retries_are_discarded_before_the_next_request() {
     let (f, running) = memory().await;
     restore_pre_upgrade(&f, true).await;
     let p = tokio::select! {
         p = f.tick() => p,
-        _ = f.answer("tester", "req.tester.again", Value::Null) => panic!("retried rehearsal"),
+        _ = f.answer("tester", "req.tester.again", Value::Null) => panic!("retried unrelated run"),
     };
     assert!(p.retries.is_empty() && p.retried.is_empty());
     assert_eq!(p.flight.unwrap().op().build, BUILD);
@@ -1120,6 +1131,17 @@ async fn an_ordinary_landing_needs_no_deploy_artifact() {
     f.seed_platforms("builder", None, &["linux-x86_64"], false)
         .await;
     f.builder_platforms(&["linux-x86_64", "macos-arm64"]);
+    let h = f.hub("deploy");
+    let mut host = h.doc_get(HOST).await.unwrap().unwrap();
+    host.value["units"]["deploy"] = host.value["units"]["builder"].clone();
+    h.doc_update(HOST, host.value, host.revision).await.unwrap();
+    let dir = f.dir.path().join(OLD).join("deploy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("unit.toml"),
+        "name = 'deploy'\njob = 'demo'\nplatforms = ['linux-x86_64']\n",
+    )
+    .unwrap();
     let p = f.tick().await;
     assert_eq!(p.release.units.len(), 1);
     assert_eq!(p.release.units["builder"].builds.len(), 1);
@@ -1127,6 +1149,7 @@ async fn an_ordinary_landing_needs_no_deploy_artifact() {
     assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    assert_eq!(f.report().await["units"]["deploy"]["build"], BASE);
     running.stop().await.unwrap();
 }
 
@@ -1203,6 +1226,7 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         gate.as_object_mut().unwrap().remove("version");
         let mut source = f.work("tester", "run", RUN).await;
         let mut run = source.clone();
+        gate["tree"] = source["tree"].clone();
         source["id"] = json!(TEST);
         source["head"] = gate["head"].clone();
         source["base_sha"] = gate["base_sha"].clone();
@@ -1221,6 +1245,7 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         f.result(source).await;
         if shared {
             let mut artifact = f.work("builder", "build", BUILD).await;
+            artifact["tree"] = run["tree"].clone();
             artifact["id"] = json!("20261218-181001-aabbcc");
             artifact["asked"]["event"]["body"]["id"] = artifact["id"].clone();
             artifact["reused"] = json!({"from":GATE,"how":"pass","host":"lab1"});
@@ -1245,6 +1270,80 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         }
         running.stop().await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn builder_reuse_without_tree_requires_both_commits_to_match() {
+    for mismatch in [None, Some("head"), Some("base_sha")] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let mut gate = f.work("builder", "build", BUILD).await;
+        assert!(gate["tree"].is_null());
+        gate["id"] = json!("20261218-160005-100005");
+        gate["purpose"] = json!("gate");
+        gate.as_object_mut().unwrap().remove("version");
+        if let Some(field) = mismatch {
+            gate[field] = json!(OLD);
+        }
+        let mut artifact = f.work("builder", "build", BUILD).await;
+        artifact["reused"] = json!({"from":gate["id"],"how":"pass","host":"lab1"});
+        artifact["id"] = json!("20261218-181001-aabbcc");
+        artifact["asked"]["event"]["body"]["id"] = artifact["id"].clone();
+        let mut run = f.work("tester", "run", RUN).await;
+        run["id"] = json!("20261218-181002-aabbcc");
+        run["build"] = artifact["id"].clone();
+        run["asked"]["event"]["build"] = run["build"].clone();
+        f.result(gate).await;
+        f.result(artifact).await;
+        f.result(run).await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.is_some(), mismatch.is_none(), "{:?}", p.blocked);
+        if mismatch.is_some() {
+            assert!(p.blocked.unwrap().contains("different work"));
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_build_under_reused_tests_retries_the_artifact_run() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let side = "20261218-161005-100005";
+    let mut gate = f.work("builder", "build", BUILD).await;
+    gate["id"] = json!(side);
+    gate["purpose"] = json!("gate");
+    gate.as_object_mut().unwrap().remove("version");
+    gate["reused"] = json!({"from":BUILD,"how":"pass","host":"lab1"});
+    f.result(gate).await;
+    replace(f.hub("builder"), &format!("doc.builder.build.{side}")).await;
+    let mut source = f.work("tester", "run", RUN).await;
+    let mut run = source.clone();
+    source["id"] = json!("20261218-172005-100005");
+    for (key, value) in [("build", side), ("purpose", "gate")] {
+        source[key] = json!(value);
+        source["asked"]["event"][key] = json!(value);
+    }
+    let artifact_run = "20261218-181002-aabbcc";
+    run["id"] = json!(artifact_run);
+    run["reused"] = json!({"from":source["id"],"how":"pass","host":"test-a"});
+    f.result(source).await;
+    f.result(run).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(side));
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [artifact_run]);
+    assert_eq!(p.retries[artifact_run], "tester");
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer(
+            "tester",
+            "req.tester.again",
+            json!({"id":"20261218-190000-101010"})
+        )
+    );
+    assert_eq!(retry.body["id"], artifact_run);
+    assert!(p.retries.is_empty() && p.flight.is_none());
+    running.stop().await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1398,6 +1497,12 @@ async fn retry_of_reused_tests_names_the_artifact_run_and_waits_for_its_answer()
     missing["id"] = json!(new);
     missing["purpose"] = json!("artifact");
     missing["build"] = json!(BUILD);
+    let mut record = missing.clone();
+    record["asked"] = f.work("tester", "run", RUN).await["asked"].clone();
+    f.check("doc.tester.run.v1", &record);
+    h.doc_create(&format!("doc.tester.run.{new}"), record)
+        .await
+        .unwrap();
     f.publish("tester", "not_run", missing).await;
     let (p, retry) = tokio::join!(
         f.tick(),
@@ -1736,7 +1841,6 @@ async fn package_requires_the_whole_platform_list() {
 
 #[tokio::test(start_paused = true)]
 async fn signed_roll_selects_only_its_host_and_its_proven_build() {
-    use hgl_ai_deploy::proto::{Operation, Order};
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
     f.seed().await;
@@ -1766,7 +1870,70 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
     latest.as_object_mut().unwrap().remove("asked");
     latest["id"] = json!("20261218-182200-cceeff");
     f.publish("builder", "built", latest).await;
+    replace(f.hub("tester"), "doc.tester.run.20261218-172234-bbbbbb").await;
 
+    let signed = request_signed_builder(&f, &key).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
+    // The old service saved the rest of the fleet alongside a signed order.
+    // Its unrelated (now replaced) run must not cancel the host's install.
+    let old: Value = serde_json::from_str(include_str!("fixtures/pre-upgrade.json")).unwrap();
+    let mut saved = hub.doc_get(SET).await.unwrap().unwrap();
+    saved.value["units"]["deploy"] = old["units"]["deploy"].clone();
+    hub.doc_update(SET, saved.value, saved.revision)
+        .await
+        .unwrap();
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    assert!(p.seen.contains(&signed.order.id));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_roll_needs_only_the_selected_landed_platform_and_rechecks_it() {
+    for (gate, replaced) in [
+        (&["macos-arm64"][..], false),
+        (&["linux-x86_64", "macos-arm64"][..], false),
+        (&["linux-x86_64", "macos-arm64"][..], true),
+    ] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        f.seed_platforms("builder", None, gate, true).await;
+        f.builder_platforms(&["linux-x86_64"]);
+        let mut pending = f.work("builder", "build", "20261218-161010-aaaaaa").await;
+        pending["id"] = json!("20261218-182200-cceeff");
+        pending["asked"]["event"]["body"]["id"] = pending["id"].clone();
+        f.result(pending).await;
+        request_signed_builder(&f, &key).await;
+        let p = f.tick().await;
+        if !gate.contains(&"linux-x86_64") {
+            assert!(p.flight.is_none() && p.blocked.unwrap().contains("linux-x86_64"));
+        } else {
+            assert_eq!(p.blocked, None);
+            assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+            let mut local = Fake::new(false);
+            if replaced {
+                local.replace =
+                    Some((f.clients["tester"].clone(), format!("doc.tester.run.{RUN}")));
+            }
+            f.apply(&p, &local).await.unwrap();
+            assert_eq!(
+                f.report().await["units"]["builder"]["build"],
+                if replaced { BASE } else { BUILD }
+            );
+            if replaced {
+                assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+            }
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+async fn request_signed_builder(f: &Fleet, key: &Credential) -> hgl_ai_deploy::proto::SignedOrder {
+    use hgl_ai_deploy::proto::{Operation, Order};
+    let hub = f.hub("deploy");
     let signed = Order {
         id: "signed-roll".into(),
         operation: Operation {
@@ -1794,13 +1961,7 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
         Reply::of(&reply.body).unwrap().1.state,
         hgl_ai_kit::State::Accepted
     );
-    let p = f.tick().await;
-    assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
-    f.apply(&p, &Fake::new(false)).await.unwrap();
-    let p = f.tick().await;
-    assert!(p.asks.is_empty());
-    assert!(p.seen.contains(&signed.order.id));
-    running.stop().await.unwrap();
+    signed
 }
 
 #[cfg(feature = "integration")]

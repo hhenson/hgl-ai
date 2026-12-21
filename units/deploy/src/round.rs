@@ -259,7 +259,7 @@ impl Deployer<'_, '_> {
     async fn verify(&self) -> Result<Value> {
         let f = self.flight;
         let op = f.op();
-        let (p, _) = Plan::load(self.proof.hub).await?;
+        let (mut p, _) = Plan::load(self.proof.hub).await?;
         ensure!(
             p.flight
                 .as_ref()
@@ -288,15 +288,21 @@ impl Deployer<'_, '_> {
                 .and_then(|id| p.asks.get(id))
                 .and_then(|r| r.signed.as_ref())
                 .map(|s| &s.order.operation);
+            if let Some(target) = signed {
+                ensure!(target == op, "changed signed target");
+                // Older services stored the full set even for incoming
+                // signed orders. Narrow this local snapshot to the order.
+                p.release.units.retain(|unit, _| unit == &op.unit);
+                if let Some(entry) = p.release.units.get_mut(&op.unit) {
+                    entry.builds.retain(|key, _| key == &f.platform);
+                    entry.runs.retain(|key, _| key == &f.platform);
+                }
+            }
             ensure!(p.candidate(signed)? == p.release, "release set changed");
             ensure!(
-                (signed == Some(op) || p.wanted.get(&op.unit) == Some(&op.version))
-                    && p.release
-                        .units
-                        .get(&op.unit)
-                        .is_some_and(|e| e.version == op.version
-                            && e.builds.get(&f.platform) == Some(&op.build))
-                    && f.without.is_empty(),
+                p.release.units.get(&op.unit).is_some_and(
+                    |e| e.version == op.version && e.builds.get(&f.platform) == Some(&op.build)
+                ) && f.without.is_empty(),
                 "changed target"
             );
             self.proof.check(&p).await?;

@@ -226,6 +226,22 @@ impl Deploy {
             p.flight = None;
         }
         for (id, unit) in p.retries.clone() {
+            // Older queues also contain custom runs and rehearsals, even
+            // after the set stopped naming them. Again replays the live run.
+            if unit == "tester"
+                && !h
+                    .doc_get(&format!("doc.tester.run.{id}"))
+                    .await?
+                    .is_some_and(|d| {
+                        d.value["id"] == id
+                            && d.value["repo"] == self.options.repo
+                            && d.value["kind"] == "release"
+                            && d.value["purpose"] == "artifact"
+                    })
+            {
+                p.retries.remove(&id);
+                continue;
+            }
             let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
                 .v(if unit == "builder" { 2 } else { 1 })
                 .id(digest((&p.tick, &id, &unit)));
@@ -293,14 +309,13 @@ impl Deploy {
             }
             let candidate = p.candidate(signed_target)?;
             for (name, host) in &hosts {
-                for unit in host.units.keys() {
-                    if signed_target.is_some_and(|op| op.host != *name || op.unit != *unit) {
+                if signed_target.is_some_and(|op| op.host != *name) {
+                    continue;
+                }
+                for (unit, entry) in &candidate.units {
+                    if !host.units.contains_key(unit) {
                         continue;
                     }
-                    let entry = candidate
-                        .units
-                        .get(unit)
-                        .with_context(|| format!("missing release entry for {unit}"))?;
                     ensure!(
                         entry.builds.contains_key(&host.platform),
                         "missing platform build for {unit} on {}",
@@ -372,7 +387,7 @@ impl Deploy {
                 };
                 if !forced
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| proof.compatible(&op, &hosts, &p.release))
+                        .and_then(|_| proof.compatible(&op, &hosts, &p.wanted))
                 {
                     if started {
                         return Err(e);
@@ -458,7 +473,7 @@ impl Proof<'_> {
         &self,
         op: &Operation,
         hosts: &Map<String, Host>,
-        release: &Release,
+        wanted: &Map<String, String>,
     ) -> Result<()> {
         let new = self.target_manifest(op, &hosts[&op.host].platform)?;
         let old = self.manifest(&op.unit, &op.prior)?;
@@ -466,11 +481,13 @@ impl Proof<'_> {
         // installed and check every installed instance for readiness.
         let mut providers = Map::new();
         let mut missing = Set::new();
-        for (name, entry) in &release.units {
+        // A signed order narrows the proof, but does not waive readiness
+        // of providers elsewhere in the fleet.
+        for (name, version) in wanted {
             if *name == op.unit {
                 continue;
             }
-            let target = self.manifest(name, &entry.version)?;
+            let target = self.manifest(name, version)?;
             let needs: Vec<_> = new
                 .consumes
                 .iter()

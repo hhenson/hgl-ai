@@ -9,15 +9,17 @@ The unit links the kit and has its own Cargo workspace.
 
 Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
 The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
-`hub`, `credential` and `keys.install` (public NKeys). The service also needs
-a separate signing credential at `signer` and the manifest archive at
-`manifests/<commit>/<unit>/unit.toml`. Both service and agents use the
-archived `manifests/<commit>/release/release.toml` to check package inputs
-against the versions at that landing. Agents need no signing seed.
+`hub`, `credential` and `keys.install` (public NKeys). Only the service needs
+a separate signing credential at `signer`. Both service and agents read
+`manifests/<commit>/<unit>/unit.toml` for installation permissions and
+`manifests/<commit>/release/release.toml` to check package inputs against
+the versions at that landing.
 
 The service stores the current set, proof references, pending requests and
-one signed order in `doc.deploy.set`. On a scheduler tick it selects a complete
-artifact and full release-test pass for every platform in each unit's landing.
+one signed order in `doc.deploy.set`. On a scheduler tick an ordinary roll needs
+a complete artifact and full release-test pass for every platform in each
+unit's landing. An incoming signed order needs that proof for the specified
+build on the target host's platform, which must be in the landing.
 The gate may cover more platforms than the unit can run on. Installation
 also requires the target platform in that version's archived `unit.toml`.
 The service checks installation permission and the underlying work, including

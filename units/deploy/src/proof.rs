@@ -92,18 +92,7 @@ pub fn platform(b: &Value) -> String {
 impl Plan {
     pub async fn load(h: &dyn Hub) -> Result<(Self, Revision)> {
         match h.doc_get(SET).await? {
-            Some(d) => {
-                // The old writer queued a not-run rehearsal alongside real
-                // release retries. Identify it before discarding its set field.
-                let rehearsal = d.value["rehearsal"]["run"].as_str().map(str::to_owned);
-                let mut plan: Self = serde_json::from_value(d.value)?;
-                if let Some(run) = rehearsal
-                    && plan.retries.get(&run).is_some_and(|kind| kind == "tester")
-                {
-                    plan.retries.remove(&run);
-                }
-                Ok((plan, d.revision))
-            }
+            Some(d) => Ok((serde_json::from_value(d.value)?, d.revision)),
             None => Ok((Self::default(), Revision(0))),
         }
     }
@@ -227,15 +216,12 @@ impl Plan {
         Ok((id, a))
     }
 
-    // Rebuild the entire selection from landings. Units can have different
-    // gates, but every platform of each gate needs its own build and run.
+    // An ordinary roll proves each unit's entire gate. An incoming signed
+    // order pins one build, which must still belong to its landing.
     pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
         let mut candidate = Release::default();
-        let mut wanted = self.wanted.clone();
-        if let Some(op) = signed {
-            wanted.insert(op.unit.clone(), op.version.clone());
-        }
-        for (unit, version) in &wanted {
+        let target = signed.map(|op| Map::from([(op.unit.clone(), op.version.clone())]));
+        for (unit, version) in target.as_ref().unwrap_or(&self.wanted) {
             let mut e = Entry {
                 version: version.clone(),
                 commit: Some(version.clone()),
@@ -247,20 +233,26 @@ impl Plan {
                 .and_then(|versions| versions.get(version))
                 .filter(|platforms| !platforms.is_empty())
                 .with_context(|| format!("no landed platforms for {unit} {version}"))?;
+            let platforms = if let Some(op) = signed {
+                let platform = &self
+                    .builds
+                    .get(&op.build)
+                    .context("unknown signed build")?
+                    .platform;
+                ensure!(
+                    platforms.contains(platform),
+                    "no landing for {unit} on {platform}"
+                );
+                std::slice::from_ref(platform)
+            } else {
+                platforms.as_slice()
+            };
             for platform in platforms {
                 ensure!(
                     !e.builds.contains_key(platform),
                     "duplicate platform for {unit}"
                 );
-                let explicit = signed
-                    .filter(|op| {
-                        op.unit == *unit
-                            && self
-                                .builds
-                                .get(&op.build)
-                                .is_some_and(|a| a.platform == *platform)
-                    })
-                    .map(|op| &op.build);
+                let explicit = signed.map(|op| &op.build);
                 let (id, _) = self.artifact(unit, version, platform, explicit)?;
                 let run = self
                     .runs
@@ -354,7 +346,12 @@ impl Proof<'_> {
                     ]
                     .iter()
                     .all(|k| d[*k] == initial[*k])
-                        && platform(&d) == platform(initial),
+                        && platform(&d) == platform(initial)
+                        && (kind != "builder"
+                            || !d["tree"].is_null()
+                            || (d["head"].is_string()
+                                && d["head"] == initial["head"]
+                                && d["base_sha"] == initial["base_sha"])),
                     "different work at {current}"
                 );
                 if kind == "tester" {
@@ -531,7 +528,15 @@ impl Proof<'_> {
             if tested == build.record["id"] {
                 check_tested_build(&source, &build.record)?;
             } else {
-                let original = self.work("builder", tested).await?;
+                // The artifact itself is still current. Only its test
+                // restatement depends on this replaced side build.
+                let original = self.work("builder", tested).await.map_err(|mut e| {
+                    if let Some(r) = e.downcast_mut::<Replaced>() {
+                        r.kind = "tester".into();
+                        r.id = id.into();
+                    }
+                    e
+                })?;
                 check_tested_build(&source, &original.record)?;
                 ensure!(
                     original.maker == build.maker,
