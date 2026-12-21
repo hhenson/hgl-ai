@@ -29,21 +29,30 @@ pub fn data_files(dir: &Path, extensions: &[&str], recurse: bool) -> io::Result<
     Ok(out)
 }
 
+fn matches(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|x| extensions.contains(&x))
+}
+
 fn walk(dir: &Path, extensions: &[&str], recurse: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
     for e in sorted(dir)? {
         let path = e.path();
         let ty = e.file_type()?;
         if ty.is_dir() {
+            // A directory with an input's name would hide that input.
+            if matches(&path, extensions) {
+                return Err(io::Error::other(format!(
+                    "{}: a directory with the name of an input",
+                    path.display()
+                )));
+            }
             if recurse {
                 walk(&path, extensions, recurse, out)?;
             }
         } else if !ty.is_file() {
             return Err(not_regular(&path));
-        } else if path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|x| extensions.contains(&x))
-        {
+        } else if matches(&path, extensions) {
             out.push(path);
         }
     }
@@ -51,11 +60,15 @@ fn walk(dir: &Path, extensions: &[&str], recurse: bool, out: &mut Vec<PathBuf>) 
 }
 
 /// The integration test sources Cargo finds by itself in `tests/` (`NAME.rs` and
-/// `NAME/main.rs`), as `tests/...` paths, sorted.
+/// `NAME/main.rs`, leaving out names that start with a dot, as Cargo does), as
+/// `tests/...` paths, sorted as paths.
 pub fn test_sources(dir: &Path) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     for e in sorted(dir)? {
         let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         if e.file_type()?.is_dir() {
             if e.path().join("main.rs").exists() {
                 out.push(format!("tests/{name}/main.rs"));
@@ -64,6 +77,7 @@ pub fn test_sources(dir: &Path) -> io::Result<Vec<String>> {
             out.push(format!("tests/{name}"));
         }
     }
+    out.sort();
     Ok(out)
 }
 
@@ -124,16 +138,45 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_with_an_inputs_name_is_an_error_that_names_it() {
+        for (dir, recurse) in [("a/b/extra.json", true), ("extra.toml", false)] {
+            let tree = tree();
+            let path = tree.path().join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("README.md"), "").unwrap();
+            let err = data_files(tree.path(), &["json", "toml"], recurse).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with(&format!("{}: ", path.display())),
+                "{dir}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn test_sources_are_what_cargo_discovers() {
         let dir = tempfile::tempdir().unwrap();
-        for file in ["one.rs", "suite/main.rs", "support/mod.rs", "data.json"] {
+        for file in [
+            "one.rs",
+            "suite/main.rs",
+            "suite-extra.rs",
+            "support/mod.rs",
+            "data.json",
+            ".hidden.rs",
+            ".local/main.rs",
+        ] {
             let path = dir.path().join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "").unwrap();
         }
+        // Sorted as the paths are, as the manifest's are sorted: `-` before `/`.
         assert_eq!(
             test_sources(dir.path()).unwrap(),
-            ["tests/one.rs", "tests/suite/main.rs"]
+            [
+                "tests/one.rs",
+                "tests/suite-extra.rs",
+                "tests/suite/main.rs"
+            ]
         );
     }
 }
