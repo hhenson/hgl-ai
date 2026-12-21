@@ -17,6 +17,12 @@ pub fn address(seat: &Value) -> String {
 }
 
 type TreeKey = (String, Task, String, bool);
+
+pub(super) struct Binding {
+    pub row: Value,
+    pub place: u64,
+}
+
 #[derive(Default)]
 pub struct Fleet {
     hosts: BTreeMap<String, Value>,
@@ -27,7 +33,7 @@ pub struct Fleet {
     active_turns: BTreeMap<String, String>,
     trees: BTreeMap<TreeKey, Value>,
     handoffs: BTreeMap<TreeKey, Value>,
-    bindings: BTreeMap<String, Value>,
+    bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
     work_waits: BTreeMap<String, Value>,
 }
@@ -42,7 +48,7 @@ impl Fleet {
         aside.push(json!({"message":wire,"place":Place::new(EVENTS,seq),"since":e.msg.place,"skip":e.b["request"]}));
         v["aside"] = json!(aside);
     }
-    pub fn binding(&self, parts: &Value) -> Option<&Value> {
+    pub fn binding(&self, parts: &Value) -> Option<&Binding> {
         self.bindings.get(&address(parts))
     }
     // A release acknowledges a copy on its old host. It can change the
@@ -67,6 +73,7 @@ impl Fleet {
         let Some(old) = self.binding(parts) else {
             return true;
         };
+        let old = &old.row;
         let host = if coordinator {
             &b["binding"]["host"]
         } else {
@@ -233,9 +240,15 @@ impl Fleet {
                 if self
                     .bindings
                     .get(&k)
-                    .is_none_or(|v| v["number"].as_u64() < binding["number"].as_u64())
+                    .is_none_or(|v| v.row["number"].as_u64() < binding["number"].as_u64())
                 {
-                    self.bindings.insert(k.clone(), binding.clone());
+                    self.bindings.insert(
+                        k.clone(),
+                        Binding {
+                            row: binding.clone(),
+                            place: e.msg.place.seq,
+                        },
+                    );
                     if let Some(s) = self.seats.get_mut(&k)
                         && s["binding"]["number"].as_u64() < binding["number"].as_u64()
                     {
@@ -306,23 +319,27 @@ impl Fleet {
         }
         if binding.is_object() {
             binding["host"] = b["host"].clone();
-            if self
-                .bindings
-                .get(&key)
-                .is_some_and(|v| v["number"].as_u64() > binding["number"].as_u64())
-            {
-                return;
-            }
-            if (e.kind == "evt.bridge.seat" && b["state"] == "bound")
-                || self
-                    .bindings
-                    .get(&key)
-                    .is_none_or(|old| old["number"].as_u64() < binding["number"].as_u64())
-            {
-                self.bindings.insert(key.clone(), binding);
+            match self.bindings.get_mut(&key) {
+                Some(old) if old.row["number"].as_u64() > binding["number"].as_u64() => return,
+                Some(old) if old.row["number"] == binding["number"] => {
+                    // The decision and bound notice confirm one binding in either order.
+                    if e.kind == "evt.bridge.seat" && b["state"] == "bound" {
+                        old.row = binding;
+                    }
+                }
+                _ => {
+                    self.bindings.insert(
+                        key.clone(),
+                        Binding {
+                            row: binding,
+                            place: e.msg.place.seq,
+                        },
+                    );
+                }
             }
         }
         if let Some(binding) = self.bindings.get(&key) {
+            let binding = &binding.row;
             if binding["host"] != b["host"] {
                 return;
             }

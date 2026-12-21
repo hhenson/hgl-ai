@@ -11,7 +11,7 @@ pub struct Table {
     replacement_only: BTreeMap<(String, u64), Row>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
-    pending_ready: BTreeMap<(String, u64), BTreeMap<String, Task>>,
+    pending_ready: BTreeMap<(String, u64), BTreeMap<String, ReadyCandidates>>,
     first_link: BTreeMap<(String, u64), Task>,
     first_head_link: BTreeMap<((String, u64), String), Task>,
     review_tasks: BTreeMap<((String, u64), u64), Task>,
@@ -21,9 +21,39 @@ pub struct Table {
     orphans: BTreeSet<(String, u64)>,
     unresolved_heads: BTreeSet<((String, u64), String)>,
 }
+// One PR head can have a pending Ready from each task that owned the PR
+// before Forge confirmed the push. The PR key already identifies the repo.
+#[derive(Default)]
+struct ReadyCandidates {
+    by_issue: BTreeMap<u64, PendingReady>,
+}
+impl ReadyCandidates {
+    fn record(&mut self, ready: PendingReady) {
+        // A head-only Ready cannot replace this task's explicit PR link
+        // or move its position past a newer park.
+        let issue = ready.task.issue;
+        if !ready.numbered && self.by_issue.get(&issue).is_some_and(|r| r.numbered) {
+            return;
+        }
+        self.by_issue.insert(issue, ready);
+    }
+    fn confirm(mut self, named: Option<Task>, linked: Option<&Task>) -> Option<PendingReady> {
+        if let Some(task) = named {
+            return self.by_issue.remove(&task.issue);
+        }
+        // Without a Forge issue, only a numbered Ready can change the link.
+        self.by_issue
+            .into_values()
+            .filter(|r| r.numbered || Some(&r.task) == linked)
+            .max_by_key(|r| (r.numbered, r.place))
+    }
+}
 // A PR can open and close before there is a live head to publish.
 enum Lifecycle {
     Open(u64),
+    // The old row still identifies the PR, but its head came from before
+    // the reopen. Keep the opening order while awaiting Forge's head.
+    Reopening(u64),
     Closed,
 }
 #[derive(Default)]
@@ -71,7 +101,9 @@ struct Head {
 pub struct Heads {
     replaced: BTreeMap<String, Vec<Value>>,
     current: BTreeMap<(String, u64), Head>,
-    seen: BTreeSet<((String, u64), String)>,
+    // Any displaced head rules out a delayed opening comparison. The
+    // value records whether Forge confirmed it before a later Ready.
+    seen: BTreeMap<((String, u64), String), bool>,
     unmerged: BTreeSet<(String, u64)>,
     merged: BTreeSet<(String, u64)>,
     pushes: BTreeSet<((String, u64), u64)>,
@@ -137,7 +169,7 @@ impl Heads {
                 // Forge also used "opened" for Ready head moves (#2791) and
                 // uses it for reopens. Only a distinct push can return to an old head.
                 let opening = action == "pull-request-opened"
-                    && !self.seen.contains(&head)
+                    && !self.seen.contains_key(&head)
                     && (!current.authoritative || closed || e.task().is_some());
                 if self.merged.contains(key) || !(supplement || push.is_some() || opening) {
                     return false;
@@ -146,7 +178,7 @@ impl Heads {
             // A close alone still permits the first opening at that head.
             // Once displaced, even a close-only or provisional head is old.
             if authoritative && action != "pull-request-closed" {
-                self.seen.insert(head);
+                self.seen.insert(head, true);
             }
             let next = Head {
                 sha: h.into(),
@@ -156,7 +188,7 @@ impl Heads {
             if let Some(old) = self.current.insert(key.clone(), next)
                 && old.sha != h
             {
-                self.seen.insert((key.clone(), old.sha));
+                *self.seen.entry((key.clone(), old.sha)).or_default() |= old.authoritative;
             }
         }
         // Open and close can also arrive without a head.
@@ -221,6 +253,9 @@ impl Table {
     pub fn closed(&self, key: &(String, u64)) -> bool {
         matches!(self.lifecycle.get(key), Some(Lifecycle::Closed))
     }
+    fn reopening(&self, key: &(String, u64)) -> bool {
+        matches!(self.lifecycle.get(key), Some(Lifecycle::Reopening(_)))
+    }
     pub fn open_owner(&self, key: &(String, u64)) -> Option<Task> {
         if self.closed(key) {
             return None;
@@ -281,13 +316,30 @@ impl Table {
         self.rows
             .iter()
             .filter_map(|(key, r)| {
-                let Lifecycle::Open(place) = self.lifecycle.get(key)? else {
+                let (Lifecycle::Open(place) | Lifecycle::Reopening(place)) =
+                    self.lifecycle.get(key)?
+                else {
                     return None;
                 };
                 (Task::read(&r.doc["task"]).as_ref() == Some(t)).then_some((*place, &r.doc))
             })
             .max_by_key(|(place, _)| *place)
             .map(|(_, doc)| doc)
+    }
+    pub fn confirms_head(&self, t: &Task, pr: &Value, head: &str) -> bool {
+        pr["head"] == head
+            && pr["number"].as_u64().is_some_and(|n| {
+                matches!(
+                    self.lifecycle.get(&(t.repo.clone(), n)),
+                    Some(Lifecycle::Open(_))
+                )
+            })
+    }
+    // A PR may acquire its first head on the close itself. Such a PR
+    // belongs to its linked task even though it was never selectable.
+    pub fn closed_for(&self, t: &Task, e: &Event) -> bool {
+        let Some(key) = e.pr() else { return false };
+        self.closed(&key) && self.link(&key) == Some(t)
     }
     // Before first selection, a headless result can wait for its own PR.
     // Once selected, only that PR may supply a task's work waits.
@@ -309,9 +361,56 @@ impl Table {
         key.0 == t.repo
             && self.accepts_pr(t, key.1, selected)
             && match selected {
-                Some(pr) => e.head().is_none_or(|h| pr["head"] == h),
-                None => !self.rows.contains_key(&key),
+                Some(pr) => e.head().is_none_or(|h| self.confirms_head(t, pr, h)),
+                None => !self.rows.contains_key(&key) && !self.reopening(&key),
             }
+    }
+    // A head-only Ready can wait for the selected PR or a single linked
+    // PR closed at this head. It cannot establish a new task link.
+    fn ready_target(&self, t: &Task, head: &str) -> Option<(String, u64)> {
+        if let Some(pr) = self.task_pr(t) {
+            return Some((t.repo.clone(), pr["number"].as_u64()?));
+        }
+        let mut candidates = self.rows.iter().filter(|(key, row)| {
+            self.closed(key) && row.doc["head"] == head && self.link(key) == Some(t)
+        });
+        let (key, _) = candidates.next()?;
+        candidates.next().is_none().then(|| key.clone())
+    }
+    // Ready can outrun a push or the confirmation of a reopen. Never
+    // carry an old head's Ready across a later return push.
+    fn defer_ready(&mut self, e: &Event) {
+        let (Some(h), Some(task)) = (e.head(), e.task()) else {
+            return;
+        };
+        let pr = e.pr();
+        let numbered = pr.is_some();
+        let Some(key) = pr.or_else(|| self.ready_target(&task, h)) else {
+            return;
+        };
+        if self.heads.merged.contains(&key) {
+            return;
+        }
+        if self.heads.current.get(&key).is_some_and(|c| c.sha == h) {
+            // Ready on the current open head takes effect immediately.
+            if !self.closed(&key) && !self.reopening(&key) {
+                return;
+            }
+        } else if self.heads.seen.get(&(key.clone(), h.into())) == Some(&true) {
+            // A provisional move may have preceded the first real push.
+            // Only a previously confirmed head makes this a stale Ready.
+            return;
+        }
+        self.pending_ready
+            .entry(key)
+            .or_default()
+            .entry(h.into())
+            .or_default()
+            .record(PendingReady {
+                task,
+                place: e.msg.place.seq,
+                numbered,
+            });
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
@@ -320,6 +419,10 @@ impl Table {
             return None;
         }
         let pr = e.pr();
+        if pr.is_none() && e.kind == "evt.roles.ready" {
+            self.defer_ready(e);
+            return None;
+        }
         if let Some(replaced) = self.heads.record_replacement(e) {
             for ((r, _), row) in self.rows.iter_mut().chain(&mut self.replacement_only) {
                 if r == repo {
@@ -372,6 +475,7 @@ impl Table {
         // An open snapshot can confirm a same-head reopen after a file
         // comparison. Neither it nor a late close can undo a merge.
         let was_closed = self.closed(&key);
+        let reopening = self.reopening(&key);
         let opens = !merged
             && (action == "pull-request-opened" || (was_closed && action == "pull-request-read"));
         let closes = (!merged && matches!(action, "pull-request-closed" | "pull-request-merged"))
@@ -381,20 +485,10 @@ impl Table {
             e.head().is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
         });
-        if (was_closed && !opens && !closes) || stale {
-            // Ready can outrun a push or the confirmation of a reopen.
-            // Never carry an old head's Ready across a later return push.
-            if !merged
-                && e.kind == "evt.roles.ready"
-                && let (Some(h), Some(t)) = (e.head(), e.task())
-                && ((was_closed && self.heads.current.get(&key).is_some_and(|c| c.sha == h))
-                    || (!self.heads.seen.contains(&(key.clone(), h.into()))
-                        && !self.history.contains_key(&(key.clone(), h.into()))))
-            {
-                self.pending_ready
-                    .entry(key.clone())
-                    .or_default()
-                    .insert(h.into(), t);
+        if (was_closed && !opens && !closes) || stale || (reopening && e.kind == "evt.roles.ready")
+        {
+            if e.kind == "evt.roles.ready" {
+                self.defer_ready(e);
             }
             if self.link(&key).is_none() {
                 self.orphans.insert(key.clone());
@@ -405,8 +499,16 @@ impl Table {
             self.lifecycle.insert(key.clone(), Lifecycle::Closed);
             self.pending_ready.remove(&key);
         } else if opens && was_closed {
-            self.lifecycle
-                .insert(key.clone(), Lifecycle::Open(e.msg.place.seq));
+            let state = if e.head().is_some() {
+                Lifecycle::Open(e.msg.place.seq)
+            } else {
+                Lifecycle::Reopening(e.msg.place.seq)
+            };
+            self.lifecycle.insert(key.clone(), state);
+        } else if let Some(Lifecycle::Reopening(place)) = self.lifecycle.get(&key) {
+            if authoritative && e.head().is_some() {
+                self.lifecycle.insert(key.clone(), Lifecycle::Open(*place));
+            }
         } else if opens || action == "pull-request-read" || e.head().is_some() {
             // A read or push can supply the first head long after opening.
             self.lifecycle
@@ -418,24 +520,36 @@ impl Table {
             && let Some(heads) = self.pending_ready.get_mut(&key)
         {
             if authoritative {
-                // A headless reopen leaves the choice pending. A headed
-                // confirmation settles the old head, leaving unseen
-                // pushes eligible for a later confirmation.
-                e.confirmed_ready = heads
-                    .remove(h)
-                    .filter(|t| e.task().is_none_or(|named| &named == t));
-                if let Some(old) = self.rows.get(&key) {
+                // A read can lag a provisional head. Retire a displaced
+                // head's pending Ready events only if Forge had confirmed it.
+                let candidates = heads.remove(h);
+                if let Some(old) = self.rows.get(&key)
+                    && old.authoritative
+                {
                     heads.remove(text(&old.doc["head"]));
                 }
-            } else if e.kind == "evt.roles.ready" {
-                // A newer Ready for the same head already took effect.
-                heads.remove(h);
+                e.confirmed_ready =
+                    candidates.and_then(|pending| pending.confirm(e.task(), self.link(&key)));
+            } else if e.kind == "evt.roles.ready"
+                && let Some(task) = e.task()
+                && let Some(pending) = heads.get_mut(h)
+            {
+                // Only this task's Ready took effect on the provisional head.
+                pending.by_issue.remove(&task.issue);
+                if pending.by_issue.is_empty() {
+                    heads.remove(h);
+                }
             }
         }
         let head = e.head();
         if let Some(t) = e
             .task()
-            .or_else(|| e.confirmed_ready.clone())
+            .or_else(|| {
+                e.confirmed_ready
+                    .as_ref()
+                    .filter(|ready| ready.numbered)
+                    .map(|ready| ready.task.clone())
+            })
             .filter(|t| t.repo == repo)
         {
             self.links.insert(key.clone(), t);
