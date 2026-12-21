@@ -643,6 +643,14 @@ fn quoted_and_malformed_comment_openers_do_not_hide_inline_failures() {
         for (prefix, tail, incomplete) in [
             ("expected \"<!--\"", "<!-- trailer -->", false),
             ("expected '<!--'", "-->", false),
+            ("expected \"<!-- comment\"", "expected \"-->\"", false),
+            (
+                "expected 'prefix <!-- comment'",
+                "expected 'end -->'",
+                false,
+            ),
+            ("expected `<!-- comment`", "expected `-->`", false),
+            ("log: <!-- fragment", "another fragment -->", true),
             ("<!--", "<!-- trailer -->", true),
             ("<!-- text -- text", "-->", true),
             ("<!--", "", true),
@@ -669,6 +677,16 @@ fn quoted_and_malformed_comment_openers_do_not_hide_inline_failures() {
         ] {
             assert!(p.incomplete_xml);
         }
+        let line =
+            format!("expected \"<!-- start\" <testsuite>{broken}</testsuite> expected \"-->\"");
+        let preamble = format!(
+            "<?xml version='1.0'?>\nexpected \"<!-- comment\"\n<testsuite>{broken}</testsuite>\nexpected \"-->\"\n<testsuite/>"
+        );
+        for log in [line, preamble] {
+            let p = parse(kind, log.as_bytes(), None, &saved);
+            assert_eq!(p.tests[0].outcome, Outcome::Fail, "{log}");
+            assert_eq!(at(log.as_bytes(), p.tests[0].start, p.tests[0].end), broken);
+        }
     }
 }
 
@@ -678,7 +696,9 @@ fn comments_before_and_between_inline_reports_cannot_add_cases() {
     let fake = "<!-- <?xml version='1.0'?><testsuite><testcase name='fake'><failure/></testcase></testsuite> -->";
     let case = "<testcase name='real'/>";
     let report = format!("<testsuite>{case}</testsuite>");
-    let log = format!("{comment}\n{report} noise {fake}\n{comment}{report}");
+    let log = format!(
+        "{comment}\n{report} wasn't \"bad\" {fake}\n  <!--\n{report}\n-->\n{comment}{report}"
+    );
     for kind in [ParserKind::Junit, ParserKind::Catch2] {
         let saved = Reports {
             files: vec![("saved.xml".into(), report.as_bytes())],

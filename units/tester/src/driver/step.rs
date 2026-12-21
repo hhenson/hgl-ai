@@ -28,6 +28,16 @@ pub(super) struct Completion {
 }
 
 impl StepSummary {
+    // The supervisor can measure a reaped process even when cap's result
+    // was lost. Record these observations before classifying the attempt.
+    fn record_measurements(&mut self, run: &StepRun, log: &std::path::Path) {
+        self.wall_ms = run.wall.as_millis() as u64;
+        self.cpu_ms = run.cpu.map(|cpu| cpu.as_millis() as u64);
+        self.peak_bytes = run.peak;
+        self.cap_bytes = run.cap;
+        self.log_bytes = std::fs::metadata(log).map_or(0, |m| m.len());
+    }
+
     fn include_first_measurements(&mut self, first: &StepSummary) {
         self.wall_ms = self.wall_ms.saturating_add(first.wall_ms);
         self.cpu_ms = match (first.cpu_ms, self.cpu_ms) {
@@ -71,13 +81,9 @@ impl Completion {
         retry.status = StepStatus::NotRun;
         retry.reason = Some(reason);
         retry.exit = run.exit;
-        retry.wall_ms = run.wall.as_millis() as u64;
-        retry.cpu_ms = run.cpu.map(|cpu| cpu.as_millis() as u64);
-        retry.peak_bytes = run.peak;
-        retry.cap_bytes = run.cap;
+        retry.record_measurements(run, log);
         retry.limit = run.limit.map(String::from);
         retry.include_first_measurements(&self.summary);
-        retry.log_bytes = std::fs::metadata(log).map_or(0, |m| m.len());
         for test in &mut self.parsed.tests {
             test.source.get_or_insert_with(|| saved.clone());
         }
@@ -438,6 +444,7 @@ impl StepContext<'_> {
         st.start_offset_ms = r
             .launched
             .map(|t| t.saturating_duration_since(self.started).as_millis() as u64);
+        st.record_measurements(&r, &log);
         if r.unreachable {
             st.status = StepStatus::Stopped;
             st.reason = if spec.track_profile {
@@ -452,12 +459,7 @@ impl StepContext<'_> {
             };
         }
         st.exit = r.exit;
-        st.wall_ms = r.wall.as_millis() as u64;
-        st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
-        st.peak_bytes = r.peak;
-        st.cap_bytes = r.cap;
         st.limit = r.limit.map(String::from);
-        st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         st.status = if r.stopped {
             StepStatus::Stopped
         } else if (r.launched.is_none() && r.error.is_some())
@@ -595,8 +597,10 @@ fn failed_rotation_preserves_observed_attempt_costs() {
         ),
         (
             StepRun {
+                wall: std::time::Duration::from_millis(23),
                 cpu: Some(std::time::Duration::from_millis(8)),
                 peak: Some(78),
+                unreachable: true,
                 ..Default::default()
             },
             20,
@@ -615,6 +619,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             "rotation failed".into(),
         );
         assert_eq!(done.summary.start_offset_ms, Some(37));
+        assert_eq!(done.summary.wall_ms, 15 + run.wall.as_millis() as u64);
         assert_eq!(done.summary.cpu_ms, Some(cpu));
         assert_eq!(done.summary.peak_bytes, Some(peak));
         assert_eq!(done.summary.cap_bytes, Some(1024));
@@ -702,28 +707,41 @@ fn packed_completion(
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn quoted_comment_opener_cannot_hide_a_packed_failure() {
-    let script = r#"#!/bin/sh
-echo 'diagnostic: expected "<!--"'
-echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>'
-echo '<!-- actual XML trailer -->'
-echo '<testsuite><testcase name="saved"/></testsuite>' >report.xml
-"#;
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!(
             "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
         )).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let done = packed_completion(
-            root,
-            &recipe,
-            script,
-            1,
-            crate::exec::launch::PIPED_LOG_BYTES,
-        );
-        assert_eq!(done.summary.status, StepStatus::Fail);
-        assert!(!done.summary.flaky);
-        assert_eq!(done.parsed.tests[0].name, "broken");
+        for (prefix, tail) in [
+            (
+                r#"diagnostic: expected "<!--""#,
+                "<!-- actual XML trailer -->",
+            ),
+            (
+                r#"diagnostic: expected "<!-- comment""#,
+                r#"diagnostic: expected "-->""#,
+            ),
+        ] {
+            let script = format!(
+                r#"#!/bin/sh
+echo '{prefix}'
+echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>'
+echo '{tail}'
+echo '<testsuite><testcase name="saved"/></testsuite>' >report.xml
+"#
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let done = packed_completion(
+                root,
+                &recipe,
+                &script,
+                1,
+                crate::exec::launch::PIPED_LOG_BYTES,
+            );
+            assert_eq!(done.summary.status, StepStatus::Fail, "{parser} {script}");
+            assert!(!done.summary.flaky);
+            assert_eq!(done.parsed.tests[0].name, "broken");
+        }
     }
 }
 

@@ -275,29 +275,61 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Find the next declaration or suite root without tokenizing log noise.
+    /// Locate the next suite root without tokenizing log noise.
     fn seek_report(&mut self, incomplete: &mut bool) -> bool {
         static START: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
             regex::bytes::Regex::new(r"(?-u:<!--|<\?xml(?:\s|\?|$)|<testsuites?(?:[\s/>]|$))")
                 .expect("JUnit report start")
         });
+        let mut declaration = false;
         while let Some(m) = START.find_at(self.b, self.pos) {
+            let noise = &self.b[self.pos..m.start()];
             self.pos = m.start();
+            // A declaration promises a root but does not end the mixed
+            // stream. Diagnostics can still intervene before that root.
+            if m.as_bytes().starts_with(b"<?xml") {
+                *incomplete |= declaration;
+                declaration = true;
+                let rest = &self.b[self.pos + b"<?xml".len()..];
+                let end = rest.iter().position(|b| matches!(b, b'<' | b'>'));
+                if let Some(i) = end
+                    && rest[i] == b'>'
+                    && rest[..i].ends_with(b"?")
+                {
+                    self.pos += b"<?xml".len() + i + 1;
+                } else {
+                    *incomplete = true;
+                    self.pos = m.end();
+                }
+                continue;
+            }
             if m.as_bytes() != b"<!--" {
                 return true;
             }
-            // A diagnostic can quote the opener itself. Do not consume
-            // the next report looking for a terminator in a later line.
-            let quote = self.b[..m.start()].last();
-            if matches!(quote, Some(b'"' | b'\'' | b'`')) && quote == self.b.get(m.end()) {
+            // An opener in a quoted diagnostic is literal, regardless of
+            // how much of the comment the diagnostic quotes.
+            let prefix = noise
+                .rsplit(|b| matches!(b, b'\r' | b'\n'))
+                .next()
+                .unwrap_or_default()
+                .trim_ascii();
+            if in_quote(prefix) {
                 self.pos = m.end();
-            } else if self.skip_comment().is_none() {
-                // A malformed span cannot prove a pass. Keep looking for
-                // complete observations, including any reported failures.
+                continue;
+            }
+            // In mixed log text a fragment on one line must not consume
+            // a report on another. Only a standalone opener can introduce
+            // a multiline example with markup outside an XML document.
+            if self.skip_comment().is_none_or(|body| {
+                !prefix.is_empty()
+                    && body.contains(&b'<')
+                    && body.iter().any(|b| matches!(b, b'\r' | b'\n'))
+            }) {
                 *incomplete = true;
                 self.pos = m.end();
             }
         }
+        *incomplete |= declaration;
         self.pos = self.b.len();
         false
     }
@@ -305,14 +337,14 @@ impl Reader<'_> {
     /// In XML the first double hyphen must close the comment. Tolerate
     /// flags like --gtest_output in plain text, but never skip markup in
     /// such a malformed comment (including a nested comment opener).
-    fn skip_comment(&mut self) -> Option<()> {
+    fn skip_comment(&mut self) -> Option<&[u8]> {
         let body = self.pos + b"<!--".len();
         let mut markup = false;
         let mut malformed = false;
         for (offset, bytes) in self.b[body..].windows(3).enumerate() {
             if bytes == b"-->" {
                 self.pos = body + offset + 3;
-                return Some(());
+                return Some(&self.b[body..body + offset]);
             }
             markup |= bytes[0] == b'<';
             malformed |= bytes.starts_with(b"--");
@@ -403,6 +435,28 @@ impl Reader<'_> {
         self.pos += find(&self.b[self.pos..], end)? + end.len();
         Some(())
     }
+}
+
+/// Only examine the log text on this line since the previous XML token.
+/// A single quote inside a word (as in "wasn't") is an apostrophe.
+fn in_quote(prefix: &[u8]) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, &b) in prefix.iter().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' && quote.is_some() {
+            escaped = true;
+        } else if quote == Some(b) {
+            quote = None;
+        } else if quote.is_none()
+            && matches!(b, b'"' | b'\'' | b'`')
+            && !(b == b'\'' && i > 0 && prefix[i - 1].is_ascii_alphanumeric())
+        {
+            quote = Some(b);
+        }
+    }
+    quote.is_some()
 }
 
 fn parse_tag(t: &str) -> (String, Vec<(String, String)>) {

@@ -226,6 +226,35 @@ fn statuses(s: &Summary) -> Vec<StepStatus> {
 }
 
 #[test]
+fn supervision_loss_after_log_rotation_keeps_both_attempts_measurements() {
+    use std::time::Duration;
+    let build = Build::new(&[("suite", &[])]);
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        let retry = log.with_file_name("suite@first.log").exists();
+        std::fs::write(log, if retry { "retry" } else { "failed" }).unwrap();
+        StepRun {
+            exit: (!retry).then_some(1),
+            unreachable: retry,
+            wall: Duration::from_millis(if retry { 23 } else { 15 }),
+            cpu: Some(Duration::from_millis(if retry { 8 } else { 12 })),
+            peak: Some(if retry { 78 } else { 45 }),
+            cap: Some(1024),
+            ..Default::default()
+        }
+    });
+    let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert!(done.unreachable);
+    let row = &done.summary.steps[0];
+    assert_eq!(row.status, StepStatus::Stopped);
+    assert_eq!(row.first_attempt.as_ref().unwrap().wall_ms, 15);
+    assert_eq!(row.wall_ms, 38);
+    assert_eq!(row.cpu_ms, Some(20));
+    assert_eq!(row.peak_bytes, Some(78));
+    assert_eq!(row.cap_bytes, Some(1024));
+    assert_eq!(row.log_bytes, 5);
+}
+
+#[test]
 fn retry_republishes_the_running_step_with_one_attempt_budget() {
     fn check<const WIDTH: usize>() {
         use std::sync::atomic::{AtomicBool, Ordering};

@@ -134,6 +134,7 @@ fi
     let status = crate::store::read_status(&dir).unwrap();
     assert!(!status.status.is_final());
     assert!(status.steps[0].first_attempt.is_some());
+    assert_eq!(status.steps[0].log_bytes, b"retry log\n".len() as u64);
     assert_eq!(
         status.steps[0].status,
         if block_rotation {
