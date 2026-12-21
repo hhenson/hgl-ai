@@ -18,7 +18,7 @@ impl Job {
             turn["task"] = task;
         }
         turn["start"] = start_event(cfg, &turn, Some(msg));
-        turn["notice"] = notice(cfg, msg);
+        turn["notice"] = notice(&cfg.seat(), msg);
         let mut request = json!({"turn_id":id,"seat":cfg.seat(),"role":cfg.role,"binding":cfg.binding,
             "target":{"kind":"inbox"},"notes":[{"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()}]});
         if cfg.role == "controller" {
@@ -32,8 +32,8 @@ impl Job {
     }
 }
 
-fn notice(cfg: &SeatConfig, msg: &Message) -> Value {
-    let mut body = json!({"note":msg.env.id,"seat":cfg.seat(),"kind":msg.env.kind,"sender":msg.env.sender,"state":"taken"});
+fn notice(seat: &Value, msg: &Message) -> Value {
+    let mut body = json!({"note":msg.env.id,"seat":seat,"kind":msg.env.kind,"sender":msg.env.sender,"state":"taken"});
     let task = dispatch::task(msg);
     if !task.is_null() {
         body["task"] = task;
@@ -46,23 +46,71 @@ pub(super) async fn taken(bus: &Bus, cfg: &SeatConfig, msg: &Message) -> Result<
     // to the seat across redelivery, takeover and rolled-back admissions.
     let digest = Sha256::digest(format!("{}\0{}", cfg.name, msg.env.id));
     let id = format!("take-{digest:x}");
-    bus.publish_once("evt.bridge.note", 1, &id, &notice(cfg, msg))
+    bus.publish_once("evt.bridge.note", 1, &id, &notice(&cfg.seat(), msg))
         .await
 }
 
 fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {
+    let mut event = start_body(&cfg.seat(), turn, msg);
+    event["role"] = json!(cfg.role);
+    cfg.stamp_binding(&mut event);
+    event
+}
+
+fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
     let mut note = json!({"id":turn["notes"][0]});
     if let Some(m) = msg {
         note["kind"] = json!(m.env.kind.trim_start_matches("note."));
         note["seq"] = json!(m.place.seq);
     }
-    let mut event = json!({"id":turn["id"],"seat":cfg.seat(),"role":cfg.role,"started_at":turn["started_at"],
+    let mut event = json!({"id":turn["id"],"seat":seat,"started_at":turn["started_at"],
         "phase":"started","can_write":false,"notes":[note]});
-    cfg.stamp_binding(&mut event);
     if let Some(task) = turn.get("task") {
         event["task"] = task.clone();
     }
     event
+}
+
+async fn recover_start(
+    bus: &Bus,
+    value: &Value,
+    cfg: Option<&SeatConfig>,
+    msg: Option<&Message>,
+) -> Result<Value> {
+    let turn = &value["turn"];
+    let id = turn["id"].as_str().context("missing turn id")?;
+    // A different holder may already have published under this id. Keep
+    // its binding even if the seat has since moved or lost its assignment.
+    if let Some(start) = bus.hub.fetch(id).await? {
+        ensure!(
+            start.env.kind == "evt.bridge.turn"
+                && start.env.v == 2
+                && start
+                    .env
+                    .sender
+                    .strip_prefix("bridge.")
+                    .is_some_and(kit::hub::is_host)
+                && start.body["seat"] == value["seat"]
+                && start.body["started_at"] == turn["started_at"]
+                && start.body["task"] == turn["task"]
+                && start.body["notes"].as_array().is_some_and(|a| a.len() == 1),
+            "foreign turn start"
+        );
+        return Ok(start.body);
+    }
+    if let Some(cfg) = cfg {
+        return Ok(start_event(cfg, turn, msg));
+    }
+    // Retirement runs no model and has no binding to stamp.
+    let mut event = start_body(&value["seat"], turn, msg);
+    let host = bus
+        .hub
+        .identity()
+        .strip_prefix("bridge.")
+        .context("wrong bridge")?;
+    event["host"] = json!(host);
+    event["family"] = Value::Null;
+    Ok(event)
 }
 
 async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
@@ -129,10 +177,9 @@ pub(super) async fn recover(
     }
     let msg = bus.hub.fetch(&id).await?;
     if turn.get("start").is_none() {
-        let cfg = cfg.context("retired turn missing saved start")?;
-        turn["start"] = start_event(cfg, &turn, msg.as_ref());
+        turn["start"] = recover_start(bus, &doc.value, cfg, msg.as_ref()).await?;
         if let Some(msg) = &msg {
-            turn["notice"] = notice(cfg, msg);
+            turn["notice"] = notice(&doc.value["seat"], msg);
         }
     }
     publish_start(bus, &turn).await?;

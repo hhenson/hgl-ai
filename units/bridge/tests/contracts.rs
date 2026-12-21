@@ -1769,6 +1769,156 @@ async fn retire_a_helped_claim(restart_successor: bool) {
     h.check();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_configured_takeover_rebuilds_a_missing_start_with_its_binding() {
+    let mut h = H::new(json!([])).await;
+    let first = h.p.connect("bridge.first");
+    let seat = json!({"kind":"control","name":"desk"});
+    let id = "20261219T120000Z-first-desk-1";
+    first
+        .doc_create(
+            SEAT,
+            json!({"seat":seat,"serving":"first",
+        "turn":{"id":id,"started_at":"20261219T120000Z","notes":["missing"],"end_id":"end"}}),
+        )
+        .await
+        .unwrap();
+    first
+        .doc_create(
+            "doc.bridge.note.missing",
+            json!({"note":"missing","seat":seat,"end":{"kind":"turn","turn":id}}),
+        )
+        .await
+        .unwrap();
+    h.p.clock.advance(chrono::Duration::minutes(2));
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].body["host"], PLAYED_HOST);
+    assert_eq!(turns[0].body["family"], "gpt");
+    assert_eq!(turns[0].body["role"], "designer");
+    assert_eq!(turns[1].body["ending"]["kind"], "restart");
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_helped_claim_retires_a_turn_without_a_saved_start() {
+    retire_without_saved_start(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sealed_claim_drains_a_turn_without_a_saved_start() {
+    retire_without_saved_start(false).await;
+}
+
+async fn retire_without_saved_start(helped: bool) {
+    let mut h = H::new(json!([])).await;
+    h.change(json!({})).await;
+    // Create the seat after the startup scan, before the first rules reload.
+    let scan = h.p.hub.gate(&format!("get:{RULES}"));
+    let mut running = h.start().await;
+    scan.reached().await;
+    let first = h.p.connect("bridge.first");
+    let seat = json!({"kind":"control","name":"desk"});
+    let task = json!({"repo":"demo","issue":12});
+    let id = "20261219T120000Z-first-desk-1";
+    let at = "20261219T120000Z";
+    let turn = json!({"id":id,"started_at":at,"notes":["admitted"],"end_id":"end","task":task});
+    let ask = json!({"kind":"debug","id":"pending","task":task,"event_id":"pending"});
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
+        "sender":"bridge.first","turn":id,"about":{"repo":"demo","issue":12,"ask":"pending"},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    let mut value =
+        json!({"seat":seat,"serving":"first","turn":turn,"asks":[ask],"events":[event]});
+    let revision = first.doc_create(SEAT, value.clone()).await.unwrap();
+    h.send("admitted").await;
+    first
+        .doc_create(
+            "doc.bridge.note.admitted",
+            json!({"note":"admitted","seat":seat,"end":{"kind":"turn","turn":id}}),
+        )
+        .await
+        .unwrap();
+    if helped {
+        // The original bridge already published the start under its own binding.
+        let start = json!({"id":id,"started_at":at,"seat":seat,"task":task,"phase":"started",
+            "notes":[{"id":"admitted"}],"can_write":false,"host":"first","family":"claude"});
+        first
+            .publish(Draft::new("evt.bridge.turn", start).v(2).id(id))
+            .await
+            .unwrap();
+    }
+    h.p.clock.advance(chrono::Duration::minutes(2));
+    scan.open();
+    let claim = h.p.hub.gate(&format!("put:{SEAT}"));
+    h.change(rules(json!([]))).await;
+    claim.reached().await;
+    let removed = json!({"dispatch_hold":{"holds":[restart()]}});
+    if helped {
+        // A helper wins the seat CAS for the sealed host. The conflict must
+        // leave the seat queued for recovery when the assignment disappears.
+        value["serving"] = json!(PLAYED_HOST);
+        first.doc_update(SEAT, value, revision).await.unwrap();
+        claim.open();
+        h.check_loop(&mut running).await;
+        h.change(removed).await;
+    } else {
+        running.stop().await.unwrap();
+        h.change(removed).await;
+        running = h.start().await;
+    }
+    h.check_loop(&mut running).await;
+    assert!(h.events("evt.bridge.drain").is_empty());
+    let mut opts = h.opts.clone();
+    opts.host = "first".into();
+    opts.data_dir.push("first");
+    let sender = Bridge::start(first.clone(), opts, h.p.clock.now())
+        .await
+        .unwrap();
+    h.p.hub
+        .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
+        .await;
+    assert_eq!(h.events("evt.bridge.drain")[0].body["outcome"], "stopped");
+    let released = first.doc_get(SEAT).await.unwrap().unwrap();
+    assert!(released.value.get("serving").is_none());
+    assert!(released.value.get("turn").is_none());
+    assert!(released.value.get("events").is_none());
+    assert_eq!(released.value["asks"], json!([ask]));
+    assert_eq!(released.value["turns"][0]["published"], true);
+    sender.stop().await.unwrap();
+    running.stop().await.unwrap();
+
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert_eq!(
+        first.doc_get(SEAT).await.unwrap().unwrap().revision,
+        released.revision
+    );
+    assert_eq!(h.events("evt.roles.asked").len(), 1);
+    assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].env.id, id);
+    assert_eq!(
+        turns[0].body["host"],
+        if helped { "first" } else { PLAYED_HOST }
+    );
+    assert_eq!(turns[0].body["can_write"], false);
+    assert_eq!(turns[0].body["notes"][0]["id"], "admitted");
+    assert_eq!(turns[1].env.id, "end");
+    assert_eq!(turns[1].body["ending"]["kind"], "restart");
+    assert_eq!(
+        turns[1].body["family"],
+        if helped { json!("claude") } else { Value::Null }
+    );
+    assert_eq!(turns[1].body["task"], task);
+    assert!(h.roles.runs().is_empty());
+    running.stop().await.unwrap();
+    h.check();
+}
+
 async fn retire_with_a_pending_withdrawal(restart: bool) {
     let mut h = H::new(json!([])).await;
     let other = json!({"kind":"question","id":"q-fedcba98"});
