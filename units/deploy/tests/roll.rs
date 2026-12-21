@@ -1530,43 +1530,166 @@ async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
     running.stop().await.unwrap();
 }
 
+const FRESH_BUILD: &str = "20261218-181001-aabbcc";
+const FRESH_RUN: &str = "20261218-181002-aabbcc";
+
 async fn fresh_pair(f: &Fleet) -> (Value, Value) {
     let mut build = f.work("builder", "build", BUILD).await;
     build.as_object_mut().unwrap().remove("replaced");
-    build["id"] = json!("20261218-181001-aabbcc");
+    build["id"] = json!(FRESH_BUILD);
     build["asked"]["event"]["body"]["id"] = build["id"].clone();
     let mut run = f.work("tester", "run", RUN).await;
-    run["id"] = json!("20261218-181002-aabbcc");
+    run["id"] = json!(FRESH_RUN);
     run["build"] = build["id"].clone();
     run["asked"]["event"]["build"] = run["build"].clone();
     (build, run)
 }
 
+async fn short_result(f: &Fleet, mut doc: Value) {
+    doc["total_steps"] = json!(doc["steps"].as_array().unwrap().len() + 1);
+    f.result(doc).await;
+}
+
+async fn remove_short_count(f: &Fleet, unit: &str, id: &str) -> String {
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.blocked.unwrap(), format!("incomplete work at {id}"));
+    let (kind, schema) = if unit == "builder" {
+        ("build", "doc.builder.build.v2")
+    } else {
+        ("run", "doc.tester.run.v1")
+    };
+    let key = format!("doc.{unit}.{kind}.{id}");
+    let h = f.hub(unit);
+    let mut d = h.doc_get(&key).await.unwrap().unwrap();
+    d.value
+        .as_object_mut()
+        .unwrap()
+        .remove("total_steps")
+        .unwrap();
+    f.check(schema, &d.value);
+    h.doc_update(&key, d.value, d.revision).await.unwrap();
+    key
+}
+
+async fn check_short_source(unit: &str) {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let (mut build, mut run) = fresh_pair(&f).await;
+    let restatement = if unit == "builder" {
+        &mut build
+    } else {
+        &mut run
+    };
+    let source = "20261218-181000-ccddff";
+    let mut original = restatement.clone();
+    original["id"] = json!(source);
+    if unit == "builder" {
+        original["asked"]["event"]["body"]["id"] = json!(source);
+    }
+    restatement.as_object_mut().unwrap().remove("total_steps");
+    restatement["reused"] = json!({"from":source,"how":"pass","host":original["host"]});
+    short_result(&f, original).await;
+    f.result(build).await;
+    f.result(run).await;
+    remove_short_count(&f, unit, source).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(source));
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
-async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
-    for (unit, kind, schema) in [
-        ("builder", "build", "doc.builder.build.v2"),
-        ("tester", "run", "doc.tester.run.v1"),
-    ] {
+async fn a_restatement_cannot_hide_a_short_builder_event() {
+    check_short_source("builder").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restatement_cannot_hide_a_short_tester_event() {
+    check_short_source("tester").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_release_rejects_a_short_packed_input_event() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed_with_package(
+        "builder",
+        Some(json!([{
+            "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":FRESH_BUILD
+        }])),
+    )
+    .await;
+    let (build, _) = fresh_pair(&f).await;
+    short_result(&f, build).await;
+    request_signed_roll(&f, &key, "release", "20261218-161020-123456").await;
+    remove_short_count(&f, "builder", FRESH_BUILD).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(FRESH_BUILD));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn override_without_a_build_rejects_a_short_artifact_event() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let (build, run) = fresh_pair(&f).await;
+    short_result(&f, build).await;
+    f.result(run).await;
+    remove_short_count(&f, "builder", FRESH_BUILD).await;
+    assert!(override_builder(&f, MAIN).await.is_err());
+    assert!(f.tick().await.flight.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn override_rechecks_a_short_build_event_at_signing_and_on_the_agent() {
+    for signed in [false, true] {
         let (f, running) = memory().await;
         f.seed().await;
-        let (mut build, mut run) = fresh_pair(&f).await;
-        let doc = if unit == "builder" {
-            &mut build
-        } else {
-            &mut run
-        };
-        let key = format!("doc.{unit}.{kind}.{}", doc["id"].as_str().unwrap());
-        doc["total_steps"] = json!(doc["steps"].as_array().unwrap().len() + 1);
-        f.result(build).await;
-        f.result(run).await;
+        replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
         assert!(f.tick().await.flight.is_none());
-        let h = f.hub(unit);
-        let mut d = h.doc_get(&key).await.unwrap().unwrap();
-        d.value.as_object_mut().unwrap().remove("total_steps");
-        f.check(schema, &d.value);
-        h.doc_update(&key, d.value, d.revision).await.unwrap();
+        override_builder(&f, MAIN).await.unwrap();
+        let signed_order = if signed {
+            let p = f.tick().await;
+            assert!(p.flight.as_ref().unwrap().force.is_some());
+            Some(p)
+        } else {
+            None
+        };
+        let mut event = f.work("builder", "build", BUILD).await;
+        event.as_object_mut().unwrap().remove("asked");
+        event["total_steps"] = json!(event["steps"].as_array().unwrap().len() + 1);
+        f.publish("builder", "built", event).await;
+        let latest = f.tick().await;
+        if let Some(p) = signed_order {
+            assert_eq!(latest.flight.unwrap().id(), p.flight.as_ref().unwrap().id());
+            let helper = Fake::new(false);
+            f.apply(&p, &helper).await.unwrap();
+            assert!(helper.calls.lock().unwrap().is_empty());
+            assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+        } else {
+            assert!(latest.flight.is_none() && latest.blocked.unwrap().contains(BUILD));
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
+    for (unit, id) in [("builder", FRESH_BUILD), ("tester", FRESH_RUN)] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let (build, run) = fresh_pair(&f).await;
+        if unit == "builder" {
+            short_result(&f, build).await;
+            f.result(run).await;
+        } else {
+            f.result(build).await;
+            short_result(&f, run).await;
+        }
+        let key = remove_short_count(&f, unit, id).await;
         assert!(f.tick().await.flight.is_none(), "{unit}");
+        let h = f.hub(unit);
         let mut d = h.doc_get(&key).await.unwrap().unwrap();
         d.value["total_steps"] = json!(d.value["steps"].as_array().unwrap().len());
         h.doc_update(&key, d.value, d.revision).await.unwrap();

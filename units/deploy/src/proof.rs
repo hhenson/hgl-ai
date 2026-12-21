@@ -427,10 +427,38 @@ pub(crate) struct Work {
     reused_runs: Vec<Value>,
 }
 
+impl Plan {
+    // Gate work and package inputs may predate the deploy index. Whenever
+    // we did record a result, its document must still match that event.
+    fn check_evidence(&self, kind: &str, id: &str, d: &Value) -> Result<()> {
+        if kind == "builder" {
+            if let Some(a) = self.builds.get(id) {
+                let key = build_key(d);
+                ensure!(
+                    a.passed
+                        && (a.evidence == key
+                            || a.evidence == counted_key(d, key)
+                            || a.evidence == legacy_build_key(d)),
+                    "changed build {id}"
+                );
+            }
+        } else if let Some(v) = self.verdicts.get(id) {
+            let key = verdict_key(d, &d["status"]);
+            ensure!(
+                *v == key
+                    || *v == counted_key(d, key)
+                    || *v == verdict_key_with(d, &d["status"], &d["set"]),
+                "failed or mismatched verdict {id}"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Proof<'_> {
     // Restatements carry no independent proof. Follow them back to their
     // maker, even when the work there was for the gate rather than deploy.
-    async fn work(&self, kind: &str, id: &str) -> Result<Work> {
+    async fn work(&self, plan: &Plan, kind: &str, id: &str) -> Result<Work> {
         let (prefix, schema) = if kind == "builder" {
             ("doc.builder.build", "doc.builder.build.v2")
         } else {
@@ -440,6 +468,7 @@ impl Proof<'_> {
         let mut first: Option<Value> = None;
         let mut seen = Set::new();
         let mut reused_runs = Vec::new();
+        let mut evidence = Ok(());
         loop {
             ensure!(seen.insert(current.clone()), "cyclic reuse at {current}");
             let d = self
@@ -485,6 +514,9 @@ impl Proof<'_> {
                     "wrong release tests {current}"
                 );
             }
+            // Still follow a changed restatement to detect replacement
+            // underneath it and trigger recovery for the right work.
+            evidence = evidence.and_then(|_| plan.check_evidence(kind, &current, &d));
             let from = d["reused"]["from"].as_str().map(str::to_owned);
             if let Some(initial) = &first {
                 ensure!(
@@ -519,6 +551,7 @@ impl Proof<'_> {
                 break;
             }
         }
+        evidence?;
         Ok(Work {
             record: first.unwrap(),
             maker: current,
@@ -533,7 +566,12 @@ impl Proof<'_> {
         platform_key: &str,
         without: &[String],
     ) -> Result<Work> {
-        let work = self.work("builder", &op.build).await?;
+        ensure!(
+            plan.builds.contains_key(&op.build),
+            "unknown build {}",
+            op.build
+        );
+        let work = self.work(plan, "builder", &op.build).await?;
         let d = &work.record;
         ensure!(
             d["purpose"] == "artifact"
@@ -601,7 +639,7 @@ impl Proof<'_> {
                     && row["without"].is_null(),
                 "wrong packed input {unit} {id}"
             );
-            let input = self.work("builder", id).await.map_err(|mut e| {
+            let input = self.work(plan, "builder", id).await.map_err(|mut e| {
                 // Rebuild the input first, even when this tree packs an older
                 // version. Repack only once another complete artifact exists.
                 if let Some(r) = e.downcast_mut::<Replaced>()
@@ -646,14 +684,6 @@ impl Proof<'_> {
                     build: id.clone(),
                 };
                 let work = self.build(p, &op, key, &[]).await?;
-                let build = &work.record;
-                let uncounted = build_key(build);
-                ensure!(
-                    p.builds.get(id).is_some_and(|a| a.evidence == uncounted
-                        || a.evidence == counted_key(build, uncounted)
-                        || a.evidence == legacy_build_key(build)),
-                    "changed build {id}"
-                );
                 let run = entry.runs.get(key).context("missing release tests")?;
                 self.verdict(p, run, &work).await?;
             }
@@ -662,20 +692,9 @@ impl Proof<'_> {
     }
 
     async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<()> {
-        let v = p
-            .verdicts
-            .get(id)
-            .with_context(|| format!("waiting for verdict {id}"))?;
-        let run = self.work("tester", id).await?;
-        let d = run.record;
-        let key = verdict_key(&d, &d["status"]);
-        ensure!(
-            *v == key
-                || *v == counted_key(&d, key)
-                || *v == verdict_key_with(&d, &d["status"], &d["set"]),
-            "failed or mismatched verdict {id}"
-        );
-        check_tested_build(&d, &build.record)?;
+        ensure!(p.verdicts.contains_key(id), "waiting for verdict {id}");
+        let run = self.work(p, "tester", id).await?;
+        check_tested_build(&run.record, &build.record)?;
         // A gate and its artifact restatement can have different heads and
         // bases. Bind every run to its own build before accepting shared work.
         for source in run.reused_runs {
@@ -685,7 +704,7 @@ impl Proof<'_> {
             } else {
                 // The artifact itself is still current. Only its test
                 // restatement depends on this replaced side build.
-                let original = self.work("builder", tested).await.map_err(|mut e| {
+                let original = self.work(p, "builder", tested).await.map_err(|mut e| {
                     if let Some(r) = e.downcast_mut::<Replaced>() {
                         r.kind = "tester".into();
                         r.id = id.into();
