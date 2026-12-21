@@ -1620,6 +1620,11 @@ impl Hub for Fence {
         self.hub.doc_update(name, value, revision).await
     }
 
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.open(name)?;
+        self.hub.doc_delete(name, revision).await
+    }
+
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
     }
@@ -1645,6 +1650,25 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_an_open_fence_allows_deletion() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let fence = Fence {
+            hub: Arc::new(hub.connect("worker")),
+            until: std::sync::Mutex::new(Some(clock.now() + chrono::Duration::seconds(1))),
+        };
+        let name = "doc.worker.part";
+        let first = fence.doc_create(name, Value::Null).await.unwrap();
+        fence.doc_delete(name, first).await.unwrap();
+        let next = fence.doc_create(name, Value::Null).await.unwrap();
+        fence.close();
+        assert!(matches!(
+            fence.doc_delete(name, next).await,
+            Err(HubError::Invalid(reason)) if reason.contains("unskip")
+        ));
+        assert_eq!(fence.doc_get(name).await.unwrap().unwrap().revision, next);
+    }
 
     /// v2's `main.rs::version_only_abbreviates_a_stamped_build`.
     #[test]
