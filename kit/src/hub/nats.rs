@@ -223,6 +223,26 @@ impl Conn {
         self.client.connection_state() == async_nats::connection::State::Connected
     }
 
+    /// A local revision conflict skips the publish that normally reports a denial.
+    /// Ask for the current grants only on that path, including any layout reload.
+    async fn check_publish(&self, subject: &str) -> Result<()> {
+        let info = user_info(&self.client, &self.url).await?;
+        let matches = |path| {
+            info.pointer(path)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|filter| crate::hub::matches(filter, subject))
+        };
+        if matches("/data/permissions/publish/allow") && !matches("/data/permissions/publish/deny")
+        {
+            Ok(())
+        } else {
+            Err(self.denial(subject))
+        }
+    }
+
     /// Run a publish to `subject`, failing at once with [`HubError::Denied`] when the hub
     /// reports a permissions violation for it, instead of waiting out the reply timeout.
     async fn guarded<T>(&self, subject: &str, fut: impl Future<Output = Result<T>>) -> Result<T> {
@@ -428,7 +448,7 @@ impl NatsHub {
                 reason: e.to_string(),
             })?;
         // The sender is the identity the hub knows the key as, not the file's word for it.
-        let (known, host) = attested(&client, url).await?;
+        let (known, host) = identity_of(&user_info(&client, url).await?)?;
         if known != cred.identity {
             let why = format!(
                 "the hub knows this key as {known}, not as {}: the credential's `user` is wrong",
@@ -667,10 +687,6 @@ impl NatsHub {
             key: name.to_owned(),
             expected,
         };
-        // No key is at revision 0: on JetStream an update at 0 would create the key.
-        if expected == Some(Revision(0)) {
-            return Err(conflict(0));
-        }
         let bucket = bucket(unit);
         let store = self.store(&bucket).await?;
         let subject = format!("{API_PREFIX}.$KV.{bucket}.{key}");
@@ -683,6 +699,7 @@ impl NatsHub {
                 .await
                 .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
             if !entry.is_some_and(|e| e.operation == kv::Operation::Put && e.revision == r.0) {
+                conn.check_publish(&subject).await?;
                 return Err(conflict(r.0));
             }
         }
@@ -1010,9 +1027,8 @@ impl Drop for NatsAck {
     }
 }
 
-/// The identity that the hub knows this connection's key as: the mark that the layout
-/// denies it, `_identity.<identity>`, in the rights that the hub answers it has.
-async fn attested(client: &async_nats::Client, url: &str) -> Result<(String, Option<String>)> {
+/// The current rights of this connection's key, including its identity mark.
+async fn user_info(client: &async_nats::Client, url: &str) -> Result<Value> {
     let away = |reason: String| HubError::Unreachable {
         url: url.to_owned(),
         reason,
@@ -1022,16 +1038,21 @@ async fn attested(client: &async_nats::Client, url: &str) -> Result<(String, Opt
         .await
         .map_err(|_| away(format!("{USER_INFO}: no answer in {CONNECT_TIMEOUT:?}")))?
         .map_err(|e| away(format!("{USER_INFO}: {e}")))?;
-    identity_of(&answer.payload)
+    parse_user_info(&answer.payload)
 }
 
-/// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
-fn identity_of(answer: &[u8]) -> Result<(String, Option<String>)> {
+fn parse_user_info(answer: &[u8]) -> Result<Value> {
     let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
     let v: Value = serde_json::from_slice(answer).map_err(|_| invalid("not JSON"))?;
     if let Some(e) = v.get("error") {
         return Err(invalid(&format!("an error, {e}")));
     }
+    Ok(v)
+}
+
+/// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
+fn identity_of(v: &Value) -> Result<(String, Option<String>)> {
+    let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
     let denied = v.pointer("/data/permissions/subscribe/deny");
     let denied = denied
         .and_then(Value::as_array)
@@ -1406,6 +1427,10 @@ impl Hub for NatsHub {
         let (unit, key) = check_doc(name)?;
         let bucket = bucket(unit);
         let store = self.store(&bucket).await?;
+        // A deletion notification has no value or stream sequence to fetch.
+        if revision == Revision(0) {
+            return Ok(None);
+        }
         // Not the store's own get by revision, which prints where the subject differs.
         match store.stream.direct_get(revision.0).await {
             Ok(m)
@@ -1865,7 +1890,7 @@ mod tests {
         let answer = |deny: Value| {
             let v = serde_json::json!({ "data": { "account": "lander", "permissions": {
                 "subscribe": { "allow": ["_INBOX.U.>"], "deny": deny } } } });
-            identity_of(v.to_string().as_bytes())
+            identity_of(&v)
         };
         assert_eq!(
             answer(serde_json::json!(["_identity.bridge.h"])).unwrap(),
@@ -1879,7 +1904,7 @@ mod tests {
             assert!(matches!(answer(bad), Err(HubError::Invalid(_))));
         }
         let refused = br#"{"error":{"code":403,"description":"not allowed"}}"#;
-        assert!(identity_of(refused).is_err());
+        assert!(parse_user_info(refused).is_err());
     }
 
     /// A reply counts only where it is of the reply kind, names the request and is bound

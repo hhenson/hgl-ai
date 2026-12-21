@@ -977,6 +977,7 @@ pub async fn deletes_only_the_current_revision(f: &dyn Fixture) {
     assert!(deleted.is_deleted());
     assert_eq!(slow.next().await.unwrap().unwrap(), deleted);
     assert_eq!(hub.doc_get(name).await.unwrap(), None);
+    assert_eq!(hub.doc_get_at(name, deleted.revision).await.unwrap(), None);
     assert!(hub.doc_keys("doc.docs.retire.").await.unwrap().is_empty());
     assert_eq!(hub.doc_get_at(name, first).await.unwrap(), None);
     assert_eq!(hub.doc_get_at(name, current).await.unwrap(), None);
@@ -1001,6 +1002,26 @@ pub async fn deletes_only_the_current_revision(f: &dyn Fixture) {
 
 pub async fn refuses_what_the_names_do_not_grant(f: &dyn Fixture) {
     let hub = f.connect("rights").await;
+    let writer = f.connect("docs").await;
+    let name = "doc.docs.readable";
+    assert_eq!(hub.doc_get(name).await.unwrap(), None);
+    let denied = async |revision| {
+        assert!(matches!(
+            hub.doc_delete(name, revision).await,
+            Err(HubError::Denied { .. })
+        ));
+        assert!(matches!(
+            hub.doc_update(name, json!(3), revision).await,
+            Err(HubError::Denied { .. })
+        ));
+    };
+    denied(Revision(1)).await;
+    denied(Revision(0)).await;
+    let first = writer.doc_create(name, json!(1)).await.unwrap();
+    let current = writer.doc_update(name, json!(2), first).await.unwrap();
+    denied(first).await;
+    denied(current).await;
+    assert_eq!(hub.doc_get(name).await.unwrap().unwrap().revision, current);
     assert!(matches!(
         hub.publish(event("evt.other.x", 1)).await,
         Err(HubError::Denied { .. })
