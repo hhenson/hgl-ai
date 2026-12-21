@@ -1,0 +1,215 @@
+//! An inherited turn can lack its start snapshot. Check the available
+//! evidence before renewing a lease. Publish only after winning the seat CAS.
+use super::*;
+
+pub(crate) struct MissingStart {
+    pub msg: Option<Message>,
+    start: Option<Value>,
+    ended: Value,
+    notice_published: bool,
+    seq: Option<u64>,
+}
+
+async fn retained(bus: &Bus, kind: &str, v: u32, id: &str) -> Result<Option<Value>> {
+    let Some(event) = bus.hub.fetch(id).await? else {
+        return Ok(None);
+    };
+    let sender = event.env.sender.strip_prefix("bridge.");
+    ensure!(
+        event.env.kind == kind && event.env.v == v && sender.is_some_and(kit::hub::is_host),
+        "foreign recovery event"
+    );
+    bus.check(&format!("{kind}.v{v}"), &event.body)?;
+    Ok(Some(event.body))
+}
+
+// Do not guess between conflicting facts. An omitted optional field can
+// be filled from a different record of this admission.
+fn merge(target: &mut Value, source: &Value, field: &str) -> Result<()> {
+    if let Some(fact) = source.get(field) {
+        ensure!(
+            target.get(field).is_none_or(|old| old == fact),
+            "conflicting {field}"
+        );
+        target[field] = fact.clone();
+    }
+    Ok(())
+}
+
+impl MissingStart {
+    pub async fn read(bus: &Bus, value: &Value, admission: &Value) -> Result<Self> {
+        let turn = &value["turn"];
+        let seat = &value["seat"];
+        let id = turn["id"].as_str().context("missing turn id")?;
+        let note = turn["notes"][0].as_str().context("missing note")?;
+        let msg = bus.hub.fetch(note).await?;
+        let start = retained(bus, "evt.bridge.turn", 2, id).await?;
+        let published = retained(bus, "evt.bridge.note", 1, &notice_id(id)).await?;
+        let mut ended = json!({"seat":seat,"note":note,"state":"ended","end":"turn","turn":id});
+        merge(&mut ended, turn, "task")?;
+        if let Some(start) = &start {
+            merge(&mut ended, start, "task")?;
+        }
+        let mut seq = admission["seq"].as_u64().filter(|s| *s > 0);
+        if let Some(msg) = &msg {
+            ensure!(
+                msg.env.kind.starts_with("note.") && seq.is_none_or(|s| s == msg.place.seq),
+                "wrong admitted note"
+            );
+            seq = Some(msg.place.seq);
+            merge(&mut ended, &notice(seat, msg), "task")?;
+            ended["kind"] = json!(msg.env.kind);
+            ended["sender"] = json!(msg.env.sender);
+        }
+        let taken = if msg.is_none() && turn.get("notice").is_none() {
+            let name = seat["name"].as_str().context("missing control seat")?;
+            retained(bus, "evt.bridge.note", 1, &taken_id(name, note)).await?
+        } else {
+            None
+        };
+        for body in [turn.get("notice"), taken.as_ref()].into_iter().flatten() {
+            ensure!(
+                body["state"] == "taken" && body["note"] == note && body["seat"] == *seat,
+                "foreign notice"
+            );
+            for field in ["kind", "sender", "task"] {
+                merge(&mut ended, body, field)?;
+            }
+        }
+        let mut plan = Self {
+            msg,
+            start,
+            ended,
+            notice_published: published.is_some(),
+            seq,
+        };
+        plan.check_note_task()?;
+        if let Some(body) = published {
+            plan.accept_notice(&body)?;
+        }
+        bus.check("evt.bridge.note.v1", &plan.ended)?;
+        if let Some(body) = &plan.start {
+            plan.check_start(turn, body)?;
+        }
+        Ok(plan)
+    }
+
+    // A retained note establishes even the absence of a task. A minimal
+    // notice after note expiry cannot establish that absence.
+    fn check_note_task(&self) -> Result<()> {
+        if let Some(msg) = &self.msg {
+            ensure!(self.ended["task"] == dispatch::task(msg), "wrong note task");
+        }
+        Ok(())
+    }
+
+    fn accept_notice(&mut self, body: &Value) -> Result<()> {
+        ensure!(
+            body["state"] == "ended"
+                && body["end"] == "turn"
+                && body["turn"] == self.ended["turn"]
+                && body["seat"] == self.ended["seat"]
+                && body["note"] == self.ended["note"],
+            "foreign ended notice"
+        );
+        for key in ["kind", "sender", "task"] {
+            merge(&mut self.ended, body, key)?;
+        }
+        self.check_note_task()
+    }
+
+    fn check_start(&self, turn: &Value, start: &Value) -> Result<()> {
+        let note = &start["notes"][0];
+        ensure!(
+            start["phase"] == "started"
+                && start["id"] == turn["id"]
+                && start["can_write"] == false
+                && start.get("binding").is_none()
+                && start["host"].as_str().is_some_and(kit::hub::is_host)
+                && start["seat"] == self.ended["seat"]
+                && start["started_at"] == turn["started_at"]
+                && start["task"] == self.ended["task"]
+                && start["notes"].as_array().is_some_and(|a| a.len() == 1)
+                && note["id"] == turn["notes"][0],
+            "foreign turn start"
+        );
+        if let (Some(seq), Some(actual)) = (self.seq, note.get("seq")) {
+            ensure!(*actual == seq, "wrong note sequence");
+        }
+        if let (Some(kind), Some(actual)) = (self.ended["kind"].as_str(), note.get("kind")) {
+            ensure!(
+                *actual == kind.trim_start_matches("note."),
+                "wrong note kind"
+            );
+        }
+        if let (Some(msg), Some(from)) = (&self.msg, note.get("from")) {
+            let matches = match msg.env.from_seat() {
+                Some(seat) => *from == json!(seat) || *from == seat.written(),
+                None => *from == msg.env.sender,
+            };
+            ensure!(matches, "wrong note sender");
+        }
+        Ok(())
+    }
+
+    pub async fn publish(
+        &mut self,
+        bus: &Bus,
+        turn: &mut Value,
+        cfg: Option<&SeatConfig>,
+    ) -> Result<Value> {
+        let id = turn["id"].as_str().context("missing turn id")?;
+        if !self.notice_published {
+            let key = notice_id(id);
+            let receipt = bus
+                .hub
+                .publish(Draft::new("evt.bridge.note", self.ended.clone()).id(&key))
+                .await?;
+            if receipt.duplicate {
+                let winner = retained(bus, "evt.bridge.note", 1, &key)
+                    .await?
+                    .context("missing duplicate notice")?;
+                self.accept_notice(&winner)?;
+                if let Some(start) = &self.start {
+                    self.check_start(turn, start)?;
+                }
+            }
+        }
+        if let Some(start) = &self.start {
+            return Ok(start.clone());
+        }
+        merge(turn, &self.ended, "task")?;
+        let id = turn["id"].as_str().context("missing turn id")?;
+        let start = if let Some(cfg) = cfg {
+            start_event(cfg, turn, self.msg.as_ref())
+        } else {
+            // Retirement runs no model and has no binding to stamp.
+            let mut body = start_body(&self.ended["seat"], turn, self.msg.as_ref());
+            let host = bus
+                .hub
+                .identity()
+                .strip_prefix("bridge.")
+                .context("wrong bridge")?;
+            body["host"] = json!(host);
+            body["family"] = Value::Null;
+            body
+        };
+        bus.check("evt.bridge.turn.v2", &start)?;
+        let receipt = bus
+            .hub
+            .publish(Draft::new("evt.bridge.turn", start.clone()).v(2).id(id))
+            .await?;
+        if !receipt.duplicate {
+            return Ok(start);
+        }
+        // A delayed publish from the old holder won. Use its binding for the end.
+        let winner = retained(bus, "evt.bridge.turn", 2, id)
+            .await?
+            .context("missing duplicate start")?;
+        if self.msg.is_none() {
+            merge(&mut self.ended, &winner, "task")?;
+        }
+        self.check_start(turn, &winner)?;
+        Ok(winner)
+    }
+}

@@ -32,7 +32,7 @@ async fn review_threads_are_complete_conversations() {
             )
             .page(
                 &format!("{LIST}&page=2"),
-                &json!([{"id":10,"comments_count":4}]).to_string(),
+                &json!([{"id":10,"comments_count":4,"commit_id":A}]).to_string(),
                 3,
                 None,
             )
@@ -147,9 +147,11 @@ fn only_proven_configured_bots_get_priority_and_head_filtering() {
         ),
     ] {
         let mut counts = Counts::default();
+        counts.reviews.insert(10, json!({"id":10}));
         counts
             .add(
                 &json!({"body":body,"user":user,"commit_id":A.to_ascii_uppercase()}),
+                10,
                 configured,
             )
             .unwrap();
@@ -159,6 +161,21 @@ fn only_proven_configured_bots_get_priority_and_head_filtering() {
         json!({"user":advisory}),
         json!({"user":advisory,"body":"![P1 Badge](url)"}),
     ] {
-        assert!(Counts::default().add(&bad, "advisory").is_err());
+        let mut counts = Counts::default();
+        counts.reviews.insert(10, json!({"id":10}));
+        assert!(counts.add(&bad, 10, "advisory").is_err());
+    }
+}
+
+#[test]
+fn invalid_review_commit_cannot_fall_back_to_line_blame() {
+    let opener = json!({"user":{"login":"advisory","type":"Bot"},"body":"![P1 Badge](url)",
+        "original_commit_id":"","commit_id":A});
+    for invalid in [json!("short"), json!(""), json!(42), Value::Null] {
+        let mut counts = Counts::default();
+        counts
+            .reviews
+            .insert(10, json!({"id":10,"commit_id":invalid}));
+        assert!(counts.add(&opener, 10, "advisory").is_err());
     }
 }

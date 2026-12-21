@@ -51,6 +51,14 @@ impl Bridge {
                 self.state.retiring_docs.push(key);
                 continue;
             };
+            let prepared = match completion::prepare(&self.bus, &old.value).await {
+                Ok(plan) => plan,
+                Err(error) => {
+                    tracing::warn!("retirement of {key} still pending: {error}");
+                    self.state.retiring_docs.push(key);
+                    continue;
+                }
+            };
             let mut doc = Record {
                 name: key.clone(),
                 revision: Some(old.revision),
@@ -90,7 +98,10 @@ impl Bridge {
                         .join(format!("{name}.json")),
                     self.bus.hub.clock().now(),
                 );
-                completion::recover(&self.bus, &mut doc, None, &mut activity).await?;
+                if !completion::recover(&self.bus, &mut doc, None, &mut activity, prepared).await? {
+                    self.state.retiring_docs.push(key);
+                    continue;
+                }
             }
             self.retire(Arc::new(tokio::sync::Mutex::new(doc)), lock)
                 .await?;
@@ -337,6 +348,13 @@ impl SeatRt {
         )? {
             return Ok(None);
         }
+        let prepared = match completion::prepare(bus, &value).await {
+            Ok(plan) => plan,
+            Err(error) => {
+                tracing::warn!("takeover of {name} still pending: {error}");
+                return Ok(None);
+            }
+        };
         let mut claimant = opts.host.clone();
         if let Some(old) = &old
             && value["events"]
@@ -368,7 +386,9 @@ impl SeatRt {
                 .join(format!("{}.json", cfg.name)),
             now,
         );
-        completion::recover(bus, &mut record, Some(&cfg), &mut activity).await?;
+        if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
+            return Ok(None);
+        }
         let inbox = bus
             .hub
             .consume(

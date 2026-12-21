@@ -999,12 +999,12 @@ async fn stopped_gate_replay(expired: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_local_save_with_written_completion_recovers_after_restart() {
-    restart_after_failed_save(false).await;
+    Box::pin(restart_after_failed_save(false)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_local_save_with_only_the_publication_fence_recovers_after_restart() {
-    restart_after_failed_save(true).await;
+    Box::pin(restart_after_failed_save(true)).await;
 }
 
 async fn restart_after_failed_save(pending: bool) {

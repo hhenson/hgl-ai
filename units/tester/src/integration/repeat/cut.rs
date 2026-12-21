@@ -7,10 +7,11 @@ use hgl_ai_kit::{
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 pub(super) struct Cut {
     hub: Arc<dyn Hub>,
+    create_reply: Mutex<Option<(String, oneshot::Receiver<()>)>>,
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
 }
@@ -19,6 +20,7 @@ impl Cut {
     pub fn new(hub: Arc<dyn Hub>) -> Arc<Self> {
         Arc::new(Self {
             hub,
+            create_reply: Mutex::default(),
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
         })
@@ -26,6 +28,12 @@ impl Cut {
 
     pub fn fail_next_read(&self, name: &str) {
         self.fail_read_after(name, 0);
+    }
+
+    pub fn hold_create_reply(&self, name: &str) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.create_reply.lock().unwrap() = Some((name.into(), rx));
+        tx
     }
 
     pub fn fail_read_after(&self, name: &str, skip: usize) {
@@ -118,7 +126,16 @@ impl Hub for Cut {
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.hub.doc_create(name, value).await
+        let revision = self.hub.doc_create(name, value).await?;
+        let held = self
+            .create_reply
+            .lock()
+            .unwrap()
+            .take_if(|(k, _)| k == name);
+        if let Some((_, reply)) = held {
+            reply.await.map_err(|_| lost())?;
+        }
+        Ok(revision)
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await

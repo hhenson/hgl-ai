@@ -1573,7 +1573,7 @@
     },
     "stall_limits": {
       "type": "object",
-      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no row of doc.rules.",
+      "description": "The watcher's and the coordinator's limits, each a named row (the designer's read on hgl-ai#2385). A row that v2's configuration has keeps its name and its value type; a constant in v2's code is a row in the same duration form, its description naming the constant. A duration is v2's parse_duration form (crates/config/src/lib.rs): a number of s, m, h or d, bare seconds. evt.watcher.stall's limit.name is a row's name. The two idle limits of v2's fleet section stay there: fleet.idle_intake_minutes and fleet.priority_idle_minutes. v2's OVERDUE_AFTER (crates/gh/src/land/queue.rs:461) has no row: only the overdue flag of land pending reads it, which cmd.lander.pending keeps, and the lander reads no stall_limits row.",
       "properties": {
         "stale_after": {
           "type": "string",
@@ -2217,6 +2217,284 @@
       "type": "string",
       "pattern": "^\\s*[0-9]+(s|m|h|d)?\\s*$",
       "description": "Added (rules and state cards): how long a task's timeline (doc.state.timeline) is kept after the task is over, in v2's parse_duration form; then state removes it. Absent: it is removed when the task is over."
+    },
+    "review": {
+      "type": "object",
+      "description": "Added (#2607). The lander judges receipts by v2's Policy (crates/proto/src/review_policy.rs) as JSON. The rules unit keeps revision and authorship with the reason for each write, so the PolicyDoc wrapper is omitted. On set and revert, rules decodes strictly and runs Policy::validate (#2900) to check list sizes, byte limits, group names, unique ids and references to groups and earlier stages in the same path.",
+      "properties": {
+        "reviewers": {
+          "type": "object",
+          "description": "Named reviewer groups, keyed by id. Defaults to an empty map.",
+          "additionalProperties": {
+            "type": "object",
+            "description": "Reviewer selectors use whole-string globs (* and ?). Every present key must match a known receipt value. An omitted key accepts any value.",
+            "properties": {
+              "seat": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128
+                }
+              },
+              "family": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128
+                }
+              },
+              "model": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128
+                }
+              },
+              "effort": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128
+                }
+              },
+              "runtime": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                  "maxLength": 128
+                }
+              }
+            }
+          }
+        },
+        "rule": {
+          "type": "array",
+          "description": "One to 64 rules. The first matching rule applies.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              },
+              "when": {
+                "type": "object",
+                "description": "All present conditions must hold. Globs match as in reviewers. Class and risk come from the task and may explicitly list `unknown`. An omitted when matches any change.",
+                "properties": {
+                  "repo": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 128
+                    }
+                  },
+                  "authors_within": {
+                    "type": "array",
+                    "description": "Every author family matches.",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 128
+                    }
+                  },
+                  "authors_include": {
+                    "type": "array",
+                    "description": "At least one author family matches.",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 128
+                    }
+                  },
+                  "class": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 128
+                    }
+                  },
+                  "risk": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                      "maxLength": 128
+                    }
+                  }
+                }
+              },
+              "path": {
+                "type": "array",
+                "description": "One to eight alternative paths in preference order.",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                    },
+                    "stage": {
+                      "type": "array",
+                      "description": "One to eight stages in order. Each needs a distinct original receipt.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                          },
+                          "reviewer": {
+                            "oneOf": [
+                              {
+                                "type": "string",
+                                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                              },
+                              {
+                                "type": "object",
+                                "description": "Reviewer selectors use whole-string globs (* and ?). Every present key must match a known receipt value. An omitted key accepts any value.",
+                                "properties": {
+                                  "seat": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                                      "maxLength": 128
+                                    }
+                                  },
+                                  "family": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                                      "maxLength": 128
+                                    }
+                                  },
+                                  "model": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                                      "maxLength": 128
+                                    }
+                                  },
+                                  "effort": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                                      "maxLength": 128
+                                    }
+                                  },
+                                  "runtime": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string",
+                                      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+                                      "maxLength": 128
+                                    }
+                                  }
+                                }
+                              }
+                            ],
+                            "description": "A group name from reviewers or an inline selector. Omit to allow any reviewer."
+                          },
+                          "proof": {
+                            "type": "array",
+                            "description": "At least one allowed proof from review_facts::Proof.",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "sender",
+                                "key",
+                                "bridge",
+                                "stamp"
+                              ]
+                            }
+                          },
+                          "main": {
+                            "type": "string",
+                            "enum": [
+                              "any",
+                              "disjoint",
+                              "current"
+                            ],
+                            "description": "MainNeed for the reviewed main. `disjoint` accepts current main or an earlier main proved disjoint."
+                          },
+                          "carry": {
+                            "type": "array",
+                            "description": "Carry kinds allowed in addition to exact. Defaults to [].",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "exact",
+                                "merge",
+                                "same-patch",
+                                "generated",
+                                "delta"
+                              ]
+                            }
+                          },
+                          "after": {
+                            "type": "array",
+                            "description": "The receipt must be later than the receipts of these earlier stages in this path. Defaults to [].",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                            }
+                          },
+                          "family_not_in": {
+                            "type": "array",
+                            "description": "Exclude families of the named sets or earlier stages. Defaults to [].",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^(authors|signers|contributors|stage:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+                            }
+                          },
+                          "seat_not_in": {
+                            "type": "array",
+                            "description": "Exclude contributor seats or seats of earlier stages. Defaults to [].",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^(contributors|stage:[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+                            }
+                          },
+                          "after_findings": {
+                            "type": "boolean",
+                            "description": "Require a receipt later than every finding at the head. Defaults to false."
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "proof",
+                          "main"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "stage"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "path"
+            ]
+          }
+        }
+      },
+      "required": [
+        "rule"
+      ]
     }
   }
 }

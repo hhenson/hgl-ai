@@ -110,7 +110,8 @@ EXPECTED
 # A CI change selects both non-hub units. Neither may see the other's marker.
 echo '# fixture' >>ci/v3-hub-units.txt
 commit
-HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) gate
+# macOS sh can retain an assignment on a function call. Keep this base local.
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) gate)
 grep -x first "$LOG"
 grep -x other "$LOG"
 git restore --source="$HGL_AI_STRUCTURE_BASE" ci/v3-hub-units.txt
@@ -129,7 +130,7 @@ TOML
 commit
 echo '# fixture' >>ci/v3-hub-units.txt
 commit
-HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) reject 'units/other/recipe.toml: recipe changed'
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) reject 'units/other/recipe.toml: recipe changed')
 grep -F 'exit 0' units/other/recipe.toml
 git restore --source="$good" ci/v3-hub-units.txt units/other/recipe.toml "$recipe"
 
@@ -171,6 +172,46 @@ run = 'echo dependent >>"$LOG"'
 TOML
 reject 'unavailable step bad' first
 test ! -s "$LOG"
+
+# A valid JSON edit can break a real build script on either step (#2826).
+git restore --source="$good" "$recipe"
+mkdir -p contracts/common
+schema=contracts/common/envelope.v1.schema.json
+echo '{}' >"$schema"
+for unit in other rules; do
+  dir=units/$unit
+  mkdir "$dir/src"
+  touch "$dir/src/lib.rs"
+  cat >"$dir/Cargo.toml" <<EOF_UNIT
+[package]
+name = "fixture-$unit"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+EOF_UNIT
+  cat >"$dir/build.rs" <<'RUST'
+fn main() {
+    let schema = include_str!("../../contracts/common/envelope.v1.schema.json");
+    assert!(!schema.contains("$ref"), "unsupported envelope reference");
+}
+RUST
+  cat >>"$dir/recipe.toml" <<'TOML'
+[[step]]
+name = "compile"
+run = '"$REAL_CARGO" check --offline --target-dir "$HGL_AI_BUILD_DIR"'
+TOML
+done
+gate other
+gate --hub rules
+commit
+HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD)
+echo '{"$ref":"#"}' >"$schema"
+commit
+reject 'unsupported envelope reference'
+grep -F 'FAIL units/other: recipe.toml' "$work/out"
+reject 'unsupported envelope reference' --hub
+grep -F 'FAIL units/rules: recipe.toml' "$work/out"
+
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"
 test "$(wc -l <"$work/manifests")" -eq 1

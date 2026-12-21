@@ -90,6 +90,7 @@ pub async fn run(f: &dyn Fixture) {
     refuses_what_the_names_do_not_grant(f).await;
     refuses_what_no_reader_reads(f).await;
     keeps_a_deadline_in_whole_seconds(f).await;
+    Box::pin(crate::lease::suite::run(f)).await;
 }
 
 async fn next(d: &mut Deliveries) -> Delivery {

@@ -32,7 +32,7 @@ and files.
      changed path must match the recipe row in `units/checks/one-area.tsv`.
      Contract compatibility rules still apply.
 2. **A unit builds against the kit and the contracts of its own tree,** by path. A
-   change to the kit is gated on the kit and on every unit. After its first task the
+   change to the kit or contracts also gates every unit. After its first task the
    kit's interface only grows, as a contract does.
 3. **A lock file of the kit or of a unit takes its third-party packages only at the
    versions that the root `Cargo.lock` names,** from the same source. A package that v2

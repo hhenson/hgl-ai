@@ -73,5 +73,6 @@ pub fn summary(job: &BuildJob, host: &str, status: BuildStatus, wall_ms: u64) ->
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        admission: None,
     }
 }

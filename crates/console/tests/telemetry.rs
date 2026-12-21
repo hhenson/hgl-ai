@@ -542,6 +542,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        admission: None,
     };
     admin
         .build_put(&run_key(&s_new.id), &serde_json::to_vec(&s_new).unwrap())

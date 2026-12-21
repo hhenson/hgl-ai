@@ -391,7 +391,12 @@ fn each_contract_needs_an_ok_and_a_bad_example() {
     );
     gate.change(&[(&format!("{id}.examples/bad/one.json"), "[]")]);
     assert_output(gate.run(&[]), 0, &["gates: contracts", "v3-gate: pass"]);
-    assert_eq!(gate.log(), "");
+    assert_eq!(
+        gate.log(),
+        [gated("units/cap"), gated("units/tree")].concat()
+    );
+    assert_output(gate.run(&["--hub"]), 0, &["gates: units/rules"]);
+    assert_eq!(gate.log(), gated("units/rules"));
     // Each file is JSON; a fault names the file and where it is.
     let bad = format!("{id}.examples/bad/one.json");
     for text in ["{\"a\": 1,}", "{\"a\": tru}", "[1 2]", "{} x", ""] {

@@ -23,6 +23,11 @@
             "minimum": 1,
             "description": "An issue or pull request number."
           },
+          "issue": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Added (#2607). The task from req.lander.land env.about.issue. Keep it across restart for about.issue on gate requests and evt.lander.landed. Omit when the pull request is its own task."
+          },
           "head": {
             "type": "string",
             "pattern": "^[0-9a-f]{40}$",

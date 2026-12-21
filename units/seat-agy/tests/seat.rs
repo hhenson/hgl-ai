@@ -816,6 +816,48 @@ fn where_and_run_select_the_same_layout_as_the_installed_cli() {
     }
 }
 
+/// #2794: files a turn wrote over the binding's links never brick it. An
+/// unconfined run relinks them, a Seatbelt run asks for where, and where
+/// does. A directory there is still refused.
+#[test]
+fn where_and_run_recover_a_login_the_cli_rewrote_in_the_binding() {
+    let h = Host::new();
+    let native = h.signed_in("agy-a");
+    let dir = h.where_("agy-a", 1).join(NATIVE);
+    let refresh = h.root.join("refresh-login");
+    fs::write(&refresh, "").unwrap();
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    fs::remove_file(&refresh).unwrap();
+    for name in [UNIFIED, SIDECAR] {
+        assert!(dir.join(name).symlink_metadata().unwrap().is_file());
+    }
+    let out = h.run("agy-a", 1, NEON, None, "go");
+    if h.root.join("seatbelt").exists() {
+        assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+        let why = out.result()["ended"]["why"].as_str().unwrap();
+        assert!(why.contains("refresh with where"), "{why}");
+        h.where_("agy-a", 1);
+        assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    } else {
+        assert_eq!(out.code, 0, "{}", out.stdout);
+    }
+    assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
+    assert!(!dir.join(SIDECAR).exists());
+    h.where_("agy-a", 1);
+    assert_eq!(dir.join(UNIFIED).read_link().unwrap(), native.join(UNIFIED));
+
+    fs::remove_file(dir.join(UNIFIED)).unwrap();
+    fs::create_dir(dir.join(UNIFIED)).unwrap();
+    let out = h.request("where", json!({"account": "agy-a", "binding": binding(1)}));
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    assert!(
+        out.stdout.contains("unexpected login in binding"),
+        "{}",
+        out.stdout
+    );
+    assert!(dir.join(UNIFIED).is_dir());
+}
+
 #[test]
 fn the_migration_alias_uses_only_the_checked_unified_file() {
     let h = Host::new();

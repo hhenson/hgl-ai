@@ -6,11 +6,27 @@ use std::sync::Arc;
 mod cut;
 mod overrides;
 mod replay;
+mod unskip;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
+    let recipe = b"repo='demo'
+unit='builder'
+[[step]]
+name='unit'
+run='tests/check'
+parser='cargo'
+[[step]]
+name='night'
+on=['nightly']
+run='tests/check'
+parser='cargo'
+";
     let files = BTreeMap::from([
-        ("artifacts/pack/tests.toml".into(), b"repo='demo'\nunit='builder'\n[[step]]\nname='unit'\nrun='tests/check'\nparser='cargo'\n".to_vec()),
-        ("artifacts/pack/tests/check".into(), b"#!/bin/sh\necho 'test unit ... ok'\n".to_vec()),
+        ("artifacts/pack/tests.toml".into(), recipe.to_vec()),
+        (
+            "artifacts/pack/tests/check".into(),
+            b"#!/bin/sh\necho 'test unit ... ok'\n".to_vec(),
+        ),
     ]);
     let mut built = fixture(p, "evt.builder.built.v1", "gate-task.json");
     let b = &mut built["body"];
