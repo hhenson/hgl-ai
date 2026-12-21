@@ -518,7 +518,7 @@ impl Record {
                     let pr = self.about.pr.ok_or(BAD)?;
                     let progress = order::progress(prior)?;
                     // Leave the resolving hook eligible for publication.
-                    if !progress.needs_sync {
+                    if progress.moves.is_empty() && !progress.needs_sync {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
                     let (position, length) = sync::activity_position(repo, pr, pull).await?;
@@ -781,6 +781,7 @@ pub(super) async fn publish(
     let key = key(&first.repo, number);
     let revision = resume(hub, &key).await?;
     if payload["pull_request"]["state"] == "open"
+        && let Some(head) = crate::sha_at(&payload["pull_request"], "/head/sha")
         && events.iter().any(|event| {
             event.binding.is_none()
                 && matches!(
@@ -789,7 +790,7 @@ pub(super) async fn publish(
                 )
         })
     {
-        order::observe_cursor(hub, repo, number).await?;
+        order::observe_cursor(hub, &first.repo, number, head).await?;
     }
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();

@@ -36,13 +36,14 @@ pub(super) async fn prove_current(
     pr: u64,
     opener: i64,
     pull: &Value,
-    targets: &[Option<String>],
-) -> Result<u64, StatusCode> {
+    targets: &[(u64, Option<String>)],
+    progress: &super::Progress,
+) -> Result<Option<u64>, StatusCode> {
     let History { initial, updates } = history(repo, api, pr, opener, pull).await?;
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
     let targets = match targets {
-        [opening, rest @ ..]
+        [(_, opening), rest @ ..]
             if rest.len() == updates.len()
                 && opening.as_ref().is_none_or(|head| head == &initial) =>
         {
@@ -52,16 +53,33 @@ pub(super) async fn prove_current(
         _ => return Err(UPSTREAM),
     };
     let mut tip = initial;
-    for (action, target) in updates.iter().zip(targets) {
+    let mut visits = 0;
+    let mut pending = progress.moves.as_slice();
+    for (action, (id, target)) in updates.iter().zip(targets) {
         tip = transition(action, &tip)?;
         if target.as_ref().is_some_and(|head| head != &tip) {
             return Err(UPSTREAM);
+        }
+        // The ref transition supplies the target even if the timeline
+        // range was empty. It still counts as a visit in the gap.
+        if *id > progress.through {
+            if pull["head"]["sha"] == tip {
+                visits += 1;
+            }
+            if let Some((next, rest)) = pending.split_first()
+                && next == &tip
+            {
+                pending = rest;
+            }
         }
     }
     if pull["head"]["sha"] != tip {
         return Err(UPSTREAM);
     }
-    Ok(updates.len() as u64)
+    if !pending.is_empty() || !progress.identifies_visit(&tip, visits) {
+        return Ok(None);
+    }
+    Ok(Some(updates.len() as u64))
 }
 
 // The PR was read before the feed. Only an update to the observed head

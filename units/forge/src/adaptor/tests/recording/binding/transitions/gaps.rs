@@ -1,5 +1,40 @@
 use super::*;
 
+// The same payload and REST responses also describe an unseen later
+// cycle. Recovery requires a head with a single, distinct transition.
+pub(super) async fn recover_on_distinct_head(
+    bus: &MemoryHub,
+    state: &Arc<StdMutex<Forge>>,
+    ingress: &Ingress,
+    ambiguous: &Message,
+    last: u64,
+) {
+    assert!(matches!(apply(ingress, ambiguous).await, Handled::Stuck(_)));
+    assert!(
+        !snapshots(bus)
+            .iter()
+            .any(|event| event.body["push"] == last)
+    );
+    let fresh = fresh_head(ingress, state, last + 1);
+    delivery(ingress, sync_hook(state)).await.unwrap();
+    assert_eq!(snapshots(bus).last().unwrap().body["push"], last + 1);
+    let restarted = start(bus, state);
+    delivery(&restarted, sync_hook(state)).await.unwrap();
+    assert_eq!(apply(&restarted, &fresh).await, Handled::Done);
+    let events = snapshots(bus);
+    assert_eq!(
+        events.iter().filter(|e| e.body["push"] == last + 1).count(),
+        1
+    );
+    let bound = events.last().unwrap();
+    assert_eq!(bound.body["kind"], "pull-request-opened");
+    assert_eq!(bound.body["whole"], true);
+    assert_eq!(
+        bound.env.about.as_ref().unwrap().head.as_deref(),
+        Some(FRESH)
+    );
+}
+
 fn histories(state: &StdMutex<Forge>, last: u64) {
     let mut f = state.lock().unwrap();
     f.ref_updates = [NEXT, HEAD]
@@ -52,13 +87,21 @@ async fn delayed_same_sha_hook_cannot_resolve_a_later_live_visit() {
             apply(&restarted, &current).await,
             Handled::Stuck(_)
         ));
+        delivery(&restarted, sync_hook(&state)).await.unwrap();
+        assert!(matches!(
+            apply(&restarted, &current).await,
+            Handled::Stuck(_)
+        ));
+        assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 88));
         // A lagging activity feed must not spend the resolving delivery.
+        let fresh = fresh_head(&restarted, &state, 89);
         state.lock().unwrap().ref_updates.truncate(5);
         assert_eq!(
             delivery(&restarted, sync_hook(&state)).await,
             Err(StatusCode::BAD_GATEWAY)
         );
         histories(&state, 88);
+        fresh_head(&restarted, &state, 89);
         if reconcile {
             let key = format!(
                 "doc.forge.last.{}",
@@ -72,16 +115,16 @@ async fn delayed_same_sha_hook_cannot_resolve_a_later_live_visit() {
         } else {
             delivery(&restarted, sync_hook(&state)).await.unwrap();
         }
-        assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
-        assert_eq!(apply(&start(&bus, &state), &current).await, Handled::Done);
+        assert_eq!(snapshots(&bus).last().unwrap().body["push"], 89);
+        assert_eq!(apply(&start(&bus, &state), &fresh).await, Handled::Done);
         let events = snapshots(&bus);
-        assert_eq!(events.iter().filter(|e| e.body["push"] == 88).count(), 1);
+        assert_eq!(events.iter().filter(|e| e.body["push"] == 89).count(), 1);
         let bound = events.last().unwrap();
         assert_eq!(bound.body["kind"], "pull-request-opened");
         assert_eq!(bound.body["whole"], true);
         assert_eq!(
             bound.env.about.as_ref().unwrap().head.as_deref(),
-            Some(NEXT)
+            Some(FRESH)
         );
     }
 }
@@ -152,8 +195,7 @@ async fn delayed_return(reconcile: bool) {
     assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 86));
     histories(&state, 88);
     delivery(&restarted, sync_hook(&state)).await.unwrap();
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
-    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 88).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -247,8 +289,7 @@ async fn a_hook_seen_before_the_live_return_cannot_confirm_it() {
     assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 86));
     histories(&state, 88);
     delivery(&restarted, sync_hook(&state)).await.unwrap();
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
-    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 88).await;
 }
 
 // Separate authors let the older A hook resolve even after B's row
@@ -287,8 +328,7 @@ async fn first_pending_move_preserves_the_bound_head_for_return_detection() {
     assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 85));
     authored_histories(&state, 87);
     delivery(&restarted, a_hook(&state)).await.unwrap();
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 87);
-    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 87).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -307,7 +347,7 @@ async fn extra_matching_rows_in_one_history_do_not_prove_the_return() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_scan_can_record_a_lagging_prefix_without_spending_the_return() {
+async fn a_scan_cannot_turn_a_lagging_prefix_into_a_visit_identity() {
     let (bus, state, ingress, _) = gap_after_83().await;
     let current = at(&ingress, &state, NEXT);
     histories(&state, 86);
@@ -316,8 +356,7 @@ async fn a_scan_can_record_a_lagging_prefix_without_spending_the_return() {
     let restarted = start(&bus, &state);
     histories(&state, 88);
     delivery(&restarted, sync_hook(&state)).await.unwrap();
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
-    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 88).await;
 }
 
 async fn delayed_pair(scan: bool, lagging: u64) {
@@ -341,8 +380,7 @@ async fn delayed_pair(scan: bool, lagging: u64) {
     );
     authored_histories(&state, lagging + 2);
     delivery(&restarted, sync_hook(&state)).await.unwrap();
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], lagging + 2);
-    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, lagging + 2).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -388,8 +426,109 @@ async fn failed_activity(scan: bool) {
     delivery(&ingress, genuine()).await.unwrap();
     let restarted = start(&bus, &state);
     delivery(&restarted, genuine()).await.unwrap();
-    assert_eq!(apply(&restarted, &current).await, Handled::Done);
-    let events = snapshots(&bus);
-    assert_eq!(events.iter().filter(|e| e.body["push"] == 88).count(), 1);
-    assert_eq!(events.last().unwrap().body["whole"], true);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 88).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn advancing_prefixes_do_not_identify_the_live_visit() {
+    let (bus, state, ingress, _) = gap_after_83().await;
+    at(&ingress, &state, NEXT);
+    let delayed = sync_hook(&state);
+    // Two unobserved pushes leave the live SHA at B90. Both feeds
+    // advance after restart but the signed B88 is still an old visit.
+    at(&ingress, &state, HEAD);
+    let current = at(&ingress, &state, NEXT);
+    histories(&state, 86);
+    assert!(matches!(apply(&ingress, &current).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    histories(&state, 88);
+    delivery(&restarted, delayed).await.unwrap();
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 88));
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_cannot_bind_a_return_before_the_second_scan() {
+    let (bus, state, ingress) = opened().await;
+    for (id, head) in [(82, NEXT), (83, HEAD)] {
+        histories(&state, id);
+        assert_eq!(
+            apply(&ingress, &at(&ingress, &state, head)).await,
+            Handled::Done
+        );
+    }
+    // B86 has no row yet. Before a second scan, live A87 can already
+    // match the older A85 at the end of both histories.
+    at(&ingress, &state, NEXT);
+    ingress.reconcile().await.unwrap();
+    let current = at(&ingress, &state, HEAD);
+    histories(&state, 85);
+    let before = bus.stored().len();
+    assert!(matches!(apply(&ingress, &current).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    // A scan must not erase the pending move on a matching prefix.
+    ingress.reconcile().await.unwrap();
+    let restarted = start(&bus, &state);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    histories(&state, 87);
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 87).await;
+    // The verified distinct transition ends this gap. A subsequent
+    // ordinary push can reuse the SHA and bind a new comparison.
+    let again = at(&restarted, &state, HEAD);
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline.as_array_mut().unwrap().push(push(89, HEAD));
+        f.ref_updates.push(HEAD);
+    }
+    assert_eq!(apply(&restarted, &again).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 89);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_ready_remembers_the_reversal_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    at(&ingress, &state, NEXT);
+    ingress.reconcile().await.unwrap();
+    let back = at(&ingress, &state, HEAD);
+    assert!(matches!(apply(&ingress, &back).await, Handled::Stuck(_)));
+
+    // The PR cursor still says B. A deferred Ready was the only live
+    // observation of A before this B, so B82 cannot prove the new B.
+    let restarted = start(&bus, &state);
+    let again = at(&restarted, &state, NEXT);
+    histories(&state, 82);
+    assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+    histories(&state, 84);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    recover_on_distinct_head(&bus, &state, &restarted, &again, 84).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_head_repeated_only_in_the_ref_history_cannot_end_the_gap() {
+    const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    let (bus, state, ingress, _) = gap_after_83().await;
+    histories(&state, 87);
+    let current = at(&ingress, &state, THIRD);
+    {
+        let mut f = state.lock().unwrap();
+        // The first C has no target in the timeline. Its branch activity
+        // still makes the later C ambiguous.
+        let mut empty = push(88, THIRD);
+        empty["body"] = json!(json!({"is_force_push":false,"commit_ids":[]}).to_string());
+        empty["user"]["id"] = json!(9);
+        f.timeline
+            .as_array_mut()
+            .unwrap()
+            .extend([empty, push(89, HEAD), push(90, THIRD)]);
+        f.ref_updates.extend([THIRD, HEAD, THIRD]);
+    }
+    delivery(&ingress, sync_hook(&state)).await.unwrap();
+    recover_on_distinct_head(&bus, &state, &ingress, &current, 90).await;
 }

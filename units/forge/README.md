@@ -117,14 +117,17 @@ belongs to a subsequent head. If consecutive live changes outrun both
 histories, Ready waits for a signed synchronization. Its timeline ID
 must be the latest across all authors, and both histories must cover
 the observed visits in order before Ready supplies the comparison.
-The adaptor remembers the head before the first missing move, without
-counting that head again. During a gap, scans, Ready and signed hooks
-save the last two distinct timeline tips across restarts. A return to
-a head in the gap requires an earlier read covering the pending moves
-and a previous visit to that head, then an intervening change and a
-newer signed push. Delayed hooks against one unchanged history cannot
-confirm each other. If only one matching history is ever visible, Ready
-stays deferred. An ambiguous push remains eligible for redelivery.
+
+From the first missing move, the adaptor remembers the preceding head
+and each live head it observes, including on a deferred Ready. These
+observations survive restart. Forgejo exposes the live SHA without a
+push ID. A delayed signed hook and two advancing histories can agree
+on an earlier visit to that SHA. During a gap, a return to the preceding
+head or any repeated head stays deferred even if the feeds catch up.
+To resume, push a distinct commit and send Ready for it. The histories
+must account for the pending moves in order and show exactly one update
+to that head since the saved timeline position. Once that move is
+verified, later pushes can revisit earlier SHAs normally.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 

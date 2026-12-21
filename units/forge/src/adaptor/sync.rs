@@ -131,56 +131,22 @@ pub(super) struct Progress {
     /// opening with no pull_push. It is not itself a missing move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_start: Option<String>,
-    /// Two distinct timeline tips read during a gap, oldest first.
-    /// Neither position advances the publication cursor.
-    #[serde(default)]
-    pub tips: [u64; 2],
 }
 
 impl Progress {
-    // Record the whole timeline's tip independently of delivery order,
-    // including on a deferred Ready or a failed activity read. Replaying
-    // hooks against one unchanged history yields only one observation.
-    pub(super) async fn observe_tip(
-        &mut self,
-        repo: &ForgejoForge,
-        pr: u64,
-    ) -> Result<bool, StatusCode> {
-        if !self.needs_sync {
-            return Ok(false);
-        }
-        let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
-        let rows = timeline(repo, &api, pr).await?;
-        let mut tip = 0;
-        for row in rows.as_array().ok_or(UPSTREAM)? {
-            if row["type"] == "pull_push" {
-                let next = id(&row["id"]).map_err(|_| UPSTREAM)?;
-                if next <= tip {
-                    return Err(UPSTREAM);
-                }
-                tip = next;
-            }
-        }
-        if tip <= self.tips[1].max(self.through) {
-            return Ok(false);
-        }
-        self.tips = [self.tips[1], tip];
-        Ok(true)
-    }
-
-    // On a return within a gap, the live SHA can also be the target of
-    // a delayed hook for the earlier visit. Identify the intervening head
-    // whether or not a live scan already recorded the return.
-    fn intervening_head(&self, head: &str, moved: bool) -> Option<&str> {
-        let earlier = match self.moves.split_last() {
-            Some((last, earlier)) if !moved && last == head => earlier,
-            _ => &self.moves,
+    // Forgejo exposes a live SHA but no ref generation. If that SHA
+    // already occurs in the unresolved moves, a hook and both histories
+    // can agree on the wrong visit, however many times we read them.
+    // The last entry is the current observation, including when a
+    // Ready or hook has observed it ahead of snapshot publication.
+    fn identifies_visit(&self, head: &str, visits: usize) -> bool {
+        let Some((last, earlier)) = self.moves.split_last() else {
+            return true;
         };
-        if self.gap_start.as_deref() == Some(head) || earlier.iter().any(|h| h == head) {
-            earlier.last().map(String::as_str)
-        } else {
-            None
-        }
+        visits == 1
+            && last == head
+            && self.gap_start.as_deref() != Some(head)
+            && !earlier.iter().any(|h| h == head)
     }
 }
 
@@ -196,8 +162,8 @@ struct PushRows {
     updates: u64,
 }
 
-// A snapshot can retire older deliveries without asserting which visit
-// it saw. A partial timeline ending at the live SHA gives a lower bound.
+// An ordinary scan may retire earlier deliveries only before a gap.
+// After a missing move, leave the full sequence for current_position.
 pub(super) async fn visible_push(
     repo: &ForgejoForge,
     pr: u64,
@@ -250,16 +216,6 @@ async fn pushes(
     let mut latest = None;
     let mut latest_exact = None;
     let mut latest_omitted = None;
-    let mut pending = progress.moves.as_slice();
-    let mut matched_through = progress.through;
-    let intervening = match source {
-        Source::Current {
-            moved,
-            signed: Some(_),
-        } => progress.intervening_head(head, moved),
-        _ => None,
-    };
-    let mut last_intervening = None;
     for row in timeline.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {
             continue;
@@ -289,19 +245,7 @@ async fn pushes(
             return Err(UPSTREAM);
         }
         if matches!(source, Source::Current { .. }) {
-            if row_id > progress.through
-                && intervening.is_some_and(|h| push.commit_ids.last().is_some_and(|tip| tip == h))
-            {
-                last_intervening = Some(row_id);
-            }
-            targets.push(push.commit_ids.last().cloned());
-        }
-        if row_id > progress.through
-            && let Some((next, rest)) = pending.split_first()
-            && push.commit_ids.last() == Some(next)
-        {
-            pending = rest;
-            matched_through = row_id;
+            targets.push((row_id, push.commit_ids.last().cloned()));
         }
         latest = Some((
             row_id,
@@ -334,49 +278,28 @@ async fn pushes(
         {
             return Err(UPSTREAM);
         }
-        let updates = creation::prove_current(repo, &api, pr, opener, pull, &targets).await?;
-        if !pending.is_empty()
-            || updates < progress.updates
-            || (moved && updates == progress.updates)
-        {
+        let updates =
+            creation::prove_current(repo, &api, pr, opener, pull, &targets, progress).await?;
+        let Some(updates) = updates
+            .filter(|count| *count > progress.updates || (!moved && *count == progress.updates))
+        else {
             if signed.is_some() {
-                // A consistent older prefix cannot resolve the gap.
+                // Incomplete or ambiguous evidence cannot resolve the gap.
                 return Ok(PushRows::default());
             }
             return Err(UPSTREAM);
-        }
+        };
         match latest {
             None if updates == 0 && progress.through == 0 => {}
             Some((id, true)) if id > progress.through || (!moved && id == progress.through) => {}
             _ => return Err(UPSTREAM),
-        }
-        if signed.is_some() && latest.map(|(id, _)| id) != Some(progress.tips[1]) {
-            // A different history was read while processing this hook.
-            return Err(UPSTREAM);
-        }
-        if intervening.is_some() {
-            // A single prefix can explain all the observed changes and
-            // still end at an older visit. Require a separately read
-            // prefix covering that candidate, then a reversal and a
-            // newer signed push. Two delayed hooks cannot prove this
-            // merely by arriving together at the current live head.
-            let prior = exact.iter().rev().nth(1).map(|(id, _)| *id);
-            if !prior.is_some_and(|id| {
-                id > progress.through
-                    && id >= matched_through
-                    && id <= progress.tips[0]
-                    && ids.contains(&progress.tips[0])
-                    && last_intervening.is_some_and(|between| between > id)
-            }) {
-                return Ok(PushRows::default());
-            }
         }
         return Ok(PushRows { exact, updates });
     }
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
     };
-    if last <= progress.through || !pending.is_empty() {
+    if last <= progress.through || !progress.moves.is_empty() {
         return Err(UPSTREAM);
     }
     // An empty range carries no target. A signed hook uses a live branch

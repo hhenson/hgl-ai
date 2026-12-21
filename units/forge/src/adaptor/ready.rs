@@ -484,7 +484,7 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    let (moved, progress) = record::ready_progress(hub, repo, number, &pull)
+    let (moved, progress) = record::ready_progress(hub, name, number, &pull)
         .await
         .map_err(|_| retry())?;
     let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)

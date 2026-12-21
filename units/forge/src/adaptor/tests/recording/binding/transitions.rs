@@ -26,6 +26,16 @@ fn sync_hook(state: &StdMutex<Forge>) -> Request {
     )
 }
 
+const FRESH: &str = "ffffffffffffffffffffffffffffffffffffffff";
+
+fn fresh_head(ingress: &Ingress, state: &StdMutex<Forge>, id: u64) -> Message {
+    let msg = at(ingress, state, FRESH);
+    let mut f = state.lock().unwrap();
+    f.timeline.as_array_mut().unwrap().push(push(id, FRESH));
+    f.ref_updates.push(FRESH);
+    msg
+}
+
 fn snapshots(bus: &MemoryHub) -> Vec<Message> {
     bus.stored()
         .into_iter()
@@ -101,10 +111,13 @@ async fn returning_head_waits_for_a_new_push_after_a_live_read() {
             push(83, HEAD),
             push(84, NEXT)
         ]);
-        assert_eq!(apply(&ingress, &again).await, Handled::Done);
+        assert!(matches!(apply(&ingress, &again).await, Handled::Stuck(_)));
+        assert_eq!(bus.stored().len(), before);
+        let fresh = fresh_head(&ingress, &state, 85);
+        assert_eq!(apply(&ingress, &fresh).await, Handled::Done);
         let events = snapshots(&bus);
         assert_eq!(events.len(), 4);
-        assert_eq!(events[3].body["push"], 84);
+        assert_eq!(events[3].body["push"], 85);
         assert_eq!(events[3].body["whole"], true);
     }
 }
@@ -252,10 +265,13 @@ async fn live_return(earlier_visit: bool) {
     let id = if earlier_visit { 86 } else { 84 };
     rows.extend([push(id - 1, HEAD), push(id, NEXT)]);
     state.lock().unwrap().timeline = json!(rows);
-    assert_eq!(apply(&restarted, &again).await, Handled::Done);
+    assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    let fresh = fresh_head(&restarted, &state, id + 1);
+    assert_eq!(apply(&restarted, &fresh).await, Handled::Done);
     let events = snapshots(&bus);
     assert_eq!(events.len(), 4);
-    assert_eq!(events[3].body["push"], id);
+    assert_eq!(events[3].body["push"], id + 1);
     assert_eq!(events[3].body["whole"], true);
 }
 
@@ -278,8 +294,10 @@ async fn a_lagging_timeline_must_account_for_intervening_live_moves_in_order() {
         push(83, HEAD),
         push(84, NEXT)
     ]);
-    assert_eq!(apply(&ingress, &again).await, Handled::Done);
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 84);
+    assert!(matches!(apply(&ingress, &again).await, Handled::Stuck(_)));
+    let fresh = fresh_head(&ingress, &state, 85);
+    assert_eq!(apply(&ingress, &fresh).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 85);
 }
 
 #[tokio::test(start_paused = true)]
@@ -346,9 +364,12 @@ async fn partial_timeline_matching_an_earlier_visit_cannot_bind_the_return() {
     assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
     assert_eq!(bus.stored().len(), before);
     expose(88, 88);
-    assert_eq!(apply(&restarted, &again).await, Handled::Done);
+    assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    let fresh = fresh_head(&restarted, &state, 89);
+    assert_eq!(apply(&restarted, &fresh).await, Handled::Done);
     let events = snapshots(&bus);
-    assert_eq!(events.last().unwrap().body["push"], 88);
+    assert_eq!(events.last().unwrap().body["push"], 89);
     assert_eq!(events.last().unwrap().body["whole"], true);
 }
 
@@ -437,27 +458,15 @@ async fn matching_lagging_histories_cannot_reuse_an_earlier_live_visit() {
         assert_eq!(bus.stored().len(), before);
         expose(88, 88);
         state.lock().unwrap().timeline[6]["user"]["id"] = json!(9);
-        if activity_at_a < 87 {
-            // Both histories missed the live reversal. Extra rows with
-            // the same alternating heads cannot identify it retrospectively.
-            assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
-            assert_eq!(bus.stored().len(), before);
-            // A hook for A cannot establish the live B. Another scan
-            // must not spend the push that the resolving hook needs.
-            delivery(&restarted, stale).await.unwrap();
-            restarted.reconcile().await.unwrap();
-            assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
-            delivery(&restarted, sync_hook(&state)).await.unwrap();
-            assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
-            assert_eq!(apply(&restarted, &again).await, Handled::Done);
-            let events = snapshots(&bus);
-            let supplement = events.last().unwrap();
-            assert_eq!(supplement.body["kind"], "pull-request-opened");
-            assert_eq!(supplement.body["whole"], true);
-            continue;
-        }
-        assert_eq!(apply(&restarted, &again).await, Handled::Done);
-        assert_eq!(snapshots(&bus).last().unwrap().body["push"], 88);
+        // No arriving hook identifies which B is live, even when the
+        // activity feed was ahead of the timeline during the A scan.
+        assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+        assert_eq!(bus.stored().len(), before);
+        delivery(&restarted, stale).await.unwrap();
+        restarted.reconcile().await.unwrap();
+        assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+        delivery(&restarted, sync_hook(&state)).await.unwrap();
+        gaps::recover_on_distinct_head(&bus, &state, &restarted, &again, 88).await;
     }
 }
 

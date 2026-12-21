@@ -27,12 +27,18 @@ async fn last_push(hub: &dyn Hub, key: &str) -> Outcome<(u64, Option<Revision>)>
 // creation intent alone does not prove an opening reached the stream.
 pub(in crate::adaptor) async fn ready_progress(
     hub: &dyn Hub,
-    repo: &ForgejoForge,
+    repo: &str,
     pr: u64,
     pull: &Value,
 ) -> Outcome<(bool, sync::Progress)> {
     let head = crate::sha_at(pull, "/head/sha").ok_or(BAD)?;
-    let Some((cursor, seen)) = observe_cursor(hub, repo, pr).await? else {
+    let about = About {
+        repo: Some(repo.into()),
+        pr: Some(pr),
+        head: Some(head.into()),
+        ..Default::default()
+    };
+    let Some((cursor, seen)) = observe_cursor(hub, repo, pr, head).await? else {
         return Ok((false, sync::Progress::default()));
     };
     if cursor.get("closed_head").is_some() {
@@ -43,12 +49,6 @@ pub(in crate::adaptor) async fn ready_progress(
     }
     // An unchanged startup scan can leave a legacy cursor in place
     // beyond stream retention. Its digest still proves an exact match.
-    let about = About {
-        repo: Some(repo.repo.clone()),
-        pr: Some(pr),
-        head: Some(head.into()),
-        ..Default::default()
-    };
     if cursor["value"] == open_value(&about, pull) {
         return Ok((false, sync::Progress::default()));
     }
@@ -79,16 +79,17 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
-// Ready, scans and signed hooks share the PR lock. Persist the timeline
-// observation before checking activity so a retry can use the same
-// evidence even if the activity read or publication is interrupted.
+// Once a move is pending, even a deferred Ready or a failed hook can
+// be the only observation of a reversal. Save it under the PR lock
+// before looking at the histories, without moving the published head.
 pub(super) async fn observe_cursor(
     hub: &dyn Hub,
-    repo: &ForgejoForge,
+    repo: &str,
     pr: u64,
+    head: &str,
 ) -> Outcome<Option<(Value, sync::Progress)>> {
     let about = About {
-        repo: Some(repo.repo.clone()),
+        repo: Some(repo.into()),
         pr: Some(pr),
         ..Default::default()
     };
@@ -97,7 +98,8 @@ pub(super) async fn observe_cursor(
         return Ok(None);
     };
     let mut seen = progress(&cursor.value)?;
-    if seen.observe_tip(repo, pr).await? {
+    if seen.moves.last().is_some_and(|last| last != head) {
+        seen.moves.push(head.to_owned());
         cursor.value["progress"] = json!(seen);
         hub.doc_update(&key, cursor.value.clone(), cursor.revision)
             .await
@@ -139,7 +141,7 @@ impl Record {
                 // push in its activity position before its timeline row
                 // arrived. Follow the current snapshot without rewinding.
                 stale = !moved || seen.live || seen.needs_sync;
-            } else if seen.needs_sync {
+            } else if !seen.moves.is_empty() || seen.needs_sync {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
                     (Some(id), updates) if id == push => self.observed_updates = updates,
@@ -209,7 +211,6 @@ impl Record {
         if self.is_push() || self.about.issue.is_some() {
             seen.live = false;
             seen.needs_sync = false;
-            seen.tips = [0; 2];
             seen.activity_length = 0;
         } else if let Some(length) = self.activity_length {
             seen.activity_length = length;
@@ -226,7 +227,9 @@ impl Record {
             if seen.moves.is_empty() {
                 seen.gap_start = Some(old.to_owned());
             }
-            seen.moves.push(head.clone());
+            if seen.moves.last() != Some(head) {
+                seen.moves.push(head.clone());
+            }
         }
         value["progress"] = json!(seen);
         Ok(())
