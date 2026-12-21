@@ -38,3 +38,9 @@ of `contracts` (hgl-ai#2445) come as a later change.
 Tests: `cargo test` runs the unit tier and `tests/contracts.rs`, which plays every
 example of the unit's contracts through the kit; `cargo test --features integration`
 adds the fixtures that start git and the gate script (`tests/git_*.rs`, `tests/gate.rs`).
+
+`tests.toml` runs each Cargo test target by its name from an extracted pack:
+`tests/hgl_ai_checks` (the library's cases), `tests/contracts`, the four `tests/git_*`
+fixtures and `tests/gate`, with `bin/hgl-ai-checks` beside `tests/`. The programs embed
+the contracts, `unit.toml`, the recipes (`build.rs`) and `ci/v3-gate.sh`, so a tester needs
+no checkout or compiler. `tests/contracts.rs` holds the steps to the manifest's targets.

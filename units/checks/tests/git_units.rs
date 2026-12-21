@@ -75,20 +75,16 @@ fn each_finding_names_the_rule_and_the_file_of_a_checkout() {
 }
 
 /// v2's `every_recipe_here_validates` (`crates/build/tests/recipes.rs`): the recipes of
-/// this repository are read as `file.builder.recipe.v1`, by the copy of `Recipe`.
+/// this repository are read as `file.builder.recipe.v1`, by the copy of `Recipe`. They are
+/// embedded (`build.rs`): a tester has no checkout.
 #[test]
 fn every_recipe_here_validates() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes");
-    let mut n = 0;
-    for e in std::fs::read_dir(&dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().is_some_and(|x| x == "toml") {
-            let text = std::fs::read_to_string(&p).unwrap();
-            Recipe::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            n += 1;
-        }
+    let recipes: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/recipes.rs"));
+    for (name, bytes) in recipes {
+        let text = std::str::from_utf8(bytes).unwrap();
+        Recipe::parse(text).unwrap_or_else(|e| panic!("recipes/{name}: {e}"));
     }
-    assert!(n >= 3, "{n} recipes");
+    assert!(recipes.len() >= 3, "{} recipes", recipes.len());
 }
 
 #[test]

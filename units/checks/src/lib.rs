@@ -10,6 +10,8 @@
 pub mod change;
 pub mod contracts;
 pub mod diff;
+#[cfg(test)]
+mod embed;
 pub mod finding;
 pub mod literals;
 pub mod locks;

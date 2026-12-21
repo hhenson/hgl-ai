@@ -29,7 +29,7 @@ impl Fixture {
 
     /// The unit's program, run in the fixture.
     pub fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-checks"));
+        let mut cmd = Command::new(binary());
         cmd.current_dir(self.root());
         cmd
     }
@@ -97,6 +97,18 @@ impl Fixture {
         self.stage();
         self.git(&["commit", "-qm", "fixture", "--allow-empty"]);
     }
+}
+
+/// The unit's program: `bin/hgl-ai-checks` beside the pack's `tests/` when a tester runs
+/// this program from an extracted pack, else Cargo's. A pack without it fails: it never
+/// falls back to the build that made it.
+pub fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/hgl-ai-checks");
+    }
+    env!("CARGO_BIN_EXE_hgl-ai-checks").into()
 }
 
 pub fn assert_output(output: Output, code: i32, fragments: &[&str]) -> (String, String) {
