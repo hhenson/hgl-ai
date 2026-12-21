@@ -1,0 +1,45 @@
+{
+  "host": "host-a",
+  "trees": [
+    {
+      "key": "host-a=demo=12=debug",
+      "kind": "debug",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "size_bytes": 912000000,
+      "build_bytes": 456000000,
+      "user": {
+        "kind": "turn",
+        "seat": {
+          "kind": "worker",
+          "role": "debug",
+          "repo": "demo",
+          "issue": 12
+        },
+        "turn": "20261219T083000Z-host-a-debug-demo-12-1-1"
+      }
+    },
+    {
+      "key": "host-a=demo=40=test",
+      "kind": "test",
+      "task": {
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "size_bytes": 455000000,
+      "build_bytes": null,
+      "user": {
+        "kind": "run",
+        "run": "20261219-090500-dc12ba"
+      }
+    }
+  ],
+  "folded": {
+    "place": 88411,
+    "id": "evt-debug-and-test"
+  }
+}

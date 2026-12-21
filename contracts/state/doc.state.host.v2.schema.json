@@ -1,0 +1,594 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.state.host.<host> is the value folded for one host. It keeps v2's HostRecord (crates/proto/src/records.rs), with heartbeat fields optional until the first heartbeat. Each evt.bridge.host.v1 replaces the tree listing.",
+  "properties": {
+    "main_node": {
+      "type": "boolean",
+      "description": "v2's NodePolicy, flattened."
+    },
+    "can_sleep": {
+      "type": "boolean"
+    },
+    "portable": {
+      "type": "boolean"
+    },
+    "power": {
+      "description": "v2's Power, internally tagged by state.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "awake"
+            }
+          },
+          "required": [
+            "state"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "sleeping"
+            },
+            "since": {
+              "type": "integer"
+            },
+            "grace_until": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "grace_until"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "presumed-asleep"
+            },
+            "since": {
+              "type": "integer"
+            },
+            "grace_until": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "state",
+            "since",
+            "grace_until"
+          ]
+        }
+      ]
+    },
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The host: v2's host label check (crates/config/src/lib.rs, Config::validate)."
+    },
+    "bridge": {
+      "type": "object",
+      "description": "v2's BridgeInstance.",
+      "properties": {
+        "running_version": {
+          "type": "string"
+        },
+        "running_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full 40-character commit."
+        },
+        "started_at": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ: v2's utc_now_stamp (crates/bus/src/upgrade.rs, started_at)."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "upgrading": {
+          "type": "boolean"
+        },
+        "draining_since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+        }
+      },
+      "required": [
+        "id",
+        "pid",
+        "upgrading"
+      ]
+    },
+    "seats": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "description": "v2's SeatRecord (crates/proto/src/records.rs).",
+        "properties": {
+          "profile": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A profile name: v2 requires it to parse as a family (crates/config/src/lib.rs, Config::resolve)."
+          },
+          "seat": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "description": "A seat name: v2's seat rule."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "controller",
+              "architect",
+              "triage",
+              "implementor",
+              "reviewer",
+              "debugger",
+              "test-writer",
+              "pin-updater",
+              "screen"
+            ],
+            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408)."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "v2's Runtime."
+          },
+          "family": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,22}$",
+            "description": "A model family: v2's family rule."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1
+          },
+          "turn": {
+            "type": "object",
+            "description": "v2's SeatTurn.",
+            "properties": {
+              "notes_stream": {
+                "type": "integer"
+              },
+              "handoff_seq": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "through": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "task": {
+                "type": "object",
+                "description": "A task: its repository and issue.",
+                "properties": {
+                  "repo": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+                    "description": "A repository name: v2's check_repo."
+                  },
+                  "issue": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "An issue or pull request number."
+                  }
+                },
+                "required": [
+                  "repo",
+                  "issue"
+                ]
+              },
+              "review": {
+                "type": "boolean"
+              },
+              "started_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "runbook": {
+                "type": "object",
+                "description": "v2's TurnRunbook.",
+                "properties": {
+                  "key": {
+                    "const": "controller.runbook"
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "key",
+                  "revision"
+                ]
+              }
+            },
+            "required": [
+              "started_at"
+            ]
+          },
+          "held": {
+            "type": "object",
+            "description": "v2's SeatHeld, as evt.bridge.seat has it (#2416). Either the hold was read, and it names the hold and the rules revision; or, v2's exception, it could not be read: no id, and no revision need be given.",
+            "properties": {
+              "id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "v2 SeatHeld.id: the hold's id; absent only where the hold could not be read (held to be safe)."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "v2's dispatch hold reason, which the bridge cuts to MAX_REASON (crates/proto/src/dispatch_hold.rs)."
+              },
+              "queued": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "rules": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Added (card): the revision of the rules document the hold acts on, folded from evt.bridge.seat held.rules (#2416). Required where the hold was read."
+              }
+            },
+            "required": [
+              "reason",
+              "queued"
+            ],
+            "oneOf": [
+              {
+                "required": [
+                  "id",
+                  "rules"
+                ],
+                "description": "The hold was read."
+              },
+              {
+                "properties": {
+                  "id": {
+                    "enum": [],
+                    "description": "Absent (no value passes an empty enum)."
+                  }
+                },
+                "description": "The hold could not be read (v2's `the dispatch hold could not be read: ...`)."
+              }
+            ]
+          },
+          "activity": {
+            "type": "object",
+            "description": "v2's SeatActivity.",
+            "properties": {
+              "observed_since": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              },
+              "last_turn_ended_at": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+              }
+            },
+            "required": [
+              "observed_since"
+            ]
+          }
+        },
+        "required": [
+          "seat",
+          "role"
+        ],
+        "oneOf": [
+          {
+            "description": "A model role: v2's SeatRecord binding, runtime, family and model (crates/proto/src/records.rs).",
+            "properties": {
+              "role": {
+                "enum": [
+                  "controller",
+                  "architect",
+                  "triage",
+                  "implementor",
+                  "reviewer",
+                  "debugger",
+                  "test-writer",
+                  "screen"
+                ]
+              }
+            },
+            "required": [
+              "runtime",
+              "family",
+              "model"
+            ]
+          },
+          {
+            "description": "Added (page 2: the pin updater is a role that runs no model), as doc.rules' pin-updater seat: no binding. Its source event is #2416's evt.bridge.seat, which needs the same branch.",
+            "properties": {
+              "role": {
+                "const": "pin-updater"
+              },
+              "runtime": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "profile": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "family": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "model": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              },
+              "effort": {
+                "enum": [],
+                "description": "Absent (no value passes an empty enum)."
+              }
+            }
+          }
+        ]
+      },
+      "description": "v2's seats of the host."
+    },
+    "memcap_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "work_root_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "min_free_gb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "free_measured": {
+      "type": "boolean"
+    },
+    "trees": {
+      "type": "array",
+      "description": "Keep each tree, including distinct copies of one task, with its key, kind, structured user, whole size and nullable build size. Readers check that each key names this host and the row's task or repository.",
+      "items": {
+        "$ref": "../bridge/evt.bridge.host.v1.schema.json#/properties/trees/items",
+        "properties": {
+          "path": {
+            "enum": [],
+            "description": "The path stays on the host."
+          },
+          "user": {
+            "description": "Only a turn names a seat. A builder or test runner supplies its own id.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "turn"
+                  },
+                  "build": {
+                    "enum": []
+                  },
+                  "run": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "build"
+                  },
+                  "seat": {
+                    "enum": []
+                  },
+                  "turn": {
+                    "enum": []
+                  },
+                  "run": {
+                    "enum": []
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run"
+                  },
+                  "seat": {
+                    "enum": []
+                  },
+                  "turn": {
+                    "enum": []
+                  },
+                  "build": {
+                    "enum": []
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "oneOf": [
+          {
+            "description": "Only a legacy TreeRecord has a seat. Its optional legacy key contains no equals sign.",
+            "required": [
+              "seat"
+            ],
+            "properties": {
+              "key": {
+                "pattern": "^[^=]+$"
+              },
+              "kind": {
+                "const": "task"
+              }
+            }
+          },
+          {
+            "description": "The task owns its task, test, debug and gate trees. A turn's seat stays under user.",
+            "properties": {
+              "seat": {
+                "enum": []
+              },
+              "kind": {
+                "enum": [
+                  "task",
+                  "test",
+                  "debug",
+                  "gate"
+                ]
+              }
+            }
+          },
+          {
+            "description": "Only a build may use a main tree.",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "const": "main"
+              },
+              "task": {
+                "enum": []
+              },
+              "seat": {
+                "enum": []
+              },
+              "user": {
+                "properties": {
+                  "kind": {
+                    "const": "build"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "UTC, YYYYMMDDTHHMMSSZ, as v2's stamps."
+    },
+    "accounts_capable": {
+      "type": "boolean"
+    },
+    "seat_builds": {
+      "type": "string",
+      "enum": [
+        "builder",
+        "foreground"
+      ]
+    },
+    "boot": {
+      "type": "string",
+      "description": "The host's boot, as up.v1 has it: when the host last started, UTC.",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "A unit's name."
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "boot": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The host's boot, as up.v1 has it: when the host last started, UTC."
+          }
+        },
+        "required": [
+          "unit",
+          "version"
+        ]
+      },
+      "description": "Added: the services that published up on the host."
+    },
+    "drain": {
+      "type": "object",
+      "description": "Added: the bridge's last answer to a restart hold (evt.bridge.drain).",
+      "properties": {
+        "hold": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "boot": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "The host's boot, as up.v1 has it: when the host last started, UTC. Required, as evt.bridge.drain requires it (#2386): a reader tells an answer of the current boot from one left over from before a reboot."
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "stopped",
+            "not-stopped"
+          ]
+        }
+      },
+      "required": [
+        "hold",
+        "boot",
+        "outcome"
+      ]
+    },
+    "folded": {
+      "type": "object",
+      "description": "Added (the card).",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The last event's place in EVT."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    }
+  },
+  "required": [
+    "host",
+    "folded"
+  ]
+}

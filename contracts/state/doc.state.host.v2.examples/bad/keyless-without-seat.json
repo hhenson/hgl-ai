@@ -1,0 +1,18 @@
+{
+  "host": "host-a",
+  "trees": [
+    {
+      "task": {
+        "repo": "demo",
+        "issue": 7
+      },
+      "review": false,
+      "size_bytes": 300000000,
+      "build_bytes": null
+    }
+  ],
+  "folded": {
+    "place": 88410,
+    "id": "evt-0040-7c1e"
+  }
+}

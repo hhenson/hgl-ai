@@ -1,0 +1,38 @@
+{
+  "repo": "demo",
+  "issue": 12,
+  "trees": [
+    {
+      "host": "host-a",
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "created_at": "20261219T083000Z",
+      "last": {
+        "stream": "NOTE",
+        "seq": 115923,
+        "kind": "report",
+        "sender": {
+          "kind": "worker",
+          "role": "debug",
+          "repo": "demo",
+          "issue": 12
+        },
+        "recipient": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo"
+        },
+        "at": "20261219T082900Z"
+      }
+    }
+  ],
+  "folded": {
+    "place": 120760,
+    "id": "evt-3003-7c1e"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "host": "host-a",
+  "trees": [
+    {
+      "key": "host-a=demo",
+      "kind": "main",
+      "user": "builder",
+      "repo": "demo",
+      "size_bytes": 4200000000,
+      "build_bytes": 1900000000
+    }
+  ],
+  "folded": {
+    "place": 88410,
+    "id": "evt-0040-7c1e"
+  }
+}

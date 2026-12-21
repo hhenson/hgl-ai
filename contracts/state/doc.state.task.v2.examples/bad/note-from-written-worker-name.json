@@ -1,0 +1,21 @@
+{
+  "repo": "demo",
+  "issue": 12,
+  "last": {
+    "stream": "NOTE",
+    "seq": 115923,
+    "kind": "report",
+    "sender": "debug-demo#12",
+    "recipient": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    },
+    "at": "20261219T082900Z"
+  },
+  "folded": {
+    "place": 120760,
+    "id": "evt-3002-7c1e"
+  }
+}
