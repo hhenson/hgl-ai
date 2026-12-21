@@ -1,7 +1,7 @@
 //! Repository capacity (ROLE-26). Count work through landing, including
 //! assignments the bridge has not yet admitted. All consumers use the same row.
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, StreamNote, TickClock, UtcClock};
 use hgl_ai_proto::capacity::{self, Assignment, KEY, Pull, Row, Snapshot};
@@ -440,6 +440,26 @@ pub(crate) struct History {
     git: BTreeMap<String, check::RoundGit>,
 }
 
+pub(crate) struct RoundTiming {
+    pub interval: Duration,
+    pub started: Instant,
+    pub previous_work: Duration,
+}
+
+fn capacity_cadence_secs(interval: Duration, work: Duration, previous_work: Duration) -> u64 {
+    // A healthy cycle includes both work and the post-round wait. Use the last
+    // completed round as well, since work after publication also delays the next
+    // snapshot.
+    const MAX_ROUND_WORK: Duration = Duration::from_secs(25 * 60);
+    // The reader allows twice this period. Leave room for the observed
+    // 22-minute gap even after a fast round or process restart (#2936).
+    const MIN_CAPACITY_CADENCE: Duration = Duration::from_secs(15 * 60);
+    interval
+        .saturating_add(work.max(previous_work).min(MAX_ROUND_WORK))
+        .max(MIN_CAPACITY_CADENCE)
+        .as_secs()
+}
+
 impl History {
     pub(crate) async fn publish<F: Forge>(
         &mut self,
@@ -447,7 +467,7 @@ impl History {
         bus: &Bus,
         s: &Settings,
         round: &Round,
-        cadence: Duration,
+        timing: RoundTiming,
     ) -> Result<(Snapshot, Work)> {
         let observed = UtcClock.now_secs();
         let hosts = bus.hosts().await?;
@@ -487,15 +507,12 @@ impl History {
         });
         let mut work = Work::read(bus, &hosts, &self.pending, &self.stream).await?;
         let mut snapshot = Snapshot {
-            revision: 0,
             stream: self.stream.clone(),
             feature_intake: s.feature_intake,
             observed,
-            cadence_secs: cadence.as_secs(),
             through: self.through,
-            pending: Vec::new(),
             registrations: work.registrations.clone(),
-            repos: BTreeMap::new(),
+            ..Default::default()
         };
         let seats = check::Seats::from_hosts(&hosts);
         let evidence = check::evidence(self.notes.iter().cloned(), &s.owner, &s.controller, &seats);
@@ -582,12 +599,22 @@ impl History {
         // An admitted tree may disappear before the next round. Its original
         // inbox acknowledgement is not an end marker.
         self.pending.clone_from(&snapshot.pending);
+        let round_work = timing.started.elapsed();
+        snapshot.cadence_secs =
+            capacity_cadence_secs(timing.interval, round_work, timing.previous_work);
         store::put_latest(
             bus,
             KEY,
             &serde_json::to_string(&snapshot).expect("caps encode"),
         )
         .await?;
+        tracing::info!(
+            target: "hgl_ai_gh::meter",
+            observed,
+            cadence_secs = snapshot.cadence_secs,
+            repos = snapshot.repos.len(),
+            "coordinator capacity published"
+        );
         bus.checkpoint_handoff_starts(work.starts_revision).await?;
         Ok((snapshot, work))
     }
@@ -2116,6 +2143,75 @@ mod tests {
         reconcile(&mut row, vec![moved], "owner/demo", "owner");
         assert_eq!(row.pulls.len(), 1);
         assert!(!row.pulls[0].clean);
+    }
+
+    #[test]
+    fn slow_round_capacity_stays_usable_and_expires_when_publication_stops() {
+        let interval = Duration::from_secs(300);
+        let previous_work = Duration::from_secs(17 * 60);
+        let mut snapshot = Snapshot {
+            observed: 100,
+            cadence_secs: capacity_cadence_secs(interval, Duration::ZERO, previous_work),
+            ..Default::default()
+        };
+        let mut s = crate::testutil::settings();
+        s.open_pr_caps.insert("demo".into(), 2);
+        snapshot.repos.insert(
+            "demo".into(),
+            Row {
+                cap: Some(2),
+                count: 1,
+                tasks: vec![1],
+                ..Default::default()
+            },
+        );
+
+        // The next publication can take 17 minutes of work plus the 5-minute wait.
+        let during_round = snapshot.observed + 22 * 60;
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        let current = Snapshot::read(&encoded, during_round).unwrap();
+        assert_eq!(
+            check_limit(&s, &current, "demo").unwrap(),
+            Some("cap: 1 of 2".into())
+        );
+
+        let row = snapshot.repos.get_mut("demo").unwrap();
+        row.tasks.push(2);
+        row.count = row.total();
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        let current = Snapshot::read(&encoded, during_round).unwrap();
+        assert!(
+            check_limit(&s, &current, "demo")
+                .unwrap_err()
+                .starts_with("cap reached:")
+        );
+
+        let expiry = snapshot.observed + 44 * 60;
+        assert!(Snapshot::read(&encoded, expiry).is_some());
+        let stale = Snapshot::read(&encoded, expiry + 1).unwrap_or_default();
+        assert_eq!(
+            check_limit(&s, &stale, "demo").unwrap_err(),
+            capacity::missing_row("demo")
+        );
+    }
+
+    #[test]
+    fn capacity_cadence_covers_fast_to_slow_rounds_and_bounds_outliers() {
+        let interval = Duration::from_secs(300);
+        let fast = capacity_cadence_secs(interval, Duration::ZERO, Duration::ZERO);
+        assert_eq!(
+            fast * 2,
+            30 * 60,
+            "a fast round leaves time for a slow successor"
+        );
+        assert_eq!(
+            capacity_cadence_secs(interval, Duration::from_secs(15 * 60), Duration::ZERO),
+            20 * 60
+        );
+        assert_eq!(
+            capacity_cadence_secs(interval, Duration::from_secs(2 * 3600), Duration::ZERO),
+            30 * 60
+        );
     }
 
     #[test]

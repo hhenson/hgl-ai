@@ -3,11 +3,13 @@ use super::*;
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn coordinator_runs_train_hook_once_and_never_under_hold() {
+    use hgl_ai_proto::capacity::{KEY, Snapshot};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    s.open_pr_caps.insert("alpha".into(), 5);
     let gh = FakeGh::default()
         .on("auth status", "")
         .on("query Backlog", &fixture("backlog-batch.json"))
@@ -25,6 +27,13 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let caps = b.state_get(KEY).await.unwrap().unwrap();
+    let published: Snapshot = serde_json::from_str(&caps.value).unwrap();
+    let current = Snapshot::read(&caps.value, published.observed + 22 * 60).unwrap();
+    let alpha = &current.repos["alpha"];
+    assert_eq!(alpha.cap, Some(5));
+    assert!(alpha.available());
+
     b.state_put(state::KEY_HOLD, "2100-01-01T00:00:00Z")
         .await
         .unwrap();
@@ -34,6 +43,10 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        b.state_get(KEY).await.unwrap().unwrap().revision,
+        caps.revision
+    );
 }
 
 #[cfg(feature = "integration-tests")]
