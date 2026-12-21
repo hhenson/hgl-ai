@@ -1993,40 +1993,6 @@ fn run_prepared(
 mod tests {
     use super::*;
 
-    // Exercise the scope reporter even when the test host has no user bus.
-    #[cfg(all(feature = "integration", target_os = "linux"))]
-    #[test]
-    fn scope_keeps_child_stderr_without_shell_signal_diagnostics() {
-        for (signal, code) in [("TERM", STATUS_TERM), ("KILL", STATUS_KILL)] {
-            let report = tempfile::NamedTempFile::new().unwrap();
-            let out = Command::new("/bin/sh")
-                .args(["-c", INNER, PREFIX, "/bin/sh", "-c"])
-                .arg(format!("echo child >&2; kill -{signal} $$"))
-                .env(REPORT_ENV, report.path())
-                .output()
-                .unwrap();
-            assert_eq!(out.status.code(), Some(code));
-            assert_eq!(out.stderr, b"child\n");
-            let text = std::fs::read_to_string(report.path()).unwrap();
-            assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
-        }
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn term_grace_starts_after_signal_delivery() {
-        let start = Instant::now();
-        let clock = std::cell::Cell::new(start);
-        let grace = Duration::from_secs(1);
-        let phase = term_phase(|| clock.set(start + grace), || clock.get());
-        let Phase::Term(since) = phase else {
-            panic!("expected TERM phase");
-        };
-        // A delayed signal operation must not consume any of the grace period.
-        assert!(clock.get().duration_since(since) < grace);
-        assert_eq!(since, start + grace);
-    }
-
     #[test]
     fn sizes() {
         assert_eq!(parse_size("16G"), Ok(16 << 30));
@@ -2395,14 +2361,52 @@ mod tests {
         );
     }
 
+    /// The cases behind the integration feature: the release build's integration step.
     #[cfg(feature = "integration")]
-    #[test]
-    fn this_process_is_measured() {
-        let (members, rss) = tree_rss(std::process::id(), false);
-        assert!(members.contains(&std::process::id()));
-        assert!(rss > 0);
-        let me = std::process::id();
-        let ppid = std::os::unix::process::parent_id();
-        assert_eq!(process_table().get(&me).map(|e| e.0), Some(ppid));
+    mod integration {
+        use super::*;
+
+        // Exercise the scope reporter even when the test host has no user bus.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn scope_keeps_child_stderr_without_shell_signal_diagnostics() {
+            for (signal, code) in [("TERM", STATUS_TERM), ("KILL", STATUS_KILL)] {
+                let report = tempfile::NamedTempFile::new().unwrap();
+                let out = Command::new("/bin/sh")
+                    .args(["-c", INNER, PREFIX, "/bin/sh", "-c"])
+                    .arg(format!("echo child >&2; kill -{signal} $$"))
+                    .env(REPORT_ENV, report.path())
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(code));
+                assert_eq!(out.stderr, b"child\n");
+                let text = std::fs::read_to_string(report.path()).unwrap();
+                assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
+            }
+        }
+
+        #[test]
+        fn term_grace_starts_after_signal_delivery() {
+            let start = Instant::now();
+            let clock = std::cell::Cell::new(start);
+            let grace = Duration::from_secs(1);
+            let phase = term_phase(|| clock.set(start + grace), || clock.get());
+            let Phase::Term(since) = phase else {
+                panic!("expected TERM phase");
+            };
+            // A delayed signal operation must not consume any of the grace period.
+            assert!(clock.get().duration_since(since) < grace);
+            assert_eq!(since, start + grace);
+        }
+
+        #[test]
+        fn this_process_is_measured() {
+            let (members, rss) = tree_rss(std::process::id(), false);
+            assert!(members.contains(&std::process::id()));
+            assert!(rss > 0);
+            let me = std::process::id();
+            let ppid = std::os::unix::process::parent_id();
+            assert_eq!(process_table().get(&me).map(|e| e.0), Some(ppid));
+        }
     }
 }

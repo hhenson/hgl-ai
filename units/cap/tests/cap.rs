@@ -111,6 +111,21 @@ fn helper_cmd(mode: &str) -> Command {
     c
 }
 
+/// `systemctl --user` on the manager the library uses: without `XDG_RUNTIME_DIR`
+/// (a tester's cleared environment) it falls back to `/run/user/UID` too.
+fn systemctl() -> Command {
+    let mut c = Command::new("systemctl");
+    c.arg("--user");
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|d| d.is_empty()) {
+        // SAFETY: getuid has no preconditions.
+        c.env(
+            "XDG_RUNTIME_DIR",
+            format!("/run/user/{}", unsafe { libc::getuid() }),
+        );
+    }
+    c
+}
+
 fn sh(script: &str) -> Command {
     let mut c = Command::new("sh");
     c.args(["-c", script]);
@@ -574,12 +589,9 @@ fn a_turn_slice_is_named_to_its_command_and_removed() {
         "the report file is in the command's TMPDIR: {out}"
     );
     // A synchronous stop joins any pending no-block stop.
-    let stop = Command::new("systemctl")
-        .args(["--user", "stop", &slice])
-        .output()
-        .unwrap();
-    let show = Command::new("systemctl")
-        .args(["--user", "show", "-p", "ActiveState,LoadState", &slice])
+    let stop = systemctl().args(["stop", &slice]).output().unwrap();
+    let show = systemctl()
+        .args(["show", "-p", "ActiveState,LoadState", &slice])
         .output()
         .unwrap();
     let state = String::from_utf8_lossy(&show.stdout);
@@ -605,8 +617,8 @@ fn a_dead_bridges_turn_slice_is_removed() {
     let live = hgl_ai_cap::turn_slice(&format!("cap-test-{}-0", std::process::id()));
     for s in [&slice, &live] {
         assert!(
-            Command::new("systemctl")
-                .args(["--user", "set-property", "--runtime", s, "MemoryMax=1G"])
+            systemctl()
+                .args(["set-property", "--runtime", s, "MemoryMax=1G"])
                 .status()
                 .unwrap()
                 .success()
@@ -615,7 +627,5 @@ fn a_dead_bridges_turn_slice_is_removed() {
     let gone = hgl_ai_cap::remove_stale_turn_slices();
     assert!(gone.contains(&slice), "{gone:?}");
     assert!(!gone.contains(&live), "a live process's slice stays");
-    let _ = Command::new("systemctl")
-        .args(["--user", "revert", &live])
-        .output();
+    let _ = systemctl().args(["revert", &live]).output();
 }

@@ -1,0 +1,54 @@
+# Usage
+
+First slice of `hgl-ai#2398` (prioritized for `#2636`): the **account availability**
+row read by `coordinator/src/rotation.rs`.
+
+- Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
+  `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`).
+- Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1` (and its own
+  `evt.usage.override` via `override-record.v1`).
+- Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
+  `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors).
+
+## Source in v2
+
+Copied and adapted from v2 at `83632c7a3486eed7f24aad4e69ea0b8cf059cafb`
+(identical for the copied files to `96f595fd1f04a002f9e6fa3b825232375ef8ba10`
+named in `#2398`):
+
+- `crates/proto/src/usage.rs` -> `src/record.rs`: `UsageRecord`, `UsageBucket`,
+  `UsageExhaustion`, `UsageLabel`, `account_fingerprint`, `check_account`,
+  `check_label`, `usage_key`, `inherit_exhaustion`, `validate` (with local
+  `Runtime` enum; no link to `crates/`).
+- `crates/usage/src/lib.rs` -> `src/display.rs`: `hours_to`, `reset_cell`,
+  `age`, `Stale`, `window_minutes`, `stale`, `table` (collectors stay in the
+  seat adaptors and bridge).
+- `crates/bus/src/usage.rs` -> `src/store.rs` and `src/fold.rs`: newest-wins
+  folding, exhaustion inheritance, live label overlay, `forget`, and same-login
+  `supersede` keyed by `(host, runtime, user, login)` for profile-less records.
+- `crates/hgl-ai/src/cmd/usage.rs` -> `src/command.rs`: `show`, `label`, `forget`.
+- `src/schema.rs` and `build.rs`: copied from `units/state/` to validate
+  contract schemas embedded at build time.
+
+## Behaviour and limits in this slice
+
+- `evt.bridge.account.v1` readings with `signed_in: false` succeed without
+  writing `doc.usage.account.*`.
+- Readings and `rewrite` overrides are ordered on `EVT` stream `place`:
+  `rewrite` records `doc.usage.rewrite.<request>` (idempotency and restart
+  journal), keeps `place` on the `EVT` scale (`prev.place`), and `handle` lifts
+  `doc.place` and matching `operator.{windows,limit_reached}` entries when
+  `evt.usage.override` arrives on `EVT`.
+- `hgl-ai_kit::Hub` has no delete operation, so `usage label` stores `None` in
+  `doc.usage.label.<account>` and clears `label` on matching account records,
+  and `usage forget` writes a private tombstone in `doc.usage.forgotten.<account>`
+  hiding the record from `usage show`/`usage forget` until a newer event lifts
+  `place` above the tombstone. `coordinator` reads `doc.usage.account.*`
+  directly and does not consult `doc.usage.forgotten.*` until kit delete
+  support or a contract mark is added.
+- Deferred to the post-`#2636` slice of `#2398`: `doc.usage.model.*`,
+  `doc.usage.host.*`, `doc.usage.cost.*`, `evt.usage.spent`, `evt.usage.cost`,
+  forecast calculation, and `QuotaRefusal`/`ProviderTurnUsage`/review-record
+  folding.
+
+Run `sh ci/v3-gate.sh --hub usage` on Linux.

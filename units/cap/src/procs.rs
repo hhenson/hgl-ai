@@ -551,9 +551,41 @@ mod imp {
     }
 }
 
-#[cfg(test)]
+// The live process table is read in `integration`.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// RSS is field 24 of `/proc/<pid>/stat`, in pages, after a command name that may hold
+    /// spaces and parentheses.
+    #[test]
+    fn stat_rss_is_pages_times_the_page_size() {
+        let stat = "42 (a) b (c)) S 7 9 9 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 5 1000 25 \
+                    18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
+        let p = imp::parse_stat(42, stat, 4096).unwrap();
+        let want = Proc {
+            pid: 42,
+            ppid: 7,
+            pgid: 9,
+            zombie: false,
+            rss: 25 * 4096,
+        };
+        assert_eq!(p, want);
+        let z = imp::parse_stat(42, &stat.replace(") S 7", ") Z 7"), 16384).unwrap();
+        assert!(z.zombie && z.rss == 25 * 16384);
+    }
+}
+
+/// Real child processes and the live process table: the path-gated tier (hgl-ai#305),
+/// `--features integration`.
+#[cfg(all(test, feature = "integration"))]
+mod integration {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    /// `/bin/sh -c SCRIPT ARGS...`, the arguments as `$0`, `$1`, ...
+    const SCRIPT: &str = "echo ready; read x";
+    const ARGS: [&str; 2] = ["hgl ai (probe)", ""];
 
     #[test]
     fn this_process_and_its_parent_are_listed() {
@@ -567,7 +599,7 @@ mod tests {
         assert!(!mine.zombie);
         // Linux documents the `/proc/<pid>/stat` RSS as inaccurate: a thread's recent page
         // faults are not counted in it until they are folded in, so it can read 0 for a
-        // live process (hgl-ai#1414). Its parsing is checked on a fixed line below.
+        // live process (hgl-ai#1414). Its parsing is checked on a fixed line in `tests`.
         #[cfg(target_os = "macos")]
         assert!(mine.rss > 0);
         assert_eq!(get(me).map(|p| p.ppid), Some(ppid));
@@ -585,26 +617,6 @@ mod tests {
         );
     }
 
-    /// RSS is field 24 of `/proc/<pid>/stat`, in pages, after a command name that may hold
-    /// spaces and parentheses.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn stat_rss_is_pages_times_the_page_size() {
-        let stat = "42 (a) b (c)) S 7 9 9 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 5 1000 25 \
-                    18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
-        let p = imp::parse_stat(42, stat, 4096).unwrap();
-        let want = Proc {
-            pid: 42,
-            ppid: 7,
-            pgid: 9,
-            zombie: false,
-            rss: 25 * 4096,
-        };
-        assert_eq!(p, want);
-        let z = imp::parse_stat(42, &stat.replace(") S 7", ") Z 7"), 16384).unwrap();
-        assert!(z.zombie && z.rss == 25 * 16384);
-    }
-
     #[test]
     fn no_such_pid() {
         // Above any pid the kernels hand out.
@@ -614,17 +626,6 @@ mod tests {
             assert!(Process::open(pid).is_err(), "{pid}");
         }
     }
-}
-
-/// Real child processes: the path-gated tier (hgl-ai#305), `--features integration`.
-#[cfg(all(test, feature = "integration"))]
-mod integration {
-    use super::*;
-    use std::os::unix::process::CommandExt as _;
-
-    /// `/bin/sh -c SCRIPT ARGS...`, the arguments as `$0`, `$1`, ...
-    const SCRIPT: &str = "echo ready; read x";
-    const ARGS: [&str; 2] = ["hgl ai (probe)", ""];
 
     /// A shell that has printed `ready` and waits on its stdin. The line proves the shell
     /// executed its first command, so its argument list is populated. It does not guarantee
