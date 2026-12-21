@@ -168,6 +168,7 @@ async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
         let mut claim = hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(claim.value["unsent"], false);
         claim.value["unsent"] = json!(true);
+        claim.value["refused"] = json!([msg.env.id]);
         // Model the server committing the interrupted write before the retry.
         let written = if committed {
             Some(

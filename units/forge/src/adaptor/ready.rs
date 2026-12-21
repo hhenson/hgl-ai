@@ -121,6 +121,10 @@ struct Intent {
     // claimant can restore it, with proof that no PR was created.
     #[serde(default)]
     unsent: bool,
+    // Reset and refusal commit together. A failed acknowledgement or
+    // FIFO advance can replay a delivery after a different Ready ran.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    refused: BTreeSet<String>,
     // A 201 supplies a constraint, not yet a verified binding.
     #[serde(default)]
     created: Option<u64>,
@@ -421,6 +425,9 @@ async fn apply(
     let (mut intent, mut revision) = match saved {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+            if intent.refused.contains(&work.id) {
+                return Err(Handled::Refused("Ready was previously refused".into()));
+            }
             if intent.repository != full
                 || intent.issue != issue
                 || intent.branch != row.branch
@@ -445,6 +452,7 @@ async fn apply(
                 writer_id: row.writer_id,
                 marker: new_id(),
                 unsent: true,
+                refused: BTreeSet::new(),
                 created: None,
                 pr: None,
                 confirmed_head: None,
@@ -565,6 +573,9 @@ async fn apply(
                 Ok(()) => (),
                 Err(provider::OpenFailure::Uncertain) => return Err(retry()),
                 Err(provider::OpenFailure::NotCreated(reason)) => {
+                    if matches!(reason, Handled::Refused(_)) {
+                        intent.refused.insert(work.id.clone());
+                    }
                     intent.restore(hub, &key, claim).await?;
                     return Err(reason);
                 }

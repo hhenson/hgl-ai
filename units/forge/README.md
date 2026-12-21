@@ -61,7 +61,9 @@ the claim by revision, it checks the issue, base and branch again. A
 failed check, a pre-send failure or a definite rejection restores the
 unsent state at that claim revision. Connection failures and HTTP 421,
 425 or 429 defer the Ready for retry. A permanent rejection such as 403
-or 422 refuses this Ready so a corrected Ready can try again.
+or 422 records the refused Ready ID in the same reset. A replay after
+a failed acknowledgement or queue advance cannot retry it. A corrected
+Ready with a new ID can still create the PR.
 
 Uncertain outcomes keep the claim spent, including malformed success
 replies and server or gateway failures that may follow creation.
