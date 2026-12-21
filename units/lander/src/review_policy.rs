@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hgl_ai_kit::{Doc, Hub};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub use crate::review_facts::{Carry, Proof};
 
@@ -273,10 +275,17 @@ impl Policy {
         }
         let bad = |e: String| format!("review policy: {}", crate::redact::single_line(&e, 512));
         let table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
-        // Serde would read an array in a table's place positionally (`reviewer = []` as a
-        // reviewer accepting anyone, `when = []` as no condition): refuse it first.
-        check_shape(&table).map_err(|e| format!("review policy: {e}"))?;
-        let p = Self::deserialize(toml::Value::Table(table)).map_err(|e| bad(e.to_string()))?;
+        Self::decode(&serde_json::to_value(table).map_err(|e| bad(e.to_string()))?)
+    }
+
+    fn decode(raw: &Value) -> Result<Self, String> {
+        check_shape(raw).map_err(|e| format!("review policy: {e}"))?;
+        let p = Self::deserialize(raw).map_err(|e| {
+            format!(
+                "review policy: {}",
+                crate::redact::single_line(&e.to_string(), 512)
+            )
+        })?;
         p.validate().map_err(|e| format!("review policy: {e}"))?;
         Ok(p)
     }
@@ -390,15 +399,26 @@ impl Policy {
 
 /// Every place the schema has a table holds a table: `reviewers` and each group, each
 /// `rule`, `when`, `path` and `stage`, and an inline `reviewer`.
-#[cfg(test)]
-fn check_shape(top: &toml::Table) -> Result<(), String> {
-    use toml::Value;
-    fn tables<'a>(v: &'a Value, at: &str) -> Result<Vec<&'a toml::Table>, String> {
+fn check_shape(top: &Value) -> Result<(), String> {
+    // Serde can decode structs positionally and null as an absent Option.
+    // Reject either before a malformed selector becomes unrestricted.
+    fn selectors(v: &Value) -> Result<(), String> {
+        let fields = v.as_object().ok_or("expected a selector object")?;
+        if fields.values().any(|list| !list.is_array()) {
+            return Err("selector requires a list".into());
+        }
+        Ok(())
+    }
+    if !top.is_object() {
+        return Err("expected review rows as an object".into());
+    }
+    fn tables<'a>(v: &'a Value, at: &str) -> Result<Vec<&'a Value>, String> {
         match v {
             Value::Array(items) => items
                 .iter()
                 .map(|i| {
-                    i.as_table()
+                    i.as_object()
+                        .map(|_| i)
                         .ok_or_else(|| format!("{at} holds an entry that is not a table"))
                 })
                 .collect(),
@@ -406,22 +426,26 @@ fn check_shape(top: &toml::Table) -> Result<(), String> {
         }
     }
     if let Some(r) = top.get("reviewers") {
-        let groups = r.as_table().ok_or("reviewers is not a table")?;
+        let groups = r.as_object().ok_or("reviewers is not a table")?;
         for (name, g) in groups {
-            if !g.is_table() {
+            if !g.is_object() {
                 return Err(format!(
                     "reviewers.{} is not a table",
                     crate::redact::single_line(name, 80)
                 ));
             }
+            selectors(g)?;
         }
     }
     let Some(rules) = top.get("rule") else {
         return Ok(());
     };
     for rule in tables(rules, "rule")? {
-        if rule.get("when").is_some_and(|w| !w.is_table()) {
+        if rule.get("when").is_some_and(|w| !w.is_object()) {
             return Err("a rule's when is not a table".into());
+        }
+        if let Some(when) = rule.get("when") {
+            selectors(when)?;
         }
         let Some(paths) = rule.get("path") else {
             continue;
@@ -431,11 +455,25 @@ fn check_shape(top: &toml::Table) -> Result<(), String> {
                 continue;
             };
             for stage in tables(stages, "rule.path.stage")? {
-                if stage
-                    .get("reviewer")
-                    .is_some_and(|r| !r.is_table() && !r.is_str())
-                {
-                    return Err("a stage's reviewer is neither a group name nor a table".into());
+                if let Some(r) = stage.get("reviewer") {
+                    if !r.is_object() && !r.is_string() {
+                        return Err("a stage's reviewer is neither a group name nor a table".into());
+                    }
+                    if r.is_object() {
+                        selectors(r)?;
+                    }
+                }
+                if stage.get("main").is_some_and(|v| !v.is_string()) {
+                    return Err("main must be a string".into());
+                }
+                for key in ["proof", "carry"] {
+                    if let Some(list) = stage.get(key)
+                        && !list
+                            .as_array()
+                            .is_some_and(|a| a.iter().all(Value::is_string))
+                    {
+                        return Err(format!("{key} must be a string list"));
+                    }
                 }
             }
         }
@@ -682,32 +720,177 @@ mod tests {
     }
 }
 
-/// Internal judge input. The rules unit owns both the document and its archive.
+/// Only the retained document can supply a production policy. No deserializer
+/// or external struct literal can construct the judge input.
 #[derive(Debug)]
 pub struct PolicyDoc {
-    pub revision: u64,
-    pub rows: Result<Policy, String>,
+    revision: u64,
+    rows: Result<Policy, String>,
 }
 
 impl PolicyDoc {
-    pub fn retained(
-        revision: u64,
-        current: &serde_json::Value,
-        archive: Option<&serde_json::Value>,
-        read: impl FnOnce(&serde_json::Value) -> Result<Policy, String>,
-    ) -> Self {
+    const RULES: &'static str = "doc.rules.rules";
+
+    pub async fn read(hub: &dyn Hub, section: &str) -> Result<Self, String> {
+        let current = hub
+            .doc_get(Self::RULES)
+            .await
+            .map_err(|_| "rules unavailable")?
+            .ok_or("no rules")?;
+        let kept = hub.doc_get_at(Self::RULES, current.revision).await;
+        Ok(Self::retained(
+            &current,
+            kept.as_ref().ok().and_then(Option::as_ref),
+            section,
+        ))
+    }
+
+    fn retained(current: &Doc, kept: Option<&Doc>, section: &str) -> Self {
+        let revision = current.revision.0;
         let rows = (|| {
-            let kept = archive.ok_or("no archive")?;
+            let kept = kept.ok_or("no retained rules revision")?;
             if revision == 0
-                || kept["event"]["revision"].as_u64() != Some(revision)
-                || kept.get("document") != Some(current)
+                || current.name != Self::RULES
+                || kept.name != current.name
+                || kept.revision != current.revision
+                || kept.value != current.value
             {
-                return Err("rules differ from archive".into());
+                return Err("rules differ from retained revision".into());
             }
-            let policy = read(current)?;
-            policy.validate()?;
-            Ok(policy)
+            Policy::decode(current.value.get(section).ok_or("review rows missing")?)
         })();
         Self { revision, rows }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn rows(&self) -> Result<&Policy, &str> {
+        self.rows.as_ref().map_err(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(text: &str, revision: u64) -> Self {
+        Self {
+            revision,
+            rows: Policy::parse(text),
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use crate::{
+        review_facts::{Change, Fact},
+        review_judge::{Outcome, judge},
+    };
+    use hgl_ai_kit::{Revision, Time, hub::memory::MemoryHub};
+    use serde_json::json;
+
+    fn document() -> Doc {
+        Doc {
+            name: PolicyDoc::RULES.into(),
+            revision: Revision(7),
+            created: Time::UNIX_EPOCH,
+            value: json!({"fixture":toml::from_str::<toml::Table>(DEC19).unwrap()}),
+        }
+    }
+
+    fn rejected(doc: &PolicyDoc) {
+        let change = Change {
+            repo: Fact::Known("demo".into()),
+            authors: Fact::Known(vec!["gpt".into()]),
+            contributors: Fact::Known(vec!["author".into()]),
+            signers: Fact::Known(vec![]),
+            class: Fact::Unknown("missing".into()),
+            risk: Fact::Unknown("missing".into()),
+            last_finding: Fact::Known(None),
+        };
+        let j = judge(Ok(doc), &change, &[]);
+        assert!(matches!(j.outcome, Outcome::Unreadable(_)), "{j}");
+        assert!(
+            j.to_string()
+                .contains(&format!("policy r{}", doc.revision()))
+        );
+    }
+
+    #[test]
+    fn retained_json_rejects_positional_or_null_selectors_before_decoding() {
+        let d = document();
+        assert!(PolicyDoc::retained(&d, Some(&d), "fixture").rows().is_ok());
+        for (path, bad) in [
+            ("/rule/0/path/0/stage/0/reviewer", json!([])),
+            ("/rule/0/path/0/stage/0/reviewer", json!(null)),
+            ("/rule/0/path/0/stage/0/reviewer", json!({"model":null})),
+            ("/rule/0/path/0/stage/0/reviewer", json!("missing")),
+            ("/rule/0/path/0/stage/0/proof", json!([{"bridge":null}])),
+            ("/rule/0/path/0/stage", json!([])),
+            ("/rule/0/when", json!([])),
+            ("/rule/0/when/authors_within", json!(null)),
+            ("/reviewers/first", json!([])),
+            ("/reviewers/first/model", json!(null)),
+            ("/reviewers/first/model", json!([])),
+        ] {
+            let mut d = d.clone();
+            *d.value["fixture"].pointer_mut(path).unwrap() = bad;
+            rejected(&PolicyDoc::retained(&d, Some(&d), "fixture"));
+        }
+    }
+
+    #[test]
+    fn judgement_rechecks_revision_stages_and_groups() {
+        let p = Policy::parse(DEC19).unwrap();
+        rejected(&PolicyDoc {
+            revision: 0,
+            rows: Ok(p.clone()),
+        });
+        let mut missing = p.clone();
+        missing.reviewers.clear();
+        rejected(&PolicyDoc {
+            revision: 1,
+            rows: Ok(missing),
+        });
+        let mut empty = p;
+        empty.rule[0].path[0].stage.clear();
+        rejected(&PolicyDoc {
+            revision: 1,
+            rows: Ok(empty),
+        });
+    }
+
+    #[test]
+    fn retained_revision_must_match_whole_rules_document_name_and_revision() {
+        let d = document();
+        rejected(&PolicyDoc::retained(&d, None, "fixture"));
+        for change in [
+            |k: &mut Doc| k.revision = Revision(6),
+            |k: &mut Doc| k.name = "doc.rules.other".into(),
+            |k: &mut Doc| k.value["holds"] = json!([]),
+        ] {
+            let mut kept = d.clone();
+            change(&mut kept);
+            rejected(&PolicyDoc::retained(&d, Some(&kept), "fixture"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_public_rules_revisions_are_needed() {
+        let (hub, _) = MemoryHub::scripted();
+        let reader = hub.connect("lander");
+        assert!(PolicyDoc::read(&reader, "fixture").await.is_err());
+        let writer = hub.connect("rules");
+        let rev = writer
+            .doc_create(PolicyDoc::RULES, document().value)
+            .await
+            .unwrap();
+        let doc = PolicyDoc::read(&reader, "fixture").await.unwrap();
+        assert_eq!(doc.revision(), rev.0);
+        assert!(doc.rows().is_ok());
+        writer
+            .doc_update(PolicyDoc::RULES, json!({}), rev)
+            .await
+            .unwrap();
+        rejected(&PolicyDoc::read(&reader, "fixture").await.unwrap());
     }
 }

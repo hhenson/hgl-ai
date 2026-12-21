@@ -1,6 +1,6 @@
 use super::*;
 use crate::review_judge::{Outcome, judge};
-use crate::review_policy::{DEC14, DEC19, Policy, PolicyDoc};
+use crate::review_policy::{DEC14, DEC19, PolicyDoc};
 use hgl_ai_kit::Place;
 
 const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
@@ -71,10 +71,7 @@ fn check(events: &[Message], disjoint: bool) -> Checked<'static> {
 }
 
 fn policy(revision: u64, text: &str) -> PolicyDoc {
-    PolicyDoc {
-        revision,
-        rows: Policy::parse(text),
-    }
+    PolicyDoc::fixture(text, revision)
 }
 
 #[test]
@@ -205,5 +202,12 @@ fn a_pin_worker_wrote_without_a_model() {
     pin.body["role"] = json!("pin-updater");
     let facts = check(&[pin, review(41, false, MAIN)], true);
     assert_eq!(facts.change.authors, Fact::Known(vec![]));
-    assert!(judge(Ok(&policy(1, DEC19)), &facts.change, &facts.receipts).holds());
+    for text in [DEC14, DEC19] {
+        let j = judge(Ok(&policy(1, text)), &facts.change, &facts.receipts);
+        assert!(
+            matches!(j.outcome, Outcome::Holds{ref rule,..} if rule=="other-family"),
+            "{j}"
+        );
+    }
+    assert!(Writers::chain(&target(), &[], |s| s == BASE).is_err());
 }

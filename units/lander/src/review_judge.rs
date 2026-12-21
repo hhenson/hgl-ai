@@ -192,17 +192,17 @@ pub(crate) fn judge_with(
             };
         }
     };
-    let revision = Some(doc.revision);
-    let parsed = match doc.rows.as_ref() {
+    let revision = Some(doc.revision());
+    let parsed = match doc.rows() {
         Ok(p) => p,
         Err(why) => {
             return Judgement {
                 revision,
-                outcome: Outcome::Unreadable(why.clone()),
+                outcome: Outcome::Unreadable(why.to_owned()),
             };
         }
     };
-    if doc.revision == 0 || parsed.validate().is_err() {
+    if doc.revision() == 0 || parsed.validate().is_err() {
         return Judgement {
             revision,
             outcome: Outcome::Unreadable("invalid rules revision or review rows".into()),
@@ -287,7 +287,7 @@ impl<'a> Normal<'a> {
 }
 
 fn alternatives(globs: &[String]) -> String {
-    globs.join("|")
+    single_line(&globs.join("|"), SHOWN)
 }
 
 fn any_glob(globs: &[String], text: &str) -> bool {

@@ -5,10 +5,7 @@ use super::*;
 use crate::review_policy::{DEC14, DEC19};
 
 fn doc(text: &str, revision: u64) -> PolicyDoc {
-    PolicyDoc {
-        revision,
-        rows: Policy::parse(text),
-    }
+    PolicyDoc::fixture(text, revision)
 }
 
 fn known(v: &[&str]) -> Fact<Vec<String>> {
@@ -373,14 +370,6 @@ fn no_policy_in_force_is_missing() {
         j.to_string(),
         "missing: review policy not readable (no review policy)"
     );
-    let current = serde_json::json!({"reason":"changed"});
-    let kept = serde_json::json!({"event":{"revision":2},"document":{}});
-    for archive in [None, Some(&kept)] {
-        let rows = PolicyDoc::retained(2, &current, archive, |_| Policy::parse(DEC19));
-        let j = judge(Ok(&rows), &gpt_change(), &[]);
-        assert!(!j.holds());
-        assert!(j.to_string().contains("policy r2"));
-    }
     // A document whose text no longer parses (the struct built by hand) is unreadable too.
     let broken = doc("rule = [", 4);
     let j = judge(Ok(&broken), &gpt_change(), &[]);
@@ -799,4 +788,25 @@ fn a_miss_names_the_stage_after_the_longest_filled_prefix() {
     let mut all = receipts.to_vec();
     all.push(astra(3, "r3", "high"));
     assert!(judge(Ok(&doc(text, 1)), &gpt_change(), &all).holds());
+}
+
+#[test]
+fn glob_diagnostics_are_bounded_redacted_and_one_line() {
+    let glob = "first\u{2028}second";
+    let text = DEC19
+        .replace("gemini-*-neon*", glob)
+        .replace("gpt-*-sol", "token=example");
+    let refusal = line(&text, 1, &gpt_change(), &[neon(1, "r7")]);
+    assert!(
+        !refusal.contains('\u{2028}') && !refusal.contains("token=example"),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains(r"first\u{2028}second") && refusal.contains("[redacted]"),
+        "{refusal}"
+    );
+    assert!(alternatives(&vec!["a".repeat(100); 32]).len() <= SHOWN);
+    let mut exact = neon(1, "r7");
+    exact.model = glob.into();
+    assert!(line(&text, 1, &gpt_change(), &[exact, carbon(2, "r8")]).starts_with("holds"));
 }

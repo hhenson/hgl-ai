@@ -208,18 +208,17 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let h = hub.connect("lander");
     let r = Rig::new().await?;
     let (ask, facts) = dispatch_inputs(&r);
-    let old = PolicyDoc {
-        revision: 7,
-        rows: Ok(toml::from_str(include_str!(
-            "../src/review_policy/2026-12-14.toml"
-        ))?),
-    };
-    let new = PolicyDoc {
-        revision: 12,
-        rows: Ok(toml::from_str(include_str!(
-            "../src/review_policy/2026-12-19.toml"
-        ))?),
-    };
+    use hgl_ai_kit::Hub;
+    let rules = hub.connect("rules");
+    let fixture =
+        |text: &str| serde_json::json!({"fixture":toml::from_str::<toml::Table>(text).unwrap()});
+    let rev = rules
+        .doc_create(
+            "doc.rules.rules",
+            fixture(include_str!("../src/review_policy/2026-12-14.toml")),
+        )
+        .await?;
+    let old = PolicyDoc::read(&h, "fixture").await.unwrap();
     let check = judge(Ok(&old), &facts.change, &facts.receipts);
     assert!(check.holds());
     let mut stale = r.staged.clone();
@@ -254,6 +253,15 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     );
     r.remote.push_ref_fenced(&r.staged, &r.mark).await?;
     drop(saved);
+    let next = rules
+        .doc_update(
+            "doc.rules.rules",
+            fixture(include_str!("../src/review_policy/2026-12-19.toml")),
+            rev,
+        )
+        .await?;
+    let new = PolicyDoc::read(&h, "fixture").await.unwrap();
+    assert_eq!(new.revision(), next.0);
     let current = judge(Ok(&new), &facts.change, &facts.receipts);
     assert!(!current.holds());
     let restarted = r.restart().await?;
@@ -271,7 +279,7 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
         .unwrap()
         .to_string();
     assert_eq!(refusal, current.to_string());
-    assert!(refusal.contains("policy r12") && refusal.contains("final missing"));
+    assert!(refusal.contains(&format!("policy r{next}")) && refusal.contains("final missing"));
     Ok(())
 }
 
