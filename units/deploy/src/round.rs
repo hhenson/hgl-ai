@@ -256,7 +256,7 @@ impl Deployer<'_, '_> {
         )
     }
 
-    async fn verify(&self) -> Result<Value> {
+    async fn verify(&self) -> Result<(Value, Option<String>)> {
         let f = self.flight;
         let op = f.op();
         let (mut p, _) = Plan::load(self.proof.hub).await?;
@@ -333,13 +333,21 @@ impl Deployer<'_, '_> {
                     "changed verdict {id}"
                 );
             }
-            self.proof.check(&p, &op.unit, &entry).await?;
+            let mut checked = self.proof.check(&p, &op.unit, &entry).await?;
+            ensure!(
+                f.proof
+                    .as_ref()
+                    .is_none_or(|reserved| reserved == &checked.proof),
+                "changed deployment proof"
+            );
+            let record = checked
+                .records
+                .remove(&f.platform)
+                .context("missing target build")?;
+            return Ok((record, Some(checked.proof)));
         }
-        Ok(self
-            .proof
-            .build(&p, op, &f.platform, &f.without)
-            .await?
-            .record)
+        let build = self.proof.build(&p, op, &f.platform, &f.without).await?;
+        Ok((build.record, None))
     }
 
     async fn recover(&mut self, keys: &proto::HostKeys) -> Result<()> {
@@ -423,7 +431,7 @@ impl Deployer<'_, '_> {
             // the exact signed pair, never issue a new install over it.
             return self.reconcile(false).await;
         }
-        let build = match self.verify().await {
+        let (build, staged) = match self.verify().await {
             Ok(v) => v,
             Err(e) => return self.cancel(&e.to_string()).await,
         };
@@ -438,8 +446,14 @@ impl Deployer<'_, '_> {
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
         self.enter(State::Installing).await?;
         // The ticket and intent can both outlive an earlier proof.
-        if let Err(e) = self.verify().await {
-            return self.cancel(&e.to_string()).await;
+        match self.verify().await {
+            // Orders saved before proof fingerprints still need a stable
+            // selection over both sides of the helper call.
+            Ok((_, live)) if live != staged => {
+                return self.cancel("changed deployment proof").await;
+            }
+            Err(e) => return self.cancel(&e.to_string()).await,
+            Ok(_) => {}
         }
         let _ = self.local.install().await;
         self.reconcile(true).await

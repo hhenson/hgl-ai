@@ -241,6 +241,7 @@ impl Deploy {
         }
         let mut selected = proof.refresh_waits(p).await;
         let mut stalled = None;
+        let mut proofs = Map::new();
         // A signed order and an override pin exact builds. Once a retry
         // was accepted for a replaced build, only a new order can name
         // the successor. Keep the original pin out of scheduling.
@@ -265,6 +266,14 @@ impl Deploy {
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
+        if let Some(target) = override_roll
+            .map(|r| &r.unit)
+            .or_else(|| signed_target.map(|op| &op.unit))
+        {
+            p.stalled.remove(target);
+        } else {
+            p.stalled.clear();
+        }
         let queued = !p.retries.is_empty();
         if let Some(roll) = override_roll {
             proof
@@ -344,13 +353,15 @@ impl Deploy {
             let mut release = Release::default();
             for unit in units {
                 match proof.admit(p, &unit, signed_target, &hosts).await {
-                    Ok(entry) => {
+                    Ok((entry, fingerprint)) => {
+                        proofs.insert(unit.clone(), fingerprint);
                         release.units.insert(unit, entry);
                     }
                     Err(e) => {
                         if let Some(r) = e.downcast_ref::<Replaced>() {
                             r.recover(p);
                         }
+                        p.stalled.entry(unit).or_insert_with(|| e.to_string());
                         stalled.get_or_insert(e);
                     }
                 }
@@ -422,6 +433,7 @@ impl Deploy {
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
                         .and_then(|_| proof.compatible(&op, &hosts, p))
                 {
+                    p.stalled.insert(unit.clone(), e.to_string());
                     if started {
                         return Err(e);
                     }
@@ -437,6 +449,11 @@ impl Deploy {
                     "unknown prior build for {unit} on {name}"
                 );
                 proof.build(p, &op, &host.platform, &a.without).await?;
+                let fingerprint = if forced {
+                    None
+                } else {
+                    Some(proofs.remove(&unit).context("missing admission proof")?)
+                };
                 let signed = if let Some(s) = signed {
                     ensure!(s.order.operation == op, "signed target changed");
                     s.clone()
@@ -455,6 +472,7 @@ impl Deploy {
                     without: a.without.clone(),
                     force: roll.and_then(|r| r.force.clone()),
                     request: req.map(|(id, _)| id.clone()),
+                    proof: fingerprint,
                 });
                 return Ok(());
             }
@@ -476,7 +494,7 @@ impl Proof<'_> {
         unit: &str,
         signed: Option<&Operation>,
         hosts: &Map<String, Host>,
-    ) -> Result<Entry> {
+    ) -> Result<(Entry, String)> {
         let entry = p.candidate(unit, signed)?;
         for (name, host) in hosts {
             if signed.is_none_or(|op| op.host == *name) && host.units.contains_key(unit) {
@@ -487,8 +505,8 @@ impl Proof<'_> {
                 );
             }
         }
-        self.check(p, unit, &entry).await?;
-        Ok(entry)
+        let checked = self.check(p, unit, &entry).await?;
+        Ok((entry, checked.proof))
     }
 
     async fn host(&self, key: &str) -> Result<Host> {
@@ -501,7 +519,15 @@ impl Proof<'_> {
 
     // Select retries without requiring a complete candidate: a missing
     // build or verdict can itself be the reason we need a retry.
-    async fn retry_pending(&self, p: &mut Plan, selected: Set<String>, tests: bool) -> Result<()> {
+    async fn retry_pending(
+        &self,
+        p: &mut Plan,
+        mut selected: Set<String>,
+        tests: bool,
+    ) -> Result<()> {
+        if tests {
+            self.include_inputs(p, &mut selected).await;
+        }
         // Recompute the invalid dependency from live proof. Older queues
         // can name a still-current package or verdict instead.
         let mut needed = Map::new();
@@ -537,7 +563,7 @@ impl Proof<'_> {
             // through a prior dispatch, even for historical packed inputs.
             let mut id = &root;
             while !needed.contains_key(id) {
-                needed.insert(id.clone(), root.clone());
+                needed.insert(id.clone(), (root.clone(), build));
                 let Some(next) = p.retried.get(id) else {
                     break;
                 };
@@ -592,12 +618,16 @@ impl Proof<'_> {
                     p.retries.remove(&id);
                     // A legacy selection can still point at the start of
                     // the chain. It must yield on the same refusal.
-                    let root = &needed[&id];
+                    let root = &needed[&id].0;
                     p.waiting.insert(root.clone(), root.clone());
                     p.waiting.insert(id.clone(), id);
                     continue;
                 }
-                bail!("req.{unit}.again refused");
+                let reason = format!("req.{unit}.again refused");
+                if let Some(a) = p.builds.get(needed[&id].1) {
+                    p.stalled.insert(a.unit.clone(), reason.clone());
+                }
+                bail!(reason);
             }
             let reply = reply.value.unwrap_or_default();
             let new = reply["id"]
@@ -606,7 +636,7 @@ impl Proof<'_> {
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
             if unit == "builder" {
-                if side_roots.contains(&needed[&id]) {
+                if side_roots.contains(&needed[&id].0) {
                     p.side_attempts.entry(new.into()).or_default();
                 } else if !p.builds.contains_key(new) {
                     p.build_dispatches.entry(new.into()).or_insert(p.seq);
