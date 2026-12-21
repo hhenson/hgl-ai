@@ -469,7 +469,8 @@ struct Seen {
     source: bool,
     /// Every live record of the seat is a reviewer of that family and model.
     live: bool,
-    /// The bridge stamped an effort the live seat does not serve.
+    /// The bridge stamped an effort some live record of the seat does not
+    /// serve. Every record counts: a seat on two hosts has no binding.
     effort_conflict: bool,
 }
 
@@ -895,7 +896,6 @@ impl VerifiedReviews {
             // evidence fold keys it; credit keeps the strict match below.
             let same_repo = repo_key(&r.repo) == repo_key(repo);
             if gate {
-                let live_effort = binding(&hosts, &r).map(|(_, effort, _)| effort);
                 seen.insert(
                     seq,
                     Seen {
@@ -918,7 +918,11 @@ impl VerifiedReviews {
                             && crate::state::forwarded_from(item.msg_id.as_deref()).is_none(),
                         live: seats.live_reviewer(&r),
                         effort_conflict: note.receipt_effort.as_ref().is_some_and(|stamped| {
-                            live_effort.is_some_and(|live| live.as_ref() != Some(stamped))
+                            hosts
+                                .iter()
+                                .flat_map(|h| &h.seats)
+                                .filter(|s| s.seat == r.reviewer)
+                                .any(|s| s.effort.as_ref() != Some(stamped))
                         }),
                     },
                 );

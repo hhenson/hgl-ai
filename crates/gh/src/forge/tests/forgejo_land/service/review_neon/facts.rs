@@ -994,3 +994,128 @@ async fn an_original_gone_by_its_reread_keeps_an_unread_record() {
         ]
     );
 }
+
+// The stamped effort is checked against every live record of the seat. A
+// seat on two hosts has no single binding, and that never hides a conflict
+// (r18 receipt 136136 item 1).
+#[tokio::test]
+async fn a_stamped_effort_is_checked_against_every_live_record() {
+    for (second, stamped, agrees) in [
+        ("high", "low", false),
+        ("low", "low", false),
+        ("low", "high", false),
+        ("high", "high", true),
+    ] {
+        let r = Box::pin(Rig::new()).await;
+        reviewers(&r, "high").await;
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        host.host = "second".into();
+        host.seats.retain(|s| s.seat.as_str() == ASTRA.0);
+        host.seats[0].effort = Some(second.into());
+        r.b.host_put(&host).await.unwrap();
+        assert_eq!(r.b.hosts().await.unwrap().len(), 2);
+        let mut note = review_note(&r, ASTRA, Family::Gpt, Verdict::Clean, "two hosts");
+        note.receipt_effort = Some(stamped.into());
+        let seq = r.b.send(&note).await.unwrap().seq;
+        let read = report(&r).await;
+        let fact = read.receipts.iter().find(|f| f.seq == seq).unwrap();
+        let case = format!("{second}/{stamped}: {:?}", fact.proof);
+        match &fact.proof {
+            ProofFact::Proven {
+                kind: Proof::Stamp, ..
+            } => assert!(agrees, "{case}"),
+            ProofFact::Refused(why) => {
+                assert!(!agrees, "{case}");
+                assert!(
+                    why.starts_with("the stamped effort is not the effort of the live seat; "),
+                    "{case}"
+                );
+            }
+            _ => panic!("{case}"),
+        }
+    }
+}
+
+// Each review base has its own ancestry result: on main, off main (also when
+// the scratch repository lacks the commit) or not read (r18 receipt 136136
+// item 3).
+#[tokio::test]
+async fn each_review_base_keeps_its_own_ancestry_result() {
+    let r = Box::pin(Rig::new()).await;
+    let repos = &r.fx.repos;
+    let absent = "c".repeat(40);
+    let damaged = repos.pull(9, "damaged.txt");
+    let dir = repos.work.join(".git");
+    let object = dir.join("objects").join(&damaged[..2]).join(&damaged[2..]);
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, "damaged").unwrap();
+    let evidence = check::Evidence {
+        reviews: [&repos.base, &r.head, &absent, &damaged]
+            .into_iter()
+            .map(|base| check::Review {
+                seq: 1,
+                reviewer: "r3".into(),
+                family: Family::Gemini,
+                model: MODEL.into(),
+                head: r.head.clone(),
+                clean: true,
+                waiver_reason: None,
+                review_base: Some(base.clone()),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (on_main, unread) = check::bases_on_main(&dir, &repos.base, &evidence).await;
+    assert_eq!(on_main.iter().collect::<Vec<_>>(), [&repos.base]);
+    assert_eq!(
+        unread.into_iter().collect::<Vec<_>>(),
+        [(damaged, "git merge-base failed".to_owned())]
+    );
+    // Without main itself, no base is known to be off it.
+    let (on_main, unread) = check::bases_on_main(&dir, &"d".repeat(40), &evidence).await;
+    assert!(on_main.is_empty());
+    assert_eq!(unread.len(), 4, "{unread:?}");
+}
+
+// The whole land check on Claude-authored work with one independent delta:
+// a base off main, then a main that cannot be read. The summary and the
+// refusal agree in both (r18 receipt 136136 item 2).
+#[tokio::test]
+async fn item_two_reports_one_ancestry_result_for_a_delta() {
+    let mut r = Box::pin(Rig::new()).await;
+    Box::pin(shared(&mut r)).await;
+    authored_by(&r, Family::Claude).await;
+    let mut note = review_note(&r, ("r3", MODEL), Family::Gemini, Verdict::Clean, "delta");
+    let mut body = crate::state::parse_receipt(&note.body).unwrap();
+    body.review_base = Some("c".repeat(40));
+    note.body = serde_json::to_string(&body).unwrap();
+    r.seat.send(&note).await.unwrap();
+    let read = report(&r).await;
+    let item = &read.lines[1];
+    assert_eq!(item.status, Status::Missing, "{}", read.text());
+    assert!(item.record.contains("has a review base not on main"));
+    assert!(
+        item.record
+            .contains("delta base cccccccccccc is not on main")
+    );
+    assert!(!item.record.contains("not read"), "{}", read.text());
+
+    let alpha = r.s.resolved_repos.get_mut("alpha").unwrap();
+    alpha.clone_url.push_str("-gone");
+    let read = report(&r).await;
+    let item = &read.lines[1];
+    assert_eq!(item.status, Status::Missing, "{}", read.text());
+    assert!(
+        item.record
+            .contains("has a review base whose ancestry was not read: "),
+        "{}",
+        read.text()
+    );
+    assert!(
+        item.record
+            .contains("delta base cccccccccccc: ancestry not read: "),
+        "{}",
+        read.text()
+    );
+    assert!(!item.record.contains("not on main"), "{}", read.text());
+}

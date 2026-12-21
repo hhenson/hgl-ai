@@ -751,8 +751,9 @@ pub struct Facts {
     pub same_patch: Read<Option<carry::SamePatch>>,
     /// The review bases of delta receipts that are on `main`.
     pub bases_on_main: BTreeSet<String>,
-    /// Why no base ancestry was read, so none is known not to be on main.
-    pub(crate) bases_unread: Option<String>,
+    /// The review bases whose ancestry was not read, and why: they give no
+    /// credit, but are not known to be off `main`.
+    pub(crate) bases_unread: BTreeMap<String, String>,
     pub verdicts: Read<Verdicts>,
     /// The forge's review threads (item 4).
     pub threads: Read<Threads>,
@@ -979,6 +980,19 @@ pub struct RefusedOriginal {
     pub why: Vec<String>,
 }
 
+/// Why a delta on `base` gives no credit, for item 2's summary and refusals:
+/// the base is off main, or its ancestry was not read. `None`: it is on main.
+fn base_refusal(f: &Facts, base: &str) -> Option<String> {
+    if f.bases_on_main.contains(base) {
+        return None;
+    }
+    let short = base.get(..12).unwrap_or(base);
+    Some(match f.bases_unread.get(base) {
+        Some(why) => format!("delta base {short}: ancestry not read: {why}"),
+        None => format!("delta base {short} is not on main"),
+    })
+}
+
 /// Each clean original at the head that item 2 takes no credit from: its fact
 /// record under the unchanged GPT-only rule, the stamp and live seat check,
 /// the author seats, the excluded families and the delta base. A copy that
@@ -1043,21 +1057,8 @@ fn refused_originals(f: &Facts, head: &str, excluded: &BTreeSet<Family>) -> Vec<
                 ),
             );
         }
-        if let Some(base) = r
-            .review_base
-            .as_ref()
-            .filter(|b| !f.bases_on_main.contains(*b))
-        {
-            let base = base.get(..12).unwrap_or(base);
-            add(
-                r.seq,
-                false,
-                &r.reviewer,
-                match &f.bases_unread {
-                    Some(why) => format!("delta base {base}: ancestry not read: {why}"),
-                    None => format!("delta base {base} is not on main"),
-                },
-            );
+        if let Some(why) = r.review_base.as_ref().and_then(|b| base_refusal(f, b)) {
+            add(r.seq, false, &r.reviewer, why);
         }
     }
     out.into_values().collect()
@@ -1318,9 +1319,15 @@ fn receipt_record<'a>(
             names(excluded.iter().copied())
         )
     } else if let Some(r) = at_head.first() {
+        let unread = r.review_base.as_ref().and_then(|b| f.bases_unread.get(b));
         format!(
-            "the clean delta receipt from {} (seq {}) has a review base not on main",
-            r.reviewer, r.seq
+            "the clean delta receipt from {} (seq {}) has a review base {}",
+            r.reviewer,
+            r.seq,
+            match unread {
+                Some(why) => format!("whose ancestry was not read: {why}"),
+                None => "not on main".to_owned(),
+            }
         )
     } else {
         format!(
@@ -2119,26 +2126,57 @@ async fn remote_main(dir: &std::path::Path, url: &str, auth: history::GitRead<'_
     Ok(main.to_ascii_lowercase())
 }
 
+/// The review bases of the evidence.
+fn review_bases(evidence: &Evidence) -> BTreeSet<&String> {
+    evidence
+        .reviews
+        .iter()
+        .filter_map(|r| r.review_base.as_ref())
+        .collect()
+}
+
+/// The review bases on `main`, and those whose ancestry was not read, with
+/// why. Every other base is off `main`.
 pub(crate) async fn bases_on_main(
     dir: &std::path::Path,
     main: &str,
     evidence: &Evidence,
-) -> BTreeSet<String> {
-    let mut bases = BTreeSet::new();
-    for base in evidence
-        .reviews
-        .iter()
-        .filter_map(|r| r.review_base.as_ref())
-    {
-        if ancestor(dir, base, main).await {
-            bases.insert(base.clone());
+) -> (BTreeSet<String>, BTreeMap<String, String>) {
+    let mut on_main = BTreeSet::new();
+    let mut unread = BTreeMap::new();
+    for base in review_bases(evidence) {
+        match base_on_main(dir, base, main).await {
+            Ok(true) => {
+                on_main.insert(base.clone());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                unread.insert(base.clone(), reason(&e));
+            }
         }
     }
-    bases
+    (on_main, unread)
 }
 
-async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
-    check_head(base).is_ok() && history::is_ancestor(dir, base, main).await.unwrap_or(false)
+/// `dir` holds the whole history of `main`, so a base commit it lacks is off
+/// main. Any other failed read is an error.
+async fn base_on_main(dir: &std::path::Path, base: &str, main: &str) -> Result<bool> {
+    if check_head(base).is_err() {
+        return Ok(false);
+    }
+    let read = history::is_ancestor(dir, base, main).await;
+    if read.is_err() && object(dir, main).await? == Some(0) && object(dir, base).await? == Some(1) {
+        return Ok(false);
+    }
+    read
+}
+
+/// The exit code of Git's object lookup: 0 present, 1 absent.
+async fn object(dir: &std::path::Path, sha: &str) -> Result<Option<i32>> {
+    Ok(history::run(dir, &["cat-file", "-e", sha], None)
+        .await?
+        .status
+        .code())
 }
 
 /// Read the controller's notes (and the coordinator's) once, as the gate reads receipts.
@@ -2287,22 +2325,23 @@ impl<F: Forge> Gather<'_, F> {
                     Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
-                let bases = bases_on_main(dir, main, &evidence).await;
+                let (on_main, unread) = bases_on_main(dir, main, &evidence).await;
                 self.phases.add("local git", start.elapsed());
-                (changes, merges, bases, None)
+                (changes, merges, on_main, unread)
             }
-            (Err(e), _, _) | (_, Err(e), _) => (
-                Err(e.clone()),
-                Err(e.clone()),
-                BTreeSet::new(),
-                Some(e.clone()),
-            ),
-            (_, _, None) => (
-                Err("no head".to_string()),
-                Err("no head".to_string()),
-                BTreeSet::new(),
-                Some("no head".to_string()),
-            ),
+            (git, main, _) => {
+                let e = git
+                    .as_ref()
+                    .err()
+                    .or(main.as_ref().err())
+                    .cloned()
+                    .unwrap_or_else(|| "no head".to_string());
+                let unread = review_bases(&evidence)
+                    .into_iter()
+                    .map(|base| (base.clone(), e.clone()))
+                    .collect();
+                (Err(e.clone()), Err(e), BTreeSet::new(), unread)
+            }
         };
         let rest = if scope.include_gate() {
             Box::pin(self.rest(pr, head.as_deref(), &pull)).await

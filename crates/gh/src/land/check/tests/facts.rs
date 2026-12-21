@@ -178,31 +178,72 @@ fn an_unread_proof_records_the_original_delivery_never_a_copy() {
     );
 }
 
-// With no base ancestry read, a delta base is not known to be off main: item
-// 2 says so, not that the base is not on main (r16 review 11749 item 5).
+// Item 2's summary and refusal take one ancestry result for each delta base,
+// with no carry to hold the item: an unread base is not said to be off main,
+// a base off main is, and neither gives credit (r16 review 11749 item 5; r18
+// receipt 136136 items 2 and 3).
 #[test]
 fn an_unread_base_ancestry_is_not_a_base_off_main() {
     let r = merge_cases();
     let c = case(&r, "hgl_core", 430);
     let mut f = merge_only(&r, c);
+    f.carry = Ok(None);
+    let head = f.head().unwrap().to_owned();
     let mut delta = f.evidence.reviews.iter().find(|r| r.clean).unwrap().clone();
-    delta.head = f.head().unwrap().to_owned();
+    delta.head = head.clone();
     delta.seq = 901;
     delta.family = Family::Kimi;
     delta.review_base = Some(c.head.clone());
-    f.evidence.reviews.push(delta);
-    f.bases_unread = Some("git fetch failed".into());
-    let report = alone(&f);
-    let item = &line(&report, 2).record;
+    let mut other = delta.clone();
+    other.seq = 902;
+    other.review_base = Some(c.main.clone());
     let base = &c.head[..12];
-    assert!(
-        item.contains(&format!(
-            "delta base {base}: ancestry not read: git fetch failed"
-        )),
-        "{}",
-        report.text()
+    let off = "has a review base not on main";
+
+    // One delta, unread: neither message says it is off main.
+    f.evidence.reviews = vec![delta.clone()];
+    f.bases_unread = BTreeMap::from([(c.head.clone(), "git fetch failed".into())]);
+    let report = refused(&f, 2, Status::Missing, "unread delta base");
+    let item = &line(&report, 2).record;
+    for named in [
+        "(seq 901) has a review base whose ancestry was not read: git fetch failed",
+        &format!("delta base {base}: ancestry not read: git fetch failed"),
+    ] {
+        assert!(item.contains(named), "{named}: {item}");
+    }
+    assert!(!item.contains("not on main"), "{item}");
+
+    // With a second delta off main, each keeps its own reason.
+    f.evidence.reviews = vec![delta.clone(), other];
+    let report = refused(&f, 2, Status::Missing, "unread and off-main bases");
+    let why: Vec<_> = report.refused.iter().map(|r| (r.seq, &r.why[..])).collect();
+    assert_eq!(
+        why,
+        [
+            (
+                901,
+                &[format!(
+                    "delta base {base}: ancestry not read: git fetch failed"
+                )][..]
+            ),
+            (
+                902,
+                &[format!("delta base {} is not on main", &c.main[..12])][..]
+            ),
+        ]
     );
-    assert!(!item.contains("is not on main"), "{}", report.text());
+
+    // A proven base off main: both messages say so.
+    f.evidence.reviews = vec![delta];
+    f.bases_unread.clear();
+    let report = refused(&f, 2, Status::Missing, "delta base off main");
+    let item = &line(&report, 2).record;
+    assert!(item.contains(off), "{item}");
+    assert!(
+        item.contains(&format!("delta base {base} is not on main")),
+        "{item}"
+    );
+    assert!(!item.contains("not read"), "{item}");
 }
 
 // Under an owner request, a clean original at the target head on an earlier
