@@ -10,6 +10,7 @@ use crate::{
 use hgl_ai_kit::{Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -53,6 +54,8 @@ pub(crate) struct Seen {
     main: String,
     // Absent only for a targeted finding with an unverified stamp.
     reviewer: Option<Seat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unverified_finding: Option<String>,
     model: String,
     family: String,
     effort: Option<String>,
@@ -202,6 +205,16 @@ impl Seen {
             Err(why) => anyhow::bail!(why),
         };
         let verified = reviewer.is_some();
+        // A bad stamp gives us no trusted checkout key. Match #2410's
+        // fixed envelope and complete body without retaining raw evidence.
+        let unverified_finding = if verified {
+            None
+        } else {
+            let mut stamp = m.env.fixed();
+            stamp["id"] = Value::Null;
+            let bytes = serde_json::to_vec(&(stamp, b))?;
+            Some(format!("{:x}", Sha256::digest(bytes)))
+        };
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             seq: m.place.seq,
@@ -210,6 +223,7 @@ impl Seen {
             head: head.into(),
             main: text("main"),
             reviewer,
+            unverified_finding,
             model: text("model"),
             family: text("family"),
             effort: b["receipt_effort"]
@@ -395,12 +409,20 @@ impl Proofs {
         let mut answered = BTreeMap::new();
         let mut revoked = BTreeSet::new();
         let mut findings_seen = BTreeSet::new();
+        let mut unverified_findings = BTreeSet::new();
         let mut last_finding = None;
         let mut conflict = false;
         let mut proofs: Vec<_> = self.seen.values().collect();
         proofs.sort_by_key(|s| s.seq);
         for s in proofs {
             if s.pr != c.pr {
+                continue;
+            }
+            // Keep the earliest EVT place even when revocation excludes
+            // that original and a later copy carries a new event ID.
+            if let Some(key) = &s.unverified_finding
+                && !unverified_findings.insert(key)
+            {
                 continue;
             }
             let answer = s.request.map(|q| (&s.sender, &s.head, q));

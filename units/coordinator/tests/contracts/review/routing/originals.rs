@@ -16,7 +16,10 @@ async fn finding_53_invalidates_sol_41_even_with_a_bad_stamp_and_a_replay_at_60(
             "reviewer" => finding.body["reviewer"]["role"] = json!("review"),
             "identity" => finding.body["receipt_identity"] = json!(["reviewer", "wrong", ASTRA]),
             "model" => finding.env.model = Some(SOL.into()),
-            _ => finding.body["receipt_checkout"]["main"] = json!(NEXT),
+            _ => {
+                finding.body["receipt_checkout"]["main"] = json!(NEXT);
+                finding.body["evidence"] = json!(format!("{} A", "x".repeat(1200)));
+            }
         }
         play(&ctx, &finding).await;
         assert_eq!(asks(&p).len(), 3, "{defect}");
@@ -36,9 +39,26 @@ async fn finding_53_invalidates_sol_41_even_with_a_bad_stamp_and_a_replay_at_60(
         assert_eq!(asks(&p)[3].body["review"], json!({"round":1}));
         play(&ctx, &receipt(&asks(&p)[3], 63, ASTRA, "clean")).await;
         finding.place.seq = 64;
+        finding.env.id = "copy-of-the-finding".into();
         play(&ctx, &finding).await;
         play(&ctx, &changed(65)).await;
-        assert_eq!(asks(&p).len(), 4);
+        assert_eq!(asks(&p).len(), 4, "{defect}");
+        finding.place.seq = 66;
+        play(&ctx, &finding).await;
+        assert_eq!(asks(&p).len(), 4, "{defect}");
+
+        // A genuinely different finding still sets a cutoff, even when
+        // the untrusted checkout request and rendered text are unchanged.
+        finding.env.id = "another-finding".into();
+        finding.place.seq = 67;
+        match defect {
+            "model" => finding.env.model = Some(NEON.into()),
+            "checkout" => finding.body["evidence"] = json!(format!("{} B", "x".repeat(1200))),
+            _ => finding.body["evidence"] = json!("Another issue"),
+        }
+        play(&ctx, &finding).await;
+        assert_eq!(asks(&p).len(), 5, "{defect}");
+        assert_eq!(decisions(&p, "review")[4].body["binding"]["model"], SOL);
         assert!(decisions(&p, "escalate").is_empty());
         assert!(answering.findings().is_empty());
     }
@@ -46,7 +66,15 @@ async fn finding_53_invalidates_sol_41_even_with_a_bad_stamp_and_a_replay_at_60(
 
 #[tokio::test]
 async fn foreign_revoked_and_other_target_findings_leave_the_first_review_intact() {
-    for case in ["foreign", "revoked", "repo", "task", "pr", "head"] {
+    for case in [
+        "foreign",
+        "revoked",
+        "revoked-bad-stamp",
+        "repo",
+        "task",
+        "pr",
+        "head",
+    ] {
         let (p, unit, ctx, m) = setup_route(19, true, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
@@ -55,7 +83,12 @@ async fn foreign_revoked_and_other_target_findings_leave_the_first_review_intact
         let a = f.env.about.as_mut().unwrap();
         match case {
             "foreign" => f.env.sender = "forge".into(),
-            "revoked" => f.env.sender = "bridge.host-a".into(),
+            "revoked" | "revoked-bad-stamp" => {
+                f.env.sender = "bridge.host-a".into();
+                if case == "revoked-bad-stamp" {
+                    f.env.model = Some(SOL.into());
+                }
+            }
             "repo" => {
                 a.repo = Some("other".into());
                 f.body["repo"] = json!("other");
@@ -81,7 +114,7 @@ async fn foreign_revoked_and_other_target_findings_leave_the_first_review_intact
             assert!(matches!(result, Handled::Refused(_)));
         } else {
             assert_eq!(result, Handled::Done, "{case}");
-            if case == "revoked" {
+            if case.starts_with("revoked") {
                 f.env.id = "copy-of-revoked-answer".into();
             }
             f.place.seq = 60;
