@@ -22,8 +22,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   establish `Proof::Key`. The bridge owns the checkout stamp.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
-  head. A return requires a newer push (#2791). Recompute both names of a
-  rename from Git. Reopen the landing file on every check. The owner supplies
+  head. A return requires a newer push (#2791). Check both rename paths from
+  Git against the assigned scope using `units/forge/src/adaptor/ready.rs`
+  path matching. Reopen the landing file on every check. The owner supplies
   `tier3_paths` explicitly, including an empty list. No small-fix discount.
   The Git mark guards against takeover. The service must hold the repository
   lease (#2480) through the final check and dispatch.
@@ -38,10 +39,11 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
-  the rest of v2's path checks. A tier 2 waiver can be wrong for those files.
+  the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.
 - The reader retains `risk-high` independently on the bound task and PR.
-  Other closing issues and owner removal need forge evidence (#2392).
-- Simulated peers replay EVT from place 1 through the current observation.
-  Missing places refuse. A missing tail is invisible to the fold. The hub
-  retains events for 14 days, so the first expired place blocks replay.
-  Live use needs retained history and proof of catch-up (#2392).
+  Other closing issues and owner removal need forge evidence (#2392, #2930).
+- Simulated peers supply the task scope and an independent current EVT
+  position. The check requires every place from 1 through that position
+  after the Git recheck. The hub retains events for 14 days, so the first
+  expired place blocks this replay. Live use needs authoritative scope,
+  retained evidence and proof of catch-up under the lease (#2930).

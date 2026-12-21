@@ -649,3 +649,27 @@ mod visits {
         }
     }
 }
+
+#[test]
+fn task_scope_checks_exact_files_and_directory_boundaries() {
+    let scope = ["units/demo/", "contracts/one.json"];
+    assert!(
+        check_scope(
+            &scope,
+            &paths(["units/demo/src/lib.rs", "contracts/one.json"])
+        )
+        .is_ok()
+    );
+    for path in [
+        "units/demo2/x",
+        "contracts/one.json.bak",
+        "units/demo/../other",
+        "units/demo//x",
+        "units/demo/x\\y",
+    ] {
+        assert!(check_scope(&scope, &paths([path])).is_err());
+    }
+    for invalid in [&[][..], &["/"], &["units//"], &["units/demo/", "../"]] {
+        assert!(check_scope(invalid, &paths([])).is_err());
+    }
+}

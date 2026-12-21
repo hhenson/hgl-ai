@@ -81,7 +81,16 @@ async fn recompute_both_sides_of_a_rename_and_reread_settings() -> Result<()> {
     let plain = "[landing]\noverriders=[]\n[github.gate.hgl-ai]\n";
     fs::write(settings, format!("{plain}tier3_paths=[]"))?;
     let check = async |remote: &Remotes, events: &[Message]| {
-        remote.landing_tier(t, &r.mark, events, settings).await
+        remote
+            .landing_tier(
+                t,
+                &r.mark,
+                events,
+                settings,
+                &["sensitive/", "docs/"],
+                async || Ok(4),
+            )
+            .await
     };
     assert_eq!(
         check(&r.remote, &events).await?,
@@ -188,8 +197,18 @@ tiers.3.review_receipt = true
         };
         let mut events = events(t);
         events[2].body["files"] = json!(["docs/gate.rs"]);
-        let check =
-            async |events: &[Message]| r.remote.landing_tier(t, &r.mark, events, settings).await;
+        let check = async |events: &[Message]| {
+            r.remote
+                .landing_tier(
+                    t,
+                    &r.mark,
+                    events,
+                    settings,
+                    &["crates/", "docs/"],
+                    async || Ok(4),
+                )
+                .await
+        };
         fs::write(settings, plain)?;
         assert!(
             check(&events)
@@ -209,6 +228,16 @@ tiers.3.review_receipt = true
                 }
             );
         }
+        // The simulated Forge comparison names only docs/gate.rs. One side
+        // of the Git rename lies outside this narrower assignment.
+        assert!(
+            r.remote
+                .landing_tier(t, &r.mark, &events, settings, &["docs/"], async || Ok(4))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("outside landing path scope")
+        );
         fs::write(
             settings,
             format!("{plain}tier3_paths=['crates/gh/src/gate.rs']"),
@@ -229,6 +258,95 @@ tiers.3.review_receipt = true
                 bar: None
             }
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_tail_and_expired_prefix_cannot_grant_a_waiver() -> Result<()> {
+    let r = Rig::new().await?;
+    let t = Target {
+        repo: "hgl-ai",
+        pr: 34,
+        issue: 2385,
+        head: &r.staged.head,
+        main: &r.staged.main,
+    };
+    let file = tempfile::NamedTempFile::new()?;
+    fs::write(
+        file.path(),
+        r#"
+[landing]
+overriders = []
+[github.gate.hgl-ai]
+tier3_paths = []
+tiers.2.review_receipt = false
+tiers.3.review_receipt = true
+"#,
+    )?;
+    let check = async |remote: &Remotes, slice: &[Message], through: u64| {
+        remote
+            .landing_tier(
+                t,
+                &r.mark,
+                slice,
+                file.path(),
+                &["base", "change"],
+                async || Ok(through),
+            )
+            .await
+    };
+    for subject in [0, 1] {
+        let mut log = events(t);
+        assert!(!check(&r.remote, &log, 4).await?.review_receipt);
+        let mut raised = log[subject].clone();
+        raised.env.id = "late-high".into();
+        raised.place.seq = 5;
+        raised.body["names"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("risk-high"));
+        raised.body["labels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(99));
+        log.push(raised);
+        assert!(
+            check(&r.remote, &log[..4], 5)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not current")
+        );
+        assert!(
+            check(&r.remote, &log, 5)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("minimum 3")
+        );
+        let mut tier = log[1].clone();
+        tier.env.id = "higher-tier".into();
+        tier.place.seq = 6;
+        tier.body["names"] = json!(["tier-3"]);
+        log.push(tier);
+        let restarted = r.restart().await?;
+        restarted
+            .stage(t.pr, t.main, t.head, Time::UNIX_EPOCH)
+            .await?;
+        assert!(
+            check(&restarted, &log[1..], 6)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete EVT history")
+        );
+        // Simulate restoration of the original events, including a redelivery.
+        let mut replay = log[0].clone();
+        replay.place.seq = 7;
+        log.push(replay);
+        log.reverse();
+        assert!(check(&restarted, &log, 7).await?.review_receipt);
     }
     Ok(())
 }

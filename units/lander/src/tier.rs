@@ -134,6 +134,36 @@ impl Gate {
     }
 }
 
+// units/forge/src/adaptor/ready.rs, Assignment::owns. The owner supplies
+// exact filenames and directory prefixes for the bound task.
+fn clean_path(path: &str) -> bool {
+    !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
+    ensure!(
+        !scope.is_empty()
+            && scope
+                .iter()
+                .all(|p| clean_path(p.strip_suffix('/').unwrap_or(p))),
+        "invalid landing path scope"
+    );
+    ensure!(
+        files.iter().all(|path| clean_path(path)
+            && scope.iter().any(|p| {
+                if p.ends_with('/') {
+                    path.starts_with(p)
+                } else {
+                    path == p
+                }
+            })),
+        "Git comparison outside landing path scope"
+    );
+    Ok(())
+}
+
 impl Remotes {
     async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<()> {
         let pull = pull_ref(t.pr);
@@ -155,7 +185,8 @@ impl Remotes {
     }
 
     /// Call inside the repository lease, after fetching the two histories.
-    /// Supply the unfiltered EVT stream through the current observation point.
+    /// Supply the bound task's scope and unfiltered EVT history. Read the
+    /// current EVT position independently from the source after checking Git.
     /// Reopen the root-owned file each time, including the final dispatch check.
     /// The Git mark detects takeover and does not grant the lease.
     pub async fn landing_tier(
@@ -164,6 +195,8 @@ impl Remotes {
         mark: &str,
         events: &[Message],
         settings: &Path,
+        scope: &[&str],
+        current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<Assessment> {
         ensure!(
             hub::is_repo(t.repo)
@@ -176,12 +209,24 @@ impl Remotes {
         let labels = facts::labels(t, events)?;
         self.verify_target(t, mark).await?;
         let (_, files) = comparison(&self.ws, t.main, t.head).await?;
+        check_scope(scope, &files)?;
         let text = std::fs::read_to_string(settings).context("cannot read landing settings")?;
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
         let result = gate.assess(&files, &labels)?;
         self.verify_target(t, mark).await?;
+        // A gapless prefix alone cannot reveal an omitted final risk change.
+        // Include redeliveries in coverage even though only originals count.
+        let through = events
+            .iter()
+            .filter(|m| m.place.stream == hub::EVENTS)
+            .map(|m| m.place.seq)
+            .max();
+        ensure!(
+            through == Some(current_evt().await?),
+            "landing evidence is not current"
+        );
         Ok(result)
     }
 }
