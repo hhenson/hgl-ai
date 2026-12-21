@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Observation {
     pub repo: String,
     pub number: u64,
+    pub indexed: bool,
     id: String,
     issue: Option<u64>,
     head: Option<String>,
@@ -125,6 +126,7 @@ impl Observation {
         };
         Ok(Self {
             id: m.env.id.clone(),
+            indexed: false,
             repo: repo.into(),
             number,
             issue: a.issue,
@@ -150,9 +152,10 @@ impl Observation {
             if self.issue.is_some_and(|n| n != issue) {
                 return Ok(Err("conflicting PR owner"));
             }
-        } else if staged.pull.apply(self) {
+        } else if staged.pull.apply(hub, self).await? {
             if !staged.pull.closed {
-                staged.issue = staged.pull.current().issue;
+                let current = staged.pull.current();
+                staged.issue = current.issue.filter(|&issue| current.agrees(issue));
             }
             crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
@@ -191,29 +194,55 @@ struct Stamp {
     head: Option<String>,
     issue: Option<u64>,
     change: Change,
+    // Only a whole comparison found on EVT can be fetched again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
-    pub draft: Option<bool>,
     issue: Option<u64>,
-    comparison: Option<u64>,
+    push_issue: Option<u64>,
+    read: Option<&'a Stamp>,
+    comparison: Option<(u64, &'a Stamp)>,
     labels: Option<&'a [String]>,
-    comparisons: BTreeMap<&'a String, u64>,
+}
+
+impl Current<'_> {
+    // Only opens and reads prove ownership. Other evidence may omit
+    // the task, but cannot name a different one, even before binding.
+    pub fn agrees(&self, issue: u64) -> bool {
+        [
+            self.issue,
+            self.push_issue,
+            self.comparison.and_then(|(_, s)| s.issue),
+            self.read.and_then(|s| s.issue),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|n| n == issue)
+    }
+
+    pub fn draft(&self) -> Option<bool> {
+        match self.read?.change {
+            Change::Read(draft) => Some(draft),
+            _ => None,
+        }
+    }
 }
 
 impl Pull {
-    pub fn apply(&mut self, o: &Observation) -> bool {
+    pub async fn apply(&mut self, hub: &dyn Hub, o: &Observation) -> Result<bool> {
         if self.closed || !self.seen.insert(o.id.clone()) {
-            return false;
+            return Ok(false);
         }
         self.number = o.number;
         if matches!(o.change, Change::Close) {
             self.closed = true;
             self.files.clear();
-            return true;
+            return Ok(true);
         }
         if let Change::Labels(names) = &o.change {
             self.risk_high |= crate::tier::has_label(names, "risk-high");
@@ -224,15 +253,61 @@ impl Pull {
                 head: o.head.clone(),
                 issue: o.issue,
                 change: o.change.clone(),
+                source: (o.indexed && o.files.is_some()).then(|| o.id.clone()),
             },
         );
         if let Some(paths) = &o.files {
             self.files.insert(o.seq, paths.clone());
         }
-        let current = self.current();
-        let keep: BTreeSet<_> = current.comparisons.into_values().collect();
-        self.files.retain(|at, _| keep.contains(at));
-        true
+        self.reconcile_files(hub, &o.repo).await?;
+        Ok(true)
+    }
+
+    // A skipped push can make even a same-head supplement stale. Cache
+    // the selected payload, and recover a reselected original by EVT ID.
+    // For deliveries outside the index, keep the paths until an unconditional
+    // comparison at that head supersedes them. A sync can become stale.
+    async fn reconcile_files(&mut self, hub: &dyn Hub, repo: &str) -> Result<()> {
+        let selected = self.current().comparison.map(|(at, _)| at);
+        let mut replaced = BTreeSet::new();
+        for (&at, stamp) in self.timeline.iter().rev() {
+            if Some(at) != selected && (stamp.source.is_some() || replaced.contains(&stamp.head)) {
+                self.files.remove(&at);
+            }
+            if matches!(
+                stamp.change,
+                Change::Open {
+                    compared: true,
+                    push: None
+                }
+            ) {
+                replaced.insert(&stamp.head);
+            }
+        }
+        if let Some(at) = selected
+            && !self.files.contains_key(&at)
+            && let Some(id) = &self.timeline[&at].source
+        {
+            let m = hub
+                .fetch(id)
+                .await?
+                .context("missing original comparison")?;
+            let original = Observation::read(&m)?;
+            let stamp = &self.timeline[&at];
+            ensure!(
+                m.place.stream == "EVT"
+                    && original.id == *id
+                    && original.seq == at
+                    && original.repo == repo
+                    && original.number == self.number
+                    && original.head == stamp.head
+                    && original.issue == stamp.issue,
+                "inconsistent original comparison"
+            );
+            self.files
+                .insert(at, original.files.context("missing whole comparison")?);
+        }
+        Ok(())
     }
 
     // Reconcile in EVT order even when a skipped push is delivered last.
@@ -241,11 +316,19 @@ impl Pull {
     pub fn current(&self) -> Current<'_> {
         let mut c = Current::default();
         let mut retired = BTreeSet::new();
-        let mut pending_read = None;
+        let mut pending_read: Option<&Stamp> = None;
         let mut last_push = 0;
         let mut last_head_at = 0;
         let mut established = false;
         for (&at, stamp) in &self.timeline {
+            // The pending visit may differ from the established head.
+            // Even a supplement or label at that established head interrupts it.
+            if let Some(read) = pending_read
+                && stamp.head.is_some()
+                && stamp.head != read.head
+            {
+                pending_read = None;
+            }
             let moving = stamp.head.is_some() && stamp.head.as_ref() != c.head;
             let push = match stamp.change {
                 Change::Open { push, .. } => push,
@@ -259,16 +342,13 @@ impl Pull {
                 let returning = retired.contains(head);
                 if returning && push.is_none() {
                     match stamp.change {
-                        Change::Open { compared: true, .. } => {
-                            c.comparisons.insert(head, at);
-                        }
-                        Change::Read(draft) => pending_read = Some((head, draft, stamp.issue)),
+                        Change::Read(_) => pending_read = Some(stamp),
                         Change::Labels(_) | Change::Edit => {
                             if matches!(stamp.change, Change::Edit) {
                                 pending_read = None;
                             }
                             c.comparison = None;
-                            c.draft = None;
+                            c.read = None;
                             c.labels = None;
                         }
                         _ => (),
@@ -281,18 +361,17 @@ impl Pull {
                     // a different observed head. It can precede its own.
                     c = Current {
                         ready_after: last_head_at,
-                        comparisons: c.comparisons,
                         ..Current::default()
                     };
                 }
                 if returning {
                     retired.remove(head);
                     c.ready_after = at;
-                    if let Some((read_head, draft, issue)) = pending_read
-                        && read_head == head
+                    if let Some(read) = pending_read
+                        && !matches!((read.issue, stamp.issue), (Some(a), Some(b)) if a != b)
                     {
-                        c.draft = Some(draft);
-                        c.issue = issue;
+                        c.read = Some(read);
+                        c.issue = read.issue;
                     }
                 }
                 pending_read = None;
@@ -305,13 +384,10 @@ impl Pull {
                 // A second push to the same SHA makes the previous read
                 // ambiguous. A supplement to the same push does not.
                 if established {
-                    c.draft = None;
+                    c.read = None;
                 }
                 pending_read = None;
                 last_push = push;
-                // A provisional move can disappear on unskip. Keep each
-                // head's paths until another push settles the move.
-                c.comparisons.retain(|head, _| Some(*head) == c.head);
             }
             if stamp.head.is_some() {
                 last_head_at = at;
@@ -325,22 +401,22 @@ impl Pull {
             match &stamp.change {
                 Change::Open { compared, .. } => {
                     established = true;
-                    if *compared {
-                        c.comparison = Some(at);
+                    if push.is_some() {
+                        c.push_issue = stamp.issue;
                     }
-                    if let (Some(head), Some(place)) = (c.head, c.comparison) {
-                        c.comparisons.insert(head, place);
+                    if *compared {
+                        c.comparison = Some((at, stamp));
                     }
                 }
-                Change::Read(draft) => {
+                Change::Read(_) => {
                     pending_read = None;
-                    c.draft = Some(*draft);
+                    c.read = Some(stamp);
                 }
                 Change::Labels(names) => c.labels = Some(names),
                 Change::Edit => {
                     pending_read = None;
                     c.comparison = None;
-                    c.draft = None;
+                    c.read = None;
                 }
                 _ => (),
             }
@@ -349,7 +425,8 @@ impl Pull {
     }
 
     pub fn paths(&self, current: &Current<'_>) -> Option<&[String]> {
-        self.files.get(&current.comparison?).map(Vec::as_slice)
+        let (at, _) = current.comparison?;
+        self.files.get(&at).map(Vec::as_slice)
     }
 
     pub fn labels(&self, current: &Current<'_>) -> Option<Vec<String>> {

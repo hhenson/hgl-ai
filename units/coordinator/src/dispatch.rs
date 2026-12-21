@@ -761,7 +761,7 @@ impl Dispatch {
                 false
             }
             Fact::Pull(o) => {
-                match row.review.observe(&o, initial.unwrap()) {
+                match row.review.observe(hub, &o, initial.unwrap()).await? {
                     Err(why) => return Ok(Handled::Refused(why.into())),
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
@@ -913,6 +913,10 @@ impl Unit for Dispatch {
             None => m,
         };
         let fact = match fact(m) {
+            Ok(Fact::Pull(mut o)) => {
+                o.indexed = original.is_some();
+                Fact::Pull(o)
+            }
             Ok(f) => f,
             Err(e) => return Handled::Refused(e.to_string()),
         };

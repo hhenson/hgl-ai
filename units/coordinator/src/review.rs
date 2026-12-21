@@ -5,7 +5,7 @@ use crate::{
     pull::{Observation, Pull},
     writers::Writers,
 };
-use hgl_ai_kit::{About, Draft, Message};
+use hgl_ai_kit::{About, Draft, Hub, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,17 +83,22 @@ impl History {
         step.choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
         Some(step)
     }
-    pub fn observe(&mut self, o: &Observation, initial: Pull) -> Result<bool, &'static str> {
+    pub async fn observe(
+        &mut self,
+        hub: &dyn Hub,
+        o: &Observation,
+        initial: Pull,
+    ) -> anyhow::Result<Result<bool, &'static str>> {
         let first = self.pull.is_none();
         let pull = self.pull.get_or_insert(initial);
         if pull.number != o.number {
-            return Err("conflicting PR for task");
+            return Ok(Err("conflicting PR for task"));
         }
-        let changed = pull.apply(o);
+        let changed = pull.apply(hub, o).await?;
         if pull.closed {
             self.ready.clear();
         }
-        Ok(first || changed)
+        Ok(Ok(first || changed))
     }
 
     pub fn ready(&mut self, m: &Message) -> Result<bool, &'static str> {
@@ -146,6 +151,9 @@ impl History {
             return Err("PR closed");
         }
         let current = pull.current();
+        if !current.agrees(task.issue) {
+            return Err("conflicting PR owner");
+        }
         let head = current.head.ok_or("unknown PR head")?;
         let mut claims = self
             .ready
@@ -170,7 +178,7 @@ impl History {
         let files = pull
             .paths(&current)
             .ok_or("missing complete head comparison")?;
-        if current.draft.ok_or("unknown draft at current head")? {
+        if current.draft().ok_or("unknown draft at current head")? {
             return Err("draft PR");
         }
         let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;

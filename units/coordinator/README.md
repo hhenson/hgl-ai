@@ -69,7 +69,12 @@ The coordinator looks up the first EVT place by ID before folding
 the facts. A different head invalidates earlier Ready claims even before
 binding. A new push to the same SHA needs a fresh draft read. After a
 move, a read for the returning head can precede the push that proves
-the return. The coordinator publishes its candidate or wait as
+the return. A different observed head interrupts that read. The read,
+push and selected comparison must agree on any named task before binding.
+If a skipped push makes a supplement stale, the coordinator recovers the
+selected whole comparison by its original EVT ID. It keeps unindexed
+paths until a later open replaces them at that head or the PR closes.
+The coordinator publishes its candidate or wait as
 `not-acted`. `review_inputs` checks the saved facts against current rules
 and orders candidates by repository priority and Ready place in EVT.
 

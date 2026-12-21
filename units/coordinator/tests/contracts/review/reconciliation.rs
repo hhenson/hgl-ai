@@ -285,3 +285,179 @@ async fn an_old_push_cannot_confirm_a_pending_read_and_an_edit_expires_it() {
     play(&ctx, &read_a(16)).await;
     assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 15);
 }
+
+// Review 12140. A staged sync cannot prove a binding, and must not
+// supply a comparison to a different owner once a read proves the return.
+#[tokio::test]
+async fn returning_push_and_pending_read_must_agree_on_the_task() {
+    for owner in [Some(13), None, Some(12)] {
+        for order in [[6, 7], [7, 6]] {
+            let (p, _, ctx) = prepared().await;
+            play(&ctx, &ready(4, HEAD, None)).await;
+            play(&ctx, &sync(5, NEXT, 72)).await;
+            let mut push = sync(7, HEAD, 73);
+            push.env.about.as_mut().unwrap().issue = owner;
+            let pair = [read_a(6), push];
+            for seq in order {
+                play(&ctx, &pair[seq - 6]).await;
+            }
+            play(&ctx, &pr(8, "unlabelled", HEAD, None)).await;
+            play(&ctx, &ready(9, HEAD, None)).await;
+            let step = one(&ctx).await;
+            if owner == Some(13) {
+                assert_eq!(step.pr, None);
+                assert!(step.choice.is_err());
+            } else {
+                assert_eq!(step.choice.as_ref().unwrap().ready_at, 9);
+            }
+            labels(&p, &ctx, 10, "other", 13, "ordinary").await;
+            for m in &pair {
+                play(&ctx, m).await;
+                assert_eq!(one(&ctx).await, step);
+            }
+            if owner == Some(13) {
+                play(&ctx, &read_a(11)).await;
+                assert_eq!(one(&ctx).await.pr, None);
+                play(&ctx, &bound_push(12, HEAD, 73)).await;
+                assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 9);
+            }
+        }
+    }
+}
+
+fn tier_two(seq: u64, head: &str) -> Message {
+    let mut m = pr(seq, "labelled", head, Some(12));
+    m.body["names"] = json!(["tier-2"]);
+    m
+}
+
+#[tokio::test]
+async fn every_intervening_head_is_checked_against_the_pending_read() {
+    let mut headless = tier_two(11, NEXT);
+    headless.env.about.as_mut().unwrap().head = None;
+    for (middle, keeps_read) in [
+        (tier_two(11, NEXT), false),
+        (pr(11, "opened", NEXT, Some(12)), false),
+        (pr(11, "opened-with-files", NEXT, Some(12)), false),
+        (bound_push(11, NEXT, 72), false),
+        (pr(11, "read", NEXT, Some(12)), false),
+        (tier_two(11, HEAD), true),
+        (headless, true),
+    ] {
+        for order in [
+            [9, 10, 11, 12, 13, 14],
+            [14, 13, 12, 11, 10, 9],
+            [9, 10, 12, 13, 14, 11],
+        ] {
+            let (p, ctx) = joined().await;
+            play(&ctx, &bound_push(7, HEAD, 71)).await;
+            play(&ctx, &read_a(8)).await;
+            let away = if middle.body["push"] == 72 {
+                sync(9, NEXT, 72)
+            } else {
+                bound_push(9, NEXT, 72)
+            };
+            let events = [
+                away,
+                read_a(10),
+                middle.clone(),
+                bound_push(12, HEAD, 73),
+                tier_two(13, HEAD),
+                ready(14, HEAD, None),
+            ];
+            for seq in order {
+                play(&ctx, &events[seq - 9]).await;
+            }
+            let step = one(&ctx).await;
+            if keeps_read {
+                let candidate = step.choice.as_ref().unwrap();
+                assert_eq!(candidate.ready_at, 14);
+                assert_eq!(candidate.assessment.tier, 2);
+                assert!(!candidate.assessment.review_receipt);
+            } else {
+                assert_eq!(
+                    step.choice.as_ref().unwrap_err(),
+                    "unknown draft at current head"
+                );
+            }
+            labels(&p, &ctx, 15, "other", 13, "ordinary").await;
+            for m in &events {
+                play(&ctx, m).await;
+            }
+            assert_eq!(one(&ctx).await, step);
+            let mut draft = read_a(16);
+            draft.body["draft"] = json!(true);
+            play(&ctx, &draft).await;
+            assert_eq!(one(&ctx).await.choice.unwrap_err(), "draft PR");
+            play(&ctx, &read_a(17)).await;
+            assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 14);
+        }
+    }
+}
+
+#[tokio::test]
+async fn skipped_metadata_push_can_make_a_later_comparison_stale() {
+    for order in [[7, 8, 9], [7, 9, 8], [9, 7, 8]] {
+        for supplement in ["sensitive/a", "ordinary"] {
+            let (p, ctx) = joined().await;
+            let mut first = sync(7, HEAD, 71);
+            first.body["files"] = json!(["sensitive/a"]);
+            let mut newer = pr(8, "synchronized", HEAD, Some(12));
+            newer.body["push"] = json!(73);
+            let mut stale = bound_push(9, HEAD, 71);
+            stale.body["files"] = json!([supplement]);
+            let events = [first, newer, stale];
+            for seq in order {
+                play(&ctx, &events[seq - 7]).await;
+            }
+            play(&ctx, &read_a(10)).await;
+            play(&ctx, &tier_two(11, HEAD)).await;
+            play(&ctx, &ready(12, HEAD, None)).await;
+            let step = one(&ctx).await;
+            let candidate = step.choice.as_ref().unwrap();
+            assert_eq!(candidate.ready_at, 12);
+            assert_eq!(candidate.assessment.tier, 3);
+            assert!(candidate.assessment.review_receipt);
+            labels(&p, &ctx, 13, "other", 13, "ordinary").await;
+            for event in &events {
+                play(&ctx, event).await;
+                assert_eq!(one(&ctx).await, step);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn late_push_refetches_reclaimed_paths_by_original_event_id() {
+    let (p, ctx) = joined().await;
+    let mut events = [
+        sync(7, HEAD, 71),
+        pr(8, "synchronized", HEAD, Some(12)),
+        bound_push(9, HEAD, 71),
+        read_a(10),
+        tier_two(11, HEAD),
+        ready(12, HEAD, None),
+    ];
+    events[0].body["files"] = json!(["sensitive/a", "x".repeat(600_000)]);
+    events[1].body["push"] = json!(73);
+    events[2].body["files"] = json!(["ordinary"]);
+    index(&p, &mut events);
+    let parts = || ctx.hub.doc_keys("doc.coordinator.evidence.");
+    play(&ctx, &events[0]).await;
+    assert!(!parts().await.unwrap().is_empty());
+    for event in &events[2..] {
+        play(&ctx, event).await;
+    }
+    assert!(parts().await.unwrap().is_empty());
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
+    labels(&p, &ctx, 13, "other", 13, "ordinary").await;
+    play(&ctx, &events[1]).await;
+    let step = one(&ctx).await;
+    let assessment = &step.choice.as_ref().unwrap().assessment;
+    assert_eq!((assessment.tier, assessment.review_receipt), (3, true));
+    assert!(!parts().await.unwrap().is_empty());
+    for event in &events {
+        play(&ctx, event).await;
+    }
+    assert_eq!(one(&ctx).await, step);
+}
