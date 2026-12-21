@@ -762,6 +762,119 @@ fn processing_instructions_cannot_supply_xml_cases() {
 }
 
 #[test]
+fn ambiguous_log_metadata_cannot_hide_a_failure() {
+    let ok = "<testsuite><testcase name='ok'/></testsuite>";
+    let failure = "<testcase name='broken'><failure/></testcase>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for (opener, end) in [("<?example", "?>"), ("<![CDATA[", "]]>")] {
+            let line = format!("expected {opener} <testsuite>{failure}</testsuite> expected {end}");
+            assert!(parse(kind, line.as_bytes(), None, &Reports { files: vec![] }).incomplete_xml);
+        }
+        for (opener, end) in [("<?example", "?>"), ("<!--", "-->"), ("<![CDATA[", "]]>")] {
+            for newline in ["\n", "\r\n", "\r"] {
+                let log = format!(
+                    "{ok}{newline}diagnostic: expected {opener}{newline}<testsuite>{failure}</testsuite>{newline}diagnostic: expected \"{end}\""
+                );
+                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+                assert!(p.incomplete_xml, "{log}");
+                assert_eq!(p.tests.len(), 2, "{log}");
+                let broken = &p.tests[1];
+                assert_eq!(broken.outcome, Outcome::Fail);
+                assert_eq!(at(log.as_bytes(), broken.start, broken.end), failure);
+
+                let standalone =
+                    format!("{opener}{newline}<testsuite>{failure}</testsuite>{newline}{end}{ok}");
+                let p = parse(
+                    kind,
+                    standalone.as_bytes(),
+                    None,
+                    &Reports { files: vec![] },
+                );
+                assert!(!p.incomplete_xml, "{standalone}");
+                assert_eq!(p.tests.len(), 1);
+                assert_eq!(p.tests[0].name, "ok");
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_quotes_before_markup_disqualify_retry_evidence() {
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for quote in ['"', '\'', '`'] {
+            for newline in ["\n", "\r\n", "\r"] {
+                let log = format!(
+                    "diagnostic: expected {quote}{newline}<testsuite><testcase name='broken'/></testsuite>{newline}{quote}{newline}<testsuite/>"
+                );
+                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+                assert!(p.incomplete_xml, "{log}");
+                assert!(p.tests.is_empty(), "{log}");
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_xml_needs_one_suite_root_and_cases_under_suites() {
+    let case = "<testcase name='example'/>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let read = |xml: &str| {
+            parse(
+                kind,
+                b"",
+                None,
+                &Reports {
+                    files: vec![("saved.xml".into(), xml.as_bytes())],
+                },
+            )
+        };
+        let valid = format!("\u{feff}<?xml version='1.0'?><testsuite>{case}</testsuite>");
+        let p = read(&valid);
+        assert!(!p.incomplete_xml);
+        assert_eq!(p.tests.len(), 1);
+        assert_eq!(at(valid.as_bytes(), p.tests[0].start, p.tests[0].end), case);
+        for xml in [
+            format!("{case}<testsuite/>"),
+            format!("<testsuite/><testsuite>{case}</testsuite>"),
+            format!("<testsuite><system-out>{case}</system-out></testsuite>"),
+            format!("<testsuite attr='{case}'/>"),
+        ] {
+            let p = read(&xml);
+            assert!(p.incomplete_xml, "{xml}");
+            assert!(p.tests.is_empty(), "{xml}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_declarations_never_supply_test_cases() {
+    let fake = "<testsuite><testcase name='broken'/></testsuite>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for xml in [
+            format!("<!DOCTYPE testsuite [\n  <!ENTITY sample \">{fake}\">\n]>\n<testsuite/>"),
+            "<?xml version='1.0'?><!DOCTYPE testsuite SYSTEM 'example'><testsuite/>".into(),
+            format!("<!ENTITY sample \">{fake}\"><testsuite/>"),
+            format!("<testsuite><!other \">{fake}\"></testsuite>"),
+        ] {
+            for p in [
+                parse(kind, xml.as_bytes(), None, &Reports { files: vec![] }),
+                parse(
+                    kind,
+                    b"",
+                    None,
+                    &Reports {
+                        files: vec![("saved.xml".into(), xml.as_bytes())],
+                    },
+                ),
+            ] {
+                assert!(p.incomplete_xml, "{xml}");
+                assert!(p.tests.is_empty(), "{xml}");
+            }
+        }
+    }
+}
+
+#[test]
 fn comments_before_and_between_inline_reports_cannot_add_cases() {
     let comment = "<!-- Example: <testsuite> -->";
     let fake = "<!-- <?xml version='1.0'?><testsuite><testcase name='fake'><failure/></testcase></testsuite> -->";

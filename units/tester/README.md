@@ -49,6 +49,15 @@ path, so a matching path cannot resolve duplicate identities. An otherwise
 passing retry with ambiguous evidence is inconclusive. Separate XML
 elements retain their own results and byte ranges.
 
+A saved XML report must have one suite root. Inline reports may appear
+between log messages. Standalone XML comments, processing instructions
+and CDATA can span lines. After ordinary log text, those spans and
+diagnostic quotes must close on the same line. A processing instruction
+or CDATA span in such a message cannot safely hide markup. Ambiguous
+framing makes the evidence incomplete. The tester can still report failures found
+on later lines. It stops reading a source at a DTD or other unsupported
+declaration and never expands declared entities.
+
 The host keeps the full report inventory and streams individual entries
 from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.

@@ -1,7 +1,8 @@
 //! `junit`, `catch2`: JUnit XML (`<testcase>` with `<failure>`, `<error>` or `<skipped>`),
 //! as CTest's `--output-junit`, Catch2's `--reporter junit` and GoogleTest's
 //! `--gtest_output=xml` write it. A small reader of its own: elements, attributes, text,
-//! CDATA, comments and entity references; anything else is skipped.
+//! CDATA, comments, processing instructions and built-in entity references.
+//! DTDs and other unsupported declarations invalidate the evidence.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -57,7 +58,14 @@ impl Parsed {
 
 pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut p = Parsed::default();
-    let mut r = Reader { b: xml, pos: 0 };
+    let mut r = Reader {
+        b: xml,
+        pos: if xml.starts_with(b"\xef\xbb\xbf") {
+            3
+        } else {
+            0
+        },
+    };
     if source.is_none() && !r.seek_report(&mut p.incomplete_xml) {
         return p;
     }
@@ -70,10 +78,29 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     // far, apart from the case's message (a second failure must not touch the first's).
     let mut in_result: Option<(Outcome, String, String, String)> = None;
     while let Some(tok) = r.next() {
+        // An artifact must be a single document. Only the log can carry
+        // unrelated text or multiple independent suite roots.
+        if source.is_some() && elements.is_empty() {
+            match &tok {
+                Tok::Open { name, .. } if matches!(name.as_str(), "testsuite" | "testsuites") => {
+                    p.incomplete_xml |= suite;
+                }
+                Tok::Text(text) if text.trim().is_empty() => {}
+                _ => {
+                    p.incomplete_xml = true;
+                    break;
+                }
+            }
+        }
         // Check nesting independently of case extraction so a broken tail
         // cannot hide a failure from a completed case.
         match &tok {
             Tok::Open { name, empty, .. } => {
+                // Cases under arbitrary diagnostic elements cannot provide
+                // retry evidence. Every enclosing element must be a suite.
+                if name == "testcase" && elements.len() != parents.len() {
+                    p.incomplete_xml = true;
+                }
                 suite |= matches!(name.as_str(), "testsuite" | "testsuites");
                 if !empty {
                     elements.push(name.clone());
@@ -130,7 +157,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                         end: r.pos as u64,
                     };
                     if empty {
-                        p.tests.push(c.finish(source));
+                        c.record(&mut p, source);
                     } else {
                         case = Some(c);
                     }
@@ -168,7 +195,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 "testcase" => {
                     if let Some(mut c) = case.take() {
                         c.end = end;
-                        p.tests.push(c.finish(source));
+                        c.record(&mut p, source);
                     }
                 }
                 _ => {}
@@ -203,8 +230,13 @@ struct Case {
 }
 
 impl Case {
-    fn finish(self, source: Option<&str>) -> TestCase {
-        TestCase {
+    fn record(self, parsed: &mut Parsed, source: Option<&str>) {
+        // After losing framing, keep looking for diagnostics without
+        // counting a possible example as a passing or skipped test.
+        if parsed.incomplete_xml && self.outcome != Outcome::Fail {
+            return;
+        }
+        parsed.tests.push(TestCase {
             xml_id: self.id,
             name: self.name,
             outcome: self.outcome,
@@ -213,7 +245,7 @@ impl Case {
             end: self.end,
             source: source.map(String::from),
             group: None,
-        }
+        });
     }
 }
 
@@ -274,7 +306,14 @@ struct Reader<'a> {
     pos: usize,
 }
 
-impl Reader<'_> {
+enum Metadata<'a> {
+    Declaration,
+    Opaque,
+    Cdata(&'a [u8]),
+    Unsupported,
+}
+
+impl<'a> Reader<'a> {
     /// Scan mixed output from left to right. Consume quoted diagnostics
     /// and XML metadata as whole spans before recognizing a suite root.
     fn seek_report(&mut self, incomplete: &mut bool) -> bool {
@@ -289,35 +328,30 @@ impl Reader<'_> {
                     mixed = true;
                     continue;
                 }
-                b'<' if rest.starts_with(b"<!--") => {
-                    let start = self.pos;
-                    // A fragment in ordinary log text cannot hide a report
-                    // on another line. Keep looking, but disallow a pass.
-                    if self.skip_comment().is_none_or(|body| {
-                        mixed
-                            && body.contains(&b'<')
-                            && body.iter().any(|b| matches!(b, b'\r' | b'\n'))
-                    }) {
-                        *incomplete = true;
-                        self.pos = start + b"<!--".len();
-                    }
-                    continue;
-                }
-                b'<' if rest.starts_with(b"<?") => {
-                    let Some(is_declaration) = self.skip_instruction() else {
-                        *incomplete = true;
-                        break;
-                    };
-                    if is_declaration {
-                        *incomplete |= declaration;
-                        declaration = true;
-                    }
-                    continue;
-                }
-                b'<' if rest.starts_with(b"<![CDATA[") => {
-                    if self.skip_past(b"]]>").is_none() {
-                        *incomplete = true;
-                        break;
+                b'<' if rest.starts_with(b"<!") || rest.starts_with(b"<?") => {
+                    // After a framing error, bound recovery to one line at
+                    // a time so repeated broken openers cannot rescan EOF.
+                    match self.metadata(mixed || *incomplete) {
+                        Some(Metadata::Declaration) => {
+                            *incomplete |= declaration;
+                            declaration = true;
+                        }
+                        Some(Metadata::Opaque | Metadata::Cdata(_)) => {}
+                        Some(Metadata::Unsupported) => {
+                            // No safe resynchronization point inside an
+                            // unknown declaration or DTD internal subset.
+                            *incomplete = true;
+                            break;
+                        }
+                        None => {
+                            // A diagnostic fragment cannot consume another
+                            // line. Recover failures, never proof of a pass.
+                            *incomplete = true;
+                            self.pos += rest
+                                .iter()
+                                .position(|b| matches!(b, b'\r' | b'\n'))
+                                .unwrap_or(rest.len());
+                        }
                     }
                     continue;
                 }
@@ -332,22 +366,70 @@ impl Reader<'_> {
     }
 
     fn apostrophe(&self) -> bool {
-        self.b[self.pos] == b'\'' && self.pos > 0 && self.b[self.pos - 1].is_ascii_alphanumeric()
+        self.b[self.pos] == b'\''
+            && self.pos > 0
+            && self.b[self.pos - 1].is_ascii_alphanumeric()
+            && self
+                .b
+                .get(self.pos + 1)
+                .is_some_and(u8::is_ascii_alphanumeric)
     }
 
-    /// Only an XML declaration promises a root. For any other target the
-    /// entire instruction is opaque through "?>", even if it contains tags.
-    fn skip_instruction(&mut self) -> Option<bool> {
-        let start = self.pos + 2;
-        let end = start + find(&self.b[start..], b"?>")?;
-        let body = &self.b[start..end];
-        let target = body.split(u8::is_ascii_whitespace).next()?;
-        let declaration = target == b"xml";
-        if target.is_empty() || (declaration && body.iter().any(|b| matches!(b, b'<' | b'>'))) {
+    /// Use the same token boundaries before and inside a suite, in logs and
+    /// saved documents. Only standalone XML can span lines. A diagnostic
+    /// prefix limits *every* opaque span to the rest of its line.
+    fn metadata(&mut self, single_line: bool) -> Option<Metadata<'a>> {
+        let rest = &self.b[self.pos..];
+        let (body, end): (_, &[u8]) = if let Some(body) = rest.strip_prefix(b"<!--") {
+            (body, b"-->")
+        } else if let Some(body) = rest.strip_prefix(b"<?") {
+            (body, b"?>")
+        } else if let Some(body) = rest.strip_prefix(b"<![CDATA[") {
+            (body, b"]]>")
+        } else {
+            return Some(Metadata::Unsupported);
+        };
+        let n = body
+            .windows(end.len())
+            .take_while(|w| !single_line || !matches!(w[0], b'\r' | b'\n'))
+            .position(|w| w == end)?;
+        let content = &body[..n];
+        // In ordinary log text a PI or CDATA delimiter can itself be
+        // diagnostic text. Never let it mask markup as complete evidence,
+        // even when another fragment supplies a terminator on this line.
+        if single_line && end != b"-->" && content.contains(&b'<') {
             return None;
         }
-        self.pos = end + 2;
-        Some(declaration)
+        let token = match end {
+            b"-->" => {
+                // Tolerate flags like --gtest_output in plain text only.
+                if content.contains(&b'<') && find(content, b"--").is_some() {
+                    return None;
+                }
+                Metadata::Opaque
+            }
+            b"?>" => {
+                let target = content.split(u8::is_ascii_whitespace).next()?;
+                if target.is_empty()
+                    || target
+                        .iter()
+                        .any(|b| matches!(b, b'<' | b'>' | b'?' | b'\'' | b'"'))
+                {
+                    return None;
+                }
+                if target == b"xml" {
+                    if content.iter().any(|b| matches!(b, b'<' | b'>')) {
+                        return None;
+                    }
+                    Metadata::Declaration
+                } else {
+                    Metadata::Opaque
+                }
+            }
+            _ => Metadata::Cdata(content),
+        };
+        self.pos += rest.len() - body.len() + n + end.len();
+        Some(token)
     }
 
     /// Quotes belong to one diagnostic line. A broken quote must neither
@@ -355,7 +437,6 @@ impl Reader<'_> {
     fn skip_log_quote(&mut self, quote: u8, incomplete: &mut bool) {
         self.pos += 1;
         let mut escaped = false;
-        let mut markup = false;
         while let Some(&byte) = self.b.get(self.pos) {
             if matches!(byte, b'\r' | b'\n') {
                 break;
@@ -364,31 +445,9 @@ impl Reader<'_> {
             if !escaped && byte == quote {
                 return;
             }
-            markup |= byte == b'<';
             escaped = !escaped && byte == b'\\';
         }
-        *incomplete |= markup;
-    }
-
-    /// In XML the first double hyphen must close the comment. Tolerate
-    /// flags like --gtest_output in plain text, but never skip markup in
-    /// such a malformed comment (including a nested comment opener).
-    fn skip_comment(&mut self) -> Option<&[u8]> {
-        let body = self.pos + b"<!--".len();
-        let mut markup = false;
-        let mut malformed = false;
-        for (offset, bytes) in self.b[body..].windows(3).enumerate() {
-            if bytes == b"-->" {
-                self.pos = body + offset + 3;
-                return Some(&self.b[body..body + offset]);
-            }
-            markup |= bytes[0] == b'<';
-            malformed |= bytes.starts_with(b"--");
-            if markup && malformed {
-                return None;
-            }
-        }
-        None
+        *incomplete = true;
     }
 
     fn next(&mut self) -> Option<Tok> {
@@ -397,25 +456,14 @@ impl Reader<'_> {
                 return None;
             }
             let rest = &self.b[self.pos..];
-            if rest.starts_with(b"<!--") {
-                self.skip_comment()?;
-                continue;
-            }
-            if rest.starts_with(b"<![CDATA[") {
-                let s = self.pos + 9;
-                let e = s + find(&self.b[s..], b"]]>")?;
-                self.pos = e + 3;
-                return Some(Tok::Text(
-                    String::from_utf8_lossy(&self.b[s..e]).into_owned(),
-                ));
-            }
-            if rest.starts_with(b"<?") {
-                self.skip_instruction()?;
-                continue;
-            }
-            if rest.starts_with(b"<!") {
-                self.skip_past(b">")?;
-                continue;
+            if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
+                match self.metadata(false)? {
+                    Metadata::Unsupported => return None,
+                    Metadata::Cdata(text) => {
+                        return Some(Tok::Text(String::from_utf8_lossy(text).into_owned()));
+                    }
+                    Metadata::Declaration | Metadata::Opaque => continue,
+                }
             }
             if rest.starts_with(b"</") {
                 let s = self.pos + 2;
@@ -459,6 +507,11 @@ impl Reader<'_> {
         let mut quote = None;
         while i < self.b.len() {
             let c = self.b[i];
+            // A raw '<' cannot occur even in a quoted XML attribute.
+            // A missing closing quote must not absorb a following element.
+            if c == b'<' {
+                return None;
+            }
             match quote {
                 Some(q) if c == q => quote = None,
                 Some(_) => {}
@@ -469,11 +522,6 @@ impl Reader<'_> {
             i += 1;
         }
         None
-    }
-
-    fn skip_past(&mut self, end: &[u8]) -> Option<()> {
-        self.pos += find(&self.b[self.pos..], end)? + end.len();
-        Some(())
     }
 }
 

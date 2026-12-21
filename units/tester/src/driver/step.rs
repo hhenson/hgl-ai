@@ -724,6 +724,10 @@ fn quoted_comment_opener_cannot_hide_a_packed_failure() {
                 r#"diagnostic: expected "<!-- <!-- comment""#,
                 r#"diagnostic: expected "-->""#,
             ),
+            (
+                "diagnostic: expected <?example",
+                r#"diagnostic: expected "?>""#,
+            ),
         ] {
             let script = format!(
                 r#"#!/bin/sh
@@ -920,6 +924,22 @@ fn retry_needs_fresh_xml_after_a_reported_failure() {
                 StepStatus::NotRun,
             ),
             ("echo '<testsuite/>' >fresh.xml", StepStatus::NotRun),
+            (
+                r#"echo 'diagnostic: expected "'
+                   echo "$pass"
+                   echo '"'
+                   echo '<testsuite/>'"#,
+                StepStatus::NotRun,
+            ),
+            (
+                r#"cat >fresh.xml <<'REPORT'
+<!DOCTYPE testsuite [
+  <!ENTITY sample "><testsuite><testcase name='x'/></testsuite>">
+]>
+<testsuite/>
+REPORT"#,
+                StepStatus::NotRun,
+            ),
             (
                 r#"echo 'diagnostic: expected "<!-- <testsuite><testcase name="x"/></testsuite> -->"'"#,
                 StepStatus::NotRun,
