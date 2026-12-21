@@ -52,6 +52,9 @@ fn read_limited(path: impl AsRef<Path>, limit: u64) -> io::Result<String> {
 mod admit;
 pub mod cli;
 #[cfg(test)]
+#[path = "../tests/support/cut.rs"]
+mod cut;
+#[cfg(test)]
 #[path = "../tests/support/examples.rs"]
 mod examples;
 pub mod flakes;

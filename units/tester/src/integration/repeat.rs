@@ -3,7 +3,7 @@ use super::*;
 use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
-mod cut;
+use crate::cut;
 mod overrides;
 mod replay;
 mod requests;
@@ -309,6 +309,7 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     .unwrap();
     let mut req = fixture(&p, "req.tester.again.v1", "coordinator.json");
     req["body"]["id"] = old["id"].clone();
+    req["env"]["until"] = "20261218T164601Z".into();
     let cut = cut::Cut::new(h.clone());
     let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
     let binding = format!("doc.tester.again.{}", req["env"]["id"].as_str().unwrap());
@@ -317,11 +318,15 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     let place = p.give_raw("req.tester.again.v1", &req).unwrap();
     requests::interrupted(&mut service, &cut, &place).await;
     assert!(events(&p, "evt.tester.run").is_empty());
-    // The binding committed, but the first attempt to queue the run does not.
+    // Unlike a definite conflict, a lost acknowledgement must still be
+    // resolved at expiry. The first attempt to queue the run also fails.
     let key = "doc.tester.run.20261218-164107-5c9956";
     p.hub.cut(key, 0);
-    p.clock.advance(chrono::Duration::seconds(1));
-    cut.create_failed.notified().await;
+    p.clock.set(message(&req).env.until.unwrap());
+    tokio::select! {
+        _ = cut.create_failed.notified() => {}
+        _ = service.wait(|s| s.settled.contains(&place)) => panic!("abandoned uncertain binding"),
+    }
     assert!(h.doc_get(key).await.unwrap().is_none());
     assert!(!service.status().settled.contains(&place));
     p.clock.advance(chrono::Duration::seconds(1));

@@ -4,6 +4,144 @@ use chrono::Duration;
 
 const RUN: &str = "req.tester.run.v1";
 const LOG: &str = "req.tester.log.v1";
+const AGAIN: &str = "req.tester.again.v1";
+
+#[tokio::test]
+async fn restart_after_expiry_finishes_bound_run_without_redelivery() {
+    restart_bound(RUN).await;
+}
+
+#[tokio::test]
+async fn restart_after_expiry_finishes_bound_again_without_redelivery() {
+    restart_bound(AGAIN).await;
+}
+
+async fn restart_bound(contract: &str) {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let cut = cut::Cut::new(h.clone());
+    let (built, server) = pack(&p).await;
+    let (w, service) = start_on(cut.clone(), &e, dir.path()).await;
+    let mut req = custom(&p, &built);
+    let prefix = if contract == AGAIN {
+        let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+            .await
+            .unwrap();
+        old["status"] = "not-run".into();
+        old["published"] = true.into();
+        let id = old["id"].as_str().unwrap().to_owned();
+        h.doc_create(&format!("doc.tester.run.{id}"), old)
+            .await
+            .unwrap();
+        req = fixture(&p, AGAIN, "coordinator.json");
+        req["body"]["id"] = id.into();
+        "again"
+    } else {
+        "request"
+    };
+    let binding = format!("doc.tester.{prefix}.{}", req["env"]["id"].as_str().unwrap());
+    let held = cut.hold_create_reply(&binding);
+    let mut writes = h.doc_watch(&binding).await.unwrap();
+    p.give_raw(contract, &req).unwrap();
+    let saved = writes.next().await.unwrap().unwrap();
+    let id = saved.value["id"].as_str().unwrap();
+    let key = format!("doc.tester.run.{id}");
+    assert!(service.stop_unless(std::future::ready(())).await.is_none());
+    assert!(held.is_closed());
+    w.shutdown().await;
+    assert!(h.doc_get(&key).await.unwrap().is_none());
+
+    p.clock
+        .set(message(&req).env.until.unwrap() + Duration::seconds(1));
+    // Only the worker restarts. There is no kit runner to deliver the request.
+    for _ in 0..2 {
+        let w = worker(dir.path());
+        w.start(h.clone()).await.unwrap();
+        w.drained().await;
+        w.shutdown().await;
+        let run = h
+            .doc_get(&key)
+            .await
+            .unwrap()
+            .expect("bound run missing")
+            .value;
+        assert_eq!(run["status"], "pass", "{run}");
+        assert_eq!(run["published"], true);
+        assert_eq!(events(&p, "evt.tester.run").len(), 2);
+        assert_eq!(events(&p, "req.builder.artifact").len(), 2);
+        assert_eq!(events(&p, "note.test").len(), 1);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn held_log_read_expires_before_the_leader_read() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let req = fixture(&p, LOG, "step.json");
+    let id = req["body"]["id"].as_str().unwrap();
+    let key = format!("doc.tester.run.{id}");
+    h.doc_create(&key, json!({"id":id,"host":"test-a","gone":true}))
+        .await
+        .unwrap();
+    let read = p.hub.gate(&format!("get:{key}"));
+    let place = p.give_raw(LOG, &req).unwrap();
+    read.reached().await;
+    let leader = p.hub.gate(&format!("get:{key}"));
+    p.clock.set(message(&req).env.until.unwrap());
+    read.open();
+    let reply = tokio::select! {
+        _ = leader.reached() => panic!("started leader read after expiry"),
+        reply = answer(&p, &mut service, &req, 0, place) => reply,
+    };
+    assert_eq!(reply, Reply::refused("late: request expired"));
+    service.stop().await.unwrap();
+    w.shutdown().await;
+}
+
+#[tokio::test]
+async fn binding_conflict_stops_retrying_reads_at_expiry() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cut = cut::Cut::new(p.connect("tester"));
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let req = custom(&p, &built);
+    assert_eq!(
+        ask(&mut p, &mut service, RUN, &req).await.state,
+        State::Accepted
+    );
+    w.drained().await;
+    let binding = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
+    let until = message(&req).env.until.unwrap();
+    p.clock.set(until - Duration::seconds(3));
+    cut.fail_next_read(&binding);
+    let before = p.hub.replies().len();
+    let place = p.give_raw(RUN, &req).unwrap();
+    interrupted(&mut service, &cut, &place).await;
+    cut.fail_next_read(&binding);
+    p.clock.advance(Duration::seconds(1));
+    interrupted(&mut service, &cut, &place).await;
+    cut.fail_next_read(&binding);
+    p.clock.set(until);
+    let reply = tokio::select! {
+        _ = cut.read_failed.notified() => panic!("retried binding read at expiry"),
+        reply = answer(&p, &mut service, &req, before, place) => reply,
+    };
+    assert_eq!(reply, Reply::refused("late: request expired"));
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
 
 pub(super) fn custom(p: &Player, built: &Value) -> Value {
     let mut req = fixture(p, RUN, "custom.json");

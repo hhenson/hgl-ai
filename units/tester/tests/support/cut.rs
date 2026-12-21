@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, oneshot};
 
-pub(super) struct Cut {
+pub(crate) struct Cut {
     hub: Arc<dyn Hub>,
     create_reply: Mutex<Option<(String, oneshot::Receiver<()>)>>,
     unreadable: Mutex<Option<(String, usize)>>,

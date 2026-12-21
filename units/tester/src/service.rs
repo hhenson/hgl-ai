@@ -362,6 +362,7 @@ impl Worker {
                     .await;
             }
         }
+        self.restore_requests(h.as_ref(), &rows).await?;
         *self.serving.lock().unwrap() = Some(h.clone());
         for r in records(h.as_ref()).await? {
             if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
@@ -972,13 +973,30 @@ mod tests {
         hub.doc_create(&key(id), old.clone()).await.unwrap();
         let mut renewed = first.clone();
         renewed.env.time += chrono::Duration::seconds(1);
-        let (a, b) = tokio::join!(
-            w.request(hub.as_ref(), &first),
-            w.request(hub.as_ref(), &renewed)
-        );
-        let (a, b) = (a.unwrap(), b.unwrap());
+        let winner = next_id(&first, "again");
+        assert_ne!(winner, next_id(&renewed, "again"));
+        let binding = format!("doc.tester.again.{}", first.env.id);
+        let cut = crate::cut::Cut::new(hub.clone());
+        let held = cut.hold_create_reply(&binding);
+        let mut writes = hub.doc_watch(&binding).await.unwrap();
+        let pending = w.request(cut.as_ref(), &first);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("first delivery finished early: {result:?}"),
+            doc = writes.next() => assert_eq!(doc.unwrap().unwrap().value["id"], winner),
+        }
+        assert!(hub.doc_get(&key(&winner)).await.unwrap().is_none());
+        let b = w.request(hub.as_ref(), &renewed).await.unwrap();
+        assert_eq!(b.value, Some(json!({"id":winner})));
+        assert!(!b.repeated);
+        held.send(()).unwrap();
+        let a = pending.await.unwrap();
         assert_eq!(a.value, b.value);
-        assert_ne!(a.repeated, b.repeated);
+        assert!(a.repeated);
+        assert_eq!(
+            get(hub.as_ref(), &winner).await.unwrap().value["status"],
+            "queued"
+        );
         renewed.env.sender = "deploy".into();
         let err = w.request(hub.as_ref(), &renewed).await.unwrap_err();
         assert_eq!(err.to_string(), "request id names another retry");
