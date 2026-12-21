@@ -117,7 +117,7 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
     // The lane requires an applicable unit step before adding checks.
     if job.generated_checks
         && !recipe.steps.iter().any(|s| {
-            !s.name.starts_with("checks-") && s.applies(b.platform) && s.on_arch(b.arch.as_deref())
+            !crate::lane::reserved_check(s) && s.applies(b.platform) && s.on_arch(b.arch.as_deref())
         })
     {
         return false;

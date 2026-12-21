@@ -2,7 +2,7 @@
 //! destination only eligibility matters, even if the load has changed.
 use super::*;
 use crate::{
-    lane::Peer,
+    lane::{Peer, reserved_check},
     placement::{BuilderRecord, ChangeSlot, choose_serving, sdk},
 };
 
@@ -172,6 +172,27 @@ impl Worker {
         let trigger = request::trigger(b);
         let mut steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let generated_checks = b["repo"] == "hgl-ai";
+        if generated_checks
+            && let Some(candidate) = &mut recipe
+            && candidate.steps.iter().any(reserved_check)
+        {
+            // Checkout checks reserved names after filtering by platform
+            // and CPU. Prefer hosts where no reserved step applies. If
+            // all conflict, let checkout publish the error for this build.
+            let conflicts = |row: &BuilderRecord| {
+                candidate.steps.iter().any(|step| {
+                    reserved_check(step)
+                        && step.applies(row.platform)
+                        && step.on_arch(row.arch.as_deref())
+                })
+            };
+            if rows.iter().all(conflicts) {
+                recipe = None;
+            } else {
+                rows.retain(|row| !conflicts(row));
+                candidate.steps.retain(|step| !reserved_check(step));
+            }
+        }
         if let Some(recipe) = &mut recipe {
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
@@ -186,7 +207,7 @@ impl Worker {
                         recipe
                             .steps
                             .iter()
-                            .filter(|s| s.name.starts_with("checks-"))
+                            .filter(|s| reserved_check(s))
                             .map(|s| s.name.clone()),
                     );
                 }

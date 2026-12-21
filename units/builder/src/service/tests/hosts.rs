@@ -687,10 +687,13 @@ mod execution {
 
     impl Site {
         pub(super) fn checkout(&self, origin: &Path, task: bool) {
+            self.checkout_for(origin, "demo", task);
+        }
+        fn checkout_for(&self, origin: &Path, repo: &str, task: bool) {
             let root = self.root.path().canonicalize().unwrap();
             git(&root, &["clone", "-q", origin.to_str().unwrap(), "src"]);
             let key = format!(
-                "{}=demo{}",
+                "{}={repo}{}",
                 self.h.host().unwrap(),
                 if task { "=12" } else { "" }
             );
@@ -970,6 +973,89 @@ mod execution {
         }
     }
 
+    async fn handled(service: &mut Running) {
+        let status = service
+            .wait(|s| s.handled.len() >= 2 || s.stuck.is_some())
+            .await;
+        assert!(status.stuck.is_none(), "{:?}", status.stuck);
+        for (_, _, outcome) in status.handled {
+            assert_eq!(outcome, Handled::Done);
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_checks_do_not_block_the_next_landing_on_either_consumer() {
+        for (filter, applies) in [
+            ("platforms=['macos']", false),
+            ("arch=['aarch64']", false),
+            ("platforms=['linux']", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            origin(repo);
+            let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'");
+            fs::write(
+                repo.join("units/demo/recipe.toml"),
+                format!("{recipe}[[step]]\nname='checks-lint'\nrun='false'\n{filter}\n"),
+            )
+            .unwrap();
+            let next = repo.join("units/next");
+            fs::create_dir(&next).unwrap();
+            fs::write(
+                next.join("recipe.toml"),
+                recipe.replace("unit='demo'", "unit='next'"),
+            )
+            .unwrap();
+            fs::write(next.join("unit.toml"), "name='next'\n").unwrap();
+            fs::write(next.join("tests.toml"), "").unwrap();
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-m", "reserved check in one unit"]);
+            let head = git(repo, &["rev-parse", "HEAD"]);
+            let (memory, _) = fleet();
+            let mut linux = Site::new(&memory, LINUX).await;
+            let mut mac = Site::new(&memory, MAC).await;
+            for site in [&mut linux, &mut mac] {
+                let mut cfg = site.worker.lane.cfg.clone();
+                cfg.placement_sources
+                    .insert("hgl-ai".into(), repo.to_str().unwrap().into());
+                let mut lane = Lane::for_shell(cfg).await.unwrap();
+                lane.exec = site.worker.lane.exec.clone();
+                lane.arch = site.worker.lane.arch.clone();
+                site.worker = Worker::new(lane);
+            }
+            linux.checkout_for(repo, "hgl-ai", false);
+            let mut first = landed(&head);
+            first.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+            first.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+            let mut second = first.clone();
+            second.env.id = "next-landing".into();
+            second.env.about.as_mut().unwrap().issue = Some(1008);
+            second.body["units"][0]["unit"] = "next".into();
+            let mut peer = mac.serve().await;
+            memory.inject("evt.lander.landed", first.encode());
+            memory.inject("evt.lander.landed", second.encode());
+            handled(&mut peer).await;
+            let mut owner = linux.serve().await;
+            handled(&mut owner).await;
+            linux.worker.drained().await;
+            for (event, unit) in [(&first, "demo"), (&second, "next")] {
+                let id = next_id(event, &format!("{unit}-linux-x86_64"));
+                let row = get(linux.h.as_ref(), &id).await.unwrap().value;
+                assert_eq!(row["host"], LINUX);
+                assert_eq!(row["published"], true);
+                if unit == "demo" && applies {
+                    assert_eq!(row["status"], "not-run", "{row}");
+                    assert_eq!(row["reason"], "reserved check name");
+                    assert!(row["not_run_cause"].is_null());
+                } else {
+                    assert_eq!(row["status"], "pass", "{row}");
+                }
+            }
+            peer.stop().await.unwrap();
+            owner.stop().await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn both_event_consumers_wait_for_the_whole_landing_in_either_order() {
         let repo = tempfile::tempdir().unwrap();
@@ -997,15 +1083,6 @@ mod execution {
                 serde_json::to_vec(&decision).unwrap(),
             );
             memory.inject("evt.lander.landed", event.encode());
-            async fn handled(service: &mut Running) {
-                let status = service
-                    .wait(|s| s.handled.len() >= 2 || s.stuck.is_some())
-                    .await;
-                assert!(status.stuck.is_none(), "{:?}", status.stuck);
-                for (_, _, outcome) in status.handled {
-                    assert_eq!(outcome, Handled::Done);
-                }
-            }
             handled(&mut first).await;
             a.worker.drained().await;
             let rows = records(a.h.as_ref()).await.unwrap();

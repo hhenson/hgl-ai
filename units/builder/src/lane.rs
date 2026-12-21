@@ -123,6 +123,10 @@ pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static s
         .filter(move |check| !main || *check != "change")
 }
 
+pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
+    step.name.starts_with("checks-")
+}
+
 pub(crate) fn add_checks(
     recipe: &mut Recipe,
     purpose: &str,
@@ -142,7 +146,7 @@ pub(crate) fn add_checks(
         )?);
     }
     ensure!(
-        !recipe.steps.iter().any(|s| s.name.starts_with("checks-")),
+        !recipe.steps.iter().any(reserved_check),
         "reserved check name"
     );
     steps.append(&mut recipe.steps);
@@ -788,7 +792,7 @@ impl Lane {
                     recipe
                         .steps
                         .iter()
-                        .filter(|s| s.name.starts_with("checks-"))
+                        .filter(|s| reserved_check(s))
                         .map(|s| s.name.clone()),
                 );
             }

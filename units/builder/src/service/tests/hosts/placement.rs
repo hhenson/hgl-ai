@@ -133,6 +133,38 @@ async fn local_choice_survives_a_load_change_before_admission() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
+    let (memory, _) = fleet();
+    let site = Site::new(&memory, LINUX).await;
+    let worker = pair(&site, "aarch64").await;
+    let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("demo"),
+        format!(
+            "{}[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
+            RECIPE.replace("repo='demo'", "repo='hgl-ai'")
+        ),
+    )
+    .unwrap();
+    let mut ask = role_request(FIRST);
+    ask.body["repo"] = "hgl-ai".into();
+    ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+    ask.body["purpose"] = "iterate".into();
+    ask.body["worktree_trigger"] = "manual".into();
+    ask.body["steps"] = json!(["checks-units"]);
+    ask.body.as_object_mut().unwrap().remove("arch");
+    assert_eq!(
+        worker
+            .route(site.h.as_ref(), &ask)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(MAC)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
