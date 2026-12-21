@@ -842,16 +842,16 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
                 .filter(|p| p != std::path::Path::new("/usr/sbin")),
         )
         .unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "tests::a_stale_index_lock_does_not_stop_the_removal",
             ])
             .env("PATH", path)
             .env("HGL_TREE_LOCK_CHILD", "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(out.status.success(), "{out:?}");
         return;
     }
     let e = env();
@@ -1388,7 +1388,9 @@ fn clone_lock_serializes_processes_and_unlocks_inherited_descriptors() {
         } else {
             cmd.env_remove("HGL_TEST_EXPECT_LOCK");
         }
-        assert!(cmd.status().unwrap().success());
+        // Captured: the child's own results are not this run's.
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
     };
     child(false);
     drop(guard);
