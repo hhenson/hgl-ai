@@ -99,7 +99,32 @@ fn retry_wait(e: &Event) -> Value {
 struct Release {
     verdicts: BTreeSet<String>,
     replaced: BTreeSet<String>,
-    retry: Option<Value>,
+    starts: BTreeMap<String, u64>,
+    retry: Option<Stopped>,
+}
+
+struct Stopped {
+    wait: Value,
+    start: Option<u64>,
+    started_at: String,
+    fresh: bool,
+}
+
+impl Stopped {
+    fn supersedes(&self, old: &Self) -> bool {
+        // Terminal publication can lag behind a later run. Use the
+        // matched starts, or the same tester's start stamps for runs
+        // that stopped without publishing a start.
+        if let (Some(new), Some(prior)) = (self.start, old.start) {
+            return new > prior;
+        }
+        if self.wait["tester"] == old.wait["tester"] && self.started_at != old.started_at {
+            return self.started_at > old.started_at;
+        }
+        // Again omits retry_of. At equal precision keep its unlinked
+        // stop over a late fresh stop that only names the old verdict.
+        !self.fresh || old.fresh
+    }
 }
 
 enum Change {
@@ -118,19 +143,31 @@ impl Release {
         }
         if e.kind == "evt.tester.verdict" {
             self.verdicts.insert(pipeline::ResultWork::read(e).id);
-        } else if parent.is_some() || self.verdicts.is_subset(&self.replaced) {
-            self.retry = Some(retry_wait(e));
+        } else {
+            let stop = Stopped {
+                wait: retry_wait(e),
+                start: self.starts.get(text(&e.b["id"])).copied(),
+                started_at: text(&e.b["started_at"]).into(),
+                fresh: parent.is_some(),
+            };
+            if self.retry.as_ref().is_none_or(|old| stop.supersedes(old)) {
+                self.retry = Some(stop);
+            }
         }
 
         if self.verdicts.is_subset(&self.replaced) {
-            return self.retry.clone().map_or(Change::Keep, Change::Wait);
+            return self
+                .retry
+                .as_ref()
+                .map_or(Change::Keep, |stop| Change::Wait(stop.wait.clone()));
         }
         // A missing predecessor could link the stopped run to an older
         // verdict. Preserve the visible state until the link is known.
         if self.retry.is_some() && !self.replaced.is_subset(&self.verdicts) {
             return Change::Keep;
         }
-        self.retry = None;
+        // Hide the stop while a verdict stands. Its replacement and
+        // the retry of that replacement may both precede it on EVT.
         Change::Settle
     }
 }
@@ -261,17 +298,40 @@ impl Requests {
 
     pub fn started(&mut self, e: &Event) {
         let b = e.b;
-        if matches!(text(&b["kind"]), "named" | "custom")
-            && e.msg.env.sender.split('.').next() == Some("tester")
-        {
+        if e.msg.env.sender.split('.').next() != Some("tester") {
+            return;
+        }
+        let seat = serde_json::from_value::<Seat>(b["asker"].clone())
+            .ok()
+            .and_then(|s| s.key().ok());
+        if b["kind"] == "release" {
+            let (Some(seat), Some(ask)) = (seat, e.about["ask"].as_str()) else {
+                return;
+            };
+            let request = Request {
+                seat,
+                task: e.task(),
+                ask: ask.into(),
+            };
+            if let Some(attempts) = self.attempts.get_mut(&request)
+                && attempts
+                    .build
+                    .as_ref()
+                    .is_some_and(|build| b["build"] == build.id)
+            {
+                attempts
+                    .release
+                    .starts
+                    .entry(text(&b["run"]).into())
+                    .or_insert(e.msg.place.seq);
+            }
+        } else if matches!(text(&b["kind"]), "named" | "custom") {
             // Tester publishes note.test with this stable envelope ID.
             // The ended event has counts but no build or asker.
             self.test_notes.insert(
                 format!("test-{}", text(&b["run"])),
                 TestRun {
-                    seat: serde_json::from_value::<Seat>(b["asker"].clone())
-                        .ok()
-                        .and_then(|s| s.key().ok()),
+                    seat,
                     task: e.task(),
                     ask: e.about["ask"].as_str().map(str::to_owned),
                     build: b["build"].as_str().map(str::to_owned),

@@ -37,13 +37,21 @@ correlates a result with its ask, within that seat and task.
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
 Replay retains the other asks. A release verdict ends its test wait.
+When multiple release attempts stop, state compares matching run starts
+in EVT order, then start stamps from the same tester if a start is absent.
+Tester omits the retry link on `again`. If the starts cannot distinguish
+the runs, state favors the unlinked stop over a fresh stop, then uses EVT
+order for stops of the same kind.
+
 Named and custom tests need a matching admitted test note. After a fresh
 build, the ask alone is ambiguous. State joins the tester's `test-<run>`
 note ID to the run start and keeps the wait without matching build evidence.
 When a topic admits a test delivered to its control inbox, the run's
 asker selects the requester. Settling a control wait this way requires
 the same task, ask and build. Typed topic waits remain independent.
-A helper's done does not deliver the report to its requester.
+A helper's done does not deliver the report to its requester. A topic
+can answer a legacy control ask when the report's bridge delivery proves
+the original inbox and the admission identifies that exact ask.
 
 ## Recovery and limits
 

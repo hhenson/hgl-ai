@@ -783,15 +783,22 @@ async fn release_wait_follows_replacements_in_every_publication_order() {
     let pass = built("ready-worker");
     let a = example("evt.tester.verdict.v1", "ready-worker");
     let key = "seat.worker.impl.demo.7";
-    // A judged, fresh B judged, fresh C stopped. Or A judged, fresh B
-    // stopped, again C judged without a link to B. All three records can
-    // be saved before any of their results reach EVT.
-    for again in [true, false] {
+    // After A, either fresh B judges and fresh C stops, or B stops
+    // and again C judges or stops without naming B. All three records
+    // can be saved before any of their results reach EVT.
+    for (again, settled) in [(true, false), (true, true), (false, false)] {
         let mut b = if again { test_retry(&pass) } else { a.clone() };
         b["body"]["id"] = json!("20261220-110000-cd0007");
         b["body"]["replaces"] = a["body"]["id"].clone();
-        let mut last = if again { a.clone() } else { test_retry(&pass) };
+        let mut last = if settled {
+            a.clone()
+        } else {
+            test_retry(&pass)
+        };
         last["body"]["id"] = json!("20261220-110100-cd0008");
+        if !settled {
+            last["body"]["reason"] = json!("last attempt stopped");
+        }
         if !again {
             last["body"]["replaces"] = b["body"]["id"].clone();
         }
@@ -810,7 +817,7 @@ async fn release_wait_follows_replacements_in_every_publication_order() {
             apply(&p, &c, pass.clone(), 2).await;
             for (i, index) in order.into_iter().enumerate() {
                 apply(&p, &c, events[index].clone(), 3 + i as u64).await;
-                if !again && order[0] == 2 {
+                if !settled && (order == [2, 1, 0] || (!again && order[0] == 2)) {
                     assert_eq!(
                         get(&c, key).await["waits"]["run_id"],
                         last["body"]["id"],
@@ -821,7 +828,7 @@ async fn release_wait_follows_replacements_in_every_publication_order() {
                         last["body"]["reason"]
                     );
                 }
-                if again && order[0] == 2 {
+                if settled && order[0] == 2 {
                     assert!(
                         get(&c, key).await.get("waits").is_none(),
                         "{order:?} at {i}"
@@ -831,18 +838,19 @@ async fn release_wait_follows_replacements_in_every_publication_order() {
             }
             let seat = get(&c, key).await;
             let task = get(&c, "task.demo.7").await;
-            if again {
+            if settled {
                 assert!(seat.get("waits").is_none(), "{order:?}");
                 assert_eq!(task["state"]["name"], "QUEUED", "{order:?}");
             } else {
                 assert_eq!(seat["waits"]["run_id"], last["body"]["id"], "{order:?}");
+                assert_eq!(seat["waits"]["reason"], last["body"]["reason"], "{order:?}");
                 assert_eq!(task["state"]["for"], "test", "{order:?}");
                 assert_eq!(task["state"]["detail"], last["body"]["reason"]);
             }
             let before = picture(&c).await;
             apply(&Projector::default(), &c, events[order[2]].clone(), 5).await;
             assert_eq!(before, picture(&c).await, "{order:?}");
-            if again {
+            if settled {
                 // C still owns the verdict. Fresh against C can reopen it.
                 let mut fresh = test_retry(&pass);
                 fresh["body"]["id"] = json!("20261220-110200-cd0009");
@@ -856,3 +864,54 @@ async fn release_wait_follows_replacements_in_every_publication_order() {
 
 #[path = "topic_admission.rs"]
 mod topic_admission;
+
+fn release_start(stop: &Value) -> Value {
+    let mut start = example("evt.tester.run.v1", "gate-release-started");
+    start["env"]["about"] = stop["env"]["about"].clone();
+    let b = &mut start["body"];
+    b.as_object_mut().unwrap().remove("by");
+    b["asker"] = stop["body"]["notify_parts"].clone();
+    b["build"] = stop["body"]["build"].clone();
+    b["task"] = json!({"repo":"demo","issue":7});
+    b["run"] = stop["body"]["id"].clone();
+    start
+}
+
+#[tokio::test]
+async fn delayed_unlinked_stop_cannot_displace_a_later_fresh_attempt() {
+    let pass = built("ready-worker");
+    let mut prior = test_retry(&pass);
+    prior["body"]["reason"] = json!("first attempt");
+    let verdict = example("evt.tester.verdict.v1", "ready-worker");
+    let mut fresh = test_retry(&pass);
+    fresh["body"]["id"] = json!("20261220-110400-cd0011");
+    fresh["body"]["replaces"] = verdict["body"]["id"].clone();
+    for starts in [true, false] {
+        let mut events = vec![seat(&pass), pass.clone()];
+        if starts {
+            // Both stamps are identical. The run starts order the attempts.
+            events.push(release_start(&prior));
+        } else {
+            prior["body"]["started_at"] = json!("20261220T110000Z");
+        }
+        events.push(verdict.clone());
+        if starts {
+            events.push(release_start(&fresh));
+        }
+        events.extend([fresh.clone(), prior.clone()]);
+        let (_, c) = context();
+        let p = Projector::default();
+        for (i, e) in events.iter().enumerate() {
+            apply(&p, &c, e.clone(), i as u64 + 1).await;
+        }
+        let seat = get(&c, "seat.worker.impl.demo.7").await;
+        assert_eq!(seat["waits"]["run_id"], fresh["body"]["id"]);
+        assert_eq!(
+            get(&c, "task.demo.7").await["state"]["detail"],
+            fresh["body"]["reason"]
+        );
+        let before = picture(&c).await;
+        apply(&Projector::default(), &c, events[0].clone(), 1).await;
+        assert_eq!(picture(&c).await, before);
+    }
+}

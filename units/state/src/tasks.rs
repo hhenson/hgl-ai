@@ -598,7 +598,13 @@ impl Work {
                 && report_for.as_ref() == Some(&seat)
             {
                 *report_for = None;
-                self.waiting.remove(&Wait::Report(seat.clone(), ask.into()));
+                // Each ask is a unique envelope. A task topic can also
+                // admit the reply to its control's legacy ask, but only
+                // with a verified delivery to that original inbox.
+                self.waiting.retain(|key, _| {
+                    !matches!(key, Wait::Report(requester, id) if id == ask
+                        && (requester == &seat || n["report_inbox"] == *requester))
+                });
             }
             self.note(n, kind, recipient, false, &e.stamp);
         }

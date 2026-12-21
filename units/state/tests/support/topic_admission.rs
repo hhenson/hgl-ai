@@ -1,4 +1,4 @@
-//! A task-addressed test can reach a control inbox and run on its topic.
+//! A task-addressed note can reach a control inbox and run on its topic.
 use super::*;
 
 const CONTROL: &str = "seat.control.seat-a";
@@ -35,7 +35,13 @@ fn response(build: &Value, asker: Value) -> [Value; 6] {
     run["body"]["asker"] = asker;
     run["body"]["build"] = build["body"]["id"].clone();
     let note = format!("test-{}", run["body"]["run"].as_str().unwrap());
-    let [mut take, mut start, mut end] = worker_turn("test", "tester");
+    let [take, notice, start, mut end] = topic_turn("test", "tester", &note);
+    end["env"]["about"]["ask"] = build["env"]["about"]["ask"].clone();
+    [run, finished, take, notice, start, end]
+}
+
+fn topic_turn(kind: &str, from: &str, note: &str) -> [Value; 4] {
+    let [mut take, mut start, mut end] = worker_turn(kind, from);
     take["body"]["seat"] = json!({"kind":"control","name":"seat-a"});
     take["body"]["note"] = json!(note);
     let mut notice = take.clone();
@@ -54,8 +60,7 @@ fn response(build: &Value, asker: Value) -> [Value; 6] {
         turn["env"].as_object_mut().unwrap().remove("seat");
         turn["env"].as_object_mut().unwrap().remove("role");
     }
-    end["env"]["about"]["ask"] = build["env"]["about"]["ask"].clone();
-    [run, finished, take, notice, start, end]
+    [take, notice, start, end]
 }
 
 #[tokio::test]
@@ -215,4 +220,126 @@ async fn control_requires_the_exact_run_and_delivery_before_topic_admission() {
             "{case}"
         );
     }
+}
+
+fn report_turn(ask: &Value) -> [Value; 4] {
+    let report: Value = serde_json::from_slice(include_bytes!(
+        "../../../../contracts/roles/note.report.v1.examples/ok/debug.json"
+    ))
+    .unwrap();
+    let env = &report["env"];
+    assert_eq!(env["about"]["ask"], ask["env"]["id"]);
+    assert_eq!(env["to"], ask["env"]["seat"]);
+    let mut turn = topic_turn(
+        "report",
+        env["seat"].as_str().unwrap(),
+        env["id"].as_str().unwrap(),
+    );
+    for notice in &mut turn[..2] {
+        notice["body"]["sender"] = env["sender"].clone();
+    }
+    turn
+}
+
+#[tokio::test]
+async fn topic_report_needs_the_original_control_delivery_and_ask() {
+    for case in [
+        "start",
+        "end",
+        "end-only",
+        "wrong-ask",
+        "wrong-sender",
+        "wrong-task",
+        "wrong-seat",
+        "no-delivery",
+        "moved",
+        "missing-ask",
+    ] {
+        let mut ask = example("evt.roles.asked.v1", "debug-run");
+        let [mut take, mut notice, mut start, mut end] = report_turn(&ask);
+        // msg() assigns the ask envelope event-1.
+        end["env"]["about"]["ask"] = json!("event-1");
+        match case {
+            "start" => start["env"]["about"]["ask"] = json!("event-1"),
+            "wrong-ask" => end["env"]["about"]["ask"] = json!("other"),
+            "wrong-sender" => {
+                for event in [&mut take, &mut notice] {
+                    event["body"]["sender"] = json!("tester");
+                }
+            }
+            "wrong-task" => ask["env"]["about"]["issue"] = json!(13),
+            "wrong-seat" => ask["env"]["seat"] = json!("seat-b"),
+            "missing-ask" => {
+                end["env"]["about"].as_object_mut().unwrap().remove("ask");
+            }
+            _ => {}
+        }
+        let task = if case == "wrong-task" {
+            "task.demo.13"
+        } else {
+            "task.demo.12"
+        };
+        let mut events = vec![ask];
+        if case == "moved" {
+            let mut moved = take.clone();
+            moved["body"]["seat"]["name"] = json!("seat-b");
+            moved["body"]["state"] = json!("ended");
+            moved["body"]["end"] = json!("move");
+            moved["body"]["moved_to"] = take["body"]["seat"].clone();
+            events.push(moved);
+        }
+        if case != "no-delivery" {
+            events.extend([take, notice]);
+        }
+        if case != "end-only" {
+            events.push(start);
+        }
+        events.push(end);
+        let (_, c) = context();
+        let p = Projector::default();
+        for (i, event) in events.iter().enumerate() {
+            apply(&p, &c, event.clone(), i as u64 + 1).await;
+        }
+        let row = get(&c, task).await;
+        if matches!(case, "start" | "end" | "end-only") {
+            assert!(row.get("waits").is_none(), "{case}");
+        } else {
+            assert_eq!(row["state"]["detail"], "report", "{case}");
+        }
+        let (_, repaired) = context();
+        for (i, event) in events.iter().enumerate().rev() {
+            apply(
+                &Projector::default(),
+                &repaired,
+                event.clone(),
+                i as u64 + 1,
+            )
+            .await;
+        }
+        assert_eq!(picture(&c).await, picture(&repaired).await, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn control_report_does_not_consume_an_independent_topic_report() {
+    let ask = example("evt.roles.asked.v1", "debug-run");
+    let mut typed = ask.clone();
+    typed["env"].as_object_mut().unwrap().remove("seat");
+    typed["env"]["seat_parts"] = topic();
+    let [take, notice, start, mut end] = report_turn(&ask);
+    end["env"]["about"]["ask"] = json!("event-1");
+    let (_, c) = context();
+    for (i, event) in [ask, typed, take, notice, start, end]
+        .into_iter()
+        .enumerate()
+    {
+        apply(&Projector::default(), &c, event, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, "task.demo.12").await["state"]["detail"], "report");
+    let [_, _, _, mut second] = topic_turn("report", "seat-d", "report-topic");
+    second["body"]["id"] = json!("20261219T093000Z-host-a-topic-demo-12-1-2");
+    second["body"]["notes"][0]["seq"] = json!(115924);
+    second["env"]["about"]["ask"] = json!("event-2");
+    apply(&Projector::default(), &c, second, 7).await;
+    assert!(get(&c, "task.demo.12").await.get("waits").is_none());
 }
