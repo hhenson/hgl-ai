@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `purpose`, `build`, `times`, `set`. A rehearsal is run for each request. Named `steps` are a custom run's only. The tester also refuses what the schema cannot say: a role's request without the bridge's `seat` and `role` and the task's `about.issue` in the envelope, from which it takes the asker; and a `set` that its verdict could not state: no unit; a unit named twice (deploy would get two versions of one unit; page 3: one commit per unit); a unit with no build, two builds for one platform, or not a build for every platform that any unit of the set has (every unit covers the same platforms); a build that is not of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); or a `deploy` that is not one of the builds of the unit `deploy` in `units`. A rehearsal is run for its own request: one request redelivered is the same run, never another request's.",
+  "description": "req.tester.run: test what was built (tester card). From v2's `BuildJob` (tests are steps of the same job in v2). Left out: what names the source (`head`, `base`, `issue`, `worktree`, `source`, `cold`, `train_base`, `measurement`: the build names them, and the tester compiles nothing), `recipe_rev`, `verdict`, `full` and `at_ready` (release tests follow the build), `v` and `reply_to` (the envelope's). Added: `kind`, `purpose`, `build`, `times`, `set`. A rehearsal is run for each request. Named `steps` are a custom run's only. The tester also refuses what the schema cannot say: a role's request without the bridge's `role` and either `seat` (control seat) or `seat_parts` (worker or topic) and the task's `about.issue` in the envelope, from which it takes the asker; and a `set` that its verdict could not state: no unit; a unit named twice (deploy would get two versions of one unit; page 3: one commit per unit); a unit with no build, two builds for one platform, or not a build for every platform that any unit of the set has (every unit covers the same platforms); a build that is not of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); or a `deploy` that is not one of the builds of the unit `deploy` in `units`. A rehearsal is run for its own request: one request redelivered is the same run, never another request's.",
   "type": "object",
   "properties": {
     "id": {
@@ -32,7 +32,11 @@
         }
       ]
     },
-    "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+    "notify": {
+      "description": "v2 `BuildJob.notify`. Only a control seat may repeat its stamped name here. A worker or topic uses the authenticated `env.seat_parts` alone. The reader refuses any conflicting target.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
     "requester": {"type": "string", "minLength": 1},
     "kind": {
       "description": "Added (card): `custom` (a role) or `rehearsal` (deploy). Release tests follow `evt.builder.built` with no request; `release` is asked only for the night's run (`purpose` `nightly`).",

@@ -1,0 +1,34 @@
+{
+  "env": {
+    "id": "built-ready-worker",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261220T020130Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-ready-worker"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261220-020100-ab0000",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "build-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "started_at": "20261220T020100Z",
+    "log_dir": "",
+    "purpose": "ready",
+    "unit": "demo",
+    "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo"},
+    "recipe_rev": 41,
+    "status": "pass",
+    "steps": [{"name": "compile", "status": "pass"}],
+    "test": {"release": true}
+  }
+}

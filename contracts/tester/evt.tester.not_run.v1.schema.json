@@ -67,9 +67,14 @@
       "required": ["units", "deploy"]
     },
     "notify": {
-      "description": "v2 `BuildJob.notify`, carried on (added): the seat that gets the `build` or `test` note.",
+      "description": "v2 `BuildJob.notify`, carried on (added): the asking control seat's name alone. Never read a worker or topic from a name.",
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "notify_parts": {
+      "description": "The asking worker or topic. Readers refuse both forms together, a target without a seat or a target that differs from the original ask. For a seat, carry the original request envelope id in `env.about.ask` for retry. No note follows.",
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
     },
     "replaces": {
       "description": "Added (card, `fresh`): the run whose work this replaces.",

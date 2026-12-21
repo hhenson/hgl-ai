@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "id": "20261220-070200-cd0005",
+  "repo": "demo",
+  "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+  "base_sha": "d97f4437fb8167b591354f56985937b66dc9b5b3",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261220T070200Z",
+  "log_dir": "",
+  "status": "pass",
+  "steps": [{"name": "unit", "status": "pass"}],
+  "tests": {"passed": 1, "failed": 0, "skipped": 0},
+  "build": "20261220-070100-ab0005",
+  "builder": "build-a",
+  "full": true,
+  "kind": "release",
+  "purpose": "gate",
+  "unit": "demo",
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "built-gate",
+      "build": "20261220-070100-ab0005",
+      "purpose": "gate",
+      "unit": "demo",
+      "worktree_trigger": "full"
+    }
+  },
+  "notify": "seat-a"
+}

@@ -1,0 +1,32 @@
+{
+  "env": {
+    "id": "built-ready-failed",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261220T080130Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-ready-failed"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261220-080100-ab0006",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "build-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "started_at": "20261220T080100Z",
+    "log_dir": "",
+    "purpose": "ready",
+    "unit": "demo",
+    "recipe_rev": 41,
+    "status": "fail",
+    "steps": [{"name": "compile", "status": "fail", "exit": 1}]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "ended-topic",
+    "kind": "evt.tester.not_run",
+    "v": 1,
+    "time": "20261220T110120Z",
+    "sender": "tester",
+    "about": {
+      "repo": "demo",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-topic-test"
+    }
+  },
+  "body": {
+    "v": 1,
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "log_dir": "",
+    "status": "stopped",
+    "steps": [],
+    "not_run_cause": "ended",
+    "reason": "ended by operator",
+    "unit": "demo",
+    "id": "20261220-110100-cd0008",
+    "host": "test-a",
+    "started_at": "20261220T110100Z",
+    "build": "20261220-020100-ab0000",
+    "kind": "custom",
+    "purpose": "ready",
+    "notify_parts": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7}
+  }
+}
