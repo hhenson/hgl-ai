@@ -2192,7 +2192,7 @@ impl Ssh {
             )))
         }
     }
-    fn remove(&self, path: &str) -> Result<(), HostError> {
+    pub(crate) fn remove(&self, path: &str) -> Result<(), HostError> {
         let o = self.exec_recorded(
             "remove",
             &[path.to_string()],

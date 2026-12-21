@@ -1,0 +1,37 @@
+{
+  "v": 1,
+  "id": "20261220-060200-cd0004",
+  "repo": "demo",
+  "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261220T060200Z",
+  "log_dir": "",
+  "status": "pass",
+  "steps": [{"name": "unit", "status": "pass"}],
+  "tests": {"passed": 2, "failed": 0, "skipped": 0},
+  "build": "20261220-060100-ab0004",
+  "builder": "build-a",
+  "full": true,
+  "kind": "custom",
+  "purpose": "iterate",
+  "unit": "demo",
+  "times": 2,
+  "notify_parts": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7},
+  "asked": {
+    "event": {
+      "kind": "evt.builder.built",
+      "id": "built-iterate-topic",
+      "build": "20261220-060100-ab0004",
+      "purpose": "iterate",
+      "unit": "demo",
+      "steps": ["unit"],
+      "times": 2,
+      "notify_parts": {"kind": "topic", "name": "designer", "repo": "demo", "issue": 7},
+      "ask": "ask-iterate-topic"
+    }
+  }
+}

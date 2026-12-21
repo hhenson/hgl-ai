@@ -1,0 +1,13 @@
+{
+  "env": {
+    "id": "req-log-104",
+    "kind": "req.builder.log",
+    "v": 1,
+    "time": "20261218T164200Z",
+    "sender": "operator",
+    "host": "lab1",
+    "until": "20261218T164700Z",
+    "reply": "_INBOX.operator.104"
+  },
+  "body": {"id": "20261127-083000-3fa9c1", "step": "compile"}
+}

@@ -44,6 +44,13 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
             rows.push(pr.clone());
             (axum::http::StatusCode::CREATED,pr.to_string())
         }))
+        .route("/api/v1/repos/owner/demo/pulls/41/reviews", get(|| async {
+            ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD}]).to_string())
+        }))
+        .route("/api/v1/repos/owner/demo/pulls/41/reviews/10/comments", get(|| async {
+            json!([{"id":90,"path":"lib.rs","position":1,"original_position":0,
+                "user":{"login":"reviewer"},"resolver":{"login":"other"},"body":"fix this"}]).to_string()
+        }))
         .route("/api/v1/repos/owner/demo/pulls/41",get(move ||async move{
             pulls.lock().unwrap()[0].to_string()
         }))
@@ -69,6 +76,10 @@ pub(super) async fn observe(bridge: &dyn Hub, events: &mut Deliveries) {
 }
 
 async fn snapshot(events: &mut Deliveries) {
+    let threads = next(events, "review").await;
+    let about = threads.env.about.unwrap();
+    assert_eq!((about.pr, about.head.as_deref()), (Some(41), Some(HEAD)));
+    assert_eq!(threads.body, json!({"kind":"review-threads","blocking":1}));
     let open = next(events, "pr").await;
     let about = open.env.about.unwrap();
     assert_eq!(
@@ -82,6 +93,22 @@ async fn snapshot(events: &mut Deliveries) {
         next(events, "pr").await.body["kind"],
         "pull-request-labelled"
     );
+}
+
+pub(super) async fn approval(client: &reqwest::Client, url: &str, events: &mut Deliveries) {
+    let hook = json!({"repository":{"full_name":"owner/demo"},"action":"reviewed",
+        "pull_request":{"number":41},"sender":{"id":8,"login":"reviewer"},
+        "review":{"type":"pull_request_review_approved","id":10,"commit_id":HEAD}});
+    for _ in 0..2 {
+        assert_eq!(
+            post(client, url, "pull_request_approved", hook.clone(), true).await,
+            204
+        );
+    }
+    let review = next(events, "review").await;
+    assert_eq!(review.env.about.unwrap().head.as_deref(), Some(HEAD));
+    assert_eq!(review.body["review"], 10);
+    assert_eq!(review.body["blocking"], 1);
 }
 
 // Exercise the real consumer settlement check and kit skip protocol.

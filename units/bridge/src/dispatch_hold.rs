@@ -181,6 +181,12 @@ impl Bridge {
             {
                 self.seats.insert(seat.cfg.name.clone(), seat);
             } else {
+                // A helper can commit our claim before our seat CAS returns
+                // a conflict. Keep the key through assignment removal.
+                let key = format!("{}{}", dispatch::CONTROL, cfg.name);
+                if !self.state.retiring_docs.contains(&key) {
+                    self.state.retiring_docs.push(key);
+                }
                 self.state.unavailable.push(cfg);
             }
         }

@@ -175,12 +175,36 @@ worker replay proofs (#2677, #2678, #2680) before admission.
 ## Offline checks and validation
 
 `install check-rights` reads TOML with `role` and a `[statuses]` map of
-scope to observed status code. For a frozen private snapshot containing
-`forge.zip` and `store/`, `install backup SRC DEST` copies to an empty
-private directory on an operator-mounted off-host volume. Keep the printed
-digest separately. `install restore SRC DEST MANIFEST_SHA256` verifies and
-copies into an empty recovery directory. The operator provides the dump
-and cold image. These commands never provision, stop or import a server.
+scope to observed status code.
+
+### Offline backup and recovery
+
+The local archive checks, dump age and SQLite integrity check come from
+v2 `forge/backup.rs` at the revision above. Use a frozen 0700 staging
+directory containing only the cold `store/` and one Forgejo capture.
+Use the v2 SQLite `.backup` output `forge.db` with optional `app.ini`
+(both 0600), or the existing 0600 `forge.zip` format. The SQLite path
+requires `sqlite3` and checks the repository table and database integrity
+read-only. ZIP contents are opaque. Keep the original dump modification
+time. Prepare the two halves together while writes are quiescent.
+
+1. Run `install backup SRC DEST` with an empty private destination on an
+   operator-mounted off-host volume. Keep the printed manifest SHA-256
+   separately. The manifest commits last. Discard an interrupted destination
+   and retry in a fresh empty directory.
+2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS] [--json]`
+   directly against the mounted copy. This checks the inventory, file
+   digests and original dump age without connecting to a service. The
+   default limit is two hours with five minutes of future clock skew.
+3. Run `install restore SRC DEST MANIFEST_SHA256` from the mounted copy
+   into an empty private recovery directory. Age never prevents recovery.
+   Older file-map manifests remain restorable but cannot prove freshness.
+
+The commands never provision, stop or import a server. The integration
+fixture restores a disposable SQLite repository table and restarts an
+isolated JetStream from the recovered store without reprovisioning.
+It exercises the data path only. Operators still own quiescence, transport,
+repository mirrors, credential recovery and a full service rehearsal.
 
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including

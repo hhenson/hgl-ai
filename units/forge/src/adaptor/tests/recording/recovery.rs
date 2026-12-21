@@ -2,6 +2,7 @@ use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
 mod ordering;
+mod threads;
 
 const API: &str = "https://forge.example/api/v1";
 const PR: &str = "repos/Owner/alpha/pulls/40";
@@ -129,7 +130,9 @@ async fn stopped_after_first_review_recovers_the_entire_large_batch() {
         let (bus, _) = MemoryHub::scripted();
         let ingress = scripted(
             &bus,
-            Scripted::new(API).ok(&format!("{PR}/reviews?page=0"), &json!(reviews).to_string()),
+            Scripted::new(API)
+                .ok(PR, &pr().to_string())
+                .ok(&format!("{PR}/reviews?page=0"), &json!(reviews).to_string()),
         );
         bus.cut(&key, after);
         let req = signed(
@@ -213,6 +216,7 @@ async fn stale_labels_cannot_undo_current_state_and_same_second_returns_survive(
             .stored()
             .into_iter()
             .map(|m| m.decode().unwrap())
+            .filter(|m| m.env.kind != "evt.forge.review")
             .collect::<Vec<_>>();
         assert_eq!(
             events
@@ -308,8 +312,8 @@ async fn fork_sync_records_the_current_base_pr_without_reading_the_fork() {
     )
     .await
     .unwrap();
-    assert_eq!(script.calls(), [PR]);
-    let event = bus.stored()[0].decode().unwrap();
+    assert_eq!(script.calls(), [PR, &format!("{PR}/reviews?limit=50")]);
+    let event = bus.stored()[1].decode().unwrap();
     assert_eq!(event.body["kind"], "pull-request-opened");
     assert_eq!(event.env.about.unwrap().head.as_deref(), Some(HEAD));
 }
@@ -375,12 +379,15 @@ async fn opening_webhooks_include_current_labels_only_when_subscribed() {
                 delivery(&ingress, hook(action)).await.unwrap();
                 let events = bus.stored();
                 assert_eq!(
-                    events[0].decode().unwrap().body["kind"],
+                    events[usize::from(path == PR)].decode().unwrap().body["kind"],
                     format!("{kind}-opened")
                 );
-                assert_eq!(events.len(), if subscribed { 2 } else { 1 });
+                assert_eq!(
+                    events.len(),
+                    1 + usize::from(subscribed) + usize::from(path == PR)
+                );
                 if subscribed {
-                    let labels = events[1].decode().unwrap();
+                    let labels = events[1 + usize::from(path == PR)].decode().unwrap();
                     assert_eq!(labels.body["kind"], format!("{kind}-labelled"));
                     assert_eq!(labels.body["names"], json!(["ready", "risk:sensitive"]));
                 }

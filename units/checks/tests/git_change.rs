@@ -163,3 +163,156 @@ fn a_base_that_is_an_option_is_refused() {
         &["not a revision"],
     );
 }
+
+#[test]
+fn leading_checks_group_matches_direct_for_checkout_request_and_errors() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let repo = repo();
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.stage();
+    repo.assert_both_forms(
+        "change",
+        &["--base", "main", "--json"],
+        0,
+        &["\"findings\":[]"],
+    );
+
+    repo.write("kit/src/lib.rs", "b\n");
+    repo.stage();
+    let (stdout, _) = repo.assert_both_forms(
+        "change",
+        &["--base", "main", "--json"],
+        3,
+        &["one-area", "units/tree/src/lib.rs"],
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["rules"], serde_json::json!(["one-area"]));
+    assert_eq!(value["areas"], serde_json::json!(["kit", "units/tree"]));
+
+    let run_stdin = |args: &[&str], body: &str| {
+        let mut child = repo
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let pass_req = r#"{"tree":{"units/tree/src/lib.rs":"b"},"base":{"units/tree/src/lib.rs":"a"}}"#;
+    let direct = assert_output(
+        run_stdin(&["change", "--request", "-", "--json"], pass_req),
+        0,
+        &["\"findings\":[]"],
+    );
+    let grouped = assert_output(
+        run_stdin(&["checks", "change", "--request", "-", "--json"], pass_req),
+        0,
+        &["\"findings\":[]"],
+    );
+    assert_eq!(grouped, direct);
+
+    let fail_req = r#"{"tree":{"units/tree/src/lib.rs":"b","units/cap/src/lib.rs":"b"},"base":{"units/tree/src/lib.rs":"a","units/cap/src/lib.rs":"a"}}"#;
+    let direct = assert_output(
+        run_stdin(&["change", "--request", "-", "--json"], fail_req),
+        3,
+        &["one-area", "units/tree/src/lib.rs"],
+    );
+    let grouped = assert_output(
+        run_stdin(&["checks", "change", "--request", "-", "--json"], fail_req),
+        3,
+        &["one-area", "units/tree/src/lib.rs"],
+    );
+    assert_eq!(grouped, direct);
+
+    // Malformed request JSON and `--root`/`--base` alongside `--request` match too.
+    let direct = assert_output(
+        run_stdin(&["change", "--request", "-", "--json"], "{"),
+        1,
+        &["reading JSON"],
+    );
+    let grouped = assert_output(
+        run_stdin(&["checks", "change", "--request", "-", "--json"], "{"),
+        1,
+        &["reading JSON"],
+    );
+    assert_eq!(grouped, direct);
+
+    let root = repo.root().to_str().unwrap();
+    let direct = assert_output(
+        run_stdin(
+            &[
+                "change",
+                "--root",
+                root,
+                "--base",
+                "main",
+                "--request",
+                "-",
+                "--json",
+            ],
+            pass_req,
+        ),
+        1,
+        &["a request gives the tree"],
+    );
+    let grouped = assert_output(
+        run_stdin(
+            &[
+                "checks",
+                "change",
+                "--root",
+                root,
+                "--base",
+                "main",
+                "--request",
+                "-",
+                "--json",
+            ],
+            pass_req,
+        ),
+        1,
+        &["a request gives the tree"],
+    );
+    assert_eq!(grouped, direct);
+
+    for (args, fragment) in [
+        (&["checks"][..], "usage:"),
+        (&["checks", "checks"][..], "unknown command checks"),
+        (
+            &["checks", "checks", "change", "--root", root][..],
+            "unknown command checks",
+        ),
+        (&["checks", "unknown"][..], "unknown command unknown"),
+        (&["checks", "--root", root][..], "unknown command --root"),
+        (
+            &["checks", "change", "checks", "--root", root][..],
+            "unknown option checks",
+        ),
+        (
+            &["change", "checks", "--root", root][..],
+            "unknown option checks",
+        ),
+        (&["checks", "change", "--base"][..], "--base needs a value"),
+        (
+            &["CHECKS", "change", "--root", root][..],
+            "unknown command CHECKS",
+        ),
+        (
+            &["checks=change", "--root", root][..],
+            "unknown command checks=change",
+        ),
+    ] {
+        assert_output(repo.command().args(args).output().unwrap(), 1, &[fragment]);
+    }
+}

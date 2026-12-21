@@ -86,6 +86,12 @@ impl Local {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_platform(mut self, platform: Platform) -> Self {
+        self.platform = platform;
+        self
+    }
+
     pub(crate) fn cxx_cache_gib(mut self, gib: u32) -> Self {
         self.cxx_cache_bytes = u64::from(gib) << 30;
         self

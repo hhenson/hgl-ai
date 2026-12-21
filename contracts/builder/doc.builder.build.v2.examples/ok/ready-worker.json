@@ -1,0 +1,48 @@
+{
+  "v": 1,
+  "id": "20261220-020100-ab0000",
+  "repo": "demo",
+  "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+  "host": "build-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "started_at": "20261220T020100Z",
+  "log_dir": "",
+  "purpose": "ready",
+  "unit": "demo",
+  "notify_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+  "recipe_rev": 41,
+  "status": "pass",
+  "steps": [{"name": "compile", "status": "pass"}],
+  "test": {"release": true},
+  "asked": {
+    "request": {
+      "env": {
+        "id": "ask-ready-worker",
+        "kind": "req.builder.run",
+        "v": 2,
+        "time": "20261220T020055Z",
+        "sender": "bridge.host-a",
+        "about": {"repo": "demo", "issue": 7, "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695"},
+        "seat_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+        "role": "implementor",
+        "account": "worker-a",
+        "model": "vendor/model-1",
+        "until": "20261220T020555Z",
+        "reply": "_INBOX.bridge.host-a.ready"
+      },
+      "body": {
+        "id": "20261220-020100-ab0000",
+        "repo": "demo",
+        "issue": 7,
+        "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+        "purpose": "ready",
+        "unit": "demo",
+        "platform": "linux",
+        "arch": "x86_64",
+        "test": {"release": true}
+      }
+    }
+  }
+}

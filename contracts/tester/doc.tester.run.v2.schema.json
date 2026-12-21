@@ -1,0 +1,324 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "doc.tester.run.<id>: the record of one run, written only by the tester. From v2's `RunRecord`: `Summary` (`summary.v1`) flattened, filled by the tester: `id` is the run, `host` the tester's, `recipe_rev` the test recipe's (the build's recipe is the build's), `base_sha` the `main` the build tested was merged onto (v2 `VerdictValue.main`), the rows of test steps, and `tests`, with `completion`. Added beside it: `replaced`, `kept`, and the tester's fields of `evt.tester.verdict`. `kind` follows `asked` (a rehearsal and a custom request run as asked, release tests and a custom build's tests follow their event), and a rehearsal states no other run's work (no `reused`): redelivery of its request returns its own run. A restart replays from `asked` alone, never from the record's rows: the selectors are the request body's (`build`, `steps`, `times`, 1 where absent, `purpose`, `worktree_trigger`, `set`) or the frozen plan's (`build`, `for`, `purpose`, `unit`, `worktree_trigger`, `steps`, `times`). The record restates the scope, and its reader checks what the schema cannot: its `build`, `purpose` (the request's, or where absent the build's), `unit`, `worktree_trigger` (`full` where absent), `times` (1 where absent) and `set` equal those of `asked`. Its `steps` and `tests` are results, not selectors: `steps` has a row for each test step that ran or was skipped, and none while queued. For named selectors there is a row named after each named step, run `times` (the runs are counted in `tests`). For release tests, the rows are the lines of `tests.toml` that the scope selects (the night-only lines for `nightly`); for a rehearsal, the steps of deploy's recipe. A `set` is also checked: no unit named twice (one version per unit, page 3: one commit per unit); every unit with one build for each platform that any unit of the set has, the same platforms for all, and no platform twice; each build one of that unit, at that version, on that platform and processor, by its record (`doc.builder.build`: `unit`, `version`, `platform`, `arch`); and `deploy` one of the builds of the unit `deploy` in `units`. A custom run's `pass` or `fail` is a summary, not a verdict.",
+  "$ref": "../builder/summary.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "asked": {
+      "description": "Added (cards, `again` and `fresh`): what started it, written with the record's first write and never changed, so that `again` and `fresh` run the same work for the same asker after a restart. v2 keeps the job only in `handoff` and in its completion (`BuildCompletion.job`). `request`: the `req.tester.run` as taken, its envelope (including `sender`, `seat` or `seat_parts`, `role` and `about`) and its body. For a direct role ask, verify the bridge and role and use the stamped seat and `request.env.id` for the test note and its `about.ask`. A worker or topic omits `body.notify`. Refuse a name that conflicts with the stamp. `event`: the event that started it with no request (`evt.builder.built` for release tests, the scheduler's tick for the night's run), by kind and envelope id, with the inputs it resolved to.",
+      "type": "object",
+      "properties": {
+        "request": {
+          "type": "object",
+          "properties": {
+            "env": {"$ref": "../common/envelope.v1.schema.json"},
+            "body": {"$ref": "req.tester.run.v1.schema.json"}
+          },
+          "required": ["env", "body"]
+        },
+        "event": {
+          "description": "The event by kind and envelope id, with the test plan it resolved to, frozen at the first write, so `again` and `fresh` need nothing else. Freeze the build event's `notify` (control seat) or `notify_parts` (worker or topic) and its `env.about.ask` as `ask`. Check both against the original request. The test note carries that same `about.ask` even on replay. The event id, build id and run id never stand in for it. Ready, iterate and custom plans require one target and the ask. Other plans have neither.",
+          "type": "object",
+          "properties": {
+            "kind": {"type": "string", "pattern": "^evt(\\.[a-z][a-z0-9_-]*){2,}$"},
+            "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"},
+            "build": {
+              "description": "The build that the event names: for a custom plan, the custom build, whose artifacts carry the packed tests.",
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "for": {
+              "description": "A custom plan: the build under test, the event's `for`, whose artifacts the tests were compiled against. The tester fetches the artifacts of both builds (workflow 9), on a replay too.",
+              "type": "string",
+              "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+            },
+            "purpose": {"enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]},
+            "worktree_trigger": {"enum": ["full", "nightly"]},
+            "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+            "steps": {
+              "description": "A custom plan: the tests that the build's `test.steps` named.",
+              "type": "array",
+              "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+            },
+            "times": {
+              "description": "A custom plan: the build's `test.times`; 1 where absent.",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000
+            },
+            "notify": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+            "notify_parts": {"$ref": "#/properties/notify_parts"},
+            "ask": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$"}
+          },
+          "required": ["kind", "id", "build", "purpose", "unit"],
+          "oneOf": [
+            {
+              "description": "Release tests that `evt.builder.built` handed on after a Ready build: `tests.toml` whole. Only a role asks for Ready, so the seat and its ask are both required.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"const": "ready"},
+                "worktree_trigger": {"const": "full"},
+                "steps": {"type": "null"},
+                "times": {"type": "null"}
+              },
+              "required": ["worktree_trigger", "ask"],
+              "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]
+            },
+            {
+              "description": "Release tests that `evt.builder.built` handed on after a gate, a release or an artifact build: `tests.toml` whole. No seat asked, so no target and no `ask`.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"enum": ["gate", "release", "artifact"]},
+                "worktree_trigger": {"const": "full"},
+                "steps": {"type": "null"},
+                "times": {"type": "null"},
+                "notify": {"type": "null"},
+                "notify_parts": {"type": "null"},
+                "ask": {"type": "null"}
+              },
+              "required": ["worktree_trigger"]
+            },
+            {
+              "description": "Named tests that `evt.builder.built` handed on after an `iterate` build: the tests of `tests.toml` it named, on its artifacts, each run `times`, for the seat that asked.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"const": "iterate"},
+                "worktree_trigger": {"type": "null"},
+                "for": {"type": "null"}
+              },
+              "required": ["steps", "ask"],
+              "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]
+            },
+            {
+              "description": "Custom tests that `evt.builder.built` handed on after a `custom` build: the role's tests packed in `build`, run on the artifacts of `for`, each `times`, for the seat that asked.",
+              "properties": {
+                "kind": {"const": "evt.builder.built"},
+                "purpose": {"const": "custom"},
+                "worktree_trigger": {"type": "null"}
+              },
+              "required": ["for", "steps", "ask"],
+              "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]
+            },
+            {
+              "description": "The night's run on the scheduler's tick: the night-only lines of `tests.toml` on the build.",
+              "properties": {
+                "kind": {"const": "evt.scheduler.tick"},
+                "purpose": {"const": "nightly"},
+                "worktree_trigger": {"const": "nightly"},
+                "steps": {"type": "null"},
+                "times": {"type": "null"},
+                "notify": {"type": "null"},
+                "notify_parts": {"type": "null"},
+                "ask": {"type": "null"}
+              },
+              "required": ["worktree_trigger"]
+            }
+          ]
+        }
+      },
+      "oneOf": [{"required": ["request"]}, {"required": ["event"]}]
+    },
+    "build": {
+      "description": "v2 `VerdictValue.id`, renamed because `id` names the run: the build whose artifacts were tested.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "builder": {
+      "description": "v2 `VerdictValue.builder`: the builder host that made that build.",
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,24}$"
+    },
+    "full": {
+      "description": "v2 `VerdictValue.full`: the build tested ran every step, none left out by path.",
+      "type": "boolean"
+    },
+    "kind": {
+      "description": "Added (card): `release`, a unit's `tests.toml` whole (for `purpose` `nightly`, its night-only lines); `rehearsal`, deploy's recipe on a release set; `custom`, a role's run (no verdict).",
+      "enum": ["release", "rehearsal", "custom"]
+    },
+    "purpose": {
+      "description": "Added: the run's purpose. The purpose of the build tested, or `nightly` for the night's run of the night-only lines of `tests.toml` (`on = [\"nightly\"]`) on the scheduler's tick (#2405). Ready, a gate and a roll read only a release verdict: never a `nightly` one, which leaves the build's own verdict as it was.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact", "nightly"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "worktree_trigger": {
+      "description": "Added: the run's scope, v2 `Trigger` as `req.tester.run` names it; `full` where absent. A release record's is `evt.tester.verdict`'s: `nightly` (the night-only lines) only with `purpose` `nightly`, else `full` or absent; a rehearsal's is `full` or absent. A custom run carries the trigger that its request named, any of v2's. Each but `manual` selects among its named lines by their `on`: `nightly` on a gate build runs a night-only line on that build and is no night's run. `manual` bypasses `on`, as v2's `plan_by` does: the named lines run whatever their `on`.",
+      "oneOf": [
+        {"enum": ["full", "release_tag", "workflow_dispatch", "nightly", "manual"]},
+        {
+          "type": "object",
+          "properties": {
+            "pull_request": {
+              "type": "object",
+              "properties": {"base": {"type": ["string", "null"]}, "full": {"type": "boolean"}},
+              "required": ["full"]
+            }
+          },
+          "required": ["pull_request"]
+        }
+      ]
+    },
+    "set": {
+      "description": "Added; no v2 source (v2 tests one repository's build): a release set, each unit at its version by the builds of its artifacts, one per platform.",
+      "type": "object",
+      "properties": {
+        "units": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+              "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+              "builds": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "platform": {"enum": ["linux", "macos", "windows"]},
+                    "arch": {"enum": ["x86_64", "aarch64"]},
+                    "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"}
+                  },
+                  "required": ["platform", "arch", "build"]
+                }
+              }
+            },
+            "required": ["unit", "version", "builds"]
+          }
+        },
+        "deploy": {
+          "description": "The build of deploy whose artifact carries the rehearsal's recipe.",
+          "type": "string",
+          "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+        }
+      },
+      "required": ["units", "deploy"]
+    },
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried on (added): the asking control seat's name alone. Never read a worker or topic from a name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "notify_parts": {
+      "description": "The asking worker or topic. A summary target, if present, must equal the target in `asked`. The reader checks the form and value even on reuse or replay. Send a completed run's test note to `env.to_parts` for a worker or topic, `env.to` for a control seat. A run that did not run gives no note.",
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
+    },
+    "replaces": {
+      "description": "Added (card, `fresh`): the run whose work this replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "times": {
+      "description": "Added (card): how many times each test was run.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "completion": {
+      "description": "v2 `CompletionProvenance`.",
+      "type": "object",
+      "properties": {
+        "delivery": {"type": "integer", "minimum": 0},
+        "completion_rev": {"type": "integer", "minimum": 0},
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["delivery", "completion_rev", "digest"]
+    },
+    "replaced": {
+      "description": "Added (card, `fresh`): the work of this record is replaced, by `by`, from the override on. Written first by the override; never cleared. Every result that states this work counts for nothing.",
+      "type": "object",
+      "properties": {
+        "by": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+        "override": {
+          "description": "The envelope id of the `fresh` override.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        }
+      },
+      "required": ["by"]
+    },
+    "kept": {
+      "description": "Added (card): a failed run whose artifacts and log are kept while a debug of it is asked.",
+      "type": "boolean"
+    }
+  },
+  "required": ["kind", "asked"],
+  "oneOf": [
+    {
+      "description": "A rehearsal is always asked (\"each request for one is run\"): its `asked` is a rehearsal's request, and it runs for that request alone (no `reused`).",
+      "properties": {
+        "kind": {"const": "rehearsal"},
+        "notify": {"type": "null"}, "notify_parts": {"type": "null"},
+        "purpose": {"type": "null"},
+        "worktree_trigger": {"enum": ["full", null]},
+        "reused": {"type": "null"},
+        "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "rehearsal"}}}}}}, "required": ["request"]}
+      },
+      "required": ["set"]
+    },
+    {
+      "description": "A role's custom request: named tests of `tests.toml` on the build it names.",
+      "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
+      "properties": {
+        "kind": {"const": "custom"},
+        "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "custom"}}}}}}, "required": ["request"]}
+      }
+    },
+    {
+      "description": "Tests that a role's `iterate` or `custom` build handed on.",
+      "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
+      "properties": {
+        "kind": {"const": "custom"},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["iterate", "custom"]}}}}, "required": ["event"]}
+      }
+    },
+    {
+      "description": "The night's run asked again by request (`req.tester.run` asks `release` only so): the record's scope is the night's.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "nightly"},
+        "notify": {"type": "null"}, "notify_parts": {"type": "null"},
+        "worktree_trigger": {"const": "nightly"},
+        "asked": {"properties": {"request": {"properties": {"body": {"properties": {"kind": {"const": "release"}}}}}}, "required": ["request"]}
+      },
+      "required": ["purpose", "worktree_trigger"]
+    },
+    {
+      "description": "The night's run on the scheduler's tick: the night's scope.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "nightly"},
+        "notify": {"type": "null"}, "notify_parts": {"type": "null"},
+        "worktree_trigger": {"const": "nightly"},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"const": "nightly"}}}}, "required": ["event"]}
+      },
+      "required": ["purpose", "worktree_trigger"]
+    },
+    {
+      "description": "Release tests of a Ready build, for the asking seat.",
+      "oneOf": [{}, {"required": ["notify", "notify_parts"]}],
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"const": "ready"},
+        "worktree_trigger": {"enum": ["full", null]},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"const": "ready"}}}}, "required": ["event"]}
+      },
+      "required": ["purpose"]
+    },
+    {
+      "description": "Release tests of a gate, release or artifact build, with no asking seat.",
+      "properties": {
+        "kind": {"const": "release"},
+        "purpose": {"enum": ["gate", "release", "artifact"]},
+        "notify": {"type": "null"}, "notify_parts": {"type": "null"},
+        "worktree_trigger": {"enum": ["full", null]},
+        "asked": {"properties": {"event": {"properties": {"purpose": {"enum": ["gate", "release", "artifact"]}}}}, "required": ["event"]}
+      },
+      "required": ["purpose"]
+    }
+  ]
+}

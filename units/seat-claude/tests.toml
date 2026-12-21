@@ -7,15 +7,23 @@ unit = "seat-claude"
 # No real time, no process, no hub.
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
+run = "tests/hgl_ai_seat_claude"
 parser = "cargo"
 time = "10m"
 
-# The built program with the stand-in for the `claude` CLI (tests/stand-in/claude).
-# The kit runs the process tests. No real CLI, sign-in or login of the fleet.
+# The kit's process cases (kit/tests/proc.rs, #2605), on this unit's build.
 [[step]]
-name = "integration"
-run = "tests/integration --format=json"
+name = "proc"
+run = "tests/proc"
 parser = "cargo"
 needs = ["step:unit"]
+time = "10m"
+
+# The built program with the stand-in for the `claude` CLI (tests/stand-in/claude).
+# No real CLI, sign-in or login of the fleet.
+[[step]]
+name = "integration"
+run = "tests/seat"
+parser = "cargo"
+needs = ["step:proc"]
 time = "20m"

@@ -23,7 +23,12 @@ The caller supplies the writable tree first and the binding's directory
 second. A reviewer can omit the test tree and grant only its session.
 `seat-codex run` can read the login's regular `auth.json` file only when
 the selected binding under `sessions/` links directly to it by absolute path.
-Other seat adaptors use the same check for `.credentials.json`. The adaptor's
+`seat-agy run` keeps the original `HOME` for the adaptor. The binding's
+absolute links under `.gemini/antigravity-cli/` select only the matching
+regular files there under `HOME`. These are `antigravity-oauth-token` or
+`antigravity-oauth-token-unified` with its optional `-session` file.
+The CLI uses the binding as its home. Other seat adaptors use the
+`seat-codex` link check for `.credentials.json`. The adaptor's
 `--cwd` and `--binding` add read access only, in either split or `=VALUE`
 form. A sandboxed child gets a private directory for `TMPDIR` and
 `CLAUDE_CODE_TMPDIR`. For fetch, the first named directory is the read-only
@@ -32,8 +37,8 @@ checkout. Additional writable grants must be disjoint from the checkout.
 Linux requires Landlock ABI 3 for filesystem grants. It grants read access
 to the resolver file even when the system keeps it outside `/etc`.
 
-macOS uses Seatbelt and a per-run process marker. The child gets a private
-temporary home and scratch directory. Seat adaptors receive the granted
+macOS uses Seatbelt and a per-run process marker. The child gets private
+scratch and, except for `seat-agy run`, a temporary home. Seat adaptors receive the granted
 host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except
 outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
 fetch profile also denies `.git` and uses a private writable cache.

@@ -107,7 +107,17 @@ impl Rules {
         if let Some(path) = &opts.credential {
             rules.grant_fd(&open_login_file(path)?, LANDLOCK_ACCESS_FS_READ_FILE)?;
         }
+        if let Some(login) = &opts.agy {
+            for file in &login.files {
+                rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
+            }
+        }
         for (index, path) in opts.writable.iter().enumerate() {
+            if opts.agy.is_some() {
+                // A swapped parent must not redirect the session write grant.
+                rules.grant_fd(&super::agy::directory(path)?, ALL)?;
+                continue;
+            }
             let checkout = opts.role == Role::Fetch && index == 0;
             rules.grant_dir(path, if checkout { READ } else { ALL })?;
         }

@@ -3,12 +3,298 @@
 //! The same row remembers a place held for unpushed work across a restart.
 use super::*;
 
-const PREFIX: &str = "doc.builder.landing.";
-fn landing(repo: &str, issue: u64) -> String {
-    format!("{PREFIX}{repo}.{issue}")
+const CLAIMS: &str = "doc.builder.artifact-owner.";
+pub(super) const WAKE: &str = "doc.builder.artifact-change";
+
+// Cleanup belongs to a place on one host. The list it waits for is the
+// entire landing on every host, including builds not submitted yet.
+fn prefix(h: &dyn Hub) -> String {
+    match h.host() {
+        Some(host) => format!("doc.builder.retire.{host}."),
+        None => "doc.builder.landing.".into(),
+    }
+}
+fn landing(h: &dyn Hub, repo: &str, issue: u64) -> String {
+    format!("{}{repo}.{issue}", prefix(h))
 }
 
 impl Worker {
+    // A queued build or a claim has no checkout version yet. Its head
+    // may still identify that version through a snapshot or Git history.
+    async fn can_supply(
+        &self,
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        platform: &str,
+        producer: &Value,
+    ) -> Result<bool> {
+        if producer["purpose"] != "artifact"
+            || producer["unit"] == "release"
+            || producer["repo"] != body["repo"]
+            || producer["platform"] != body["platform"]
+            || producer["arch"] != body["arch"]
+            || !producer["without"].is_null()
+        {
+            return Ok(false);
+        }
+        let Some(required) = packages[platform].as_object() else {
+            return Ok(true);
+        };
+        let unit = field(producer, "unit")?;
+        let Some(version) = required.get(unit).and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        if let Some(actual) = producer["version"].as_str() {
+            return Ok(actual == version);
+        }
+        let Some(head) = producer["head"].as_str() else {
+            return Ok(true);
+        };
+        if producer["head"] == body["head"] {
+            return Ok(true);
+        }
+        if let Some(index) = self.package_snapshot(h, head).await?
+            && let Some(actual) = index[platform][unit].as_str()
+        {
+            return Ok(actual == version);
+        }
+        if let Some(src) = self.lane.cfg.placement_sources.get(field(body, "repo")?)
+            && crate::recipe::unit_ok(unit)
+        {
+            let lane = self.lane.clone();
+            let (src, dir, head) = (src.clone(), format!("units/{unit}"), head.to_owned());
+            if let Ok(actual) =
+                tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head)).await?
+            {
+                return Ok(actual == version);
+            }
+        }
+        // Missing comparison data is not proof of a different version.
+        Ok(true)
+    }
+
+    // Wait without holding the main tree, an execution slot or a queue
+    // entry. An elected producer may not have projected its build yet.
+    pub(super) async fn awaiting_packages(
+        &self,
+        h: &dyn Hub,
+        body: &Value,
+        packages: &Value,
+        rows: &[Value],
+    ) -> Result<bool> {
+        let platform = format!("{}-{}", field(body, "platform")?, field(body, "arch")?);
+        for row in rows {
+            if pending(row) && self.can_supply(h, body, packages, &platform, row).await? {
+                return Ok(true);
+            }
+        }
+        let submitted: BTreeSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
+        for name in h.doc_keys(CLAIMS).await? {
+            if let Some(id) = name.strip_prefix(CLAIMS)
+                && !submitted.contains(id)
+                && let Some(d) = h.doc_get(&name).await?
+                && self
+                    .can_supply(h, body, packages, &platform, asked_body(&d.value["asked"]))
+                    .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) async fn place_artifact(
+        &self,
+        h: Bus,
+        id: &str,
+        issue: u64,
+        asked: Value,
+    ) -> Result<()> {
+        let name = format!("{CLAIMS}{id}");
+        if h.doc_get(&name).await?.is_none() {
+            let selected = if let Some(old) = h.doc_get(&key(id)).await? {
+                ensure!(
+                    old.value["asked"] == asked && old.value["landing"] == issue,
+                    "artifact id already taken"
+                );
+                Some(field(&old.value, "host")?.to_owned())
+            } else {
+                self.select(h.as_ref(), asked_body(&asked), None, None)
+                    .await?
+            };
+            let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
+                "unsupported":selected.is_none(), "asked":asked, "landing":issue});
+            match h.doc_create(&name, candidate).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.submit_owned(h, &name, &asked, issue).await
+    }
+
+    // Commit the entire queue entry (or terminal result) on the same
+    // revision as the election. The build key is an idempotent projection
+    // of that decision, including after a crash between the two writes.
+    async fn submit_owned(&self, h: Bus, name: &str, asked: &Value, issue: u64) -> Result<()> {
+        let body = asked_body(asked);
+        let id = field(body, "id")?;
+        let here = &self.lane.cfg.host;
+        loop {
+            let mut claim = h.doc_get(name).await?.context("lost artifact claim")?;
+            ensure!(
+                claim.value["asked"] == *asked && claim.value["landing"] == issue,
+                "artifact id collision"
+            );
+            let owner = field(&claim.value, "host")?;
+            if let Some(row) = claim.value.get("submission") {
+                ensure!(
+                    row["host"] == owner
+                        && row["asked"] == *asked
+                        && row["id"] == id
+                        && row["landing"] == issue
+                        && row["purpose"] == "artifact"
+                        && row["repo"] == body["repo"]
+                        && row["unit"] == body["unit"]
+                        && row["head"] == body["head"]
+                        && row["platform"] == body["platform"]
+                        && row["arch"] == body["arch"]
+                        && if claim.value["unsupported"] == true {
+                            row["status"] == "not-run" && row["not_run_cause"] == "no-builder"
+                        } else {
+                            row["status"] == "queued"
+                        },
+                    "invalid artifact submission"
+                );
+            }
+            if let Some(d) = h.doc_get(&key(id)).await? {
+                ensure!(
+                    d.value["asked"] == *asked && d.value["landing"] == issue,
+                    "artifact id already taken"
+                );
+                if d.value["host"] != claim.value["host"]
+                    && h.doc_get(name)
+                        .await?
+                        .is_some_and(|current| current.revision != claim.revision)
+                {
+                    continue;
+                }
+                ensure!(
+                    d.value["host"] == claim.value["host"],
+                    "wrong artifact owner"
+                );
+                if owner == here && d.value["status"] == "queued" {
+                    // The create may have succeeded just before a lost reply.
+                    self.dispatch(h, id.into());
+                } else if owner == here
+                    && d.value["not_run_cause"] == "no-builder"
+                    && d.value["published"] != true
+                {
+                    publish(h.as_ref(), &d.value).await?;
+                    self.artifact_ended(h.as_ref(), id).await?;
+                }
+                return Ok(());
+            }
+            if let Some(submission) = claim.value.get("submission") {
+                if owner != here {
+                    return Ok(());
+                }
+                match h.doc_create(&key(id), submission.clone()).await {
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => {
+                        self.retry_claim(name);
+                        return Err(e.into());
+                    }
+                    Ok(_) if submission["not_run_cause"] == "no-builder" => {
+                        publish(h.as_ref(), submission).await?;
+                        self.artifact_ended(h.as_ref(), id).await?;
+                    }
+                    Ok(_) => self.dispatch(h, id.into()),
+                }
+                return Ok(());
+            }
+            // A peer may have elected us from stale directory reports.
+            // Recheck even if a concurrent worker already repaired them.
+            if owner == here {
+                self.refresh_inputs(h.as_ref(), body).await?;
+            }
+            let unplaced = claim.value["unsupported"] == true;
+            if owner == here
+                || unplaced
+                || self
+                    .select(h.as_ref(), body, None, Some(owner))
+                    .await?
+                    .is_none()
+            {
+                let placement = self
+                    .recheck_claim(h.as_ref(), body, (!unplaced).then_some(owner))
+                    .await?;
+                if matches!(placement, routing::Placement::AwaitingPackages(_)) {
+                    self.retry_claim(name);
+                    return Ok(());
+                }
+                let selected = placement.host();
+                let next = selected.as_ref().unwrap_or(here);
+                if next != owner || claim.value["unsupported"] != selected.is_none() {
+                    claim.value["host"] = next.clone().into();
+                    claim.value["unsupported"] = selected.is_none().into();
+                    match h.doc_update(name, claim.value, claim.revision).await {
+                        Ok(_) => owner::replace(h.as_ref(), WAKE, json!({})).await?,
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    continue;
+                }
+            }
+
+            // Reselection may have found the same peer eligible again.
+            if owner != here {
+                self.retry_claim(name);
+                return Ok(());
+            }
+            let mut r = self.initial(h.as_ref(), id, asked.clone());
+            r["landing"] = issue.into();
+            let unavailable = claim.value["unsupported"] == true;
+            if unavailable {
+                unsupported(h.as_ref(), &mut r);
+            }
+            claim.value["submission"] = r;
+            match h.doc_update(name, claim.value, claim.revision).await {
+                Ok(_) | Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn retry_claim(&self, name: &str) {
+        self.unsubmitted.lock().unwrap().insert(name.into());
+        self.retry_landing.notify_one();
+    }
+
+    pub(super) async fn resume_artifacts(&self, h: Bus, startup: bool) -> Result<()> {
+        let names = if startup {
+            h.doc_keys(CLAIMS).await?
+        } else {
+            std::mem::take(&mut *self.unsubmitted.lock().unwrap())
+                .into_iter()
+                .collect()
+        };
+        for name in names {
+            let result = async {
+                let d = h.doc_get(&name).await?.context("lost artifact claim")?;
+                let issue = d.value["landing"].as_u64().context("missing landing")?;
+                self.submit_owned(h.clone(), &name, &d.value["asked"], issue)
+                    .await
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(%name,%error,"artifact submission needs retry");
+                self.retry_claim(&name);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn record_landing(
         &self,
         h: &dyn Hub,
@@ -17,7 +303,7 @@ impl Worker {
         part: Value,
     ) -> Result<()> {
         let _lock = self.cleanup.lock().await;
-        let name = landing(repo, issue);
+        let name = landing(h, repo, issue);
         loop {
             let old = h.doc_get(&name).await?;
             let mut row = old
@@ -35,7 +321,10 @@ impl Worker {
                 None => h.doc_create(&name, row).await,
             };
             match wrote {
-                Ok(_) => return self.try_remove(h, &name).await,
+                Ok(_) => {
+                    self.attempt_remove(h, &name).await;
+                    return Ok(());
+                }
                 Err(HubError::Conflict { .. }) => continue,
                 Err(e) => return Err(e.into()),
             }
@@ -43,26 +332,39 @@ impl Worker {
     }
 
     pub(super) async fn resume_landings(&self, h: &dyn Hub) -> Result<()> {
-        for name in h.doc_keys(PREFIX).await? {
+        for name in h.doc_keys(&prefix(h)).await? {
             let _lock = self.cleanup.lock().await;
-            self.try_remove(h, &name).await?;
+            self.attempt_remove(h, &name).await;
         }
         Ok(())
     }
     pub(super) async fn artifact_ended(&self, h: &dyn Hub, id: &str) -> Result<()> {
         let build = get(h, id).await?;
         if let Some(issue) = build.value["landing"].as_u64() {
+            let repo = field(&build.value, "repo")?;
+            if h.host().is_some()
+                && let Err(error) =
+                    owner::replace(h, WAKE, json!({"repo":repo, "issue":issue})).await
+            {
+                tracing::warn!(%error, "completion wake failed, pending joins will retry");
+            }
             let _lock = self.cleanup.lock().await;
-            self.try_remove(h, &landing(field(&build.value, "repo")?, issue))
-                .await?;
+            self.attempt_remove(h, &landing(h, repo, issue)).await;
         }
         Ok(())
+    }
+
+    async fn attempt_remove(&self, h: &dyn Hub, name: &str) {
+        if let Err(error) = self.try_remove(h, name).await {
+            tracing::warn!(%name,%error,"task cleanup needs retry");
+            self.retry_landing.notify_one();
+        }
     }
 
     // The override holds cleanup and tree has already removed this place.
     // Journal that fact before deleting files so recovery needs no second removal.
     pub(super) async fn finish_salvage(&self, h: &dyn Hub, repo: &str, issue: u64) -> Result<bool> {
-        let name = landing(repo, issue);
+        let name = landing(h, repo, issue);
         let Some(mut row) = h.doc_get(&name).await? else {
             return Ok(false);
         };
@@ -93,13 +395,33 @@ impl Worker {
         }
         let issue = row.value["issue"].as_u64().context("missing issue")?;
         for id in builds {
-            let build = get(h, id.as_str().context("bad artifact id")?).await?;
+            let Some(build) = h
+                .doc_get(&key(id.as_str().context("bad artifact id")?))
+                .await?
+            else {
+                self.retry_landing.notify_one();
+                return Ok(());
+            };
+            if h.host().is_some() {
+                let claim = h
+                    .doc_get(&format!("{CLAIMS}{}", field(&build.value, "id")?))
+                    .await?
+                    .context("lost artifact claim")?;
+                ensure!(
+                    claim.value["asked"] == build.value["asked"]
+                        && claim.value["landing"] == issue
+                        && build.value["landing"] == issue,
+                    "wrong landing artifact"
+                );
+            }
             if !judged(&build.value)
                 && build.value["not_run_cause"] != "no-builder"
                 && !records(h).await?.iter().any(|r| {
                     r["retry_of"] == *id && r["landing"] == build.value["landing"] && judged(r)
                 })
             {
+                // The result may be saved even if its wake never arrives.
+                self.retry_landing.notify_one();
                 return Ok(());
             }
         }

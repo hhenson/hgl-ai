@@ -44,6 +44,30 @@ impl Fixture {
             .unwrap()
     }
 
+    /// `hgl-ai-checks checks SUBCOMMAND --root ROOT ARGS...`.
+    pub fn check_grouped(&self, subcommand: &str, args: &[&str]) -> Output {
+        self.command()
+            .args(["checks", subcommand, "--root"])
+            .arg(self.root())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// Run both direct and `checks`-grouped forms and assert identical output and exit status.
+    pub fn assert_both_forms(
+        &self,
+        subcommand: &str,
+        args: &[&str],
+        code: i32,
+        fragments: &[&str],
+    ) -> (String, String) {
+        let direct = assert_output(self.check(subcommand, args), code, fragments);
+        let grouped = assert_output(self.check_grouped(subcommand, args), code, fragments);
+        assert_eq!(grouped, direct, "{subcommand} {args:?}: grouped != direct");
+        direct
+    }
+
     pub fn git(&self, args: &[&str]) {
         assert_output(
             Command::new("git")

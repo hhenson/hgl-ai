@@ -210,6 +210,7 @@ mod tests {
         let bus = Bus {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),

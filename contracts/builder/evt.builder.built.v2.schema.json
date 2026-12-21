@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `arch`, `recipe_rev` (the build recipe it resolved and ran; `summary.v1` leaves it optional for queued work), `purpose` and `unit` are required; a gate, a release and an artifact name `base_sha`, a release and an artifact `version`; a build of the `release` unit names `packed` (`packing.v1`), whatever its purpose. A gate, Ready, release or artifact build gives proof, so it is no build of a role's tree, has no step that chose its tests by changed path (`changed_paths`, which v2's `VerdictValue::of` refuses as a verdict) and no step left out (`without`, an artifact's only); built, it hands on `test` with `release` alone. A role's build that hands on tests names them. Added beside it: `purpose`, `unit`, `notify`, `notify_parts`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope carries the request's `about`, so a gate's result names the task where the request did. The tester takes the task from here to keep the run's output in the task's place. Where a seat asked, `env.about.ask` is the envelope id of the `req.builder.run` that this build answers (the record's `asked.request.env.id`, the same after `again` and `fresh`), never the build's id; the `build` note to that seat carries it too, and the tester takes it from here into its record (`doc.tester.run`, `asked.event.ask`) and its `test` note.",
+  "$ref": "summary.v1.schema.json",
+  "type": "object",
+  "properties": {
+    "purpose": {
+      "description": "Added (card): what the build is for. It stands in for v2's job flags `verdict` and `at_ready`; `worktree_trigger` still selects the steps.",
+      "enum": ["iterate", "ready", "gate", "custom", "release", "artifact"]
+    },
+    "unit": {
+      "description": "Added (card): the unit.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "notify": {
+      "description": "v2 `BuildJob.notify`, carried on (added): the asking control seat's name alone. Never read a worker or topic from a name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "notify_parts": {
+      "description": "The asking worker or topic from the bridge's authenticated `seat_parts`. Carry only one of `notify` and `notify_parts`, neither when no seat asked. The reader checks the address and `env.about.ask` against the original request. Send the build note to `env.to` or `env.to_parts` respectively.",
+      "$ref": "../bridge/seat-parts.v1.schema.json",
+      "properties": {"kind": {"enum": ["worker", "topic"]}, "issue": {"maximum": 18446744073709551615}}
+    },
+    "test": {
+      "description": "Added (card): what is to be tested, which the tester starts from. After a gate, Ready, release or artifact build that built: `release`, the unit's `tests.toml` whole, once (no `steps`, no `times`). After a role's build: the named `steps` that its request asked (at least one; the tester refuses an empty list), each run `times`, for the asking seat; a custom build that built always hands them on. Absent: no tests follow, which only a failed build or an `iterate` build that asked none says.",
+      "type": "object",
+      "properties": {
+        "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},
+        "steps": {
+          "description": "Named steps of `tests.toml`, or the role's own tests that a custom build packed.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+        },
+        "times": {
+          "description": "How many times each is run; 1 where absent.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      }
+    },
+    "version": {
+      "description": "Added (card): an artifact or a release build: the unit's version, the commit of `main` that last changed it.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "packed": {
+      "description": "Added (card): the release unit's inputs, each unit's artifact by the build that made it, on every build of the `release` unit (`packing.v1`): a gate's as a release's. Its readers (the lander for a gate, the release unit before it publishes, deploy) also check what no schema word can: the list is complete, one entry for each unit that the candidate tree packs, at the version that tree holds and on this result's `platform` and `arch`; each `build` is another build than this one, made for that unit, version and platform, and no build is named twice. Each named build's record is read, and where that result states another build's work (`reused.from`), that build's record too, since a fresh override may have replaced the work it restates: an input whose record says `replaced`, or whose result is marked (`without`, a step left out), is refused, and the build gives no proof.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "unit": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "version": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "platform": {"enum": ["linux", "macos", "windows"]},
+          "arch": {"enum": ["x86_64", "aarch64"]},
+          "build": {"type": "string", "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"},
+          "without": {
+            "description": "Never set: a package takes the complete artifact of a version, never a marked one (page 5). An entry that names the step left out is refused.",
+            "type": "null"
+          }
+        },
+        "required": ["unit", "version", "platform", "arch", "build"]
+      }
+    },
+    "without": {
+      "description": "Added (card, `without`): the step left out, by the override, which only an artifact build takes. The result is marked and is no proof; its step row says `skipped`.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"
+    },
+    "for": {
+      "description": "Added (card): a custom build, the build whose artifacts the tests are compiled against. It goes to the builder that made that build. Required on a custom result: the tester fetches the artifacts of both builds, this one (the packed tests) and `for` (workflow 9), and freezes both in its plan (`doc.tester.run` `asked.event`).",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    },
+    "status": {
+      "description": "v2 `BuildStatus`, narrowed: `pass` is the card's built, `fail` failed.",
+      "enum": ["pass", "fail"]
+    },
+    "reason": {
+      "description": "v2: why it failed, where it was cut short (`cancelled` writes it).",
+      "type": "string"
+    },
+    "replaces": {
+      "description": "Added (card, `fresh`): the build whose work this fresh result replaces.",
+      "type": "string",
+      "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$"
+    }
+  },
+  "required": ["head", "arch", "recipe_rev", "purpose", "unit"],
+  "oneOf": [
+    {
+      "description": "A gate: the head merged onto `base_sha`. Built, it hands on the unit's `tests.toml` whole.",
+      "$ref": "packing.v1.schema.json",
+      "properties": {"purpose": {"const": "gate"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
+      "required": ["base_sha"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {
+      "description": "Ready: the pushed head, with no merge (no `base_sha`). Only a role asks for it, so exactly one address names its seat. Built, it hands on the unit's `tests.toml` whole.",
+      "$ref": "packing.v1.schema.json",
+      "properties": {"purpose": {"const": "ready"}, "base_sha": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}, "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"],
+          "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]
+        }
+      ]
+    },
+    {
+      "description": "A release of a unit (the release card builds every unit): the commit on `base_sha` and the version. The release unit's also names each unit's artifact it packs by its build (`packed`, by `packing.v1`), which it reads for a replacement. Built, it hands on the unit's `tests.toml` whole.",
+      "$ref": "packing.v1.schema.json",
+      "properties": {"purpose": {"const": "release"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}, "without": {"type": "null"}},
+      "required": ["base_sha", "version"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {
+      "description": "An artifact: the landed commit (`head` and `base_sha` are that commit of `main`) and the version that deploy selects. The one purpose that takes `without`. Built, it hands on the unit's `tests.toml` whole.",
+      "$ref": "packing.v1.schema.json",
+      "properties": {"purpose": {"const": "artifact"}, "notify": {"type": "null"}, "notify_parts": {"type": "null"}, "worktree": {"const": false}, "steps": {"items": {"properties": {"changed_paths": {"type": "null"}}}}},
+      "required": ["base_sha", "version"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}},
+        {
+          "properties": {
+            "status": {"const": "pass"},
+            "test": {"properties": {"release": {"const": true}, "steps": {"type": "null"}, "times": {"type": "null"}}, "required": ["release"]}
+          },
+          "required": ["test"]
+        }
+      ]
+    },
+    {
+      "description": "A role's `iterate` build. Where it hands on `test`, the named tests, exactly one address names the seat they are for.",
+      "$ref": "packing.v1.schema.json",
+      "properties": {"purpose": {"const": "iterate"}, "without": {"type": "null"}, "for": {"type": "null"}},
+      "oneOf": [
+        {"properties": {"test": {"type": "null"}}, "oneOf": [{}, {"required": ["notify", "notify_parts"]}]},
+        {"properties": {"test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}}, "required": ["test"], "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]}
+      ]
+    },
+    {
+      "description": "A role's `custom` build: the role's tests compiled against the artifacts of `for`. Built, it hands on the named tests for the asking seat, and its steps' `artifacts` list every file that running them needs (the packed tests, by `artifacts/<step>/<path>`), since the tester fetches them by `req.builder.artifact`, which serves only a listed path; the tester refuses a handoff whose named tests it cannot fetch.",
+      "$ref": "packing.v1.schema.json",
+      "properties": {"purpose": {"const": "custom"}, "without": {"type": "null"}},
+      "required": ["for"],
+      "oneOf": [
+        {"properties": {"status": {"const": "fail"}}, "oneOf": [{}, {"required": ["notify", "notify_parts"]}]},
+        {"properties": {"status": {"const": "pass"}, "test": {"properties": {"release": {"type": "null"}}, "required": ["steps"]}}, "required": ["test"], "oneOf": [{"required": ["notify"]}, {"required": ["notify_parts"]}]}
+      ]
+    }
+  ]
+}

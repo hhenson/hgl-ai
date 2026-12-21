@@ -1,5 +1,6 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
+mod hosts;
 use futures::FutureExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 

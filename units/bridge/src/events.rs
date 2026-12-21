@@ -1,8 +1,46 @@
 //! A role event and its ask are staged in one seat revision. Only the
 //! serving bridge settles the journal, including after a change of host.
 use super::*;
+use kit::hub::nats::MAX_MESSAGE_BYTES;
 use requests::Unknown;
 use sha2::{Digest, Sha256};
+use std::sync::Weak;
+
+pub(super) const REPLAY_PROTOCOL: u32 = 1;
+
+pub(super) fn pending_row<'a>(record: &'a Value, id: &str) -> Option<&'a Value> {
+    record["events"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == id)
+}
+
+// A moved seat still publishes from the original bridge. Share the latest
+// authorization before a read that could return stale and lock through publication.
+type Publication = tokio::sync::Mutex<Option<Revision>>;
+
+#[derive(Default)]
+pub(super) struct Publications(Mutex<BTreeMap<String, Weak<Publication>>>);
+
+impl Publications {
+    fn for_event(&self, id: &str) -> Arc<Publication> {
+        let mut active = self.0.lock().unwrap();
+        active.retain(|_, publication| publication.strong_count() != 0);
+        if let Some(publication) = active.get(id).and_then(Weak::upgrade) {
+            return publication;
+        }
+        let publication = Arc::new(Publication::default());
+        active.insert(id.into(), Arc::downgrade(&publication));
+        publication
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Replay {
+    Published,
+    Refused,
+    Retired,
+}
 
 #[derive(serde::Serialize, Deserialize, PartialEq)]
 pub(super) struct Event {
@@ -81,9 +119,21 @@ impl Event {
         for old in pending(&doc.value)? {
             if old.operation() == operation {
                 drop(doc);
-                old.replay(bus, record, seat)
+                match old
+                    .replay(bus, record, seat)
                     .await
-                    .map_err(|_| old.unknown())?;
+                    .map_err(|_| old.unknown())?
+                {
+                    Replay::Published => {}
+                    Replay::Refused => anyhow::bail!("event publication refused"),
+                    Replay::Retired => {
+                        // Closure or rollback may remove the draft without any
+                        // publication. Only acknowledge a confirmed event.
+                        if !old.visible(bus, seat).await.map_err(|_| old.unknown())? {
+                            return Err(old.unknown().into());
+                        }
+                    }
+                }
                 return Ok(json!({"id":old.id}));
             }
             if old.about.ask == self.about.ask {
@@ -116,7 +166,7 @@ impl Event {
             place: kit::Place::new(kit::hub::EVENTS, 0),
         };
         ensure!(
-            message.encode().len() <= kit::hub::nats::MAX_MESSAGE_BYTES,
+            message.encode().len() <= MAX_MESSAGE_BYTES,
             "event too large"
         );
         let mut next = doc.value.clone();
@@ -125,13 +175,21 @@ impl Event {
             row["event_id"] = json!(self.id);
             note_send::Handler::insert_ask(&mut next, row)?;
         }
-        next.as_object_mut()
-            .unwrap()
+        // Reserve space for the flag while staging the event.
+        let mut staged = json!(self);
+        staged["publishing"] = json!(false);
+        let fields = next.as_object_mut().unwrap();
+        fields
             .entry("events")
             .or_insert(json!([]))
             .as_array_mut()
             .context("invalid pending events")?
-            .push(json!(self));
+            .push(staged);
+        ensure!(
+            recovery::seat_write_fits(&next, Revision(u64::MAX))?,
+            "seat document too large to authorize an event"
+        );
+        let publication = bus.publications.for_event(&self.id);
         if let Err(e) = doc.save(bus, next).await {
             if matches!(
                 e.downcast_ref::<kit::HubError>(),
@@ -142,20 +200,68 @@ impl Event {
             return Err(e);
         }
 
-        // Serialize the first publication with relay retries. Only a
-        // definite rejection of that first attempt permits rollback.
+        // A successor can admit closure while the staging reply is in flight.
+        // Authorize on the staged revision before publishing. Keep the lock
+        // through the first attempt so only its definite denial can roll back.
+        if !matches!(self.mark_publishing(bus, &mut doc, true).await, Ok(true)) {
+            return Err(self.unknown().into());
+        }
+        // A successor needs a new revision before it can replay under this
+        // sender's identity or retire an unauthorized draft.
+        let live = bus
+            .hub
+            .doc_get(&doc.name)
+            .await
+            .map_err(|_| self.unknown())?;
+        if !live.is_some_and(|live| {
+            Some(live.revision) == doc.revision
+                && bus.hub.clock().now() - live.created < activity::GAP
+        }) {
+            return Err(self.unknown().into());
+        }
+        let latest_replay = publication.lock().await;
+        if latest_replay.is_some() {
+            return Err(self.unknown().into());
+        }
         let result = bus.hub.publish(draft).await;
-        let refused = match &result {
-            Ok(receipt) if !receipt.duplicate => false,
-            Err(kit::HubError::Denied { .. }) => true,
+        drop(latest_replay);
+        let denied = match result {
+            Ok(receipt) if !receipt.duplicate => None,
+            Err(e @ kit::HubError::Denied { .. }) => Some(e),
             // Invalid can describe a malformed acknowledgement as well.
             _ => return Err(self.unknown().into()),
         };
-        self.settle(bus, &mut doc, refused)
+        self.settle(bus, &mut doc, denied.is_some())
             .await
             .map_err(|_| self.unknown())?;
-        result?;
+        if let Some(error) = denied {
+            return Err(error.into());
+        }
         Ok(json!({"id":self.id}))
+    }
+
+    async fn mark_publishing(&self, bus: &Bus, doc: &mut Record, first: bool) -> Result<bool> {
+        let Some(index) = doc.value["events"]
+            .as_array()
+            .and_then(|events| events.iter().position(|e| e["id"] == self.id))
+        else {
+            return Ok(false);
+        };
+        let row = &doc.value["events"][index];
+        ensure!(
+            serde_json::from_value::<Self>(row.clone())? == *self,
+            "event changed"
+        );
+        if row["publishing"] == true {
+            return Ok(true);
+        }
+        let mut next = doc.value.clone();
+        next["events"][index]["publishing"] = json!(true);
+        // Replay uses its journal even when a legacy seat cannot fit the flag.
+        if first || recovery::seat_write_fits(&next, Revision(u64::MAX))? {
+            doc.save(bus, next).await?;
+        }
+        Ok(true)
     }
 
     async fn settle(&self, bus: &Bus, doc: &mut Record, refused: bool) -> Result<()> {
@@ -215,7 +321,9 @@ impl Event {
         Ok(true)
     }
 
-    async fn publish_once(&self, bus: &Bus, seat: &str) -> Result<()> {
+    // Only a denial of the actual publish establishes refusal. A denied lookup
+    // leaves the outcome unknown.
+    async fn publish_once(&self, bus: &Bus, seat: &str) -> Result<bool> {
         ensure!(
             self.sender == bus.hub.identity()
                 && matches!(self.kind.as_str(), "evt.roles.question" | "evt.roles.asked"),
@@ -223,12 +331,15 @@ impl Event {
         );
         bus.check(&format!("{}.v{}", self.kind, self.v), &self.body)?;
         if !self.visible(bus, seat).await? {
-            let receipt = bus.hub.publish(self.draft(seat)).await?;
+            let receipt = match bus.hub.publish(self.draft(seat)).await {
+                Err(kit::HubError::Denied { .. }) => return Ok(true),
+                result => result?,
+            };
             if receipt.duplicate {
                 ensure!(self.visible(bus, seat).await?, "unconfirmed duplicate");
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     // A sender can be offline during closure. Its first read only establishes
@@ -238,92 +349,134 @@ impl Event {
         seat: &str,
         owner: &str,
         id: &str,
-        prepare: bool,
+        authorization: Option<Revision>,
         until: Option<Time>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let publication = authorization.map(|_| bus.publications.for_event(id));
         let key = format!("{}{seat}", dispatch::CONTROL);
-        let live = bus.hub.doc_get(&key).await?.context("missing seat")?.value;
+        let journal = recovery::read(bus, &key).await?;
+        let live = bus.hub.doc_get(&key).await?.context("missing seat")?;
         ensure!(
-            live["serving"] == owner && live["seat"] == json!({"kind":"control","name":seat}),
+            journal.owner(&live.value, Some(live.revision)) == Some(owner)
+                && live.value["seat"] == json!({"kind":"control","name":seat}),
             "seat moved"
         );
-        let row = live["events"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|e| e["id"] == id && e["sender"] == bus.hub.identity())
+        let row = pending_row(&live.value, id)
+            .filter(|row| row["sender"] == bus.hub.identity())
             .context("event no longer pending")?;
+        let mut latest = match &publication {
+            Some(publication) => Some(publication.lock().await),
+            None => None,
+        };
         ensure!(
             until.is_none_or(|t| bus.hub.clock().now() < t),
             "replay expired"
         );
-        if !prepare {
-            ensure!(row["publishing"] == true, "event not authorized");
+        if let (Some(revision), Some(latest)) = (authorization, &mut latest) {
+            ensure!(
+                journal
+                    .attempts
+                    .get(id)
+                    .is_some_and(|claim| claim.host == owner && claim.revision == revision),
+                "event not authorized"
+            );
+            ensure!(
+                latest.is_none_or(|at| at < revision),
+                "replay authorization superseded"
+            );
             let event: Self = serde_json::from_value(row.clone())?;
-            event.publish_once(bus, seat).await?;
+            **latest = Some(revision);
+            return event.publish_once(bus, seat).await;
         }
-        Ok(())
+        Ok(false)
     }
 
-    async fn contact(&self, bus: &Bus, seat: &str, prepare: bool) -> Result<()> {
+    async fn contact(
+        &self,
+        bus: &Bus,
+        seat: &str,
+        authorization: Option<Revision>,
+    ) -> Result<bool> {
         if self.sender == bus.hub.identity() {
             let owner = self
                 .sender
                 .strip_prefix("bridge.")
                 .context("invalid sender")?;
-            Self::at_sender(bus, seat, owner, &self.id, prepare, None).await
+            Self::at_sender(bus, seat, owner, &self.id, authorization, None).await
         } else {
-            let reply = requests::exchange(
-                bus,
-                &self.sender,
-                seat,
-                json!({"event":self.id,"prepare":prepare}),
-            )
-            .await?;
+            let reference = match authorization {
+                Some(revision) => {
+                    json!({"event":self.id,"protocol":REPLAY_PROTOCOL,"revision":revision.0})
+                }
+                None => json!({"event":self.id,"protocol":REPLAY_PROTOCOL,"prepare":true}),
+            };
+            let reply = requests::exchange(bus, &self.sender, seat, reference).await?;
+            ensure!(
+                reply["protocol"] == REPLAY_PROTOCOL,
+                "event replay protocol unavailable"
+            );
             ensure!(reply["event"] == self.id, "sender unavailable");
-            Ok(())
+            Ok(reply["refused"] == true)
         }
     }
 
-    pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<()> {
+    pub async fn replay(&self, bus: &Bus, record: &Document, seat: &str) -> Result<Replay> {
+        self.replay_event(bus, record, seat, true).await
+    }
+
+    pub async fn replay_retired(&self, bus: &Bus, record: &Document, seat: &str) -> Result<Replay> {
+        self.replay_event(bus, record, seat, false).await
+    }
+
+    async fn replay_event(
+        &self,
+        bus: &Bus,
+        record: &Document,
+        seat: &str,
+        mark_seat: bool,
+    ) -> Result<Replay> {
         // Admission can resolve the ask before the replay task starts.
-        if !bus.record(record).await?.value["events"]
-            .as_array()
-            .is_some_and(|events| events.iter().any(|event| event["id"] == self.id))
-        {
-            return Ok(());
+        if pending_row(&bus.record(record).await?.value, &self.id).is_none() {
+            return Ok(Replay::Retired);
         }
-        if !self.visible(bus, seat).await? {
-            self.contact(bus, seat, true).await?;
-            {
+        let refused_at = if self.visible(bus, seat).await? {
+            None
+        } else {
+            self.contact(bus, seat, None).await?;
+            let authorization = {
                 // Closure can win while the sender reads the draft. The CAS
                 // also fences a lost rollback acknowledgement or a lost lease.
                 let mut doc = bus.record(record).await?;
-                let mut next = doc.value.clone();
-                let Some(row) = next
-                    .get_mut("events")
-                    .and_then(Value::as_array_mut)
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e["id"] == self.id)
-                else {
-                    return Ok(());
-                };
-                ensure!(
-                    serde_json::from_value::<Self>(row.clone())? == *self,
-                    "event changed"
-                );
-                // Reuse durable authorization. A retry must not refresh
-                // a retired seat's lease just to repeat the same mark.
-                if row["publishing"] != true {
-                    row["publishing"] = json!(true);
-                    doc.save(bus, next).await?;
+                if pending_row(&doc.value, &self.id).is_none() {
+                    return Ok(Replay::Retired);
                 }
-            }
-            self.contact(bus, seat, false).await?;
-            ensure!(self.visible(bus, seat).await?, "unconfirmed publication");
-        }
+                if mark_seat {
+                    self.mark_publishing(bus, &mut doc, false).await?;
+                }
+                recovery::authorize(bus, &doc, &self.id).await?
+            };
+            let denied = self.contact(bus, seat, Some(authorization)).await?;
+            let visible = self.visible(bus, seat).await?;
+            ensure!(visible || denied, "unconfirmed publication");
+            (denied && !visible).then_some(authorization)
+        };
         let mut doc = bus.record(record).await?;
-        self.settle(bus, &mut doc, false).await
+        let refused = refused_at.is_some();
+        if let Some(at) = refused_at {
+            let journal = recovery::read(bus, &doc.name).await?;
+            ensure!(
+                journal
+                    .attempts
+                    .get(&self.id)
+                    .is_some_and(|claim| claim.revision == at),
+                "replay authorization changed before refusal settlement"
+            );
+        }
+        self.settle(bus, &mut doc, refused).await?;
+        Ok(if refused {
+            Replay::Refused
+        } else {
+            Replay::Published
+        })
     }
 }

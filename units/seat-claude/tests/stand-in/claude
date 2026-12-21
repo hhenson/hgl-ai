@@ -120,9 +120,12 @@ fi
 mkdir -p "$project"
 file=$project/$session.jsonl
 
-echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"claude_code_version\":\"$version\",\"model\":\"$model\"}"
+init() {
+  echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"claude_code_version\":\"$version\",\"model\":\"$model\"}"
+}
 
 if ! signed_in; then
+  init
   echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\",\"session_id\":\"$session\"}"
   exit 1
 fi
@@ -130,6 +133,7 @@ fi
 # Two resumed turns from the contract examples. Check the caller's environment
 # here, where an inherited note kind would turn a probe into an assignment.
 if [ "$resume" = s-9a1 ]; then
+  init
   [ "$HGL_AI_SEAT" = seat-a ] && [ "$HGL_AI_ROLE" = implementor ] &&
     [ "$HGL_AI_TASK_DIR" = work/demo-12 ] || die "wrong task environment"
   case ${HGL_AI_NOTE_KIND-unset} in
@@ -155,6 +159,8 @@ user=$(id)
 answer=$(id)
 text="turn $((turns + 1)) of $session"
 echo "{\"type\":\"user\",\"uuid\":\"$user\",\"parentUuid\":${parent:+\"$parent\"}${parent:-null},\"sessionId\":\"$session\",\"version\":\"$version\",\"message\":{\"role\":\"user\",\"content\":\"prompt $((turns + 1))\"}}" >>"$file"
+# After the session's first line: a test that ends the run on `started` finds the session.
+init
 
 case $prompt in
   *hang*)

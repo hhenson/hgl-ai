@@ -1534,6 +1534,8 @@ async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
     let authorized = h.p.hub.gate(&format!("wrote:{SEAT}"));
     claimed.open();
     authorized.reached().await;
+    h.p.hub.gate(&format!("get:{SEAT}")).open(); // Authorize in the recovery journal.
+    h.p.hub.gate(&format!("get:{SEAT}")).open(); // Confirm the proposal.
     let publish = h.p.hub.gate(&format!("get:{SEAT}"));
     authorized.open();
     publish.reached().await;
@@ -1657,6 +1659,116 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
     h.check();
 }
 
+#[tokio::test(start_paused = true)]
+async fn removing_a_helped_claim_recovers_its_pending_event() {
+    retire_a_helped_claim(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarting_with_a_sealed_claim_recovers_its_pending_event_before_drain() {
+    retire_a_helped_claim(true).await;
+}
+
+async fn retire_a_helped_claim(restart_successor: bool) {
+    let mut h = H::new(json!([])).await;
+    h.change(json!({})).await;
+    let mut opts = h.opts.clone();
+    opts.host = "second".into();
+    opts.data_dir.push("second");
+    let start_second =
+        || Bridge::start(h.p.connect("bridge.second"), opts.clone(), h.p.clock.now());
+    let mut second = start_second().await.unwrap();
+
+    // The successor has already scanned the seat keys at startup.
+    let sender = h.p.identity("bridge");
+    let id = "pending";
+    let task = json!({"repo":"demo","issue":12});
+    let ask = json!({"kind":"debug","id":id,"task":task,"event_id":id});
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":id,"role":"designer","sender":sender,
+        "turn":"20261219T120000Z-first-desk-1","about":{"repo":"demo","issue":12,"ask":id},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    h.p.connect(&sender)
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+                "serving":PLAYED_HOST,"asks":[ask],"events":[event]}),
+        )
+        .await
+        .unwrap();
+    let proposal = h.p.hub.gate("put:doc.bridge.recovery.desk");
+    let first = h.start().await;
+    proposal.reached().await;
+
+    let claim = h.p.hub.gate(&format!("put:{SEAT}"));
+    let mut config = rules(json!([]));
+    config["accounts"]["login"]["host"] = json!("second");
+    h.change(config).await;
+    claim.reached().await;
+
+    let mut hold = restart();
+    hold["host"] = json!("second");
+    let removed = json!({"dispatch_hold":{"holds":[hold]}});
+    let stopped = |hub: &MemoryHub| {
+        messages(hub, "evt.bridge.drain")
+            .iter()
+            .any(|m| m.body["host"] == "second" && m.body["outcome"] == "stopped")
+    };
+    let claim = if restart_successor {
+        // Stop after the journal fence commits, before the seat CAS. On
+        // restart B sees the hold and has no assignment to take.
+        second.stop().await.unwrap();
+        h.change(removed).await;
+        let recovery = h.p.hub.gate(&format!("put:{SEAT}"));
+        second = start_second().await.unwrap();
+        tokio::select! {
+            () = recovery.reached() => {}
+            () = h.p.hub.until(stopped) => recovery.open(),
+        }
+        recovery
+    } else {
+        h.change(removed).await;
+        claim
+    };
+    proposal.open();
+    // B still has not written the seat. A completes the sealed claim on
+    // B's behalf when its proposal loses to the journal fence.
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .any(|w| w.name == SEAT && w.value["serving"] == "second")
+        })
+        .await;
+    assert!(h.events("evt.roles.asked").is_empty());
+    assert!(!stopped(&h.p.hub), "drain stopped before replay");
+
+    claim.open();
+    if restart_successor {
+        // The failed recovery CAS is retried on B's next beat.
+        h.p.hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .any(|w| w.name == "doc.bridge.drains.second")
+            })
+            .await;
+        h.p.clock.advance(chrono::Duration::seconds(30));
+    }
+    h.p.hub.until(stopped).await;
+
+    let released = h.record().await;
+    assert!(released.get("serving").is_none());
+    assert!(released.get("events").is_none());
+    assert_eq!(released["asks"], json!([ask]));
+    let events = h.events("evt.roles.asked");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.id, id);
+    assert_eq!(events[0].env.sender, sender);
+    second.stop().await.unwrap();
+    first.stop().await.unwrap();
+    h.check();
+}
+
 async fn retire_with_a_pending_withdrawal(restart: bool) {
     let mut h = H::new(json!([])).await;
     let other = json!({"kind":"question","id":"q-fedcba98"});
@@ -1699,7 +1811,11 @@ async fn retire_with_a_pending_withdrawal(restart: bool) {
                 .iter()
                 .rev()
                 .find(|w| w.name == SEAT)
-                .is_some_and(|w| w.value.get("serving").is_none())
+                .is_some_and(|w| {
+                    w.value.get("serving").is_none()
+                        && w.value.get("retired").is_none()
+                        && w.value.get("events").is_none()
+                })
         })
         .await;
     let released = h.record().await;
@@ -1785,6 +1901,7 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
     assert_eq!(record["asks"][1]["id"], about["ask"]);
     assert!(h.events(subject).is_empty());
     if sent {
+        h.p.hub.gate(&format!("put:{SEAT}")).open(); // Authorization.
         let confirming = h.p.hub.gate(&format!("put:{SEAT}"));
         staged.open();
         confirming.reached().await;

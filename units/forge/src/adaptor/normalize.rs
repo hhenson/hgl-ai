@@ -11,6 +11,21 @@ use super::{review, sync};
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 
+#[derive(Default)]
+pub(super) struct Normalized {
+    pub events: Vec<Event>,
+    pub reviews: review::Evidence,
+}
+
+impl Normalized {
+    pub fn events(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Delivery {
     Issue,
@@ -18,6 +33,7 @@ pub(super) enum Delivery {
     PullLabel,
     Comment { pull: bool },
     Review(ReviewVerdict),
+    Threads,
     Push,
     PullRequest,
     Sync,
@@ -49,6 +65,7 @@ impl Delivery {
                 | "pull_request_approved"
                 | "pull_request_rejected"
                 | "pull_request_comment"
+                | "pull_request_review_comment"
                 | "push"
                 | "pull_request"
         )
@@ -67,6 +84,10 @@ impl Delivery {
             ("pull_request_approved", "reviewed") => Self::Review(ReviewVerdict::Approved),
             ("pull_request_rejected", "reviewed") => Self::Review(ReviewVerdict::ChangesRequested),
             ("pull_request_comment", "reviewed") => Self::Review(ReviewVerdict::Commented),
+            (
+                "pull_request_comment" | "pull_request_review_comment",
+                "created" | "edited" | "deleted",
+            ) => Self::Threads,
             ("push", _) => Self::Push,
             ("pull_request", "label_updated" | "label_cleared") => Self::PullLabel,
             ("pull_request", "opened" | "reopened" | "edited" | "closed") => Self::PullRequest,
@@ -78,6 +99,7 @@ impl Delivery {
     pub(super) fn number(self, payload: &Value) -> Result<u64, StatusCode> {
         let item = match self {
             Self::Issue | Self::IssueLabel | Self::Comment { .. } => &payload["issue"],
+            Self::Threads if !payload["pull_request"].is_object() => &payload["issue"],
             _ => &payload["pull_request"],
         };
         number(item, payload)
@@ -93,6 +115,7 @@ impl Delivery {
             Self::Review(ReviewVerdict::Approved) => "pull_request_review_approved",
             Self::Review(ReviewVerdict::ChangesRequested) => "pull_request_review_rejected",
             Self::Review(ReviewVerdict::Commented) => "pull_request_review_comment",
+            Self::Threads => "pull_request_review_comment",
             Self::Push => "push",
             Self::PullRequest => "pull_request",
             Self::Sync => "pull_request_sync",
@@ -103,7 +126,9 @@ impl Delivery {
         let expected = self.event_type();
         event_type.is_none_or(|actual| actual == expected)
             && subscriptions.iter().any(|sub| {
-                sub == expected || (matches!(self, Self::Review(_)) && sub == "pull_request_review")
+                sub == expected
+                    || (matches!(self, Self::Review(_) | Self::Threads)
+                        && sub == "pull_request_review")
             })
     }
 
@@ -113,7 +138,7 @@ impl Delivery {
         main_branch: &str,
         review_bot: &str,
         payload: &Value,
-    ) -> Result<Vec<Event>, StatusCode> {
+    ) -> Result<Normalized, StatusCode> {
         let mut pr = None;
         let mut commit = None;
         let action = payload["action"].as_str().unwrap_or_default();
@@ -151,24 +176,13 @@ impl Delivery {
                     self.event_type(),
                     payload,
                 )
-                .await?
-                .into_iter()
-                .map(|(review, commit, row)| {
-                    let mut observed = event(
-                        repo,
-                        Some(number),
-                        Some(&commit),
-                        ForgeFact::Review { review, verdict },
-                    )?;
-                    observed.review = Some(row);
-                    Ok(observed)
-                })
-                .collect();
+                .await;
             }
+            Self::Threads => return Ok(Normalized::default()),
             Self::Push => {
                 let after = string(&payload["after"])?;
                 if after == "0000000000000000000000000000000000000000" {
-                    return Ok(Vec::new());
+                    return Ok(Normalized::default());
                 }
                 let reference = string(&payload["ref"])?;
                 // Forgejo peels the tag in the repository before constructing
@@ -198,7 +212,8 @@ impl Delivery {
                             ForgeFact::PullRequestSynchronized { push },
                         )
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Normalized::events);
             }
             Self::PullRequest => {
                 if action == "closed"
@@ -208,7 +223,7 @@ impl Delivery {
                         .await
                         .map_err(|_| UPSTREAM)?
                 {
-                    return Ok(vec![merged]);
+                    return Ok(Normalized::events(vec![merged]));
                 }
                 pr = Some(number(pull, payload)?);
                 pull_fact(action, pull)?
@@ -225,7 +240,7 @@ impl Delivery {
         {
             observed.close_id = Some(sync::close_id(repo, pr.ok_or(BAD)?, pull).await?);
         }
-        Ok(vec![observed])
+        Ok(Normalized::events(vec![observed]))
     }
 }
 

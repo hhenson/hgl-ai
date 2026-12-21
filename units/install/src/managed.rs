@@ -169,7 +169,13 @@ impl Managed {
             Err(e) => return Err(e.into()),
         };
         self.check(&root.join("store"), &dir)?;
-        check_tree(&dir, self.uid, parent.metadata()?.dev(), Path::new(""))
+        check_tree(
+            &dir,
+            self.uid,
+            parent.metadata()?.dev(),
+            Path::new(""),
+            Access::WRITE_OK,
+        )
     }
 }
 
@@ -193,7 +199,19 @@ fn requires_directory(path: &Path) -> bool {
     }
 }
 
-fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path) -> Result<()> {
+// Cold images may be mounted read-only. Keep the same ownership,
+// device, type and traversal requirements as the active store.
+pub(crate) fn check_snapshot(dir: &File) -> Result<()> {
+    check_tree(
+        dir,
+        unsafe { libc::geteuid() },
+        dir.metadata()?.dev(),
+        Path::new(""),
+        Access::READ_OK,
+    )
+}
+
+fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path, access: Access) -> Result<()> {
     let m = dir.metadata()?;
     ensure!(
         relative.components().count() < 64
@@ -202,12 +220,7 @@ fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path) -> Result<()> 
             && m.mode() & 0o722 == 0o700,
         "unsafe store directory"
     );
-    accessat(
-        dir,
-        ".",
-        Access::WRITE_OK | Access::EXEC_OK,
-        AtFlags::EACCESS,
-    )?;
+    accessat(dir, ".", access | Access::EXEC_OK, AtFlags::EACCESS)?;
     let device_id = rustix::fs::fstat(dir)?.st_dev;
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
@@ -224,7 +237,7 @@ fn check_tree(dir: &File, uid: u32, device: u64, relative: &Path) -> Result<()> 
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = File::from(openat(dir, name, DIRECTORY, Mode::empty())?);
-                check_tree(&child, uid, device, &path)?;
+                check_tree(&child, uid, device, &path, access)?;
             }
             FileType::RegularFile if stat.st_nlink == 1 => {
                 ensure!(

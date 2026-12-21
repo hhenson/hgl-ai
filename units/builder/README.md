@@ -38,6 +38,54 @@ awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
 `resources.step_pool_gib` caps the pool after the host reserve.
 
+## Placement
+
+With one hub identity leave `peers` empty. For the per-host layout
+(#2680), `host` must match the suffix of the builder's hub identity.
+In each host file add one `[builder.peers.<host>]` per other installed
+builder. Set `platform` (`linux` or `macos`), `arch` (`x86_64` or
+`aarch64`), `slots` (default one) and `sdks` (an array of SDK keys,
+default empty). Match the peer's actual settings. The local row comes
+from the executor. Drain is a queue fallback. Retired and handing-over
+builders take no new work.
+
+Keep each service root outside checkouts. On every per-host instance
+install each unit's landed recipe as `<root>/placement/<unit>`.
+Run `recipe activate UNIT --host HOST` on behalf of each instance to
+refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.
+Activation and startup share commit-specific snapshots on the hub.
+Ready uses the installed main recipe. A request that names a recipe
+commit uses only data for that commit. The lane verifies the checkout.
+
+For pre-activation lookups, set `[builder.placement_sources]` entries
+by repository to existing, up-to-date Git object stores on each
+executor. Use full repositories with the required commits and history.
+Placement reads them without making a tree or fetching. If an object
+is missing or a candidate recipe or package list is invalid, the lane
+checks it at checkout on the requested platform.
+
+A release needs an exact package list from the configured Git source
+or from `recipe activate release --host HOST` at the release commit.
+Activation saves the required versions in `packages.json`. Placement
+requires all inputs on one host. A landed release waits for pending
+builds that could supply the required versions. The host with complete
+inputs can take over an unsubmitted claim. Owners record directory
+presence at completion and startup. The destination rechecks local
+directories before admission and verifies versions and files at checkout.
+
+The kit forwards a shared request once. Reads and retries follow saved
+work. For a `no-builder` result or an unpinned release missing inputs,
+retry uses the original request and current inventory. A worker
+defaults to its own installed builder, a tree pins its
+host and a custom build follows the named artifact. Each landed platform
+has one hub claim. Its revision fences reassignment, submission and
+terminal settlement. The committed claim can restore a missing build
+record on restart. Each host waits for all platforms before removing
+its own task place. Completion wakes pending cleanups. A pending join
+also retries after 30 seconds if a wake fails or tree removal is busy.
+
+## Compiler cache
+
 Set `sccache` to the local wrapper executable and run a server outside
 the step sandbox per compiler and platform. Set its `SCCACHE_DIR` to
 `<root>/sccache/<namespace>` and `SCCACHE_SERVER_UDS` to `socket` there.
@@ -46,10 +94,14 @@ and trimmed Git listing of the root and unit Rust pins, separated by NUL.
 Cold and measurement builds and lanes without a listening server bypass
 the wrapper.
 
+## Commands
+
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT`
+`list`, `log ID`, `speed`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
+Build and tree overrides follow the saved owner. Use `--host HOST` for
+recipe activation and `override recipe` on a per-host installation.
 
 At task end the builder runs `tree remove KEY --json`. If tree reports
 `not-on-forge`, the builder acknowledges the event and saves the pending
@@ -76,9 +128,12 @@ the same target kind go under `pack/variants/<index>/`.
 ## Proof
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
-and child programs, one worker and the kit's hub in memory. The cap,
+and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. No live JetStream is needed.
-The player asks one worker with saved build records, logs and artifacts.
+The two-instance tests use independent roots and simulated Linux and
+macOS execution platforms. They exercise both delivery orders, recovery
+and cleanup. No per-host layout is enabled by these tests.
+The contract player asks one worker with saved build records, logs and artifacts.
 The integration test compiles a Cargo binary and a failing test program.
 It checks the packed executables, progress, one result, fetching a
 program, reuse, replacement and asking again. The test program and the
