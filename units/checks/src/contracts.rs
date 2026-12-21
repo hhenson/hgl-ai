@@ -23,7 +23,7 @@ use crate::{
     finding::{Finding, Report},
     options::Options,
     schema,
-    source::{Input, Source},
+    source::{Input, Source, git, nul_fields},
 };
 
 const DIR: &str = "contracts/";
@@ -58,6 +58,19 @@ fn contract_paths(tree: &dyn Source) -> Result<Vec<String>> {
         .paths()?
         .into_iter()
         .filter(|p| p.starts_with(DIR))
+        .collect())
+}
+
+/// Git stores a link's target as blob text, which can itself be valid JSON.
+/// Use the base tree's modes without resolving links on the checkout host.
+fn base_links(input: &Input) -> Result<BTreeSet<String>> {
+    let Some((root, commit)) = &input.git else {
+        return Ok(BTreeSet::new());
+    };
+    let entries = git(root, &["ls-tree", "-r", "-z", commit, "--", DIR])?;
+    Ok(nul_fields(&entries)
+        .filter(|entry| entry.starts_with("120000 "))
+        .filter_map(|entry| entry.split_once('\t').map(|(_, path)| path.to_owned()))
         .collect())
 }
 
@@ -241,18 +254,27 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
     }
     let mut aliases = Vec::new();
     let mut seen = BTreeSet::new();
+    let links = base_links(input)?;
+    let mut unresolved = false;
     while let Some(path) = pending.pop() {
-        if let Some(&path) = was.get(path.as_str())
-            && !old_schemas.contains_key(path)
-            && seen.insert(path)
-            && let Some(text) = base.read(path)?
-            && let Ok(value) = serde_json::from_str::<Value>(&text)
-        {
-            schema::referenced_files(path, &value, &mut pending);
-            aliases.push((path, value));
+        if !was.contains(path.as_str()) || links.contains(&path) {
+            unresolved = true;
+            break;
         }
+        if old_schemas.contains_key(path.as_str()) || !seen.insert(path.clone()) {
+            continue;
+        }
+        let Some(value) = base
+            .read(&path)?
+            .and_then(|text| serde_json::from_str(&text).ok())
+        else {
+            unresolved = true;
+            break;
+        };
+        schema::referenced_files(&path, &value, &mut pending);
+        aliases.push((path, value));
     }
-    old_schemas.extend(aliases.iter().map(|(path, value)| (*path, value)));
+    old_schemas.extend(aliases.iter().map(|(path, value)| (path.as_str(), value)));
     let shared = schema::shared_targets(&old_schemas);
     for path in touched {
         if !present.contains(path) || !was.contains(path) {
@@ -267,7 +289,9 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             if let (Some(old), Some(new)) = (before.get(path), head_schemas.get(path))
                 && old != new
             {
-                let found = schema::compare_in_context(old, new, shared.contains(path));
+                // An unresolved edge could lead to any target in the base.
+                let found =
+                    schema::compare_in_context(old, new, unresolved || shared.contains(path));
                 changed_schema(&mut report, found, path, &id, &new_examples);
             }
         } else if base.read(path)? != head.read(path)? {
@@ -556,6 +580,17 @@ mod tests {
                 without(head.clone(), &alias),
             ] {
                 assert_eq!(rules(tree, Some(base.clone())), ["stricter"], "{name}");
+            }
+            // A readable head cannot fill a gap in the base reference chain.
+            for incomplete in [
+                without(base.clone(), &alias),
+                with(base.clone(), &alias, "target.v1.schema.json"),
+            ] {
+                assert_eq!(
+                    rules(head.clone(), Some(incomplete)),
+                    ["stricter"],
+                    "{name}"
+                );
             }
             // Without a sibling constraint, an alias is just a bare reference.
             let caller = "contracts/demo/caller.v1.schema.json";

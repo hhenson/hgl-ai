@@ -181,3 +181,49 @@ fn a_schema_replaced_by_a_link_to_the_same_text_is_refused() {
     let out = repo.check("contracts", &["--base", "main"]);
     assert_ne!(out.status.code(), Some(0), "{out:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_tracked_symlink_cannot_hide_an_old_field_from_one_of() {
+    for destination in ["target.v1.schema.json", "true"] {
+        check_link_to_target(destination);
+    }
+}
+
+#[cfg(unix)]
+fn check_link_to_target(destination: &str) {
+    let repo = Fixture::new();
+    repo.init();
+    let target = "contracts/demo/target.v1.schema.json";
+    repo.write(target, r#"{"type":"object","properties":{"a":{}}}"#);
+    repo.write("contracts/demo/target.v1.examples/ok/one.json", "{}");
+    repo.write("contracts/demo/target.v1.examples/bad/one.json", "1");
+    repo.write(
+        "contracts/demo/caller.v1.schema.json",
+        r#"{"$ref":"alias","required":["b"]}"#,
+    );
+    repo.write(
+        "contracts/demo/caller.v1.examples/ok/one.json",
+        r#"{"b":"y"}"#,
+    );
+    repo.write("contracts/demo/caller.v1.examples/bad/one.json", "{}");
+    // The link text can even parse as JSON while the file it names is a reference.
+    if destination == "true" {
+        repo.write("contracts/demo/true", r#"{"$ref":"target.v1.schema.json"}"#);
+    }
+    std::os::unix::fs::symlink(destination, repo.root().join("contracts/demo/alias")).unwrap();
+    repo.commit();
+    repo.git(&["checkout", "-q", "-b", "change"]);
+    repo.write(
+        "contracts/demo/target.v1.examples/ok/two.json",
+        r#"{"b":"y"}"#,
+    );
+    // The unresolved reference only rules out the new oneOf exception.
+    repo.write(target, r#"{"type":"object","properties":{"a":{},"b":{}}}"#);
+    run(&repo, 0, &["contracts: pass"]);
+    repo.write(
+        target,
+        r#"{"type":"object","properties":{"a":{},"b":{}},"oneOf":[{},{"required":["a","b"]}]}"#,
+    );
+    run(&repo, 3, &[target, "stricter", "oneOf"]);
+}
