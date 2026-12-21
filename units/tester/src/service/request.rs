@@ -145,6 +145,10 @@ impl Worker {
             _ = stop.wait_for(|s| *s) => return Ok(()),
             result = h.doc_keys(prefix) => match result {
                 Ok(names) => names,
+                // These prefixes are fixed. JetStream consumer exhaustion
+                // surfaces as Invalid here, before any binding is decoded.
+                // Retry the listing without parsing transport error text.
+                Err(e @ HubError::Invalid(_)) => return Err(e.into()),
                 Err(e) => return binding_error(prefix, e.into()),
             },
         };

@@ -59,14 +59,16 @@ Startup discovery and retries share a limit of 16 concurrent binding
 reads. An intent can outlive its writer even if no binding was sent.
 The worker rechecks unresolved keys on the hub clock, backing off from
 one second to one minute until a write arrives or the worker stops.
-These reads need no JetStream pull consumers. Invalid bindings are
+These reads need no JetStream pull consumers. Listing either fixed
+binding prefix does need a consumer, so the worker retries the listing
+on the hub clock if capacity runs out. Invalid binding contents are
 reported once per scan.
 
 While a run create awaits acknowledgement, the tester reads the row to
-answer renewals and reject collisions. Only an absent row needs a watch.
-The tester rechecks the row after setup, even if the hub denied the
-watch, to catch a concurrent write. If the watch fails before the run
-appears, reads retry on the hub clock while the writer owns dispatch.
+answer renewals and reject collisions. For an absent row, point reads
+continue on the hub clock while a watch opens and waits. The tester
+also rechecks the row when setup finishes, even on denial. A visible
+row or the writer releasing its permit ends the wait.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending

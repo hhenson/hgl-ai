@@ -11,6 +11,7 @@ enum RunWatch {
     VisibleDenied,
     Skipped,
     DeniedDuringSetup,
+    HeldSetup,
 }
 
 #[tokio::test]
@@ -31,6 +32,11 @@ async fn renewal_reads_visible_run_without_a_pull_consumer() {
 #[tokio::test]
 async fn renewal_reads_run_committed_while_watch_is_denied() {
     held_recovery(RunWatch::DeniedDuringSetup).await;
+}
+
+#[tokio::test]
+async fn renewal_reads_a_commit_while_watch_setup_is_still_pending() {
+    held_recovery(RunWatch::HeldSetup).await;
 }
 
 async fn held_recovery(watch: RunWatch) {
@@ -65,7 +71,9 @@ async fn held_recovery(watch: RunWatch) {
     let mut created = h.doc_watch(&key).await.unwrap();
     let later_read = p.hub.gate("get:doc.tester.request.later");
     let held = cut.hold_create_reply(&key);
-    let watch_gap = matches!(watch, RunWatch::Skipped | RunWatch::DeniedDuringSetup);
+    let setup = matches!(watch, RunWatch::HeldSetup).then(|| cut.hold_watch_setup());
+    let watch_gap =
+        setup.is_some() || matches!(watch, RunWatch::Skipped | RunWatch::DeniedDuringSetup);
     if matches!(watch, RunWatch::VisibleDenied | RunWatch::DeniedDuringSetup) {
         cut.deny_watches(&key);
     }
@@ -91,10 +99,19 @@ async fn held_recovery(watch: RunWatch) {
     renewal["env"]["reply"] = "_INBOX.bridge.renewed".into();
     let mut short = new.clone();
     let deadline = message(&new).env.until.unwrap() - Duration::seconds(1);
+    if setup.is_some() {
+        p.clock.set(deadline - Duration::seconds(2));
+    }
     short["env"]["until"] = hgl_ai_kit::clock::utc_stamp(deadline).into();
     let before = p.hub.replies().len();
     let same = p.give_raw(RUN, &renewal).unwrap();
     let other = p.give_raw(RUN, &short).unwrap();
+    if setup.is_some() {
+        // The queued row is visible but neither setup nor the create has
+        // answered. Give the renewal one retry before the next ask expires.
+        cut.setup_pending.notified().await;
+        p.clock.advance(Duration::seconds(1));
+    }
     let repeated = answer(&p, &mut service, &renewal, before, same).await;
     assert_eq!(repeated.state, State::Accepted, "{repeated:?}");
     assert!(repeated.repeated);
@@ -103,6 +120,9 @@ async fn held_recovery(watch: RunWatch) {
     assert_eq!(accepted.state, State::Accepted);
     assert_eq!(accepted.value, Some(json!({"id":fresh})));
     check_log(&mut p, &mut service, h.as_ref()).await;
+    if let Some(setup) = setup {
+        assert!(setup.is_closed(), "renewal left watch setup running");
+    }
     let writes = h
         .doc_watch(&format!("doc.tester.run.{later}"))
         .await
@@ -417,27 +437,43 @@ async fn abandoned_intents_allow_late_commit_without_consumer_capacity() {
     server.abort();
 }
 
+enum RestartCut {
+    Bound,
+    Delayed,
+    ListingFull,
+}
+
 #[tokio::test]
 async fn restart_after_expiry_finishes_bound_run_without_redelivery() {
-    restart_bound(RUN, false).await;
+    restart_bound(RUN, RestartCut::Bound).await;
 }
 
 #[tokio::test]
 async fn restart_after_expiry_finishes_bound_again_without_redelivery() {
-    restart_bound(AGAIN, false).await;
+    restart_bound(AGAIN, RestartCut::Bound).await;
 }
 
 #[tokio::test]
 async fn delayed_run_binding_after_restart_and_discovery_recovers_once() {
-    restart_bound(RUN, true).await;
+    restart_bound(RUN, RestartCut::Delayed).await;
 }
 
 #[tokio::test]
 async fn delayed_again_binding_after_restart_and_discovery_recovers_once() {
-    restart_bound(AGAIN, true).await;
+    restart_bound(AGAIN, RestartCut::Delayed).await;
 }
 
-async fn restart_bound(contract: &str, delayed: bool) {
+#[tokio::test]
+async fn expired_run_recovers_after_listing_capacity_returns() {
+    restart_bound(RUN, RestartCut::ListingFull).await;
+}
+
+#[tokio::test]
+async fn expired_again_recovers_after_listing_capacity_returns() {
+    restart_bound(AGAIN, RestartCut::ListingFull).await;
+}
+
+async fn restart_bound(contract: &str, fault: RestartCut) {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
@@ -466,7 +502,7 @@ async fn restart_bound(contract: &str, delayed: bool) {
         "request"
     };
     let binding = format!("doc.tester.{prefix}.{}", req["env"]["id"].as_str().unwrap());
-    let saved = if delayed {
+    let saved = if matches!(fault, RestartCut::Delayed) {
         let pending = cut.delay_create(&binding);
         p.give_raw(contract, &req).unwrap();
         let saved = pending.await.unwrap();
@@ -490,14 +526,19 @@ async fn restart_bound(contract: &str, delayed: bool) {
     p.clock
         .set(message(&req).env.until.unwrap() + Duration::seconds(1));
     // Only the worker restarts. There is no kit runner to deliver the request.
+    if matches!(fault, RestartCut::ListingFull) {
+        cut.exhaust_next_listing(&format!("doc.tester.{prefix}."));
+    }
     for restart in 0..2 {
         let w = worker(dir.path());
-        w.start(h.clone()).await.unwrap();
+        w.start(cut.clone()).await.unwrap();
         w.finish_discovery().await;
-        if delayed && restart == 0 {
+        if !matches!(fault, RestartCut::Bound) && restart == 0 {
             assert!(h.doc_get(&key).await.unwrap().is_none());
             let writes = h.doc_watch(&key).await.unwrap();
-            h.doc_create(&binding, saved.clone()).await.unwrap();
+            if matches!(fault, RestartCut::Delayed) {
+                h.doc_create(&binding, saved.clone()).await.unwrap();
+            }
             p.clock.advance(Duration::seconds(1));
             let published = writes
                 .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))

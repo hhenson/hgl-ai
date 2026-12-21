@@ -47,6 +47,30 @@ async fn denied_watch_before_commit_keeps_reading_the_run() {
 }
 
 #[tokio::test]
+async fn released_queue_permit_resumes_create_before_the_next_read() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = crate::cut::Cut::new(p.connect("tester"));
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let id = "20261218-181501-123456";
+    let writer = w.queues.get(id.into()).acquire_owned().await.unwrap();
+    h.deny_watches(&key(id));
+    let run = json!({"id":id,"host":"test-a","status":"queued"});
+    let queued = w.queue(h.as_ref(), run.clone(), true);
+    tokio::pin!(queued);
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("settled while the writer held the permit: {result:?}"),
+        _ = h.watch_denied.notified() => {}
+    }
+    drop(writer);
+    // The hub clock stays fixed. The permit must wake the normal create.
+    assert!(!queued.await.unwrap().repeated);
+    assert_eq!(get(h.as_ref(), id).await.unwrap().value, run);
+}
+
+#[tokio::test]
 async fn invalid_binding_stops_recovery_after_a_transient_read() {
     let examples = Examples::new();
     let p = Player::new(&examples.roots()).unwrap();

@@ -72,23 +72,26 @@ async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
     if let Some(doc) = h.doc_get(name).await? {
         return Ok(doc);
     }
-    // JetStream can skip a create during watch setup. Recheck even if
-    // opening the watch failed while the writer was committing.
-    let watch = h.doc_watch(name).await;
-    if let Some(doc) = h.doc_get(name).await? {
-        return Ok(doc);
-    }
-    if let Ok(mut rows) = watch {
-        while let Some(Ok(doc)) = rows.next().await {
-            if !doc.is_deleted() {
-                return Ok(doc);
+    // Watch setup can spend seconds waiting for a consumer slot. Keep
+    // point reads independent of setup and of the stream that follows.
+    let watch = async {
+        let rows = h.doc_watch(name).await;
+        // A concurrent create can be skipped during setup or land just
+        // before setup fails. Only the row proves the writer's result.
+        if let Ok(Some(doc)) = h.doc_get(name).await {
+            return Some(doc);
+        }
+        if let Ok(mut rows) = rows {
+            while let Some(Ok(doc)) = rows.next().await {
+                if !doc.is_deleted() {
+                    return Some(doc);
+                }
             }
         }
-    }
-    // A watch failure says nothing about the pending write. Keep reading
-    // until the row appears or queue() acquires the writer's permit.
+        None
+    };
     let clock = h.clock();
-    retry_on_clock(
+    let reads = retry_on_clock(
         clock.clone(),
         clock.now(),
         name,
@@ -101,8 +104,11 @@ async fn visible_run(h: &dyn Hub, name: &str) -> Result<Doc> {
                 Err(e) => Ok(Some(Err(e.into()))),
             }
         },
-    )
-    .await
+    );
+    tokio::select! {
+        Some(doc) = watch => Ok(doc),
+        result = reads => result,
+    }
 }
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());

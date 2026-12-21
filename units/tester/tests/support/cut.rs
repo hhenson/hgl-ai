@@ -16,6 +16,9 @@ pub(crate) struct Cut {
     watch_gap: Mutex<Option<String>>,
     pub creating: Notify,
     open_watch: Notify,
+    watch_setup: Mutex<Option<oneshot::Receiver<()>>>,
+    pub setup_pending: Notify,
+    full_list: Mutex<Option<String>>,
     delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
     readback: Mutex<Option<String>>,
     pub empty_read: Notify,
@@ -34,6 +37,9 @@ impl Cut {
             watch_gap: Mutex::default(),
             creating: Notify::new(),
             open_watch: Notify::new(),
+            watch_setup: Mutex::default(),
+            setup_pending: Notify::new(),
+            full_list: Mutex::default(),
             delayed: Mutex::default(),
             readback: Mutex::default(),
             empty_read: Notify::new(),
@@ -63,6 +69,18 @@ impl Cut {
     #[cfg(feature = "integration")]
     pub fn commit_during_watch(&self, name: &str) {
         *self.watch_gap.lock().unwrap() = Some(name.into());
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn hold_watch_setup(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.watch_setup.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn exhaust_next_listing(&self, prefix: &str) {
+        *self.full_list.lock().unwrap() = Some(prefix.into());
     }
 
     #[cfg(feature = "integration")]
@@ -207,6 +225,11 @@ impl Hub for Cut {
             self.open_watch.notify_one();
             let skipped = rows.next().await.unwrap()?;
             assert_eq!(skipped.value["status"], "queued");
+            let setup = self.watch_setup.lock().unwrap().take();
+            if let Some(resume) = setup {
+                self.setup_pending.notify_one();
+                resume.await.map_err(|_| lost())?;
+            }
         }
         if self
             .denied_watches
@@ -221,6 +244,17 @@ impl Hub for Cut {
         Ok(rows)
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        if self
+            .full_list
+            .lock()
+            .unwrap()
+            .take_if(|p| p == prefix)
+            .is_some()
+        {
+            return Err(HubError::Invalid(
+                "opening KV_tester/reader: JetStream error: maximum consumers limit reached (code 400, error code 10026)".into()
+            ));
+        }
         self.hub.doc_keys(prefix).await
     }
 }
