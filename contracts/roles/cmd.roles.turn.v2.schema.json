@@ -301,6 +301,10 @@
                   "body"
                 ],
                 "description": "The note itself, as the hub holds it."
+              },
+              "matched": {
+                "$ref": "../bridge/doc.bridge.seat.v2.schema.json#/properties/asks/items",
+                "description": "The public ask fields captured by the bridge when this answer consumes its wait. Copy only id, kind, ref, turn, head, purpose, platform and arch as recorded. Never expose a retry draft or token. Other deliveries need no match. Reader checks before consumption and on replay: verify the authenticated sender, exact recipient and task. Compare id to note.env.about.ask regardless of spelling. For a build compare ref to the builder's note.build body.id or the tester's note.test body.build. For a direct test compare ref to the tester's note.test body.id. Check requested head and purpose where applicable. Each requested platform and arch must be present and equal in the summary. An omitted arch imposes no CPU restriction. For note.report check the helper, body.of against kind, body.ask against the original evt.roles.asked id and the corresponding build or run against ref. Helper completion alone answers nothing."
               }
             },
             "required": [
@@ -308,7 +312,7 @@
               "delivery",
               "note"
             ],
-            "description": "v2 Job.notes: (seq, delivery count, note)."
+            "description": "v2 Job.notes with optional matched. A valid terminal pass or failure retires only the matched id. A mismatch leaves the wait outstanding. Automatic Ready requires a matched build for purpose ready with the requested full head and build ref. Apply the release pass checks in note.test.v1."
           },
           "description": "The notes the turn delivers."
         },
@@ -1007,7 +1011,7 @@
             },
             "handoff": {
               "$ref": "handoff.v1.schema.json",
-              "description": "Added (#2445): the handoff record that the role hands the bridge at the round end, which the bridge writes (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
+              "description": "Added (#2445): the handoff draft at round end. The bridge completes role.asked and writes the record (doc.bridge.handoff) before the turn's end is decided. Its `model` part only where the model gave one; none from a probe turn."
             },
             "round_end": {
               "type": "object",

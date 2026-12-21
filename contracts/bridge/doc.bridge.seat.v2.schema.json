@@ -126,7 +126,7 @@
           "id": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            "description": "The original request or evt.roles.asked envelope id, opaque even when it looks like a build id. An owner question keeps its thread id."
           },
           "kind": {
             "enum": [
@@ -140,12 +140,24 @@
           "ref": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$",
-            "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            "description": "The requested work. A build or direct test takes body.id (build or run respectively). A helper takes the build or run named by evt.roles.asked. Compare separately from the envelope id."
           },
           "turn": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9_-]{1,143}$",
             "description": "v2 turn id: <UTC>-<host>-<seat>-<instance>-<n> (turns.rs check_id)."
+          },
+          "head": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/head"
+          },
+          "purpose": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/purpose"
+          },
+          "platform": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/platform"
+          },
+          "arch": {
+            "$ref": "../builder/req.builder.run.v2.schema.json#/properties/arch"
           }
         },
         "required": [
@@ -153,7 +165,7 @@
           "kind"
         ]
       },
-      "description": "Added (card): what the seat's turns asked for and have no answer to: a build, a test run, a debug, tests, a question to the owner. The bridge writes an ask here before it sends it; the note that answers it names it (env.about.ask), and it leaves the list when that answer starts a turn, or when a `move` of the answer takes it (override.bridge). A worker's asks are the worker's, whatever its binding: an answer starts a turn under the binding in force. None is barred."
+      "description": "The seat's outstanding asks across turns and bindings. A reply names the original id in env.about.ask. Before sending, the bridge journals the id, kind, turn, work ref and any requested head, purpose, platform and arch. A definitive refusal removes the wait. Uncertain submission or a not-run keeps the same id, as does a successful build pending tests. On admission under the current binding the bridge snapshots the answering note's matching row in cmd.roles.turn notes[].matched and removes just that wait. A move of the answer still takes its wait (override.bridge). Closure and explicit end-wait supply no proof."
     },
     "bindings": {
       "type": "array",
