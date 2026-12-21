@@ -434,6 +434,29 @@ mod visits {
         (t, events)
     }
 
+    fn count(events: &mut Vec<Message>, head: &str) {
+        let seq = events.len() as u64 + 1;
+        let mut snapshot = decode(
+            include_bytes!(
+                "../../../../contracts/forge/evt.forge.review.v1.examples/ok/threads-resolved.json"
+            ),
+            seq,
+        );
+        snapshot.env.id = format!("threads-{seq}");
+        snapshot.env.about.as_mut().unwrap().head = Some(head.into());
+        events.push(snapshot);
+    }
+
+    fn counted() -> (Target<'static>, Vec<Message>) {
+        let (t, mut events) = initial();
+        // Deliver the count before the push, retaining the fixture indices.
+        count(&mut events, t.head);
+        events[4].place.seq = 3;
+        events[2].place.seq = 4;
+        events[3].place.seq = 5;
+        (t, events)
+    }
+
     // Stop at each publication. Restart from the original places even when
     // the delivery order is reversed.
     fn check(t: Target<'_>, events: &[Message], eligible: bool) {
@@ -445,6 +468,7 @@ mod visits {
         )
         .unwrap();
         let mut replay = events.to_vec();
+        replay.sort_by_key(|m| m.place.seq);
         for _ in 0..2 {
             let decision =
                 facts::labels(t, &replay).and_then(|l| gate.assess(&paths(["src/a"]), &l));
@@ -466,6 +490,87 @@ mod visits {
             }
             replay.reverse();
         }
+    }
+
+    #[test]
+    fn count_alone_can_end_a_visit_but_cannot_establish_the_return() {
+        let (t, mut events) = counted();
+        check(t, &events, true);
+        count(&mut events, &"b".repeat(40));
+        check(t, &events, false);
+        let mut uncertain = events.clone();
+        uncertain.last_mut().unwrap().body["blocking"] = Value::Null;
+        count(&mut uncertain, t.head);
+        check(t, &uncertain, false);
+        count(&mut events, t.head);
+        check(t, &events, false);
+        next(&mut events, 3);
+        push(&mut events, t.head, 71);
+        check(t, &events, false);
+    }
+
+    #[test]
+    fn thread_snapshots_allow_a_fresh_pair_in_either_order() {
+        for read_first in [false, true] {
+            let (t, mut events) = counted();
+            let other = "b".repeat(40);
+            count(&mut events, &other);
+            push(&mut events, &other, 72);
+            count(&mut events, t.head);
+            if read_first {
+                next(&mut events, 3);
+            } else {
+                push(&mut events, t.head, 73);
+            }
+            check(t, &events, false);
+            if read_first {
+                push(&mut events, t.head, 73);
+            } else {
+                next(&mut events, 3);
+            }
+            check(t, &events, true);
+            // A redelivery of the original count at B is not a new move.
+            let mut replay = events[5].clone();
+            replay.place.seq = events.len() as u64 + 1;
+            events.push(replay);
+            check(t, &events, true);
+        }
+    }
+
+    #[test]
+    fn delayed_reviews_and_unrelated_counts_do_not_move_the_head() {
+        let (t, mut events) = counted();
+        let other = "b".repeat(40);
+        let mut review = decode(
+            include_bytes!(
+                "../../../../contracts/forge/evt.forge.review.v1.examples/ok/changes.json"
+            ),
+            6,
+        );
+        review.env.about.as_mut().unwrap().head = Some(other.clone());
+        events.push(review);
+        count(&mut events, &other);
+        events[6].env.about.as_mut().unwrap().pr = Some(t.pr + 1);
+        count(&mut events, &other);
+        events[7].env.sender = "tester".into();
+        count(&mut events, &other);
+        events[8].env.about.as_mut().unwrap().repo = Some("other".into());
+        check(t, &events, true);
+    }
+
+    #[test]
+    fn a_read_after_an_unknown_push_may_belong_to_that_push() {
+        let (t, mut events) = initial();
+        push(&mut events, &"b".repeat(40), 72);
+        push(&mut events, t.head, 73);
+        events.last_mut().unwrap().env.about.as_mut().unwrap().head = None;
+        next(&mut events, 3);
+        push(&mut events, t.head, 75);
+        check(t, &events, false);
+        next(&mut events, 3).body["draft"] = json!(true);
+        check(t, &events, false);
+        next(&mut events, 3);
+        check(t, &events, true);
     }
 
     #[test]

@@ -44,6 +44,13 @@ enum Visit {
     Initial,
     Established,
     AwaitingPush,
+    UnknownPush,
+}
+
+impl Visit {
+    fn needs_push(&self) -> bool {
+        matches!(self, Self::AwaitingPush | Self::UnknownPush)
+    }
 }
 
 #[derive(Default)]
@@ -61,15 +68,26 @@ impl<'a> Pull<'a> {
         self.read = None;
     }
 
-    fn observe(&mut self, m: &'a Message) -> Result<()> {
-        let head = m.env.about.as_ref().and_then(|a| a.head.as_deref());
-        // Even a label change may be the only observation of an intervening
-        // head. Only a later numbered push can establish the next visit.
-        if let Some(head) = head
-            && self.head.replace(head).is_some_and(|old| old != head)
-        {
+    // A label or thread count can be the only observation of an intervening
+    // head when publication stops before the push.
+    fn observe_head(&mut self, head: &'a str) {
+        if self.head.replace(head).is_some_and(|old| old != head) {
             self.invalidate();
-            self.visit = Visit::AwaitingPush;
+            if self.visit != Visit::UnknownPush {
+                self.visit = Visit::AwaitingPush;
+            }
+        }
+    }
+
+    fn observe(&mut self, m: &'a Message) -> Result<()> {
+        let head = m
+            .env
+            .about
+            .as_ref()
+            .and_then(|a| a.head.as_deref())
+            .filter(|s| super::full_head(s));
+        if let Some(head) = head {
+            self.observe_head(head);
         }
         let kind = m.body["kind"].as_str();
         match kind {
@@ -84,19 +102,19 @@ impl<'a> Pull<'a> {
                 if head.is_none() {
                     self.invalidate();
                     self.last_push = self.last_push.max(push);
-                    self.visit = Visit::AwaitingPush;
+                    self.visit = Visit::UnknownPush;
                     return Ok(());
                 }
-                if push < self.last_push
-                    || (push == self.last_push && self.visit == Visit::AwaitingPush)
-                {
+                if push < self.last_push || (push == self.last_push && self.visit.needs_push()) {
                     self.invalidate();
                     return Ok(());
                 }
-                // A read can come first on initial observation or after a
-                // visible move. On the same SHA a new push is the first proof
-                // of a different visit, so any preceding read is ambiguous.
-                if push > self.last_push && self.visit == Visit::Established {
+                // A read can come first only on initial observation or after
+                // a visible move. It might otherwise belong to the preceding
+                // push, including one whose head we could not identify.
+                if push > self.last_push
+                    && matches!(self.visit, Visit::Established | Visit::UnknownPush)
+                {
                     self.read = None;
                 }
                 self.last_push = push;
@@ -105,7 +123,7 @@ impl<'a> Pull<'a> {
             }
             _ if head.is_none() => self.invalidate(),
             Some("pull-request-read") => self.read = Some(m),
-            Some("pull-request-opened") if self.visit != Visit::AwaitingPush => {
+            Some("pull-request-opened") if !self.visit.needs_push() => {
                 self.visit = Visit::Established;
                 self.comparison = Some(m);
             }
@@ -116,10 +134,7 @@ impl<'a> Pull<'a> {
 
     fn eligible(self, t: Target<'_>) -> Result<()> {
         ensure!(self.head == Some(t.head), "stale PR head");
-        ensure!(
-            self.visit != Visit::AwaitingPush,
-            "missing push for PR head change"
-        );
+        ensure!(!self.visit.needs_push(), "missing push for PR head change");
         let comparison = self.comparison.context("missing current PR comparison")?;
         ensure!(
             comparison.env.about.as_ref().and_then(|a| a.issue) == Some(t.issue),
@@ -169,7 +184,24 @@ pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
                 .get_or_insert_with(LabelHistory::default)
                 .replace(names(m, "evt.forge.issue.v1")?);
         }
-        if m.env.kind != "evt.forge.pr" || a.pr != Some(t.pr) {
+        if a.pr != Some(t.pr) {
+            continue;
+        }
+        // Only a thread snapshot reports the current head. A delayed review
+        // names the commit it reviewed, even if the PR has since moved.
+        if m.env.kind == "evt.forge.review" && m.body["kind"] == "review-threads" {
+            let head = a
+                .head
+                .as_deref()
+                .filter(|s| super::full_head(s))
+                .context("missing thread snapshot head")?;
+            ensure!(
+                schema::accepts("evt.forge.review.v1", &m.body),
+                "invalid thread snapshot"
+            );
+            pull.observe_head(head);
+        }
+        if m.env.kind != "evt.forge.pr" {
             continue;
         }
         if m.body["kind"] == "pull-request-labelled" {

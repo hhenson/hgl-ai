@@ -63,6 +63,10 @@ fn highest_tier(labels: &[String]) -> Option<u8> {
         .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
 }
 
+fn full_head(s: &str) -> bool {
+    hub::is_head(s) && s.bytes().any(|b| b != b'0')
+}
+
 impl Gate {
     fn read(settings: &Value, repo: &str) -> Result<Self> {
         ensure!(
@@ -166,9 +170,7 @@ impl Remotes {
                 && t.issue > 0
                 && t.pr > 0
                 && t.head != t.main
-                && [t.head, t.main, mark]
-                    .into_iter()
-                    .all(|s| hub::is_head(s) && s.bytes().any(|b| b != b'0')),
+                && [t.head, t.main, mark].into_iter().all(full_head),
             "invalid tier target"
         );
         let labels = facts::labels(t, events)?;
