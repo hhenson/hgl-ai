@@ -84,8 +84,6 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
         let logs = root.join("logs").join(id);
         fs::create_dir_all(&logs).unwrap();
         fs::write(logs.join("compile@first.log"), "first attempt").unwrap();
-        fs::write(logs.join("clippy.log"), "clippy").unwrap();
-        fs::write(logs.join("pack.log"), "pack").unwrap();
         let mut paths = vec![];
         for file in ["bin/hgl-ai-builder", "My Tool", "tests/probe-recipe"] {
             let path = root.join("artifacts").join(id).join("pack").join(file);
@@ -94,7 +92,10 @@ pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
             paths.push(format!("artifacts/pack/{file}"));
         }
         for row in doc["steps"].as_array_mut().unwrap() {
-            row["log"] = format!("{}.log", row["name"].as_str().unwrap()).into();
+            let name = row["name"].as_str().unwrap();
+            let log = format!("{name}.log");
+            fs::write(logs.join(&log), name).unwrap();
+            row["log"] = log.into();
             if row["name"] == "pack" {
                 row["artifacts"] = json!(paths);
             }
