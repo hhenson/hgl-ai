@@ -1,4 +1,5 @@
 //! The exact gate pass and the work behind both statements.
+mod targets;
 use crate::evidence::Target;
 use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
@@ -52,6 +53,9 @@ fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
         "wrong release tests {}",
         string(&run["id"])
     );
+    if run["purpose"] == "ready" {
+        targets::ready_run(run, build)?;
+    }
     Ok(())
 }
 
@@ -80,14 +84,25 @@ fn complete(d: &Value) -> bool {
         && d.get("tests").is_none_or(|tests| tests["failed"] == 0)
         && d["recipe_rev"].as_u64().is_some_and(|n| n > 0)
         && d["steps"].as_array().is_some_and(|rows| {
-            d["total_steps"]
-                .as_u64()
-                .is_none_or(|n| n == rows.len() as u64)
+            rows.iter().any(|r| r["status"] == "pass")
+                && d["total_steps"]
+                    .as_u64()
+                    .is_none_or(|n| n == rows.len() as u64)
                 && rows.iter().all(|r| {
                     r["changed_paths"].is_null()
                         && matches!(string(&r["status"]), "pass" | "skipped")
                 })
         })
+}
+
+// Reuse preserves the actual work, including skipped lines. Timing and
+// other measurements need not be copied into a restatement.
+fn steps(d: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+    d["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| (&r["name"], &r["status"]))
 }
 
 fn check_build_scope(d: &Value) -> Result<()> {
@@ -106,12 +121,21 @@ fn check_build_scope(d: &Value) -> Result<()> {
             && ["platform", "arch"]
                 .iter()
                 .all(|k| job.get(k).is_none_or(|x| x == &d[k]))
-            && job.get("full").is_none_or(|v| v == true)
+            && job.get("steps").is_none()
+            && job.get("test").is_none_or(|test| test["release"] == true)
+            && match string(&d["purpose"]) {
+                "gate" | "ready" => job.get("full").is_none_or(|v| v == true),
+                // An artifact uses Trigger::Full even with full=false.
+                "artifact" | "release" => job.get("full").is_none_or(|v| v == false),
+                "iterate" => job["worktree_trigger"] == "full",
+                _ => false,
+            }
             && d.get("test").is_none_or(|test| test["release"] == true
                 && test.get("steps").is_none()
                 && test.get("times").is_none()),
         "wrong build scope"
     );
+    targets::build(d, job)?;
     if d["purpose"] == "gate" {
         let env = &request["env"];
         let target = &env["about"];
@@ -130,13 +154,17 @@ fn check_build_scope(d: &Value) -> Result<()> {
 }
 
 fn check_run_scope(d: &Value) -> Result<()> {
-    ensure!(
-        accepts("doc.tester.run.v2", d) || accepts("doc.tester.run.v1", d),
-        "invalid run document"
-    );
     let ask = &d["asked"]["event"];
     ensure!(
+        accepts("doc.tester.run.v2", d)
+            || (d.get("notify_parts").is_none()
+                && ask.get("notify_parts").is_none()
+                && accepts("doc.tester.run.v1", d)),
+        "invalid run document"
+    );
+    ensure!(
         d["kind"] == "release"
+            && (d["purpose"] == "ready" || (targets::absent(d) && targets::absent(ask)))
             && d["full"] == true
             && ask["kind"] == "evt.builder.built"
             && ask["worktree_trigger"] == "full"
@@ -189,6 +217,8 @@ impl DispatchPass {
             ensure!(
                 maker["reused"].is_null()
                     && record["reused"]["host"] == maker["host"]
+                    && steps(&maker).eq(steps(&record))
+                    && maker["tests"] == record["tests"]
                     && [
                         "repo",
                         "unit",
@@ -262,8 +292,11 @@ impl Want<'_> {
         m.place.stream == hub::EVENTS
             && m.place.seq > 0
             && m.env.check().is_ok()
+            && m.env.from_seat().is_none()
+            && targets::absent(b)
             && m.env.about.as_ref().is_some_and(|a| {
-                a.repo.as_deref() == Some(t.repo)
+                a.ask.is_none()
+                    && a.repo.as_deref() == Some(t.repo)
                     && a.pr == Some(t.pr)
                     && a.head.as_deref() == Some(t.head)
                     && a.issue.unwrap_or(t.pr) == t.issue
@@ -373,3 +406,6 @@ impl Want<'_> {
         Ok(pass)
     }
 }
+
+#[cfg(test)]
+mod tests;

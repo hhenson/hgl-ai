@@ -1,0 +1,298 @@
+use super::*;
+use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+use serde_json::json;
+
+macro_rules! fixture {
+    ($path:literal) => {
+        serde_json::from_str::<Value>(include_str!(concat!(
+            "../../../../contracts/",
+            $path,
+            ".json"
+        )))
+        .unwrap()
+    };
+}
+
+// A gate restating a worker's Ready build and its release tests on the same tree.
+struct Gate {
+    built: Message,
+    verdict: Message,
+    build: Value,
+    run: Value,
+    maker: Value,
+    tested: Value,
+}
+
+impl Gate {
+    fn new() -> Self {
+        let mut built = Message::decode(
+            include_bytes!(
+                "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
+            ),
+            Place::new("EVT", 3),
+        )
+        .unwrap();
+        let mut run = fixture!("tester/doc.tester.run.v2.examples/ok/gate");
+        let mut maker = fixture!("builder/doc.builder.build.v2.examples/ok/ready-worker");
+        let mut tested = fixture!("tester/doc.tester.run.v2.examples/ok/ready-worker");
+        for doc in [&mut built.body, &mut run, &mut maker, &mut tested] {
+            doc["tree"] = json!("a".repeat(40));
+        }
+        for doc in [&mut built.body, &mut maker] {
+            doc["steps"] = json!([{"name":"fmt","status":"pass"},{"name":"compile","status":"pass"},{"name":"pack","status":"skipped"}]);
+        }
+        built.body["reused"] = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
+        run["reused"] = json!({"from":tested["id"],"host":tested["host"],"how":"pass"});
+        let mut build = built.body.clone();
+        let mut ask = fixture!("builder/req.builder.run.v2.examples/ok/gate");
+        ask["env"]["about"] = json!(built.env.about);
+        for k in ["id", "repo", "head", "unit"] {
+            ask["body"][k] = build[k].clone();
+        }
+        ask["body"]["base"] = build["base_sha"].clone();
+        ask["body"]["issue"] = json!(11);
+        build["asked"] = json!({"request":ask});
+        let mut verdict = built.clone();
+        verdict.env.id = "verdict".into();
+        verdict.env.sender = "tester".into();
+        verdict.env.kind = "evt.tester.verdict".into();
+        verdict.env.v = 1;
+        verdict.place.seq += 1;
+        verdict.body = run.clone();
+        verdict.body.as_object_mut().unwrap().remove("asked");
+        verdict.body["word"] = json!("pass");
+        Self {
+            built,
+            verdict,
+            build,
+            run,
+            maker,
+            tested,
+        }
+    }
+
+    async fn pass(&self) -> Result<DispatchPass> {
+        let (hub, _) = MemoryHub::scripted();
+        for (owner, kind, value) in [
+            ("builder", BUILD, &self.build),
+            ("builder", BUILD, &self.maker),
+            ("tester", RUN, &self.run),
+            ("tester", RUN, &self.tested),
+        ] {
+            hub.connect(owner)
+                .doc_create(&format!("{kind}.{}", string(&value["id"])), value.clone())
+                .await
+                .unwrap();
+        }
+        let want = Want {
+            target: Target {
+                repo: "demo",
+                issue: 7,
+                pr: 11,
+                head: string(&self.build["head"]),
+                main: string(&self.build["base_sha"]),
+            },
+            unit: "demo",
+            platform: "linux-x86_64",
+            tree: string(&self.build["tree"]),
+            build_recipe: 41,
+            test_recipe: 7,
+            packed: &Default::default(),
+        };
+        want.verdict_state(&hub.connect("lander"), &self.built, &self.verdict)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn producer_must_have_run_the_stated_steps_including_skips() {
+    let mut ok = Gate::new();
+    ok.maker["steps"][0]["wall_ms"] = json!(15);
+    ok.pass().await.unwrap();
+    for change in [
+        |g: &mut Gate| g.maker["steps"] = json!([{"name":"fmt","status":"pass"}]),
+        |g: &mut Gate| g.maker["steps"][1]["name"] = json!("other"),
+        |g: &mut Gate| g.maker["steps"][1]["status"] = json!("skipped"),
+        |g: &mut Gate| g.maker["steps"][2]["status"] = json!("pass"),
+        |g: &mut Gate| g.tested["steps"][0]["name"] = json!("other"),
+        |g: &mut Gate| {
+            g.tested["steps"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"extra","status":"skipped"}))
+        },
+        |g: &mut Gate| g.tested["asked"]["event"]["steps"] = json!(["unit"]),
+    ] {
+        let mut g = Gate::new();
+        change(&mut g);
+        assert!(g.pass().await.is_err());
+    }
+    let mut g = Gate::new();
+    g.maker["purpose"] = json!("iterate");
+    g.maker.as_object_mut().unwrap().remove("test");
+    let job = &mut g.maker["asked"]["request"]["body"];
+    job["purpose"] = json!("iterate");
+    job.as_object_mut().unwrap().remove("test");
+    job["worktree_trigger"] = json!("manual");
+    job["steps"] = json!(["fmt"]);
+    assert!(accepts("doc.builder.build.v2", &g.maker));
+    assert!(check_build_scope(&g.maker).is_err());
+    let job = &mut g.maker["asked"]["request"]["body"];
+    job["worktree_trigger"] = json!("full");
+    job.as_object_mut().unwrap().remove("steps");
+    check_build_scope(&g.maker).unwrap();
+}
+
+#[tokio::test]
+async fn another_gate_with_the_same_tree_cannot_substitute_a_partial_pass() {
+    let mut g = Gate::new();
+    let build_id = g.maker["id"].clone();
+    let run_id = g.tested["id"].clone();
+    g.maker = g.build.clone();
+    g.maker.as_object_mut().unwrap().remove("reused");
+    g.maker["id"] = build_id.clone();
+    g.maker["asked"]["request"]["body"]["id"] = build_id.clone();
+    g.maker["asked"]["request"]["env"]["id"] = json!("previous-ask");
+    g.tested = g.run.clone();
+    g.tested.as_object_mut().unwrap().remove("reused");
+    g.tested["id"] = run_id;
+    g.tested["build"] = build_id.clone();
+    g.tested["asked"]["event"]["build"] = build_id;
+    g.tested["asked"]["event"]["id"] = json!("previous-built");
+    g.pass().await.unwrap();
+    g.maker["steps"].as_array_mut().unwrap().truncate(1);
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn both_sides_need_executed_work_even_if_all_records_agree() {
+    for build in [true, false] {
+        for steps in [json!([]), json!([{"name":"only","status":"skipped"}])] {
+            let mut g = Gate::new();
+            let docs = if build {
+                [&mut g.built.body, &mut g.build, &mut g.maker]
+            } else {
+                [&mut g.verdict.body, &mut g.run, &mut g.tested]
+            };
+            for doc in docs {
+                doc["steps"] = steps.clone();
+            }
+            assert!(g.pass().await.is_err(), "{build} {steps}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_gate_target_even_through_old_versions() {
+    for v in [1, 2] {
+        for field in ["notify", "notify_parts", "both"] {
+            for index in 0..6 {
+                let mut g = Gate::new();
+                g.built.env.v = v;
+                let d = match index {
+                    0 => &mut g.built.body,
+                    1 => &mut g.verdict.body,
+                    2 => &mut g.build,
+                    3 => &mut g.run,
+                    4 => &mut g.run["asked"]["event"],
+                    _ => &mut g.build["asked"]["request"]["body"],
+                };
+                if field != "notify" {
+                    d["notify_parts"] = g.maker["notify_parts"].clone();
+                }
+                if field != "notify_parts" {
+                    d["notify"] = json!("control");
+                }
+                assert!(g.pass().await.is_err(), "v{v} {field} {index}");
+            }
+        }
+    }
+    let mut g = Gate::new();
+    g.built.env.about.as_mut().unwrap().ask = Some("foreign-ask".into());
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn role_reuse_follows_the_asking_seat_and_ask_id() {
+    for seat in [
+        json!({"kind":"topic","name":"designer","repo":"demo","issue":7}),
+        json!("impl-demo-7"),
+    ] {
+        let mut g = Gate::new();
+        let env = &mut g.maker["asked"]["request"]["env"];
+        env.as_object_mut().unwrap().remove("seat_parts");
+        let (stamp, target) = if seat.is_string() {
+            ("seat", "notify")
+        } else {
+            ("seat_parts", "notify_parts")
+        };
+        env[stamp] = seat.clone();
+        env["role"] = json!("designer");
+        for d in [&mut g.maker, &mut g.tested] {
+            d.as_object_mut().unwrap().remove("notify_parts");
+            d[target] = seat.clone();
+        }
+        let event = &mut g.tested["asked"]["event"];
+        event.as_object_mut().unwrap().remove("notify_parts");
+        event[target] = seat;
+        g.pass().await.unwrap();
+        g.tested["asked"]["event"]["ask"] = json!("some-other-ask");
+        assert!(g.pass().await.is_err());
+    }
+    for change in [
+        |g: &mut Gate| g.maker["notify_parts"]["issue"] = json!(8),
+        |g: &mut Gate| g.maker["asked"]["request"]["env"]["seat_parts"]["issue"] = json!(8),
+        |g: &mut Gate| g.maker["asked"]["request"]["body"]["notify"] = json!("impl-demo-7"),
+        |g: &mut Gate| g.tested["notify_parts"]["issue"] = json!(8),
+        |g: &mut Gate| g.tested["asked"]["event"]["notify_parts"]["issue"] = json!(8),
+        |g: &mut Gate| g.tested["asked"]["event"]["notify"] = json!("impl-demo-7"),
+        |g: &mut Gate| g.maker["asked"]["request"]["env"]["sender"] = json!("lander"),
+    ] {
+        let mut g = Gate::new();
+        change(&mut g);
+        assert!(g.pass().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn packed_artifacts_allow_explicit_false_or_omitted_full() {
+    let mut artifact =
+        fixture!("builder/doc.builder.build.v2.examples/ok/queued-artifact-from-landed");
+    artifact["version"] = artifact["head"].clone();
+    artifact["recipe_rev"] = json!(3);
+    artifact["status"] = json!("pass");
+    artifact["steps"] = json!([{"name":"pack","status":"pass"}]);
+    let build = json!({"id":"release","packed":[{"unit":"tester","version":artifact["version"],"build":artifact["id"],"platform":"linux","arch":"x86_64"}]});
+    let want = Want {
+        target: Target {
+            repo: "hgl-ai",
+            issue: 11,
+            pr: 11,
+            head: "",
+            main: "",
+        },
+        unit: "release",
+        platform: "linux-x86_64",
+        tree: "",
+        build_recipe: 1,
+        test_recipe: 1,
+        packed: &BTreeMap::from([("tester".into(), string(&artifact["version"]).into())]),
+    };
+    for flag in [None, Some(false), Some(true)] {
+        if let Some(full) = flag {
+            artifact["asked"]["event"]["body"]["full"] = json!(full);
+        }
+        let (hub, _) = MemoryHub::scripted();
+        hub.connect("builder")
+            .doc_create(
+                &format!("{BUILD}.{}", string(&artifact["id"])),
+                artifact.clone(),
+            )
+            .await
+            .unwrap();
+        let result = DispatchPass::default()
+            .packed_inputs(&hub.connect("lander"), &want, &build)
+            .await;
+        assert_eq!(result.is_ok(), flag != Some(true), "{flag:?} {result:?}");
+    }
+}
