@@ -2273,14 +2273,17 @@ fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
     use hgl_ai_proto::build::{Platform, Trigger};
     let r = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
     let always = ["deployment-literals", "structure"];
-    for (changed, linux, macos) in [
-        ("units/tree/src/lib.rs", &["v3", "v3-hub"][..], &["v3"][..]),
-        ("units/rules/Cargo.lock", &["v3", "v3-hub"], &["v3"]),
-        ("kit/src/lib.rs", &["v3", "v3-hub"], &["v3"]),
-        ("contracts/common/envelope.v1.schema.json", &["v3"], &["v3"]),
-        ("units/README.md", &["v3", "v3-hub"], &["v3"]),
+    for changed in [
+        "units/tree/src/lib.rs",
+        "units/rules/Cargo.lock",
+        "kit/src/lib.rs",
+        "contracts/common/envelope.v1.schema.json",
+        "units/README.md",
     ] {
-        for (platform, v3) in [(Platform::Linux, linux), (Platform::Macos, macos)] {
+        for (platform, v3) in [
+            (Platform::Linux, &["v3", "v3-hub"][..]),
+            (Platform::Macos, &["v3"][..]),
+        ] {
             let mut wanted: Vec<_> = always.iter().chain(v3).map(|s| s.to_string()).collect();
             wanted.sort();
             let mut picked = selected(&r, platform, &[changed]);
