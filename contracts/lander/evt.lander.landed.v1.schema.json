@@ -145,6 +145,89 @@
         "reason",
         "unmet"
       ]
+    },
+    "review": {
+      "type": "object",
+      "description": "Added (#2607). Only a rules landing that used review records Outcome::Holds for env.about.head on body.merge.previous_main. Recovery emits the same decision saved before the push.",
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Judgement.revision, the doc.rules bucket revision used at dispatch."
+        },
+        "rule": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+        },
+        "stages": {
+          "type": "array",
+          "description": "One distinct original receipt per stage of the chosen path, in stage order.",
+          "items": {
+            "type": "object",
+            "description": "Taken (crates/proto/src/review_judge.rs) with the reviewer seat in parts.",
+            "properties": {
+              "stage": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+              },
+              "seq": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "EVT sequence of the original evt.roles.receipt, even when carried."
+              },
+              "seat": {
+                "$ref": "../bridge/seat-parts.v1.schema.json"
+              },
+              "family": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,22}$"
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1
+              },
+              "proof": {
+                "type": "string",
+                "enum": [
+                  "sender",
+                  "key",
+                  "bridge",
+                  "stamp"
+                ]
+              },
+              "carry": {
+                "type": "string",
+                "enum": [
+                  "exact",
+                  "merge",
+                  "same-patch",
+                  "generated",
+                  "delta"
+                ]
+              }
+            },
+            "required": [
+              "stage",
+              "seq",
+              "seat",
+              "family",
+              "model",
+              "proof",
+              "carry"
+            ]
+          }
+        }
+      },
+      "required": [
+        "revision",
+        "rule",
+        "path",
+        "stages"
+      ]
     }
   },
   "required": [
@@ -179,6 +262,10 @@
           "required": [
             "previous_main"
           ]
+        },
+        "review": {
+          "enum": [],
+          "description": "Only a landing by the rules can carry review evidence."
         }
       },
       "required": [
@@ -195,6 +282,10 @@
         "override": {
           "enum": [],
           "description": "Absent: the record is an override's alone."
+        },
+        "review": {
+          "enum": [],
+          "description": "Only a landing by the rules can carry review evidence."
         }
       },
       "required": [
