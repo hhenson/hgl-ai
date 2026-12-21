@@ -19,7 +19,10 @@ The shared run path uses the landed #2406 port of v2
 | build command | cli and render |
 
 The kit owns delivery. The hub run document holds the frozen ask and
-result. The admission document points at the run that did the work.
+result. During `unskip`, the handler queues the run through the kit's
+fenced hub. The worker claims it by ID on its own connection. Restart
+or redelivery picks up a queued run if the handoff was interrupted.
+The admission document points at the run that did the work.
 The `fresh` override commits when the leader records both the replacement
 ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock

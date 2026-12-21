@@ -165,7 +165,7 @@ impl Unit for Tester {
         if let Err(e) = self.check(m) {
             return Handled::Refused(e.to_string());
         }
-        match self.jobs.handle(ctx.hub.clone(), m).await {
+        match self.jobs.handle(ctx.hub.as_ref(), m).await {
             Ok(()) => Handled::Done,
             Err(e) => Handled::Stuck(e.to_string()),
         }
@@ -298,7 +298,9 @@ pub struct Worker {
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
     stop: tokio::sync::watch::Sender<bool>,
-    serving: Arc<std::sync::atomic::AtomicBool>,
+    // Only the worker's startup connection may outlive a delivery. The kit
+    // fences the hub passed to an unskip handler as soon as it returns.
+    serving: Arc<Mutex<Option<Bus>>>,
 }
 fn closed(t: &Value) -> String {
     format!("doc.tester.closed.{}", hex::encode(t.to_string()))
@@ -339,11 +341,10 @@ impl Worker {
                     .await;
             }
         }
-        self.serving
-            .store(true, std::sync::atomic::Ordering::Release);
+        *self.serving.lock().unwrap() = Some(h.clone());
         for r in records(h.as_ref()).await? {
             if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
-                self.dispatch(h.clone(), field(&r, "id")?.into())
+                self.dispatch(field(&r, "id")?.into())
             }
         }
         Ok(())
@@ -381,7 +382,7 @@ impl Worker {
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
                         Recovery::Replacement(run) => {
-                            worker.submit(h.clone(), run.clone()).await.map(|_| ())
+                            worker.submit(h.as_ref(), run.clone()).await.map(|_| ())
                         }
                     }
                 },
@@ -399,8 +400,7 @@ impl Worker {
     }
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
-        self.serving
-            .store(false, std::sync::atomic::Ordering::Release);
+        *self.serving.lock().unwrap() = None;
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
         }
@@ -417,13 +417,13 @@ impl Worker {
     }
 
     async fn submit_replacement(&self, h: Bus, id: &str, run: Value) {
-        if let Err(e) = self.submit(h.clone(), run.clone()).await {
+        if let Err(e) = self.submit(h.as_ref(), run.clone()).await {
             tracing::warn!(%id,%e,"committed replacement needs recovery");
             self.retry(h, id.into(), Recovery::Replacement(run));
         }
     }
 
-    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
+    async fn submit(&self, h: &dyn Hub, r: Value) -> Result<Reply> {
         let id = Self::check_submission(&r)?;
         let mut reserved = self.intake.lock().await;
         ensure!(
@@ -434,10 +434,20 @@ impl Worker {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
-        match h.doc_create(&key(id), r.clone()).await {
-            Ok(_) => self.dispatch(h, id.into()),
-            Err(HubError::Conflict { .. }) => {
-                let old = get(h.as_ref(), id).await?.value;
+        let event =
+            r["asked"]["event"].is_object() && r["replaces"].is_null() && r["retry_of"].is_null();
+        let queued = match h.doc_create(&key(id), r.clone()).await {
+            Ok(_) => true,
+            // A lost create reply can otherwise leave an unskip refused
+            // with a committed run. Require the same proof as redelivery.
+            Err(e)
+                if matches!(e, HubError::Conflict { .. })
+                    || (event && matches!(e, HubError::Unreachable { .. })) =>
+            {
+                let Some(doc) = h.doc_get(&key(id)).await? else {
+                    return Err(e.into());
+                };
+                let old = doc.value;
                 ensure!(
                     plan::same_ask(&old["asked"], &r["asked"])
                         && old["replaces"] == r["replaces"]
@@ -445,19 +455,23 @@ impl Worker {
                         && old["retry_request"] == r["retry_request"],
                     "run id is already taken"
                 );
-                if old["status"] == "queued" {
-                    self.dispatch(h, id.into())
-                }
                 reply.repeated = true;
+                old["status"] == "queued" && old["host"] == self.lane.cfg.host
             }
             Err(e) => return Err(e.into()),
+        };
+        if queued {
+            self.dispatch(id.into());
         }
         reserved.remove(id);
         Ok(reply)
     }
-    fn dispatch(&self, h: Bus, id: String) {
+    fn dispatch(&self, id: String) {
         let mut active = self.active.lock().unwrap();
-        if !self.serving.load(std::sync::atomic::Ordering::Acquire) || active.contains_key(&id) {
+        let Some(h) = self.serving.lock().unwrap().clone() else {
+            return;
+        };
+        if active.contains_key(&id) {
             return;
         }
         let cancel = Cancel::default();
@@ -812,13 +826,13 @@ impl Worker {
         let mut r = plan::repeat(h.as_ref(), &id, old);
         r["retry_of"] = old["id"].clone();
         r["retry_request"] = m.env.id.clone().into();
-        self.submit(h, r).await
+        self.submit(h.as_ref(), r).await
     }
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
         match m.env.kind.as_str() {
             "req.tester.run" => {
                 let r = plan::request(h.as_ref(), &self.lane.cfg.host, m).await?;
-                self.submit(h, r).await
+                self.submit(h.as_ref(), r).await
             }
             "req.tester.again" => {
                 let d = get(h.as_ref(), field(&m.body, "id")?).await?;
@@ -864,12 +878,12 @@ impl Worker {
         }
         Ok(change)
     }
-    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+    async fn handle(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let b = &m.body;
         match m.env.kind.as_str() {
             "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
                 let id = next_id(m, field(b, "id")?);
-                let r = plan::event(h.as_ref(), &self.lane.cfg.host, &id, m, b)?;
+                let r = plan::event(h, &self.lane.cfg.host, &id, m, b)?;
                 self.submit(h, r).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
@@ -900,8 +914,8 @@ impl Worker {
                 }
                 for (_, ((_, build), b)) in newest {
                     let id = next_id(m, &build);
-                    let r = plan::event(h.as_ref(), &self.lane.cfg.host, &id, m, &b)?;
-                    self.submit(h.clone(), r).await?;
+                    let r = plan::event(h, &self.lane.cfg.host, &id, m, &b)?;
+                    self.submit(h, r).await?;
                 }
             }
             "evt.coordinator.decision"
@@ -912,7 +926,7 @@ impl Worker {
                 let t = json!({"repo":a.repo,"issue":a.issue});
                 let lock = self.intake.lock().await;
                 let mut ids = Vec::new();
-                for r in records(h.as_ref()).await? {
+                for r in records(h).await? {
                     if task(&r).as_ref() == Some(&t)
                         && r["host"] == self.lane.cfg.host
                         && r["gone"] != true
@@ -938,12 +952,12 @@ impl Worker {
                     Err(e) => return Err(e.into()),
                 }
                 for id in &ids {
-                    let d = self.end(h.as_ref(), id).await?;
+                    let d = self.end(h, id).await?;
                     if d.value["taking"] == true
                         && d.value["freed"] != true
                         && d.value["published"] != true
                     {
-                        self.complete(h.as_ref(), &d.value).await?;
+                        self.complete(h, &d.value).await?;
                     }
                 }
                 if !ids.is_empty() {
@@ -951,7 +965,7 @@ impl Worker {
                     let lane = self.lane.clone();
                     if tokio::task::spawn_blocking(move || lane.remove(&t)).await?? {
                         for id in ids {
-                            let mut d = get(h.as_ref(), &id).await?;
+                            let mut d = get(h, &id).await?;
                             d.value["gone"] = true.into();
                             d.value["kept"] = false.into();
                             h.doc_update(&d.name, d.value, d.revision).await?;
@@ -1203,7 +1217,7 @@ mod tests {
         .unwrap();
         let w = worker.clone();
         let bus = h.clone();
-        let cleanup = tokio::spawn(async move { w.handle(bus, &m).await });
+        let cleanup = tokio::spawn(async move { w.handle(bus.as_ref(), &m).await });
         for (called, _) in &signal {
             called.notified().await;
         }
@@ -1215,7 +1229,7 @@ mod tests {
                 .is_err()
         );
         let unrelated = json!({"id":"20261218-111111-333333","status":"queued","host":"test-a","repo":"demo","about":{"issue":13}});
-        worker.submit(h.clone(), unrelated).await.unwrap();
+        worker.submit(h.as_ref(), unrelated).await.unwrap();
         for tx in done {
             tx.send_replace(true);
         }
