@@ -129,9 +129,15 @@ async fn delayed_comment_cannot_revert_an_edit_or_resurrect_a_deletion() {
                 }),
             )
         };
+        let api = || {
+            Scripted::new(API).ok(
+                "repos/Owner/alpha/pulls/12",
+                r#"{"number":12,"state":"closed"}"#,
+            )
+        };
         let ingress = scripted(
             &bus,
-            Scripted::new(API).ok(
+            api().ok(
                 "repos/Owner/alpha/issues/comments/4",
                 &json!({"id":4,"body":"current","updated_at":DATE}).to_string(),
             ),
@@ -139,7 +145,7 @@ async fn delayed_comment_cannot_revert_an_edit_or_resurrect_a_deletion() {
 
         delivery(&ingress, comment("edited")).await.unwrap();
         assert_eq!(bus.stored()[0].decode().unwrap().body["body"], "current");
-        let restart = scripted(&bus, Scripted::new(API));
+        let restart = scripted(&bus, api());
 
         for action in ["created", "deleted", "created", "edited", "deleted"] {
             delivery(&restart, comment(action)).await.unwrap();
@@ -370,6 +376,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             .ok(PR, &closed.to_string())
             .ok(PR, &later.to_string())
             .ok(TIMELINE, &timeline(true))
+            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
             .ok(PULL_REF, &stored_head(HEAD));
         let ingress = scripted(&bus, script);
         let terminal = || {
@@ -429,8 +436,12 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
                 [json!({"historical_push":17,"about":{"repo":"alpha","pr":40,"head":B}})]
             );
         } else {
-            assert_eq!(heads, [B, HEAD]);
-            assert_eq!(events[0].body["push"], 17);
+            assert_eq!(heads, [B, B, HEAD]);
+            assert_eq!(
+                events[0].body,
+                json!({"kind":"review-threads","blocking":0})
+            );
+            assert_eq!(events[1].body["push"], 17);
             assert!(history.is_empty());
         }
         if live_head != HEAD {
@@ -496,6 +507,74 @@ async fn repeated_reads_keep_the_closed_head_until_a_new_closure() {
     // The requested reread repeats A. Reopening permits a same-second
     // closure at C, and a later closed_at also names a new closure.
     assert_eq!(heads, [HEAD, HEAD, C, B]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn returning_head_waits_for_its_fresh_count_even_on_an_intermediate_push() {
+    for push in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let script = Scripted::new(API)
+            .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
+            .ok(PR, &local(B).to_string())
+            .ok(PR, &local(HEAD).to_string())
+            .ok(PR, &local(if push { HEAD } else { B }).to_string())
+            .ok(TIMELINE, &timeline(false))
+            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(
+                &format!("{PR}/reviews?limit=50"),
+                r#"[{"id":10,"comments_count":1}]"#,
+                1,
+                None,
+            )
+            .ok(
+                &format!("{PR}/reviews/10/comments"),
+                r#"[{"id":9,"path":"lib.rs","position":1,"original_position":0}]"#,
+            );
+        let ingress = scripted(&bus, script);
+        // B was clean. The new human blocker observed at A also applies
+        // when the PR returns to B, even briefly on a delayed sync.
+        read(&ingress, 40, None).await.unwrap();
+        read(&ingress, 40, None).await.unwrap();
+        let before = bus.stored().len();
+        bus.cut("evt.forge.review", 0);
+        let result = if push {
+            delivery(&ingress, sync()).await
+        } else {
+            read(&ingress, 40, None).await
+        };
+        assert_eq!(result, Err(StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(bus.stored().len(), before);
+        drop(ingress);
+        let restarted = scripted(&bus, Scripted::new(API).page(OPEN, "[]", 0, None));
+        restarted.reconcile().await.unwrap();
+        let events = bus.stored();
+        let resumed = events[before..]
+            .iter()
+            .map(|stored| {
+                let event = stored.decode().unwrap();
+                (event.env.about.unwrap().head.unwrap(), event.body)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            resumed[0],
+            (B.to_owned(), json!({"kind":"review-threads","blocking":1}))
+        );
+        assert_eq!(resumed[1].0, B);
+        if push {
+            assert_eq!(resumed[1].1["push"], 17);
+            assert_eq!(
+                resumed[2],
+                (
+                    HEAD.to_owned(),
+                    json!({"kind":"review-threads","blocking":1})
+                )
+            );
+            assert_eq!(resumed[3].0, HEAD);
+            assert_eq!(resumed[3].1["kind"], "pull-request-opened");
+        } else {
+            assert_eq!(resumed[1].1["kind"], "pull-request-opened");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -574,10 +653,13 @@ async fn escaped_text_keeps_the_longest_wire_prefix_and_original_byte_length() {
     row["body"] = json!(&original);
     let ingress = scripted(
         &bus,
-        Scripted::new(API).ok(ISSUE, &row.to_string()).ok(
-            "repos/Owner/alpha/issues/comments/4",
-            &json!({"id":4,"body":original}).to_string(),
-        ),
+        Scripted::new(API)
+            .ok(PR, &pr().to_string())
+            .ok(ISSUE, &row.to_string())
+            .ok(
+                "repos/Owner/alpha/issues/comments/4",
+                &json!({"id":4,"body":original}).to_string(),
+            ),
     );
     for (header, payload) in [
         ("issues", json!({"action":"opened","issue":issue(12)})),

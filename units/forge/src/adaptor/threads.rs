@@ -13,7 +13,7 @@ const WHAT: &str = "review threads";
 
 #[derive(Default)]
 struct Counts {
-    reviews: BTreeSet<u64>,
+    reviews: BTreeMap<u64, Value>,
     comments: BTreeSet<u64>,
     other: u64,
     bot: BTreeMap<String, u64>,
@@ -22,6 +22,72 @@ struct Counts {
 impl Counts {
     fn at(&self, head: &str) -> u64 {
         self.other + self.bot.get(head).copied().unwrap_or_default()
+    }
+
+    // Compare the signed observation and any page-zero review records
+    // against the counted list. Its own totals can agree while it lags.
+    fn confirms(&self, kind: Delivery, payload: &Value, facts: &[Event], configured: &str) -> bool {
+        if matches!(kind, Delivery::Threads) {
+            let Some(id) = payload["comment"]["id"].as_u64().filter(|n| *n > 0) else {
+                return false;
+            };
+            if self.comments.contains(&id) != (payload["action"] != "deleted") {
+                return false;
+            }
+        }
+        let signed = &payload["review"];
+        if let Some(id) = signed["id"].as_u64() {
+            let Some(row) = self.reviews.get(&id) else {
+                return false;
+            };
+            if signed
+                .get("comments_count")
+                .is_some_and(|n| *n != row["comments_count"])
+            {
+                return false;
+            }
+            if let Delivery::Review(verdict) = kind
+                && (row
+                    .get("state")
+                    .is_some_and(|s| *s != super::review::state(verdict))
+                    || row["user"]
+                        .get("id")
+                        .is_some_and(|user| *user != payload["sender"]["id"])
+                    || row
+                        .get("commit_id")
+                        .is_some_and(|sha| !matches_commit(payload, sha)))
+            {
+                return false;
+            }
+        } else if let Delivery::Review(verdict) = kind
+            && facts.is_empty()
+        {
+            // Bot verdicts are intentionally omitted. Still require a
+            // visible matching review before accepting a clean count.
+            let sender = &payload["sender"];
+            return super::review::is_bot(sender, configured)
+                && sender["id"].is_number()
+                && self.reviews.values().any(|row| {
+                    row["user"]["id"] == sender["id"]
+                        && row["state"] == super::review::state(verdict)
+                        && matches_commit(payload, &row["commit_id"])
+                });
+        }
+        facts.iter().all(|event| {
+            let ForgeFact::Review { review, .. } = event.forge else {
+                return true;
+            };
+            let (Some(row), Some(observed)) = (self.reviews.get(&review), &event.review) else {
+                return false;
+            };
+            // A signed row was checked above. A separate REST observation
+            // (page zero or review detail) must match the counted row.
+            observed == signed
+                || (row["comments_count"] == observed["comments_count"]
+                    && row["commit_id"] == observed["commit_id"]
+                    && row["state"] == observed["state"]
+                    && row["user"]["id"] == observed["user"]["id"])
+        })
     }
 
     // A matching login alone cannot exempt a human finding. Forgejo
@@ -55,6 +121,14 @@ impl Counts {
     }
 }
 
+fn matches_commit(payload: &Value, sha: &Value) -> bool {
+    [&payload["review"], payload].iter().all(|v| {
+        v["commit_id"]
+            .as_str()
+            .is_none_or(|s| s.is_empty() || sha == s)
+    })
+}
+
 fn incomplete() -> crate::Error {
     resp(WHAT, "incomplete review or conversation")
 }
@@ -74,7 +148,35 @@ fn location(row: &Value) -> Result<(String, i64)> {
     Ok((path.into(), if new > 0 { new } else { -old }))
 }
 
-async fn read(repo: &ForgejoForge, pr: u64, configured: &str) -> Result<Counts> {
+// An edit can change which head a finding blocks or its priority. A
+// comment ID by itself cannot distinguish two edits in the same second.
+fn confirms_edit(row: &Value, edit: &Value) -> bool {
+    let revision = |v: &Value| v["updated_at"].as_str().and_then(crate::fact::timestamp);
+    revision(edit).is_some_and(|at| revision(row) == Some(at))
+        && edit["body"].is_string()
+        && row["body"] == edit["body"]
+        && ["id", "login", "type", "is_bot"].iter().all(|field| {
+            edit["user"]
+                .get(field)
+                .is_none_or(|v| v == &row["user"][field])
+        })
+        && [
+            "path",
+            "position",
+            "original_position",
+            "original_commit_id",
+            "commit_id",
+        ]
+        .iter()
+        .all(|field| edit.get(field).is_none_or(|v| v == &row[field]))
+}
+
+async fn read(
+    repo: &ForgejoForge,
+    pr: u64,
+    configured: &str,
+    edit: Option<&Value>,
+) -> Result<Counts> {
     let api = repo.repo_api(&repo.repo)?;
     let path = format!("{api}/pulls/{pr}/reviews");
     let mut result = Counts::default();
@@ -85,8 +187,8 @@ async fn read(repo: &ForgejoForge, pr: u64, configured: &str) -> Result<Counts> 
             .as_u64()
             .filter(|n| *n > 0)
             .ok_or_else(incomplete)?;
-        result.reviews.insert(id);
         let count = review["comments_count"].as_u64().ok_or_else(incomplete)?;
+        result.reviews.insert(id, review);
         if count == 0 {
             continue;
         }
@@ -107,6 +209,9 @@ async fn read(repo: &ForgejoForge, pr: u64, configured: &str) -> Result<Counts> 
                 .as_u64()
                 .filter(|n| *n > 0)
                 .ok_or_else(incomplete)?;
+            if edit.is_some_and(|e| e["id"] == id && !confirms_edit(&row, e)) {
+                return Err(incomplete());
+            }
             if !result.comments.insert(id) {
                 return Err(incomplete());
             }
@@ -139,48 +244,38 @@ pub(super) async fn observe(
     let pull = match kind {
         Delivery::PullRequest | Delivery::PullLabel => &payload["pull_request"],
         Delivery::Review(_) | Delivery::Threads | Delivery::Comment { pull: true } => {
-            current = repo.pr_value(&repo.repo, pr, MAX_JSON).await.ok();
-            current
-                .as_ref()
-                .filter(|row| row["number"] == pr)
-                .unwrap_or(&payload["pull_request"])
+            current = repo
+                .pr_value(&repo.repo, pr, MAX_JSON)
+                .await
+                .map_err(|_| upstream)?;
+            if current["number"] != pr {
+                return Err(upstream);
+            }
+            &current
         }
         _ => return Ok(()),
     };
-    let head = if pull["state"] == "closed" {
-        None
-    } else {
-        sha_at(pull, "/head/sha")
+    let head = match pull["state"].as_str() {
+        Some("open") => Some(sha_at(pull, "/head/sha").ok_or(upstream)?),
+        Some("closed") => None,
+        _ => return Err(upstream),
     };
     if head.is_none()
-        && facts
-            .iter()
-            .all(|e| !matches!(e.forge, ForgeFact::Review { .. }))
+        && facts.iter().all(|e| {
+            !matches!(
+                e.forge,
+                ForgeFact::Review { .. } | ForgeFact::PullRequestSynchronized { .. }
+            )
+        })
     {
-        if matches!(kind, Delivery::Threads | Delivery::Review(_)) && pull["state"] != "closed" {
-            return Err(upstream);
-        }
         return Ok(());
     }
-    // A list that does not yet contain a just-delivered review cannot
-    // prove zero blockers, even when its own page totals agree.
-    let counts = read(repo, pr, configured).await.ok().filter(|c| {
-        if matches!(kind, Delivery::Threads)
-            && let Some(id) = payload["comment"]["id"].as_u64()
-        {
-            let expected = payload["action"] != "deleted";
-            if c.comments.contains(&id) != expected {
-                return false;
-            }
-        }
-        payload["review"]["id"]
-            .as_u64()
-            .is_none_or(|id| c.reviews.contains(&id))
-            && facts.iter().all(|e| match e.forge {
-                ForgeFact::Review { review, .. } => c.reviews.contains(&review),
-                _ => true,
-            })
-    });
+    let edit = (matches!(kind, Delivery::Threads) && payload["action"] == "edited")
+        .then_some(&payload["comment"]);
+    let counts = read(repo, pr, configured, edit)
+        .await
+        .ok()
+        .filter(|c| c.confirms(kind, payload, facts, configured));
     for event in facts.iter_mut() {
         let count = counts
             .as_ref()
@@ -198,7 +293,22 @@ pub(super) async fn observe(
         let fact = ForgeFact::ReviewThreads {
             blocking: counts.map(|c| c.at(head)),
         };
-        facts.push(
+        // Place the count before any fact exposing the live head. A
+        // review itself carries a count, and pushes are paired separately
+        // with their own counts after timeline receipt deduplication.
+        let index = facts
+            .iter()
+            .position(|event| {
+                matches!(
+                    event.forge,
+                    ForgeFact::PullRequestOpened
+                        | ForgeFact::PullRequestEdited { .. }
+                        | ForgeFact::PullRequestLabelled { .. }
+                )
+            })
+            .unwrap_or(facts.len());
+        facts.insert(
+            index,
             fact.into_event(&repo.repo, Some(pr), Some(head))
                 .map_err(|_| upstream)?,
         );

@@ -720,7 +720,6 @@ pub(super) async fn publish(
     let revision = resume(hub, &key).await?;
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
-    let mut terminal_seen = false;
     for event in events {
         let terminal = matches!(
             event.forge,
@@ -728,36 +727,31 @@ pub(super) async fn publish(
         );
         let blocking = event.push_blocking;
         let mut record = draft(hub, repo, event, payload, read).await?;
-        if record.prepare(hub, read.is_some(), &mut staged).await? {
-            // A delayed sync can introduce a different head immediately
-            // before the live snapshot. Only publish its count for a new
-            // push. Replaying the delivery must not rewind either cursor.
-            let intermediate = record.is_push()
-                && payload["pull_request"]["state"] == "open"
-                && crate::sha_at(&payload["pull_request"], "/head/sha")
-                    != record.about.head.as_deref();
-            if intermediate {
-                let fact = ForgeFact::ReviewThreads { blocking }
-                    .into_event(&repo.repo, Some(number), record.about.head.as_deref())
-                    .map_err(|_| BAD)?;
-                batch.push(record);
-                let mut threads = draft(hub, repo, fact, payload, read).await?;
-                if threads.prepare(hub, false, &mut staged).await? {
-                    batch.push(threads);
+        if !record.prepare(hub, read.is_some(), &mut staged).await? {
+            if terminal {
+                // Only delayed pushes and their counts precede a closure.
+                // If it was already visible, keep just the push receipts.
+                batch.retain(Record::is_push);
+                for push in &mut batch {
+                    push.historical = true;
                 }
-            } else {
-                batch.push(record);
             }
-        } else if terminal {
-            terminal_seen = true;
+            continue;
         }
+        if record.is_push() {
+            // Every new timeline push exposes a head, even immediately
+            // before a close. Stage its count first, never on replay.
+            let fact = ForgeFact::ReviewThreads { blocking }
+                .into_event(&repo.repo, Some(number), record.about.head.as_deref())
+                .map_err(|_| BAD)?;
+            let mut threads = draft(hub, repo, fact, payload, read).await?;
+            threads.prepare(hub, true, &mut staged).await?;
+            batch.push(threads);
+        }
+        batch.push(record);
     }
-    // A v1 sync moves the published head. It can precede a new close or
-    // merge, but cannot follow one already on the stream. Persist this
-    // choice with the batch so recovery records the same evidence once.
     let mut next = None;
-    for (index, mut record) in batch.into_iter().enumerate().rev() {
-        record.historical = terminal_seen && record.is_push();
+    for (index, record) in batch.into_iter().enumerate().rev() {
         let value = json!(Pending {
             record,
             next: next.take(),

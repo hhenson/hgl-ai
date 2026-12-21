@@ -149,11 +149,16 @@ at the original commit, falling back to the comment commit. Disabling
 the bot exempts only proven bots. Other conversations block at every head.
 
 Every `evt.forge.review` states `blocking` for its exact head. Incomplete
-reads, including missing pages and inconsistent comment counts, yield
-`null`. A review carries its own count. Thread changes, new heads, Ready,
-startup and explicit PR reads refresh the current count with
-`review-threads`. Replaying a review can refresh a changed count without
-repeating the verdict. Use `read` to refresh an unknown count.
+reads, including unconfirmed comment edits and disagreements between
+the review and its listing, yield `null`. A review carries its own count.
+Review and thread hooks require a live PR lookup. An unavailable or
+mismatched record gets HTTP 502 for retry. Startup reads the PR and its
+threads under the same lock as a webhook.
+
+The adaptor publishes `review-threads` before exposing a new or returning
+head, including each visible push before a closure. Thread changes, Ready,
+startup and explicit PR reads refresh the count. A replay can update it
+without repeating a verdict. Use `read` to refresh an unknown count.
 
 Forgejo's resolver and v2 dispositions cannot close a v3 conversation.
 All threads remain open pending v3 resolution records (#2752).

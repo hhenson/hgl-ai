@@ -181,30 +181,38 @@ impl Ingress {
         request: Option<&str>,
     ) -> std::result::Result<(), StatusCode> {
         let key = record::key(&repo.repo, number);
-        // Leave the webhook path free during startup REST reads. An
-        // intervening commit changes the pending revision even after its
-        // last acknowledgement. Discard that snapshot and read under lock.
+        // Keep the startup issue fetch outside the stripe so ingress can
+        // serve that item. A deduplicated hook need not advance the pending
+        // revision, so always read the PR and its threads under the lock.
+        let fail = StatusCode::BAD_GATEWAY;
+        let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
+        let fetch = async || {
+            repo.get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
+                .await
+                .map_err(|_| fail)
+        };
         let revision = async || {
             hub.doc_get(&key)
                 .await
                 .map(|doc| doc.map(|d| d.revision))
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
         };
-        if request.is_none() {
-            let before = revision().await?;
-            let (facts, payload) = self.snapshot(repo, number).await?;
-            let _guard = self.lock(&key).await;
-            if before == revision().await? {
-                return record::publish(hub, repo, facts, &payload, None).await;
-            }
-        }
+        let initial = if request.is_none() {
+            Some((revision().await?, fetch().await?))
+        } else {
+            None
+        };
         let _guard = self.lock(&key).await;
         if let Some(id) = request
             && record::completed(hub, &key, id).await?
         {
             return Ok(());
         }
-        let (facts, payload) = self.snapshot(repo, number).await?;
+        let issue = match initial {
+            Some((before, row)) if before == revision().await? => row,
+            _ => fetch().await?,
+        };
+        let (facts, payload) = self.snapshot(repo, number, issue).await?;
         record::publish(hub, repo, facts, &payload, request).await
     }
 
@@ -212,13 +220,9 @@ impl Ingress {
         &self,
         repo: &ForgejoForge,
         number: u64,
+        issue: Value,
     ) -> std::result::Result<(Vec<Event>, Value), StatusCode> {
         let fail = StatusCode::BAD_GATEWAY;
-        let api = repo.repo_api(&repo.repo).map_err(|_| fail)?;
-        let issue = repo
-            .get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
-            .await
-            .map_err(|_| fail)?;
         if issue["number"] != number {
             return Err(fail);
         }

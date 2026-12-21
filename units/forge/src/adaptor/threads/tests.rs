@@ -48,7 +48,7 @@ async fn review_threads_are_complete_conversations() {
                 .to_string(),
             ),
     );
-    let counts = read(&provider(script.clone()), 7, "advisory")
+    let counts = read(&provider(script.clone()), 7, "advisory", None)
         .await
         .unwrap();
     assert_eq!(counts.at(A), 2);
@@ -95,7 +95,7 @@ async fn repeated_disagreeing_and_partial_replies_are_refused() {
         ),
     ] {
         assert!(
-            read(&provider(Arc::new(script)), 7, "advisory")
+            read(&provider(Arc::new(script)), 7, "advisory", None)
                 .await
                 .is_err()
         );
@@ -110,7 +110,11 @@ async fn repeated_disagreeing_and_partial_replies_are_refused() {
         let mut bad_row = comment(101, "a.rs", 4, 0);
         bad_row[field] = bad;
         let script = page().ok(TEN, &json!([c, bad_row]).to_string());
-        assert!(read(&provider(Arc::new(script)), 7, "").await.is_err());
+        assert!(
+            read(&provider(Arc::new(script)), 7, "", None)
+                .await
+                .is_err()
+        );
     }
 }
 

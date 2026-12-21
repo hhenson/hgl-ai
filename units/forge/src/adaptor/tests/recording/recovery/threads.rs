@@ -1,5 +1,7 @@
 use super::*;
 
+mod refresh;
+
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const LIST: &str = "repos/Owner/alpha/pulls/40/reviews?limit=50";
 const COMMENTS: &str = "repos/Owner/alpha/pulls/40/reviews/10/comments";

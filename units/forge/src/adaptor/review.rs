@@ -42,11 +42,7 @@ pub(super) async fn observe(
         return Ok(vec![(id, commit.to_owned(), review.clone())]);
     }
 
-    let state = match verdict {
-        ReviewVerdict::Approved => "APPROVED",
-        ReviewVerdict::ChangesRequested => "REQUEST_CHANGES",
-        ReviewVerdict::Commented => "COMMENT",
-    };
+    let state = state(verdict);
     let matches = |record: &Value| {
         record["user"]["id"].as_u64() == Some(reviewer)
             && record["state"] == state
@@ -112,7 +108,15 @@ fn delivered_commit(value: &Value) -> Result<Option<&str>, StatusCode> {
     exact_commit(commit).then_some(Some(commit)).ok_or(BAD)
 }
 
-fn is_bot(user: &Value, configured: &str) -> bool {
+pub(super) fn state(verdict: ReviewVerdict) -> &'static str {
+    match verdict {
+        ReviewVerdict::Approved => "APPROVED",
+        ReviewVerdict::ChangesRequested => "REQUEST_CHANGES",
+        ReviewVerdict::Commented => "COMMENT",
+    }
+}
+
+pub(super) fn is_bot(user: &Value, configured: &str) -> bool {
     user["is_bot"] == true
         || user["type"]
             .as_str()

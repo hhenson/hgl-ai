@@ -76,6 +76,10 @@ pub(super) async fn observe(bridge: &dyn Hub, events: &mut Deliveries) {
 }
 
 async fn snapshot(events: &mut Deliveries) {
+    let threads = next(events, "review").await;
+    let about = threads.env.about.unwrap();
+    assert_eq!((about.pr, about.head.as_deref()), (Some(41), Some(HEAD)));
+    assert_eq!(threads.body, json!({"kind":"review-threads","blocking":1}));
     let open = next(events, "pr").await;
     let about = open.env.about.unwrap();
     assert_eq!(
@@ -89,10 +93,6 @@ async fn snapshot(events: &mut Deliveries) {
         next(events, "pr").await.body["kind"],
         "pull-request-labelled"
     );
-    let threads = next(events, "review").await;
-    let about = threads.env.about.unwrap();
-    assert_eq!((about.pr, about.head.as_deref()), (Some(41), Some(HEAD)));
-    assert_eq!(threads.body, json!({"kind":"review-threads","blocking":1}));
 }
 
 pub(super) async fn approval(client: &reqwest::Client, url: &str, events: &mut Deliveries) {

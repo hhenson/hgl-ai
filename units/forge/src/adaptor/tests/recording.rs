@@ -144,10 +144,10 @@ async fn contracts_for_signed_facts_and_read() {
         assert!(errors.is_empty(), "{errors:?}");
     }
     assert_eq!(messages[1].body["names"], json!(["unit:sample", "ready"]));
-    assert_eq!(messages[2].env.about.as_ref().unwrap().pr, Some(40));
-    assert_eq!(messages[2].env.about.as_ref().unwrap().issue, None);
+    assert_eq!(messages[3].env.about.as_ref().unwrap().pr, Some(40));
+    assert_eq!(messages[3].env.about.as_ref().unwrap().issue, None);
     assert_eq!(
-        messages[4].body,
+        messages[2].body,
         json!({"kind":"review-threads","blocking":null})
     );
     assert_eq!(messages[5].body["body"], "comment");

@@ -222,7 +222,7 @@ async fn lagging_bound_pr_retries_only_while_live_ref_matches() {
     ));
     state.lock().unwrap().pulls[1]["head"]["sha"] = json!(NEXT);
     assert_eq!(apply(&service, &msg).await, Handled::Done);
-    let bound = bus.stored()[3].decode().unwrap();
+    let bound = bus.stored()[4].decode().unwrap();
     assert_eq!(bound.env.about.unwrap().head.as_deref(), Some(NEXT));
     assert_eq!(bound.body["whole"], true);
     assert_eq!(state.lock().unwrap().posts, 1);
