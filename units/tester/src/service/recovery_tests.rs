@@ -41,16 +41,14 @@ async fn invalid_binding_stops_recovery_after_a_transient_read() {
     .unwrap();
     let known = BTreeSet::new();
     h.fail_next_read(name);
-    let error = w
-        .restore_binding(h.as_ref(), name, &known)
-        .await
-        .unwrap_err();
+    let h: Bus = h;
+    let error = w.restore_binding(&h, name, &known, None).await.unwrap_err();
     assert!(matches!(
         error.downcast_ref::<HubError>(),
         Some(HubError::Unreachable { .. })
     ));
     // Only Err schedules a further attempt, including on the retry path.
-    w.restore_binding(h.as_ref(), name, &known).await.unwrap();
+    w.restore_binding(&h, name, &known, None).await.unwrap();
     assert!(h.doc_get(&key(id)).await.unwrap().is_none());
 }
 

@@ -1,6 +1,7 @@
 //! Drop the replacement write's response and fail its first readback.
 //! The memory hub's own cut can independently prevent the write itself.
 use async_trait::async_trait;
+use futures::StreamExt;
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, Place, Revision, Revisions,
     Seat, SendReceipt, Time, hub::Result,
@@ -12,6 +13,12 @@ use tokio::sync::{Notify, oneshot};
 pub(crate) struct Cut {
     hub: Arc<dyn Hub>,
     create_reply: Mutex<Option<(String, oneshot::Receiver<()>)>>,
+    watch_gap: Mutex<Option<String>>,
+    pub creating: Notify,
+    open_watch: Notify,
+    delayed: Mutex<Option<(String, oneshot::Sender<Value>)>>,
+    readback: Mutex<Option<String>>,
+    pub empty_read: Notify,
     unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
     pub create_failed: Notify,
@@ -22,6 +29,12 @@ impl Cut {
         Arc::new(Self {
             hub,
             create_reply: Mutex::default(),
+            watch_gap: Mutex::default(),
+            creating: Notify::new(),
+            open_watch: Notify::new(),
+            delayed: Mutex::default(),
+            readback: Mutex::default(),
+            empty_read: Notify::new(),
             unreadable: Mutex::default(),
             read_failed: Notify::new(),
             create_failed: Notify::new(),
@@ -36,6 +49,18 @@ impl Cut {
         let (tx, rx) = oneshot::channel();
         *self.create_reply.lock().unwrap() = Some((name.into(), rx));
         tx
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn commit_during_watch(&self, name: &str) {
+        *self.watch_gap.lock().unwrap() = Some(name.into());
+    }
+
+    #[cfg(feature = "integration")]
+    pub fn delay_create(&self, name: &str) -> oneshot::Receiver<Value> {
+        let (tx, rx) = oneshot::channel();
+        *self.delayed.lock().unwrap() = Some((name.into(), tx));
+        rx
     }
 
     pub fn fail_read_after(&self, name: &str, skip: usize) {
@@ -82,7 +107,18 @@ impl Hub for Cut {
             self.read_failed.notify_one();
             return Err(lost());
         }
-        self.hub.doc_get(name).await
+        let doc = self.hub.doc_get(name).await?;
+        if doc.is_none()
+            && self
+                .readback
+                .lock()
+                .unwrap()
+                .take_if(|k| k == name)
+                .is_some()
+        {
+            self.empty_read.notify_one();
+        }
+        Ok(doc)
     }
 
     fn identity(&self) -> &str {
@@ -128,6 +164,15 @@ impl Hub for Cut {
         self.hub.doc_get_at(name, revision).await
     }
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        if let Some((_, tx)) = self.delayed.lock().unwrap().take_if(|(k, _)| k == name) {
+            *self.readback.lock().unwrap() = Some(name.into());
+            tx.send(value).unwrap();
+            return Err(lost());
+        }
+        if self.watch_gap.lock().unwrap().as_deref() == Some(name) {
+            self.creating.notify_one();
+            self.open_watch.notified().await;
+        }
         let revision = self.hub.doc_create(name, value).await.inspect_err(|e| {
             if matches!(e, HubError::Unreachable { .. }) {
                 self.create_failed.notify_one();
@@ -144,6 +189,17 @@ impl Hub for Cut {
         Ok(revision)
     }
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        let gap = self.watch_gap.lock().unwrap().take_if(|k| k == name);
+        if gap.is_some() {
+            // Model an absent KV entry followed by stream status including
+            // the new row. The watch starts at the following sequence.
+            assert!(self.hub.doc_get(name).await?.is_none());
+            let mut rows = self.hub.doc_watch(name).await?;
+            self.open_watch.notify_one();
+            let skipped = rows.next().await.unwrap()?;
+            assert_eq!(skipped.value["status"], "queued");
+            return Ok(rows);
+        }
         self.hub.doc_watch(name).await
     }
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

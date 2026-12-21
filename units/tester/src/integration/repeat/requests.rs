@@ -8,6 +8,15 @@ const AGAIN: &str = "req.tester.again.v1";
 
 #[tokio::test]
 async fn held_recovery_create_allows_other_recovery_intake_and_log() {
+    held_recovery(false).await;
+}
+
+#[tokio::test]
+async fn renewal_rechecks_create_skipped_during_watch_setup() {
+    held_recovery(true).await;
+}
+
+async fn held_recovery(watch_gap: bool) {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -39,11 +48,18 @@ async fn held_recovery_create_allows_other_recovery_intake_and_log() {
     let mut created = h.doc_watch(&key).await.unwrap();
     let later_read = p.hub.gate("get:doc.tester.request.later");
     let held = cut.hold_create_reply(&key);
-    let (w, mut service) = start_on(cut, &e, dir.path()).await;
-    assert_eq!(
-        created.next().await.unwrap().unwrap().value["status"],
-        "queued"
-    );
+    if watch_gap {
+        cut.commit_during_watch(&key);
+    }
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    if watch_gap {
+        cut.creating.notified().await;
+    } else {
+        assert_eq!(
+            created.next().await.unwrap().unwrap().value["status"],
+            "queued"
+        );
+    }
     later_read.reached().await;
     // Fail at the lock boundary instead of waiting forever on a regression.
     w.assert_intake_free();
@@ -291,15 +307,25 @@ async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
 
 #[tokio::test]
 async fn restart_after_expiry_finishes_bound_run_without_redelivery() {
-    restart_bound(RUN).await;
+    restart_bound(RUN, false).await;
 }
 
 #[tokio::test]
 async fn restart_after_expiry_finishes_bound_again_without_redelivery() {
-    restart_bound(AGAIN).await;
+    restart_bound(AGAIN, false).await;
 }
 
-async fn restart_bound(contract: &str) {
+#[tokio::test]
+async fn delayed_run_binding_after_restart_and_discovery_recovers_once() {
+    restart_bound(RUN, true).await;
+}
+
+#[tokio::test]
+async fn delayed_again_binding_after_restart_and_discovery_recovers_once() {
+    restart_bound(AGAIN, true).await;
+}
+
+async fn restart_bound(contract: &str, delayed: bool) {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
@@ -309,6 +335,7 @@ async fn restart_bound(contract: &str) {
     let cut = cut::Cut::new(h.clone());
     let (built, server) = pack(&p).await;
     let (w, service) = start_on(cut.clone(), &e, dir.path()).await;
+    w.finish_discovery().await;
     let mut req = custom(&p, &built);
     let prefix = if contract == AGAIN {
         let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&req))
@@ -327,24 +354,46 @@ async fn restart_bound(contract: &str) {
         "request"
     };
     let binding = format!("doc.tester.{prefix}.{}", req["env"]["id"].as_str().unwrap());
-    let held = cut.hold_create_reply(&binding);
-    let mut writes = h.doc_watch(&binding).await.unwrap();
-    p.give_raw(contract, &req).unwrap();
-    let saved = writes.next().await.unwrap().unwrap();
-    let id = saved.value["id"].as_str().unwrap();
-    let key = format!("doc.tester.run.{id}");
-    assert!(service.stop_unless(std::future::ready(())).await.is_none());
-    assert!(held.is_closed());
+    let saved = if delayed {
+        let pending = cut.delay_create(&binding);
+        p.give_raw(contract, &req).unwrap();
+        let saved = pending.await.unwrap();
+        cut.empty_read.notified().await;
+        assert!(service.stop_unless(std::future::ready(())).await.is_none());
+        assert!(h.doc_get(&binding).await.unwrap().is_none());
+        saved
+    } else {
+        let held = cut.hold_create_reply(&binding);
+        let mut writes = h.doc_watch(&binding).await.unwrap();
+        p.give_raw(contract, &req).unwrap();
+        let saved = writes.next().await.unwrap().unwrap();
+        assert!(service.stop_unless(std::future::ready(())).await.is_none());
+        assert!(held.is_closed());
+        saved.value
+    };
+    let key = format!("doc.tester.run.{}", saved["id"].as_str().unwrap());
     w.shutdown().await;
     assert!(h.doc_get(&key).await.unwrap().is_none());
 
     p.clock
         .set(message(&req).env.until.unwrap() + Duration::seconds(1));
     // Only the worker restarts. There is no kit runner to deliver the request.
-    for _ in 0..2 {
+    for restart in 0..2 {
         let w = worker(dir.path());
         w.start(h.clone()).await.unwrap();
         w.finish_discovery().await;
+        if delayed && restart == 0 {
+            assert!(h.doc_get(&key).await.unwrap().is_none());
+            let writes = h.doc_watch(&key).await.unwrap();
+            h.doc_create(&binding, saved.clone()).await.unwrap();
+            let published = writes
+                .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(published.value["status"], "pass");
+        }
         w.drained().await;
         w.shutdown().await;
         let run = h
@@ -359,6 +408,57 @@ async fn restart_bound(contract: &str) {
         assert_eq!(events(&p, "req.builder.artifact").len(), 2);
         assert_eq!(events(&p, "note.test").len(), 1);
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn restart_watches_a_renewal_of_an_expired_binding() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, service) = start(&p, &e, dir.path()).await;
+    w.finish_discovery().await;
+    let req = custom(&p, &built);
+    let name = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
+    let rev = h.doc_create(&name, json!({"expired":true})).await.unwrap();
+    let run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+        .await
+        .unwrap();
+    let key = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    let update = p.hub.gate(&format!("put:{name}"));
+    p.give_raw(RUN, &req).unwrap();
+    update.reached().await;
+    assert!(service.stop_unless(std::future::ready(())).await.is_none());
+    w.shutdown().await;
+    p.clock.set(message(&req).env.until.unwrap());
+
+    // A restart with only the old marker must not execute it or hold
+    // shutdown open. On the next start, delay the update past discovery.
+    let w = worker(dir.path());
+    w.start(h.clone()).await.unwrap();
+    w.finish_discovery().await;
+    w.shutdown().await;
+    assert!(h.doc_get(&key).await.unwrap().is_none());
+    let w = worker(dir.path());
+    w.start(h.clone()).await.unwrap();
+    w.finish_discovery().await;
+    let writes = h.doc_watch(&key).await.unwrap();
+    h.doc_update(&name, json!({"id":run["id"],"submission":run}), rev)
+        .await
+        .unwrap();
+    let published = writes
+        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.value["status"], "pass");
+    w.drained().await;
+    w.shutdown().await;
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert_eq!(events(&p, "note.test").len(), 1);
     server.abort();
 }
 

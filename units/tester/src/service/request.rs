@@ -2,9 +2,30 @@
 //! have committed, resolve the write and finish the saved submission.
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::collections::BTreeMap;
 
 const RUN: &str = "doc.tester.request.";
 const AGAIN: &str = "doc.tester.again.";
+
+// The binding key and its precondition must be discoverable even if the
+// writer dies before an in-flight create (or renewal update) lands.
+fn binding_keys(names: Vec<String>, host: &str) -> BTreeMap<String, Option<Revision>> {
+    let mut keys = BTreeMap::new();
+    for name in names {
+        if let Some((binding, suffix)) = name.rsplit_once(".intent.") {
+            if let Some((revision, owner)) = suffix.split_once('.')
+                && owner == host
+                && let Ok(rev) = revision.parse()
+            {
+                let entry = keys.entry(binding.to_owned()).or_insert(None);
+                *entry = (*entry).max(Some(Revision(rev)));
+            }
+        } else {
+            keys.entry(name).or_insert(None);
+        }
+    }
+    keys
+}
 
 async fn before_deadline<T>(
     h: &dyn Hub,
@@ -128,14 +149,14 @@ impl Worker {
         };
         // Bound outstanding hub calls independently of test execution
         // slots. One slow binding cannot monopolize the scan.
-        futures::stream::iter(names)
+        futures::stream::iter(binding_keys(names, &self.lane.cfg.host))
             .take_until(async {
                 let _ = stop.wait_for(|s| *s).await;
             })
-            .for_each_concurrent(16, |name| async move {
-                if let Err(e) = self.restore_binding(h.as_ref(), &name, known).await {
+            .for_each_concurrent(16, |(name, intent)| async move {
+                if let Err(e) = self.restore_binding(h, &name, known, intent).await {
                     tracing::warn!(%name, %e, "request binding needs recovery");
-                    self.retry(h.clone(), name, Recovery::Binding(known.clone()));
+                    self.retry(h.clone(), name, Recovery::Binding(known.clone(), intent));
                 }
             })
             .await;
@@ -144,27 +165,61 @@ impl Worker {
 
     pub(super) async fn restore_binding(
         &self,
-        h: &dyn Hub,
+        h: &Bus,
         name: &str,
         known: &BTreeSet<String>,
+        intent: Option<Revision>,
     ) -> Result<()> {
-        match self.queue_binding(h, name, known).await {
-            Ok(()) => Ok(()),
-            Err(e) => binding_error(name, e),
-        }
-    }
-
-    async fn queue_binding(&self, h: &dyn Hub, name: &str, known: &BTreeSet<String>) -> Result<()> {
         // Shutdown can cancel a read, but must let a queue write finish.
         let mut stop = self.stop.subscribe();
         let doc = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => return Ok(()),
-            result = h.doc_get(name) => result?,
+            result = h.doc_get(name) => match result {
+                Ok(doc) => doc,
+                Err(e) => return binding_error(name, e.into()),
+            },
         };
-        let Some(mut doc) = doc else {
-            return Ok(());
-        };
+        let current = doc.as_ref().map_or(Revision(0), |d| d.revision);
+        if intent == Some(current) {
+            self.watch_binding(h.clone(), name.into(), current);
+        } else if let Some(doc) = doc
+            && let Err(e) = self.queue_saved(h.as_ref(), doc, known).await
+        {
+            return binding_error(name, e);
+        }
+        Ok(())
+    }
+
+    // Wait only for unresolved writes, outside the bounded startup scan.
+    // The binding is immutable once a submission wins.
+    fn watch_binding(&self, h: Bus, name: String, current: Revision) {
+        let worker = self.clone();
+        let mut stop = self.stop.subscribe();
+        self.watches.lock().unwrap().spawn(async move {
+            let read = retry_unreachable(h.as_ref(), &name, || {
+                after_revision(h.as_ref(), &name, current)
+            });
+            let row = tokio::select! {
+                biased;
+                _ = stop.wait_for(|s| *s) => return,
+                result = read => result,
+            };
+            let known = BTreeSet::new();
+            let result = match row {
+                Ok(doc) => worker.queue_saved(h.as_ref(), doc, &known).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result
+                && let Err(e) = binding_error(&name, e)
+            {
+                tracing::warn!(%name, %e, "late request binding needs recovery");
+                worker.retry(h, name, Recovery::Binding(Arc::new(known), None));
+            }
+        });
+    }
+
+    async fn queue_saved(&self, h: &dyn Hub, mut doc: Doc, known: &BTreeSet<String>) -> Result<()> {
         let run = doc.value["submission"].take();
         // Older bindings contain the ID and ask only.
         if run["host"] != self.lane.cfg.host {
@@ -196,8 +251,23 @@ fn binding_error(name: &str, e: anyhow::Error) -> Result<()> {
 async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> Result<Value> {
     let expired = || m.env.until.is_some_and(|t| h.clock().now() >= t);
     let winner = || async { h.doc_get(name).await?.context("missing request binding") };
+    let host = field(&binding["submission"], "host")?;
     let mut expected = None;
     loop {
+        // This index carries no executable work. A lost reply here is
+        // safe to abandon at expiry. Replays share one key per revision.
+        let intent = format!("{name}.intent.{}.{host}", expected.unwrap_or(Revision(0)));
+        before_deadline(
+            h,
+            m,
+            retry_unreachable(h, &m.env.id, || async {
+                match h.doc_create(&intent, Value::Bool(true)).await {
+                    Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+                    Err(e) => Err(e.into()),
+                }
+            }),
+        )
+        .await?;
         ensure!(!expired(), "late: request expired");
         let write = |value| async move {
             match expected {

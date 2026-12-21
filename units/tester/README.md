@@ -53,9 +53,13 @@ expiry marker under the same condition. If the submission won, the
 tester finishes it. If the marker won, it blocks the delayed write and
 a renewed request can replace the marker by revision.
 
-At startup the worker checks bindings concurrently and queues missing
-runs without waiting for redelivery. Unreachable bindings retry on the
-hub clock. Invalid bindings are reported once per scan. While a run
+Before a binding write the tester indexes the key, host and expected
+revision in a private document. The index alone cannot start work.
+At startup the worker checks bindings concurrently, queues missing runs
+and watches unresolved writes that could still commit after discovery.
+It rechecks the current row after opening a watch to catch writes during
+setup. Shutdown cancels pending watches. Unreachable bindings retry on
+the hub clock. Invalid bindings are reported once per scan. While a run
 create awaits acknowledgement, the kit can answer renewals and reject
 collisions from the visible row. The writer still owns dispatch.
 

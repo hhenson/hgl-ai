@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::{
-    About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
-    Unit, WayOutcome, clock::utc_stamp, testing::player::Contracts,
+    About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Revision,
+    Service, Unit, WayOutcome, clock::utc_stamp, testing::player::Contracts,
 };
 use serde_json::{Value, json};
 use std::{
@@ -65,6 +65,24 @@ fn work(r: &Value) -> &str {
 async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
     crate::build::check_build_id(id)?;
     h.doc_get(&key(id)).await?.context("unknown run")
+}
+
+// On an absent key, JetStream can sample the stream position after a
+// concurrent create. Close that gap after the watch is open.
+async fn after_revision(h: &dyn Hub, name: &str, revision: Revision) -> Result<Doc> {
+    let mut rows = h.doc_watch(name).await?;
+    if let Some(doc) = h.doc_get(name).await?
+        && doc.revision > revision
+    {
+        return Ok(doc);
+    }
+    while let Some(row) = rows.next().await {
+        let doc = row?;
+        if doc.revision > revision {
+            return Ok(doc);
+        }
+    }
+    bail!("watch ended for {name}")
 }
 fn next_id(m: &Message, part: &str) -> String {
     let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
@@ -210,7 +228,7 @@ mod request;
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {
     BindingList(Arc<BTreeSet<String>>),
-    Binding(Arc<BTreeSet<String>>),
+    Binding(Arc<BTreeSet<String>>, Option<Revision>),
     Run,
     Finish(Box<Result<Summary>>),
     Replacement(Value),
@@ -328,6 +346,7 @@ pub struct Worker {
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
     discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    watches: Arc<Mutex<tokio::task::JoinSet<()>>>,
     stop: tokio::sync::watch::Sender<bool>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
@@ -347,6 +366,7 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             discovery: Default::default(),
+            watches: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
         }
@@ -419,8 +439,8 @@ impl Worker {
                 || async {
                     match &work {
                         Recovery::BindingList(known) => worker.restore_prefix(&h, &id, known).await,
-                        Recovery::Binding(known) => {
-                            worker.restore_binding(h.as_ref(), &id, known).await
+                        Recovery::Binding(known, intent) => {
+                            worker.restore_binding(&h, &id, known, *intent).await
                         }
                         Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
                         Recovery::Run => worker.recover(h.as_ref(), &id).await,
@@ -456,6 +476,12 @@ impl Worker {
             cancel.cancel()
         }
         self.finish_discovery().await;
+        let mut watches = std::mem::take(&mut *self.watches.lock().unwrap());
+        while let Some(result) = watches.join_next().await {
+            if let Err(e) = result {
+                tracing::error!(%e, "request watch failed");
+            }
+        }
         self.drained().await;
     }
     fn check_submission(r: &Value) -> Result<&str> {
@@ -504,10 +530,7 @@ impl Worker {
         let _queue = tokio::select! {
             biased;
             permit = self.queues.get(id.into()).acquire_owned() => permit?,
-            row = async {
-                let mut rows = h.doc_watch(&key(id)).await?;
-                rows.next().await.context("run watch ended")?.map_err(anyhow::Error::from)
-            }, if delivery => {
+            row = async { after_revision(h, &key(id), Revision(0)).await }, if delivery => {
                 Self::check_replay(&row?.value, &r)?;
                 return Ok(reply.repeated());
             }
@@ -1005,7 +1028,7 @@ mod tests {
         )
         .unwrap();
         let id = field(&first.body, "id").unwrap();
-        let old = json!({"id":id,"status":"not-run"});
+        let old = json!({"id":id,"host":"test-a","status":"not-run"});
         hub.doc_create(&key(id), old.clone()).await.unwrap();
         let mut renewed = first.clone();
         renewed.env.time += chrono::Duration::seconds(1);
