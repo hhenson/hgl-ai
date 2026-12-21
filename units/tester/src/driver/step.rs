@@ -763,6 +763,14 @@ fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
         .unwrap();
         for (output, expected) in [
             (
+                r#"<testsuite><detail example="<sample>\"/><testcase name='example'><failure/></testcase></sample>"></detail></testsuite>"#,
+                StepStatus::NotRun,
+            ),
+            (
+                r#"<testsuite><detail example="<sample></sample> code="/>expected ">"<testcase name='broken'><failure/></testcase></testsuite>"#,
+                StepStatus::Fail,
+            ),
+            (
                 r#"<testsuite><detail example="<sample attr="/><testcase name='broken'><failure/></testcase></testsuite>"#,
                 StepStatus::Fail,
             ),
@@ -1256,6 +1264,16 @@ fn incomplete_xml_cannot_clear_a_failure_or_produce_a_pass() {
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
         for (result, tail, expected) in [
+            (
+                "",
+                r#"<detail example="<sample>\"/><testcase name='example'><failure/></testcase></sample>"></detail></testsuite>"#,
+                StepStatus::NotRun,
+            ),
+            (
+                "",
+                r#"<detail example="<sample></sample> code="/>expected ">"<testcase name='real'><failure/></testcase></testsuite>"#,
+                StepStatus::Fail,
+            ),
             (
                 "",
                 r#"<detail example="<sample attr="/><testcase name='real'><failure/></testcase></testsuite>"#,

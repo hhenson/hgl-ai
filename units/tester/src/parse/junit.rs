@@ -721,67 +721,112 @@ impl<'a> Reader<'a> {
                 .position(|&b| b == quote)
                 .map_or(self.b.len(), |offset| start + offset);
         }
-        let value = &self.b[start..*end];
-        self.pos = *end;
-        let literal_end = (self.pos + 1).min(self.b.len());
-        let Some(markup) = value.iter().position(|&b| b == b'<') else {
-            self.pos = literal_end;
-            return;
-        };
-        if !self.literal_only
-            && self.pos < self.b.len()
-            && value.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
-            && self.skip_log_quote(quote)
-            && attribute_boundary(&self.b[self.pos..])
-            && complete_fragment(&self.b[literal_end..self.pos - 1])
-        {
+        let literal = *end;
+        let value = &self.b[start..literal];
+        self.pos = (literal + 1).min(self.b.len());
+        // A speculative reader never makes another speculative scan.
+        if self.literal_only {
             return;
         }
-        // A malformed value may end in '='. Only rewind for a sibling
-        // if we crossed an explicit close and the sibling's attribute
-        // has its own closing quote before the next markup.
+        let Some(markup) = value.iter().position(|&b| b == b'<') else {
+            return;
+        };
+        let literal_end = self.pos;
+        if literal < self.b.len()
+            && value.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+        {
+            self.pos = literal;
+            if self.skip_log_quote(quote)
+                && attribute_boundary(&self.b[self.pos..], Some(quote))
+                && matches!(
+                    fragment_end(&self.b[start..self.pos - 1], value.len()),
+                    FragmentEnd::Boundary
+                )
+            {
+                return;
+            }
+        }
+        // Decide ownership using the markup before the delimiter. Quotes
+        // in character data after an explicit tag end are irrelevant.
         let tail = &self.b[literal_end..];
         let sibling = value.trim_ascii_end().ends_with(b"=")
-            && find(value, b"</").is_some()
-            && tail
-                .iter()
-                .position(|&b| b == quote || b == b'<')
-                .is_some_and(|i| tail[i] == quote && attribute_boundary(&tail[i + 1..]));
-        self.pos = if !sibling && attribute_boundary(tail) {
-            literal_end
-        } else {
+            && matches!(
+                fragment_end(value, value.len()),
+                FragmentEnd::SiblingAttribute
+            );
+        self.pos = if sibling || !attribute_boundary(tail, None) {
             start + markup
+        } else {
+            literal_end
         };
     }
 }
 
-/// The longer diagnostic interpretation may contain complete examples,
-/// but its delimiter cannot belong to a tag, body or metadata span.
-fn complete_fragment(b: &[u8]) -> bool {
+enum FragmentEnd {
+    Boundary,
+    SiblingAttribute,
+    Incomplete,
+}
+
+/// Scan from the attribute start, preserving the ancestry at the first
+/// literal quote. An escaped continuation may close those earlier elements,
+/// but cannot end inside a token or any element it opened itself. There
+/// must be actual element markup to protect beyond the first delimiter.
+fn fragment_end(b: &[u8], literal: usize) -> FragmentEnd {
     let mut r = Reader {
         b,
         literal_only: true,
         ..Reader::default()
     };
     let mut elements = Vec::new();
+    let mut crossed_close = false;
+    let mut last_element_end = 0;
     while let Some(token) = r.next() {
         match token {
             Tok::Open {
-                name, empty: false, ..
-            } => elements.push(name),
-            Tok::Close { name, .. } if elements.pop().as_ref() != Some(&name) => return false,
-            Tok::Malformed | Tok::BrokenOpen(_) => return false,
+                name, start, empty, ..
+            } => {
+                if !empty {
+                    elements.push((name, start));
+                }
+                last_element_end = r.pos;
+            }
+            Tok::Close { name, .. } => {
+                crossed_close |= elements.pop().is_none_or(|(open, _)| open != name);
+                last_element_end = r.pos;
+            }
+            // Only an unfinished start tag beyond an unmatched close
+            // can introduce a sibling attribute. A balanced example or
+            // a quoted comment containing a close cannot do so.
+            Tok::BrokenOpen(_)
+                if crossed_close && r.pos == b.len() && b.trim_ascii_end().ends_with(b"=") =>
+            {
+                return FragmentEnd::SiblingAttribute;
+            }
+            Tok::Malformed | Tok::BrokenOpen(_) => return FragmentEnd::Incomplete,
             _ => {}
         }
     }
-    r.pos == b.len() && elements.is_empty()
+    if crossed_close
+        || r.pos != b.len()
+        || last_element_end <= literal
+        || elements
+            .last()
+            .is_some_and(|(_, start)| *start >= literal as u64)
+    {
+        FragmentEnd::Incomplete
+    } else {
+        FragmentEnd::Boundary
+    }
 }
 
-/// A recovered delimiter must lead to a tag end or next key.
-fn attribute_boundary(rest: &[u8]) -> bool {
+/// A recovered delimiter must lead to a tag end or next key. When
+/// considering an extension, a quoted tag end in character data is a
+/// pair of text quotes, not evidence for overriding the literal end.
+fn attribute_boundary(rest: &[u8], extended_quote: Option<u8>) -> bool {
     let tail = rest.trim_ascii_start();
-    if tail.starts_with(b">") || tail.starts_with(b"/>") {
-        return true;
+    if let Some(after) = tail.strip_prefix(b">").or_else(|| tail.strip_prefix(b"/>")) {
+        return extended_quote.is_none_or(|q| after.trim_ascii_start().first() != Some(&q));
     }
     let key = tail
         .iter()

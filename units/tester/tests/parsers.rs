@@ -878,6 +878,55 @@ fn malformed_multiline_attributes_end_before_the_next_failure() {
 }
 
 #[test]
+fn quoted_examples_may_close_elements_opened_before_the_escape() {
+    let case = "<testcase name='example'><failure/></testcase>";
+    for tag in [
+        format!(r#"<detail example="<sample>\"/>{case}</sample>"></detail>"#),
+        format!(r#"<detail example="<sample>\"/>{case}</sample> trailing text"></detail>"#),
+        format!(r#"<detail example="<sample>\"/>{case}</sample>">body</detail>"#),
+        format!(r#"<detail example="<sample>\"/>{case} trailing text"/>"#),
+        format!(r#"<detail example="<sample>\"/>{case}<!-- example -->"></detail>"#),
+        format!(r#"<detail example="<outer><sample>\"/>{case}</sample></outer>"/>"#),
+        format!(r#"<detail example="<sample><sample>\"/>{case}</sample>"></detail>"#),
+        format!(
+            r#"<detail example='<sample>\'/>{}</sample>'></detail>"#,
+            case.replace('\'', "\"")
+        ),
+    ] {
+        let report = format!("<testsuite>{tag}</testsuite>");
+        let saved = Reports {
+            files: vec![("saved.xml".into(), report.as_bytes())],
+        };
+        for kind in [ParserKind::Junit, ParserKind::Catch2] {
+            for p in [
+                parse(kind, report.as_bytes(), None, &Reports { files: vec![] }),
+                parse(kind, b"", None, &saved),
+            ] {
+                assert!(p.incomplete_xml, "{report}");
+                assert!(p.tests.is_empty(), "{report}");
+            }
+        }
+        check_diagnostic_in_report(&tag);
+    }
+}
+
+#[test]
+fn quotes_in_character_data_do_not_reopen_a_self_closing_tag() {
+    for tag in [
+        r#"<detail example="<sample></sample> code="/>expected ">""#,
+        r#"<detail example="<a><b/></a><sample attr="/>expected "/>""#,
+        r#"<detail example='<sample></sample> code='/>expected '>'"#,
+        r#"<detail example="<!-- </detail> --> code="/>expected ">""#,
+        r#"<detail example="<![CDATA[</detail>]]> code="/>expected ">""#,
+        r#"<detail example="<sample>\"/>expected ">""#,
+        r#"<detail example="<sample></sample>\"/>expected "/>""#,
+    ] {
+        check_recovered_suite(tag);
+        check_diagnostic_in_report(tag);
+    }
+}
+
+#[test]
 fn malformed_attribute_ending_in_equals_keeps_the_tag_boundary() {
     for tag in [
         r#"<detail example="<sample attr="/>"#,
@@ -906,6 +955,9 @@ fn unterminated_attribute_cannot_borrow_a_sibling_quote() {
 #[test]
 fn escaped_attribute_cannot_end_inside_later_xml() {
     for suffix in [
+        r#"expected ">""#,
+        r#"expected "/>""#,
+        r#"expected " > ""#,
         r#"<![CDATA[">]]>"#,
         r#"<![CDATA[example > "/>]]>"#,
         r#"<!-- "> -->"#,
@@ -923,6 +975,12 @@ fn escaped_attribute_cannot_end_inside_later_xml() {
         r#"<detail example="<sample>\"/>"#,
         r#"<testcase name='real'><failure>"></failure></testcase>"#,
         "",
+    );
+    // The depth is the same as at the escape, but the open element changed.
+    check_report_failure(
+        r#"<detail example="<sample>\"/>"#,
+        "<testcase name='real'><failure/></testcase>",
+        r#"</sample><sample>"></sample>"#,
     );
 }
 
