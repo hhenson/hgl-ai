@@ -3,7 +3,7 @@
 use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
     builds::{DispatchPass, Want},
-    evidence::{Checked, Target, complete_originals},
+    evidence::{Checked, Review, Target, complete_originals, reviews},
     review_facts::MainFact,
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
@@ -63,13 +63,14 @@ impl Gate<'_> {
             main: &staged.main,
         };
         let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
-        let on_main = main_ancestors(remote, target, &originals).await?;
-        let facts = Checked::check(
+        let reviews = reviews(target, &originals, self.revoked);
+        let on_main = main_ancestors(remote, target, &originals, &reviews).await?;
+        let facts = Checked::from_originals(
             target,
-            self.events,
+            &originals,
+            reviews,
             |s| on_main.contains(s),
             |_| MainFact::NotCarried("requires current main".into()),
-            self.revoked,
         )
         .map_err(anyhow::Error::msg)?;
         let assess = async || {
@@ -170,33 +171,26 @@ async fn main_ancestors<'a>(
     remote: &Remotes,
     t: Target<'a>,
     events: &[&'a Message],
+    reviews: &[Review<'a>],
 ) -> Result<BTreeSet<&'a str>> {
     ensure!(
         hub::is_head(t.main) && remote.ws.commit_exists(t.main).await?,
         "missing staged main"
     );
-    let mut candidates = BTreeSet::new();
-    for m in events {
-        let Some(a) = &m.env.about else { continue };
-        if a.repo.as_deref() != Some(t.repo) || a.issue.unwrap_or(t.pr) != t.issue {
-            continue;
-        }
-        let field = match m.env.kind.as_str() {
-            "evt.bridge.turn" => "start_head",
-            "evt.roles.receipt" | "evt.roles.signoff"
-                if a.pr == Some(t.pr) && a.head.as_deref() == Some(t.head) =>
-            {
-                "review_base"
-            }
-            _ => continue,
-        };
-        if let Some(sha) = m.body[field]
-            .as_str()
-            .filter(|s| hub::is_head(s) && *s != t.main)
-        {
-            candidates.insert(sha);
-        }
-    }
+    let starts = events
+        .iter()
+        .filter(|m| {
+            m.env.kind == "evt.bridge.turn"
+                && m.env
+                    .about
+                    .as_ref()
+                    .is_some_and(|a| a.repo.as_deref() == Some(t.repo) && a.issue == Some(t.issue))
+        })
+        .filter_map(|m| m.body["start_head"].as_str());
+    let candidates: BTreeSet<_> = starts
+        .chain(reviews.iter().filter_map(Review::base))
+        .filter(|s| hub::is_head(s) && *s != t.main)
+        .collect();
     let mut proven = BTreeSet::from([t.main]);
     for sha in candidates {
         if remote.ws.is_ancestor(sha, t.main).await? {

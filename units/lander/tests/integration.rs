@@ -663,3 +663,59 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+    let mut copy = peers.events[5].clone();
+    copy.env.id = "other-review".into();
+    copy.env.sender = "bridge.host-b".into();
+    copy.place.seq = 9;
+    copy.body["review_base"] = json!(r.staged.tree);
+    peers.events.push(copy);
+
+    // An eligible delta still propagates Git errors, even with a good review.
+    let mut gate = peers.gate();
+    gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 8;
+    let err = journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &gate,
+            async || Ok(9),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("could not verify Git commit"),
+        "{err}"
+    );
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+
+    gate.revoked = &|sender, seq| sender == "bridge.host-b" && seq <= 9;
+    journal
+        .dispatch(
+            &r.remote,
+            r.staged.clone(),
+            r.mark.clone(),
+            &gate,
+            async || Ok(9),
+        )
+        .await?;
+    let id = journal.record().unwrap().landed_id();
+    journal.finish(&r.remote).await?;
+    let landed = h.fetch(&id).await?.unwrap();
+    assert_eq!(landed.body["review"]["stages"][0]["seq"], 6);
+    Ok(())
+}

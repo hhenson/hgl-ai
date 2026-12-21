@@ -190,6 +190,54 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
     })
 }
 
+/// Filter once at the original EVT place, before any Git reads. Keep an
+/// invalid identity for refusal diagnostics but never trust its delta base.
+pub(crate) struct Review<'a> {
+    event: &'a Message,
+    signoff: bool,
+    seat: Result<String, &'static str>,
+}
+
+impl<'a> Review<'a> {
+    pub(crate) fn base(&self) -> Option<&'a str> {
+        self.seat.as_ref().ok()?;
+        self.event.body["review_base"].as_str()
+    }
+}
+
+pub(crate) fn reviews<'a>(
+    t: Target<'_>,
+    originals: &[&'a Message],
+    revoked: impl Fn(&str, u64) -> bool,
+) -> Vec<Review<'a>> {
+    let mut reviews = Vec::new();
+    for &m in originals {
+        let signoff = bridge(m, "evt.roles.signoff");
+        if !(signoff || bridge(m, "evt.roles.receipt")) || revoked(&m.env.sender, m.place.seq) {
+            continue;
+        }
+        let Some(a) = m.env.about.as_ref() else {
+            continue;
+        };
+        if a.repo.as_deref() != Some(t.repo)
+            || a.issue.unwrap_or(t.pr) != t.issue
+            || a.pr != Some(t.pr)
+            || a.head.as_deref() != Some(t.head)
+            || m.body["repo"] != t.repo
+            || m.body["pr"] != t.pr
+            || m.body["head"] != t.head
+        {
+            continue;
+        }
+        reviews.push(Review {
+            event: m,
+            signoff,
+            seat: identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat")),
+        });
+    }
+    reviews
+}
+
 impl<'a> Checked<'a> {
     /// A missing writer link prevents judgement even if a policy does not
     /// name authors. Each proof belongs to its own original, never its seat's latest.
@@ -201,7 +249,18 @@ impl<'a> Checked<'a> {
         revoked: impl Fn(&str, u64) -> bool,
     ) -> Result<Self, String> {
         let events = originals(events)?;
-        let writers = Writers::from_originals(&t, &events, &on_main)?;
+        let reviews = reviews(t, &events, revoked);
+        Self::from_originals(t, &events, reviews, on_main, main_fact)
+    }
+
+    pub(crate) fn from_originals(
+        t: Target<'a>,
+        events: &[&Message],
+        reviews: Vec<Review<'_>>,
+        on_main: impl Fn(&str) -> bool,
+        main_fact: impl Fn(&str) -> MainFact,
+    ) -> Result<Self, String> {
+        let writers = Writers::from_originals(&t, events, &on_main)?;
         let issue = events
             .iter()
             .copied()
@@ -217,31 +276,15 @@ impl<'a> Checked<'a> {
             .max_by_key(|m| m.place.seq);
         let mut signers = BTreeSet::new();
         let mut receipts = Vec::new();
-        for m in events {
-            let signoff = bridge(m, "evt.roles.signoff");
-            if !(signoff || bridge(m, "evt.roles.receipt")) || revoked(&m.env.sender, m.place.seq) {
-                continue;
-            }
+        for review in reviews {
+            let m = review.event;
             let b = &m.body;
-            let Some(a) = m.env.about.as_ref() else {
-                continue;
-            };
-            if a.repo.as_deref() != Some(t.repo)
-                || a.issue.unwrap_or(t.pr) != t.issue
-                || a.pr != Some(t.pr)
-                || a.head.as_deref() != Some(t.head)
-                || b["repo"] != t.repo
-                || b["pr"] != t.pr
-                || b["head"] != t.head
-            {
-                continue;
-            }
             let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
-            let result = identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat"));
             let delta = b.get("review_base");
             let proven =
-                delta.is_none_or(|v| v.as_str().is_some_and(|s| hub::is_head(s) && on_main(s)));
-            if signoff {
+                delta.is_none() || review.base().is_some_and(|s| hub::is_head(s) && on_main(s));
+            let result = review.seat;
+            if review.signoff {
                 if let Ok(key) = result
                     && proven
                     && !writers.seats.contains(&key)

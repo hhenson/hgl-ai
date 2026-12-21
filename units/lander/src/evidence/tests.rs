@@ -260,6 +260,35 @@ fn replay_retains_original_before_findings_and_revocation() {
 }
 
 #[test]
+fn only_eligible_originals_supply_review_and_signoff_bases() {
+    let mut first = review(1, false, MAIN);
+    first.body["review_base"] = json!(BASE);
+    let mut replay = first.clone();
+    replay.place.seq = 5;
+    let mut signoff = evt!("roles/evt.roles.signoff.v2.examples/ok/v3-architect", 2);
+    signoff.env.about.as_mut().unwrap().head = Some(HEAD.into());
+    signoff.env.seat = Some("architect".into());
+    signoff.body["head"] = json!(HEAD);
+    signoff.body["review_base"] = json!(BASE);
+    let mut wrong_target = review(3, false, MAIN);
+    wrong_target.body["pr"] = json!(41);
+    wrong_target.body["review_base"] = json!(HEAD);
+    let mut unstamped = review(4, false, MAIN);
+    unstamped.env.seat_parts = None;
+    unstamped.body["review_base"] = json!(HEAD);
+    let events = [replay, wrong_target, unstamped, signoff, first];
+    let originals = complete_originals(&events).unwrap();
+    for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
+        let eligible = reviews(target(), &originals, |_, seq| seq <= cutoff);
+        let bases: Vec<_> = eligible
+            .iter()
+            .filter_map(|r| r.base().map(|_| r.event.place.seq))
+            .collect();
+        assert_eq!(bases, expected);
+    }
+}
+
+#[test]
 fn only_a_new_label_snapshot_replaces_bound_labels() {
     let mut labelled = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
     let mut edit = evt!("forge/evt.forge.issue.v1.examples/ok/edited", 21);
