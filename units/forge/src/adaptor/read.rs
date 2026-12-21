@@ -279,7 +279,8 @@ impl Ingress {
         let normalize = |delivery: Delivery| {
             delivery.normalize(repo, &self.main_branch, &self.review_bot, payload)
         };
-        facts.extend(normalize(kind).await?);
+        let observed = normalize(kind).await?;
+        facts.extend(observed.events);
         if matches!(payload["action"].as_str(), Some("opened" | "reopened"))
             && matches!(kind, Delivery::Issue | Delivery::PullRequest)
         {
@@ -289,10 +290,18 @@ impl Ingress {
                 Delivery::PullLabel
             };
             if subscriptions.is_none_or(|subs| label.in_scope(None, subs)) {
-                facts.extend(normalize(label).await?);
+                facts.extend(normalize(label).await?.events);
             }
         }
-        super::threads::observe(repo, kind, payload, &self.review_bot, &mut facts).await?;
+        super::threads::observe(
+            repo,
+            kind,
+            payload,
+            &self.review_bot,
+            &observed.reviews,
+            &mut facts,
+        )
+        .await?;
         Ok(facts)
     }
 }
@@ -360,7 +369,8 @@ impl Delivery {
                 // the current read has already advanced or closed.
                 pushes = self
                     .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
-                    .await?;
+                    .await?
+                    .events;
             }
         }
         match item["state"].as_str() {

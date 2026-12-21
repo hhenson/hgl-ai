@@ -45,6 +45,7 @@ async fn normalized(
         .unwrap()
         .normalize(forge, "main", "advisory", payload)
         .await
+        .map(|result| result.events)
 }
 
 #[tokio::test]

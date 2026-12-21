@@ -1,5 +1,5 @@
 //! Forgejo line conversations and the blocking count for each observed head.
-use super::Delivery;
+use super::{Delivery, review};
 use crate::{
     ForgejoForge, MAX_JSON, MAX_LIST, Result,
     fact::{Event, ForgeFact, exact_commit},
@@ -26,7 +26,10 @@ impl Counts {
 
     // Compare the signed observation and any page-zero review records
     // against the counted list. Its own totals can agree while it lags.
-    fn confirms(&self, kind: Delivery, payload: &Value, facts: &[Event], configured: &str) -> bool {
+    fn confirms(&self, kind: Delivery, payload: &Value, evidence: &review::Evidence) -> bool {
+        if !evidence.agrees(&self.reviews) {
+            return false;
+        }
         if matches!(kind, Delivery::Threads) {
             let Some(id) = payload["comment"]["id"].as_u64().filter(|n| *n > 0) else {
                 return false;
@@ -36,20 +39,22 @@ impl Counts {
             }
         }
         let signed = &payload["review"];
+        let matches_count = |row: &Value| {
+            signed
+                .get("comments_count")
+                .is_none_or(|count| *count == row["comments_count"])
+        };
         if let Some(id) = signed["id"].as_u64() {
             let Some(row) = self.reviews.get(&id) else {
                 return false;
             };
-            if signed
-                .get("comments_count")
-                .is_some_and(|n| *n != row["comments_count"])
-            {
+            if !matches_count(row) {
                 return false;
             }
             if let Delivery::Review(verdict) = kind
                 && (row
                     .get("state")
-                    .is_some_and(|s| *s != super::review::state(verdict))
+                    .is_some_and(|s| *s != review::state(verdict))
                     || row["user"]
                         .get("id")
                         .is_some_and(|user| *user != payload["sender"]["id"])
@@ -59,35 +64,19 @@ impl Counts {
             {
                 return false;
             }
-        } else if let Delivery::Review(verdict) = kind
-            && facts.is_empty()
-        {
-            // Bot verdicts are intentionally omitted. Still require a
-            // visible matching review before accepting a clean count.
+        } else if let Delivery::Review(verdict) = kind {
+            // Without a review ID, all signed fields must agree on one
+            // row. A count from a different reviewer cannot confirm it.
             let sender = &payload["sender"];
-            return super::review::is_bot(sender, configured)
-                && sender["id"].is_number()
+            return sender["id"].is_number()
                 && self.reviews.values().any(|row| {
                     row["user"]["id"] == sender["id"]
-                        && row["state"] == super::review::state(verdict)
+                        && row["state"] == review::state(verdict)
                         && matches_commit(payload, &row["commit_id"])
+                        && matches_count(row)
                 });
         }
-        facts.iter().all(|event| {
-            let ForgeFact::Review { review, .. } = event.forge else {
-                return true;
-            };
-            let (Some(row), Some(observed)) = (self.reviews.get(&review), &event.review) else {
-                return false;
-            };
-            // A signed row was checked above. A separate REST observation
-            // (page zero or review detail) must match the counted row.
-            observed == signed
-                || (row["comments_count"] == observed["comments_count"]
-                    && row["commit_id"] == observed["commit_id"]
-                    && row["state"] == observed["state"]
-                    && row["user"]["id"] == observed["user"]["id"])
-        })
+        true
     }
 
     // A matching login alone cannot exempt a human finding. Forgejo
@@ -236,6 +225,7 @@ pub(super) async fn observe(
     kind: Delivery,
     payload: &Value,
     configured: &str,
+    evidence: &review::Evidence,
     facts: &mut Vec<Event>,
 ) -> std::result::Result<(), StatusCode> {
     let pr = kind.number(payload)?;
@@ -275,7 +265,7 @@ pub(super) async fn observe(
     let counts = read(repo, pr, configured, edit)
         .await
         .ok()
-        .filter(|c| c.confirms(kind, payload, facts, configured));
+        .filter(|c| c.confirms(kind, payload, evidence));
     for event in facts.iter_mut() {
         let count = counts
             .as_ref()

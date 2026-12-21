@@ -11,6 +11,21 @@ use super::{review, sync};
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
 
+#[derive(Default)]
+pub(super) struct Normalized {
+    pub events: Vec<Event>,
+    pub reviews: review::Evidence,
+}
+
+impl Normalized {
+    pub fn events(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Delivery {
     Issue,
@@ -123,7 +138,7 @@ impl Delivery {
         main_branch: &str,
         review_bot: &str,
         payload: &Value,
-    ) -> Result<Vec<Event>, StatusCode> {
+    ) -> Result<Normalized, StatusCode> {
         let mut pr = None;
         let mut commit = None;
         let action = payload["action"].as_str().unwrap_or_default();
@@ -161,29 +176,13 @@ impl Delivery {
                     self.event_type(),
                     payload,
                 )
-                .await?
-                .into_iter()
-                .map(|(review, commit, row)| {
-                    let mut observed = event(
-                        repo,
-                        Some(number),
-                        Some(&commit),
-                        ForgeFact::Review {
-                            review,
-                            verdict,
-                            blocking: None,
-                        },
-                    )?;
-                    observed.review = Some(row);
-                    Ok(observed)
-                })
-                .collect();
+                .await;
             }
-            Self::Threads => return Ok(Vec::new()),
+            Self::Threads => return Ok(Normalized::default()),
             Self::Push => {
                 let after = string(&payload["after"])?;
                 if after == "0000000000000000000000000000000000000000" {
-                    return Ok(Vec::new());
+                    return Ok(Normalized::default());
                 }
                 let reference = string(&payload["ref"])?;
                 // Forgejo peels the tag in the repository before constructing
@@ -213,7 +212,8 @@ impl Delivery {
                             ForgeFact::PullRequestSynchronized { push },
                         )
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Normalized::events);
             }
             Self::PullRequest => {
                 if action == "closed"
@@ -223,7 +223,7 @@ impl Delivery {
                         .await
                         .map_err(|_| UPSTREAM)?
                 {
-                    return Ok(vec![merged]);
+                    return Ok(Normalized::events(vec![merged]));
                 }
                 pr = Some(number(pull, payload)?);
                 pull_fact(action, pull)?
@@ -240,7 +240,7 @@ impl Delivery {
         {
             observed.close_id = Some(sync::close_id(repo, pr.ok_or(BAD)?, pull).await?);
         }
-        Ok(vec![observed])
+        Ok(Normalized::events(vec![observed]))
     }
 }
 

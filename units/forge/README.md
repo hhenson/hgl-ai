@@ -150,7 +150,11 @@ the bot exempts only proven bots. Other conversations block at every head.
 
 Every `evt.forge.review` states `blocking` for its exact head. Incomplete
 reads, including unconfirmed comment edits and disagreements between
-the review and its listing, yield `null`. A review carries its own count.
+the review and its listing, yield `null`. The adaptor checks all rows from the
+page-zero or detail read, including other reviewers and omitted bot
+reviews. Without a review ID, the signed comment count
+must match a row for the same reviewer, verdict and supplied commit.
+A review carries its own count.
 Review and thread hooks require a live PR lookup. An unavailable or
 mismatched record gets HTTP 502 for retry. Startup reads the PR and its
 threads under the same lock as a webhook.
