@@ -784,6 +784,15 @@ fn worker_turn(kind: &str, from: &str) -> [Value; 3] {
     let mut taken = example("evt.bridge.note.v1", "taken");
     let mut start = example("evt.bridge.turn.v2", "started");
     let mut end = example("evt.bridge.turn.v2", "ended");
+    if kind == "review" {
+        for turn in [&mut start, &mut end] {
+            turn["body"]["seat"]["role"] = json!("review");
+            turn["body"]["role"] = json!("reviewer");
+            turn["body"]["target"]["review"] = json!(true);
+            turn["body"]["can_write"] = json!(false);
+        }
+        start["env"]["role"] = json!("reviewer");
+    }
     taken["body"]["note"] = start["body"]["notes"][0]["id"].clone();
     taken["body"]["seat"] = start["body"]["seat"].clone();
     taken["body"]["kind"] = json!(format!("note.{kind}"));
@@ -908,13 +917,25 @@ async fn owner_wait_survives_a_decision_for_a_note_taken_before_park() {
     }
 }
 
-#[tokio::test]
-async fn owner_wait_uses_the_first_observation_of_a_binding() {
-    let bound = example("evt.bridge.seat.v1", "bound");
+fn bound_assignment() -> (Value, Value) {
+    let mut bound = example("evt.bridge.seat.v1", "bound");
+    let start = example("evt.bridge.turn.v2", "started");
+    bound["env"]["sender"] = start["env"]["sender"].clone();
+    for field in ["host", "account"] {
+        bound["body"][field] = start["body"][field].clone();
+        bound["body"]["binding"][field] = start["body"][field].clone();
+    }
+    bound["body"]["binding"]["number"] = start["body"]["binding"].clone();
     let mut assign = example("evt.coordinator.decision.v2", "v3-assign-binds-a-worker");
     assign["env"]["about"] = bound["body"]["task"].clone();
     assign["body"]["binding"] = bound["body"]["binding"].clone();
     assign["body"]["binding"]["worker"] = bound["body"]["seat"].clone();
+    (bound, assign)
+}
+
+#[tokio::test]
+async fn owner_wait_uses_the_first_observation_of_a_binding() {
+    let (bound, assign) = bound_assignment();
     for (first, late) in [(&bound, &assign), (&assign, &bound)] {
         let (_, c) = context();
         let p = Projector::default();
@@ -932,39 +953,95 @@ async fn owner_wait_uses_the_first_observation_of_a_binding() {
 }
 
 #[tokio::test]
+async fn owner_wait_survives_the_assignment_turn_of_an_earlier_binding() {
+    let (bound, assign) = bound_assignment();
+    let id = json!(format!("assign-{}", assign["body"]["trigger"]));
+    let [mut taken, mut start, mut end] = worker_turn("assign", "coordinator");
+    taken["body"]["note"] = id.clone();
+    for turn in [&mut start, &mut end] {
+        turn["body"]["notes"][0]["id"] = id.clone();
+    }
+    let (_, c) = context();
+    let p = Projector::default();
+    for (i, event) in [bound, park(), assign, taken, start]
+        .into_iter()
+        .enumerate()
+    {
+        apply(&p, &c, event, i as u64 + 1).await;
+    }
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, end.clone(), 6).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["slot"]["seq"], 115923);
+        assert_eq!(task["state"]["for"], "owner");
+    }
+    apply(&p, &c, decision("assign", 115924), 7).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "turn");
+}
+
+#[tokio::test]
+async fn a_fresh_assignment_on_an_old_binding_can_confirm_recovery_after_admission() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let (bound, _) = bound_assignment();
+    let [taken, start, end] = worker_turn("assign", "coordinator");
+    let mut fresh = decision("assign", 115923);
+    fresh["body"]["note"]["id"] = taken["body"]["note"].clone();
+    for (i, event) in [bound, park(), taken, start, end].into_iter().enumerate() {
+        apply(&p, &c, event, i as u64 + 1).await;
+    }
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, fresh.clone(), 6).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_needs_current_review_evidence_in_either_decision_order() {
+    check_headless_turn("review").await;
+}
+
+#[tokio::test]
 async fn owner_wait_needs_the_sendback_head_when_admission_precedes_the_decision() {
+    check_headless_turn("sendback").await;
+}
+
+async fn check_headless_turn(kind: &str) {
     let (a, b) = ("a".repeat(40), "b".repeat(40));
-    for head in [&a, &b] {
-        for decision_first in [true, false] {
+    for target in [&a, &b] {
+        for decision_place in [5, 7, 8] {
             let (_, c) = context();
             let p = Projector::default();
             apply(&p, &c, forge_pr_at("opened", &a), 1).await;
             apply(&p, &c, ready_for(12, &a), 2).await;
             apply(&p, &c, forge_pr_at("synchronized", &b), 3).await;
             apply(&p, &c, park(), 4).await;
-            let [taken, mut start, mut end] = worker_turn("sendback", "coordinator");
-            // The checkout may already be at B when the sendback for A arrives.
-            start["body"]["start_head"] = json!(b);
-            end["body"]["start_head"] = json!(b);
-            let mut route = decision("sendback", 115923);
+            let [taken, mut start, mut end] = worker_turn(kind, "coordinator");
+            // A sendback for A can find B checked out. A reviewer sees the requested head.
+            let checkout = if kind == "sendback" { &b } else { target };
+            start["body"]["start_head"] = json!(checkout);
+            end["body"]["start_head"] = json!(checkout);
+            end["body"]["end_head"] = json!(checkout);
+            let mut route = decision(kind, 115923);
             route["body"]["note"]["id"] = taken["body"]["note"].clone();
-            route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":head});
-            apply(&p, &c, taken, 5).await;
-            apply(&p, &c, start, 6).await;
-            let [first, last] = if decision_first {
-                [route, end]
-            } else {
-                [end, route]
-            };
-            apply(&p, &c, first, 7).await;
-            if !decision_first {
+            route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":target});
+            let mut events = vec![taken, start, end];
+            events.insert(decision_place - 5, route);
+            let last = events.pop().unwrap();
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &c, event, i as u64 + 5).await;
+            }
+            if decision_place == 8 {
                 assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
             }
             for handler in [&p, &Projector::default()] {
                 apply(handler, &c, last.clone(), 8).await;
                 let task = get(&c, "task.demo.12").await;
-                assert_eq!(task["slot"]["seq"], 115923);
-                if head == &a {
+                if kind == "sendback" {
+                    assert_eq!(task["slot"]["seq"], 115923);
+                }
+                if target == &a {
                     assert_eq!(task["state"]["for"], "owner");
                 } else {
                     assert_eq!(task["state"]["name"], "QUEUED");
@@ -1057,24 +1134,51 @@ async fn owner_wait_survives_an_unrelated_answer_on_the_same_task() {
 }
 
 #[tokio::test]
+async fn owner_wait_survives_an_unrelated_custom_test_turn() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, park(), 1).await;
+    let mut result = example("evt.tester.run.v1", "custom-ended");
+    result["env"]["about"] = json!({"repo":"demo","issue":12,"ask":"custom-run"});
+    result["body"]["task"] = json!({"repo":"demo","issue":12});
+    apply(&p, &c, result, 2).await;
+    let [taken, mut start, end] = worker_turn("test", "tester");
+    start["env"]["about"]["ask"] = json!("custom-run");
+    apply(&p, &c, taken, 3).await;
+    apply(&p, &c, start, 4).await;
+    assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, end.clone(), 5).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+    }
+}
+
+#[tokio::test]
 async fn answer_turn_resolves_only_the_named_owner_wait() {
-    for ask in ["q-0123abcd", "q-1234abcd"] {
-        let (_, c) = context();
-        let p = Projector::default();
-        let mut block = park();
-        block["env"]["about"]["ask"] = json!("q-0123abcd");
-        apply(&p, &c, block, 1).await;
-        let [taken, mut start, end] = worker_turn("answer", "owner");
-        start["env"]["about"]["ask"] = json!(ask);
-        apply(&p, &c, taken, 2).await;
-        apply(&p, &c, start, 3).await;
-        for handler in [&p, &Projector::default()] {
-            apply(handler, &c, end.clone(), 4).await;
-            let task = get(&c, "task.demo.12").await;
-            if ask == "q-0123abcd" {
-                assert_eq!(task["state"]["name"], "QUEUED");
-            } else {
-                assert_eq!(task["state"]["for"], "owner");
+    for (kind, from, request) in [
+        ("answer", "owner", "q-0123abcd"),
+        ("test", "tester", "test-request"),
+        ("build", "builder", "build-request"),
+        ("report", "seat-d", "debug-request"),
+    ] {
+        for ask in [request, "q-1234abcd"] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let mut block = park();
+            block["env"]["about"]["ask"] = json!(request);
+            apply(&p, &c, block, 1).await;
+            let [taken, mut start, end] = worker_turn(kind, from);
+            start["env"]["about"]["ask"] = json!(ask);
+            apply(&p, &c, taken, 2).await;
+            apply(&p, &c, start, 3).await;
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, end.clone(), 4).await;
+                let task = get(&c, "task.demo.12").await;
+                if ask == request {
+                    assert_eq!(task["state"]["name"], "QUEUED");
+                } else {
+                    assert_eq!(task["state"]["for"], "owner");
+                }
             }
         }
     }

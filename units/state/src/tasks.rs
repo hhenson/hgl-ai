@@ -105,8 +105,8 @@ struct Assignment {
 enum NoteState {
     Pending(u64),
     Stale,
-    // Admission retires the turn wait. A headless sendback can still
-    // have its original EVT place confirmed by the later decision.
+    // Admission retires the turn wait. A later decision can still
+    // confirm the work at the note's original EVT place.
     Retired { unconfirmed: Option<u64> },
 }
 
@@ -345,7 +345,7 @@ impl Work {
         self.waiting
             .retain(|key, _| !matches!(key, Wait::Owner { place, .. } if *place < origin));
     }
-    fn answer(&mut self, ask: &str, origin: u64) {
+    fn resolve_ask(&mut self, ask: &str, origin: u64) {
         self.waiting.retain(|key, _| {
             !matches!(key, Wait::Owner { ask: Some(id), place } if id == ask && *place < origin)
         });
@@ -437,7 +437,7 @@ impl Work {
             _ => {}
         }
     }
-    fn turn(&mut self, e: &Event, current: bool) {
+    fn turn(&mut self, e: &Event, current: bool, fleet: &Fleet) {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
@@ -454,12 +454,22 @@ impl Work {
             if starting && let Some(origin) = self.note_origin(note, e.msg.place.seq) {
                 let worker = b["seat"]["kind"] == "worker";
                 match kind {
+                    // A binding's assign note follows its decision. Only a
+                    // separate decision naming this note proves a later assignment.
+                    "assign" if worker => {
+                        let bound = fleet.binding(&b["seat"]).map_or(origin, |v| v.place);
+                        self.unblock(origin.min(bound));
+                        unconfirmed = Some(origin);
+                    }
                     // start_head identifies the checkout. The decision supplies the target.
-                    "sendback" if self.row["pr"]["head"].is_string() && e.head().is_none() => {
+                    "sendback" | "review" | "signoff"
+                        if self.row["pr"]["head"].is_string() && e.head().is_none() =>
+                    {
                         unconfirmed = Some(origin)
                     }
-                    "answer" if worker => self.answer(text(&e.about["ask"]), origin),
-                    "report" | "build" | "test" if worker => self.unblock(origin),
+                    "answer" | "report" | "build" | "test" if worker => {
+                        self.resolve_ask(text(&e.about["ask"]), origin)
+                    }
                     _ if directed(kind) => self.unblock(origin),
                     _ => {}
                 }
@@ -544,8 +554,8 @@ impl Work {
                 _ => {}
             },
             "evt.coordinator.decision" => self.decision(e, current, fleet),
-            "evt.owner.answer" => self.answer(text(&b["id"]), e.msg.place.seq),
-            "evt.bridge.turn" => self.turn(e, current),
+            "evt.owner.answer" => self.resolve_ask(text(&b["id"]), e.msg.place.seq),
+            "evt.bridge.turn" => self.turn(e, current, fleet),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
                 self.holds.remove(&seat);
