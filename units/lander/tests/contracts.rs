@@ -17,7 +17,15 @@ fn queue() -> Queue {
         "../../../contracts/lander/doc.lander.queue.v1.examples/ok/two-asks.json"
     ))
     .unwrap();
-    read_document("hgl-ai", &value).unwrap();
+    let mut queue = Queue::new("hgl-ai").unwrap();
+    for (i, a) in read_document("hgl-ai", &value).unwrap().iter().enumerate() {
+        let mut m = request();
+        m.place.seq = i as u64 + 1;
+        m.env.id = a.request.clone();
+        m.env.about = Some(a.about());
+        queue.apply(&m, a.asked_at).unwrap();
+    }
+    value["accepted"] = json!(queue)["accepted"].take();
     value["through"] = json!(2);
     value["dropping"] = Value::Null;
     Queue::restore("hgl-ai", &value).unwrap()
@@ -47,11 +55,12 @@ fn withdrawal_matches_the_original_request_even_after_a_retry() {
     .unwrap();
     let item = &drop["body"]["item"];
     q.withdraw(item).unwrap();
-    let mut state = json!(q);
-    let mut retried = json!(queue().asks()[1]);
-    retried["request"] = json!("land-2376-7");
-    state["asks"].as_array_mut().unwrap().push(retried);
-    let mut q = Queue::restore("hgl-ai", &state).unwrap();
+    q.settle(&q.asks()[0].clone(), false).unwrap();
+    let mut retry = request();
+    retry.env.about = Some(queue().asks()[1].about());
+    retry.env.id = "land-2376-7".into();
+    q.apply(&retry, intake()).unwrap();
+    let mut q = Queue::restore("hgl-ai", &json!(q)).unwrap();
     assert!(q.withdraw(item).is_err());
     assert_eq!(q.asks().len(), 2);
 }
@@ -537,7 +546,7 @@ async fn retained_request_after_save_before_ack_replays_the_same_decision() -> a
             .document()
             .as_object()
             .unwrap()
-            .contains_key("last_delivery")
+            .contains_key("accepted")
     );
 
     drop(requests);
@@ -553,11 +562,8 @@ async fn retained_request_after_save_before_ack_replays_the_same_decision() -> a
     let replay = again.message.as_ref().unwrap();
     assert_eq!(replay, m);
     assert_eq!(next.queue(), &saved);
-    assert!(
-        next.enqueue(initial.message.as_ref().unwrap(), intake())
-            .await
-            .is_err()
-    );
+    next.enqueue(initial.message.as_ref().unwrap(), intake())
+        .await?;
     let mut conflict = replay.clone();
     conflict.body = json!({"thread":"conflict"});
     assert!(next.enqueue(&conflict, renewed).await.is_err());
@@ -565,6 +571,19 @@ async fn retained_request_after_save_before_ack_replays_the_same_decision() -> a
     next.enqueue(replay, renewed).await?;
     assert_eq!(next.queue(), &saved);
     again.ack().await?;
+    // An acknowledgment releases the retained REQ. A retry now has a new
+    // reply address, sender time, intake and sequence, but the same effect.
+    clock.advance(chrono::Duration::seconds(1));
+    let renewal = tokio::select! {
+        r=sender.request(ask("renew"),until)=>panic!("ended before delivery {r:?}"),
+        d=reopened.next()=>d.unwrap()?,
+    };
+    let retry = renewal.message.as_ref().unwrap();
+    assert!(retry.place.seq > replay.place.seq);
+    assert_ne!(retry.env.reply, replay.env.reply);
+    next.enqueue(retry, clock.now()).await?;
+    assert_eq!(next.queue(), &saved);
+    renewal.ack().await?;
     let later = tokio::select! {
         r=sender.request(ask("fresh"),until)=>panic!("ended before delivery {r:?}"),
         d=reopened.next()=>d.unwrap()?,
@@ -575,5 +594,76 @@ async fn retained_request_after_save_before_ack_replays_the_same_decision() -> a
     next.enqueue(fresh, clock.now()).await?;
     later.ack().await?;
     assert_eq!(next.queue().asks()[0].revision, 3);
+    let item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":3});
+    assert_eq!(next.withdraw(&item).await?, Withdrawal::Removed);
+    assert!(next.release().await?);
+    let mut restarted = Journal::acquire(h, "hgl-ai", "third", ttl).await?;
+    clock.advance(chrono::Duration::seconds(1));
+    for id in ["initial", "renew", "fresh"] {
+        let after_drop = tokio::select! {
+            r=sender.request(ask(id),until)=>panic!("ended before delivery {r:?}"),
+            d=reopened.next()=>d.unwrap()?,
+        };
+        let msg = after_drop.message.as_ref().unwrap();
+        assert!(msg.place.seq > fresh.place.seq);
+        let mut conflict = msg.clone();
+        conflict.body = json!({});
+        assert!(restarted.enqueue(&conflict, clock.now()).await.is_err());
+        conflict = msg.clone();
+        conflict.env.about.as_mut().unwrap().issue = Some(55);
+        assert!(restarted.enqueue(&conflict, clock.now()).await.is_err());
+        restarted.enqueue(msg, clock.now()).await?;
+        after_drop.ack().await?;
+        assert!(restarted.queue().asks().is_empty());
+        assert!(restarted.withdraw(&item).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_reply_after_ack_and_drop_cannot_restore_revision_one() -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use hgl_ai_kit::{Clock, Draft};
+    use std::sync::Arc;
+    let (hub, clock) = MemoryHub::scripted();
+    hub.rights(&toml::from_str(include_str!(
+        "../../../contracts/lander/hub.toml"
+    ))?);
+    let h = Arc::new(hub.connect("lander"));
+    let sender = hub.connect("coordinator");
+    let mut requests = h.requests("lander").await?;
+    let ttl = chrono::Duration::seconds(30);
+    let m = request();
+    let ask = Draft::new(m.env.kind, m.body)
+        .id(m.env.id)
+        .about(m.env.about.unwrap());
+    let receive = async |requests: &mut hgl_ai_kit::Deliveries| {
+        tokio::select! {
+            r=sender.request(ask.clone(),clock.now()+ttl)=>panic!("ended before delivery {r:?}"),
+            d=requests.next()=>d.unwrap().unwrap(),
+        }
+    };
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let a = receive(&mut requests).await;
+    let initial = a.message.as_ref().unwrap();
+    first.enqueue(initial, clock.now()).await?;
+    a.ack().await?;
+    let front = &first.queue().asks()[0];
+    let item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":1});
+    assert_eq!(first.withdraw(&item).await?, Withdrawal::Removed);
+    assert!(first.release().await?);
+    clock.advance(ttl);
+    let mut restarted = Journal::acquire(h, "hgl-ai", "second", ttl).await?;
+    let before = restarted.queue().clone();
+    let retry = receive(&mut requests).await;
+    let second = retry.message.as_ref().unwrap();
+    assert!(second.place.seq > initial.place.seq);
+    assert_ne!(second.env.time, initial.env.time);
+    let writes = hub.writes().len();
+    restarted.enqueue(second, clock.now()).await?;
+    retry.ack().await?;
+    assert_eq!(hub.writes().len(), writes);
+    assert_eq!(restarted.queue(), &before);
+    assert!(restarted.withdraw(&item).await.is_err());
     Ok(())
 }

@@ -7,7 +7,7 @@ use crate::{
     review_policy::{MAX_STAGES, check_id},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, Lease, Message, Time, fenced_write, hub, lock_acquire};
+use hgl_ai_kit::{Hub, Lease, Message, Time, fenced_write, hub, lock_acquire, lock_get};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -176,12 +176,23 @@ impl Journal {
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
-        if self.queue.redelivery(msg, intake) {
-            // Confirm ownership again before returning the previous success.
-            return self.refresh().await;
-        }
         let mut queue = self.queue.clone();
         queue.apply(msg, intake)?;
+        if queue == self.queue {
+            // A replay owes a reply only. Check the lease and saved revision
+            // without writing a new revision or extending the lease.
+            let name = self.lease.name();
+            ensure!(
+                lock_get(self.hub.as_ref(), name).await?.as_ref() == Some(self.lease.record())
+                    && self
+                        .hub
+                        .doc_get(name)
+                        .await?
+                        .is_some_and(|d| d.revision == self.lease.revision()),
+                "lost dispatch lease"
+            );
+            return Ok(());
+        }
         self.save(queue, self.attempt.clone()).await
     }
 

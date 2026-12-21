@@ -88,18 +88,37 @@ pub(crate) fn family(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn label(issue: Option<&Message>, prefix: &str) -> Fact<String> {
-    let mut names = issue
-        .and_then(|m| m.body["names"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|n| n.as_str()?.strip_prefix(prefix));
-    match (names.next(), names.next()) {
-        (Some(v), None) if !v.is_empty() => Fact::Known(v.into()),
-        _ => Fact::Unknown(format!(
-            "missing or conflicting {prefix} label on bound task"
-        )),
+// Match coordinator::class::one. A wildcard, unrecognized value or
+// disagreement is unknown, even when only the label scope changes case.
+fn label(issue: Option<&Message>, scope: &str, allowed: &[&str]) -> Fact<String> {
+    let unknown = || {
+        Fact::Unknown(format!(
+            "missing, invalid or conflicting {scope} label on bound task"
+        ))
+    };
+    let Some(names) = issue.and_then(|m| m.body["names"].as_array()) else {
+        return unknown();
+    };
+    let mut found = None;
+    for name in names {
+        let Some(name) = name.as_str() else {
+            return unknown();
+        };
+        let Some((prefix, value)) = name.split_once(':') else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case(scope) {
+            continue;
+        }
+        let Some(&canonical) = allowed.iter().find(|s| s.eq_ignore_ascii_case(value)) else {
+            return unknown();
+        };
+        if found.is_some_and(|prev| prev != canonical) {
+            return unknown();
+        }
+        found = Some(canonical);
     }
+    found.map_or_else(unknown, |s| Fact::Known(s.into()))
 }
 
 pub struct Checked<'a> {
@@ -269,8 +288,8 @@ impl<'a> Checked<'a> {
             authors: Fact::Known(writers.families.into_iter().collect()),
             contributors: Fact::Known(writers.seats.into_iter().collect()),
             signers: Fact::Known(signers.into_iter().collect()),
-            class: label(issue, "complexity:"),
-            risk: label(issue, "risk:"),
+            class: label(issue, "complexity", &["simple", "standard", "complex"]),
+            risk: label(issue, "risk", &["low", "ordinary", "sensitive"]),
             last_finding: Fact::Known(
                 receipts
                     .iter()

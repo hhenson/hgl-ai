@@ -633,7 +633,26 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
                 position,
             )
             .await;
-        assert!(result.is_err(), "{change}");
+        let refusal = result.unwrap_err().to_string();
+        if change == "rules" {
+            let updated = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+            assert!(
+                refusal.contains(&format!("policy r{updated}"))
+                    && refusal.contains("final missing"),
+                "{refusal}"
+            );
+            let retry = journal
+                .dispatch(
+                    &r.remote,
+                    r.staged.clone(),
+                    r.mark.clone(),
+                    &peers.gate(),
+                    async || Ok(8),
+                )
+                .await
+                .unwrap_err();
+            assert!(retry.to_string().contains("queue front changed"), "{retry}");
+        }
         assert!(journal.record().is_some(), "{change}");
         assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
         assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);

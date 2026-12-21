@@ -9,9 +9,12 @@ use crate::{
     review_policy::PolicyDoc,
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Hub, Message};
+use hgl_ai_kit::{Hub, Message, hub};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 pub struct Work {
     pub build: u64,
@@ -59,20 +62,25 @@ impl Gate<'_> {
             head: &ask.head,
             main: &staged.main,
         };
+        let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
+        let on_main = main_ancestors(remote, target, &originals).await?;
         let facts = Checked::check(
             target,
             self.events,
-            |s| s == staged.main,
+            |s| on_main.contains(s),
             |_| MainFact::NotCarried("requires current main".into()),
             self.revoked,
         )
         .map_err(anyhow::Error::msg)?;
-        let policy = PolicyDoc::read(hub).await;
-        let review = judge(
-            policy.as_ref().map_err(String::as_str),
-            &facts.change,
-            &facts.receipts,
-        );
+        let assess = async || {
+            let policy = PolicyDoc::read(hub).await;
+            judge(
+                policy.as_ref().map_err(String::as_str),
+                &facts.change,
+                &facts.receipts,
+            )
+        };
+        let review = assess().await;
         ensure!(review.holds(), "{review}");
 
         let settings = std::fs::read_to_string(self.settings)?;
@@ -88,7 +96,6 @@ impl Gate<'_> {
                     .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty)),
             "incomplete platform plan"
         );
-        let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
         let at = |seq| {
             originals
                 .iter()
@@ -142,12 +149,9 @@ impl Gate<'_> {
                 );
             }
         }
-        ensure!(
-            hub.doc_get("doc.rules.rules")
-                .await?
-                .is_some_and(|d| Some(d.revision.0) == review.revision),
-            "rules changed during gate"
-        );
+        let current = assess().await;
+        ensure!(current.holds(), "{current}");
+        ensure!(current == review, "rules changed during gate ({current})");
         Ok(Decision {
             review,
             unit: GateUnit {
@@ -158,4 +162,46 @@ impl Gate<'_> {
             settings,
         })
     }
+}
+
+// Prove only the candidate roots and review deltas for this task. The
+// staged main is immutable and its full history was fetched at staging.
+async fn main_ancestors<'a>(
+    remote: &Remotes,
+    t: Target<'a>,
+    events: &[&'a Message],
+) -> Result<BTreeSet<&'a str>> {
+    ensure!(
+        hub::is_head(t.main) && remote.ws.commit_exists(t.main).await?,
+        "missing staged main"
+    );
+    let mut candidates = BTreeSet::new();
+    for m in events {
+        let Some(a) = &m.env.about else { continue };
+        if a.repo.as_deref() != Some(t.repo) || a.issue.unwrap_or(t.pr) != t.issue {
+            continue;
+        }
+        let field = match m.env.kind.as_str() {
+            "evt.bridge.turn" => "start_head",
+            "evt.roles.receipt" | "evt.roles.signoff"
+                if a.pr == Some(t.pr) && a.head.as_deref() == Some(t.head) =>
+            {
+                "review_base"
+            }
+            _ => continue,
+        };
+        if let Some(sha) = m.body[field]
+            .as_str()
+            .filter(|s| hub::is_head(s) && *s != t.main)
+        {
+            candidates.insert(sha);
+        }
+    }
+    let mut proven = BTreeSet::from([t.main]);
+    for sha in candidates {
+        if remote.ws.is_ancestor(sha, t.main).await? {
+            proven.insert(sha);
+        }
+    }
+    Ok(proven)
 }

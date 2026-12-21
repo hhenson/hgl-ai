@@ -414,3 +414,91 @@ fn malformed_turn_evidence_reports_the_head_it_would_have_proved() {
         }
     }
 }
+
+#[tokio::test]
+async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_case_labels() {
+    use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+    let (hub, _) = MemoryHub::scripted();
+    let rev = hub
+        .connect("rules")
+        .doc_create(
+            "doc.rules.rules",
+            serde_json::from_str(include_str!(
+                "../../../../contracts/rules/doc.rules.v2.examples/ok/review-2026-12-14.json"
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let policy = PolicyDoc::read(&hub.connect("lander")).await.unwrap();
+    let mut sol = review(41, false, MAIN);
+    sol.body["family"] = json!("gpt");
+    sol.body["model"] = json!("gpt-5-sol");
+    sol.env.model = Some("gpt-5-sol".into());
+    let mut issue = evt!("forge/evt.forge.issue.v1.examples/ok/labelled", 20);
+    issue.env.about.as_mut().unwrap().repo = Some("demo".into());
+    issue.body["number"] = json!(12);
+    for (labels, class, risk) in [
+        (
+            json!(["complexity:Complex", "risk:ordinary"]),
+            Some("complex"),
+            Some("ordinary"),
+        ),
+        (
+            json!([
+                "COMPLEXITY:complex",
+                "Complexity:COMPLEX",
+                "Risk:OrDiNaRy",
+                "risk:ordinary"
+            ]),
+            Some("complex"),
+            Some("ordinary"),
+        ),
+        (
+            json!([
+                "complexity:simple",
+                "Complexity:complex",
+                "risk:low",
+                "RISK:SENSITIVE"
+            ]),
+            None,
+            None,
+        ),
+        (json!(["Complexity:any", "RISK:any"]), None, None),
+        (json!(["complexity:other", "risk:unknown"]), None, None),
+        (
+            json!(["complexity:simple", "COMPLEXITY:bad", "risk:SENSITIVE"]),
+            None,
+            Some("sensitive"),
+        ),
+        (
+            json!(["COMPLEXITY:Standard", "Risk:LOW"]),
+            Some("standard"),
+            Some("low"),
+        ),
+    ] {
+        issue.body["labels"] = json!((1..=labels.as_array().unwrap().len()).collect::<Vec<_>>());
+        issue.body["names"] = labels.clone();
+        let facts = check(&[writer(), issue.clone(), sol.clone()], false);
+        assert_eq!(
+            facts.change.class.known().ok().map(String::as_str),
+            class,
+            "{labels}"
+        );
+        assert_eq!(
+            facts.change.risk.known().ok().map(String::as_str),
+            risk,
+            "{labels}"
+        );
+        let result = judge(Ok(&policy), &facts.change, &facts.receipts);
+        assert_eq!(result.revision, Some(rev.0));
+        if class == Some("standard") {
+            assert!(result.holds(), "{result}");
+        } else {
+            assert!(
+                matches!(&result.outcome,Outcome::Stage{rule,stage,..} if rule=="gpt-only-complex" && stage=="final"),
+                "{labels} {result}"
+            );
+        }
+    }
+}

@@ -7,8 +7,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const OVERDUE_AFTER: u64 = 30 * 60;
 
@@ -27,6 +26,16 @@ pub struct LandAsk {
     pub under_way: bool,
 }
 
+// The hub may give a retry a new place after acknowledgment. Keep the
+// immutable request even after a renewal, replacement, drop or settlement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Accepted {
+    seq: u64,
+    intake: Time,
+    fixed: Value,
+    body: Value,
+}
+
 /// Private dispatch state. The public queue is a sorted projection and
 /// cannot be used to recover delivery order or an outstanding withdrawal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -34,7 +43,7 @@ pub struct Queue {
     repo: String,
     asks: Vec<LandAsk>,
     through: u64,
-    last_delivery: Option<[u8; 32]>,
+    accepted: BTreeMap<String, Accepted>,
     dropping: Option<LandAsk>,
 }
 
@@ -153,7 +162,7 @@ impl Queue {
             repo: repo.into(),
             asks: vec![],
             through: 0,
-            last_delivery: None,
+            accepted: BTreeMap::new(),
             dropping: None,
         })
     }
@@ -165,7 +174,33 @@ impl Queue {
     pub fn restore(repo: &str, value: &Value) -> Result<Self> {
         let asks = entries(repo, value)?;
         let through = value["through"].as_u64().context("missing REQ position")?;
-        let last_delivery = Option::deserialize(&value["last_delivery"])?;
+        let accepted = BTreeMap::<String, Accepted>::deserialize(&value["accepted"])?;
+        let mut places = BTreeSet::new();
+        for (id, r) in &accepted {
+            ensure!(
+                hub::is_id(id)
+                    && r.fixed["id"] == *id
+                    && r.fixed["kind"] == "req.lander.land"
+                    && r.fixed["about"]["repo"] == repo
+                    && r.seq > 0
+                    && places.insert(r.seq)
+                    && crate::schema::accepts("req.lander.land.v1", &r.body),
+                "invalid accepted Land request"
+            );
+        }
+        ensure!(
+            places.last().copied().unwrap_or(0) == through
+                && asks
+                    .iter()
+                    .all(|a| accepted.get(&a.request).is_some_and(|r| {
+                        let about = &r.fixed["about"];
+                        about["pr"] == a.pr
+                            && about["head"] == a.head
+                            && about["issue"].as_u64().unwrap_or(a.pr) == a.task()
+                            && r.intake.timestamp() == a.asked_at.timestamp()
+                    })),
+            "missing or inconsistent Land history"
+        );
         ensure!(
             through >= asks.len() as u64 && !asks.iter().skip(1).any(|a| a.under_way),
             "invalid dispatch order"
@@ -182,7 +217,7 @@ impl Queue {
             repo: repo.into(),
             asks,
             through,
-            last_delivery,
+            accepted,
             dropping,
         })
     }
@@ -197,27 +232,7 @@ impl Queue {
         json!({"repo":self.repo,"asks":self.display_order()})
     }
 
-    // The serial request handler can stop between its fenced save and ack.
-    // A same-head renewal keeps the first ask's ID and time, so the front
-    // alone cannot identify the delivery that last changed it.
-    fn delivery(m: &Message, intake: Time) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(m.place.seq.to_be_bytes())
-            .chain_update(intake.timestamp().to_be_bytes())
-            .chain_update(intake.timestamp_subsec_nanos().to_be_bytes())
-            .chain_update(m.encode())
-            .finalize()
-            .into()
-    }
-
-    pub(crate) fn redelivery(&self, m: &Message, intake: Time) -> bool {
-        m.place.stream == hub::memory::REQUESTS
-            && self.through > 0
-            && m.place.seq == self.through
-            && self.last_delivery == Some(Self::delivery(m, intake))
-    }
-
-    /// Fold only after request deduplication. While a push is unresolved, settle it
+    /// Fold each accepted ID once. While a push is unresolved, settle it
     /// before accepting a replacement or another dispatch.
     pub fn apply(&mut self, m: &Message, intake: Time) -> Result<()> {
         let env = &m.env;
@@ -226,12 +241,8 @@ impl Queue {
             "invalid Land body"
         );
         ensure!(
-            m.place.stream == hub::memory::REQUESTS && m.place.seq > self.through,
+            m.place.stream == hub::memory::REQUESTS && m.place.seq > 0,
             "invalid REQ position"
-        );
-        ensure!(
-            !self.asks.iter().any(|a| a.request == env.id),
-            "duplicate Land request"
         );
         ensure!(
             env.check().is_ok() && env.kind == "req.lander.land" && env.v == 1,
@@ -250,6 +261,21 @@ impl Queue {
         let head = about.head.as_ref().context("missing head")?;
         let issue = about.issue.filter(|i| *i != pr);
         ensure!(pr > 0 && issue != Some(0), "invalid task binding");
+        let fixed = env.fixed();
+        if let Some(prior) = self.accepted.get(&env.id) {
+            ensure!(
+                prior.fixed == fixed && prior.body == m.body,
+                "Land ID names another request"
+            );
+            ensure!(
+                (m.place.seq == prior.seq && intake == prior.intake)
+                    || (m.place.seq > prior.seq
+                        && !self.accepted.values().any(|other| other.seq == m.place.seq)),
+                "conflicting REQ delivery"
+            );
+            return Ok(());
+        }
+        ensure!(m.place.seq > self.through, "invalid REQ position");
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
             ensure!(current.issue == issue, "task binding changed");
         }
@@ -274,7 +300,15 @@ impl Queue {
             });
         }
         self.through = m.place.seq;
-        self.last_delivery = Some(Self::delivery(m, intake));
+        self.accepted.insert(
+            env.id.clone(),
+            Accepted {
+                seq: m.place.seq,
+                intake,
+                fixed,
+                body: m.body.clone(),
+            },
+        );
         Ok(())
     }
 

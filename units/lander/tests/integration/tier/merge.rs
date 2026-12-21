@@ -202,3 +202,80 @@ async fn an_unproved_mirror_merge_cannot_supply_landing_paths() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() -> Result<()> {
+    for delta in [false, true] {
+        let mut r = Rig::new().await?;
+        let outside = r.staged.head.clone();
+        r.staged = sibling(&r, false).await?;
+        let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+        assert_ne!(base, r.staged.main);
+        assert!(r.remote.ws.commit_exists(&outside).await?);
+        assert!(!r.remote.ws.is_ancestor(&outside, &r.staged.main).await?);
+
+        let (hub, _) = MemoryHub::scripted();
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        let mut policy: Value = serde_json::from_str(DEC14)?;
+        if delta {
+            policy["review"]["rule"][0]["path"][0]["stage"][0]["carry"] = json!(["delta"]);
+        }
+        hub.connect("rules")
+            .doc_create("doc.rules.rules", policy)
+            .await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+        peers.events[2].body["files"] = json!(["units/base.rs"]);
+        let (index, field) = if delta {
+            (5, "review_base")
+        } else {
+            (4, "start_head")
+        };
+        peers.events[index].body[field] = json!(outside);
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        let err = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(8),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(if delta {
+                "review base is not on main"
+            } else {
+                &outside
+            }),
+            "{err}"
+        );
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        peers.events[index].body[field] = json!(base);
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(8),
+            )
+            .await?;
+        let id = journal.record().unwrap().landed_id();
+        journal.finish(&r.remote).await?;
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+        let event = h.fetch(&id).await?.unwrap();
+        assert_eq!(
+            event.body["review"]["stages"][0]["carry"],
+            if delta { "delta" } else { "exact" }
+        );
+    }
+    Ok(())
+}
