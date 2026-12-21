@@ -20,5 +20,5 @@ time = "10m"
 [[step]]
 name = "integration"
 run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration"
-needs = ["step:contracts", "tool:nats-server"]
+needs = ["step:contracts", "tool:nats-server", "tool:sqlite3"]
 time = "20m"
