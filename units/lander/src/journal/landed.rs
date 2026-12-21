@@ -66,80 +66,82 @@ impl Record {
     }
 }
 
-#[test]
-fn original_receipts_match_the_two_stage_contract() -> Result<()> {
-    use super::{GateUnit, LandAsk, Staged, State};
+#[cfg(test)]
+mod tests {
+    use super::*;
     use crate::{
+        journal::{GateUnit, LandAsk, Staged, State},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
     use hgl_ai_kit::{Message, Place, Time};
-    let expected = Message::decode(
-        include_bytes!(
+
+    #[test]
+    fn original_receipts_match_the_two_stage_contract() -> Result<()> {
+        let example = include_bytes!(
             "../../../../contracts/lander/evt.lander.landed.v1.examples/ok/review-two-stages.json"
-        ),
-        Place::new("EVT", 60),
-    )
-    .unwrap();
-    let stage = |stage: &str, seq, role: &str, model: &str| Taken {
-        stage: stage.into(),
-        seq,
-        seat: Seat::Worker {
-            role: role.into(),
-            repo: "demo".into(),
-            issue: 12,
-        }
-        .key()
-        .unwrap(),
-        family: "gemini".into(),
-        model: model.into(),
-        proof: Proof::Bridge,
-        carry: Carry::Exact,
-    };
-    let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
-    let record = Record {
-        ask: LandAsk {
-            repo: "demo".into(),
-            pr: 34,
-            head: head.clone(),
-            issue: Some(12),
-            asked_at: Time::UNIX_EPOCH,
-            request: "land".into(),
-            revision: 2,
-            under_way: true,
-        },
-        staged: Staged {
-            pr: 34,
-            main: expected.body["merge"]["previous_main"]
-                .as_str()
-                .unwrap()
-                .into(),
-            head,
-            tree: "b".repeat(40),
-            merge: "0a".repeat(20),
-        },
-        mark: "c".repeat(40),
-        state: State::Landed,
-        unit: GateUnit {
-            unit: "contracts".into(),
-            platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
-        },
-        review: Judgement {
-            revision: Some(17),
-            outcome: Outcome::Holds {
-                rule: "gpt-only".into(),
-                path: "first-then-carbon".into(),
-                stages: vec![
-                    stage("first", 41, "review", "gemini-4-neon"),
-                    stage("final", 53, "review-final", "gemini-4-carbon"),
-                ],
+        );
+        let expected = Message::decode(example, Place::new("EVT", 60)).unwrap();
+        let stage = |stage: &str, seq, role: &str, model: &str| Taken {
+            stage: stage.into(),
+            seq,
+            seat: Seat::Worker {
+                role: role.into(),
+                repo: "demo".into(),
+                issue: 12,
+            }
+            .key()
+            .unwrap(),
+            family: "gemini".into(),
+            model: model.into(),
+            proof: Proof::Bridge,
+            carry: Carry::Exact,
+        };
+        let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
+        let record = Record {
+            ask: LandAsk {
+                repo: "demo".into(),
+                pr: 34,
+                head: head.clone(),
+                issue: Some(12),
+                asked_at: Time::UNIX_EPOCH,
+                request: "land".into(),
+                revision: 2,
+                under_way: true,
             },
-        },
-    };
-    record.validate("demo")?;
-    let draft = record.landed()?;
-    assert_eq!(draft.id, Some(expected.env.id));
-    assert_eq!(draft.about, expected.env.about);
-    assert_eq!(draft.body, expected.body);
-    Ok(())
+            staged: Staged {
+                pr: 34,
+                main: expected.body["merge"]["previous_main"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                head,
+                tree: "b".repeat(40),
+                merge: "0a".repeat(20),
+            },
+            mark: "c".repeat(40),
+            state: State::Landed,
+            unit: GateUnit {
+                unit: "contracts".into(),
+                platforms: vec!["linux-x86_64".into(), "macos-arm64".into()],
+            },
+            review: Judgement {
+                revision: Some(17),
+                outcome: Outcome::Holds {
+                    rule: "gpt-only".into(),
+                    path: "first-then-carbon".into(),
+                    stages: vec![
+                        stage("first", 41, "review", "gemini-4-neon"),
+                        stage("final", 53, "review-final", "gemini-4-carbon"),
+                    ],
+                },
+            },
+        };
+        record.validate("demo")?;
+        let draft = record.landed()?;
+        assert_eq!(draft.id, Some(expected.env.id));
+        assert_eq!(draft.about, expected.env.about);
+        assert_eq!(draft.body, expected.body);
+        Ok(())
+    }
 }
