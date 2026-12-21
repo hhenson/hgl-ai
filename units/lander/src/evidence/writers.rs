@@ -25,7 +25,10 @@ fn belongs(m: &Message, t: &Target<'_>) -> bool {
 fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
     let b = &m.body;
     let seat: Seat = serde_json::from_value(b["seat"].clone()).ok()?;
-    if !belongs(m, t) || !b["id"].as_str().is_some_and(hub::is_id) || b["binding"].as_u64()? == 0 {
+    if !belongs(m, t)
+        || !crate::schema::accepts("evt.bridge.turn.v2", b)
+        || b["binding"].as_u64()? == 0
+    {
         return None;
     }
     let role = b["role"].as_str()?;
@@ -114,7 +117,8 @@ impl Writers {
                         continue;
                     };
                     let d = &done.body;
-                    if d["forge_has"] != true
+                    if !crate::schema::accepts("evt.bridge.turn.v2", d)
+                        || d["forge_has"] != true
                         || ["id", "seat", "task", "binding", "family"]
                             .iter()
                             .any(|k| b[k] != d[k])
@@ -148,15 +152,17 @@ impl Writers {
                 && m.body["carried"] == at
                 && m.body["start_head"] == at
                 && m.body["binding"] == 1
-                && writer(m, t).is_some()
             {
-                let wrote = m.body["wrote"].as_array().ok_or(at)?;
+                let seat = writer(m, t).ok_or(at)?;
+                let wrote = m.body["wrote"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or(at)?;
                 for f in wrote {
                     writers
                         .families
                         .insert(f.as_str().filter(|s| family(s)).ok_or(at)?.into());
                 }
-                let seat = writer(m, t).ok_or(at)?;
                 writers.seats.insert(seat.key().map_err(|_| at)?);
                 break;
             }

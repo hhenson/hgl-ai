@@ -329,3 +329,88 @@ fn neon_requires_binding_and_checkout() {
         assert!(!judge(Ok(&policy(1, DEC14)), &facts.change, &facts.receipts).holds());
     }
 }
+
+#[test]
+fn carried_head_needs_known_writers_even_after_another_family_writes() {
+    let mut start = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
+    start.body["carried"] = json!(BASE);
+    let end = evt!("bridge/evt.bridge.turn.v2.examples/ok/ended", 2);
+    let facts = |start| {
+        Checked::check(
+            target(),
+            &[start, end.clone(), review(4, false, MAIN)],
+            |_| false,
+            |_| unreachable!(),
+            |_, _| false,
+        )
+    };
+    start.body["wrote"] = json!([]);
+    assert_eq!(facts(start.clone()).err().as_deref(), Some(BASE));
+    start.body["wrote"] = json!(["gemini"]);
+    let c = facts(start).unwrap();
+    assert!(!judge(Ok(&policy(1, DEC19)), &c.change, &c.receipts).holds());
+}
+
+#[test]
+fn only_identical_decided_turns_can_change_publishing_bridge() {
+    let w = writer();
+    let mut other = w.clone();
+    other.place.seq = 9;
+    other.env.sender = "bridge.host-b".into();
+    let events = [other.clone(), w.clone()];
+    assert_eq!(originals(&events).unwrap(), vec![&w]);
+    assert_eq!(
+        check(&events, true).change.authors,
+        Fact::Known(vec!["gpt".into()])
+    );
+    for change in [
+        |m: &mut Message| m.body["family"] = json!("changed"),
+        |m: &mut Message| m.env.about.as_mut().unwrap().issue = Some(42),
+        |m: &mut Message| m.env.sender = "coordinator".into(),
+    ] {
+        let mut bad = other.clone();
+        change(&mut bad);
+        assert!(originals(&[w.clone(), bad]).is_err());
+    }
+    for m in [
+        review(4, false, MAIN),
+        evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1),
+    ] {
+        let mut copy = m.clone();
+        copy.place.seq = 10;
+        copy.env.sender = "bridge.host-b".into();
+        assert!(originals(&[m, copy]).is_err());
+    }
+}
+
+#[test]
+fn malformed_turn_evidence_reports_the_head_it_would_have_proved() {
+    let mut start = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
+    start.body["carried"] = json!(BASE);
+    start.body["wrote"] = json!(["gpt"]);
+    let end = evt!("bridge/evt.bridge.turn.v2.examples/ok/ended", 2);
+    let failed = evt!(
+        "bridge/evt.bridge.turn.v2.examples/ok/failed-round-end-owed",
+        3
+    );
+    let done = evt!("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 4);
+    let tip = done.body["end_head"].as_str().unwrap().to_owned();
+    let t = Target {
+        head: &tip,
+        ..target()
+    };
+    let events = [start, end, failed, done];
+    let chain = |events: &[Message]| Writers::chain(&t, events, |_| false);
+    chain(&events).unwrap();
+    for (i, head) in [BASE, HEAD, &tip, &tip].into_iter().enumerate() {
+        for key in ["host", "id"] {
+            let mut broken = events.clone();
+            if key == "host" {
+                broken[i].body.as_object_mut().unwrap().remove(key);
+            } else {
+                broken[i].body[key] = json!("oops");
+            }
+            assert_eq!(chain(&broken).unwrap_err(), head, "{i} {key}");
+        }
+    }
+}

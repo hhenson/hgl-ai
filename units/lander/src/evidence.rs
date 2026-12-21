@@ -34,7 +34,19 @@ fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
     let mut first = Vec::new();
     for m in places.into_values() {
         if let Some(old) = ids.insert(&m.env.id, m) {
-            if old.env.fixed() != m.env.fixed() || old.body != m.body {
+            let mut fixed = m.env.fixed();
+            // A takeover bridge can publish the previous bridge's decided
+            // end. Only the publisher can change, never a receipt's sender.
+            if bridge(old, "evt.bridge.turn")
+                && bridge(m, "evt.bridge.turn")
+                && matches!(
+                    m.body["phase"].as_str(),
+                    Some("ended" | "failed" | "round-end-done")
+                )
+            {
+                fixed["sender"] = json!(old.env.sender);
+            }
+            if old.env.fixed() != fixed || old.body != m.body {
                 return Err("conflicting EVT identity".into());
             }
         } else {
