@@ -213,15 +213,11 @@ else
   if [ "$all" = 1 ]; then
     contracts=1
     kit=1
-    tree_units >"$scratch/selected" || die "cannot read the units"
   else
     for area in $areas; do
       case $area in
         contracts) contracts=1 ;;
-        kit)
-          kit=1
-          tree_units >"$scratch/selected" || die "cannot read the units"
-          ;;
+        kit) kit=1 ;;
         units/*)
           unit=${area#units/}
           if matches -qxF "$unit" "$scratch/units"; then
@@ -232,6 +228,11 @@ else
           ;;
       esac
     done
+  fi
+  # Unit build scripts and tests read contracts across directories (#2826).
+  # Select every unit before splitting the two steps, even on a deletion.
+  if [ "$contracts" = 1 ] || [ "$kit" = 1 ]; then
+    tree_units >"$scratch/selected" || die "cannot read the units"
   fi
   if [ "$contracts" = 1 ] && [ ! -d contracts ]; then
     say "contracts: none in this tree"

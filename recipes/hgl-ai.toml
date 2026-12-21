@@ -247,7 +247,7 @@ else
 fi
 """
 platforms = ["linux"]
-paths = ["kit/**", "units/**", "ci/v3-*"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
 cargo_group = "v3"
 parallel_safe = true
 memcap_gb = 16
