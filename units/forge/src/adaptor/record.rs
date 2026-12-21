@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod order;
+pub(super) use order::{Observation, begin_claim, observe_cursor, saved_opening};
+
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
@@ -83,6 +86,14 @@ struct Record {
     state: Option<State>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     historical: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_push: Option<u64>,
+    #[serde(default)]
+    observed_updates: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity_first: Option<String>,
     kind: String,
     id: String,
     about: About,
@@ -121,6 +132,21 @@ async fn restore_closed_head(
     } else {
         None
     })
+}
+
+fn mergeable(body: &mut Value, about: &About, pull: &Value) {
+    if pull["mergeable"].is_boolean() && pull["head"]["sha"].as_str() == about.head.as_deref() {
+        body["mergeable"] = pull["mergeable"].clone();
+    }
+}
+
+// At the same head, a push already supplies the open snapshot. Keep the
+// timeline ID out of the snapshot comparison, but in its receipt.
+fn open_value(about: &About, pull: &Value) -> String {
+    let mut open = json!(ForgeFact::PullRequestOpened);
+    mergeable(&mut open, about, pull);
+    let updated = pull["updated_at"].as_str().and_then(timestamp);
+    digest(&(open, about, updated))
 }
 
 async fn draft(
@@ -192,12 +218,7 @@ async fn draft(
             }
         }
         PullRequestOpened | PullRequestSynchronized { .. } => {
-            let mergeable = &payload["pull_request"]["mergeable"];
-            if mergeable.is_boolean()
-                && payload["pull_request"]["head"]["sha"].as_str() == about.head.as_deref()
-            {
-                body["mergeable"] = mergeable.clone();
-            }
+            mergeable(&mut body, &about, pull);
         }
         Push { .. } => return Err(BAD),
         _ => {}
@@ -225,17 +246,21 @@ async fn draft(
         _ => None,
     };
     let updated = match event.forge {
-        IssueOpened { .. } => issue.get("updated_at"),
-        PullRequestOpened | PullRequestSynchronized { .. } => {
-            payload["pull_request"].get("updated_at")
-        }
+        IssueOpened { .. } => issue["updated_at"].as_str().and_then(timestamp),
         _ => None,
-    }
-    .and_then(Value::as_str)
-    .and_then(timestamp);
+    };
     let state = field.map(|field| State {
         key: state_key(&about, &field),
         close_id: event.close_id,
+        open_revision: if matches!(
+            event.forge,
+            PullRequestOpened | PullRequestSynchronized { .. }
+        ) && pull["head"]["sha"].as_str() == about.head.as_deref()
+        {
+            pull["updated_at"].as_str().and_then(timestamp)
+        } else {
+            None
+        },
         value: match event.forge {
             // A review already states the count at its own head.
             Review { blocking, .. } | ReviewThreads { blocking } => digest(&(blocking, &about)),
@@ -245,31 +270,29 @@ async fn draft(
                 digest(&(&body, event.close_id))
             }
             PullRequestClosed { .. } => digest(&body),
-            // At the same head, a push already supplies the open snapshot.
-            // Keep the timeline ID out of this comparison, but in its receipt.
-            PullRequestSynchronized { .. } => {
-                let mut open = json!(PullRequestOpened);
-                if let Some(mergeable) = body.get("mergeable") {
-                    open["mergeable"] = mergeable.clone();
-                }
-                digest(&(open, &about, updated))
-            }
+            PullRequestOpened | PullRequestSynchronized { .. } => open_value(&about, pull),
             _ => digest(&(&body, &about, updated)),
         },
     });
-    // The association supplements a current read. Keep the same PR cursor
-    // and comparison value as an ordinary webhook so its replay is a no-op.
-    if let Some(binding) = event.binding {
+    // A timeline push has one identity across Ready and signed webhooks.
+    // Only a same-head supplement needs a separate snapshot ID per request.
+    let push_id = matches!(event.forge, PullRequestSynchronized { .. })
+        .then(|| digest(&(&event.id, &about, None::<&str>)));
+    if let Some(binding) = &event.binding {
         about.issue = Some(binding.issue);
         bind_files(&mut body, &binding.files);
     }
-    let id = format!("forge-{}", digest(&(event.id, &about, read)));
+    let id = push_id.unwrap_or_else(|| digest(&(event.id, &about, read)));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
         historical: false,
+        observed_push: event.binding.as_ref().and_then(|b| b.position),
+        observed_updates: event.binding.map_or(0, |b| b.updates),
+        activity_length: None,
+        activity_first: None,
         body,
         about,
-        id,
+        id: format!("forge-{id}"),
         state,
     })
 }
@@ -318,6 +341,8 @@ struct State {
     value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     close_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_revision: Option<String>,
 }
 
 pub(super) const PENDING: &str = "doc.forge.pending.";
@@ -355,6 +380,10 @@ pub(super) fn check_binding(
     Record {
         state: None,
         historical: false,
+        observed_push: None,
+        observed_updates: 0,
+        activity_length: None,
+        activity_first: None,
         kind: "evt.forge.pr".into(),
         id: format!("forge-{}", digest(&head)),
         about: About {
@@ -372,7 +401,12 @@ pub(super) fn check_binding(
 impl Record {
     fn cursor(&self, state: &State) -> Value {
         let mut cursor = json!({"value":state.value,"id":self.id});
-        if self.body["kind"] == "pull-request-closed" {
+        if self.body["kind"] == "pull-request-opened" || self.is_push() {
+            cursor["open_head"] = json!(self.about.head);
+            if let Some(revision) = &state.open_revision {
+                cursor["open_revision"] = json!(revision);
+            }
+        } else if self.body["kind"] == "pull-request-closed" {
             cursor["closed_head"] = json!(self.about.head);
             cursor["closed_at"] = self.body["closed_at"].clone();
             cursor["close_id"] = json!(state.close_id);
@@ -455,6 +489,8 @@ impl Record {
     async fn prepare(
         &mut self,
         hub: &dyn Hub,
+        repo: &ForgejoForge,
+        pull: &Value,
         explicit: bool,
         staged: &mut BTreeMap<String, Value>,
     ) -> Outcome<bool> {
@@ -468,20 +504,66 @@ impl Record {
                 .map_err(|_| UNAVAILABLE)?
                 .is_some()
         {
+            // Ready selected a transition because the published head
+            // differs. A spent push cannot prove a return to that SHA.
+            if self.is_push() && self.about.issue.is_some() {
+                return Err(UNAVAILABLE);
+            }
+            return Ok(false);
+        }
+        if self.is_push() && !self.stage_push(hub, repo, pull, staged).await? {
             return Ok(false);
         }
         if let Some(state) = &self.state {
             if !immutable {
                 let last = match staged.get(&state.key) {
-                    Some(value) => Some(value.clone()),
+                    Some(value) => Some((value.clone(), None)),
                     None => hub
                         .doc_get(&state.key)
                         .await
                         .map_err(|_| UNAVAILABLE)?
-                        .map(|d| d.value),
+                        // Claim replay can have saved progress before the
+                        // first publication. Only a prior event affects
+                        // snapshot identity. Finish still reads the progress.
+                        .filter(|d| d.value["unpublished"] != true)
+                        .map(|d| (d.value, Some(d.revision))),
                 };
-                if let Some(last) = last {
+                // Ready already supplied both positions from one checked
+                // observation. A plain live read can see each history at
+                // a different position. Persist both with the batch.
+                if self.body["kind"] == "pull-request-opened"
+                    && self.about.issue.is_none()
+                    && let Some((prior, Some(_))) = &last
+                    && prior.get("progress").is_some()
+                    && prior["open_head"] != pull["head"]["sha"]
+                    && prior["closed_head"] != pull["head"]["sha"]
+                {
+                    let pr = self.about.pr.ok_or(BAD)?;
+                    let progress = order::progress(prior)?;
+                    // Leave the resolving hook eligible for publication.
+                    if !progress.has_gap() && !progress.needs_sync {
+                        self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
+                    }
+                    let (position, length, first) =
+                        sync::activity_position(repo, pr, pull, progress.empty_opening.as_deref())
+                            .await?;
+                    self.observed_updates = position;
+                    self.activity_length = Some(length);
+                    self.activity_first = first;
+                }
+                if let Some((mut last, revision)) = last {
                     if !explicit && last["value"] == state.value {
+                        // An unchanged scan proves the missing legacy head.
+                        // Save it before a metadata edit changes the digest.
+                        if self.body["kind"] == "pull-request-opened"
+                            && last.get("open_head").is_none()
+                            && let Some(revision) = revision
+                        {
+                            last["open_head"] = json!(self.about.head);
+                            hub.doc_update(&state.key, last, revision)
+                                .await
+                                .map_err(|_| UNAVAILABLE)?;
+                        }
                         return Ok(false);
                     }
                     self.id = format!("forge-{}", digest(&(&self.id, &state.value, &last["id"])));
@@ -531,9 +613,19 @@ impl Record {
                 .await
                 .map_err(|_| UNAVAILABLE)?;
         }
+        self.finish_order(hub).await?;
         if let Some(state) = &self.state {
-            let value = self.cursor(state);
-            match hub.doc_get(&state.key).await.map_err(lookup_error)? {
+            let mut value = self.cursor(state);
+            let last = hub.doc_get(&state.key).await.map_err(lookup_error)?;
+            if self.is_push() || self.body["kind"] == "pull-request-opened" {
+                let previous = last.as_ref().map(|d| &d.value).unwrap_or(&Value::Null);
+                self.advance_progress(previous, &mut value)?;
+            } else if value.get("closed_head").is_some()
+                && let Some(doc) = &last
+            {
+                order::close_progress(&doc.value, &mut value)?;
+            }
+            match last {
                 Some(doc) if doc.value == value => return Ok(()),
                 Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
                 None => hub.doc_create(&state.key, value).await,
@@ -727,7 +819,16 @@ pub(super) async fn publish(
         );
         let blocking = event.push_blocking;
         let mut record = draft(hub, repo, event, payload, read).await?;
-        if !record.prepare(hub, read.is_some(), &mut staged).await? {
+        if !record
+            .prepare(
+                hub,
+                repo,
+                &payload["pull_request"],
+                read.is_some(),
+                &mut staged,
+            )
+            .await?
+        {
             if terminal {
                 // Only delayed pushes and their counts precede a closure.
                 // If it was already visible, keep just the push receipts.
@@ -738,14 +839,16 @@ pub(super) async fn publish(
             }
             continue;
         }
-        if record.is_push() {
+        if record.is_push() && !record.historical {
             // Every new timeline push exposes a head, even immediately
             // before a close. Stage its count first, never on replay.
             let fact = ForgeFact::ReviewThreads { blocking }
                 .into_event(&repo.repo, Some(number), record.about.head.as_deref())
                 .map_err(|_| BAD)?;
             let mut threads = draft(hub, repo, fact, payload, read).await?;
-            threads.prepare(hub, true, &mut staged).await?;
+            threads
+                .prepare(hub, repo, &payload["pull_request"], true, &mut staged)
+                .await?;
             batch.push(threads);
         }
         batch.push(record);

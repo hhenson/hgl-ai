@@ -15,6 +15,14 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
     let created = pulls.clone();
     router
         .route("/api/v1/user",get(||async {r#"{"id":7}"#}))
+        .route("/api/v1/repos/owner/demo/issues/41/timeline", get(|| async { "[]" }))
+        .route("/api/v1/repos/owner/demo/activities/feeds", get(|| async {
+            ([("x-total-count","2")],json!([
+                {"id":12,"op_type":"create_pull_request","act_user_id":7,"content":"[\"41\",\"Task #99\"]"},
+                {"id":11,"op_type":"commit_repo","ref_name":"refs/heads/work/99",
+                    "content":json!({"HeadCommit":{"Sha1":HEAD}}).to_string()}
+            ]).to_string())
+        }))
         .route("/api/v1/repos/owner/demo/git/refs/heads/{*branch}", get(|axum::extract::Path(branch): axum::extract::Path<String>|async move{
             let sha=if branch=="main"{MAIN}else{HEAD};
             json!([{"ref":format!("refs/heads/{branch}"),"object":{"type":"commit","sha":sha}}]).to_string()
