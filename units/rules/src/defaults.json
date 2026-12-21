@@ -1,0 +1,60 @@
+{
+  "stall_limits": {
+    "stale_after": "3d",
+    "turn_timeout": "2h",
+    "disk_alert_every": "1h",
+    "controller_inbox_overdue": "20m",
+    "controller_inbox_alert_every": "1h",
+    "operator_silent": "20m",
+    "idle_intake_controller": "30m",
+    "idle_intake_owner": "60m",
+    "table_stale": "15m",
+    "build_request_grace": "5m",
+    "backlog_max_age": "20m",
+    "stale_bridge": "5m",
+    "stuck_bridge": "30m",
+    "queued_build": "15m",
+    "shutdown_requeues": "1h",
+    "ready_stalled": "15m",
+    "nightly": "1d",
+    "min_free_gb": 200,
+    "scheduler_stale": "2m",
+    "target_budget_gb": 50
+  },
+  "urgent": [
+    {
+      "event": "evt.roles.question",
+      "when": {
+        "priority": [
+          "p1"
+        ]
+      }
+    },
+    {
+      "event": "evt.watcher.stall",
+      "when": {
+        "kind": [
+          "disk"
+        ],
+        "level": [
+          "critical"
+        ]
+      }
+    },
+    {
+      "event": "evt.watcher.stall",
+      "when": {
+        "kind": [
+          "ready_stalled"
+        ],
+        "on": [
+          "landing"
+        ]
+      }
+    }
+  ],
+  "fleet": {
+    "idle_intake_minutes": 30,
+    "priority_idle_minutes": 30
+  }
+}

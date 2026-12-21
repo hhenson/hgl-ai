@@ -1,0 +1,128 @@
+//! One writer for doc.rules, shared by the owner channels, controller and deploy.
+pub mod command;
+pub mod dispatch_hold;
+mod edit;
+mod fleet;
+mod hold;
+mod redact;
+pub mod runbook;
+mod schedule;
+pub mod schema;
+pub mod screen;
+mod store;
+pub mod usage_dispatch;
+mod validate;
+
+use hgl_ai_kit::{
+    Ctx, Handled, Hub, Message, Reply, Running, Service, Unit, hub, settings::parse_duration,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub const RULES: &str = "doc.rules.rules";
+const ATTEMPTS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct Seat(String);
+impl Seat {
+    fn new(s: impl Into<String>) -> Result<Self, String> {
+        s.into().try_into()
+    }
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn is_reserved(&self) -> bool {
+        matches!(
+            self.as_str(),
+            "all" | "owner" | "console" | "screen" | "precheck"
+        )
+    }
+}
+impl TryFrom<String> for Seat {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        if hub::is_seat(&s) {
+            Ok(Self(s))
+        } else {
+            Err("invalid seat".into())
+        }
+    }
+}
+impl std::str::FromStr for Seat {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Self::new(s)
+    }
+}
+fn check_repo(s: &str) -> Result<(), &'static str> {
+    hub::is_repo(s).then_some(()).ok_or("invalid repository")
+}
+fn builder_inbox(label: &str) -> Result<Seat, String> {
+    Seat::new(format!("builder-{label}"))
+}
+
+pub struct Rules;
+#[async_trait::async_trait]
+impl Unit for Rules {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        if m.env.kind != "req.rules.set"
+            || m.env.v != 1
+            || !schema::accepts("req.rules.set.v1", &m.body)
+        {
+            return Reply::refused("invalid req.rules.set.v1");
+        }
+        match store::apply(ctx.hub.as_ref(), store::Input::Request(m)).await {
+            Ok(reply) => reply,
+            Err(err) => {
+                if err.downcast_ref::<hub::HubError>().is_some() {
+                    Reply::refused("hub write incomplete, retry with the same request id")
+                } else {
+                    Reply::refused(redact::single_line(&err.to_string(), 256))
+                }
+            }
+        }
+    }
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        let h = ctx.hub.as_ref();
+        if m.env.v != 1 || !schema::accepts(&format!("{}.v1", m.env.kind), &m.body) {
+            return Handled::Refused("invalid event".into());
+        }
+        let result = match m.env.kind.as_str() {
+            "evt.bridge.account" => {
+                let Some(host) = m
+                    .env
+                    .sender
+                    .strip_prefix("bridge.")
+                    .filter(|s| hub::is_host(s))
+                else {
+                    return Handled::Refused("missing bridge host".into());
+                };
+                if m.body.get("host").is_some_and(|s| s != host) {
+                    return Handled::Refused("wrong bridge host".into());
+                }
+                validate::observe(h, host, m).await
+            }
+            "evt.scheduler.tick" if m.env.sender == "scheduler" => {
+                store::expire(h, m.env.time).await
+            }
+            _ => return Handled::Refused("unexpected sender or event".into()),
+        };
+        match result {
+            Ok(()) => Handled::Done,
+            Err(_) => Handled::Stuck("rules change incomplete".into()),
+        }
+    }
+}
+pub async fn start(h: Arc<dyn Hub>) -> hub::Result<Running> {
+    store::apply(h.as_ref(), store::Input::Initialize)
+        .await
+        .map_err(|e| hub::HubError::Invalid(e.to_string()))?;
+    Service::new("rules", env!("CARGO_PKG_VERSION"), h)
+        .consume(&["evt.scheduler.tick", "evt.bridge.account"])
+        .start(Rules)
+        .await
+}
+
+#[cfg(test)]
+mod tests;

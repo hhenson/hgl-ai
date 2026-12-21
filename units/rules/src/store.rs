@@ -1,0 +1,398 @@
+//! The current document is the commit point. A compare-and-set on the
+//! journal reserves the next edit before that write. A second writer (or
+//! a restarted service) finishes the same plan before planning its own.
+//! No host-local lock, clock lease, or assumption of consecutive revisions.
+use crate::{
+    ATTEMPTS, RULES, edit,
+    runbook::{key_revision, revision_key},
+    schema, validate,
+};
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::{
+    Doc, Draft, Hub, HubError, Message, Reply, Revision, Time, clock::utc_stamp, hub,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+const JOURNAL: &str = "doc.rules.journal";
+pub enum Input<'a> {
+    Initialize,
+    Request(&'a Message),
+    Tick(Time),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Plan {
+    base: Revision,
+    document: Value,
+    event: Value,
+    fingerprint: String,
+}
+
+pub async fn cas(
+    h: &dyn Hub,
+    key: &str,
+    value: Value,
+    old: Option<&Doc>,
+) -> hub::Result<Option<Revision>> {
+    let result = match old {
+        None => h.doc_create(key, value).await,
+        Some(d) => h.doc_update(key, value, d.revision).await,
+    };
+    match result {
+        Ok(rev) => Ok(Some(rev)),
+        Err(HubError::Conflict { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// v2 runbook archive: an existing entry is success only for identical content.
+async fn once(h: &dyn Hub, key: &str, value: Value) -> Result<bool> {
+    if cas(h, key, value.clone(), None).await?.is_none() {
+        ensure!(
+            h.doc_get(key).await?.is_some_and(|d| d.value == value),
+            "history disagrees with committed change"
+        );
+        return Ok(false);
+    }
+    Ok(true)
+}
+pub async fn at(h: &dyn Hub, n: u64) -> Result<Value> {
+    let archived = h.doc_get(&revision_key(n)).await?;
+    if let Some(doc) = h.doc_get_at(RULES, Revision(n)).await? {
+        ensure!(
+            archived.is_none_or(|d| d.value["document"] == doc.value),
+            "revision differs from archive"
+        );
+        return Ok(doc.value);
+    }
+    archived
+        .and_then(|d| d.value.get("document").cloned())
+        .context("unknown rules revision")
+}
+pub async fn log(h: &dyn Hub) -> Result<Vec<Value>> {
+    let mut revisions: Vec<_> = h
+        .doc_keys("doc.rules.archive.")
+        .await?
+        .iter()
+        .filter_map(|s| key_revision(s))
+        .collect();
+    revisions.sort_unstable();
+    let mut out = Vec::new();
+    for n in revisions {
+        let mut value = h
+            .doc_get(&revision_key(n))
+            .await?
+            .context("missing archive")?
+            .value;
+        out.push(value["event"].take());
+    }
+    Ok(out)
+}
+pub(crate) fn receipt(id: &str) -> String {
+    format!("doc.rules.request.{:x}", Sha256::digest(id.as_bytes()))
+}
+
+fn changed(rev: Revision) -> Value {
+    json!({"state":"changed","revision":rev})
+}
+
+fn decision_line(event: &Value, verb: &str, revision: Revision) -> String {
+    let stamp = event["stamp"].as_str().unwrap();
+    let reason = event["reason"].as_str().unwrap();
+    let key = event["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{stamp} rules {verb} {key} (revision {revision}): {reason}")
+}
+
+// After any stop the journal still names the same base and complete result.
+// Another helper can have finished the plan and advanced the journal.
+async fn finish(h: &dyn Hub, claim: Revision, plan: Plan) -> Result<Option<Revision>> {
+    let old = h.doc_get(RULES).await?;
+    let current = old.as_ref().map_or(Revision(0), |d| d.revision);
+    let revision = if current == plan.base {
+        let Some(rev) = cas(h, RULES, plan.document.clone(), old.as_ref()).await? else {
+            return Ok(None);
+        };
+        rev
+    } else {
+        if h.doc_get(JOURNAL)
+            .await?
+            .is_none_or(|d| d.revision != claim)
+        {
+            return Ok(None);
+        }
+        ensure!(
+            old.is_some_and(|d| d.value == plan.document),
+            "unexpected change outside the rules writer"
+        );
+        current
+    };
+    let mut event = plan.event;
+    let verb = event.as_object_mut().unwrap().remove("verb").unwrap();
+    event["revision"] = json!(revision);
+    event["line"] = json!(decision_line(&event, verb.as_str().unwrap(), revision));
+    ensure!(
+        schema::accepts("evt.rules.changed.v1", &event),
+        "invalid change event"
+    );
+    let new_archive = once(
+        h,
+        &revision_key(revision.0),
+        json!({"document":plan.document,"event":event}),
+    )
+    .await?;
+    let id = format!("rules-rev-{revision}");
+    // Only recovery after the archive write may need to scan the stream.
+    if new_archive || h.fetch(&id).await?.is_none() {
+        h.publish(Draft::new("evt.rules.changed", event.clone()).id(id))
+            .await?;
+    }
+    if let Some(id) = event["request"].as_str() {
+        once(
+            h,
+            &receipt(id),
+            json!({"fingerprint":plan.fingerprint,"result":changed(revision)}),
+        )
+        .await?;
+    }
+    release(h, claim, revision).await?;
+    Ok(Some(revision))
+}
+
+async fn release(h: &dyn Hub, claim: Revision, revision: Revision) -> Result<()> {
+    match h
+        .doc_update(JOURNAL, json!({"current":revision}), claim)
+        .await
+    {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Even a no-op needs a receipt. Replaying a clear which originally
+// found nothing must not remove a hold added in the meantime.
+async fn settle(h: &dyn Hub, claim: Revision, outcome: &Value) -> Result<()> {
+    let id = outcome["id"].as_str().context("missing request id")?;
+    once(h, &receipt(id), outcome["receipt"].clone()).await?;
+    release(h, claim, serde_json::from_value(outcome["base"].clone())?).await
+}
+async fn remember(
+    h: &dyn Hub,
+    journal: Option<&Doc>,
+    base: Revision,
+    id: &str,
+    fingerprint: &str,
+    result: Value,
+) -> Result<Option<Reply>> {
+    let outcome =
+        json!({"base":base,"id":id,"receipt":{"fingerprint":fingerprint,"result":result}});
+    let Some(claim) = cas(h, JOURNAL, json!({"outcome":outcome}), journal).await? else {
+        return Ok(None);
+    };
+    settle(h, claim, &outcome).await?;
+    Ok(Some(Reply::value(result)))
+}
+
+pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
+    let mut fingerprint = String::new();
+    if let Input::Request(m) = input {
+        edit::authorize(m)?;
+        // Preserve existing receipt fingerprints for senders using a plain seat.
+        let seat = match &m.env.seat_parts {
+            Some(parts) => json!(parts),
+            None => json!(m.env.seat),
+        };
+        let identity = json!([m.env.sender, seat, m.env.role, m.body]);
+        fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
+    }
+    for _ in 0..ATTEMPTS {
+        let journal = h.doc_get(JOURNAL).await?;
+        if let Some(j) = &journal
+            && j.value.get("plan").is_some()
+        {
+            finish(
+                h,
+                j.revision,
+                serde_json::from_value(j.value["plan"].clone())?,
+            )
+            .await?;
+            continue;
+        }
+        if let Some(j) = &journal
+            && let Some(outcome) = j.value.get("outcome")
+        {
+            settle(h, j.revision, outcome).await?;
+            continue;
+        }
+        let current = h.doc_get(RULES).await?;
+        let base = current.as_ref().map_or(Revision(0), |d| d.revision);
+        let old = current.map_or_else(|| json!({}), |d| d.value);
+        if let Some(j) = &journal
+            && j.value["current"] != base.0
+            && !(matches!(input, Input::Initialize) && base.0 == 0)
+        {
+            if h.doc_get(JOURNAL)
+                .await?
+                .is_some_and(|d| d.revision != j.revision)
+            {
+                continue;
+            }
+            bail!("rules changed outside the journal")
+        }
+        if base.0 != 0
+            && journal.is_some()
+            && let Some(archive) = h.doc_get(&revision_key(base.0)).await?
+        {
+            ensure!(
+                archive.value["document"] == old,
+                "current rules differ from archive"
+            );
+        }
+        let mut stamp = utc_stamp(h.clock().now());
+        let (document, mut event) = match input {
+            Input::Initialize => {
+                if base.0 != 0 {
+                    return Ok(Reply::done());
+                }
+                // As in runbook repair, never restart the id sequence when
+                // the current key is missing but its history survived.
+                let latest = h
+                    .doc_keys("doc.rules.archive.")
+                    .await?
+                    .iter()
+                    .filter_map(|k| key_revision(k))
+                    .max();
+                if let Some(j) = &journal {
+                    ensure!(
+                        j.value["current"].as_u64() == Some(latest.unwrap_or(0)),
+                        "incomplete rules archive"
+                    );
+                }
+                if let Some(n) = latest {
+                    let restored = at(h, n).await?;
+                    let keys = restored
+                        .as_object()
+                        .context("invalid archive")?
+                        .keys()
+                        .collect::<Vec<_>>();
+                    let event = json!({"verb":"revert","keys":keys,"by":"rules","reason":"recover missing rules","reverted_to":n});
+                    (restored, event)
+                } else {
+                    let initial: Value = serde_json::from_str(include_str!("defaults.json"))?;
+                    (
+                        initial,
+                        json!({"verb":"set","keys":["fleet","stall_limits","urgent"],"by":"rules","reason":"initial v2 limits and urgent events"}),
+                    )
+                }
+            }
+            Input::Tick(time) => {
+                let mut holds = edit::holds(&old)?;
+                stamp = utc_stamp(time);
+                let Some(ended) = holds
+                    .holds
+                    .iter()
+                    .find(|h| h.until.as_ref().is_some_and(|s| s <= &stamp))
+                else {
+                    return Ok(Reply::done());
+                };
+                let id = ended.id;
+                let reason = format!("until {}", ended.until.as_ref().unwrap());
+                holds.remove(|h| h.id == id);
+                let mut next = old.clone();
+                next["dispatch_hold"] = json!(holds);
+                (
+                    next,
+                    json!({"verb":"ended","keys":[format!("dispatch_hold.{id}")],"by":"rules","reason":reason}),
+                )
+            }
+            Input::Request(m) => {
+                if let Some(saved) = h.doc_get(&receipt(&m.env.id)).await? {
+                    ensure!(
+                        saved.value["fingerprint"] == fingerprint,
+                        "request id already used"
+                    );
+                    return Ok(Reply::value(saved.value["result"].clone()).repeated());
+                }
+                let plan = match m.body["revert"].as_u64() {
+                    Some(n) => at(h, n)
+                        .await
+                        .and_then(|doc| edit::plan(&old, m, Some(doc))),
+                    None => edit::plan(&old, m, None),
+                };
+                // Check owner fields before recording even a stale result.
+                if let Ok((next, _)) = &plan {
+                    edit::authorize_change(m, &old, next)?;
+                }
+                // v2 CapsWrite: a retry which has already converged is
+                // unchanged even when the caller's snapshot is stale.
+                if let Some(expected) = m.body["if_revision"].as_u64()
+                    && base.0 != expected
+                    && !(m.body.get("key").is_some()
+                        && plan.as_ref().is_ok_and(|(next, _)| next == &old))
+                {
+                    let result =
+                        json!({"state":"stale","stale":{"expected":expected,"current":base}});
+                    if let Some(reply) =
+                        remember(h, journal.as_ref(), base, &m.env.id, &fingerprint, result).await?
+                    {
+                        return Ok(reply);
+                    }
+                    continue;
+                }
+                plan?
+            }
+        };
+        if matches!(input, Input::Initialize) && event.get("reverted_to").is_some() {
+            // Restoring committed state neither enrolls accounts nor activates rules.
+            validate::typed(&document)?;
+        } else {
+            validate::document(h, &document, &old, &event).await?;
+        }
+        if document == old && event.get("reverted_to").is_none() {
+            let result = json!({"state":"unchanged","revision":base});
+            let id = event["request"].as_str().context("missing request id")?;
+            if let Some(reply) =
+                remember(h, journal.as_ref(), base, id, &fingerprint, result).await?
+            {
+                return Ok(reply);
+            }
+            continue;
+        }
+        event["stamp"] = json!(stamp);
+        let plan = Plan {
+            base,
+            document,
+            event,
+            fingerprint: fingerprint.clone(),
+        };
+        let entry = json!({"plan":plan});
+        ensure!(
+            serde_json::to_vec(&entry)?.len() <= hub::nats::MAX_MESSAGE_BYTES,
+            "rules document too large"
+        );
+        let Some(claim) = cas(h, JOURNAL, entry, journal.as_ref()).await? else {
+            continue;
+        };
+        if let Some(rev) = finish(h, claim, plan).await? {
+            return Ok(Reply::value(changed(rev)));
+        }
+    }
+    bail!("rules kept changing, retry")
+}
+
+pub async fn expire(h: &dyn Hub, time: Time) -> Result<()> {
+    // Each removal is a revision and an event with that hold's end.
+    for _ in 0..=crate::dispatch_hold::MAX_HOLDS {
+        if apply(h, Input::Tick(time)).await?.value.is_none() {
+            return Ok(());
+        }
+    }
+    bail!("more holds to expire")
+}

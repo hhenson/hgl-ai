@@ -1,0 +1,15 @@
+{
+  "repo": "demo",
+  "issue": 7,
+  "trees": [
+    {
+      "host": "host-a",
+      "review": false,
+      "created_at": "20261218T163400Z"
+    }
+  ],
+  "folded": {
+    "place": 88410,
+    "id": "evt-0040-7c1e"
+  }
+}

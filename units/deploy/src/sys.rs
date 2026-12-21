@@ -157,6 +157,9 @@ fn exec(cmd: &Cmd, input: Option<Stdio>) -> io::Result<Output> {
         return Ok(Output::expired());
     }
     let mut child = c.spawn()?;
+    // Command retains stdin for reuse. Don't keep a second copy of the
+    // install reservation while draining pipes or reaping the launcher.
+    drop(c);
     let output_limit = cmd.output_limit;
     let reader = |r: Option<Box<dyn io::Read + Send>>| {
         let (tx, rx) = mpsc::channel();
