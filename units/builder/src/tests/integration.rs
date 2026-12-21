@@ -647,6 +647,10 @@ struct LinkedFixture {
 
 impl LinkedFixture {
     async fn new() -> Self {
+        Self::with_recipe("repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n").await
+    }
+
+    async fn with_recipe(recipe: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let origin = root.join("origin");
@@ -655,11 +659,7 @@ impl LinkedFixture {
         fs::create_dir_all(origin.join("units/demo")).unwrap();
         fs::write(origin.join("units/demo/unit.toml"), "name='demo'\n").unwrap();
         fs::write(origin.join("units/demo/tests.toml"), "").unwrap();
-        fs::write(
-            origin.join("units/demo/recipe.toml"),
-            "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n",
-        )
-        .unwrap();
+        fs::write(origin.join("units/demo/recipe.toml"), recipe).unwrap();
         git(&origin, &["init", "-b", "main"]);
         git(&origin, &["commit", "--allow-empty", "-m", "empty"]);
         let empty = git(&origin, &["rev-parse", "HEAD"]);
@@ -888,4 +888,40 @@ async fn linked_empty_commit_without_index_uses_private_objects() {
     .unwrap();
     assert!(!index.try_exists().unwrap());
     assert_proofs(&src, &["write-tree"]);
+}
+
+/// hgl-ai#2913: an unbased fallback reads the shared `origin/main` while
+/// it runs, and the ref can move after preparation. Two jobs prepared at
+/// one head, tree and main must not share an admission, so a follower
+/// never receives a comparison made against a later main.
+#[tokio::test]
+async fn an_unbased_fallback_shares_no_admission_across_a_moving_main() {
+    let fixture = LinkedFixture::with_recipe(
+        "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='compare'\nrun='true'\nenv={HGL_AI_REQUIRES_BASE='fallback'}\n",
+    )
+    .await;
+    let head = fixture.head.clone();
+    let src = fixture.linked("task", ".tasks/hgl-ai#12", &head);
+    fixture.play("make", "host-a=hgl-ai=12", &src);
+    let record = |id: &str| {
+        json!({"id":id,"repo":"hgl-ai","issue":12,"head":head,"unit":"demo","purpose":"iterate",
+            "asked":{"request":{"body":{"issue":12,"repo":"hgl-ai","head":head,"unit":"demo",
+            "purpose":"iterate"}}}})
+    };
+    let (one, two) = ("20261218-163500-4c2a30", "20261218-163500-4c2a31");
+    let first = fixture.lane.prepare(&record(one), Value::Null).unwrap();
+    let second = fixture.lane.prepare(&record(two), Value::Null).unwrap();
+    assert!(first.ws.base_sha.is_none());
+    assert_eq!(
+        (&first.tree, &first.checked_base),
+        (&second.tree, &second.checked_base)
+    );
+    assert_ne!(first.identity.key(), second.identity.key());
+    assert_ne!(first.work_key, second.work_key);
+    // The ref moves before either runs; nothing pinned it for them.
+    let origin = fixture.root.join("origin");
+    git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
+    git(&fixture.common, &["fetch", "origin"]);
+    let moved = git(&fixture.common, &["rev-parse", "refs/remotes/origin/main"]);
+    assert_ne!(moved, first.checked_base);
 }

@@ -30,20 +30,20 @@ fn marked(recipe: &Recipe) -> bool {
 
 /// What a marked recipe's result depends on besides its tree: the exact
 /// prepared base and whether an unbased iteration skipped its strict steps.
-/// Without a base, a fallback compares the head with the fetched main, so
-/// both join the identity. `None` for an unmarked recipe keeps its earlier identity.
+/// Without a base, a fallback reads a shared ref such as `origin/main`
+/// while it runs, which another task can move after preparation. Nothing
+/// pins that input, so the job's own `id` keeps it from sharing or replay.
+/// `None` for an unmarked recipe keeps its earlier identity.
 pub(crate) fn comparison(
     recipe: &Recipe,
     ws: &Workspace,
     opts: &Options,
-    head: &str,
-    main: &str,
+    id: &str,
 ) -> Option<Value> {
     marked(recipe).then(|| {
         let mut c = json!({"base":ws.base_sha,"unbased":opts.unbased_iteration(ws)});
         if ws.base_sha.is_none() {
-            c["head"] = head.into();
-            c["main"] = main.into();
+            c["unshared"] = id.into();
         }
         c
     })
@@ -61,8 +61,7 @@ mod tests {
     use crate::admit::{Identity, LaneFacts};
     use crate::build::Trigger;
 
-    const HEAD: &str = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
-    const MAIN: &str = "1111111111111111111111111111111111111111";
+    const ID: &str = "20261218-163500-4c2a19";
 
     fn ws(base: Option<&str>) -> Workspace {
         Workspace {
@@ -94,9 +93,9 @@ mod tests {
     }
 
     /// The work and admission identity of one tree, as `Lane::prepare` forms it.
-    fn key_at(recipe: &Recipe, ws: &Workspace, opts: &Options, head: &str, main: &str) -> String {
+    fn key_at(recipe: &Recipe, ws: &Workspace, opts: &Options, id: &str) -> String {
         let mut inputs = json!({"tree":"t".repeat(40),"recipe":7});
-        if let Some(c) = comparison(recipe, ws, opts, head, main) {
+        if let Some(c) = comparison(recipe, ws, opts, id) {
             inputs["compare"] = c;
         }
         let body = json!({"repo":"fixture","unit":"demo","purpose":"gate"});
@@ -112,7 +111,7 @@ mod tests {
     }
 
     fn key(recipe: &Recipe, ws: &Workspace, opts: &Options) -> String {
-        key_at(recipe, ws, opts, HEAD, MAIN)
+        key_at(recipe, ws, opts, ID)
     }
 
     fn marked_recipe() -> Recipe {
@@ -161,20 +160,28 @@ mod tests {
         );
     }
 
+    /// Two jobs at the same head, tree and fetched main: the shared ref can
+    /// move after the first is prepared, while the second is attached or
+    /// replays it. Neither may answer the other without a prepared base.
     #[test]
-    fn an_unbased_fallback_binds_the_head_and_fetched_main_it_compares() {
+    fn an_unbased_fallback_shares_with_no_other_job() {
         let mut recipe = marked_recipe();
         recipe.steps.retain(|s| s.name != "compare");
-        let other = "2".repeat(40);
-        let at = |head, main| key_at(&recipe, &ws(None), &iterate(), head, main);
-        assert_eq!(at(HEAD, MAIN), at(HEAD, MAIN));
-        // Identical trees of two heads can have different merge bases.
-        assert_ne!(at(HEAD, MAIN), at(&other, MAIN));
-        assert_ne!(at(HEAD, MAIN), at(HEAD, &other));
-        // With a prepared base the base alone decides the comparison.
+        const LATER: &str = "20261218-163500-4c2a20";
+        let ready = Options {
+            ready: true,
+            ..iterate()
+        };
+        for opts in [iterate(), gate(), ready] {
+            let at = |id| key_at(&recipe, &ws(None), &opts, id);
+            // A retaken checkout of the same job keeps its admission name.
+            assert_eq!(at(ID), at(ID));
+            assert_ne!(at(ID), at(LATER));
+        }
+        // A prepared base pins the comparison, so such jobs still share.
         let a = "a".repeat(40);
-        let based = |head, main| key_at(&recipe, &ws(Some(&a)), &gate(), head, main);
-        assert_eq!(based(HEAD, MAIN), based(HEAD, &other));
+        let based = |id| key_at(&recipe, &ws(Some(&a)), &gate(), id);
+        assert_eq!(based(ID), based(LATER));
     }
 
     #[test]
@@ -195,11 +202,8 @@ mod tests {
         let mut recipe = marked_recipe();
         recipe.steps.retain(|s| s.name == "ordinary");
         let (a, b) = ("a".repeat(40), "b".repeat(40));
-        assert_eq!(
-            comparison(&recipe, &ws(Some(&a)), &gate(), HEAD, MAIN),
-            None
-        );
-        assert_eq!(comparison(&recipe, &ws(None), &iterate(), HEAD, MAIN), None);
+        assert_eq!(comparison(&recipe, &ws(Some(&a)), &gate(), ID), None);
+        assert_eq!(comparison(&recipe, &ws(None), &iterate(), ID), None);
         assert_eq!(
             key(&recipe, &ws(Some(&a)), &gate()),
             key(&recipe, &ws(Some(&b)), &gate())

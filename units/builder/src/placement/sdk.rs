@@ -25,6 +25,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The lane skips this step for want of a base (hgl-ai#2913): neither
+    /// its SDKs nor its tools decide placement, and it runs nothing.
+    pub(crate) fn skips(&self, step: &Step) -> bool {
+        self.unbased && step.skip_without_base()
+    }
+
     pub(crate) fn declared_steps<'a>(
         &self,
         recipe: &'a Recipe,
@@ -96,7 +102,7 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
                 .into_iter()
                 .filter(|(s, plan)| {
                     !plan.is_skipped()
-                        && !(job.unbased && s.skip_without_base())
+                        && !job.skips(s)
                         && job.without.as_ref() != Some(&s.name)
                         && (include_pending
                             || !crate::lane::omitted(
@@ -165,7 +171,7 @@ pub(crate) fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
         .collect();
     let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
     for (step, selected) in plan {
-        if selected.is_skipped() {
+        if selected.is_skipped() || job.skips(step) {
             continue;
         }
         any = true;

@@ -736,7 +736,7 @@ impl Lane {
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
-        if let Some(c) = compare::comparison(&recipe, &ws, &planning, head, &fetched_main) {
+        if let Some(c) = compare::comparison(&recipe, &ws, &planning, id) {
             inputs["compare"] = c;
         }
         let lane = LaneFacts {

@@ -552,3 +552,55 @@ fn an_unbased_iteration_needs_no_sdk_of_a_strict_comparison() {
         needs(&["loose", "strict"], &[])
     );
 }
+
+/// hgl-ai#2913: placement skips a strict comparison like the lane. A host
+/// where only that step applies runs nothing, and its missing tool does
+/// not reject a host that runs the rest.
+#[test]
+fn an_unbased_iteration_places_by_the_steps_that_run() {
+    let r = Recipe::parse(
+        "repo='demo'\n\
+         [[step]]\nname='compare'\nrun='true'\nneeds=['sdk:strict','tool:cmake']\nplatforms=['linux']\nenv={HGL_AI_REQUIRES_BASE='1'}\n\
+         [[step]]\nname='fallback'\nrun='true'\nplatforms=['macos']\nenv={HGL_AI_REQUIRES_BASE='fallback'}\n",
+    )
+    .unwrap();
+    let mut j = Plan {
+        trigger: Trigger::PullRequest {
+            base: None,
+            full: false,
+        },
+        unbased: true,
+        ..Default::default()
+    };
+    let mut linux = builder("a", 0, Some(&[]));
+    linux.platform = Platform::Linux;
+    let mac = builder("b", 1, Some(&[]));
+    assert_eq!(mac.platform, Platform::Macos);
+    let lanes = [linux.clone(), mac];
+    // Linux would skip its only step and pass with nothing run.
+    assert!(!runnable(&r, &j, &linux));
+    assert_eq!(
+        least_loaded(&lanes, &r, &j, None).map(|b| b.platform),
+        Some(Platform::Macos)
+    );
+    // With the guard running, Linux runs it (its SDK decides coverage).
+    j.unbased = false;
+    assert!(runnable(&r, &j, &linux));
+
+    // A mixed plan: the host lacks only the strict step's tool.
+    let mixed = Recipe::parse(
+        "repo='demo'\n\
+         [[step]]\nname='compare'\nrun='true'\nneeds=['tool:cmake']\nenv={HGL_AI_REQUIRES_BASE='1'}\n\
+         [[step]]\nname='ordinary'\nrun='true'\n",
+    )
+    .unwrap();
+    let mut lacking = builder("c", 0, Some(&[]));
+    lacking.missing_toolchains.insert("cmake".into());
+    assert!(!can_serve(&mixed, &j, &lacking));
+    j.unbased = true;
+    assert!(can_serve(&mixed, &j, &lacking));
+    assert_eq!(
+        least_loaded(std::slice::from_ref(&lacking), &mixed, &j, None).map(|b| b.label.clone()),
+        Some("c".into())
+    );
+}
