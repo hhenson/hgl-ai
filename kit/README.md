@@ -11,6 +11,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
+| `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
 | `service` | `up`, `health`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
@@ -65,6 +66,28 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
+
+## Leases
+
+`lock_acquire(hub, name, holder, ttl)` takes one document. It starts as an
+empty object if missing. For a contract with required fields, seed the object
+with `doc_create` first. Reserve `_lease` for the kit. Use `lock_get` for the
+live holder and `lock_take_over` with the observed record for a known dead one.
+
+Read `lease.value()` and keep `lease.revision()` with it. Call
+`fenced_write(&mut lease, revision, object)` to replace those fields. Every
+acquisition, refresh, write and release compares and moves the same revision.
+A successor fences even a delayed write. Keep all fields that must change
+together in that document. Separate keys and external actions have no such
+guarantee. All writers must follow the protocol.
+
+Refresh well within the TTL. Expiry uses `Hub::clock` and assumes synchronized
+clocks. At expiry another holder can take over. An update already in flight
+can still win before that takeover. A data write never extends the lease.
+After an unanswered write, reconcile the document before proceeding.
+`release` clears the lease and keeps the data.
+
+## Kit documents
 
 The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
@@ -151,6 +174,11 @@ contents of a named file or carrying other fields such as `control`.
   and actual input. Use synthetic input in these tests.
 
 ## Sources
+
+The lease helpers (#2480) adapt `crates/bus/src/{leases,fence}.rs` and
+`crates/bus/tests/live/lease.rs` at `96f595fd`. The kit uses a document
+revision for v2's subject-filter sequence and a stored deadline for bucket
+MaxAge. The host sleep reservation belongs to v2 power management.
 
 The note inbox (#2683) adapts v2 at `bbd69a26a`, `crates/bus/src/notes.rs`
 (opening snapshot and single pull), `configure_inbox` in
