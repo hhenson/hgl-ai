@@ -41,7 +41,8 @@ and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
 both attempts and a fresh pass for each failed XML case. Matching uses
 suite, class and case names with XML attribute whitespace normalized
-before character references are decoded. Each failed case needs a
+before character references are decoded. Anonymous `<testsuites>`
+wrappers leave the suite identity unchanged. Each failed case needs a
 nonblank name and must occur exactly once per attempt across inline
 and saved XML. A report can be copied into the failed report's
 path, so a matching path cannot resolve duplicate identities. An otherwise

@@ -150,6 +150,9 @@ fn read_in(
             && match &s.first_attempt {
                 Some(first) => {
                     named(&format!("{}@first", s.name), &first.artifacts)
+                        // A failed directory rename leaves the first
+                        // inventory under its original step prefix.
+                        || named(&s.name, &first.artifacts)
                         || named(&s.name, &s.artifacts)
                         || named(&format!("{}@retry", s.name), &s.artifacts)
                 }

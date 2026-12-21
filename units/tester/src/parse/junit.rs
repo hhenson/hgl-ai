@@ -63,7 +63,8 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     }
     let mut elements = Vec::new();
     let mut suite = false;
-    let mut suites = Vec::new();
+    let mut suite_id = None;
+    let mut parents = Vec::new();
     let mut case: Option<Case> = None;
     // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
     // far, apart from the case's message (a second failure must not touch the first's).
@@ -90,12 +91,18 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             } => match name.as_str() {
                 "testsuite" | "testsuites" if !empty => {
                     let suite_name = attr(&attrs, "name").unwrap_or_default();
-                    suites.push(identity(suites.last(), &[&name, &suite_name]));
+                    // An anonymous aggregate changes the XML nesting but
+                    // provides no evidence of a different test identity.
+                    parents.push(suite_id);
+                    if name != "testsuites" || !suite_name.trim().is_empty() {
+                        suite_id = Some(identity(suite_id.as_ref(), &[&name, &suite_name]));
+                    }
                 }
                 "testcase" => {
                     let n = attr(&attrs, "name").unwrap_or_default();
                     let class = attr(&attrs, "classname").unwrap_or_default();
-                    let id = (!n.trim().is_empty()).then(|| identity(suites.last(), &[&class, &n]));
+                    let id =
+                        (!n.trim().is_empty()).then(|| identity(suite_id.as_ref(), &[&class, &n]));
                     let n = if id.is_none() {
                         "(unnamed)".to_string()
                     } else {
@@ -151,7 +158,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             }
             Tok::Close { name, end } => match name.as_str() {
                 "testsuite" | "testsuites" => {
-                    suites.pop();
+                    suite_id = parents.pop().flatten();
                 }
                 "failure" | "error" | "skipped" => {
                     if let Some((outcome, msg, kind, text)) = in_result.take() {
@@ -168,14 +175,6 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             },
         }
         if source.is_none() && suite && elements.is_empty() {
-            // Preserve byte offsets in the joined stream. After the root and
-            // any attached XML comments, ordinary log text is outside XML.
-            while r.b[r.pos..].starts_with(b"<!--") {
-                if r.skip_past(b"-->").is_none() {
-                    p.incomplete_xml = true;
-                    return p;
-                }
-            }
             if !r.seek_report() {
                 break;
             }
@@ -279,16 +278,19 @@ impl Reader<'_> {
     /// Find the next declaration or suite root without tokenizing log noise.
     fn seek_report(&mut self) -> bool {
         static START: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
-            regex::bytes::Regex::new(r"(?-u:<\?xml(?:\s|\?|$)|<testsuites?(?:[\s/>]|$))")
+            regex::bytes::Regex::new(r"(?-u:<!--|<\?xml(?:\s|\?|$)|<testsuites?(?:[\s/>]|$))")
                 .expect("JUnit report start")
         });
-        if let Some(m) = START.find_at(self.b, self.pos) {
+        while let Some(m) = START.find_at(self.b, self.pos) {
             self.pos = m.start();
-            true
-        } else {
-            self.pos = self.b.len();
-            false
+            // Skip examples in comments before or between reports. Leave
+            // a truncated comment at its opener for the completeness check.
+            if m.as_bytes() != b"<!--" || self.skip_past(b"-->").is_none() {
+                return true;
+            }
         }
+        self.pos = self.b.len();
+        false
     }
 
     fn next(&mut self) -> Option<Tok> {

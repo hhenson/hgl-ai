@@ -611,6 +611,50 @@ fn xml_identity_normalizes_literal_whitespace_before_references() {
 }
 
 #[test]
+fn anonymous_xml_wrappers_leave_the_named_hierarchy_intact() {
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let suite = "<testsuite name='s'><testcase classname='c' name='x'/></testsuite>";
+        let key = |xml: &str| {
+            let p = parse(kind, xml.as_bytes(), None, &Reports { files: vec![] });
+            assert!(!p.incomplete_xml);
+            p.tests[0].xml_id.unwrap()
+        };
+        let plain = key(suite);
+        for attr in ["", " name=''", " name=' \t'", " tests='1'"] {
+            let wrapped = format!("<testsuites{attr}>{suite}</testsuites>");
+            assert_eq!(key(&wrapped), plain);
+            let named = |inner: &str| format!("<testsuites name='g'>{inner}</testsuites>");
+            assert_eq!(key(&named(&wrapped)), key(&named(suite)));
+            assert_ne!(key(&named(&wrapped)), plain);
+        }
+    }
+}
+
+#[test]
+fn comments_before_and_between_inline_reports_cannot_add_cases() {
+    let comment = "<!-- Example: <testsuite> -->";
+    let fake = "<!-- <?xml version='1.0'?><testsuite><testcase name='fake'><failure/></testcase></testsuite> -->";
+    let case = "<testcase name='real'/>";
+    let report = format!("<testsuite>{case}</testsuite>");
+    let log = format!("{comment}\n{report} noise {fake}\n{comment}{report}");
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let saved = Reports {
+            files: vec![("saved.xml".into(), report.as_bytes())],
+        };
+        let p = parse(kind, log.as_bytes(), None, &saved);
+        assert!(!p.incomplete_xml);
+        assert_eq!(p.tests.len(), 3);
+        assert!(p.tests.iter().all(|t| t.outcome == Outcome::Pass));
+        for test in &p.tests[..2] {
+            assert_eq!(at(log.as_bytes(), test.start, test.end), case);
+        }
+        assert_eq!(p.tests[2].source.as_deref(), Some("saved.xml"));
+        let cut = format!("<!-- {report}");
+        assert!(parse(kind, cut.as_bytes(), None, &saved).incomplete_xml);
+    }
+}
+
+#[test]
 fn inline_xml_skips_noise_between_reports_and_checks_each_root() {
     let prefix = "hello < 2\n<testsuites><testsuite><testcase name='one'/></testsuite></testsuites>\nelapsed < 1s\n";
     for kind in [ParserKind::Junit, ParserKind::Catch2] {

@@ -28,6 +28,53 @@ pub(super) struct Completion {
 }
 
 impl Completion {
+    fn take_first_attempt(&mut self) -> Box<FailedAttempt> {
+        Box::new(FailedAttempt {
+            exit: self.summary.exit,
+            reason: self.summary.reason.take(),
+            wall_ms: self.summary.wall_ms,
+            log_bytes: self.summary.log_bytes,
+            errors: self.parsed.errors.len() as u64,
+            warnings: self.parsed.warnings.len() as u64,
+            artifacts: std::mem::take(&mut self.summary.artifacts),
+        })
+    }
+
+    // The log moved but the artifacts did not. Keep both inventories
+    // accurate even if the retry never reached the parser.
+    fn rotation_failed(
+        mut self,
+        mut retry: StepSummary,
+        log: &std::path::Path,
+        run: &StepRun,
+        reason: String,
+    ) -> Self {
+        let saved = format!("{}@first", retry.name);
+        retry.first_attempt = Some(self.take_first_attempt());
+        retry.status = StepStatus::NotRun;
+        retry.reason = Some(reason);
+        retry.exit = run.exit;
+        retry.wall_ms = self
+            .summary
+            .wall_ms
+            .saturating_add(run.wall.as_millis() as u64);
+        retry.log_bytes = std::fs::metadata(log).map_or(0, |m| m.len());
+        for test in &mut self.parsed.tests {
+            test.source.get_or_insert_with(|| saved.clone());
+        }
+        for finding in self
+            .parsed
+            .errors
+            .iter_mut()
+            .chain(&mut self.parsed.warnings)
+        {
+            finding.source.get_or_insert_with(|| saved.clone());
+        }
+        self.summary = retry;
+        self.unreachable = run.unreachable;
+        self
+    }
+
     fn verification_failed(&mut self, check: StepRun) {
         self.unreachable = check.unreachable;
         self.summary.limit = check.limit.map(String::from);
@@ -280,8 +327,12 @@ impl StepContext<'_> {
         if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
             // A launch refused after rotation is not a second execution.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
-                first.summary.reason = Some(format!("could not restore the first log: {e}"));
-                return first;
+                return first.rotation_failed(
+                    st,
+                    &self.log(step),
+                    &run,
+                    format!("could not restore the first log: {e}"),
+                );
             }
             first.summary.limit = run.limit.map(String::from);
             if run.stopped {
@@ -290,7 +341,6 @@ impl StepContext<'_> {
             }
             return first;
         }
-        let mut failed = first.summary;
         let saved = format!("{}@first", step.name);
         let saved_path = |path: &str| {
             path.replacen(
@@ -299,34 +349,24 @@ impl StepContext<'_> {
                 1,
             )
         };
-        if !failed.artifacts.is_empty() {
+        if !first.summary.artifacts.is_empty() {
             let root = self.opts.log_dir.join("artifacts");
             if let Err(e) = std::fs::rename(root.join(&step.name), root.join(&saved)) {
-                return Completion {
-                    summary: StepSummary {
-                        status: StepStatus::NotRun,
-                        reason: Some(format!("saving first attempt: {e}")),
-                        ..failed
-                    },
-                    parsed: first.parsed,
-                    unreachable: false,
-                };
+                return first.rotation_failed(
+                    st,
+                    &self.log(step),
+                    &run,
+                    format!("saving first attempt: {e}"),
+                );
             }
-            for path in &mut failed.artifacts {
+            for path in &mut first.summary.artifacts {
                 *path = saved_path(path);
             }
         }
         // Keep the first inventory so an unchanged XML report cannot judge the retry.
         let mut retry = st;
-        retry.first_attempt = Some(Box::new(FailedAttempt {
-            exit: failed.exit,
-            reason: failed.reason,
-            wall_ms: failed.wall_ms,
-            log_bytes: failed.log_bytes,
-            errors: first.parsed.errors.len() as u64,
-            warnings: first.parsed.warnings.len() as u64,
-            artifacts: failed.artifacts,
-        }));
+        retry.first_attempt = Some(first.take_first_attempt());
+        let failed = first.summary;
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run, 1);
         let result = &mut done.summary;
         // A successful process exit alone cannot overturn a reported failure.
@@ -598,8 +638,88 @@ fn packed_completion(
     let mut spec = ctx.prepare(0, step).unwrap();
 
     spec.log_budget = budget;
-    let initial = StepSummary::new("suite", StepStatus::Running);
+    let mut initial = StepSummary::new("suite", StepStatus::Running);
+    initial.log = Some(ctx.log(step).display().to_string());
     ctx.execute(step, spec, initial, &cancel, || {})
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn leading_xml_example_does_not_invalidate_a_packed_pass() {
+    let script = r#"#!/bin/sh
+echo '<!-- Example: <testsuite> -->'
+echo '<testsuite><testcase name="inline"/></testsuite>'
+echo '<testsuite><testcase name="saved"/></testsuite>' >report.xml
+"#;
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let done = packed_completion(
+            root,
+            &recipe,
+            script,
+            1,
+            crate::exec::launch::PIPED_LOG_BYTES,
+        );
+        assert_eq!(done.summary.status, StepStatus::Pass);
+        assert_eq!(done.parsed.tests.len(), 2);
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn failed_rotation_keeps_original_inline_and_artifact_ranges_readable() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    let inline = r#"<testcase name="inline"><failure message="inline"/></testcase>"#;
+    let saved = r#"<testcase name="saved"><failure message="saved"/></testcase>"#;
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if test -f report.xml; then
+    echo 'retry log'
+else
+    echo '<testsuite>{inline}</testsuite>'
+    echo '<testsuite>{saved}</testsuite>' >report.xml
+fi
+"#
+    );
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        for blocked in ["artifacts/suite@first", "suite@first.log"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join(blocked)).unwrap();
+            std::fs::write(root.join(blocked).join("block"), b"occupied").unwrap();
+            let done = packed_completion(root.clone(), &recipe, &script, 1, PIPED_LOG_BYTES);
+            assert_eq!(
+                done.summary.status,
+                if blocked.starts_with("artifacts/") {
+                    StepStatus::NotRun
+                } else {
+                    StepStatus::Fail
+                }
+            );
+            let summary = serde_json::from_value(serde_json::json!({
+                "v": 1, "id": "id", "repo": "repo", "host": "host", "platform": "linux",
+                "executor": "local", "status": "fail", "started_at": "now", "log_dir": "",
+                "steps": [done.summary]
+            }))
+            .unwrap();
+            assert_eq!(done.parsed.tests.len(), 2);
+            for (test, expected) in done.parsed.tests.iter().zip([inline, saved]) {
+                let selector = test.source.as_deref().unwrap_or("suite");
+                let range = format!("{}-{}", test.start, test.end);
+                let bytes =
+                    crate::log::read(&root, &summary, Some(selector), Some(&range)).unwrap();
+                assert_eq!(bytes, expected.as_bytes(), "{parser} {blocked} {selector}");
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]
@@ -616,13 +736,20 @@ fn retry_needs_a_unique_named_case_across_inline_and_saved_xml() {
         let recipe = Recipe::parse(&format!(
             "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
         )).unwrap();
-        for (first, stdout, retry, retry_stdout) in [
-            (fail, pass, pass, ""),
-            (pass, fail, pass, ""),
-            (fail, "", pass, pass),
-            (unnamed, "", empty, ""),
-            (&spaces, "", &fresh, ""),
+        for (first, stdout, retry, retry_stdout, wrap) in [
+            (fail, pass, pass, "", false),
+            (pass, fail, pass, "", false),
+            (fail, "", pass, pass, false),
+            (unnamed, "", empty, "", false),
+            (&spaces, "", &fresh, "", false),
+            (fail, pass, pass, "", true),
+            (fail, "", pass, pass, true),
         ] {
+            let (open, close) = if wrap {
+                ("<testsuites>", "</testsuites>")
+            } else {
+                ("", "")
+            };
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let script = format!(
@@ -630,10 +757,10 @@ fn retry_needs_a_unique_named_case_across_inline_and_saved_xml() {
 set -eu
 if test -f failed.xml; then
   printf '%s\n' '<testsuite name="s">{retry}</testsuite>' >fresh.xml
-  printf '%s\n' '<testsuite name="s">{retry_stdout}</testsuite>'
+  printf '%s\n' '{open}<testsuite name="s">{retry_stdout}</testsuite>{close}'
 else
   printf '%s\n' '<testsuite name="s">{first}</testsuite>' >failed.xml
-  printf '%s\n' '<testsuite name="s">{stdout}</testsuite>'
+  printf '%s\n' '{open}<testsuite name="s">{stdout}</testsuite>{close}'
 fi
 "#
             );
