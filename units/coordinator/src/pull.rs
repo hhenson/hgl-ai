@@ -142,23 +142,19 @@ impl Observation {
             hgl_ai_kit::key_token(&self.repo).map_err(anyhow::Error::msg)?,
             self.number
         );
-        let doc = hub.doc_get(&key).await?;
-        let mut staged: Stage = match &doc {
-            Some(d) => crate::evidence::decode(hub, d.value.clone()).await?,
-            None => Stage::default(),
+        let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
+            Some((stage, rev)) => (stage, Some(rev)),
+            None => (Stage::default(), None),
         };
         if let Some(issue) = staged.issue {
             if self.issue.is_some_and(|n| n != issue) {
                 return Ok(Err("conflicting PR owner"));
             }
-        } else {
-            if staged.pull.apply(self) && !staged.pull.closed {
+        } else if staged.pull.apply(self) {
+            if !staged.pull.closed {
                 staged.issue = staged.pull.current().issue;
             }
-            let value = serde_json::to_value(&staged)?;
-            if doc.as_ref().is_none_or(|d| value != d.value) {
-                crate::evidence::save(hub, &key, doc.map(|d| d.revision), value).await?;
-            }
+            crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
         }
         Ok(Ok(staged.issue.map(|issue| {
             (
@@ -200,12 +196,12 @@ struct Stamp {
 #[derive(Default)]
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
-    pub returned_at: u64,
+    pub ready_after: u64,
     pub draft: Option<bool>,
     issue: Option<u64>,
     comparison: Option<u64>,
     labels: Option<&'a [String]>,
-    pending: BTreeMap<&'a String, u64>,
+    comparisons: BTreeMap<&'a String, u64>,
 }
 
 impl Pull {
@@ -234,33 +230,29 @@ impl Pull {
             self.files.insert(o.seq, paths.clone());
         }
         let current = self.current();
-        let keep: BTreeSet<_> = current
-            .pending
-            .into_values()
-            .chain(current.comparison)
-            .collect();
+        let keep: BTreeSet<_> = current.comparisons.into_values().collect();
         self.files.retain(|at, _| keep.contains(at));
         true
     }
 
     // Reconcile in EVT order even when a skipped push is delivered last.
-    // A non-push on a retired SHA is pending until a distinct push proves
-    // its return. Keep its latest comparison in case that push is skipped.
+    // Reads can precede the push they describe. Only a distinct push
+    // establishes a return to a retired SHA.
     pub fn current(&self) -> Current<'_> {
         let mut c = Current::default();
         let mut retired = BTreeSet::new();
+        let mut pending_read = None;
         let mut last_push = 0;
+        let mut last_head_at = 0;
+        let mut established = false;
         for (&at, stamp) in &self.timeline {
             let moving = stamp.head.is_some() && stamp.head.as_ref() != c.head;
             let push = match stamp.change {
                 Change::Open { push, .. } => push,
                 _ => None,
             };
-            if let Some(push) = push {
-                if push < last_push || (moving && push == last_push) {
-                    continue;
-                }
-                last_push = push;
+            if push.is_some_and(|n| n < last_push || (moving && n == last_push)) {
+                continue;
             }
             if moving {
                 let head = stamp.head.as_ref().unwrap();
@@ -268,9 +260,13 @@ impl Pull {
                 if returning && push.is_none() {
                     match stamp.change {
                         Change::Open { compared: true, .. } => {
-                            c.pending.insert(head, at);
+                            c.comparisons.insert(head, at);
                         }
+                        Change::Read(draft) => pending_read = Some((head, draft, stamp.issue)),
                         Change::Labels(_) | Change::Edit => {
+                            if matches!(stamp.change, Change::Edit) {
+                                pending_read = None;
+                            }
                             c.comparison = None;
                             c.draft = None;
                             c.labels = None;
@@ -281,13 +277,44 @@ impl Pull {
                 }
                 if let Some(old) = c.head {
                     retired.insert(old);
-                    c = Current::default();
+                    // Even before the first binding, a Ready cannot cross
+                    // a different observed head. It can precede its own.
+                    c = Current {
+                        ready_after: last_head_at,
+                        comparisons: c.comparisons,
+                        ..Current::default()
+                    };
                 }
                 if returning {
                     retired.remove(head);
-                    c.returned_at = at;
+                    c.ready_after = at;
+                    if let Some((read_head, draft, issue)) = pending_read
+                        && read_head == head
+                    {
+                        c.draft = Some(draft);
+                        c.issue = issue;
+                    }
                 }
+                pending_read = None;
+                established = false;
                 c.head = Some(head);
+            }
+            if let Some(push) = push
+                && push > last_push
+            {
+                // A second push to the same SHA makes the previous read
+                // ambiguous. A supplement to the same push does not.
+                if established {
+                    c.draft = None;
+                }
+                pending_read = None;
+                last_push = push;
+                // A provisional move can disappear on unskip. Keep each
+                // head's paths until another push settles the move.
+                c.comparisons.retain(|head, _| Some(*head) == c.head);
+            }
+            if stamp.head.is_some() {
+                last_head_at = at;
             }
             if matches!(
                 stamp.change,
@@ -296,10 +323,22 @@ impl Pull {
                 c.issue = c.issue.or(stamp.issue);
             }
             match &stamp.change {
-                Change::Open { compared: true, .. } => c.comparison = Some(at),
-                Change::Read(draft) => c.draft = Some(*draft),
+                Change::Open { compared, .. } => {
+                    established = true;
+                    if *compared {
+                        c.comparison = Some(at);
+                    }
+                    if let (Some(head), Some(place)) = (c.head, c.comparison) {
+                        c.comparisons.insert(head, place);
+                    }
+                }
+                Change::Read(draft) => {
+                    pending_read = None;
+                    c.draft = Some(*draft);
+                }
                 Change::Labels(names) => c.labels = Some(names),
                 Change::Edit => {
+                    pending_read = None;
                     c.comparison = None;
                     c.draft = None;
                 }

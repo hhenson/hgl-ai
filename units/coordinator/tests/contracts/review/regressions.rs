@@ -2,7 +2,7 @@
 use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
-async fn joined() -> (Player, Ctx) {
+pub(super) async fn joined() -> (Player, Ctx) {
     let (p, _, ctx) = prepared().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
@@ -65,14 +65,20 @@ async fn newer_push_back_to_a_retires_b_and_requires_fresh_a_proof() {
 async fn absent_comparison_preserves_files_but_explicit_partial_parks() {
     let (_p, ctx) = joined().await;
     let expected = one(&ctx).await;
+    // The push retains the whole comparison, but needs a fresh read.
+    play(&ctx, &pr(7, "synchronized", HEAD, None)).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
+    play(&ctx, &pr(8, "read", HEAD, None)).await;
+    let restored = one(&ctx).await;
+    assert_eq!(restored.choice, expected.choice);
     for m in [
-        pr(7, "synchronized", HEAD, None),
-        pr(8, "opened", HEAD, None),
+        pr(9, "synchronized", HEAD, None),
+        pr(10, "opened", HEAD, None),
     ] {
         play(&ctx, &m).await;
-        assert_eq!(one(&ctx).await, expected);
+        assert_eq!(one(&ctx).await, restored);
     }
-    play(&ctx, &pr(9, "synchronized-with-files", HEAD, None)).await;
+    play(&ctx, &pr(11, "synchronized-with-files", HEAD, None)).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("comparison"));
 }
 
@@ -388,7 +394,7 @@ async fn large_comparison_and_writer_history_fit_each_document() {
     }
 }
 
-fn sync(seq: u64, head: &str, push: u64) -> Message {
+pub(super) fn sync(seq: u64, head: &str, push: u64) -> Message {
     let mut m = pr(seq, "synchronized-with-files", head, None);
     m.body["push"] = json!(push);
     m.body["whole"] = json!(true);

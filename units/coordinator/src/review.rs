@@ -152,7 +152,7 @@ impl History {
             .get(head)
             .into_iter()
             .flatten()
-            .filter(|r| r.at >= current.returned_at)
+            .filter(|r| r.at > current.ready_after)
             .peekable();
         claims.peek().ok_or("waiting for Ready at current head")?;
         let mut matching = claims

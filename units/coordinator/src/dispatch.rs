@@ -104,10 +104,8 @@ impl Row {
     }
 
     async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
-        match hub.doc_get(&Self::key(task)).await? {
-            Some(doc) => Ok(crate::evidence::decode::<Archive>(hub, doc.value)
-                .await?
-                .row),
+        match crate::evidence::recover::<Archive>(hub, &Self::key(task)).await? {
+            Some((saved, _)) => Ok(saved.row),
             None => Ok(Self {
                 task: task.clone(),
                 work: Work::default(),
@@ -125,18 +123,16 @@ impl Row {
     // A crash during the copy leaves the authoritative row in the pool.
     async fn archive(&self, hub: &dyn Hub, revision: Revision) -> Result<()> {
         let key = Self::key(&self.task);
-        let expected = if let Some(doc) = hub.doc_get(&key).await? {
-            let saved = crate::evidence::decode::<Archive>(hub, doc.value)
-                .await?
-                .revision;
-            ensure!(saved <= revision, "pool moved during admission");
-            if saved == revision {
-                return Ok(());
-            }
-            Some(doc.revision)
-        } else {
-            None
-        };
+        let expected =
+            if let Some((saved, rev)) = crate::evidence::recover::<Archive>(hub, &key).await? {
+                ensure!(saved.revision <= revision, "pool moved during admission");
+                if saved.revision == revision {
+                    return Ok(());
+                }
+                Some(rev)
+            } else {
+                None
+            };
         let value = serde_json::json!({"revision":revision, "row":self});
         crate::evidence::save(hub, &key, expected, value).await?;
         Ok(())
@@ -145,14 +141,13 @@ impl Row {
 
 impl Journal {
     async fn load(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Revision>)> {
-        match hub.doc_get(KEY).await? {
-            Some(doc) => {
-                let mut journal: Self = crate::evidence::decode(hub, doc.value).await?;
+        match crate::evidence::recover::<Self>(hub, KEY).await? {
+            Some((mut journal, revision)) => {
                 if journal.row.task != *task {
-                    journal.row.archive(hub, doc.revision).await?;
+                    journal.row.archive(hub, revision).await?;
                     journal.row = Row::read(hub, task).await?;
                 }
-                Ok((journal, Some(doc.revision)))
+                Ok((journal, Some(revision)))
             }
             None => Ok((
                 Self {
@@ -899,6 +894,24 @@ impl Unit for Dispatch {
         vec![check]
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        // A duplicate can arrive while the original delivery is set aside.
+        // Resolve its first EVT place before ordering, dedup or publication.
+        let original = match ctx.hub.fetch(&m.env.id).await {
+            Ok(value) => value,
+            Err(e) => return Handled::Stuck(e.to_string()),
+        };
+        let m = match &original {
+            Some(first)
+                if first.env != m.env
+                    || first.body != m.body
+                    || first.place.stream != m.place.stream
+                    || first.place.seq > m.place.seq =>
+            {
+                return Handled::Refused("inconsistent event identity".into());
+            }
+            Some(first) => first,
+            None => m,
+        };
         let fact = match fact(m) {
             Ok(f) => f,
             Err(e) => return Handled::Refused(e.to_string()),

@@ -15,8 +15,30 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn load(value: Value) -> Result<Self> {
+        if value.get("parts").is_some() {
+            return Ok(serde_json::from_value(value)?);
+        }
+        Ok(Self {
+            inline: Some(value),
+            ..Self::default()
+        })
+    }
+
     fn names(&self) -> impl Iterator<Item = &String> {
         self.parts.iter().chain(&self.comparisons)
+    }
+
+    async fn read<T: DeserializeOwned>(self, hub: &dyn Hub) -> Result<T> {
+        let mut record = match self.inline {
+            Some(record) => record,
+            None => read_parts(hub, &self.parts).await?,
+        };
+        if !self.comparisons.is_empty() {
+            *comparisons(&mut record).context("missing comparison slot")? =
+                read_parts(hub, &self.comparisons).await?;
+        }
+        Ok(serde_json::from_value(record)?)
     }
 }
 
@@ -87,19 +109,22 @@ async fn read_parts(hub: &dyn Hub, names: &[String]) -> Result<Value> {
 }
 
 pub(crate) async fn decode<T: DeserializeOwned>(hub: &dyn Hub, value: Value) -> Result<T> {
-    if value.get("parts").is_none() {
-        return Ok(serde_json::from_value(value)?);
-    }
-    let manifest: Manifest = serde_json::from_value(value)?;
-    let mut record = match manifest.inline {
-        Some(record) => record,
-        None => read_parts(hub, &manifest.parts).await?,
+    Manifest::load(value)?.read(hub).await
+}
+
+// The owner CAS can succeed just before collection is interrupted. A
+// redelivery may never write this owner again, especially a bound PR.
+// Resume against the committed revision before taking any replay shortcut.
+pub(crate) async fn recover<T: DeserializeOwned>(
+    hub: &dyn Hub,
+    key: &str,
+) -> Result<Option<(T, Revision)>> {
+    let Some(doc) = hub.doc_get(key).await? else {
+        return Ok(None);
     };
-    if !manifest.comparisons.is_empty() {
-        *comparisons(&mut record).context("missing comparison slot")? =
-            read_parts(hub, &manifest.comparisons).await?;
-    }
-    Ok(serde_json::from_value(record)?)
+    let live = Manifest::load(doc.value)?;
+    collect(hub, &prefix(key), doc.revision, &live).await?;
+    Ok(Some((live.read(hub).await?, doc.revision)))
 }
 
 // The CAS winner at R can collect unused parts staged against revisions
