@@ -90,3 +90,20 @@ fn every_recipe_here_validates() {
     }
     assert!(n >= 3, "{n} recipes");
 }
+
+#[test]
+fn leading_checks_group_matches_direct_for_units() {
+    let repo = repo();
+    repo.assert_both_forms("units", &["--json"], 0, &["\"findings\":[]"]);
+    repo.write(
+        "units/tree/Cargo.lock",
+        &lock().replace("1.0.200", "1.0.201"),
+    );
+    repo.commit();
+    repo.assert_both_forms(
+        "units",
+        &["--json"],
+        3,
+        &["lock-source", "units/tree/Cargo.lock"],
+    );
+}

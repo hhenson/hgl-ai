@@ -268,3 +268,25 @@ fn check_one_of_with_link(write_caller: impl FnOnce(&Fixture, &str)) {
     );
     run(&repo, 3, &[target, "stricter", "oneOf"]);
 }
+
+#[test]
+fn leading_checks_group_matches_direct_for_contracts() {
+    let repo = repo();
+    repo.assert_both_forms(
+        "contracts",
+        &["--base", "main", "--json"],
+        0,
+        &["\"findings\":[]"],
+    );
+    repo.write(
+        &format!("{ID}.schema.json"),
+        &schema("").replace(r#""id":{"type":"string"}"#, ""),
+    );
+    repo.stage();
+    repo.assert_both_forms(
+        "contracts",
+        &["--base", "main", "--json"],
+        3,
+        &["field-removed", &format!("{ID}.schema.json")],
+    );
+}
