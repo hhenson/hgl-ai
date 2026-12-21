@@ -405,6 +405,53 @@ async fn a_task_counts_once_from_assignment_through_rework_and_landing() {
 }
 
 #[tokio::test]
+async fn host_trees_keep_builder_tasks_and_idle_main() {
+    use hgl_ai_kit::testing::schema::Schemas;
+    use std::path::Path;
+
+    let (_, c) = context();
+    let mut host = example("evt.bridge.host.v1", "host");
+    let trees = json!([
+        {"kind":"task", "key":"host-a=demo=12", "task":{"repo":"demo","issue":12},
+         "user":{"kind":"build","build":"20261219-090500-ab12cd"},
+         "size_bytes":90, "build_bytes":45},
+        {"kind":"main", "key":"host-a=demo", "repo":"demo",
+         "size_bytes":42, "build_bytes":null},
+        {"key":"host-a=demo=13", "task":{"repo":"demo","issue":13},
+         "user":{"kind":"run","run":"20261219-090500-ab12ce"},
+         "size_bytes":80, "build_bytes":40}
+    ]);
+    host["body"]["trees"] = trees.clone();
+    apply(&Projector::default(), &c, host, 1).await;
+    let doc = get(&c, "host.host-a").await;
+    assert_eq!(doc["tree_inventory"], trees);
+    let mut expected = trees;
+    for i in [0, 2] {
+        expected[i]["user"] = json!("builder");
+        expected[i]["review"] = json!(false);
+    }
+    assert_eq!(doc["trees"], expected);
+    let mut schemas = Schemas::new(&["../../contracts".into()]);
+    let errors = schemas.validate(
+        Path::new("../../contracts/state/doc.state.host.v1.schema.json"),
+        &doc,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn a_legacy_review_tree_keeps_its_seat_during_a_build() {
+    let (_, c) = context();
+    let mut host = example("evt.bridge.host.v1", "host");
+    let legacy = json!({"seat":"seat-b", "task":{"repo":"demo","issue":7},
+                        "review":true, "size_bytes":30, "build_bytes":null});
+    host["body"]["trees"] = json!([legacy]);
+    host["body"]["trees"][0]["user"] = json!({"kind":"build","build":"20261219-090500-ab12cd"});
+    apply(&Projector::default(), &c, host, 1).await;
+    assert_eq!(get(&c, "host.host-a").await["trees"], json!([legacy]));
+}
+
+#[tokio::test]
 async fn a_host_heartbeat_replaces_the_inventory_and_task_trees() {
     let (_, c) = context();
     let p = Projector::default();
