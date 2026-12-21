@@ -272,6 +272,26 @@ impl Bus {
         .await
     }
 
+    /// Publish a capacity observation if its policy check succeeds. Recheck
+    /// after taking the state predecessor, including on retries, so a policy
+    /// change after the read can fence the write.
+    pub async fn publish_capacity_if(
+        &self,
+        value: &str,
+        allowed: impl AsyncFn() -> Result<bool>,
+    ) -> Result<bool> {
+        let key = hgl_ai_proto::capacity::KEY;
+        check_value_size(key, value.len())?;
+        Box::pin(self.admission_write(KV_STATE, |commit| async {
+            if !allowed().await? {
+                return Ok(false);
+            }
+            commit.write(self, key, value.as_bytes()).await?;
+            Ok(true)
+        }))
+        .await
+    }
+
     /// Write `value` to `key` only if the newest message of the key is still `revision`
     /// ([`Bus::state_last`]): a delete marker is a message, and `0` means none at all. A
     /// strict compare-and-set: unlike [`Bus::state_update`] at 0, nothing is read again,

@@ -52,16 +52,19 @@ pub const MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// `HGL_STATE` key of the alerts not sent yet: a JSON array of their notes.
 pub const KEY_UNSENT: &str = "coord.alerts";
 
-async fn phase<F: Future>(name: &'static str, work: F) -> F::Output {
-    let started = Instant::now();
-    let result = meter::stage(name, work).await;
-    tracing::info!(
-        target: "hgl_ai_gh::meter",
-        phase = name,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "coordinator round phase"
-    );
-    result
+fn phase<F: Future>(name: &'static str, work: F) -> impl Future<Output = F::Output> {
+    let work = Box::pin(work);
+    async move {
+        let started = Instant::now();
+        let result = meter::stage(name, work).await;
+        tracing::info!(
+            target: "hgl_ai_gh::meter",
+            phase = name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "coordinator round phase"
+        );
+        result
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -695,7 +698,7 @@ where
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                     && let Err(e) = phase(
                         "superseded",
-                        Box::pin(superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos)),
+                        superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos),
                     )
                     .await
                 {
@@ -750,10 +753,10 @@ where
                 {
                     match phase(
                         "routing",
-                        Box::pin(async {
+                        async {
                             let router = routing::Coordinator::new(gh, s, b, judgement);
                             router.route_through(&infos, Utc::now(), through?).await
-                        })
+                        }
                         .instrument(
                             tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
                         ),
@@ -869,23 +872,24 @@ where
             let caps = if let Some(round) = observed {
                 match phase(
                     "capacity",
-                    Box::pin(capacity.publish(
+                    capacity.publish(
                         &crate::forge::by_repo(gh, s, b),
                         b,
                         s,
                         round,
-                        || {
+                        |preparation| {
                             crate::cap::capacity_cadence_secs(
                                 o.interval,
                                 round_started.elapsed(),
                                 previous_round_work,
+                                preparation,
                             )
                         },
-                    )),
+                    ),
                 )
                 .await
                 {
-                    Ok(caps) => Some(caps),
+                    Ok(caps) => caps,
                     Err(e) if o.once => return Err(first_error(operator_error, e)),
                     Err(e) => {
                         tracing::warn!("reading dispatch capacity: {e}");
@@ -897,14 +901,14 @@ where
             };
             if let Err(e) = phase(
                 "idle_repos",
-                Box::pin(repo_idle::round(
+                repo_idle::round(
                     b,
                     s,
                     caps.as_ref(),
                     &hgl_ai_bus::UtcClock,
                     o.interval,
                     |repo| forge::for_repo(gh, s, repo),
-                )),
+                ),
             )
             .await
             {
