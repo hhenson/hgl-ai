@@ -1800,6 +1800,16 @@ async fn a_configured_takeover_rebuilds_a_missing_start_with_its_binding() {
     assert_eq!(turns[0].body["role"], "designer");
     assert_eq!(turns[1].body["ending"]["kind"], "restart");
     running.stop().await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    let notices = h.events("evt.bridge.note");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].body,
+        json!({"seat":seat,"note":"missing","turn":id,
+        "state":"ended","end":"turn"})
+    );
+    running.stop().await.unwrap();
     h.check();
 }
 
@@ -1823,9 +1833,9 @@ async fn retire_without_saved_start(helped: bool) {
     let first = h.p.connect("bridge.first");
     let seat = json!({"kind":"control","name":"desk"});
     let task = json!({"repo":"demo","issue":12});
-    let id = "20261219T120000Z-first-desk-1";
     let at = "20261219T120000Z";
-    let turn = json!({"id":id,"started_at":at,"notes":["admitted"],"end_id":"end","task":task});
+    let id = format!("{at}-{}", "a".repeat(if helped { 138 } else { 143 }));
+    let turn = json!({"id":id,"started_at":at,"notes":["admitted"],"end_id":"end"});
     let ask = json!({"kind":"debug","id":"pending","task":task,"event_id":"pending"});
     let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
         "sender":"bridge.first","turn":id,"about":{"repo":"demo","issue":12,"ask":"pending"},
@@ -1846,7 +1856,7 @@ async fn retire_without_saved_start(helped: bool) {
         let start = json!({"id":id,"started_at":at,"seat":seat,"task":task,"phase":"started",
             "notes":[{"id":"admitted"}],"can_write":false,"host":"first","family":"claude"});
         first
-            .publish(Draft::new("evt.bridge.turn", start).v(2).id(id))
+            .publish(Draft::new("evt.bridge.turn", start).v(2).id(&id))
             .await
             .unwrap();
     }
@@ -1898,9 +1908,21 @@ async fn retire_without_saved_start(helped: bool) {
     );
     assert_eq!(h.events("evt.roles.asked").len(), 1);
     assert_eq!(h.events("evt.bridge.drain").len(), 1);
+    let notices = h.events("evt.bridge.note");
+    assert_eq!(notices.len(), 1);
+    let expected = if helped {
+        format!("note-{id}")
+    } else {
+        use sha2::{Digest, Sha256};
+        format!("note-{:x}", Sha256::digest(&id))
+    };
+    assert_eq!(notices[0].env.id, expected);
+    assert_eq!(notices[0].body["task"], task);
+    assert_eq!(notices[0].body["turn"], id);
     let turns = h.events("evt.bridge.turn");
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].env.id, id);
+    assert_eq!(turns[0].body["task"], task);
     assert_eq!(
         turns[0].body["host"],
         if helped { "first" } else { PLAYED_HOST }
@@ -1916,6 +1938,167 @@ async fn retire_without_saved_start(helped: bool) {
     assert_eq!(turns[1].body["task"], task);
     assert!(h.roles.runs().is_empty());
     running.stop().await.unwrap();
+    h.check();
+}
+
+// An admitted turn without either snapshot. Its task is available only
+// from the note or the previous holder's published events.
+async fn inherited_turn(retiring: bool, expired: bool) -> (H, Value) {
+    let h = H::new(json!([])).await;
+    if retiring {
+        h.change(json!({})).await;
+    }
+    let first = h.p.connect("bridge.first");
+    let seat = json!({"kind":"control","name":"desk"});
+    let id = "20261219T120000Z-first-desk-1";
+    let turn = json!({"id":id,"started_at":"20261219T120000Z","notes":["admitted"],"end_id":"end"});
+    first
+        .doc_create(SEAT, json!({"seat":seat,"serving":PLAYED_HOST,"turn":turn}))
+        .await
+        .unwrap();
+    first
+        .doc_create(
+            "doc.bridge.note.admitted",
+            json!({"note":"admitted","seat":seat,"end":{"kind":"turn","turn":id}}),
+        )
+        .await
+        .unwrap();
+    let mut note = json!({"id":"admitted","kind":"assign","from":"coordinator"});
+    if !expired {
+        note["seq"] = json!(h.send("admitted").await.seq);
+    }
+    let start = json!({"id":id,"started_at":turn["started_at"],"seat":seat,
+        "task":{"repo":"demo","issue":12},"phase":"started","notes":[note],
+        "can_write":false,"host":"first","family":"claude"});
+    (h, start)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_racing_start_supplies_the_winning_binding_on_takeover_and_retirement() {
+    for retiring in [false, true] {
+        let (mut h, start) = inherited_turn(retiring, false).await;
+        let id = start["id"].as_str().unwrap();
+        let claim = h.p.hub.gate(&format!("put:{SEAT}"));
+        let mut running = h.start().await;
+        claim.reached().await;
+        // The lookup missed. The old holder's delayed publish wins before
+        // recovery can publish the configured or unbound fallback.
+        h.p.connect("bridge.first")
+            .publish(Draft::new("evt.bridge.turn", start.clone()).v(2).id(id))
+            .await
+            .unwrap();
+        claim.open();
+        h.check_loop(&mut running).await;
+        assert_eq!(
+            h.p.hub
+                .sent_calls()
+                .iter()
+                .filter(|(_, key)| key == id)
+                .count(),
+            2
+        );
+        let turns = h.events("evt.bridge.turn");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].body, start);
+        assert_eq!(turns[1].body["family"], "claude");
+        assert_eq!(turns[1].body["host"], "first");
+        assert_eq!(turns[1].body["task"], start["task"]);
+        assert_eq!(turns[1].body["ending"]["kind"], "restart");
+        assert_eq!(h.events("evt.bridge.note")[0].body["task"], start["task"]);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_conflicting_start_that_wins_during_claim_does_not_renew_on_retry() {
+    let (mut h, mut start) = inherited_turn(true, false).await;
+    let first = h.p.connect("bridge.first");
+    let claim = h.p.hub.gate(&format!("wrote:{SEAT}"));
+    let mut running = h.start().await;
+    claim.reached().await;
+    let claimed = first.doc_get(SEAT).await.unwrap().unwrap();
+    start["notes"][0]["kind"] = json!("build");
+    let id = start["id"].as_str().unwrap();
+    first
+        .publish(Draft::new("evt.bridge.turn", start.clone()).v(2).id(id))
+        .await
+        .unwrap();
+    claim.open();
+    h.check_loop(&mut running).await;
+    running.stop().await.unwrap();
+    let mut running = h.start().await;
+    h.check_loop(&mut running).await;
+    assert_eq!(
+        first.doc_get(SEAT).await.unwrap().unwrap().revision,
+        claimed.revision
+    );
+    assert_eq!(h.events("evt.bridge.turn").len(), 1);
+    assert_eq!(h.record().await["turn"]["id"], id);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn conflicting_starts_leave_the_inbox_alive_without_renewing_the_seat() {
+    for field in ["seat", "task", "host", "kind", "seq", "from"] {
+        let (mut h, mut start) = inherited_turn(true, false).await;
+        let first = h.p.connect("bridge.first");
+        let old = first.doc_get(SEAT).await.unwrap().unwrap();
+        match field {
+            "seat" => start["seat"]["name"] = json!("other"),
+            "task" => start["task"]["issue"] = json!(13),
+            "host" => start["host"] = json!("bad.host"),
+            "kind" => start["notes"][0]["kind"] = json!("build"),
+            "seq" => start["notes"][0]["seq"] = json!(999),
+            "from" => start["notes"][0]["from"] = json!("owner"),
+            _ => unreachable!(),
+        }
+        first
+            .publish(
+                Draft::new("evt.bridge.turn", start.clone())
+                    .v(2)
+                    .id(start["id"].as_str().unwrap()),
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let mut running = h.start().await;
+            h.check_loop(&mut running).await;
+            assert_eq!(
+                first.doc_get(SEAT).await.unwrap().unwrap().revision,
+                old.revision,
+                "{field}"
+            );
+            running.stop().await.unwrap();
+        }
+        assert!(h.events("evt.bridge.note").is_empty());
+        assert_eq!(h.events("evt.bridge.turn").len(), 1);
+        h.check();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retained_ended_notice_supplies_the_expired_notes_task() {
+    let (mut h, start) = inherited_turn(true, true).await;
+    let id = start["id"].as_str().unwrap();
+    let ended = json!({"seat":start["seat"],"task":start["task"],"state":"ended",
+        "end":"turn","turn":id,"note":"admitted","kind":"note.assign","sender":"coordinator"});
+    h.p.connect("bridge.first")
+        .publish(Draft::new("evt.bridge.note", ended.clone()).id(format!("note-{id}")))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let mut running = h.start().await;
+        h.check_loop(&mut running).await;
+        running.stop().await.unwrap();
+    }
+    let notices = h.events("evt.bridge.note");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].body, ended);
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 2);
+    assert!(turns.iter().all(|t| t.body["task"] == start["task"]));
     h.check();
 }
 

@@ -2,6 +2,8 @@
 //! including for a crash and for a lost acknowledgement of publication.
 use super::*;
 use sha2::{Digest, Sha256};
+mod missing;
+use missing::MissingStart;
 
 impl Job {
     pub fn new(cfg: &SeatConfig, revision: u64, msg: &Message, delivered: u64, now: Time) -> Self {
@@ -41,11 +43,24 @@ fn notice(seat: &Value, msg: &Message) -> Value {
     body
 }
 
-pub(super) async fn taken(bus: &Bus, cfg: &SeatConfig, msg: &Message) -> Result<()> {
+fn taken_id(seat: &str, note: &str) -> String {
     // A note id alone can fill the envelope id limit. Scope the event
     // to the seat across redelivery, takeover and rolled-back admissions.
-    let digest = Sha256::digest(format!("{}\0{}", cfg.name, msg.env.id));
-    let id = format!("take-{digest:x}");
+    let digest = Sha256::digest(format!("{seat}\0{note}"));
+    format!("take-{digest:x}")
+}
+
+fn notice_id(turn: &str) -> String {
+    let id = format!("note-{turn}");
+    if kit::hub::is_id(&id) {
+        id
+    } else {
+        format!("note-{:x}", Sha256::digest(turn))
+    }
+}
+
+pub(super) async fn taken(bus: &Bus, cfg: &SeatConfig, msg: &Message) -> Result<()> {
+    let id = taken_id(&cfg.name, &msg.env.id);
     bus.publish_once("evt.bridge.note", 1, &id, &notice(&cfg.seat(), msg))
         .await
 }
@@ -71,48 +86,6 @@ fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
-async fn recover_start(
-    bus: &Bus,
-    value: &Value,
-    cfg: Option<&SeatConfig>,
-    msg: Option<&Message>,
-) -> Result<Value> {
-    let turn = &value["turn"];
-    let id = turn["id"].as_str().context("missing turn id")?;
-    // A different holder may already have published under this id. Keep
-    // its binding even if the seat has since moved or lost its assignment.
-    if let Some(start) = bus.hub.fetch(id).await? {
-        ensure!(
-            start.env.kind == "evt.bridge.turn"
-                && start.env.v == 2
-                && start
-                    .env
-                    .sender
-                    .strip_prefix("bridge.")
-                    .is_some_and(kit::hub::is_host)
-                && start.body["seat"] == value["seat"]
-                && start.body["started_at"] == turn["started_at"]
-                && start.body["task"] == turn["task"]
-                && start.body["notes"].as_array().is_some_and(|a| a.len() == 1),
-            "foreign turn start"
-        );
-        return Ok(start.body);
-    }
-    if let Some(cfg) = cfg {
-        return Ok(start_event(cfg, turn, msg));
-    }
-    // Retirement runs no model and has no binding to stamp.
-    let mut event = start_body(&value["seat"], turn, msg);
-    let host = bus
-        .hub
-        .identity()
-        .strip_prefix("bridge.")
-        .context("wrong bridge")?;
-    event["host"] = json!(host);
-    event["family"] = Value::Null;
-    Ok(event)
-}
-
 async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
     let id = turn["id"].as_str().context("missing turn id")?;
     ensure!(
@@ -134,55 +107,91 @@ async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
         end["state"] = json!("ended");
         end["end"] = json!("turn");
         end["turn"] = json!(id);
-        bus.publish_once("evt.bridge.note", 1, &format!("note-{id}"), &end)
+        bus.publish_once("evt.bridge.note", 1, &notice_id(id), &end)
             .await?;
     }
     bus.publish_once("evt.bridge.turn", 2, id, &turn["start"])
         .await
 }
 
+async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
+    let turn = &value["turn"];
+    ensure!(
+        turn["notes"].as_array().is_some_and(|a| a.len() == 1) && turn.get("binding").is_none(),
+        "not a control turn"
+    );
+    let id = turn["notes"][0].as_str().context("missing note")?;
+    let note = bus.hub.doc_get(&dispatch::note_key(id)).await?;
+    if let Some(n) = &note {
+        bus.check("doc.bridge.note.v1", &n.value)?;
+        ensure!(n.value["note"] == id, "wrong note");
+    }
+    Ok(note.filter(|n| {
+        n.value["end"]["kind"] == "turn"
+            && n.value["end"]["turn"] == turn["id"]
+            && n.value["seat"] == value["seat"]
+    }))
+}
+
+// The note end is immutable. Only a positive admission can be carried
+// across the seat CAS. A missing one must be checked again after fencing.
+pub(super) async fn prepare(bus: &Bus, value: &Value) -> Result<Option<MissingStart>> {
+    if value.get("turn").is_none() || value["turn"].get("start").is_some() {
+        return Ok(None);
+    }
+    let Some(note) = admission(bus, value).await? else {
+        return Ok(None);
+    };
+    Ok(Some(MissingStart::read(bus, value, &note.value).await?))
+}
+
+async fn restore_start(
+    bus: &Bus,
+    value: &Value,
+    turn: &mut Value,
+    cfg: Option<&SeatConfig>,
+    prepared: Option<MissingStart>,
+) -> Result<Option<MissingStart>> {
+    let plan = match prepared {
+        Some(plan) => Some(plan),
+        None => prepare(bus, value).await?,
+    };
+    let Some(mut plan) = plan else {
+        return Ok(None);
+    };
+    turn["start"] = plan.publish(bus, turn, cfg).await?;
+    Ok(Some(plan))
+}
+
+// False leaves a conflicting admission pending for the next claim check.
 pub(super) async fn recover(
     bus: &Bus,
     doc: &mut Record,
     cfg: Option<&SeatConfig>,
     activity: &mut Activity,
-) -> Result<()> {
+    prepared: Option<MissingStart>,
+) -> Result<bool> {
     publish_owed(bus, doc).await?;
     let Some(mut turn) = doc.value.get("turn").cloned() else {
-        return Ok(());
+        return Ok(true);
     };
-    ensure!(
-        turn["notes"].as_array().is_some_and(|a| a.len() == 1) && turn.get("binding").is_none(),
-        "not a control turn"
-    );
-    let id = turn["notes"][0]
-        .as_str()
-        .context("missing note")?
-        .to_owned();
-    let note = bus.hub.doc_get(&dispatch::note_key(&id)).await?;
-    if let Some(n) = &note {
-        bus.check("doc.bridge.note.v1", &n.value)?;
-        ensure!(n.value["note"] == id, "wrong note");
-    }
-    let admitted = note.is_some_and(|n| {
-        n.value["end"]["kind"] == "turn"
-            && n.value["end"]["turn"] == turn["id"]
-            && n.value["seat"] == doc.value["seat"]
-    });
-    if !admitted {
-        // Interrupted between the seat write and the note write.
-        let mut next = doc.value.clone();
-        next.as_object_mut().unwrap().remove("turn");
-        return doc.save(bus, next).await;
-    }
-    let msg = bus.hub.fetch(&id).await?;
-    if turn.get("start").is_none() {
-        turn["start"] = recover_start(bus, &doc.value, cfg, msg.as_ref()).await?;
-        if let Some(msg) = &msg {
-            turn["notice"] = notice(&doc.value["seat"], msg);
+    let msg = if turn.get("start").is_none() {
+        match restore_start(bus, &doc.value, &mut turn, cfg, prepared).await {
+            Ok(Some(plan)) => plan.msg,
+            Ok(None) => return undo(bus, doc).await,
+            Err(error) => {
+                tracing::warn!("recovery of {} still pending: {error}", doc.name);
+                return Ok(false);
+            }
         }
-    }
-    publish_start(bus, &turn).await?;
+    } else {
+        if admission(bus, &doc.value).await?.is_none() {
+            return undo(bus, doc).await;
+        }
+        let msg = bus.hub.fetch(turn["notes"][0].as_str().unwrap()).await?;
+        publish_start(bus, &turn).await?;
+        msg
+    };
     let mut next = doc.value.clone();
     if let Some(msg) = msg {
         dispatch::clear_answers(&mut next, &msg);
@@ -190,7 +199,15 @@ pub(super) async fn recover(
     next["turn"] = turn;
     decide(bus, doc, next, TurnOut::failed("restart")).await?;
     activity.turn_ended(bus.hub.clock().now());
-    Ok(())
+    Ok(true)
+}
+
+async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
+    // Interrupted between the seat write and the note write.
+    let mut next = doc.value.clone();
+    next.as_object_mut().unwrap().remove("turn");
+    doc.save(bus, next).await?;
+    Ok(true)
 }
 
 impl SeatRt {
