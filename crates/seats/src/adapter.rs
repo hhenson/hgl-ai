@@ -98,6 +98,9 @@ fn command_with_env(
                 for c in codex_profile(t.writable) {
                     s(&mut a, &["-c", &c]);
                 }
+                // Unattended: an escalation request would wait on an approval prompt
+                // and the exec would exit 1 (hgl-ai#2726). Fresh and resumed turns.
+                s(&mut a, &["-c", "approval_policy=\"never\""]);
             }
             s(&mut a, &["--skip-git-repo-check"]);
             // `exec resume` takes no `-C`; the cwd is the process's.
@@ -839,6 +842,7 @@ mod tests {
                 .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
         );
         assert!(!outer.iter().any(|a| a.contains("permissions.hgl_task")));
+        assert!(!outer.iter().any(|a| a.contains("approval_policy")));
         let fresh = strs(&c);
         let want: Vec<&str> = [
             "exec",
@@ -853,9 +857,16 @@ mod tests {
         ]
         .into_iter()
         .chain(profile)
+        .chain(["-c", "approval_policy=\"never\""])
         .chain(["--skip-git-repo-check", "-C", "/w/w1/r-1/src", "-"])
         .collect();
         assert_eq!(fresh, want);
+        // hgl-ai#2726: no approval prompt can be answered in an unattended turn.
+        assert!(
+            fresh
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\"")
+        );
         let plain = resolved(Runtime::Codex, Family::Gpt, "gpt-6.1-sol", None);
         let r = TurnInput {
             resume: Some("T1"),
@@ -874,10 +885,16 @@ mod tests {
         ]
         .into_iter()
         .chain(profile)
+        .chain(["-c", "approval_policy=\"never\""])
         .chain(["--skip-git-repo-check", "T1", "-"])
         .collect();
         let resumed = strs(&command(Path::new("codex"), &r));
         assert_eq!(resumed, want);
+        assert!(
+            resumed
+                .windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\"")
+        );
         // The legacy policy protects a worktree's gitdir (hgl-ai#29); it must not come back.
         for a in fresh.iter().chain(&resumed) {
             assert!(
