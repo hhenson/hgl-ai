@@ -111,6 +111,10 @@ activity feed since PR creation. An opening may have no push row.
 While a PR is closed, branch updates appear only in the activity feed.
 An ordered close and reopen can account for those updates before the
 next push row. They count as visits and cannot supply a push ID.
+Push rows within each open period must match consecutive ref updates.
+The last period ends at the live tip. A force push checks both endpoints,
+and an empty range still takes one update. A verified push keeps its
+activity position across retries and restarts.
 Missing or inconsistent history defers publication. The pending batch
 saves both the timeline position and the branch update count.
 

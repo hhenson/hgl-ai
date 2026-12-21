@@ -67,6 +67,48 @@ pub(super) async fn prove_first_push(
     Err(UPSTREAM)
 }
 
+// Open periods have one row per update, including empty ranges. Only
+// between periods can activity lack a row. Match entire contiguous runs,
+// leaving enough edges for every later run. The final run must end at
+// the live tip. Earlier runs can take their earliest complete match
+// because the following closed interval can absorb any extra edges.
+fn positions(
+    tips: &[String],
+    targets: &[Target],
+    verified: Option<(u64, u64)>,
+) -> Result<Vec<usize>, StatusCode> {
+    let updates = tips.len() - 1;
+    let mut positions = Vec::with_capacity(targets.len());
+    let mut consumed = 0;
+    for run in targets.chunk_by(|_, next| !next.after_reopen) {
+        let remaining = targets.len() - positions.len();
+        let latest = updates.checked_sub(remaining).ok_or(UPSTREAM)?;
+        let first = if remaining == run.len() {
+            latest
+        } else {
+            consumed
+        };
+        let last = if run[0].after_reopen { latest } else { 0 };
+        let start = (first..=last)
+            .find(|&start| {
+                run.iter().enumerate().all(|(offset, row)| {
+                    let edge = start + offset;
+                    row.before.as_ref().is_none_or(|sha| sha == &tips[edge])
+                        && row.head.as_ref().is_none_or(|sha| sha == &tips[edge + 1])
+                        && verified
+                            .is_none_or(|(id, count)| row.id != id || count == (edge + 1) as u64)
+                })
+            })
+            .ok_or(UPSTREAM)?;
+        consumed = start + run.len();
+        positions.extend(start..consumed);
+    }
+    if consumed != updates {
+        return Err(UPSTREAM);
+    }
+    Ok(positions)
+}
+
 // The live ref can visit B repeatedly while the timeline still ends at
 // an earlier B. Check the full chain of ref updates and match every
 // PR push in order before using the final ID for a binding.
@@ -84,9 +126,10 @@ pub(super) async fn prove_current(
         .reconcile(progress.empty_opening.as_deref())?;
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
-    let mut remaining = match targets {
+    let targets = match targets {
         [opening, rest @ ..]
             if !opening.after_reopen
+                && opening.before.is_none()
                 && (opening.head.as_ref() == Some(&initial)
                     || (opening.head.is_none() && rest.len() == updates.len())) =>
         {
@@ -94,7 +137,16 @@ pub(super) async fn prove_current(
         }
         rows => rows,
     };
-    let mut tip = initial;
+    let mut tips = vec![initial];
+    for action in &updates {
+        tips.push(transition(action, tips.last().ok_or(UPSTREAM)?)?);
+    }
+    let tip = tips.last().ok_or(UPSTREAM)?;
+    if pull["head"]["sha"] != *tip {
+        return Err(UPSTREAM);
+    }
+    let positions = positions(&tips, targets, progress.verified_position)?;
+    let mut remaining = targets.iter().zip(positions).peekable();
     let mut visits = 0;
     let mut pending = progress.moves.as_slice();
     // A legacy cursor may name a later publication than the original
@@ -102,17 +154,11 @@ pub(super) async fn prove_current(
     let mut indexed = progress.indexed.clone();
     let mut first = true;
     let mut unmatched = false;
-    for action in &updates {
-        let (target, rest) = remaining.split_first().ok_or(UPSTREAM)?;
-        let next = transition(action, &tip)?;
-        // Forgejo omits push comments while closed. Only the first
-        // push after reopening permits intervening ref updates. Consume
-        // its first matching action, never skip a visit to fit a return.
-        let matched = target.head.as_ref().is_none_or(|head| head == &next);
+    for (edge, pair) in tips.windows(2).enumerate() {
+        let &(target, position) = remaining.peek().ok_or(UPSTREAM)?;
+        let matched = edge == position;
         if matched {
-            remaining = rest;
-        } else if !target.after_reopen {
-            return Err(UPSTREAM);
+            remaining.next();
         } else if target.id > progress.through {
             unmatched = true;
         }
@@ -124,7 +170,7 @@ pub(super) async fn prove_current(
         if first && target.id > progress.through {
             first = false;
             if matched
-                && let Some(&at) = progress.revisions.get(&tip)
+                && let Some(&at) = progress.revisions.get(&pair[0])
                 && (at < target.created
                     || (at == target.created
                         && target.title_change == Some(at)
@@ -132,31 +178,27 @@ pub(super) async fn prove_current(
                             .last()
                             .is_some_and(|last| last.created > at && last.head != target.head)))
             {
-                indexed.remove(&tip);
+                indexed.remove(&pair[0]);
             }
         }
-        tip = next;
         // The ref transition supplies the target even if the timeline
         // range was empty. It still counts as a visit in the gap.
         if target.id > progress.through {
-            indexed.remove(&tip);
-            if pull["head"]["sha"] == tip {
+            indexed.remove(&pair[1]);
+            if tip == &pair[1] {
                 visits += 1;
             }
             if let Some((next, rest)) = pending.split_first()
-                && next == &tip
+                && next == &pair[1]
             {
                 pending = rest;
             }
         }
     }
-    if !remaining.is_empty() || pull["head"]["sha"] != tip {
-        return Err(UPSTREAM);
-    }
     if !indexed.is_empty()
         || !pending.is_empty()
         || (unmatched && visits > 1)
-        || !progress.identifies_visit(&tip, visits)
+        || !progress.identifies_visit(tip, visits)
     {
         return Ok(None);
     }

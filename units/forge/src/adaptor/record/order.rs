@@ -507,6 +507,11 @@ impl Record {
             seen.updates_first.clone_from(&self.activity_first);
         }
         if let Some(push) = self.position() {
+            // Ready and signed gap recovery checked the entire feed.
+            // An ordinary snapshot supplies only a lower bound.
+            if self.about.issue.is_some() || (self.is_push() && self.observed_updates > 0) {
+                seen.verified_position = Some((push, self.observed_updates));
+            }
             seen.through = push;
             seen.moves.clear();
             seen.indexed.clear();

@@ -11,6 +11,166 @@ fn update(state: &StdMutex<Forge>, head: &'static str, row: Option<u64>) {
     }
 }
 
+fn range(force: bool, commits: &[&str]) -> Value {
+    json!(json!({"is_force_push":force,"commit_ids":commits}).to_string())
+}
+
+async fn reopened_with_push(
+    closed: &[&'static str],
+    head: &'static str,
+    body: Value,
+) -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>, Message) {
+    let (bus, state, ingress) = bound_after_empty_opening(8).await;
+    delivery(&ingress, lifecycle(&state, "closed"))
+        .await
+        .unwrap();
+    for &tip in closed {
+        at(&ingress, &state, tip);
+        update(&state, tip, None);
+    }
+    delivery(&ingress, lifecycle(&state, "reopened"))
+        .await
+        .unwrap();
+    let ready = at(&ingress, &state, head);
+    update(&state, head, Some(85));
+    state.lock().unwrap().timeline[3]["body"] = body;
+    (bus, state, ingress, ready)
+}
+
+async fn distinct_push_after_reopen(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, count: u64) {
+    let restarted = start(bus, state);
+    let ready = fresh_head(&restarted, state, 86);
+    // Make the signed delivery distinct even when 85 omitted its target.
+    {
+        let mut f = state.lock().unwrap();
+        let later = json!("2026-12-18T17:00:01Z");
+        f.timeline[4]["created_at"] = later.clone();
+        f.pulls[1]["updated_at"] = later;
+    }
+    delivery(&restarted, sync_hook(state)).await.unwrap();
+    let recovered = start(bus, state);
+    delivery(&recovered, sync_hook(state)).await.unwrap();
+    assert_eq!(apply(&recovered, &ready).await, Handled::Done);
+    let events = snapshots(bus);
+    assert_eq!(events.iter().filter(|e| e.body["push"] == 86).count(), 1);
+    let whole = events.last().unwrap();
+    assert_eq!(whole.body["whole"], true);
+    assert_eq!(
+        whole.env.about.as_ref().unwrap().head.as_deref(),
+        Some(FRESH)
+    );
+    let seen = saved_progress(&recovered).await;
+    assert_eq!(seen["through"], 86);
+    assert_eq!(seen["updates"], count);
+}
+
+#[tokio::test(start_paused = true)]
+async fn force_push_after_reopen_cannot_consume_a_closed_visit_to_its_target() {
+    let (bus, state, ingress, d) = reopened_with_push(&[D, E], D, range(true, &[E, D])).await;
+    assert!(matches!(apply(&ingress, &d).await, Handled::Stuck(_)));
+    assert_eq!(saved_progress(&ingress).await["through"], 82);
+    distinct_push_after_reopen(&bus, &state, 5).await;
+    assert!(!snapshots(&bus).iter().any(|e| e.body["push"] == 85));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_that_outran_the_feed_still_needs_the_distinct_signed_push() {
+    let (bus, state, ingress, d) = reopened_with_push(&[D, E], D, range(true, &[E, D])).await;
+    state.lock().unwrap().ref_updates.pop();
+    ingress.reconcile().await.unwrap();
+    assert_eq!(saved_progress(&ingress).await["needs_sync"], true);
+    state.lock().unwrap().ref_updates.push(D);
+    delivery(&ingress, sync_hook(&state)).await.unwrap();
+    assert!(matches!(apply(&ingress, &d).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    let fresh = fresh_head(&restarted, &state, 86);
+    assert!(matches!(apply(&restarted, &fresh).await, Handled::Stuck(_)));
+    assert_eq!(saved_progress(&restarted).await["through"], 82);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(apply(&start(&bus, &state), &fresh).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert!(!events.iter().any(|event| event.body["push"] == 85));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.body["push"] == 86)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_range_after_reopen_needs_one_edge_before_the_distinct_push() {
+    let (bus, state, ingress, e) = reopened_with_push(&[D], E, range(false, &[])).await;
+    assert!(matches!(apply(&ingress, &e).await, Handled::Stuck(_)));
+    distinct_push_after_reopen(&bus, &state, 4).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_force_push_must_start_at_the_previous_activity_head() {
+    let (bus, state, ingress, d) = reopened_with_push(&[E], D, range(true, &[NEXT, D])).await;
+    assert!(matches!(apply(&ingress, &d).await, Handled::Stuck(_)));
+    assert_eq!(saved_progress(&ingress).await["through"], 82);
+    state.lock().unwrap().timeline[3]["body"] = range(true, &[E, D]);
+    assert_eq!(apply(&start(&bus, &state), &d).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 85);
+}
+
+#[tokio::test(start_paused = true)]
+async fn later_push_controls_without_an_earlier_matching_edge() {
+    let (bus, state, _, _) = reopened_with_push(&[E], D, range(true, &[E, D])).await;
+    distinct_push_after_reopen(&bus, &state, 4).await;
+    let (bus, state, _, _) = reopened_with_push(&[D], E, range(false, &[E])).await;
+    distinct_push_after_reopen(&bus, &state, 4).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_post_reopen_row_cannot_slide_to_a_later_visit() {
+    let (bus, state, ingress, e) = reopened_with_push(&[D], E, range(false, &[E])).await;
+    assert_eq!(apply(&ingress, &e).await, Handled::Done);
+    // Activity has reached E87. The timeline still stops at E85.
+    update(&state, NEXT, None);
+    update(&state, E, None);
+    let restarted = start(&bus, &state);
+    let again = at(&restarted, &state, E);
+    let before = bus.stored().len();
+    assert!(matches!(apply(&restarted, &again).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    state
+        .lock()
+        .unwrap()
+        .timeline
+        .as_array_mut()
+        .unwrap()
+        .extend([push(86, NEXT), push(87, E)]);
+    assert_eq!(apply(&restarted, &again).await, Handled::Done);
+    assert_eq!(saved_progress(&restarted).await["through"], 87);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interior_open_period_needs_a_contiguous_match_before_the_next_close() {
+    let (bus, state, ingress, _) = reopened_with_push(&[D], E, range(false, &[])).await;
+    update(&state, HEAD, Some(86));
+    at(&ingress, &state, HEAD);
+    delivery(&ingress, lifecycle_at(&state, "closed", 87))
+        .await
+        .unwrap();
+    update(&state, NEXT, None);
+    at(&ingress, &state, NEXT);
+    delivery(&ingress, lifecycle_at(&state, "reopened", 88))
+        .await
+        .unwrap();
+    let restarted = start(&bus, &state);
+    let ready = fresh_head(&restarted, &state, 89);
+    // The earlier empty range is from another author, so the signed
+    // push is unambiguous in this second.
+    state.lock().unwrap().timeline[3]["user"]["id"] = json!(9);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 89);
+    assert_eq!(apply(&restarted, &ready).await, Handled::Done);
+    assert_eq!(saved_progress(&restarted).await["updates"], 6);
+}
+
 #[tokio::test(start_paused = true)]
 async fn reclose_retains_the_provisional_tip_and_the_closing_head() {
     let (bus, state, ingress) = bound_after_empty_opening(8).await;

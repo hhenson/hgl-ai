@@ -137,6 +137,10 @@ pub(super) struct Progress {
     /// Lower bound on post-opening ref updates at the published head.
     #[serde(default)]
     pub updates: u64,
+    /// Last push ID and exact activity count proved together. Later
+    /// reads can raise the lower bound without moving this pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_position: Option<(u64, u64)>,
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,
@@ -183,6 +187,7 @@ impl Progress {
 
 struct Target {
     id: u64,
+    before: Option<String>,
     head: Option<String>,
     created: DateTime<FixedOffset>,
     title_change: Option<DateTime<FixedOffset>>,
@@ -314,6 +319,7 @@ async fn pushes(
         if matches!(source, Source::Current { .. }) {
             targets.push(Target {
                 id: row_id,
+                before: push.is_force_push.then(|| push.commit_ids[0].clone()),
                 head: push.commit_ids.last().cloned(),
                 created,
                 after_reopen,
