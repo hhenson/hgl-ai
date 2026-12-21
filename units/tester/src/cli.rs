@@ -71,8 +71,9 @@ impl Command for Test {
             );
             match cmd.as_str() {
                 "serve" => {
+                    ensure!(args.is_empty(), "unexpected arguments");
                     let cfg: Settings = settings::load_from(&path, "tester")?;
-                    administer(hub, cfg, cmd, args).await
+                    serve(hub, cfg).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,
             }
@@ -83,8 +84,7 @@ fn display(value: Value) -> Result<Done> {
     let text = serde_json::to_string_pretty(&value)?;
     Ok(Done::new(value, text))
 }
-async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) -> Result<Done> {
-    ensure!(cmd == "serve" && args.is_empty(), "unexpected arguments");
+pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     let contracts =
         Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
@@ -92,15 +92,26 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         .context("already serving")?;
     let host = cfg.host.clone();
     let worker = Worker::new(Lane::new(cfg)?);
-    worker.start(h.clone()).await?;
-    let running = Tester::service(h.clone())
-        .boot(h.clock().now(), Some(&host))
-        .start(Tester::new(contracts, worker.clone()))
-        .await?;
-    tokio::signal::ctrl_c().await?;
-    let stopped = running.stop().await;
+    let served: Result<()> = async {
+        worker.start(h.clone()).await?;
+        let mut running = Tester::service(h.clone())
+            .boot(h.clock().now(), Some(&host))
+            .start(Tester::new(contracts, worker.clone()))
+            .await?;
+        tokio::select! {
+            // Closing the runner's status channel wakes this wait.
+            _ = running.wait(|_| false) => running.join().await?,
+            signal = tokio::signal::ctrl_c() => {
+                running.stop().await?;
+                signal?;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    // Keep tester.lock until any work dispatched before the error has ended.
     worker.shutdown().await;
-    stopped?;
+    served?;
     display(json!({"stopped":true}))
 }
 fn override_body(args: &[String]) -> Result<Value> {

@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 
 pub(super) struct Cut {
     hub: Arc<dyn Hub>,
-    unreadable: Mutex<Option<String>>,
+    unreadable: Mutex<Option<(String, usize)>>,
     pub read_failed: Notify,
 }
 
@@ -25,7 +25,11 @@ impl Cut {
     }
 
     pub fn fail_next_read(&self, name: &str) {
-        *self.unreadable.lock().unwrap() = Some(name.into());
+        self.fail_read_after(name, 0);
+    }
+
+    pub fn fail_read_after(&self, name: &str, skip: usize) {
+        *self.unreadable.lock().unwrap() = Some((name.into(), skip));
     }
 }
 
@@ -53,7 +57,16 @@ impl Hub for Cut {
             .unreadable
             .lock()
             .unwrap()
-            .take_if(|key| key == name)
+            .take_if(|(key, skip)| {
+                if key != name {
+                    return false;
+                }
+                if *skip == 0 {
+                    return true;
+                }
+                *skip -= 1;
+                false
+            })
             .is_some()
         {
             self.read_failed.notify_one();

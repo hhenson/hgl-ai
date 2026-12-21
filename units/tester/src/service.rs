@@ -238,6 +238,37 @@ async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
     }
 }
 
+// A delivery can resume after the override took effect but before the
+// kit recorded its answer. Only a definitive read can justify refusal.
+async fn override_read<T, F: Future<Output = Result<T>>>(
+    h: &dyn Hub,
+    id: &str,
+    read: impl Fn() -> F,
+) -> Result<T> {
+    let attempt = || async {
+        match read().await {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<HubError>(),
+                    Some(HubError::Unreachable { .. })
+                ) =>
+            {
+                Err(e)
+            }
+            result => Ok(result),
+        }
+    };
+    match attempt().await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::warn!(%id, %e, "override read needs recovery");
+            let clock = h.clock();
+            let start = clock.now();
+            retry_on_clock(clock, start, id, std::future::pending(), attempt).await
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
@@ -676,9 +707,14 @@ impl Worker {
             judged(old) && old["kind"] == "release",
             "no verdict to replace"
         );
-        let mut reserved = self.intake.lock().await;
         let read_leader = || get(h.as_ref(), work(old));
-        let mut leader = read_leader().await?;
+        // Serialize a successful read with submission, releasing intake
+        // between attempts if the hub is unavailable.
+        let (mut reserved, mut leader) = override_read(h.as_ref(), work(old), || async {
+            let guard = self.intake.lock().await;
+            Ok((guard, read_leader().await?))
+        })
+        .await?;
         if leader.value["replaced"].is_null() {
             let id = next_id(m, "fresh");
             ensure!(
@@ -787,7 +823,7 @@ impl Worker {
     }
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
-        let d = get(h.as_ref(), id).await?;
+        let d = override_read(h.as_ref(), id, || get(h.as_ref(), id)).await?;
         let mut change = Changed {
             before: Some(d.value.clone()),
             ..Changed::default()

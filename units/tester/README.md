@@ -25,6 +25,10 @@ ID and its frozen submission. If the write acknowledgement is lost, the
 tester reserves the ID and retries reading the leader on the hub clock
 before answering. Failed successor creation keeps the reservation and
 retries the saved submission during service and on restart.
+If the kit exits before recording the answer, the tester drains active
+work, releases its lock and returns the error. Redelivery retries
+unreachable run and leader reads before answering the override.
+
 The first `again` delivery binds the request ID, fixed envelope and body
 to one retry ID in a private hub document. Renewing the timestamp, deadline
 or reply inbox returns that same run.

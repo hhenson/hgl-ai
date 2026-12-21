@@ -4,6 +4,7 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 mod cut;
+mod replay;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
     let files = BTreeMap::from([
@@ -33,13 +34,17 @@ async fn start(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
 async fn start_on(h: Arc<dyn Hub>, e: &Examples, dir: &Path) -> (Worker, Running) {
     let w = worker(dir);
     w.start(h.clone()).await.unwrap();
-    let service = Tester::service(h.clone())
+    let service = serve(h, e, &w).await;
+    (w, service)
+}
+
+async fn serve(h: Arc<dyn Hub>, e: &Examples, w: &Worker) -> Running {
+    Tester::service(h.clone())
         .boot(h.clock().now(), Some("test-a"))
         .started(h.clock().now())
         .start(Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone()))
         .await
-        .unwrap();
-    (w, service)
+        .unwrap()
 }
 
 async fn ask(p: &mut Player, service: &mut Running, contract: &str, request: &Value) -> Reply {
