@@ -1324,6 +1324,7 @@ fn rewrite_req(
 struct FaultHub {
     inner: Arc<dyn Hub>,
     fail_get: std::sync::Mutex<Option<String>>,
+    lose_create_ack: std::sync::Mutex<Option<String>>,
     lose_update_ack: std::sync::Mutex<Option<String>>,
 }
 
@@ -1423,7 +1424,23 @@ impl Hub for FaultHub {
         name: &str,
         value: Value,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.inner.doc_create(name, value).await
+        let rev = self.inner.doc_create(name, value).await?;
+        let lose = {
+            let mut slot = self.lose_create_ack.lock().unwrap();
+            if slot.as_deref() == Some(name) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if lose {
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: format!("lost create ack at {name}"),
+            });
+        }
+        Ok(rev)
     }
     async fn doc_update(
         &self,
@@ -1562,6 +1579,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
     let fault_target = Arc::new(FaultHub {
         inner: Arc::new(hub.clone()),
         fail_get: std::sync::Mutex::new(None),
+        lose_create_ack: std::sync::Mutex::new(None),
         lose_update_ack: std::sync::Mutex::new(Some(target.clone())),
     });
     let fctx = hgl_ai_kit::Ctx {
@@ -1590,6 +1608,7 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
     let fault_journal = Arc::new(FaultHub {
         inner: Arc::new(hub.clone()),
         fail_get: std::sync::Mutex::new(None),
+        lose_create_ack: std::sync::Mutex::new(None),
         lose_update_ack: std::sync::Mutex::new(Some(j4_key.clone())),
     });
     let fctx2 = hgl_ai_kit::Ctx {
@@ -1868,6 +1887,7 @@ async fn f5_supersede_propagates_hub_error_and_skips_invalid_sibling() {
     let fault = FaultHub {
         inner: Arc::new(hub.clone()),
         fail_get: std::sync::Mutex::new(Some(old.doc_name())),
+        lose_create_ack: std::sync::Mutex::new(None),
         lose_update_ack: std::sync::Mutex::new(None),
     };
     assert!(store::supersede(&fault, &cur).await.is_err());
@@ -1932,4 +1952,194 @@ async fn f6_late_override_event_does_not_unforget_a_forgotten_record() {
         serde_json::from_value(hub.doc_get(&target).await.unwrap().unwrap().value).unwrap();
     assert_eq!(stored.place, 10);
     assert!(store::read_records(&hub).await.unwrap().is_empty());
+}
+
+/// F2 (round 2): create ack lost then re-read fails; redelivery of pending journal after
+/// target write with cut on journal; redelivery of done journal with failed read; and
+/// create failure when absent retries cleanly.
+#[tokio::test]
+async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let svc = UsageService::default();
+
+    let r = reading("host-f2r2", "f2r2-acct", "20261218T160000Z");
+    let base = record_from(&r, 10);
+    let target = base.doc_name();
+    let base_val = serde_json::to_value(&base).unwrap();
+    let base_rev = hub.doc_create(&target, base_val.clone()).await.unwrap();
+
+    // Case 1: create ack lost AND the immediately following re-read fails -> still finishes Done.
+    let j1_key = rewrite_doc_name("ov-f2r2-create-lost");
+    let fault_create = Arc::new(FaultHub {
+        inner: Arc::new(hub.clone()),
+        fail_get: std::sync::Mutex::new(Some(j1_key.clone())),
+        lose_create_ack: std::sync::Mutex::new(Some(j1_key.clone())),
+        lose_update_ack: std::sync::Mutex::new(None),
+    });
+    let ctx1 = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: fault_create,
+    };
+    let (req1, ov1) = rewrite_req(
+        "ov-f2r2-create-lost",
+        "codex",
+        &r.account,
+        22.0,
+        "20261218T200000Z",
+    );
+    assert!(matches!(
+        svc.way(&ctx1, &req1, &ov1).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let j1 = hub.doc_get(&j1_key).await.unwrap().unwrap();
+    assert_eq!(j1.value["state"], "done");
+    let rec1: UsageRecord =
+        serde_json::from_value(hub.doc_get(&target).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(rec1.buckets[0].used_pct, 22.0);
+
+    // Case 1b: create cut without committing -> re-read finds None -> retries create to Done.
+    let j1b_key = rewrite_doc_name("ov-f2r2-create-cut");
+    bus.cut(&j1b_key, 0);
+    let ctx_plain = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+    let (req1b, ov1b) = rewrite_req(
+        "ov-f2r2-create-cut",
+        "codex",
+        &r.account,
+        25.0,
+        "20261218T203000Z",
+    );
+    assert!(matches!(
+        svc.way(&ctx_plain, &req1b, &ov1b).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    assert_eq!(
+        hub.doc_get(&j1b_key).await.unwrap().unwrap().value["state"],
+        "done"
+    );
+
+    // Case 2: redelivery with own journal pending after target write and cut on journal write.
+    let cur = store::load_record(&hub, &target).await.unwrap().unwrap();
+    let cur_val = serde_json::to_value(&cur.0).unwrap();
+    let b2 = vec![UsageBucket {
+        scope: "all".into(),
+        window: "5h".into(),
+        used_pct: 33.0,
+        resets_at: Some("20261218T210000Z".into()),
+    }];
+    let a2_rec = apply_rewrite(&cur.0, "ov-f2r2-pending", &b2).unwrap();
+    let a2_val = serde_json::to_value(&a2_rec).unwrap();
+    hub.doc_update(&target, a2_val.clone(), cur.1)
+        .await
+        .unwrap();
+    let j2_key = rewrite_doc_name("ov-f2r2-pending");
+    hub.doc_create(
+        &j2_key,
+        json!({
+            "state": "pending",
+            "target": target,
+            "request_id": "ov-f2r2-pending",
+            "buckets": b2,
+            "before_rev": base_rev.0,
+            "before": cur_val,
+            "after": a2_val,
+        }),
+    )
+    .await
+    .unwrap();
+    bus.cut(&j2_key, 0);
+    let (req2, ov2) = rewrite_req(
+        "ov-f2r2-pending",
+        "codex",
+        &r.account,
+        33.0,
+        "20261218T210000Z",
+    );
+    assert!(matches!(
+        svc.way(&ctx_plain, &req2, &ov2).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    assert_eq!(
+        hub.doc_get(&j2_key).await.unwrap().unwrap().value["state"],
+        "done"
+    );
+
+    // Case 3: redelivery with own journal already Done and one failed doc_get on that journal.
+    let fault_done = Arc::new(FaultHub {
+        inner: Arc::new(hub.clone()),
+        fail_get: std::sync::Mutex::new(Some(j2_key.clone())),
+        lose_create_ack: std::sync::Mutex::new(None),
+        lose_update_ack: std::sync::Mutex::new(None),
+    });
+    let ctx3 = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: fault_done,
+    };
+    assert!(matches!(
+        svc.way(&ctx3, &req2, &ov2).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+}
+
+/// F7: one unreadable rewrite journal is skipped during scan so other accounts and start()
+/// still proceed, while reading that request's own journal directly still errors.
+#[tokio::test]
+async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let bridge = bus.connect("bridge");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+
+    // Unreadable journal missing `request_id` for account X.
+    hub.doc_create(
+        &rewrite_doc_name("ov-f7-corrupt"),
+        json!({
+            "state": "pending",
+            "target": "doc.usage.account.codex.aaaaaaaaaaaa",
+            "buckets": [],
+            "before_rev": 1,
+            "before": {},
+            "after": {}
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Reading account Y succeeds.
+    let y = reading("host-f7", "acct-y", "20261218T160000Z");
+    let mut d = reading_draft(&y);
+    d.body = strip_nulls(d.body);
+    let sent = bridge.publish(d.id("f7-y")).await.unwrap();
+    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+    assert!(
+        hub.doc_get(&usage_doc_name(Runtime::Codex, &y.account))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // start() succeeds despite the unreadable journal.
+    let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+    running.stop().await.unwrap();
+
+    // Rewriting with the corrupt journal's own request id still refuses with the read error.
+    let (req, ov) = rewrite_req(
+        "ov-f7-corrupt",
+        "codex",
+        "aaaaaaaaaaaa",
+        10.0,
+        "20261218T200000Z",
+    );
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Refused(ref why) if why.contains("ov-f7-corrupt")
+    ));
 }

@@ -75,25 +75,35 @@ fn is_retryable(err: &HubError) -> bool {
     )
 }
 
-async fn read_journal(
+async fn read_journal_opt(
     hub: &dyn Hub,
     key: &str,
     retry_hub: bool,
-) -> Result<(Revision, RewriteJournal)> {
+) -> Result<Option<(Revision, RewriteJournal)>> {
     loop {
         match hub.doc_get(key).await {
             Ok(Some(doc)) => {
                 let journal =
                     serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
-                return Ok((doc.revision, journal));
+                return Ok(Some((doc.revision, journal)));
             }
-            Ok(None) => anyhow::bail!("journal {key} disappeared"),
+            Ok(None) => return Ok(None),
             Err(e) if retry_hub && is_retryable(&e) => {
                 tokio::task::yield_now().await;
             }
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+async fn read_journal(
+    hub: &dyn Hub,
+    key: &str,
+    retry_hub: bool,
+) -> Result<(Revision, RewriteJournal)> {
+    read_journal_opt(hub, key, retry_hub)
+        .await?
+        .with_context(|| format!("journal {key} disappeared"))
 }
 
 impl UsageService {
@@ -103,13 +113,16 @@ impl UsageService {
     }
 
     /// Settle pending rewrite journals (all, or those for `target`). Caller holds `write_lock`.
+    /// Unreadable journals are logged and passed over so one bad entry cannot stall other accounts.
     async fn settle_pending(&self, hub: &dyn Hub, target_filter: Option<&str>) -> Result<()> {
         for key in hub.doc_keys(REWRITE_PREFIX).await? {
             let Some(doc) = hub.doc_get(&key).await? else {
                 continue;
             };
-            let journal: RewriteJournal =
-                serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
+            let Ok(journal) = serde_json::from_value::<RewriteJournal>(doc.value) else {
+                tracing::warn!(key, "skipping an unreadable rewrite journal");
+                continue;
+            };
             if let RewriteJournal::Pending { ref target, .. } = journal
                 && target_filter.is_none_or(|wanted| wanted == target)
             {
@@ -281,14 +294,19 @@ impl UsageService {
         let target = usage_doc_name(runtime, &account);
         let journal_key = rewrite_doc_name(&req.env.id);
         let _guard = self.write_lock.lock().await;
+
+        // Finish this request's own journal with hub-error retries before settling others.
+        if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await? {
+            return self
+                .finish_journal(hub, &journal_key, jrev, journal, true)
+                .await;
+        }
         self.settle_pending(hub, Some(&target)).await?;
 
         loop {
-            if let Some(jdoc) = hub.doc_get(&journal_key).await? {
-                let journal: RewriteJournal = serde_json::from_value(jdoc.value)
-                    .with_context(|| format!("reading {journal_key}"))?;
+            if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await? {
                 return self
-                    .finish_journal(hub, &journal_key, jdoc.revision, journal, true)
+                    .finish_journal(hub, &journal_key, jrev, journal, true)
                     .await;
             }
 
@@ -346,17 +364,16 @@ impl UsageService {
                 }
                 Err(HubError::Conflict { .. }) => continue,
                 Err(HubError::Unreachable { .. }) => {
-                    // The journal create may have committed before its ack was lost.
-                    if let Ok(Some(jdoc)) = hub.doc_get(&journal_key).await {
-                        let journal: RewriteJournal = serde_json::from_value(jdoc.value)
-                            .with_context(|| format!("reading {journal_key}"))?;
+                    // The journal create may have committed before its ack was lost:
+                    // retry reading until found (finish it) or known absent (create again).
+                    tokio::task::yield_now().await;
+                    if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await?
+                    {
                         return self
-                            .finish_journal(hub, &journal_key, jdoc.revision, journal, true)
+                            .finish_journal(hub, &journal_key, jrev, journal, true)
                             .await;
                     }
-                    return Err(anyhow::anyhow!(
-                        "hub unreachable while creating {journal_key}"
-                    ));
+                    continue;
                 }
                 Err(e) => return Err(e.into()),
             }
