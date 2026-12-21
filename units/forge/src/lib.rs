@@ -4,6 +4,7 @@ use http::{Reply, Request, Transport};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 pub mod adaptor;
+mod comparison;
 mod fact;
 pub mod http;
 mod merge_event;
@@ -22,6 +23,10 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0} changed during pagination")]
     ListingChanged(String),
+    #[error("{0} exceeded the page limit")]
+    PageLimit(String),
+    #[error("incomplete comparison: {0}")]
+    IncompleteComparison(String),
     #[error("response too large")]
     ResponseTooLarge,
     #[error("unsupported: {0}")]
@@ -213,10 +218,7 @@ impl ForgejoForge {
             }
         }
         if Some(items.len()) != total {
-            return Err(resp(
-                what,
-                "incomplete list (fewer items than X-Total-Count)",
-            ));
+            return Err(Error::PageLimit(what.into()));
         }
         Ok(Some(items))
     }

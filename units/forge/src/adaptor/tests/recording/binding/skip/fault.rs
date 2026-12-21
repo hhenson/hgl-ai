@@ -1,0 +1,136 @@
+//! MemoryHub::cut interrupts writes. Also simulate an unreadable
+//! document or one transient failure for each selected read.
+use hgl_ai_kit::{
+    Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, NoteInbox, Place, Revision,
+    Revisions, Seat, SendReceipt, Time, hub::Result,
+};
+use serde_json::Value;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::Notify;
+
+pub(super) struct FailReads {
+    pub hub: Arc<dyn Hub>,
+    pub invalid: Option<&'static str>,
+    pub reads: Mutex<VecDeque<String>>,
+    pub failed: Notify,
+}
+
+impl FailReads {
+    pub fn new(hub: Arc<dyn Hub>) -> Self {
+        Self {
+            hub,
+            invalid: None,
+            reads: Default::default(),
+            failed: Default::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Hub for FailReads {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+
+    async fn publish(&self, event: Draft) -> Result<SendReceipt> {
+        let sent = self.hub.publish(event).await;
+        if sent.is_err() {
+            self.failed.notify_one();
+        }
+        sent
+    }
+
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        self.hub.answer(request, body).await
+    }
+
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        self.hub.consume(durable, filters).await
+    }
+
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.hub.fetch(id).await
+    }
+
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        if self.invalid == Some(name) {
+            return Err(HubError::Invalid("unreadable document".into()));
+        }
+        let fail = {
+            let mut reads = self.reads.lock().unwrap();
+            if reads.front().is_some_and(|next| next == name) {
+                reads.pop_front();
+                true
+            } else {
+                false
+            }
+        };
+        if fail {
+            self.failed.notify_one();
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "one failed document read".into(),
+            });
+        }
+        self.hub.doc_get(name).await
+    }
+
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.hub.doc_create(name, value).await
+    }
+
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.hub.doc_update(name, value, revision).await
+    }
+
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.hub.doc_keys(prefix).await
+    }
+}

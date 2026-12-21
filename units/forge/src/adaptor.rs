@@ -24,6 +24,8 @@ use url::{Host, Url};
 use super::ForgejoForge;
 use crate::{Result, http::Http, invalid, private_text};
 mod read;
+mod ready;
+pub use ready::Assignment;
 mod record;
 
 mod normalize;
@@ -39,6 +41,8 @@ pub struct Settings {
     pub hub: HubSettings,
     pub url: String,
     pub events: Vec<String>,
+    #[serde(default)]
+    pub ready: Vec<Assignment>,
     pub secret_file: String,
     pub token_file: String,
     pub api_base: String,
@@ -59,6 +63,7 @@ struct Ingress {
     key: Hmac<Sha256>,
     main_branch: String,
     subscriptions: Vec<String>,
+    ready: Vec<Assignment>,
     review_bot: String,
     repos: BTreeMap<String, ForgejoForge>,
     hub: Arc<dyn Hub>,
@@ -104,6 +109,7 @@ impl Receiver {
         {
             return Err(invalid("no supported webhook subscriptions"));
         }
+        ready::validate(cfg)?;
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -158,6 +164,7 @@ impl Receiver {
                 key,
                 main_branch: cfg.main_branch.clone(),
                 subscriptions: cfg.events.clone(),
+                ready: cfg.ready.clone(),
                 review_bot: cfg.review_bot.clone(),
                 repos,
                 hub,
@@ -170,12 +177,31 @@ impl Receiver {
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
         let service = async move {
-            ingress.reconcile().await?;
+            use futures::stream::{FuturesUnordered, StreamExt};
+            let mut refresh = ingress
+                .reconcile()
+                .await?
+                .into_iter()
+                .map(|(repo, number)| ingress.refresh(repo, number))
+                .collect::<FuturesUnordered<_>>();
+            let mut workers = ready::workers(&ingress);
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
+                .consume(&[ready::SUBJECT])
                 .ways(&["read"])
-                .start(read::Reader(ingress))
+                .start(read::Reader(ingress.clone()))
                 .await?;
-            running.join().await?;
+            let service = running.join();
+            tokio::pin!(service);
+            loop {
+                tokio::select! {
+                    result = &mut service => break result?,
+                    Some(()) = refresh.next() => (),
+                    Some(result) = workers.join_next() => {
+                        result?;
+                        anyhow::bail!("forge Ready worker stopped");
+                    }
+                }
+            }
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {

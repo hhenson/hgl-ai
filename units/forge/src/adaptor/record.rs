@@ -10,6 +10,16 @@ use std::collections::BTreeMap;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
+// finish_request retries 503 inline. Return unreadable or inaccessible
+// documents to the kit instead of trapping the handler in that loop.
+fn lookup_error(error: hgl_ai_kit::HubError) -> StatusCode {
+    if super::read::transient_lookup(&error) {
+        UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 fn text(body: &mut Value, field: &str, value: &Value, max: usize, cut: &str) {
     if let Some(s) = value.as_str() {
         let mut n = s.len().min(max);
@@ -246,6 +256,12 @@ async fn draft(
             _ => digest(&(&body, &about, updated)),
         },
     });
+    // The association supplements a current read. Keep the same PR cursor
+    // and comparison value as an ordinary webhook so its replay is a no-op.
+    if let Some(binding) = event.binding {
+        about.issue = Some(binding.issue);
+        bind_files(&mut body, &binding.files);
+    }
     let id = format!("forge-{}", digest(&(event.id, &about, read)));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
@@ -312,6 +328,44 @@ pub(super) fn key(repo: &str, number: u64) -> String {
 
 fn read_key(id: &str) -> String {
     format!("doc.forge.read.{}", digest(id))
+}
+
+fn bind_files(body: &mut Value, files: &[String]) {
+    body["files"] = json!(files);
+    body["whole"] = json!(true);
+}
+
+// Before creating a PR, reserve the widest possible PR number and
+// mergeability value. Use the same wire encoder as publication, including
+// the envelope and escaped file names. A whole comparison cannot be cut.
+pub(super) fn check_binding(
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    head: &str,
+    files: &[String],
+) -> Outcome<()> {
+    if files.iter().map(String::len).sum::<usize>() > MAX_MESSAGE_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut body = json!(ForgeFact::PullRequestOpened);
+    body["mergeable"] = json!(false);
+    bind_files(&mut body, files);
+    Record {
+        state: None,
+        historical: false,
+        kind: "evt.forge.pr".into(),
+        id: format!("forge-{}", digest(&head)),
+        about: About {
+            repo: Some(repo.into()),
+            issue: Some(issue),
+            pr: Some(u64::MAX),
+            head: Some(head.into()),
+            ..Default::default()
+        },
+        body,
+    }
+    .validate(hub)
 }
 
 impl Record {
@@ -442,7 +496,7 @@ impl Record {
 
     async fn finish(&self, hub: &dyn Hub, recovering: bool) -> Outcome<()> {
         let key = self.receipt();
-        let seen = recovering && hub.doc_get(&key).await.map_err(|_| UNAVAILABLE)?.is_some();
+        let seen = recovering && hub.doc_get(&key).await.map_err(lookup_error)?.is_some();
         if !seen {
             if self.historical {
                 let evidence = json!({"historical_push":self.body["push"], "about":self.about});
@@ -452,7 +506,7 @@ impl Record {
                 return Ok(());
             }
             let previous = if recovering {
-                hub.fetch(&self.id).await.map_err(|_| UNAVAILABLE)?
+                hub.fetch(&self.id).await.map_err(lookup_error)?
             } else {
                 None
             };
@@ -478,7 +532,7 @@ impl Record {
         }
         if let Some(state) = &self.state {
             let value = self.cursor(state);
-            match hub.doc_get(&state.key).await.map_err(|_| UNAVAILABLE)? {
+            match hub.doc_get(&state.key).await.map_err(lookup_error)? {
                 Some(doc) if doc.value == value => return Ok(()),
                 Some(doc) => hub.doc_update(&state.key, value, doc.revision).await,
                 None => hub.doc_create(&state.key, value).await,
@@ -520,7 +574,7 @@ async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
     if hub
         .doc_get(&rejected)
         .await
-        .map_err(|_| UNAVAILABLE)?
+        .map_err(lookup_error)?
         .is_none()
     {
         put(hub, &rejected, value, None).await?;
@@ -551,13 +605,13 @@ async fn drain(
         value = if let Some((name, at)) = pending.next {
             hub.doc_get_at(&name, at)
                 .await
-                .map_err(|_| UNAVAILABLE)?
+                .map_err(lookup_error)?
                 .ok_or(UNAVAILABLE)?
                 .value
         } else {
             if let Some(request) = pending.request {
                 let name = read_key(&request);
-                if hub.doc_get(&name).await.map_err(|_| UNAVAILABLE)?.is_none() {
+                if hub.doc_get(&name).await.map_err(lookup_error)?.is_none() {
                     put(hub, &name, json!(key), None).await?;
                 }
             }
@@ -568,10 +622,54 @@ async fn drain(
     Ok(revision)
 }
 
+// ':' is outside the kit ID alphabet, so a read override cannot
+// impersonate a leased request. The same tag follows every batch link.
+const UNSKIP: &str = "unskip:";
+pub(super) fn unskip_request(id: &str) -> String {
+    format!("{UNSKIP}{id}")
+}
+
+// A watch starts at the current revision, including a receipt written
+// between these reads. The receipt can survive a lost final cursor clear.
+pub(super) async fn wait_for_unskip(hub: &dyn Hub, key: &str) -> Outcome<()> {
+    use futures::StreamExt;
+    if let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)?
+        && let Some(request) = doc.value["request"].as_str()
+        && request.starts_with(UNSKIP)
+    {
+        let mut receipts = hub
+            .doc_watch(&read_key(request))
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let receipt = receipts
+            .next()
+            .await
+            .ok_or(UNAVAILABLE)?
+            .map_err(|_| UNAVAILABLE)?;
+        if receipt.value != key {
+            return Err(BAD);
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
+    // Only the kit's unskip handler may finish this batch. Keep its
+    // place in PR order across a restart or a lease takeover. A durable
+    // completion receipt means only clearing the last link remains.
+    if let Some(request) = doc.value["request"].as_str()
+        && request.starts_with(UNSKIP)
+    {
+        if !recorded(hub, key, request).await? {
+            return Err(StatusCode::LOCKED);
+        }
+        return put(hub, key, Value::Null, Some(doc.revision))
+            .await
+            .map(Some);
+    }
     drain(hub, key, doc.value, doc.revision, true)
         .await
         .map(Some)
@@ -581,7 +679,7 @@ async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
     match hub
         .doc_get(&read_key(request))
         .await
-        .map_err(|_| UNAVAILABLE)?
+        .map_err(lookup_error)?
     {
         Some(doc) if doc.value != key => Err(BAD),
         doc => Ok(doc.is_some()),
@@ -594,7 +692,7 @@ pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcom
     if recorded(hub, key, request).await? {
         return Ok(true);
     }
-    if let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)?
+    if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
         drain(hub, key, doc.value, doc.revision, true).await?;
