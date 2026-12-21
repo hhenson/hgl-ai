@@ -243,6 +243,13 @@ async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
     }
 }
 
+fn unreachable(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<HubError>(),
+        Some(HubError::Unreachable { .. })
+    )
+}
+
 // A delivery can resume after a write took effect but before the
 // kit recorded its answer. Retry reads and idempotent operations only.
 async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
@@ -250,48 +257,28 @@ async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     id: &str,
     operation: impl Fn() -> F,
 ) -> Result<T> {
-    retry_until(h, id, None, operation).await
+    match operation().await {
+        Err(e) if unreachable(&e) => {
+            tracing::warn!(%id, %e, "delivery needs recovery");
+            retry_failed(h, id, h.clock().now(), operation).await
+        }
+        result => result,
+    }
 }
 
-async fn retry_until<T, F: Future<Output = Result<T>>>(
+async fn retry_failed<T, F: Future<Output = Result<T>>>(
     h: &dyn Hub,
     id: &str,
-    until: Option<hgl_ai_kit::Time>,
+    start: hgl_ai_kit::Time,
     operation: impl Fn() -> F,
 ) -> Result<T> {
-    let clock = h.clock();
-    ensure!(
-        until.is_none_or(|t| clock.now() < t),
-        "late: request expired"
-    );
-    let attempt = || async {
+    retry_on_clock(h.clock(), start, id, std::future::pending(), || async {
         match operation().await {
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<HubError>(),
-                    Some(HubError::Unreachable { .. })
-                ) =>
-            {
-                Err(e)
-            }
+            Err(e) if unreachable(&e) => Err(e),
             result => Ok(result),
         }
-    };
-    match attempt().await {
-        Ok(result) => result,
-        Err(e) => {
-            tracing::warn!(%id, %e, "delivery needs recovery");
-            let start = clock.now();
-            let expired = async {
-                match until {
-                    Some(end) => clock.until(end).await,
-                    None => std::future::pending().await,
-                }
-                bail!("late: request expired")
-            };
-            retry_on_clock(clock.clone(), start, id, expired, attempt).await
-        }
-    }
+    })
+    .await
 }
 
 // The kit binds the request ID to the fixed envelope and body. Preserve
@@ -495,19 +482,40 @@ impl Worker {
         self.queue(h, r, delivery).await
     }
 
+    fn check_replay(old: &Value, r: &Value) -> Result<()> {
+        ensure!(
+            plan::same_ask(&old["asked"], &r["asked"])
+                && old["replaces"] == r["replaces"]
+                && old["retry_of"] == r["retry_of"]
+                && old["retry_request"] == r["retry_request"],
+            "run id is already taken"
+        );
+        Ok(())
+    }
+
     async fn queue(&self, h: &dyn Hub, r: Value, delivery: bool) -> Result<Reply> {
         let id = Self::check_submission(&r)?;
-        // Serialize this ID through readback and dispatch. Never wait on
-        // its hub reply while holding intake for unrelated IDs.
-        let _queue = self.queues.get(id.into()).acquire_owned().await?;
-        ensure!(
-            !self.intake.lock().await.contains(id) || r["replaces"].is_string(),
-            "replacement id reserved"
-        );
         let mut reply = Reply {
             value: Some(json!({"id":id})),
             ..Reply::accepted()
         };
+        // The kit serves requests serially. While another writer owns
+        // dispatch, a visible row is enough to answer a renewal or collision.
+        let _queue = tokio::select! {
+            biased;
+            permit = self.queues.get(id.into()).acquire_owned() => permit?,
+            row = async {
+                let mut rows = h.doc_watch(&key(id)).await?;
+                rows.next().await.context("run watch ended")?.map_err(anyhow::Error::from)
+            }, if delivery => {
+                Self::check_replay(&row?.value, &r)?;
+                return Ok(reply.repeated());
+            }
+        };
+        ensure!(
+            !self.intake.lock().await.contains(id) || r["replaces"].is_string(),
+            "replacement id reserved"
+        );
         let queued = match h.doc_create(&key(id), r.clone()).await {
             Ok(_) => true,
             // A lost create reply needs the same proof as redelivery.
@@ -524,13 +532,7 @@ impl Worker {
                     return Err(e.into());
                 };
                 let old = doc.value;
-                ensure!(
-                    plan::same_ask(&old["asked"], &r["asked"])
-                        && old["replaces"] == r["replaces"]
-                        && old["retry_of"] == r["retry_of"]
-                        && old["retry_request"] == r["retry_request"],
-                    "run id is already taken"
-                );
+                Self::check_replay(&old, &r)?;
                 reply.repeated = true;
                 old["status"] == "queued" && old["host"] == self.lane.cfg.host
             }

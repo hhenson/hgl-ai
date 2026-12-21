@@ -24,6 +24,36 @@ fn worker(root: &Path) -> Worker {
     Worker::new(Lane::new(cfg).unwrap())
 }
 
+#[tokio::test]
+async fn invalid_binding_stops_recovery_after_a_transient_read() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = crate::cut::Cut::new(p.connect("tester"));
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let name = "doc.tester.request.inconsistent";
+    let id = "20261218-181501-123456";
+    h.doc_create(
+        name,
+        json!({"id":"other","submission":{"host":"test-a","id":id}}),
+    )
+    .await
+    .unwrap();
+    let known = BTreeSet::new();
+    h.fail_next_read(name);
+    let error = w
+        .restore_binding(h.as_ref(), name, &known)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<HubError>(),
+        Some(HubError::Unreachable { .. })
+    ));
+    // Only Err schedules a further attempt, including on the retry path.
+    w.restore_binding(h.as_ref(), name, &known).await.unwrap();
+    assert!(h.doc_get(&key(id)).await.unwrap().is_none());
+}
+
 async fn running(p: &Player, h: &dyn Hub) -> (Value, Summary) {
     let mut ready = p
         .contracts

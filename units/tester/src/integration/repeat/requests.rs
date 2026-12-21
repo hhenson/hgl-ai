@@ -48,7 +48,20 @@ async fn held_recovery_create_allows_other_recovery_intake_and_log() {
     // Fail at the lock boundary instead of waiting forever on a regression.
     w.assert_intake_free();
     later_read.open();
-    let accepted = ask(&mut p, &mut service, RUN, &new).await;
+    // The kit awaits each handler inline. Put the renewal first so the
+    // later request cannot get through until the renewal has answered.
+    let mut renewal = original.clone();
+    renewal["env"]["reply"] = "_INBOX.bridge.renewed".into();
+    let mut short = new.clone();
+    let deadline = message(&new).env.until.unwrap() - Duration::seconds(1);
+    short["env"]["until"] = hgl_ai_kit::clock::utc_stamp(deadline).into();
+    let before = p.hub.replies().len();
+    let same = p.give_raw(RUN, &renewal).unwrap();
+    let other = p.give_raw(RUN, &short).unwrap();
+    let repeated = answer(&p, &mut service, &renewal, before, same).await;
+    assert!(repeated.repeated);
+    assert_eq!(repeated.value, Some(json!({"id":first})));
+    let accepted = answer(&p, &mut service, &short, before, other).await;
     assert_eq!(accepted.state, State::Accepted);
     assert_eq!(accepted.value, Some(json!({"id":fresh})));
     check_log(&mut p, &mut service, h.as_ref()).await;
@@ -70,21 +83,18 @@ async fn held_recovery_create_allows_other_recovery_intake_and_log() {
         "queued"
     );
 
-    // A different ask for the held ID reaches its binding before release.
-    // It must not dispatch or replace the recovery's submission.
+    // A different ask must also resolve against the visible row without
+    // waiting for the acknowledgement or dispatching the recovery's run.
     let mut collision = original.clone();
     collision["env"]["id"] = "different".into();
     collision["body"]["times"] = 2.into();
-    let mut binding = h.doc_watch("doc.tester.request.different").await.unwrap();
-    let before = p.hub.replies().len();
-    let place = p.give_raw(RUN, &collision).unwrap();
-    assert_eq!(binding.next().await.unwrap().unwrap().value["id"], first);
-    assert!(!service.status().settled.contains(&place));
-    held.send(()).unwrap();
     assert_eq!(
-        answer(&p, &mut service, &collision, before, place).await,
+        ask(&mut p, &mut service, RUN, &collision).await,
         Reply::refused("run id is already taken")
     );
+    assert!(h.clock().now() < deadline);
+    p.clock.set(deadline);
+    held.send(()).unwrap();
     w.finish_discovery().await;
     w.drained().await;
     for req in [&original, &next, &new] {
@@ -378,6 +388,73 @@ async fn held_log_read_expires_before_the_leader_read() {
     assert_eq!(reply, Reply::refused("late: request expired"));
     service.stop().await.unwrap();
     w.shutdown().await;
+}
+
+#[tokio::test]
+async fn timed_out_binding_visible_after_empty_readback_survives_expiry() {
+    uncertain_binding(true).await;
+}
+
+#[tokio::test]
+async fn absent_binding_at_expiry_excludes_late_commit_and_allows_renewal() {
+    uncertain_binding(false).await;
+}
+
+async fn uncertain_binding(committed: bool) {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    w.finish_discovery().await;
+    let mut req = custom(&p, &built);
+    let name = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
+    let until = message(&req).env.until.unwrap();
+    p.clock.set(until - Duration::seconds(1));
+    let run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+        .await
+        .unwrap();
+    let id = &run["id"];
+    p.hub.cut(&name, 0);
+    let empty = p.hub.gate(&format!("get:{name}"));
+    let place = p.give_raw(RUN, &req).unwrap();
+    empty.reached().await;
+    assert!(h.doc_get(&name).await.unwrap().is_none());
+    // The hub took its empty snapshot before the delayed create committed.
+    empty.open();
+    p.clock.set(until);
+    let binding = json!({"id":id,"submission":run});
+    if committed {
+        h.doc_create(&name, binding.clone()).await.unwrap();
+    }
+    let reply = answer(&p, &mut service, &req, 0, place).await;
+    req["env"]["until"] = hgl_ai_kit::clock::utc_stamp(until + Duration::minutes(1)).into();
+    let reply = if committed {
+        reply
+    } else {
+        assert_eq!(reply, Reply::refused("late: request expired"));
+        assert!(
+            crate::service::records(h.as_ref())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            h.doc_create(&name, binding).await,
+            Err(hgl_ai_kit::HubError::Conflict { .. })
+        ));
+        ask(&mut p, &mut service, RUN, &req).await
+    };
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    assert_eq!(reply.value, Some(json!({"id":id})));
+    w.drained().await;
+    assert_eq!(ask(&mut p, &mut service, RUN, &req).await, reply.repeated());
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert_eq!(events(&p, "note.test").len(), 1);
+    server.abort();
 }
 
 #[tokio::test]

@@ -42,7 +42,7 @@ impl Worker {
         )
         .await?;
         let id = Self::check_submission(&plan)?;
-        let run = retry_until(h, &m.env.id, m.env.until, || bind(h, m, id, &plan)).await?;
+        let run = bind(h, m, id, &plan).await?;
         self.submit_bound(h, run).await
     }
 
@@ -121,7 +121,10 @@ impl Worker {
         let names = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => return Ok(()),
-            result = h.doc_keys(prefix) => result?,
+            result = h.doc_keys(prefix) => match result {
+                Ok(names) => names,
+                Err(e) => return binding_error(prefix, e.into()),
+            },
         };
         // Bound outstanding hub calls independently of test execution
         // slots. One slow binding cannot monopolize the scan.
@@ -145,6 +148,13 @@ impl Worker {
         name: &str,
         known: &BTreeSet<String>,
     ) -> Result<()> {
+        match self.queue_binding(h, name, known).await {
+            Ok(()) => Ok(()),
+            Err(e) => binding_error(name, e),
+        }
+    }
+
+    async fn queue_binding(&self, h: &dyn Hub, name: &str, known: &BTreeSet<String>) -> Result<()> {
         // Shutdown can cancel a read, but must let a queue write finish.
         let mut stop = self.stop.subscribe();
         let doc = tokio::select! {
@@ -167,16 +177,72 @@ impl Worker {
         ensure!(doc.value["id"] == id, "binding names another run");
         // On a later attempt the run may already exist, including after
         // a lost create acknowledgement. Only resume a matching queued run.
-        if let Err(e) = self.queue(h, run, false).await {
-            if matches!(
-                e.downcast_ref::<HubError>(),
-                Some(HubError::Unreachable { .. })
-            ) {
-                return Err(e);
+        self.queue(h, run, false).await.map(|_| ())
+    }
+}
+
+// Both discovery and its retry task reschedule only transient failures.
+fn binding_error(name: &str, e: anyhow::Error) -> Result<()> {
+    if unreachable(&e) {
+        return Err(e);
+    }
+    tracing::warn!(%name, %e, "cannot restore saved submission");
+    Ok(())
+}
+
+// Only an expiry marker can be replaced. An empty read after a timeout
+// cannot prove the write failed. At expiry, race the exact same precondition
+// with an inert marker so a refusal rules out any later commit.
+async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> Result<Value> {
+    let expired = || m.env.until.is_some_and(|t| h.clock().now() >= t);
+    let winner = || async { h.doc_get(name).await?.context("missing request binding") };
+    let mut expected = None;
+    loop {
+        ensure!(!expired(), "late: request expired");
+        let write = |value| async move {
+            match expected {
+                None => h.doc_create(name, value).await,
+                Some(rev) => h.doc_update(name, value, rev).await,
             }
-            tracing::warn!(%name, %e, "cannot queue saved submission");
+        };
+        let resolve = || async {
+            let late = expired();
+            let value = if late {
+                json!({"expired":true})
+            } else {
+                binding.clone()
+            };
+            match write(value).await {
+                Ok(_) if late => bail!("late: request expired"),
+                Ok(_) => Ok(None),
+                Err(HubError::Conflict { .. }) => Ok(Some(winner().await?)),
+                Err(e) => Err(e.into()),
+            }
+        };
+        let saved = match write(binding.clone()).await {
+            Ok(_) => return Ok(binding),
+            Err(HubError::Conflict { .. }) => {
+                before_deadline(h, m, retry_unreachable(h, &m.env.id, winner)).await?
+            }
+            Err(HubError::Unreachable { .. }) => {
+                let start = h.clock().now();
+                match h.doc_get(name).await {
+                    Ok(Some(doc)) if Some(doc.revision) != expected => doc,
+                    Ok(_) | Err(HubError::Unreachable { .. }) => {
+                        let Some(doc) = retry_failed(h, &m.env.id, start, resolve).await? else {
+                            return Ok(binding);
+                        };
+                        doc
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if saved.value["expired"] != true {
+            return Ok(saved.value);
         }
-        Ok(())
+        expected = Some(saved.revision);
     }
 }
 
@@ -195,26 +261,7 @@ async fn bind(h: &dyn Hub, m: &Message, proposed: &str, plan: &Value) -> Result<
         serde_json::to_vec(&binding)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
         "binding exceeds hub document limit"
     );
-    ensure!(
-        m.env.until.is_none_or(|t| h.clock().now() < t),
-        "late: request expired"
-    );
-    let mut first = match h.doc_create(&name, binding).await {
-        Ok(_) => return Ok(plan.clone()),
-        Err(e @ (HubError::Conflict { .. } | HubError::Unreachable { .. })) => {
-            let read = retry_unreachable(h, &m.env.id, || async { Ok(h.doc_get(&name).await?) });
-            // A definite conflict wrote nothing. Only a lost acknowledgement
-            // requires us to resolve the write even after the deadline.
-            if matches!(e, HubError::Conflict { .. }) {
-                before_deadline(h, m, read).await?
-            } else {
-                read.await?
-            }
-            .ok_or(e)?
-            .value
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let mut first = save_binding(h, m, &name, binding).await?;
     let id = field(&first, "id")?.to_owned();
     let mut run = first["submission"].take();
     let saved = if first["ask"].is_object() {

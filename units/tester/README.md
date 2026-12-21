@@ -47,13 +47,17 @@ Run `test override` alone to list the available ways offline.
 For `run`, `again` and `log`, the request deadline stops both in-flight
 reads and retries, including reads after a definite binding conflict.
 Before queuing work, `run` and `again` save the submission with the request
-ID in a private hub document. After a lost write acknowledgement the
-tester checks the saved value even past expiry. At startup the worker
-checks bindings concurrently in the background and queues missing runs
-without waiting for redelivery. An unreachable binding retries on the
-hub clock while the kit answers requests. A pending queue write holds
-only its run ID through readback and dispatch. Renewing the timestamp,
-deadline or reply inbox returns that same run.
+ID in a private hub document. After a lost acknowledgement, an empty
+read can race a delayed write. At expiry the tester tries to write an
+expiry marker under the same condition. If the submission won, the
+tester finishes it. If the marker won, it blocks the delayed write and
+a renewed request can replace the marker by revision.
+
+At startup the worker checks bindings concurrently and queues missing
+runs without waiting for redelivery. Unreachable bindings retry on the
+hub clock. Invalid bindings are reported once per scan. While a run
+create awaits acknowledgement, the kit can answer renewals and reject
+collisions from the visible row. The writer still owns dispatch.
 
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
