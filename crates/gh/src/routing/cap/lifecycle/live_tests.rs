@@ -57,7 +57,7 @@ async fn publish(bus: &Bus, history: &mut History) -> Snapshot {
         allowance: RateLimit::unmetered(),
     };
     let forge = crate::forge::by_repo(&fx.gh, &fx.s, bus);
-    fx.run(history.publish(&forge, bus, &fx.s, &round, Duration::from_secs(60)))
+    fx.run(history.publish(&forge, bus, &fx.s, &round, || 60))
         .await
         .unwrap()
         .0

@@ -874,10 +874,12 @@ where
                         b,
                         s,
                         round,
-                        crate::cap::RoundTiming {
-                            interval: o.interval,
-                            started: round_started,
-                            previous_work: previous_round_work,
+                        || {
+                            crate::cap::capacity_cadence_secs(
+                                o.interval,
+                                round_started.elapsed(),
+                                previous_round_work,
+                            )
                         },
                     )),
                 )

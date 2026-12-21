@@ -1,7 +1,7 @@
 //! Repository capacity (ROLE-26). Count work through landing, including
 //! assignments the bridge has not yet admitted. All consumers use the same row.
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hgl_ai_bus::{Bus, StreamNote, TickClock, UtcClock};
 use hgl_ai_proto::capacity::{self, Assignment, KEY, Pull, Row, Snapshot};
@@ -440,13 +440,11 @@ pub(crate) struct History {
     git: BTreeMap<String, check::RoundGit>,
 }
 
-pub(crate) struct RoundTiming {
-    pub interval: Duration,
-    pub started: Instant,
-    pub previous_work: Duration,
-}
-
-fn capacity_cadence_secs(interval: Duration, work: Duration, previous_work: Duration) -> u64 {
+pub(crate) fn capacity_cadence_secs(
+    interval: Duration,
+    work: Duration,
+    previous_work: Duration,
+) -> u64 {
     // A healthy cycle includes both work and the post-round wait. Use the last
     // completed round as well, since work after publication also delays the next
     // snapshot.
@@ -467,7 +465,7 @@ impl History {
         bus: &Bus,
         s: &Settings,
         round: &Round,
-        timing: RoundTiming,
+        cadence_secs: impl FnOnce() -> u64,
     ) -> Result<(Snapshot, Work)> {
         let observed = UtcClock.now_secs();
         let hosts = bus.hosts().await?;
@@ -599,9 +597,7 @@ impl History {
         // An admitted tree may disappear before the next round. Its original
         // inbox acknowledgement is not an end marker.
         self.pending.clone_from(&snapshot.pending);
-        let round_work = timing.started.elapsed();
-        snapshot.cadence_secs =
-            capacity_cadence_secs(timing.interval, round_work, timing.previous_work);
+        snapshot.cadence_secs = cadence_secs();
         store::put_latest(
             bus,
             KEY,
@@ -1935,7 +1931,7 @@ mod live_tests {
                 allowance: RateLimit::unmetered(),
             };
             let (published, _) = History::default()
-                .publish(&forge, &bus, &fx.s, &round, Duration::from_secs(60))
+                .publish(&forge, &bus, &fx.s, &round, || 60)
                 .await
                 .unwrap();
             assert_eq!(published.pending.len(), 2);
