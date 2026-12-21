@@ -1,5 +1,6 @@
 use axum::http::StatusCode;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::{ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, http, sha_at};
 
@@ -8,25 +9,16 @@ use super::{Target, UPSTREAM};
 struct History {
     initial: String,
     updates: Vec<Value>,
-    // The two most recent status actions for this PR, newest first.
-    statuses: Vec<Value>,
+    // A later reopen need not have a push of its own. Keep the feed
+    // position of each reopen keyed by both timeline comment IDs.
+    reopens: BTreeMap<(u64, u64), u64>,
 }
 
 impl History {
-    // Forgejo records the timeline comment ID in each status action.
-    // Only the action's own ID orders it relative to branch updates.
     fn reopen_action(&self, close: u64, reopen: u64) -> Option<(u64, u64)> {
-        let [opened, closed] = self.statuses.as_slice() else {
-            return None;
-        };
-        if opened["op_type"] != "reopen_pull_request"
-            || opened["comment_id"] != reopen
-            || closed["op_type"] != "close_pull_request"
-            || closed["comment_id"] != close
-        {
-            return None;
-        }
-        Some((reopen, opened["id"].as_u64()?))
+        self.reopens
+            .get(&(close, reopen))
+            .map(|&action| (reopen, action))
     }
 
     // A push queued before POST can appear just after create in the
@@ -350,7 +342,8 @@ async fn history(
     // Read the newest-first feed through the last ref activity before
     // creation. Reject shifted pages instead of counting a move twice.
     let mut updates = Vec::new();
-    let mut statuses = Vec::new();
+    let mut reopens = BTreeMap::new();
+    let mut pending_reopen = None;
     let mut opened = false;
     let mut last_id = None;
     let mut count = 0;
@@ -390,15 +383,19 @@ async fn history(
                         .is_some_and(|fields| fields.first() == Some(&number))
                 })
             };
-            if !opened
-                && statuses.len() < 2
-                && matches!(
-                    row["op_type"].as_str(),
-                    Some("close_pull_request" | "reopen_pull_request")
-                )
-                && this_pr()
-            {
-                statuses.push(row);
+            // Newest first, so a reopen precedes its close. Pair only
+            // adjacent status actions for this PR, even across pages.
+            if !opened && row["op_type"] == "reopen_pull_request" && this_pr() {
+                pending_reopen = row["comment_id"].as_u64().map(|comment| (comment, id));
+            } else if !opened && row["op_type"] == "close_pull_request" && this_pr() {
+                if let (Some((reopen, action)), Some(close)) =
+                    (pending_reopen.take(), row["comment_id"].as_u64())
+                    && close > 0
+                    && close < reopen
+                    && reopens.insert((close, reopen), action).is_some()
+                {
+                    return Err(UPSTREAM);
+                }
             } else if row["op_type"] == "create_pull_request"
                 && row["act_user_id"].as_i64() == Some(opener)
                 && this_pr()
@@ -417,7 +414,7 @@ async fn history(
                     return Ok(History {
                         initial,
                         updates,
-                        statuses,
+                        reopens,
                     });
                 }
                 updates.push(row);

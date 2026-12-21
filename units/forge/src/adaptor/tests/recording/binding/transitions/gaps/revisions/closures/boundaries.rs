@@ -8,6 +8,75 @@ async fn closed() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
     (bus, state, ingress)
 }
 
+async fn reopen_without_push(scan: bool) -> (MemoryHub, Arc<StdMutex<Forge>>) {
+    let (bus, state) = published_after_reopen(scan, &[E, NEXT]).await;
+    let ingress = start(&bus, &state);
+    delivery(&ingress, lifecycle_at(&state, "closed", 86))
+        .await
+        .unwrap();
+    delivery(&ingress, lifecycle_at(&state, "reopened", 87))
+        .await
+        .unwrap();
+    let progress = saved_progress(&ingress).await;
+    assert_eq!(progress["through"], 85);
+    assert_eq!(progress["verified_position"], json!([82, 1]));
+    assert_eq!(progress["reopen_action"][0], 87);
+    (bus, state)
+}
+
+async fn bind_after_second_reopen(scan: bool) {
+    let (bus, state) = reopen_without_push(scan).await;
+    // E85 still belongs to 83/84 even though the cursor now holds 87.
+    bind_e(bus.clone(), state.clone()).await;
+
+    let restarted = start(&bus, &state);
+    let ready = fresh_head(&restarted, &state, 88);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    let replay = start(&bus, &state);
+    delivery(&replay, sync_hook(&state)).await.unwrap();
+    assert_eq!(apply(&replay, &ready).await, Handled::Done);
+    let stored = bus.stored().len();
+    let retry = start(&bus, &state);
+    assert_eq!(apply(&retry, &ready).await, Handled::Done);
+    assert_eq!(bus.stored().len(), stored);
+    assert_eq!(
+        saved_progress(&retry).await["verified_position"],
+        json!([88, 5])
+    );
+    assert_eq!(
+        snapshots(&bus)
+            .iter()
+            .filter(|e| e.body["push"] == 88)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_push_keeps_its_activity_pair_across_another_reopen() {
+    bind_after_second_reopen(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn scanned_push_keeps_its_activity_pair_across_another_reopen() {
+    bind_after_second_reopen(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_newer_pair_cannot_replace_either_missing_comment_id() {
+    let (bus, state) = reopen_without_push(false).await;
+    let before = bus.stored().len();
+    for index in [0, 1] {
+        let original = state.lock().unwrap().status_actions[index].2;
+        state.lock().unwrap().status_actions[index].2 = 0;
+        let restarted = start(&bus, &state);
+        let ready = at(&restarted, &state, E);
+        assert!(matches!(apply(&restarted, &ready).await, Handled::Stuck(_)));
+        assert_eq!(bus.stored().len(), before);
+        state.lock().unwrap().status_actions[index].2 = original;
+    }
+}
+
 async fn delayed_reopen(scan: bool, evidence: bool) {
     let (bus, state, ingress) = closed().await;
     let reopen = lifecycle(&state, "reopened");
