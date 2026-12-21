@@ -22,6 +22,7 @@ const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
 const BUILD: &str = "20261218-161000-2b3c4d";
+const PACKAGE: &str = "20261218-161020-123456";
 const RUN: &str = "20261218-172233-9c04ee";
 const HOST: &str = "doc.deploy.host.demo";
 const SET: &str = "doc.deploy.set";
@@ -135,11 +136,7 @@ impl Fleet {
             units.push(("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"));
         }
         if packed.is_some() {
-            units.push((
-                "release",
-                "20261218-161020-123456",
-                "20261218-172235-123456",
-            ));
+            units.push(("release", PACKAGE, "20261218-172235-123456"));
         }
         landed["body"]["units"] = json!([]);
         for (name, _, _) in &units {
@@ -1625,7 +1622,7 @@ async fn indirect_build(f: &Fleet, key: &Credential, packed: bool, arch: &str) {
     source["arch"] = json!(arch);
     f.result(source).await;
     if packed {
-        request_signed_roll(f, key, "release", "20261218-161020-123456").await;
+        request_signed_roll(f, key, "release", PACKAGE).await;
     } else {
         artifact["reused"] = json!({"from":INPUT,"how":"pass","host":artifact["host"]});
         f.result(artifact).await;
@@ -1745,7 +1742,7 @@ async fn signed_release_rejects_a_short_packed_input_event() {
     .await;
     let (build, _) = fresh_pair(&f).await;
     short_result(&f, build).await;
-    request_signed_roll(&f, &key, "release", "20261218-161020-123456").await;
+    request_signed_roll(&f, &key, "release", PACKAGE).await;
     remove_short_count(&f, "builder", FRESH_BUILD).await;
     let p = f.tick().await;
     assert!(p.flight.is_none() && p.blocked.unwrap().contains(FRESH_BUILD));
@@ -2360,6 +2357,161 @@ async fn rollback_requires_a_known_installed_version() {
     running.stop().await.unwrap();
 }
 
+// resolve_packages writes work(artifact), even though the version belongs
+// to the landed artifact. Ready work has no merge base at all.
+async fn packed_reuse(f: &Fleet, purpose: &str) -> (Value, Value) {
+    f.seed_with_package(
+        "builder",
+        Some(json!([{
+            "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":INPUT
+        }])),
+    )
+    .await;
+    let (mut artifact, run) = fresh_pair(f).await;
+    let mut maker = example("builder/doc.builder.build.v2.examples/ok/gate-pass-replaced");
+    maker.as_object_mut().unwrap().remove("replaced");
+    maker["id"] = json!(INPUT);
+    maker["purpose"] = json!(purpose);
+    maker["test"] = json!({"release":true});
+    maker["tree"] = run["tree"].clone();
+    if purpose == "ready" {
+        maker.as_object_mut().unwrap().remove("base_sha");
+        maker.as_object_mut().unwrap().remove("base");
+        let mut ask = example("builder/req.builder.run.v2.examples/ok/ready");
+        for field in ["repo", "head"] {
+            ask["env"]["about"][field] = maker[field].clone();
+            ask["body"][field] = maker[field].clone();
+        }
+        ask["body"]["unit"] = maker["unit"].clone();
+        maker["notify"] = ask["body"]["notify"].clone();
+        maker["asked"]["request"] = ask;
+    }
+    maker["asked"]["request"]["body"]["id"] = json!(INPUT);
+    artifact["asked"]["event"]["body"]["cold"] = json!(false);
+    artifact["tree"] = maker["tree"].clone();
+    artifact["reused"] = json!({"from":INPUT,"host":maker["host"],"how":"pass"});
+    f.result(maker).await;
+    (artifact, run)
+}
+
+#[tokio::test(start_paused = true)]
+async fn packed_gate_and_ready_work_prove_the_landed_version() {
+    for purpose in ["gate", "ready"] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        let (artifact, run) = packed_reuse(&f, purpose).await;
+        f.result(artifact).await;
+        f.result(run).await;
+        if purpose == "ready" {
+            request_signed_roll(&f, &key, "release", PACKAGE).await;
+        }
+        let p = f.tick().await;
+        assert!(p.flight.is_some(), "{purpose} {:?}", p.blocked);
+        let (unit, build) = if purpose == "gate" {
+            ("builder", FRESH_BUILD)
+        } else {
+            ("release", PACKAGE)
+        };
+        let helper = Fake::new(false);
+        f.apply(&p, &helper).await.unwrap();
+        assert_eq!(f.report().await["units"][unit]["build"], build);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn packed_work_requires_the_exact_landed_restatement() {
+    for mismatch in ["maker", "tree", "version", "host", "evidence"] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        let (mut artifact, _) = packed_reuse(&f, "gate").await;
+        match mismatch {
+            "maker" => {
+                // Another passing build of the same tree is not the packed one.
+                let mut other = f.work("builder", "build", INPUT).await;
+                other["id"] = json!("20261218-160005-100005");
+                other["asked"]["request"]["body"]["id"] = other["id"].clone();
+                artifact["reused"]["from"] = other["id"].clone();
+                f.result(other).await;
+            }
+            "tree" => artifact["tree"] = json!(OLD),
+            "host" => artifact["reused"]["host"] = json!("other"),
+            "version" => {
+                for field in ["version", "head", "base_sha"] {
+                    artifact[field] = json!(OLD);
+                }
+            }
+            _ => {}
+        }
+        f.result(artifact).await;
+        if mismatch == "evidence" {
+            let h = f.hub("builder");
+            let path = format!("doc.builder.build.{FRESH_BUILD}");
+            let mut d = h.doc_get(&path).await.unwrap().unwrap();
+            d.value["steps"][0]["wall_ms"] = json!(1);
+            h.doc_update(&path, d.value, d.revision).await.unwrap();
+        }
+        request_signed_roll(&f, &key, "release", PACKAGE).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none(), "{mismatch}");
+        let blocked = p.blocked.unwrap();
+        assert!(
+            blocked.contains(INPUT) || blocked.contains(FRESH_BUILD),
+            "{mismatch} {blocked}"
+        );
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replaced_packed_maker_retries_the_landed_ask_then_the_package() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    let (artifact, _) = packed_reuse(&f, "gate").await;
+    f.result(artifact).await;
+    request_signed_roll(&f, &key, "release", PACKAGE).await;
+    replace(f.hub("builder"), &format!("doc.builder.build.{INPUT}")).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(INPUT));
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [FRESH_BUILD]);
+    let next = "20261218-191001-abcdef";
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("builder", "req.builder.again", json!({"id":next}))
+    );
+    assert_eq!(retry.body["id"], FRESH_BUILD);
+    assert!(p.flight.is_none());
+    let mut replacement = f.work("builder", "build", BUILD).await;
+    replacement["id"] = json!(next);
+    f.result(replacement).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [PACKAGE]);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_rechecks_both_ends_of_packed_reuse_after_staging() {
+    for id in [FRESH_BUILD, INPUT] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        let (artifact, _) = packed_reuse(&f, "ready").await;
+        f.result(artifact).await;
+        request_signed_roll(&f, &key, "release", PACKAGE).await;
+        let p = f.tick().await;
+        assert!(p.flight.is_some(), "{:?}", p.blocked);
+        let mut local = Fake::new(false);
+        local.replace = Some((
+            f.clients["builder"].clone(),
+            format!("doc.builder.build.{id}"),
+        ));
+        f.apply(&p, &local).await.unwrap();
+        assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+        assert_eq!(f.report().await["units"]["release"]["build"], BASE);
+        running.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
     let (f, running) = memory().await;
@@ -2395,7 +2547,7 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert!(p.blocked.unwrap().contains(maker));
-    assert!(p.retries.contains_key("20261218-161020-123456"));
+    assert!(p.retries.contains_key(PACKAGE));
     running.stop().await.unwrap();
 }
 
@@ -2422,7 +2574,7 @@ async fn retry_packed_input(signed: bool) {
     assert!(p.flight.is_none());
     assert_eq!(p.retries.keys().collect::<Vec<_>>(), [BUILD]);
     if signed {
-        request_signed_roll(&f, &key, "release", "20261218-161020-123456").await;
+        request_signed_roll(&f, &key, "release", PACKAGE).await;
     }
     let replacement = "20261218-191000-abcdef";
     let (p, retry) = tokio::join!(
@@ -2500,10 +2652,7 @@ async fn retry_the_packed_version_even_after_the_unit_moves_on() {
     old["id"] = json!(next);
     f.publish("builder", "built", old).await;
     let p = f.tick().await;
-    assert_eq!(
-        p.retries.keys().collect::<Vec<_>>(),
-        ["20261218-161020-123456"]
-    );
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [PACKAGE]);
     assert!(p.flight.is_none());
     running.stop().await.unwrap();
 }
