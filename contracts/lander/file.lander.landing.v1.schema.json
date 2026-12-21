@@ -253,8 +253,8 @@
             "properties": {
               "identity": {
                 "type": "string",
-                "pattern": "^bridge\\.[a-z0-9][a-z0-9_-]{0,55}$",
-                "description": "The hub identity of a bridge, bridge.<host> (contracts/bridge/hub.toml, per_host), as the hub stamps it in env.sender of an evt.roles.receipt or evt.roles.signoff. The lander compares the whole sender, so the dotted form is the only one that can match."
+                "pattern": "^bridge\\.[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "The hub identity of a bridge, bridge.<host> (contracts/bridge/hub.toml, per_host), as the hub stamps it in env.sender of an evt.roles.receipt or evt.roles.signoff. The host is one fleet host token: 1 to 32 characters of a-z, 0-9 and hyphen, not starting with a hyphen. The lander compares the whole sender, so only this exact form can match."
               },
               "through_seq": {
                 "type": "integer",
