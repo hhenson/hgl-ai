@@ -1,0 +1,334 @@
+//! Review 12100, in finding order.
+use super::*;
+use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
+
+async fn joined() -> (Player, Ctx) {
+    let (p, _, ctx) = prepared().await;
+    play(&ctx, &ready(4, HEAD, None)).await;
+    play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
+    play(&ctx, &pr(6, "read", HEAD, None)).await;
+    assert!(one(&ctx).await.choice.is_ok());
+    (p, ctx)
+}
+
+fn replay(m: &Message, seq: u64) -> Message {
+    let mut m = m.clone();
+    m.place.seq = seq;
+    m
+}
+
+fn next_writer(seq: u64) -> Message {
+    let mut end = writer(seq);
+    end.body["id"] = json!("20261220T090000Z-next");
+    end.body["start_head"] = json!(HEAD);
+    end.body["end_head"] = json!(NEXT);
+    end
+}
+
+#[tokio::test]
+async fn newer_push_back_to_a_retires_b_and_requires_fresh_a_proof() {
+    let (_p, ctx) = joined().await;
+    let mut b = pr(7, "synchronized-with-files", NEXT, None);
+    b.body["whole"] = json!(true);
+    play(&ctx, &b).await;
+    play(&ctx, &pr(8, "read", NEXT, None)).await;
+    play(&ctx, &pr(9, "unlabelled", NEXT, None)).await;
+    play(&ctx, &next_writer(10)).await;
+    play(&ctx, &ready(11, NEXT, None)).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().head, NEXT);
+    let mut a = pr(13, "synchronized", HEAD, None);
+    a.body["push"] = json!(78);
+    // A label without a head cannot hide the skipped push.
+    let mut label = pr(14, "unlabelled", HEAD, None);
+    label.env.about.as_mut().unwrap().head = None;
+    play(&ctx, &label).await;
+    play(&ctx, &a).await;
+    for m in [
+        replay(&b, 15),
+        pr(16, "synchronized", NEXT, None),
+        replay(&ready(4, HEAD, None), 17),
+    ] {
+        play(&ctx, &m).await;
+        let step = one(&ctx).await;
+        assert_eq!(step.head, HEAD);
+        assert!(step.choice.unwrap_err().contains("Ready"));
+    }
+    play(&ctx, &ready(18, HEAD, None)).await;
+    let skipped = pr(12, "opened-with-files", HEAD, Some(12));
+    play(&ctx, &skipped).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("comparison"));
+    play(&ctx, &pr(19, "opened-with-files", HEAD, Some(12))).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
+}
+
+#[tokio::test]
+async fn absent_comparison_preserves_files_but_explicit_partial_parks() {
+    let (_p, ctx) = joined().await;
+    let expected = one(&ctx).await;
+    for m in [
+        pr(7, "synchronized", HEAD, None),
+        pr(8, "opened", HEAD, None),
+    ] {
+        play(&ctx, &m).await;
+        assert_eq!(one(&ctx).await, expected);
+    }
+    play(&ctx, &pr(9, "synchronized-with-files", HEAD, None)).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("comparison"));
+}
+
+#[tokio::test]
+async fn conflicting_label_head_and_base_edit_need_fresh_evidence() {
+    let (_p, ctx) = joined().await;
+    let mut labels = pr(7, "labelled", NEXT, None);
+    labels.body["names"] = json!(["tier-3"]);
+    play(&ctx, &labels).await;
+    assert!(one(&ctx).await.choice.is_err());
+    let (_p, ctx) = joined().await;
+    let mut edit = pr(8, "opened", HEAD, None);
+    edit.body = json!({"kind":"pull-request-edited","revision":{"updated_at":"2026-12-20T09:00:00Z","fingerprint":"a".repeat(64)}});
+    play(&ctx, &edit).await;
+    assert!(one(&ctx).await.choice.is_err());
+    play(&ctx, &pr(7, "opened-with-files", HEAD, Some(12))).await;
+    assert!(one(&ctx).await.choice.is_err());
+    play(&ctx, &pr(9, "read", HEAD, None)).await;
+    assert!(one(&ctx).await.choice.is_err());
+    play(&ctx, &pr(10, "opened-with-files", HEAD, Some(12))).await;
+    assert!(one(&ctx).await.choice.is_ok());
+}
+
+#[tokio::test]
+async fn only_a_current_read_proves_non_draft() {
+    let (_p, _, ctx) = prepared().await;
+    play(&ctx, &ready(4, HEAD, None)).await;
+    play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
+    play(&ctx, &pr(6, "read", HEAD, None)).await;
+    assert!(one(&ctx).await.choice.is_ok());
+    play(&ctx, &pr(7, "opened-with-files", NEXT, Some(12))).await;
+    play(&ctx, &pr(8, "unlabelled", NEXT, None)).await;
+    play(&ctx, &next_writer(9)).await;
+    play(&ctx, &ready(10, NEXT, None)).await;
+    assert!(one(&ctx).await.choice.unwrap_err().contains("draft"));
+    play(&ctx, &pr(11, "read", NEXT, None)).await;
+    assert!(one(&ctx).await.choice.is_ok());
+}
+
+#[tokio::test]
+async fn latest_matching_claim_survives_a_conflicting_claim_before_binding() {
+    for valid in [None, Some(40)] {
+        let (_p, _, ctx) = prepared().await;
+        play(&ctx, &ready(4, HEAD, None)).await;
+        play(&ctx, &ready(5, HEAD, valid)).await;
+        play(&ctx, &ready(6, HEAD, Some(41))).await;
+        play(&ctx, &pr(7, "opened-with-files", HEAD, Some(12))).await;
+        play(&ctx, &pr(8, "read", HEAD, None)).await;
+        assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 5);
+    }
+}
+
+#[tokio::test]
+async fn replayed_ids_preserve_ready_and_both_label_orders_after_rotation() {
+    let (p, ctx) = joined().await;
+    play(&ctx, &ready(7, HEAD, None)).await;
+    let mut raised = pr(8, "labelled", HEAD, None);
+    raised.body["names"] = json!(["tier-3"]);
+    play(&ctx, &raised).await;
+    labels(&p, &ctx, 9, "demo", 12, "sensitive").await;
+    let before = one(&ctx).await;
+    labels(&p, &ctx, 10, "other", 15, "ordinary").await;
+    play(&ctx, &replay(&ready(4, HEAD, None), 11)).await;
+    assert_eq!(one(&ctx).await, before);
+    let mut old = event("forge/evt.forge.issue.v1.examples/ok/labelled", 1);
+    old.env.about.as_mut().unwrap().repo = Some("demo".into());
+    old.body["number"] = json!(12);
+    play(&ctx, &replay(&old, 12)).await;
+    assert_eq!(one(&ctx).await, before);
+    labels(&p, &ctx, 13, "demo", 12, "ordinary").await;
+    play(&ctx, &replay(&pr(2, "unlabelled", HEAD, None), 14)).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+}
+
+#[tokio::test]
+async fn skipped_publication_precedes_its_replacement() {
+    let (p, _, ctx) = prepared().await;
+    play(&ctx, &ready(4, HEAD, None)).await;
+    play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
+    let mut read = pr(6, "read", HEAD, None);
+    read.body["draft"] = json!(true);
+    p.hub.cut("evt.coordinator.decision", 0);
+    assert!(matches!(
+        service().handle(&ctx, &read).await,
+        Handled::Stuck(_)
+    ));
+    play(&ctx, &pr(7, "synchronized", NEXT, None)).await;
+    play(&ctx, &read).await;
+    let messages: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|m| m.env.id.as_str())
+            .collect::<Vec<_>>(),
+        ["inputs-4", "inputs-5", "inputs-6", "inputs-7"]
+    );
+    for pair in messages.windows(2) {
+        assert_eq!(pair[1].body["supersedes"], pair[0].env.id);
+    }
+}
+
+#[tokio::test]
+async fn a_start_and_end_must_agree_and_prove_any_prior_link() {
+    for (key, value) in [
+        ("from_turn", "missing"),
+        ("host", "elsewhere"),
+        ("model", "other-model"),
+    ] {
+        let (_p, ctx) = joined().await;
+        let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
+        start.body["family"] = json!("one");
+        start.body["model"] = json!("model-a");
+        start.body[key] = json!(value);
+        play(&ctx, &start).await;
+        assert!(one(&ctx).await.choice.is_err(), "{key}");
+    }
+    for prior in [None, Some("event-3"), Some("other")] {
+        let (_p, ctx) = joined().await;
+        let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
+        let mut end = writer(8);
+        for m in [&mut start, &mut end] {
+            m.body["id"] = json!("20261220T090000Z-followup");
+            m.body["model"] = json!("model-a");
+            m.body["family"] = json!("one");
+            m.body["start_head"] = json!(HEAD);
+        }
+        start.body["from_turn"] = json!("event-3");
+        if let Some(id) = prior {
+            end.body["from_turn"] = json!(id);
+        }
+        play(&ctx, &start).await;
+        play(&ctx, &end).await;
+        assert_eq!(one(&ctx).await.choice.is_ok(), prior != Some("other"));
+    }
+}
+
+fn topic(seq: u64, role: &str) -> Message {
+    let mut r = ready(seq, HEAD, None);
+    r.env.seat = None;
+    r.env.role = Some(role.into());
+    r.env.seat_parts = Some(
+        hgl_ai_kit::Seat::Topic {
+            name: "designer".into(),
+            repo: "demo".into(),
+            issue: 12,
+        }
+        .into(),
+    );
+    r
+}
+
+#[tokio::test]
+async fn a_topic_ready_requires_the_control_author_on_this_task() {
+    let (_p, ctx) = joined().await;
+    assert!(matches!(
+        service().handle(&ctx, &topic(7, "reviewer")).await,
+        Handled::Refused(_)
+    ));
+    play(&ctx, &topic(8, "designer")).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 4);
+    let mut end = writer(9);
+    end.body["id"] = json!("20261220T090000Z-topic");
+    end.body["seat"] = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    end.body["role"] = json!("designer");
+    end.body["start_head"] = json!(HEAD);
+    play(&ctx, &end).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 8);
+    play(&ctx, &topic(10, "architect")).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 8);
+}
+
+#[tokio::test]
+async fn missing_tier_three_defaults_are_not_empty_prefixes() {
+    let (_p, ctx) = joined().await;
+    let mut d = service();
+    for gate in [
+        json!({"review_receipt":false}),
+        json!({"review_receipt":false,"tier3_paths":[]}),
+    ] {
+        d.landing = serde_json::from_value(
+            json!({"github":{"gate":{"demo":gate}},"landing":{"overriders":[]}}),
+        )
+        .unwrap();
+        let step = d
+            .review_inputs(ctx.hub.as_ref())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(step.choice.is_ok(), gate.get("tier3_paths").is_some());
+    }
+}
+
+#[tokio::test]
+async fn risk_high_survives_removal_without_owner_evidence() {
+    for issue in [false, true] {
+        let (p, ctx) = joined().await;
+        if issue {
+            let mut m = event("forge/evt.forge.issue.v1.examples/ok/labelled", 7);
+            m.env.about.as_mut().unwrap().repo = Some("demo".into());
+            m.body["number"] = json!(12);
+            m.body["names"][3] = json!("risk-high");
+            fold(&p, &m).await;
+            play(&ctx, &m).await;
+            labels(&p, &ctx, 8, "demo", 12, "ordinary").await;
+        } else {
+            let mut m = pr(7, "labelled", HEAD, None);
+            m.body["names"] = json!(["risk-high"]);
+            play(&ctx, &m).await;
+            play(&ctx, &pr(8, "unlabelled", HEAD, None)).await;
+        }
+        assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+    }
+}
+
+#[tokio::test]
+async fn large_comparison_and_writer_history_fit_each_document() {
+    let (p, _, ctx) = prepared().await;
+    for n in 4..=204 {
+        let mut end = writer(n);
+        end.body["id"] = json!(format!("20261220T090000Z-writer-{n}"));
+        end.body["start_head"] = json!(HEAD);
+        play(&ctx, &end).await;
+    }
+    play(&ctx, &ready(205, HEAD, None)).await;
+    play(&ctx, &pr(206, "read", HEAD, None)).await;
+    let mut open = pr(207, "opened-with-files", HEAD, Some(12));
+    open.body["files"] = json!([""]);
+    let size = 1_048_268 - open.encode().len();
+    let fill = size - "sensitive/".len();
+    open.body["files"] =
+        json!(["sensitive/".to_owned() + &"界".repeat(fill / 3) + &"x".repeat(fill % 3)]);
+    assert_eq!(open.encode().len(), 1_048_268);
+    assert!(open.encode().len() <= MAX_MESSAGE_BYTES);
+    p.hub.cut("doc.coordinator.pool", 0);
+    assert!(matches!(
+        service().handle(&ctx, &open).await,
+        Handled::Stuck(_)
+    ));
+    play(&ctx, &open).await;
+    let pool = ctx
+        .hub
+        .doc_get("doc.coordinator.pool")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(serde_json::to_vec(&pool.value).unwrap().len() <= MAX_DOC_BYTES);
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+    labels(&p, &ctx, 208, "other", 13, "ordinary").await;
+    assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 3);
+    play(&ctx, &ready(209, HEAD, None)).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 209);
+    for name in ctx.hub.doc_keys("doc.coordinator.").await.unwrap() {
+        let doc = ctx.hub.doc_get(&name).await.unwrap().unwrap();
+        let size = serde_json::to_vec(&doc.value).unwrap().len();
+        assert!(size <= MAX_DOC_BYTES, "{name}: {size}");
+    }
+}

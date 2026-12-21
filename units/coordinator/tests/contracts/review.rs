@@ -106,15 +106,16 @@ async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
     for first_ready in [true, false] {
         for cut in ["doc.coordinator.pool", "evt.coordinator.decision"] {
             let (mut p, unit, ctx) = prepared().await;
+            play(&ctx, &pr(4, "read", HEAD, None)).await;
             let (first, second) = if first_ready {
                 (
-                    ready(4, HEAD, None),
-                    pr(5, "opened-with-files", HEAD, Some(12)),
+                    ready(5, HEAD, None),
+                    pr(6, "opened-with-files", HEAD, Some(12)),
                 )
             } else {
                 (
-                    pr(4, "opened-with-files", HEAD, Some(12)),
-                    ready(5, HEAD, Some(40)),
+                    pr(5, "opened-with-files", HEAD, Some(12)),
+                    ready(6, HEAD, Some(40)),
                 )
             };
             play(&ctx, &first).await;
@@ -128,12 +129,12 @@ async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
             play(&ctx, &first).await;
             play(&ctx, &second).await;
             let step = one(&ctx).await;
-            assert_eq!(step.trigger, 5);
+            assert_eq!(step.trigger, 6);
             assert_eq!((step.task.issue, step.pr), (12, Some(40)));
             let candidate = step.choice.unwrap();
             assert_eq!(candidate.head, HEAD);
             assert_eq!(candidate.writers, ["one".to_string()].into());
-            assert_eq!(candidate.ready_at, if first_ready { 4 } else { 5 });
+            assert_eq!(candidate.ready_at, if first_ready { 5 } else { 6 });
             assert_eq!(candidate.assessment.tier, 2);
             assert!(!candidate.assessment.review_receipt);
             let events: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
@@ -204,32 +205,35 @@ async fn pending_wrong_pr_partial_comparison_draft_and_unknown_family_wait() {
 }
 
 #[tokio::test]
-async fn a_push_supersedes_the_step_and_the_old_head_cannot_return_after_sync_or_close() {
+async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
     let (p, _, ctx) = prepared().await;
     let first = ready(4, HEAD, None);
     let old = pr(5, "opened-with-files", HEAD, Some(12));
     play(&ctx, &first).await;
     play(&ctx, &old).await;
+    play(&ctx, &pr(6, "read", HEAD, None)).await;
     assert!(one(&ctx).await.choice.is_ok());
-    let sync = pr(6, "synchronized-with-files", NEXT, None);
+    let sync = pr(7, "synchronized-with-files", NEXT, None);
     play(&ctx, &sync).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("Ready"));
     for m in [
         &old,
         &first,
-        &ready(7, HEAD, Some(40)),
-        &pr(8, "read", HEAD, Some(12)),
+        &ready(8, HEAD, Some(40)),
+        &pr(9, "read", HEAD, Some(12)),
     ] {
         play(&ctx, m).await;
-        assert_eq!(one(&ctx).await.trigger, 6);
+        assert_eq!(one(&ctx).await.trigger, 7);
     }
-    play(&ctx, &ready(9, NEXT, Some(40))).await;
+    play(&ctx, &ready(10, NEXT, Some(40))).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("comparison"));
-    let mut moved = pr(10, "opened-with-files", NEXT, Some(12));
+    let mut moved = pr(11, "opened-with-files", NEXT, Some(12));
     moved.body["files"] = json!(["sensitive/gate.rs", "design/card"]);
     play(&ctx, &moved).await;
+    play(&ctx, &pr(12, "read", NEXT, None)).await;
+    play(&ctx, &pr(13, "unlabelled", NEXT, None)).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("writer"));
-    let mut second = writer(11);
+    let mut second = writer(14);
     second.body["id"] = json!("20261220T090000Z-next");
     second.body["start_head"] = json!(HEAD);
     second.body["end_head"] = json!(NEXT);
@@ -242,15 +246,15 @@ async fn a_push_supersedes_the_step_and_the_old_head_cannot_return_after_sync_or
     assert_eq!(c.assessment.bar, Some(Bar::Architect));
     assert!(c.assessment.review_receipt);
     assert_eq!(c.writers, ["one".into(), "two".into()].into());
-    let mut close = pr(12, "opened", NEXT, None);
+    let mut close = pr(15, "opened", NEXT, None);
     close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
     play(&ctx, &close).await;
     let count = p.hub.stored().len();
     for m in [
         &sync,
         &moved,
-        &ready(13, NEXT, None),
-        &pr(14, "opened-with-files", NEXT, Some(12)),
+        &ready(16, NEXT, None),
+        &pr(17, "opened-with-files", NEXT, Some(12)),
         &old,
         &first,
     ] {
@@ -265,21 +269,22 @@ async fn task_labels_and_pr_labels_raise_the_tier_independently() {
     let (p, _, ctx) = prepared().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
-    let mut raise = pr(6, "labelled", HEAD, None);
+    play(&ctx, &pr(6, "read", HEAD, None)).await;
+    let mut raise = pr(7, "labelled", HEAD, None);
     raise.body["names"] = json!(["TIER-3"]);
     play(&ctx, &raise).await;
     let c = one(&ctx).await.choice.unwrap();
     assert_eq!(c.assessment.tier, 3);
     assert!(c.assessment.review_receipt);
     assert_eq!(c.assessment.bar, None);
-    play(&ctx, &pr(7, "unlabelled", HEAD, None)).await;
+    play(&ctx, &pr(8, "unlabelled", HEAD, None)).await;
     play(&ctx, &raise).await;
     assert_eq!(one(&ctx).await.choice.unwrap().assessment.tier, 2);
-    labels(&p, &ctx, 8, "demo", 12, "sensitive").await;
+    labels(&p, &ctx, 9, "demo", 12, "sensitive").await;
     let c = one(&ctx).await.choice.unwrap();
     assert_eq!(c.class.risk, Risk::Sensitive);
     assert_eq!(c.assessment.tier, 3);
-    labels(&p, &ctx, 9, "demo", 12, "unknown").await;
+    labels(&p, &ctx, 10, "demo", 12, "unknown").await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("risk"));
 }
 
@@ -289,14 +294,16 @@ async fn owed_round_end_needs_both_statements_and_the_original_family() {
         let (_p, _, ctx) = prepared().await;
         play(&ctx, &ready(4, NEXT, None)).await;
         play(&ctx, &pr(5, "opened-with-files", NEXT, Some(12))).await;
+        play(&ctx, &pr(6, "read", NEXT, None)).await;
+        play(&ctx, &pr(7, "unlabelled", NEXT, None)).await;
         let mut owed = event(
             "bridge/evt.bridge.turn.v2.examples/ok/failed-round-end-owed",
-            6,
+            8,
         );
         owed.body["family"] = json!("two");
         owed.body["model"] = json!("model-b");
         owed.body.as_object_mut().unwrap().remove("end_head");
-        let mut done = event("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 7);
+        let mut done = event("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 9);
         done.body["from_turn"] = json!(owed.env.id);
         done.body["family"] = json!("two");
         let (a, b) = if reverse {
@@ -310,7 +317,7 @@ async fn owed_round_end_needs_both_statements_and_the_original_family() {
         play(&ctx, a).await;
         let c = one(&ctx).await.choice.unwrap();
         assert_eq!(c.writers, ["one".into(), "two".into()].into());
-        done.place.seq = 8;
+        done.place.seq = 10;
         done.env.id.push('x');
         done.body["binding"] = json!(2);
         play(&ctx, &done).await;
@@ -323,7 +330,9 @@ async fn gap_and_foreign_turn_cannot_supply_a_chain() {
     let (_p, _, ctx) = prepared().await;
     play(&ctx, &ready(4, NEXT, None)).await;
     play(&ctx, &pr(5, "opened-with-files", NEXT, Some(12))).await;
-    let mut second = writer(6);
+    play(&ctx, &pr(6, "read", NEXT, None)).await;
+    play(&ctx, &pr(7, "unlabelled", NEXT, None)).await;
+    let mut second = writer(8);
     second.body["id"] = json!("20261220T090000Z-next");
     second.body["start_head"] = json!("a".repeat(40));
     second.body["end_head"] = json!(NEXT);
@@ -335,7 +344,7 @@ async fn gap_and_foreign_turn_cannot_supply_a_chain() {
     ));
     play(&ctx, &second).await;
     assert!(one(&ctx).await.choice.unwrap_err().contains("gap"));
-    let mut middle = writer(7);
+    let mut middle = writer(9);
     middle.body["id"] = json!("20261219T100000Z-middle");
     middle.body["start_head"] = json!(HEAD);
     middle.body["end_head"] = second.body["start_head"].clone();
@@ -347,7 +356,7 @@ async fn gap_and_foreign_turn_cannot_supply_a_chain() {
 async fn priority_then_ready_order_survives_task_switches_and_same_head() {
     let (p, _, ctx) = prepared().await;
     play(&ctx, &ready(4, HEAD, None)).await;
-    for (base, repo, issue, number) in [(5, "demo", 11, 41), (10, "other", 12, 40)] {
+    for (base, repo, issue, number) in [(5, "demo", 11, 41), (11, "other", 12, 40)] {
         labels(&p, &ctx, base, repo, issue, "ordinary").await;
         let mut end = writer(base + 1);
         for key in ["seat", "task"] {
@@ -360,7 +369,8 @@ async fn priority_then_ready_order_survives_task_switches_and_same_head() {
             end,
             r,
             pr(base + 3, "unlabelled", HEAD, None),
-            pr(base + 4, "opened-with-files", HEAD, Some(issue)),
+            pr(base + 4, "read", HEAD, None),
+            pr(base + 5, "opened-with-files", HEAD, Some(issue)),
         ] {
             let a = m.env.about.as_mut().unwrap();
             a.repo = Some(repo.into());
@@ -373,20 +383,21 @@ async fn priority_then_ready_order_survives_task_switches_and_same_head() {
             play(&ctx, &m).await;
         }
     }
-    play(&ctx, &pr(15, "opened-with-files", HEAD, Some(12))).await;
+    play(&ctx, &pr(17, "read", HEAD, None)).await;
+    play(&ctx, &pr(18, "opened-with-files", HEAD, Some(12))).await;
     let order = |rows: Vec<ReviewDecision>| {
         rows.into_iter()
             .map(|s| s.choice.unwrap().ready_at)
             .collect::<Vec<_>>()
     };
-    assert_eq!(order(inputs(&ctx).await), [4, 7, 12]);
+    assert_eq!(order(inputs(&ctx).await), [4, 7, 13]);
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["queue_priority"] = json!(["other"])
     })
     .await;
-    assert_eq!(order(inputs(&ctx).await), [12, 4, 7]);
-    play(&ctx, &ready(16, HEAD, Some(40))).await;
-    assert_eq!(order(inputs(&ctx).await), [12, 7, 16]);
+    assert_eq!(order(inputs(&ctx).await), [13, 4, 7]);
+    play(&ctx, &ready(19, HEAD, Some(40))).await;
+    assert_eq!(order(inputs(&ctx).await), [13, 7, 19]);
 }
 
 #[tokio::test]
@@ -470,6 +481,7 @@ async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure
     let bound = pr(7, "opened-with-files", HEAD, Some(12));
     play(&ctx, &r).await;
     play(&ctx, &bound).await;
+    play(&ctx, &pr(8, "read", HEAD, None)).await;
     assert!(
         one(&ctx)
             .await
@@ -477,7 +489,7 @@ async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure
             .unwrap_err()
             .contains("missing writer end")
     );
-    let mut end = writer(8);
+    let mut end = writer(9);
     end.body["id"] = began.body["id"].clone();
     end.body["model"] = json!("model-b");
     end.body["family"] = json!("two");
@@ -487,7 +499,7 @@ async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure
         one(&ctx).await.choice.unwrap().writers,
         ["earlier".into(), "one".into(), "two".into()].into()
     );
-    let mut close = event("forge/evt.forge.issue.v1.examples/ok/labelled", 9);
+    let mut close = event("forge/evt.forge.issue.v1.examples/ok/labelled", 10);
     close.env.about.as_mut().unwrap().repo = Some("demo".into());
     close.body = json!({"kind":"issue-closed","number":12,"closed_at":"2026-12-20T09:00:00Z"});
     play(&ctx, &close).await;
@@ -523,3 +535,6 @@ async fn only_authenticated_complete_envelopes_supply_a_ready_or_a_binding() {
     play(&ctx, &push).await;
     assert_eq!(one(&ctx).await.pr, None);
 }
+
+#[path = "review/regressions.rs"]
+mod regressions;

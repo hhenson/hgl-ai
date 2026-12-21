@@ -99,7 +99,7 @@ impl Row {
 
     async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
         match hub.doc_get(&Self::key(task)).await? {
-            Some(doc) => Ok(serde_json::from_value(doc.value["row"].clone())?),
+            Some(doc) => crate::evidence::decode(hub, doc.value["row"].clone()).await,
             None => Ok(Self {
                 task: task.clone(),
                 work: Work::default(),
@@ -117,7 +117,7 @@ impl Row {
     // A crash during the copy leaves the authoritative row in the pool.
     async fn archive(&self, hub: &dyn Hub, revision: Revision) -> Result<()> {
         let key = Self::key(&self.task);
-        let value = serde_json::json!({"revision":revision, "row":self});
+        let value = serde_json::json!({"revision":revision, "row":crate::evidence::encode(hub,self).await?});
         if let Some(doc) = hub.doc_get(&key).await? {
             let saved: Revision = serde_json::from_value(doc.value["revision"].clone())?;
             ensure!(saved <= revision, "pool moved during admission");
@@ -135,7 +135,7 @@ impl Journal {
     async fn load(hub: &dyn Hub, task: &Task) -> Result<(Self, Option<Revision>)> {
         match hub.doc_get(KEY).await? {
             Some(doc) => {
-                let mut journal: Self = serde_json::from_value(doc.value)?;
+                let mut journal: Self = crate::evidence::decode(hub, doc.value).await?;
                 if journal.row.task != *task {
                     journal.row.archive(hub, doc.revision).await?;
                     journal.row = Row::read(hub, task).await?;
@@ -154,7 +154,7 @@ impl Journal {
     }
 
     async fn save(&self, hub: &dyn Hub, rev: Option<Revision>) -> Result<Revision> {
-        let value = serde_json::to_value(self)?;
+        let value = crate::evidence::encode(hub, self).await?;
         Ok(match rev {
             None => hub.doc_create(KEY, value).await?,
             Some(r) => hub.doc_update(KEY, value, r).await?,
@@ -297,11 +297,11 @@ impl Dispatch {
         let Some(doc) = hub.doc_get(KEY).await? else {
             return Ok(Vec::new());
         };
-        let journal: Journal = serde_json::from_value(doc.value)?;
+        let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
         let rules = rules(hub).await?;
         let mut rows = vec![journal.row];
         for saved in documents(hub, "doc.coordinator.task.").await? {
-            let row: Row = serde_json::from_value(saved["row"].clone())?;
+            let row: Row = crate::evidence::decode(hub, saved["row"].clone()).await?;
             if row.task != rows[0].task {
                 rows.push(row);
             }
@@ -324,8 +324,8 @@ impl Dispatch {
         Ok(out)
     }
 
-    async fn publish_review(hub: &dyn Hub, row: &Row, trigger: u64) -> Result<()> {
-        let Some(step) = row.review.step.as_ref().filter(|s| s.trigger == trigger) else {
+    async fn publish_review(hub: &dyn Hub, row: &Row) -> Result<()> {
+        let Some(step) = &row.review.step else {
             return Ok(());
         };
         let event = step.decision_event();
@@ -645,8 +645,9 @@ impl Dispatch {
                         row.label_id.as_deref().context("missing label id")?,
                     );
                     let through = (place, folded["id"].as_str().context("missing folded id")?);
-                    if let Some(label) =
-                        crate::timeline::latest(hub, &row.task, anchor, through).await?
+                    for label in
+                        crate::timeline::labels(hub, &row.task, anchor, through, &row.review)
+                            .await?
                     {
                         // A later trigger will handle its own labels. Recover
                         // any intervening label skipped before this turn.
@@ -654,7 +655,7 @@ impl Dispatch {
                             return Ok(None);
                         }
                         row.work.labels_at = label.place;
-                        row.review.issue_labels = Some(label.names);
+                        row.review.issue(&label.id, label.names, true);
                         row.label_id = Some(label.id);
                         row.work.class = label.class;
                     }
@@ -723,7 +724,9 @@ impl Dispatch {
         };
         let (mut journal, revision) = Journal::load(hub, &task).await?;
         let trigger = m.place.seq;
-        Self::publish_review(hub, &journal.row, trigger).await?;
+        // A skipped delivery may still owe its publication. A later step
+        // must never supersede an ID that the hub hasn't recorded.
+        Self::publish_review(hub, &journal.row).await?;
         // A skipped bind still reserves room. Only its own redelivery
         // retries it, so unrelated tasks and completions can proceed.
         if journal
@@ -795,13 +798,26 @@ impl Dispatch {
                 journal.end_ask(&w, &ask);
                 false
             }
+            Fact::Labelled(_, _) if row.review.seen(&m.env.id) => {
+                return Ok(Handled::Done);
+            }
+            Fact::Labelled(_, _) if trigger <= row.work.labels_at => {
+                row.review.issue(
+                    &m.env.id,
+                    serde_json::from_value(m.body["names"].clone())?,
+                    false,
+                );
+                changed = true;
+                false
+            }
             Fact::Labelled(_, class) => {
-                if trigger <= row.work.labels_at {
-                    return Ok(Handled::Done);
-                }
                 row.work.labels_at = trigger;
                 changed = true;
-                row.review.issue_labels = Some(serde_json::from_value(m.body["names"].clone())?);
+                row.review.issue(
+                    &m.env.id,
+                    serde_json::from_value(m.body["names"].clone())?,
+                    true,
+                );
                 row.work.class = class;
                 row.label_id = Some(m.env.id.clone());
                 if let Some(step) = &mut row.pending {
@@ -823,12 +839,20 @@ impl Dispatch {
                 .await?;
         }
         let row = &mut journal.row;
-        if changed && row.review.active() {
+        if (changed || attempt) && row.review.active() {
             row.review
                 .refresh(&task, trigger, &rules(hub).await?, &self.landing);
         }
         let revision = journal.save(hub, revision).await?;
-        Self::publish_review(hub, &journal.row, trigger).await?;
+        if journal
+            .row
+            .review
+            .step
+            .as_ref()
+            .is_some_and(|step| step.trigger == trigger)
+        {
+            Self::publish_review(hub, &journal.row).await?;
+        }
         if journal
             .row
             .pending

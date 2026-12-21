@@ -496,6 +496,7 @@ fn topic_turns_and_carried_writers_survive_a_rebuild() {
 fn control_assignments_count_separately_from_their_seats_and_pins() {
     let mut f = fixtures();
     f.rules.seat.push(Control {
+        role: None,
         name: "ctl".into(),
         account: Some("a".into()),
         model: Some("balanced".into()),
@@ -833,6 +834,7 @@ fn an_existing_writer_can_move_even_if_the_review_mix_is_already_blocked() {
         f.bound(1, "impl", "a", "balanced");
         if control {
             f.rules.seat.push(Control {
+                role: None,
                 name: "ctl".into(),
                 account: Some("c".into()),
                 model: Some("frontier".into()),

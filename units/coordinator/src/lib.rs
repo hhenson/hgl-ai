@@ -3,6 +3,7 @@ mod cap;
 mod class;
 mod dispatch;
 mod events;
+mod evidence;
 mod pull;
 mod review;
 mod rotation;

@@ -12,9 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct History {
-    ready: BTreeMap<String, Ready>,
+    ready: BTreeMap<String, Vec<Ready>>,
+    seen: BTreeSet<String>,
     pull: Option<Pull>,
-    pub issue_labels: Option<Vec<String>>,
+    issue_labels: Option<Vec<String>>,
+    issue_risk_high: bool,
     pub writers: Writers,
     pub step: Option<ReviewDecision>,
 }
@@ -22,8 +24,8 @@ pub(crate) struct History {
 #[derive(Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
-    id: String,
     pr: Option<u64>,
+    topic: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -47,6 +49,26 @@ pub struct ReviewDecision {
 }
 
 impl History {
+    pub fn seen(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
+    pub fn issue(&mut self, id: &str, names: Vec<String>, current: bool) {
+        self.seen.insert(id.to_owned());
+        // No actor is stamped on a label snapshot. Only proof of an owner
+        // removal could clear the observed risk-high floor.
+        self.issue_risk_high |= crate::tier::has_label(&names, "risk-high");
+        if current {
+            self.issue_labels = Some(names);
+        }
+        if self.issue_risk_high
+            && let Some(labels) = &mut self.issue_labels
+            && !crate::tier::has_label(labels, "risk-high")
+        {
+            labels.push("risk-high".into());
+        }
+    }
+
     pub fn active(&self) -> bool {
         self.pull.is_some() || !self.ready.is_empty()
     }
@@ -68,35 +90,51 @@ impl History {
             return Err("conflicting PR for task");
         }
         let changed = pull.apply(o);
-        self.ready
-            .retain(|head, _| !pull.closed && !pull.retired.contains(head));
+        self.ready.retain(|head, claims| {
+            if pull.head.as_ref() == Some(head) {
+                claims.retain(|r| r.at >= pull.returned_at);
+            }
+            !claims.is_empty() && !pull.closed && !pull.retired.contains(head)
+        });
         Ok(first || changed)
     }
 
     pub fn ready(&mut self, m: &Message) -> Result<bool, &'static str> {
         let about = m.env.about.as_ref().unwrap();
         let head = about.head.as_ref().unwrap();
+        if !self.seen.insert(m.env.id.clone()) {
+            return Ok(false);
+        }
         if let Some(pull) = &self.pull {
-            if pull.closed || pull.retired.contains(head) {
-                return Ok(false);
+            if pull.closed
+                || pull.retired.contains(head)
+                || (pull.head.as_ref() == Some(head) && m.place.seq < pull.returned_at)
+            {
+                return Ok(true);
             }
             if about.pr.is_some_and(|n| n != pull.number) {
                 return Err("Ready names another PR");
             }
         }
-        if let Some(last) = self.ready.get(head)
-            && (last.id == m.env.id || last.at >= m.place.seq)
+        let topic = match m.env.seat_parts.as_ref().map(|p| &p.seat) {
+            Some(hgl_ai_kit::Seat::Topic { name, .. }) => {
+                Some((name.clone(), m.env.role.clone().unwrap()))
+            }
+            _ => None,
+        };
+        let claims = self.ready.entry(head.clone()).or_default();
+        if let Some(claim) = claims
+            .iter_mut()
+            .find(|r| r.pr == about.pr && r.topic == topic)
         {
-            return Ok(false);
-        }
-        self.ready.insert(
-            head.clone(),
-            Ready {
+            claim.at = claim.at.max(m.place.seq);
+        } else {
+            claims.push(Ready {
                 pr: about.pr,
                 at: m.place.seq,
-                id: m.env.id.clone(),
-            },
-        );
+                topic,
+            });
+        }
         Ok(true)
     }
 
@@ -114,24 +152,34 @@ impl History {
             return Err("PR closed");
         }
         let head = pull.head.as_ref().ok_or("unknown PR head")?;
-        let ready = self
+        let claims = self
             .ready
             .get(head)
             .ok_or("waiting for Ready at current head")?;
-        if ready.pr.is_some_and(|n| n != pull.number) {
-            return Err("Ready names another PR");
-        }
-        if pull.draft {
-            return Err("draft PR");
-        }
+        let mut matching = claims
+            .iter()
+            .filter(|r| r.pr.is_none_or(|n| n == pull.number))
+            .peekable();
+        matching.peek().ok_or("Ready names another PR")?;
+        let ready = matching
+            .filter(|r| {
+                r.topic
+                    .as_ref()
+                    .is_none_or(|(name, role)| self.writers.author(name, role, rules))
+            })
+            .max_by_key(|r| r.at)
+            .ok_or("waiting for control author")?;
         let files = pull
             .files
             .as_ref()
             .ok_or("missing complete head comparison")?;
+        if pull.draft.ok_or("unknown draft at current head")? {
+            return Err("draft PR");
+        }
         let labels = self.issue_labels.as_ref().ok_or("missing issue labels")?;
         let class = Requirement::parse(labels).ok_or("missing or ambiguous complexity and risk")?;
-        let pr_labels = pull.labels.as_ref().ok_or("missing PR labels")?;
-        let assessment = settings.for_routing(&task.repo, files, labels, pr_labels, class)?;
+        let pr_labels = pull.labels().ok_or("missing PR labels")?;
+        let assessment = settings.for_routing(&task.repo, files, labels, &pr_labels, class)?;
         let writers = self.writers.chain(task, head, rules)?;
         Ok(Candidate {
             pr: pull.number,
@@ -154,7 +202,12 @@ impl History {
             .pull
             .as_ref()
             .and_then(|p| p.head.as_ref())
-            .or_else(|| self.ready.iter().max_by_key(|(_, r)| r.at).map(|(h, _)| h))
+            .or_else(|| {
+                self.ready
+                    .iter()
+                    .max_by_key(|(_, claims)| claims.iter().map(|r| r.at).max())
+                    .map(|(h, _)| h)
+            })
         else {
             return;
         };

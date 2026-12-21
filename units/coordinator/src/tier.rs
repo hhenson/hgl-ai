@@ -24,7 +24,7 @@ struct Github {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Gate {
-    tier3_paths: Vec<String>,
+    tier3_paths: Option<Vec<String>>,
     review_receipt: Option<bool>,
     tiers: BTreeMap<String, Tier>,
     owner_bar: bool,
@@ -100,7 +100,7 @@ pub struct Assessment {
 
 const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
 
-fn has_label(labels: &[String], name: &str) -> bool {
+pub(crate) fn has_label(labels: &[String], name: &str) -> bool {
     labels.iter().any(|label| label.eq_ignore_ascii_case(name))
 }
 
@@ -118,8 +118,8 @@ fn touches(files: &[String], prefixes: &[String]) -> bool {
 
 // The v1 comparison has paths but no line counts. No small-fix discount.
 // Path lists belong to the landing file, never to a particular repository here.
-fn classify_diff(gate: &Gate, files: &[String], risk_high: bool) -> u8 {
-    if risk_high || touches(files, &gate.tier3_paths) {
+fn classify_diff(prefixes: &[String], files: &[String], risk_high: bool) -> u8 {
+    if risk_high || touches(files, prefixes) {
         3
     } else {
         2
@@ -143,7 +143,11 @@ impl LandingSettings {
         let risk_high = [issue, pr]
             .iter()
             .any(|labels| has_label(labels, "risk-high"));
-        let mut tier = classify_diff(gate, files, risk_high)
+        let prefixes = gate
+            .tier3_paths
+            .as_deref()
+            .ok_or("unresolved tier3_paths defaults")?;
+        let mut tier = classify_diff(prefixes, files, risk_high)
             .max(highest_tier(pr).unwrap_or(0))
             .max(highest_tier(issue).unwrap_or(0));
         if class.risk == Risk::Sensitive {
@@ -230,7 +234,7 @@ mod tests {
     #[test]
     fn owner_approval_does_not_request_architect_signoff() {
         let settings:LandingSettings=serde_json::from_value(serde_json::json!({
-            "github":{"gate":{"demo":{"owner_bar":true,"bar":"owner","signoff_paths":["elsewhere/"]}}},
+            "github":{"gate":{"demo":{"owner_bar":true,"bar":"owner","tier3_paths":[],"signoff_paths":["elsewhere/"]}}},
             "landing":{"overriders":[]}
         })).unwrap();
         let assessment = settings

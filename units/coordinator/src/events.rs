@@ -209,7 +209,14 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     {
                         (repo, issue)
                     }
-                    Seat::Topic { repo, issue, .. } => (repo, issue),
+                    Seat::Topic { repo, issue, .. }
+                        if matches!(
+                            m.env.role.as_deref(),
+                            Some("designer" | "controller" | "architect" | "triage")
+                        ) =>
+                    {
+                        (repo, issue)
+                    }
                     _ => bail!("not a writer"),
                 };
                 ensure!(

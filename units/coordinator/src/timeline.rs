@@ -55,14 +55,15 @@ pub(crate) struct Label {
     pub names: Vec<String>,
 }
 
-pub(crate) async fn latest(
+pub(crate) async fn labels(
     hub: &dyn Hub,
     task: &Task,
     anchor: (u64, &str),
     through: (u64, &str),
-) -> Result<Option<Label>> {
+    history: &crate::review::History,
+) -> Result<Vec<Label>> {
     if anchor == through {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let first = read_part(hub, task, 1).await?;
     let count = first.parts.unwrap_or(1);
@@ -90,12 +91,12 @@ pub(crate) async fn latest(
             && rows.windows(2).all(|pair| pair[0].place < pair[1].place),
         "timeline does not cover label through task fold"
     );
-    for event in rows
-        .iter()
-        .skip(1)
-        .rev()
-        .filter(|e| e.kind == "evt.forge.issue")
-    {
+    let mut found = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for event in rows.iter().skip(1).filter(|e| e.kind == "evt.forge.issue") {
+        if history.seen(&event.id) || !ids.insert(&event.id) {
+            continue;
+        }
         let m = hub
             .fetch(&event.id)
             .await?
@@ -110,13 +111,13 @@ pub(crate) async fn latest(
             "timeline issue mismatch"
         );
         if let Fact::Labelled(_, class) = fact(&m)? {
-            return Ok(Some(Label {
+            found.push(Label {
                 place: event.place,
                 id: event.id.clone(),
                 names: serde_json::from_value(m.body["names"].clone())?,
                 class,
-            }));
+            });
         }
     }
-    Ok(None)
+    Ok(found)
 }

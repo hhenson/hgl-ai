@@ -94,6 +94,7 @@ pub struct Offer {
 
 #[derive(Debug, Deserialize)]
 pub struct Control {
+    pub role: Option<String>,
     pub name: String,
     pub account: Option<String>,
     pub model: Option<String>,

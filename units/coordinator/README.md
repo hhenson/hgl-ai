@@ -29,6 +29,9 @@ cap. Bridge bindings and live reservations supply the pool counts.
 The revision of `doc.coordinator.pool` serializes admission. It holds live
 reservations and the latest task row. Before changing tasks the coordinator
 copies that row to its own document, preserving replay and closure history.
+Oversized pool, task and PR records use ordered references to immutable
+`doc.coordinator.evidence.*` parts. The parts are stored before the
+revision change, so interrupted writes can reuse them on retry.
 Retries keep the step and use fresh request IDs. After an uncertain attempt,
 a refused retry holds room until the bridge document shows the binding or
 confirms its number was made void. If a turn is running, the coordinator
@@ -62,9 +65,12 @@ name a PR. The coordinator publishes its candidate or wait as
 `not-acted`. `review_inputs` checks the saved facts against current rules
 and orders candidates by repository priority and Ready place in EVT.
 
-A candidate needs issue and PR labels, a whole comparison and the bridge
-writer chain through the current head. An owed end needs its matching
-completion. The lander alone can prove the first start is on main.
-The landing contract supplies tier-3 prefixes. Ordinary files keep the
+A candidate needs issue and PR labels, a whole comparison, a non-draft
+read at the current head and the bridge writer chain through that head.
+A topic author needs a writing turn and a matching control role in rules.
+An owed end needs its matching completion. The lander alone can prove
+the first start is on main. Label snapshots cannot prove owner removal
+of `risk-high`, so its floor persists. Omitted tier-3 prefixes wait for
+resolved settings in the landing file. Ordinary files keep the
 tier-2 floor. No line counts or configured tier-1 path list are available
 for a discount. Review policy and delivery follow in #2658.

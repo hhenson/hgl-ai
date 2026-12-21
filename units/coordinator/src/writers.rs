@@ -22,6 +22,7 @@ struct Link {
     binding: Option<u64>,
     family: Option<String>,
     model: Option<String>,
+    role: Option<String>,
     start_head: Option<String>,
     end_head: Option<String>,
     forge_has: Option<bool>,
@@ -32,6 +33,18 @@ struct Link {
 }
 
 impl Writers {
+    pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
+        rules
+            .seat
+            .iter()
+            .any(|s| s.name == name && s.role.as_deref() == Some(role))
+            && self.ends.values().any(|end| {
+                end.seat["kind"] == "topic"
+                    && end.seat["name"] == name
+                    && end.role.as_deref() == Some(role)
+            })
+    }
+
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
         let (table, key) = if b["phase"] == "round-end-done" {
@@ -80,6 +93,12 @@ impl Writers {
             if !completed.insert(&turn.id)
                 || began.is_some_and(|s| {
                     s.task != turn.task
+                        || s.host != turn.host
+                        || s.model != turn.model
+                        || s.role != turn.role
+                        || (s.from_turn.is_some()
+                            && turn.from_turn.is_some()
+                            && s.from_turn != turn.from_turn)
                         || s.seat != turn.seat
                         || s.family != turn.family
                         || s.binding != turn.binding
@@ -154,9 +173,12 @@ impl Writers {
         if self.starts.keys().any(|id| !completed.contains(id)) {
             return Err("missing writer end");
         }
-        for turn in self.ends.values() {
-            if let Some(from) = &turn.from_turn
-                && tips.get(from).copied() != turn.start_head.as_deref()
+        for (id, turn) in &self.ends {
+            if let Some(from) = turn
+                .from_turn
+                .as_ref()
+                .or_else(|| self.starts.get(&turn.id).and_then(|s| s.from_turn.as_ref()))
+                && (from == id || tips.get(from).copied() != turn.start_head.as_deref())
             {
                 return Err("missing prior writer turn");
             }
