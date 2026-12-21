@@ -64,7 +64,7 @@ pub struct Policy {
     pub path: PathBuf,
     pub sha256: String,
 }
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub host: String,
@@ -124,7 +124,7 @@ impl Settings {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Login {
     pub user: String,
     pub runtime: String,
@@ -234,7 +234,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
             .clone()
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid install record"))?;
-        launch::verify(managed, home, &settings)?;
+        launch::verify(managed, base, home, &settings)?;
     } else {
         let host = tables
             .get("bridge")
@@ -464,6 +464,35 @@ impl Host {
         Ok((keys, hosts, name))
     }
 
+    // Name the replacement of a pinned file in the prior record first. A
+    // restart then accepts the file on either side of its rename.
+    fn announce(
+        &mut self,
+        (tables, mut settings): (toml::Table, Settings),
+        ready: &launch::Ready,
+    ) -> Result<()> {
+        if !ready.expect(&mut settings) {
+            return Ok(());
+        }
+        let incoming = std::mem::replace(&mut self.tables, tables);
+        self.save(&settings)?;
+        self.tables = incoming;
+        Ok(())
+    }
+
+    /// Deploy reads any version it finds, so each file needs a pin, and each
+    /// staged reader has to look there.
+    pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
+        launch::Bundle::default().reconcile(self, settings)?;
+        for app in launch::READERS {
+            ensure!(
+                !settings.program.contains_key(app) || launch::located(self, app)?,
+                "{app} reads its manifests elsewhere"
+            );
+        }
+        Ok(())
+    }
+
     pub fn stage(&mut self, s: Stage) -> Result<()> {
         ensure!(
             is_host(&s.host)
@@ -495,6 +524,8 @@ impl Host {
         } else {
             Settings::bootstrap(&s.host, &s.user, &s.endpoint)
         };
+        launch::settle(self, &mut settings)?;
+        let prior = (self.tables.clone(), settings.clone());
         if !cfg!(target_os = "macos") {
             ensure!(
                 self.tables
@@ -543,6 +574,7 @@ impl Host {
         }
         // Agents check these when their launchers are added below.
         bundle.manifests(self, &s.manifests)?;
+        bundle.reconcile(self, &settings)?;
         for (role, input) in &s.program {
             let manifest = fs::read_to_string(&input.manifest)?;
             let unit = unit_manifest(&manifest)?;
@@ -709,7 +741,12 @@ impl Host {
                 }
             }
         }
-        bundle.install(self, &mut settings)?;
+        if !s.manifests.is_empty() {
+            bundle.locate_readers(self, &settings)?;
+        }
+        let ready = bundle.check(self, &mut settings)?;
+        self.announce(prior, &ready)?;
+        ready.publish(self)?;
         self.save(&settings)?;
         report!("staged reviewed inputs, activation remains separate");
         Ok(())

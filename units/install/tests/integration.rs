@@ -436,67 +436,238 @@ fn archived_manifests_are_reviewed_versioned_and_never_replaced() {
     assert!(a.stage(&profile).unwrap_err().contains("artifact drift"));
 }
 
-// macOS refuses the deploy agent until it has its own issuance (#2777).
-#[cfg(target_os = "linux")]
 #[test]
-fn deploy_agent_starts_with_its_archived_manifests() {
+fn unreviewed_archive_files_are_refused_and_interrupted_ones_adopted() {
     let f = Fixture::new();
     let a = Archive(&f);
-    write(
-        &f.home
-            .join(".config/systemd/user/hgl-v3-deploy-agent.service"),
-        &include_str!("bridge.service")
-            .replace(
-                "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n",
-                "",
-            )
-            .replace("bridge", "deploy-agent"),
-    );
-    let script = r#"#!/bin/sh
+    let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+    let [first, stray, third] = ["a", "b", "c"].map(|c| c.repeat(40));
+    let plant = |text: &str| {
+        let mut dir = f.base.clone();
+        for part in ["manifests", &stray, "tree"] {
+            dir.push(part);
+            if !dir.exists() {
+                fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            }
+        }
+        write(&dir.join("unit.toml"), text);
+        dir
+    };
+    // Valid but unreviewed. Deploy would accept an order for it.
+    let dir = plant(&Archive::unit("tree"));
+    let e = a.stage(&a.profile(&first, &tree)).unwrap_err();
+    assert!(e.contains("unreviewed") && e.contains(&stray), "{e}");
+    assert!(!f.base.join("manifests").join(&first).exists());
+    // The same state after an interrupted write. Its own input completes it.
+    write(&dir.join(".hgl-v3-partial"), "name=");
+    a.stage(&a.profile(&stray, &tree)).unwrap();
+    a.stage(&a.profile(&first, &tree)).unwrap();
+    // Neither different bytes nor an extra file in a known version pass.
+    fs::remove_file(dir.join("unit.toml")).unwrap();
+    plant("changed");
+    assert!(a.stage(&a.profile(&first, &tree)).is_err());
+    plant(&Archive::unit("tree"));
+    write(&dir.join("release.toml"), "release=[]");
+    let e = a.stage(&a.profile(&third, &tree)).unwrap_err();
+    assert!(e.contains("unreviewed"), "{e}");
+}
+
+#[test]
+fn a_growing_archive_stays_within_a_fixed_descriptor_budget() {
+    let f = Fixture::new();
+    let a = Archive(&f);
+    let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+    let limited = |args: &[&str], input: &str| {
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .env("HOME", &f.home)
+            .env("PATH", "/usr/bin:/bin")
+            .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+            .arg(binary())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    for batch in 0..3 {
+        let mut profile = a.profile(&format!("{batch:x}{}", "f".repeat(39)), &tree);
+        for n in 0..49 {
+            profile += &format!("[manifests.\"{batch:x}{n:039x}\"]\n{tree}");
+        }
+        ok(&limited(&["install", "stage"], &profile));
+    }
+    assert_eq!(fs::read_dir(f.base.join("manifests")).unwrap().count(), 150);
+    let out = limited(&["doctor", "--json"], "");
+    let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(checks.iter().any(|c| c["name"] == "disk"));
+}
+
+// macOS refuses the deploy agent until it has its own issuance (#2777).
+#[cfg(target_os = "linux")]
+mod readers {
+    use super::*;
+
+    const PLAYED: &str = r#"#!/bin/sh
 set -eu
-[ "$*" = agent ]
+[ "$*" = agent ] || [ "$*" = serve ]
 root=$(sed -n 's/^manifests = "\(.*\)"$/\1/p' "$HGL_AI_HOST_FILE")
 [ -n "$root" ] || { echo "no manifest location" >&2; exit 1; }
 cat "$root/$VERSION/tree/unit.toml"
 "#;
-    let agent = f
-        .stage("deploy", script)
-        .replace("[program.'deploy']", "[program.deploy-agent]")
-        + "[program.deploy-agent.settings]\nrepo='example'\n[program.deploy-agent.settings.agent.units.tree]\nservice=false\n";
-    let e = a.stage(&agent).unwrap_err();
-    assert!(e.contains("manifest for tree"), "{e}");
-    assert!(!f.base.join("bin/deploy-agent").exists());
 
-    let version = "a".repeat(40);
-    let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
-    a.stage(&(agent.clone() + &format!("[manifests.{version}]\n{tree}")))
-        .unwrap();
-    let start = |version: &str| {
-        Command::new(f.base.join("bin/deploy-agent"))
+    // A complete program table of either role, and its service definition.
+    fn profile(f: &Fixture, app: &str) -> String {
+        write(
+            &f.home
+                .join(format!(".config/systemd/user/hgl-v3-{app}.service")),
+            &include_str!("bridge.service")
+                .replace(
+                    "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n",
+                    "",
+                )
+                .replace("bridge", app),
+        );
+        let base = f
+            .stage("deploy", PLAYED)
+            .replace("[program.'deploy']", &format!("[program.{app}]"));
+        let settings = format!("[program.{app}.settings");
+        let common =
+            format!("{settings}]\nrepo='example'\nkeys={{install=['UFIXTURE'],restart=[]}}\n");
+        if app == "deploy" {
+            return format!("{base}{common}signer='/fixture/signer'\n");
+        }
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        format!(
+            "{base}{common}{settings}.agent]\nplatform='linux-{arch}'\nlock='/fixture/lock'\nreboot='/fixture/reboot'\n{settings}.agent.units.tree]\nhelper='/fixture/helper'\nstage='/fixture/stage'\nbinary='/fixture/tree'\nartifact='compile/hgl-ai-tree'\nservice=false\n"
+        )
+    }
+
+    fn start(f: &Fixture, app: &str, version: &str) -> Output {
+        Command::new(f.base.join("bin").join(app))
             .env_clear()
             .env("VERSION", version)
             .output()
             .unwrap()
-    };
-    let out = start(&version);
-    ok(&out);
-    assert_eq!(out.stdout, Archive::unit("tree").as_bytes());
-    // A version nobody staged stays unavailable until it is added.
-    let next = "b".repeat(40);
-    assert!(!start(&next).status.success());
-    a.stage(&a.profile(&next, &tree)).unwrap();
-    ok(&start(&next));
-    // The agent's own retry needs no archive in the profile.
-    a.stage(&agent).unwrap();
-    let config = f.base.join("services/deploy-agent.toml");
-    let deploy: toml::Table = hgl_ai_kit::settings::load_from(&config, "deploy").unwrap();
-    assert!(
-        deploy["credential"]
-            .as_str()
-            .unwrap()
-            .ends_with("/deploy-agent.cred")
-    );
-    assert!(!deploy.contains_key("signer"));
+    }
+
+    fn doctor(f: &Fixture) -> String {
+        let out = run(&f.home, &["doctor", "--json"], "");
+        let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let row = checks.iter().find(|c| c["name"] == "deploy manifests");
+        row.unwrap()["level"].as_str().unwrap().to_owned()
+    }
+
+    // The host as an installer without the archive left it.
+    fn rewind(f: &Fixture, app: &str, location: Option<&str>) {
+        let path = f.base.join(format!("services/{app}.toml"));
+        let mut cfg: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let table = cfg["deploy"].as_table_mut().unwrap();
+        table.remove("manifests").unwrap();
+        if let Some(location) = location {
+            table.insert("manifests".into(), location.into());
+        }
+        let text = toml::to_string(&cfg).unwrap();
+        write(&path, &text);
+        let mut host: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
+        let files = host["install"]["files"].as_table_mut().unwrap();
+        files.retain(|key, _| !key.contains("/manifests/"));
+        let key = path.strip_prefix(&f.home).unwrap().to_str().unwrap();
+        files[key]["sha"] = format!("{:x}", Sha256::digest(text)).into();
+        let text = toml::to_string(&host).unwrap();
+        write(&f.file, &text);
+        write(
+            &f.base.join(".host-generation"),
+            &format!("{:x}", Sha256::digest(text)),
+        );
+        fs::remove_dir_all(f.base.join("manifests")).unwrap();
+    }
+
+    #[test]
+    fn deploy_agent_starts_with_its_archived_manifests() {
+        let f = Fixture::new();
+        let a = Archive(&f);
+        let agent = profile(&f, "deploy-agent");
+        let e = a.stage(&agent).unwrap_err();
+        assert!(e.contains("manifest for tree"), "{e}");
+        assert!(!f.base.join("bin/deploy-agent").exists());
+
+        let version = "a".repeat(40);
+        let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+        let archive = format!("[manifests.{version}]\n{tree}");
+        let e = a
+            .stage(&(agent.replace("platform='linux-", "platform='windows-") + &archive))
+            .unwrap_err();
+        assert!(e.contains("agent platform"), "{e}");
+        a.stage(&(agent.clone() + &archive)).unwrap();
+        let out = start(&f, "deploy-agent", &version);
+        ok(&out);
+        assert_eq!(out.stdout, Archive::unit("tree").as_bytes());
+        // A version nobody staged stays unavailable until it is added.
+        let next = "b".repeat(40);
+        assert!(!start(&f, "deploy-agent", &next).status.success());
+        a.stage(&a.profile(&next, &tree)).unwrap();
+        ok(&start(&f, "deploy-agent", &next));
+        // The agent's own retry needs no archive in the profile.
+        a.stage(&agent).unwrap();
+        let config = f.base.join("services/deploy-agent.toml");
+        let deploy: toml::Table = hgl_ai_kit::settings::load_from(&config, "deploy").unwrap();
+        assert!(
+            deploy["credential"]
+                .as_str()
+                .unwrap()
+                .ends_with("/deploy-agent.cred")
+        );
+        assert!(!deploy.contains_key("signer"));
+
+        assert_eq!(doctor(&f), "ok");
+        write(
+            &f.base.join("manifests").join(&next).join("tree/other.toml"),
+            "stray",
+        );
+        assert_eq!(doctor(&f), "fail");
+    }
+
+    #[test]
+    fn readers_staged_before_the_archive_receive_its_location() {
+        for app in ["deploy", "deploy-agent"] {
+            let f = Fixture::new();
+            let a = Archive(&f);
+            let version = "a".repeat(40);
+            let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
+            let archive = a.profile(&version, &tree);
+            let program = profile(&f, app);
+            let both = format!("{program}[manifests.{version}]\n{tree}");
+            a.stage(&both).unwrap();
+
+            rewind(&f, app, None);
+            assert_eq!(doctor(&f), "fail");
+            assert!(!start(&f, app, &version).status.success());
+            a.stage(&archive).unwrap();
+            ok(&start(&f, app, &version));
+            assert_eq!(doctor(&f), "ok");
+
+            rewind(&f, app, None);
+            a.stage(&both).unwrap();
+            ok(&start(&f, app, &version));
+
+            // Moving a location chosen by hand takes the program's profile.
+            rewind(&f, app, Some("/elsewhere"));
+            let e = a.stage(&archive).unwrap_err();
+            assert!(e.contains("reads manifests elsewhere"), "{e}");
+            let changed = both.replace("repo='example'", "repo='other'");
+            assert!(a.stage(&changed).unwrap_err().contains("artifact changed"));
+            a.stage(&both).unwrap();
+            ok(&start(&f, app, &version));
+        }
+    }
 }
 
 #[test]

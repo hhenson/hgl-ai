@@ -68,6 +68,14 @@ impl Managed {
         Ok(())
     }
 
+    /// Forget the directories below `root`. An archive grows without bound,
+    /// so its directories stay open only while one of its files is handled.
+    pub fn release_below(&self, root: &Path) {
+        self.pinned
+            .borrow_mut()
+            .retain(|path, _| path == root || !path.starts_with(root));
+    }
+
     pub fn destination(&self, path: &Path) -> Result<File> {
         let dir = self.dir(path)?;
         ensure!(

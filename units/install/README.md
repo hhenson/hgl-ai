@@ -56,22 +56,38 @@ the command line.
    runs `builder serve`, the tester runs `test serve`, each with its own
    `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
    Both are local to the hub. Other service inputs must support a
-   zero-argument start. Supply the manifests deploy checks for each
-   landing commit under `[manifests.<commit>]`. Each
-   `"<unit>/unit.toml"` or `"release/release.toml"` key takes an
-   absolute `path` and `sha256`. The release list and
-   `"release/unit.toml"` go together. They are kept under `manifests` in
-   the base, which staging sets as the read location of the deploy
-   service and agent. Do not set `manifests` yourself. Each unit in the
-   agent's `agent.units` needs a version for this platform before the
-   agent is staged. The agent also reads the installed and wanted
-   versions of the other units in the fleet. Before a rollout stage a
-   table with only the new `[manifests.<commit>]`. Staged versions never
-   change. Take the files from the landing commit. Staging checks the
-   digest and unit but cannot confirm the commit. The deploy agent on
-   macOS remains refused (#2777). With per-host worker contracts, use
-   the qualified principal in the profile. The local worker launcher
-   keeps its short name.
+   zero-argument start. With per-host worker contracts, use the
+   qualified principal in the profile. The local worker launcher keeps
+   its short name.
+
+   Supply deploy's reviewed manifests by landing commit under
+   `[manifests.<commit>]`. Each `"<unit>/unit.toml"` or
+   `"release/release.toml"` key takes an absolute `path` and `sha256`.
+   The release list and `"release/unit.toml"` go together. Staging keeps
+   them under `manifests` in the base and sets that location for both
+   deploy roles. Leave the `manifests` setting out of their profiles.
+   The two roles need different versions:
+
+   - The agent checks each order's target version of its own units, and
+     the release list of a target package. Its profile needs the complete
+     `[agent]` table with this host's platform. Each unit in `agent.units`
+     needs a version for that platform before the agent is staged.
+   - The service makes the same checks for the whole fleet, and checks
+     compatibility between units. Supply the target's wanted version and
+     the version it replaces on each host. For every other unit on any
+     host supply the wanted, installed and prior (rollback) versions.
+     Staging cannot see the fleet, so compare the archive with
+     `doc.deploy.set` and the host reports before a roll.
+
+   Before a rollout stage a table with only the new versions. A staged
+   version never changes. Take the files from the landing commit:
+   staging checks the digest, contract and unit but cannot confirm the
+   commit. An archived file without a review stops staging and fails
+   doctor. After an interruption repeat the same table. A deploy role
+   staged before this archive receives the location with the first
+   versions. Restart it afterwards. If its `manifests` was set by hand,
+   stage every version it needs together with its program and without
+   that setting. The deploy agent on macOS remains refused (#2777).
 
    The command tree is `.local/bin/v3` under the role home, inside cap's
    existing read grant. Only commands, manifests and reviewed skills go

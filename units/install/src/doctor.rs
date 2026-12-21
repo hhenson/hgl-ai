@@ -403,6 +403,16 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             )
         });
     }
+    if s.program.contains_key("deploy") || s.program.contains_key("deploy-agent") {
+        checks.push(match host.check_manifests(&s) {
+            Ok(()) => Check::ok("deploy manifests", "archive matches reviewed digests"),
+            Err(e) => Check::fail(
+                "deploy manifests",
+                e.to_string(),
+                "stage the reviewed manifests, see step 4 of the install guide",
+            ),
+        });
+    }
     checks.extend(crate::isolation::worker_checks(host, &s));
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
