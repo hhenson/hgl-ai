@@ -73,20 +73,49 @@ struct LaunchOptions {
     host: Option<PathBuf>,
 }
 
-// Match the adaptors' verb_of without reading a request file or stdin.
-fn is_seat_run(args: &[OsString]) -> bool {
+// Take out the kit's global options wherever they stand, as
+// `hgl_ai_kit::command::parse` does: `--json`, and `--host-file` or `--request`
+// with an inline or the next value. The last host file wins. A missing value
+// is the adaptor's usage error, so nothing after it counts.
+struct KitArgs<'a> {
+    host_file: Option<&'a OsStr>,
+    words: Vec<&'a OsStr>,
+}
+
+fn kit_args(args: &[OsString]) -> KitArgs<'_> {
+    let mut parsed = KitArgs {
+        host_file: None,
+        words: Vec::new(),
+    };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        match arg.as_bytes() {
-            b"--json" => {}
+        let bytes = arg.as_bytes();
+        let (flag, inline) = match bytes.iter().position(|&b| b == b'=') {
+            Some(i) => (&bytes[..i], Some(OsStr::from_bytes(&bytes[i + 1..]))),
+            None => (bytes, None),
+        };
+        match flag {
+            b"--json" if inline.is_none() => {}
             b"--host-file" | b"--request" => {
-                args.next();
+                let Some(value) = inline.or_else(|| args.next().map(OsString::as_os_str)) else {
+                    break;
+                };
+                if flag == b"--host-file" {
+                    parsed.host_file = Some(value);
+                }
             }
-            a if a.starts_with(b"--host-file=") || a.starts_with(b"--request=") => {}
-            _ => return arg == "run",
+            _ => parsed.words.push(arg),
         }
     }
-    false
+    parsed
+}
+
+// Match the adaptors' verb_of without reading a request file or stdin.
+fn is_seat_run(args: &[OsString]) -> bool {
+    kit_args(args)
+        .words
+        .first()
+        .is_some_and(|verb| *verb == "run")
 }
 
 // Derive the grant from the selected binding's parent, never from the link.
@@ -187,13 +216,16 @@ impl LaunchOptions {
             } else if !is_agy {
                 credential = session.and_then(|dir| login_file(dir, program, args));
             }
-            let mut args = args.iter();
-            while let Some(arg) = args.next() {
+            // Scan only the unit's words, so a kit option's value is never
+            // taken for a path and `--host-file h --binding b` still grants b.
+            let kit = kit_args(args);
+            let mut words = kit.words.into_iter();
+            while let Some(arg) = words.next() {
                 if arg == "--" {
                     break;
                 }
                 let value = if arg == "--binding" || arg == "--cwd" {
-                    args.next().map(OsString::as_os_str)
+                    words.next()
                 } else {
                     let bytes = arg.as_bytes();
                     bytes
@@ -205,7 +237,13 @@ impl LaunchOptions {
                     read.push(Path::new(path).canonicalize()?);
                 }
             }
-            if let Ok(path) = hgl_ai_kit::settings::default_path()
+            // The adaptor reads an explicit host file instead of the default.
+            // A missing one is the adaptor's own error.
+            let path = match kit.host_file {
+                Some(path) => Some(PathBuf::from(path)),
+                None => hgl_ai_kit::settings::default_path().ok(),
+            };
+            if let Some(path) = path
                 && path.is_file()
             {
                 host = Some(path.canonicalize()?);
@@ -349,6 +387,8 @@ impl Launch {
                 run.grant_login_file(path);
             }
         }
+        // An explicit --host-file still wins in the adaptor. The variable names
+        // the same file for any hgl-ai command the seat runs.
         if let Some(host) = &opts.host {
             let granted = run.grant(host, false)?;
             run.set_env(hgl_ai_kit::settings::HOST_FILE_ENV, granted);
@@ -436,6 +476,144 @@ fn seat_login_grants_follow_the_verb_after_kit_options() {
             "{args:?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_explicit_host_file_is_the_seat_grant_wherever_the_kit_takes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mine = root.join("sessions/mine");
+    let task = root.join("task");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&task).unwrap();
+    let binding = root.join("binding.json");
+    let host = root.join("host.toml");
+    let link = root.join("host-link.toml");
+    std::fs::write(&binding, []).unwrap();
+    std::fs::write(&host, []).unwrap();
+    std::os::unix::fs::symlink(&host, &link).unwrap();
+    let (b, t, h, l) = (
+        binding.to_str().unwrap(),
+        task.to_str().unwrap(),
+        host.to_str().unwrap(),
+        link.to_str().unwrap(),
+    );
+    let inline = format!("--host-file={h}");
+    let missing = root.join("missing.toml");
+    let missing = missing.to_str().unwrap();
+    for adaptor in ["seat-agy", "seat-codex", "seat-claude"] {
+        let program = root.join(adaptor);
+        std::fs::write(&program, []).unwrap();
+        for (args, read) in [
+            (
+                &["--host-file", h, "run", "--binding", b, "--cwd", t][..],
+                true,
+            ),
+            (&[inline.as_str(), "run", "--binding", b, "--cwd", t], true),
+            (
+                &[
+                    "--json",
+                    "--host-file",
+                    l,
+                    "run",
+                    "--cwd",
+                    t,
+                    "--binding",
+                    b,
+                ],
+                true,
+            ),
+            (&["--host-file", missing, "--host-file", h, "run"], false),
+            (&["run", "--binding", b, "--host-file", h, "--cwd", t], true),
+            (&["run", "--binding", "--host-file", h, b, "--cwd", t], true),
+            (&["--request", "req", "--host-file", h, "run"], false),
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            assert!(is_seat_run(&args), "{args:?}");
+            let opts = LaunchOptions::with_home(
+                Profile::Reviewer,
+                std::slice::from_ref(&mine),
+                &program,
+                &args,
+                Some(root.clone()),
+            )
+            .unwrap();
+            assert_eq!(opts.host.as_ref(), Some(&host), "{adaptor} {args:?}");
+            let mut expected = vec![program.clone()];
+            if read {
+                expected.extend([binding.clone(), task.clone()]);
+            }
+            let mut actual = opts.read.clone();
+            actual[1..].sort();
+            assert_eq!(actual, expected, "{adaptor} {args:?}");
+        }
+        // The adaptor ignores the default when the flag names another file.
+        let args: Vec<_> = ["--host-file", missing, "run"].map(OsString::from).into();
+        let opts = LaunchOptions::with_home(
+            Profile::Reviewer,
+            std::slice::from_ref(&mine),
+            &program,
+            &args,
+            Some(root.clone()),
+        )
+        .unwrap();
+        assert_eq!(opts.host, None);
+    }
+}
+
+// A kit option's value is never a unit flag, nor the next word its value.
+// Neither "run" nor "--binding" exists, so taking either for a path fails.
+#[cfg(test)]
+#[test]
+fn kit_option_values_are_not_scanned_for_unit_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let program = root.join("seat-claude");
+    std::fs::write(&program, []).unwrap();
+    for args in [
+        &["--host-file", "--binding", "run"][..],
+        &["--host-file", "--cwd", "run"],
+        &["--request", "--cwd", "run"],
+        &["--request", "--binding", "run"],
+        &[
+            "--json",
+            "--request",
+            "--binding",
+            "--host-file",
+            "--cwd",
+            "run",
+        ],
+        &["run", "--host-file", "--binding"],
+        &["run", "--request", "--cwd"],
+    ] {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        assert!(is_seat_run(&args), "{args:?}");
+        let opts = LaunchOptions::with_home(Profile::Seat, &[], &program, &args, None)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        assert_eq!(opts.read, std::slice::from_ref(&program), "{args:?}");
+    }
+    let words = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(OsString::from).collect();
+        let kit = kit_args(&args);
+        let words: Vec<_> = kit
+            .words
+            .iter()
+            .map(|w| w.to_str().unwrap().to_owned())
+            .collect();
+        (kit.host_file.map(|h| h.to_str().unwrap().to_owned()), words)
+    };
+    assert_eq!(
+        words(&["--host-file", "--binding", "run", "--binding", "b"]),
+        (
+            Some("--binding".into()),
+            vec!["run".into(), "--binding".into(), "b".into()]
+        )
+    );
+    assert_eq!(
+        words(&["--host-file=", "--json=x", "run", "--host-file"]),
+        (Some("".into()), vec!["--json=x".into(), "run".into()])
+    );
 }
 
 #[cfg(test)]
@@ -653,6 +831,68 @@ fn check_seatbelt(adaptor: &str, name: &str, role: Profile, with_tree: bool) {
         assert!(!arg.contains("LOGIN_FILE"));
         assert!(!arg.contains(credential.to_str().unwrap()));
         assert!(!arg.contains(other.to_str().unwrap()));
+    }
+}
+
+// The flag's file is the one Seatbelt grants and HGL_AI_HOST_FILE names,
+// so the adaptor and any command it runs read the same host file.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn seatbelt_grants_and_names_an_explicit_host_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mine = root.join("sessions/mine");
+    let task = root.join("task");
+    std::fs::create_dir_all(&mine).unwrap();
+    std::fs::create_dir_all(&task).unwrap();
+    let host = root.join("host.toml");
+    std::fs::write(&host, []).unwrap();
+    let inline = format!("--host-file={}", host.display());
+    for adaptor in ["seat-agy", "seat-codex", "seat-claude"] {
+        let program = root.join(adaptor);
+        std::fs::write(&program, []).unwrap();
+        for leading in [
+            vec!["--host-file".to_owned(), host.display().to_string()],
+            vec![inline.clone()],
+            vec!["--host-file".to_owned(), "--binding".to_owned()],
+        ] {
+            let explicit = leading.len() == 1 || leading[1] != "--binding";
+            let mut args: Vec<OsString> = leading.into_iter().map(OsString::from).collect();
+            args.extend(["run".into(), "--cwd".into(), task.clone().into_os_string()]);
+            let opts = LaunchOptions::with_home(
+                Profile::Reviewer,
+                std::slice::from_ref(&mine),
+                &program,
+                &args,
+                Some(root.clone()),
+            )
+            .unwrap();
+            assert!(opts.read.contains(&task), "{adaptor} {args:?}");
+            if !explicit {
+                // No file is named --binding, and the default is not the
+                // adaptor's host file: no host grant at all.
+                assert_eq!(opts.host, None, "{adaptor} {args:?}");
+                continue;
+            }
+            assert_eq!(opts.host.as_ref(), Some(&host), "{adaptor} {args:?}");
+            let launch = Launch::seat(&opts, &program).unwrap();
+            let command = launch.command(&program).unwrap();
+            assert!(
+                command.get_envs().any(|(k, v)| {
+                    k == hgl_ai_kit::settings::HOST_FILE_ENV && v == Some(host.as_os_str())
+                }),
+                "{adaptor} {args:?}"
+            );
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            let profile = args[args.iter().position(|a| *a == "-p").unwrap() + 1];
+            let key = args
+                .iter()
+                .filter_map(|a| a.split_once('='))
+                .find(|(_, value)| Path::new(value) == host)
+                .map(|(key, _)| key)
+                .unwrap_or_else(|| panic!("no host grant: {adaptor} {args:?}"));
+            assert!(profile.contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#)));
+        }
     }
 }
 

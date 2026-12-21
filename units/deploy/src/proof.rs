@@ -423,8 +423,13 @@ pub struct Proof<'a> {
 
 pub(crate) struct Work {
     pub record: Value,
-    maker: String,
-    reused_runs: Vec<Value>,
+    sources: Vec<Value>,
+}
+
+impl Work {
+    fn maker(&self) -> &Value {
+        self.sources.last().unwrap_or(&self.record)
+    }
 }
 
 // Compare each artifact to its own event, even when a different build
@@ -479,7 +484,7 @@ impl Proof<'_> {
         let mut current = id.to_owned();
         let mut first: Option<Value> = None;
         let mut seen = Set::new();
-        let mut reused_runs = Vec::new();
+        let mut sources = Vec::new();
         let mut evidence = Ok(());
         loop {
             ensure!(seen.insert(current.clone()), "cyclic reuse at {current}");
@@ -551,8 +556,10 @@ impl Proof<'_> {
                                 && d["base_sha"] == initial["base_sha"])),
                     "different work at {current}"
                 );
-                if kind == "tester" {
-                    reused_runs.push(d);
+                // Each reused test run names its own build. For a build
+                // only the terminal producer is needed after this walk.
+                if kind == "tester" || from.is_none() {
+                    sources.push(d);
                 }
             } else {
                 first = Some(d);
@@ -566,8 +573,7 @@ impl Proof<'_> {
         evidence?;
         Ok(Work {
             record: first.unwrap(),
-            maker: current,
-            reused_runs,
+            sources,
         })
     }
 
@@ -598,6 +604,54 @@ impl Proof<'_> {
             self.packed(plan, op, platform_key, d).await?;
         }
         Ok(work)
+    }
+
+    // Builder packs the maker's ID. For gate or Ready work, recover the
+    // landed ask that states that exact work, including for an older version
+    // or a signed roll that selects only the package. Retry that ask, too.
+    pub(crate) async fn packed_artifact(&self, plan: &Plan, row: &Value) -> Result<Option<String>> {
+        let id = string(&row["build"]);
+        if plan.builds.contains_key(id) {
+            return Ok(Some(id.into()));
+        }
+        let unit = string(&row["unit"]);
+        let version = string(&row["version"]);
+        let key = platform(row);
+        // A directly packed artifact can predate the index. A later
+        // restatement of it must not change which build the package proves.
+        if self
+            .hub
+            .doc_get(&format!("doc.builder.build.{id}"))
+            .await?
+            .is_some_and(|d| artifact_matches(&d.value, unit, version, &key))
+        {
+            return Ok(Some(id.into()));
+        }
+        let mut candidates: Vec<_> = plan
+            .builds
+            .iter()
+            .filter(|(_, a)| {
+                a.unit == unit
+                    && a.version == version
+                    && a.platform == key
+                    && a.passed
+                    && a.without.is_empty()
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(_, a)| std::cmp::Reverse(a.seq));
+        for (artifact, _) in candidates {
+            if let Some(d) = self
+                .hub
+                .doc_get(&format!("doc.builder.build.{artifact}"))
+                .await?
+                && d.value["reused"]["from"] == id
+                && plan.check_evidence("builder", artifact, &d.value).is_ok()
+            {
+                return Ok(Some(artifact.clone()));
+            }
+        }
+        // Never retry an unlinked gate or Ready ask in place of an artifact.
+        Ok(None)
     }
 
     async fn packed(&self, plan: &Plan, op: &Operation, key: &str, build: &Value) -> Result<()> {
@@ -646,23 +700,41 @@ impl Proof<'_> {
                     && row["without"].is_null(),
                 "wrong packed input {unit} {id}"
             );
-            let input = self.work(plan, "builder", id).await.map_err(|mut e| {
-                // Rebuild the input first, even when this tree packs an older
-                // version. Repack only once another complete artifact exists.
-                if let Some(r) = e.downcast_mut::<Replaced>()
-                    && plan
-                        .artifact(unit, version, key, None)
-                        .is_ok_and(|(latest, _)| latest != id)
-                {
-                    r.id.clone_from(&op.build);
-                }
-                e
-            })?;
-            let input = input.record;
+            let artifact = self
+                .packed_artifact(plan, row)
+                .await?
+                .with_context(|| format!("no landed artifact for packed work {id}"))?;
+            let input = self
+                .work(plan, "builder", &artifact)
+                .await
+                .map_err(|mut e| {
+                    // Rebuild the input first, even when this tree packs an older
+                    // version. Repack only once another complete artifact exists.
+                    if let Some(r) = e.downcast_mut::<Replaced>()
+                        && plan
+                            .artifact(unit, version, key, None)
+                            .is_ok_and(|(latest, _)| latest != artifact)
+                    {
+                        r.id.clone_from(&op.build);
+                    }
+                    e
+                })?;
             ensure!(
-                artifact_matches(&input, unit, version, key) && input["without"].is_null(),
+                artifact_matches(&input.record, unit, version, key)
+                    && input.record["without"].is_null(),
                 "invalid packed build {id}"
             );
+            if artifact != id {
+                let maker = input.maker();
+                ensure!(
+                    maker["id"] == id
+                        && maker["host"] == input.record["reused"]["host"]
+                        && maker["head"].is_string()
+                        && ((maker["purpose"] == "gate" && maker["base_sha"].is_string())
+                            || (maker["purpose"] == "ready" && maker["base_sha"].is_null())),
+                    "invalid packed maker {id}"
+                );
+            }
         }
         ensure!(expected.is_empty(), "missing packed units {expected:?}");
         Ok(())
@@ -698,7 +770,7 @@ impl Proof<'_> {
         check_tested_build(&run.record, &build.record)?;
         // A gate and its artifact restatement can have different heads and
         // bases. Bind every run to its own build before accepting shared work.
-        for source in run.reused_runs {
+        for source in run.sources {
             let tested = string(&source["build"]);
             if tested == build.record["id"] {
                 check_tested_build(&source, &build.record)?;
@@ -714,7 +786,7 @@ impl Proof<'_> {
                 })?;
                 check_tested_build(&source, &original.record)?;
                 ensure!(
-                    original.maker == build.maker,
+                    original.maker()["id"] == build.maker()["id"],
                     "different artifact tested by {id}"
                 );
             }

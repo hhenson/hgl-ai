@@ -713,4 +713,94 @@ mod tests {
             );
         }
     }
+
+    /// #2794: a turn may write a regular file over a binding link, as a token
+    /// refresh does, or beside them, as a new session file. A Seatbelt turn
+    /// asks for where; where and an unconfined turn unlink it and relink the
+    /// native file. A directory or a foreign link there stays refused.
+    #[tokio::test]
+    async fn a_file_the_cli_wrote_in_the_binding_is_replaced_but_nothing_else() {
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
+            panic!("prepared login must not need a native layout probe")
+        };
+        let private = |p: &Path, bytes: &str| {
+            fs::write(p, bytes).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        for (token, version) in [(auth::UNIFIED, "1.6.1"), (auth::LEGACY, "1.5.29")] {
+            for written in [auth::UNIFIED, auth::LEGACY, auth::SIDECAR] {
+                let d = tempfile::tempdir().unwrap();
+                let (cfg, file) = setup(d.path());
+                let args = Args::parse(&full(d.path(), &file)).unwrap();
+                let native = cfg.home.join(auth::NATIVE);
+                private(&native.join(auth::LEGACY), "fixture");
+                private(&native.join(auth::SIDECAR), "session");
+                let dir = session::prepare(
+                    &cfg.checked("agy-a").unwrap(),
+                    &read_binding(&file).unwrap(),
+                )
+                .unwrap();
+                let target = dir.join(auth::NATIVE);
+                let write = || {
+                    // As the CLI replaces a file: a new file renamed over the name.
+                    let fresh = target.join("fresh");
+                    private(&fresh, "refreshed");
+                    fs::rename(&fresh, target.join(written)).unwrap();
+                };
+                let linked = || {
+                    for name in [auth::UNIFIED, auth::LEGACY, auth::SIDECAR] {
+                        let wanted =
+                            name == token || (name == auth::SIDECAR && token == auth::UNIFIED);
+                        let entry = target.join(name).read_link().ok();
+                        assert_eq!(entry, wanted.then(|| native.join(name)), "{token} {name}");
+                    }
+                };
+                session::link_login(&cfg.home, &dir, Some(token)).unwrap();
+                write();
+                let refused = check_with_policy(&cfg, &args, true, no_probe)
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(refused.contains("refresh with where"), "{refused}");
+                assert!(verify_login(&cfg, &dir, Some(version), Some(token)).is_err());
+                // An unconfined turn relinks before it starts.
+                verify_login(&cfg, &dir, Some(version), None).unwrap();
+                linked();
+                // As where does, then the prepared Seatbelt turn starts.
+                write();
+                session::link_login(&cfg.home, &dir, Some(token)).unwrap();
+                linked();
+                let ready = check_with_policy(&cfg, &args, true, no_probe)
+                    .await
+                    .unwrap();
+                assert_eq!(ready.pinned, Some(token));
+                verify_login(&cfg, &dir, Some(version), ready.pinned).unwrap();
+                assert_eq!(fs::read(native.join(token)).unwrap(), b"fixture");
+
+                // Neither a directory nor a foreign link is ever removed.
+                let dst = target.join(written);
+                for foreign in [false, true] {
+                    let _ = fs::remove_file(&dst);
+                    if foreign {
+                        symlink(&file, &dst).unwrap();
+                    } else {
+                        fs::create_dir(&dst).unwrap();
+                    }
+                    let err = session::link_login(&cfg.home, &dir, Some(token)).unwrap_err();
+                    assert_eq!(err.to_string(), "unexpected login in binding");
+                    assert!(verify_login(&cfg, &dir, Some(version), None).is_err());
+                    let err = session::prepared_login(&native, &dir).unwrap_err();
+                    assert_eq!(err.to_string(), "unexpected login in binding");
+                    let m = dst.symlink_metadata().unwrap();
+                    assert!(if foreign { m.is_symlink() } else { m.is_dir() });
+                    if !foreign {
+                        fs::remove_dir(&dst).unwrap();
+                    }
+                }
+                assert!(fs::read(&file).unwrap().starts_with(b"{"));
+            }
+        }
+    }
 }

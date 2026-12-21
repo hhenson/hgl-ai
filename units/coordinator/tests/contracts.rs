@@ -1487,3 +1487,191 @@ async fn a_routing_sidecar_keeps_the_decision_identity_but_no_recipient() {
     );
     assert!(answering.findings().is_empty());
 }
+
+async fn helper_limits(p: &Player, account: usize, model: usize) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        let a = &mut r["accounts"]["claude-a"];
+        a["workers"] = json!(account);
+        a["models"]["claude-opus-5-5"]["workers"] = json!(model);
+    })
+    .await;
+}
+
+async fn try_start(p: &Player, ctx: &Ctx, label: &mut Message, limit: Option<&str>) {
+    label.place.seq += 1;
+    label.env.id.push('x');
+    fold(p, label).await;
+    assert_eq!(dispatch().handle(ctx, label).await, Handled::Done);
+    let last = p.hub.stored().pop().unwrap().decode().unwrap();
+    if let Some(reason) = limit {
+        assert_eq!(last.body["action"], "park");
+        assert!(
+            last.body["reason"].as_str().unwrap().contains(reason),
+            "{last:?}"
+        );
+    } else {
+        assert_eq!(last.env.kind, "note.assign");
+        assert_eq!(last.env.about.unwrap().issue, label.body["number"].as_u64());
+    }
+}
+
+async fn bound_helpers(
+    p: &Player,
+    ctx: &Ctx,
+    m: &Message,
+    role: &str,
+) -> (Worker, Worker, Message) {
+    let (other, completion) = match role {
+        "debug" => ("test", "debug"),
+        "test" => ("debug", "tests"),
+        _ => unreachable!(),
+    };
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["seat"] = json!([]);
+        let author = &mut r["mix"][0];
+        author["models"].as_array_mut().unwrap().truncate(1);
+        author["models"][0]["accounts"] = json!(["claude-a"]);
+        let models = author["models"].clone();
+        for role in ["debug", "test"] {
+            r["mix"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":role, "class":"complex", "models":models}));
+        }
+    })
+    .await;
+    helper_limits(p, 2, 3).await;
+    assert_eq!(dispatch().handle(ctx, m).await, Handled::Done);
+    let bind = p.hub.stored()[0].decode().unwrap().body;
+    let author: Worker = serde_json::from_value(bind["worker"].clone()).unwrap();
+    let helper = author.task.worker(role);
+    let peer = author.task.worker(other);
+    // The author and both idle helpers have visible binding 1.
+    for worker in [&author, &helper, &peer] {
+        p.connect("bridge.host-a")
+            .doc_create(
+                &format!("doc.bridge.seat.{}", worker.address()),
+                json!({"seat":worker.parts(),"bindings":[bind]}),
+            )
+            .await
+            .unwrap();
+    }
+    let mut event = example(&format!(
+        "roles/evt.roles.done.v2.examples/ok/{completion}.json"
+    ));
+    event["env"]["about"]["repo"] = json!(helper.task.repo);
+    event["env"]["about"]["issue"] = json!(helper.task.issue);
+    let done =
+        Message::decode(&serde_json::to_vec(&event).unwrap(), Place::new("EVT", 10)).unwrap();
+    (helper, peer, done)
+}
+
+#[tokio::test]
+async fn later_helper_ask_holds_one_slot_across_rereads_until_done_or_cancelled() {
+    for role in ["debug", "test"] {
+        let (p, unit, ctx, m) = setup().await;
+        let hub = ctx.hub.as_ref();
+        let answering = p.answer_requests(&unit).await;
+        let (helper, peer, done) = bound_helpers(&p, &ctx, &m, role).await;
+        let ask = done.body["ask"].as_str().unwrap();
+        let binding = dispatch().reserve_ask(hub, &helper, ask).await.unwrap();
+        assert_eq!(binding.number, 1);
+        // The visible author bind reconciled normally.
+        let pool = hub.doc_get("doc.coordinator.pool").await.unwrap().unwrap();
+        assert_eq!(pool.value["reservations"], json!([]));
+        let mut next = next_task(&p, &m).await;
+        try_start(&p, &ctx, &mut next, Some("account limit")).await;
+        helper_limits(&p, 3, 2).await;
+        try_start(&p, &ctx, &mut next, Some("model limit")).await;
+        assert_eq!(
+            dispatch().reserve_ask(hub, &helper, ask).await.unwrap(),
+            binding
+        );
+        dispatch().cancel_ask(hub, &helper, ask).await.unwrap();
+        assert!(dispatch().open_ask(hub, &helper, ask).await.is_err());
+        dispatch().reserve_ask(hub, &peer, "peer").await.unwrap();
+        dispatch().open_ask(hub, &peer, "peer").await.unwrap();
+        dispatch().cancel_ask(hub, &peer, "peer").await.unwrap();
+
+        dispatch().reserve_ask(hub, &helper, "later").await.unwrap();
+        // A late done must leave both a pending and an open successor alone.
+        assert_eq!(dispatch().handle(&ctx, &done).await, Handled::Done);
+        next.place.seq = done.place.seq;
+        try_start(&p, &ctx, &mut next, Some("model limit")).await;
+        dispatch().open_ask(hub, &helper, "later").await.unwrap();
+        dispatch().open_ask(hub, &helper, "later").await.unwrap();
+        assert_eq!(dispatch().handle(&ctx, &done).await, Handled::Done);
+        try_start(&p, &ctx, &mut next, Some("model limit")).await;
+        helper_limits(&p, 2, 3).await;
+        try_start(&p, &ctx, &mut next, Some("account limit")).await;
+        // A third slot is enough for the peer while the helper is open.
+        helper_limits(&p, 3, 3).await;
+        dispatch().reserve_ask(hub, &peer, "another").await.unwrap();
+        dispatch().cancel_ask(hub, &peer, "another").await.unwrap();
+        helper_limits(&p, 2, 2).await;
+        let mut finish = done;
+        finish.place.seq = next.place.seq + 1;
+        finish.env.id.push('x');
+        finish.env.about.as_mut().unwrap().ask = Some("later".into());
+        finish.body["ask"] = json!("later");
+        assert_eq!(dispatch().handle(&ctx, &finish).await, Handled::Done);
+        next.place.seq = finish.place.seq;
+        try_start(&p, &ctx, &mut next, None).await;
+        assert!(answering.findings().is_empty());
+        assert_eq!(
+            p.hub
+                .stored()
+                .iter()
+                .filter(|s| s.subject == "req.bridge.bind")
+                .count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
+async fn replay_after_a_task_switch_cannot_reserve_an_ended_ask() {
+    for role in ["debug", "test"] {
+        let (p, unit, ctx, m) = setup().await;
+        let hub = ctx.hub.as_ref();
+        let answering = p.answer_requests(&unit).await;
+        let (helper, _, mut done) = bound_helpers(&p, &ctx, &m, role).await;
+        helper_limits(&p, 2, 2).await;
+        let mut switch = m;
+        for (open, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ask = format!("ask-{open}-{cancel}");
+            let binding = dispatch().reserve_ask(hub, &helper, &ask).await.unwrap();
+            if open {
+                dispatch().open_ask(hub, &helper, &ask).await.unwrap();
+            }
+            if cancel {
+                dispatch().cancel_ask(hub, &helper, &ask).await.unwrap();
+            } else {
+                done.env.about.as_mut().unwrap().ask = Some(ask.clone());
+                done.body["ask"] = json!(ask);
+                done.env.id.push('x');
+                assert_eq!(dispatch().handle(&ctx, &done).await, Handled::Done);
+            }
+
+            // Archive the helper's row, leaving the last slot free.
+            switch.place.seq = done.place.seq + 1;
+            switch.env.id.push('x');
+            switch.body = json!({"kind":"issue-closed","number":switch.place.seq,
+                "closed_at":"2026-12-18T10:00:00Z"});
+            assert_eq!(dispatch().handle(&ctx, &switch).await, Handled::Done);
+            done.place.seq += 2;
+            let replay = dispatch()
+                .reserve_ask(hub, &helper, &ask)
+                .await
+                .unwrap_err();
+            assert_eq!(replay.to_string(), "ask already ended", "{role} {ask}");
+            let fresh = format!("fresh-{ask}");
+            assert_eq!(
+                dispatch().reserve_ask(hub, &helper, &fresh).await.unwrap(),
+                binding
+            );
+            dispatch().cancel_ask(hub, &helper, &fresh).await.unwrap();
+        }
+        assert!(answering.findings().is_empty());
+    }
+}

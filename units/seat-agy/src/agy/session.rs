@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, symlink},
+    os::{
+        fd::OwnedFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 pub const TAG: &str = "hgl-session.json";
@@ -102,27 +105,96 @@ pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn binding_link(target: &Path, native: &Path, name: &str) -> io::Result<Option<PathBuf>> {
-    match target.join(name).read_link() {
-        Ok(path)
-            if path.as_os_str() == native.join(name).as_os_str()
-                || (name == auth::LEGACY && path.as_os_str() == auth::UNIFIED) =>
-        {
-            Ok(Some(path))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        _ => Err(io::Error::other("unexpected login in binding")),
+/// A login name in the binding, never followed.
+enum Entry {
+    Absent,
+    /// One of the links that `link_login` installs.
+    Link(PathBuf),
+    /// A regular file the CLI wrote over or beside a link, as a token
+    /// refresh does (#2794). Turn-written: never a login source.
+    Written,
+}
+
+/// The binding's login directory, opened one component at a time without
+/// following any of them. The turn can replace `.gemini` or `antigravity-cli`
+/// with a link at any time: every inspection, unlink and link of a login name
+/// goes through this one handle, so none of them can reach the native login.
+/// None: the directory is absent, and so is every login name in it.
+fn login_dir(dir: &Path) -> io::Result<Option<OwnedFd>> {
+    use rustix::{
+        fs::{CWD, Mode, OFlags, openat},
+        io::Errno,
+    };
+    const DIR: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+    let open = |at: Option<&OwnedFd>, name: &Path| match at {
+        Some(fd) => openat(fd, name, DIR, Mode::empty()),
+        None => openat(CWD, name, DIR, Mode::empty()),
+    };
+    let mut fd = None;
+    for name in std::iter::once(dir).chain(Path::new(auth::NATIVE).iter().map(Path::new)) {
+        fd = Some(match open(fd.as_ref(), name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(io::Error::other("redirected session path"));
+            }
+            Err(e) => return Err(e.into()),
+        });
+    }
+    Ok(fd)
+}
+
+fn binding_link(at: Option<&OwnedFd>, native: &Path, name: &str) -> io::Result<Entry> {
+    use rustix::{
+        fs::{AtFlags, FileType, readlinkat, statat},
+        io::Errno,
+    };
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(at) = at else {
+        return Ok(Entry::Absent);
+    };
+    let unexpected = || io::Error::other("unexpected login in binding");
+    let mode = match statat(at, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(Entry::Absent),
+        Err(e) => return Err(e.into()),
+        Ok(st) => FileType::from_raw_mode(st.st_mode as _),
+    };
+    match mode {
+        FileType::RegularFile => Ok(Entry::Written),
+        FileType::Symlink => match readlinkat(at, name, Vec::new()) {
+            Ok(link)
+                if link.as_bytes() == native.join(name).as_os_str().as_bytes()
+                    || (name == auth::LEGACY && link.as_bytes() == auth::UNIFIED.as_bytes()) =>
+            {
+                Ok(Entry::Link(PathBuf::from(std::ffi::OsStr::from_bytes(
+                    link.as_bytes(),
+                ))))
+            }
+            _ => Err(unexpected()),
+        },
+        _ => Err(unexpected()),
     }
 }
 
 /// Under Seatbelt, where has selected the layout before cap grants reads.
 /// Inspect links in the binding only. Even metadata on native siblings
 /// may be denied. Open the pinned regular files directly with O_NOFOLLOW.
+/// A file the CLI wrote in the binding waits for where to remove it.
 pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'static str>> {
-    let target = local(dir, Path::new(auth::NATIVE))?;
-    let unified = binding_link(&target, native, auth::UNIFIED)?;
-    let legacy = binding_link(&target, native, auth::LEGACY)?;
-    let sidecar = binding_link(&target, native, auth::SIDECAR)?;
+    let target = login_dir(dir)?;
+    let link = |name| match binding_link(target.as_ref(), native, name)? {
+        Entry::Absent => Ok(None),
+        Entry::Link(path) => Ok(Some(path)),
+        Entry::Written => Err(io::Error::other(
+            "binding login changed, refresh with where",
+        )),
+    };
+    let unified = link(auth::UNIFIED)?;
+    let legacy = link(auth::LEGACY)?;
+    let sidecar = link(auth::SIDECAR)?;
     let (name, source) = match (unified, legacy, sidecar) {
         (None, None, None) => return Ok(None),
         (Some(file), None, sidecar) => {
@@ -145,16 +217,21 @@ pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'s
 
 /// Agy uses HOME for both login and sessions (#2453). Only fixed files
 /// under the original home can supply the login. Never follow a changed link.
+/// Unlink a regular file the CLI wrote in the binding; refuse anything else.
 pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()> {
     let native = home.join(auth::NATIVE);
     if !auth::safe_login(&native) {
         return Err(io::Error::other("unsafe native login"));
     }
-    let alias = token == Some(auth::LEGACY) && auth::migration_alias(&native);
-    let target = local(dir, Path::new(auth::NATIVE))?;
+    relink(&native, login_dir(dir)?.as_ref(), token)
+}
+
+/// `link_login` on the pinned login directory `target`.
+fn relink(native: &Path, target: Option<&OwnedFd>, token: Option<&str>) -> io::Result<()> {
+    use rustix::fs::{AtFlags, symlinkat, unlinkat};
+    let alias = token == Some(auth::LEGACY) && auth::migration_alias(native);
     for name in auth::AGY_TOKEN_FILES.into_iter().chain([auth::SIDECAR]) {
         let src = native.join(name);
-        let dst = target.join(name);
         let wanted = Some(name) == token
             || (name == auth::UNIFIED && alias)
             || (name == auth::SIDECAR && token == Some(auth::UNIFIED) && src.exists());
@@ -168,14 +245,15 @@ pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()
         if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
             return Err(io::Error::other("unsafe login file"));
         }
-        if let Some(old) = binding_link(&target, &native, name)? {
-            if wanted && old == link {
-                continue;
-            }
-            fs::remove_file(&dst)?;
+        match binding_link(target, native, name)? {
+            Entry::Absent => {}
+            Entry::Link(old) if wanted && old == link => continue,
+            // unlink(2) removes the name only, even if it has just changed.
+            Entry::Link(_) | Entry::Written => unlinkat(target.unwrap(), name, AtFlags::empty())?,
         }
         if wanted {
-            symlink(link, &dst)?;
+            let at = target.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            symlinkat(link, at, name)?;
         }
     }
     Ok(())
@@ -579,5 +657,52 @@ mod tests {
         publish_bundle(&out, &b"complete"[..]).unwrap();
         assert!(publish_bundle(&out, &b"replacement"[..]).is_err());
         assert_eq!(fs::read(&out).unwrap(), b"complete");
+    }
+
+    /// #2794 review: the turn can replace a parent of the binding's login
+    /// names with a link to the native login once where has checked it.
+    /// Where inspects, unlinks and links only in the directory it pinned, so
+    /// the native token survives. A link already there is refused.
+    #[test]
+    fn a_parent_replaced_after_pinning_never_reaches_the_native_login() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let native = home.join(auth::NATIVE);
+        private_dir(&native).unwrap();
+        let token = native.join(auth::UNIFIED);
+        fs::write(&token, "native").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let dir = root.path().join("binding");
+        let target = dir.join(auth::NATIVE);
+        private_dir(&target).unwrap();
+        let aside = dir.join("aside");
+        for (parent, moved) in [
+            (".gemini", aside.join("antigravity-cli")),
+            (auth::NATIVE, aside.clone()),
+        ] {
+            let swapped = dir.join(parent);
+            // The CLI wrote a file in the binding, and where pins its directory.
+            let _ = fs::remove_file(target.join(auth::UNIFIED));
+            fs::write(target.join(auth::UNIFIED), "refreshed").unwrap();
+            let pinned = login_dir(&dir).unwrap();
+            // Then the turn moves the parent and links its name to the native one.
+            fs::rename(&swapped, &aside).unwrap();
+            symlink(home.join(parent), &swapped).unwrap();
+            let through = target.join(auth::UNIFIED).symlink_metadata().unwrap();
+            assert!(through.is_file(), "the native token now looks turn-written");
+            relink(&native, pinned.as_ref(), Some(auth::UNIFIED)).unwrap();
+            assert_eq!(fs::read(&token).unwrap(), b"native", "{parent}");
+            assert!(token.symlink_metadata().unwrap().is_file());
+            assert_eq!(fs::read_link(moved.join(auth::UNIFIED)).unwrap(), token);
+            // A later where or Seatbelt turn refuses the redirected parent.
+            let err = link_login(&home, &dir, Some(auth::UNIFIED)).unwrap_err();
+            assert_eq!(err.to_string(), "redirected session path");
+            let err = prepared_login(&native, &dir).unwrap_err();
+            assert_eq!(err.to_string(), "redirected session path");
+            assert_eq!(fs::read(&token).unwrap(), b"native");
+            fs::remove_file(&swapped).unwrap();
+            fs::rename(&aside, &swapped).unwrap();
+        }
     }
 }

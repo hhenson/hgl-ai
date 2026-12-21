@@ -36,6 +36,13 @@ saves the wait for its end with the pending step before requesting a void.
 Recovery checks the decision and assignment by ID
 before publishing either again.
 
+A later debugger or test-writer ask reserves its current binding by ask ID.
+Opening the ask transfers the slot to the task row in one pool revision.
+Completion or cancellation releases only the matching ask. The task row
+keeps ended IDs per helper until closure so replay cannot take the slot
+again. Tests exercise the reservation methods directly until ask routing
+is wired.
+
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
 memory. The player supplies a worker inbox after checking its parts against
 the published decision. Live delivery requires #2493 for the kit to accept

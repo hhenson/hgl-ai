@@ -39,7 +39,13 @@ becomes HOME for a turn, including its `models` preflight. It links the
 selected native token and its optional unified session file. Cap needs the
 checked file reads in #2730 before confined deployment. A denied read stops
 the turn. Under Seatbelt the turn validates the prepared links and reads
-only their pinned native files. On macOS a positive Seatbelt check enables the v2 vendor override
+only their pinned native files. A regular file the CLI writes at a token or
+session name in the binding, as a refresh does, is never a login: `where` and an
+unconfined turn unlink it and relink the native file, and a Seatbelt turn asks
+for `where` (#2794). A directory or other link there is refused. Each name is
+inspected, unlinked and linked through one handle on the binding's login
+directory, opened without following any component, so a parent the turn
+replaces with a link is refused and never reaches the native login. On macOS a positive Seatbelt check enables the v2 vendor override
 `--sandbox=false` for the confined turn. A capture stays in this directory
 and the result gives its path. Export and forget can reach the configured
 account’s existing sessions after the native login is removed.

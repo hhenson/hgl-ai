@@ -145,8 +145,13 @@ and each nonempty review's inline comments. Replies share a path and
 signed line across reviews. The lowest comment ID opens the conversation.
 A matching login alone cannot exempt a human finding. With provider proof
 of bot identity, the configured bot's first-line P0 and P1 badges block
-at the original commit, falling back to the comment commit. Disabling
-the bot exempts only proven bots. Other conversations block at every head.
+at the opening comment's `original_commit_id`. If that field is empty or
+absent, the adaptor uses the enclosing review's `commit_id`. It uses the
+comment's `commit_id` (the line's blame commit) only if the review omits
+that field. If the selected commit is missing or malformed, the adaptor
+reports an unknown blocking count (`null`).
+Disabling the bot exempts only proven bots. Other conversations block at
+every head.
 
 Every `evt.forge.review` states `blocking` for its exact head. Incomplete
 reads, including unconfirmed comment edits and disagreements between
