@@ -112,6 +112,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "gone",
         "kept",
         "retry_of",
+        "retry_request",
         "flakes",
         "sent_end",
         "sent_verdict",

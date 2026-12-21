@@ -13,6 +13,8 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 
+mod repeat;
+
 fn message(v: &Value) -> Message {
     Message::decode(&serde_json::to_vec(v).unwrap(), Place::new("examples", 1)).unwrap()
 }

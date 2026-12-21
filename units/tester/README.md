@@ -20,7 +20,13 @@ The shared run path uses the landed #2406 port of v2
 
 The kit owns delivery. The hub run document holds the frozen ask and
 result. The admission document points at the run that did the work.
-Fresh marks that run replaced before dispatching its successor.
+The `fresh` override commits when the leader records both the replacement
+ID and its frozen submission. If creating the successor fails, the tester
+reserves its ID and retries that submission during service and on restart.
+The first `again` delivery binds the request ID, fixed envelope and body
+to one retry ID in a private hub document. Renewing the timestamp, deadline
+or reply inbox returns that same run.
+
 Each run saves its outcome before tree release. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
 sends and ends interrupted work as not run. A recorded task closure

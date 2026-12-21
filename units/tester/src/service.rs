@@ -205,13 +205,21 @@ mod publish;
 mod recovery_tests;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
+enum Recovery {
+    Run,
+    Finish(Box<Result<Summary>>),
+    Replacement(Value),
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
     tasks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
-    intake: Arc<tokio::sync::Mutex<()>>,
+    // A committed replacement owns its id even while creation is retrying.
+    // Startup restores these reservations from the leaders before serving.
+    intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
     stop: tokio::sync::watch::Sender<bool>,
     serving: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -245,12 +253,13 @@ impl Worker {
                 && let Err(e) = self.recover(h.as_ref(), id).await
             {
                 tracing::warn!(%id,%e,"run needs recovery");
-                self.retry(h.clone(), id.into(), None);
+                self.retry(h.clone(), id.into(), Recovery::Run);
             }
-            if r["replacement"].is_object()
-                && let Err(e) = self.submit(h.clone(), r["replacement"].clone()).await
-            {
-                tracing::warn!(%id,%e,"replacement could not be restored");
+            if r["replacement"].is_object() {
+                let next = field(&r["replacement"], "id")?;
+                self.intake.lock().await.insert(next.into());
+                self.submit_replacement(h.clone(), next, r["replacement"].clone())
+                    .await;
             }
         }
         self.serving
@@ -277,7 +286,7 @@ impl Worker {
 
     // One failed delivery must not hold a slot or block other runs. Retry
     // from the durable flags, using the hub clock even in the scripted tier.
-    fn retry(&self, h: Bus, id: String, result: Option<Result<Summary>>) {
+    fn retry(&self, h: Bus, id: String, work: Recovery) {
         let worker = self.clone();
         let mut stop = self.stop.subscribe();
         let mut delay = chrono::Duration::seconds(1);
@@ -290,9 +299,12 @@ impl Worker {
                     _=stop.wait_for(|s|*s)=>return,
                     _=clock.until(next)=>{}
                 }
-                let attempt = match &result {
-                    Some(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
-                    None => worker.recover(h.as_ref(), &id).await,
+                let attempt = match &work {
+                    Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                    Recovery::Run => worker.recover(h.as_ref(), &id).await,
+                    Recovery::Replacement(run) => {
+                        worker.submit(h.clone(), run.clone()).await.map(|_| ())
+                    }
                 };
                 match attempt {
                     Ok(()) => return,
@@ -320,13 +332,29 @@ impl Worker {
         }
         self.drained().await;
     }
-    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
-        let _lock = self.intake.lock().await;
-        let id = field(&r, "id")?;
+    fn check_submission(r: &Value) -> Result<&str> {
+        let id = field(r, "id")?;
         crate::build::check_build_id(id)?;
         ensure!(
-            serde_json::to_vec(&r)?.len() <= RUN_LIMIT - (64 << 10),
+            serde_json::to_vec(r)?.len() <= RUN_LIMIT - (64 << 10),
             "test request leaves no space for results"
+        );
+        Ok(id)
+    }
+
+    async fn submit_replacement(&self, h: Bus, id: &str, run: Value) {
+        if let Err(e) = self.submit(h.clone(), run.clone()).await {
+            tracing::warn!(%id,%e,"committed replacement needs recovery");
+            self.retry(h, id.into(), Recovery::Replacement(run));
+        }
+    }
+
+    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
+        let id = Self::check_submission(&r)?;
+        let mut reserved = self.intake.lock().await;
+        ensure!(
+            !reserved.contains(id) || r["replaces"].is_string(),
+            "replacement id reserved"
         );
         let mut reply = Reply {
             value: Some(json!({"id":id})),
@@ -339,7 +367,8 @@ impl Worker {
                 ensure!(
                     plan::same_ask(&old["asked"], &r["asked"])
                         && old["replaces"] == r["replaces"]
-                        && old["retry_of"] == r["retry_of"],
+                        && old["retry_of"] == r["retry_of"]
+                        && old["retry_request"] == r["retry_request"],
                     "run id is already taken"
                 );
                 if old["status"] == "queued" {
@@ -349,6 +378,7 @@ impl Worker {
             }
             Err(e) => return Err(e.into()),
         }
+        reserved.remove(id);
         Ok(reply)
     }
     fn dispatch(&self, h: Bus, id: String) {
@@ -467,7 +497,7 @@ impl Worker {
             && let Err(e) = self.finish(h.as_ref(), id, &result).await
         {
             tracing::warn!(%id,%e,"publication needs recovery");
-            self.retry(h, id.into(), Some(result));
+            self.retry(h, id.into(), Recovery::Finish(Box::new(result)));
         }
     }
     async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
@@ -616,44 +646,79 @@ impl Worker {
         }
         Ok(d)
     }
-    async fn again(&self, h: Bus, m: &Message, old: &Value, way: &str) -> Result<Reply> {
-        let id = next_id(m, way);
-        let mut r = plan::repeat(h.as_ref(), &id, old);
+    async fn fresh(&self, h: Bus, m: &Message, old: &Value) -> Result<Value> {
+        ensure!(
+            judged(old) && old["kind"] == "release",
+            "no verdict to replace"
+        );
+        let mut reserved = self.intake.lock().await;
         let mut leader = get(h.as_ref(), work(old)).await?;
-        if way == "fresh" {
+        if leader.value["replaced"].is_null() {
+            let id = next_id(m, "fresh");
             ensure!(
-                judged(old) && old["kind"] == "release",
-                "no verdict to replace"
+                !reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
+                "replacement id taken"
             );
+            let mut r = plan::repeat(h.as_ref(), &id, old);
             r["replaces"] = leader.value["id"].clone();
-            if leader.value["replaced"].is_null() {
-                ensure!(
-                    h.doc_get(&key(&id)).await?.is_none(),
-                    "replacement id taken"
-                );
-                leader.value["replaced"] = json!({"by":id,"override":m.env.id});
-                leader.value["replacement"] = r.clone();
-                ensure!(
-                    serde_json::to_vec(&leader.value)?.len()
-                        <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
-                    "replacement exceeds hub document limit"
-                );
-                h.doc_update(&leader.name, leader.value, leader.revision)
-                    .await?;
-            } else {
-                ensure!(
-                    leader.value["replaced"]["override"] == m.env.id,
-                    "already replaced"
-                );
-                r = leader.value["replacement"].clone();
-            }
-        } else {
+            Self::check_submission(&r)?;
+            leader.value["replaced"] = json!({"by":id,"override":m.env.id});
+            leader.value["replacement"] = r;
             ensure!(
-                !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
-                "run is still in force"
+                serde_json::to_vec(&leader.value)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
+                "replacement exceeds hub document limit"
             );
-            r["retry_of"] = old["id"].clone();
+            // This write invalidates the verdict and commits the frozen
+            // successor together. The kit must never record a refusal
+            // just because the subsequent create needs another attempt.
+            if let Err(e) = h
+                .doc_update(&leader.name, leader.value.clone(), leader.revision)
+                .await
+            {
+                // An acknowledgement can be lost after the write. Use the
+                // same durable decision as a redelivery of this override.
+                leader = get(h.as_ref(), work(old)).await?;
+                if leader.value["replaced"].is_null() {
+                    return Err(e.into());
+                }
+            }
         }
+        ensure!(
+            leader.value["replaced"]["override"] == m.env.id,
+            "already replaced"
+        );
+        let run = leader.value["replacement"].take();
+        let id = field(&run, "id")?.to_owned();
+        if reserved.insert(id.clone()) {
+            drop(reserved);
+            self.submit_replacement(h, &id, run).await;
+        }
+        Ok(json!({"id":id}))
+    }
+
+    async fn again(&self, h: Bus, m: &Message, old: &Value) -> Result<Reply> {
+        let leader = get(h.as_ref(), work(old)).await?;
+        ensure!(
+            !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
+            "run is still in force"
+        );
+        // The delivery time, deadline and reply inbox can all change.
+        // Bind the first run id before creating any executable work.
+        let name = format!("doc.tester.again.{}", m.env.id);
+        let ask = json!({"env":m.env.fixed(),"body":m.body});
+        let proposed = next_id(m, "again");
+        let id = match h.doc_create(&name, json!({"id":proposed,"ask":ask})).await {
+            Ok(_) => proposed,
+            Err(HubError::Conflict { .. }) => {
+                let first = h.doc_get(&name).await?.context("missing retry binding")?;
+                ensure!(first.value["ask"] == ask, "request id names another retry");
+                field(&first.value, "id")?.to_owned()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut r = plan::repeat(h.as_ref(), &id, old);
+        r["retry_of"] = old["id"].clone();
+        r["retry_request"] = m.env.id.clone().into();
         self.submit(h, r).await
     }
     async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
@@ -664,7 +729,7 @@ impl Worker {
             }
             "req.tester.again" => {
                 let d = get(h.as_ref(), field(&m.body, "id")?).await?;
-                self.again(h, m, &d.value, "again").await
+                self.again(h, m, &d.value).await
             }
             "req.tester.log" => {
                 let d = get(h.as_ref(), field(&m.body, "id")?).await?;
@@ -695,7 +760,7 @@ impl Worker {
                 change.after = Some(ended.value)
             }
             "fresh" => {
-                change.after = self.again(h, m, &d.value, "fresh").await?.value;
+                change.after = Some(self.fresh(h, m, &d.value).await?);
                 change.set_aside.push("reuse".into());
             }
             _ => bail!("unknown override"),
@@ -808,6 +873,49 @@ mod tests {
     use super::*;
     use crate::examples::Examples;
     use hgl_ai_kit::testing::player::{Player, UnitToml};
+
+    #[tokio::test(start_paused = true)]
+    async fn competing_renewals_bind_one_retry_and_reject_a_different_ask() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let hub = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(
+            json!({"host":"test-a","root":root.path(),"contracts":"unused","tree":"unused"}),
+        )
+        .unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        let request = p
+            .contracts
+            .examples("req.tester.again.v1")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| e.file.ends_with("coordinator.json"))
+            .unwrap()
+            .value;
+        let first = Message::decode(
+            &serde_json::to_vec(&request).unwrap(),
+            hgl_ai_kit::Place::new("examples", 1),
+        )
+        .unwrap();
+        let id = field(&first.body, "id").unwrap();
+        let old = json!({"id":id,"status":"not-run"});
+        hub.doc_create(&key(id), old.clone()).await.unwrap();
+        let mut renewed = first.clone();
+        renewed.env.time += chrono::Duration::seconds(1);
+        let (a, b) = tokio::join!(
+            w.request(hub.clone(), &first),
+            w.request(hub.clone(), &renewed)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.value, b.value);
+        assert_ne!(a.repeated, b.repeated);
+        renewed.env.sender = "deploy".into();
+        let err = w.request(hub.clone(), &renewed).await.unwrap_err();
+        assert_eq!(err.to_string(), "request id names another retry");
+        assert_eq!(records(hub.as_ref()).await.unwrap().len(), 2);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn rejected_outcome_write_retains_the_result_in_memory_and_across_restart() {
