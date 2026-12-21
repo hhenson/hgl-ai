@@ -124,8 +124,20 @@ impl Queue {
         Ok(())
     }
 
-    /// A drop of an in-flight ask is matched before reconciliation. If the
-    /// push missed, remove that exact entry instead of requeueing it.
+    /// Only after fencing and reconciling the attempt. A landed attempt
+    /// follows settle instead. A miss is dropped without a retry.
+    pub fn withdraw_missed(&mut self, expected: &LandAsk, item: &Value) -> Result<()> {
+        ensure!(
+            expected.under_way
+                && expected.matches_item(item)
+                && self.asks.first() == Some(expected),
+            "attempt changed"
+        );
+        self.asks.remove(0);
+        Ok(())
+    }
+
+    /// Ordinary withdrawal never displaces an unresolved push.
     pub fn withdraw(&mut self, item: &Value) -> Result<()> {
         let i = self
             .asks

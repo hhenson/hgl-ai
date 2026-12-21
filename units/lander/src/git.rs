@@ -134,16 +134,21 @@ impl GitWorkspace {
         Ok(sha)
     }
 
-    /// Return whether `rev` exists as a commit object in this workspace.
+    /// An unreadable object store is not proof a dispatched merge missed.
     pub async fn commit_exists(&self, rev: &str) -> Result<bool> {
-        let status = self
-            .run_raw(
-                &["cat-file", "-e", &format!("{rev}^{{commit}}")],
+        check_head(rev)?;
+        let result = self
+            .run_checked(
+                &["cat-file", "--batch-check=%(objecttype)"],
                 None,
-                None,
+                Some(format!("{rev}\n").as_bytes()),
             )
             .await?;
-        Ok(status.status.success())
+        match result.trim() {
+            "commit" => Ok(true),
+            missing if missing == format!("{rev} missing") => Ok(false),
+            _ => Err(invalid("could not verify Git commit")),
+        }
     }
 
     /// Return the tree SHA of `commit`.

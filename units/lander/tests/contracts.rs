@@ -184,3 +184,17 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
         assert!(want.verdict_state(&h, &built, &verdict).await.is_err());
     }
 }
+
+#[test]
+fn a_drop_after_a_missed_push_matches_the_pre_recovery_entry() {
+    let mut q = queue();
+    let front = q.asks[0].clone();
+    let mut item = json!({"repo":front.repo,"pr":front.pr,"head":front.head,"id":front.request,"at":front.revision});
+    assert!(q.withdraw(&item).is_err());
+    item["at"] = json!(front.revision - 1);
+    assert!(q.withdraw_missed(&front, &item).is_err());
+    item["at"] = json!(front.revision);
+    q.withdraw_missed(&front, &item).unwrap();
+    assert_eq!(q.asks.len(), 1);
+    assert!(q.withdraw_missed(&front, &item).is_err());
+}
