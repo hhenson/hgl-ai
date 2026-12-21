@@ -750,6 +750,28 @@ pub struct Doc {
     pub created: Time,
 }
 
+impl Doc {
+    /// A deletion on a watch has no live revision. A stored JSON null has one.
+    pub fn is_deleted(&self) -> bool {
+        self.revision == Revision(0)
+    }
+}
+
+enum DocWrite {
+    Create(Value),
+    Update(Value, Revision),
+    Delete(Revision),
+}
+
+impl DocWrite {
+    fn expected(&self) -> Option<Revision> {
+        match self {
+            Self::Create(_) => None,
+            Self::Update(_, r) | Self::Delete(r) => Some(*r),
+        }
+    }
+}
+
 /// A message that came with an envelope the kit cannot read. It is acknowledged or set
 /// aside like any other, so it never stops a reader.
 #[derive(Debug, Clone, PartialEq)]
@@ -994,8 +1016,15 @@ pub trait Hub: Send + Sync {
     /// [`HubError::Conflict`].
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision>;
 
-    /// The document's current revision, if any, and then each one that is written
-    /// (`state_watch`).
+    /// Purge the document and its history only at its current live revision.
+    /// A missing document or a stale revision gives [HubError::Conflict].
+    async fn doc_delete(&self, _name: &str, _revision: Revision) -> Result<()> {
+        Err(HubError::Invalid("document deletion is unsupported".into()))
+    }
+
+    /// The current value, if any, then subsequent writes and deletions. A deletion
+    /// gives [Doc::is_deleted] (revision zero, value null) and the watch stays open.
+    /// A purge may discard unread revisions.
     async fn doc_watch(&self, name: &str) -> Result<Revisions>;
 
     /// The names of the documents under `prefix` (`doc.bridge.note.`), in order

@@ -117,7 +117,7 @@ impl<'a> Schedule<'a> {
             st.reason = Some("stopped before it started".into());
         } else if slot.plan.is_skipped() {
             st.status = StepStatus::Skipped;
-            if step.requires_base()
+            if step.skip_without_base()
                 && ctx.opts.unbased_iteration(ctx.ws)
                 && step.trigger_skip(&ctx.opts.trigger).is_none()
             {

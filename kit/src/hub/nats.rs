@@ -42,18 +42,18 @@ use async_nats::jetstream::{
     },
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use sha2::Digest;
 
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender, is_token,
-    reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
+    Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
+    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender,
+    is_token, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -221,6 +221,26 @@ impl Conn {
 
     fn connected(&self) -> bool {
         self.client.connection_state() == async_nats::connection::State::Connected
+    }
+
+    /// A local revision conflict skips the publish that normally reports a denial.
+    /// Ask for the current grants only on that path, including any layout reload.
+    async fn check_publish(&self, subject: &str) -> Result<()> {
+        let info = user_info(&self.client, &self.url).await?;
+        let matches = |path| {
+            info.pointer(path)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|filter| crate::hub::matches(filter, subject))
+        };
+        if matches("/data/permissions/publish/allow") && !matches("/data/permissions/publish/deny")
+        {
+            Ok(())
+        } else {
+            Err(self.denial(subject))
+        }
     }
 
     /// Run a publish to `subject`, failing at once with [`HubError::Denied`] when the hub
@@ -428,7 +448,7 @@ impl NatsHub {
                 reason: e.to_string(),
             })?;
         // The sender is the identity the hub knows the key as, not the file's word for it.
-        let (known, host) = attested(&client, url).await?;
+        let (known, host) = identity_of(&user_info(&client, url).await?)?;
         if known != cred.identity {
             let why = format!(
                 "the hub knows this key as {known}, not as {}: the credential's `user` is wrong",
@@ -660,39 +680,54 @@ impl NatsHub {
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, Place::new(stream, seq)).ok())
     }
 
-    async fn write(
-        &self,
-        name: &str,
-        value: Value,
-        expected: Option<Revision>,
-    ) -> Result<Revision> {
+    async fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
         let (unit, key) = check_doc(name)?;
+        let expected = change.expected();
         let conflict = |expected| HubError::Conflict {
             key: name.to_owned(),
             expected,
         };
-        // No key is at revision 0: on JetStream an update at 0 would create the key.
-        if expected == Some(Revision(0)) {
-            return Err(conflict(0));
-        }
         let bucket = bucket(unit);
-        let bytes = serde_json::to_vec(&value).expect("a value is JSON").into();
         let store = self.store(&bucket).await?;
         let subject = format!("{API_PREFIX}.$KV.{bucket}.{key}");
         let conn = &self.conn;
+        // JetStream accepts a purge marker's sequence for both update and purge.
+        // Require a live value, then check its revision atomically at the write.
+        if let Some(r) = expected {
+            let entry = store
+                .entry(key)
+                .await
+                .map_err(|e| conn.failed(&format!("reading {name}"), e))?;
+            if !entry.is_some_and(|e| e.operation == kv::Operation::Put && e.revision == r.0) {
+                conn.check_publish(&subject).await?;
+                return Err(conflict(r.0));
+            }
+        }
+        let bytes = |value: Value| serde_json::to_vec(&value).expect("a value is JSON").into();
+        let failed = |r: Revision, e: kv::UpdateError| match e.kind() {
+            kv::UpdateErrorKind::WrongLastRevision => conflict(r.0),
+            _ => conn.failed(&format!("writing {name}"), e),
+        };
         let written = conn.guarded(&subject, async {
-            match expected {
-                None => store.create(key, bytes).await.map_err(|e| match e.kind() {
-                    kv::CreateErrorKind::AlreadyExists => conflict(0),
-                    _ => conn.failed(&format!("creating {name}"), e),
-                }),
-                Some(r) => store
-                    .update(key, bytes, r.0)
+            match change {
+                DocWrite::Create(value) => {
+                    store
+                        .create(key, bytes(value))
+                        .await
+                        .map_err(|e| match e.kind() {
+                            kv::CreateErrorKind::AlreadyExists => conflict(0),
+                            _ => conn.failed(&format!("creating {name}"), e),
+                        })
+                }
+                DocWrite::Update(value, r) => store
+                    .update(key, bytes(value), r.0)
                     .await
-                    .map_err(|e| match e.kind() {
-                        kv::UpdateErrorKind::WrongLastRevision => conflict(r.0),
-                        _ => conn.failed(&format!("writing {name}"), e),
-                    }),
+                    .map_err(|e| failed(r, e)),
+                DocWrite::Delete(r) => store
+                    .purge_expect_revision(key, Some(r.0))
+                    .await
+                    .map(|()| 0)
+                    .map_err(|e| failed(r, e)),
             }
         });
         written.await.map(Revision)
@@ -992,9 +1027,8 @@ impl Drop for NatsAck {
     }
 }
 
-/// The identity that the hub knows this connection's key as: the mark that the layout
-/// denies it, `_identity.<identity>`, in the rights that the hub answers it has.
-async fn attested(client: &async_nats::Client, url: &str) -> Result<(String, Option<String>)> {
+/// The current rights of this connection's key, including its identity mark.
+async fn user_info(client: &async_nats::Client, url: &str) -> Result<Value> {
     let away = |reason: String| HubError::Unreachable {
         url: url.to_owned(),
         reason,
@@ -1004,16 +1038,21 @@ async fn attested(client: &async_nats::Client, url: &str) -> Result<(String, Opt
         .await
         .map_err(|_| away(format!("{USER_INFO}: no answer in {CONNECT_TIMEOUT:?}")))?
         .map_err(|e| away(format!("{USER_INFO}: {e}")))?;
-    identity_of(&answer.payload)
+    parse_user_info(&answer.payload)
 }
 
-/// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
-fn identity_of(answer: &[u8]) -> Result<(String, Option<String>)> {
+fn parse_user_info(answer: &[u8]) -> Result<Value> {
     let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
     let v: Value = serde_json::from_slice(answer).map_err(|_| invalid("not JSON"))?;
     if let Some(e) = v.get("error") {
         return Err(invalid(&format!("an error, {e}")));
     }
+    Ok(v)
+}
+
+/// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
+fn identity_of(v: &Value) -> Result<(String, Option<String>)> {
+    let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
     let denied = v.pointer("/data/permissions/subscribe/deny");
     let denied = denied
         .and_then(Value::as_array)
@@ -1388,6 +1427,10 @@ impl Hub for NatsHub {
         let (unit, key) = check_doc(name)?;
         let bucket = bucket(unit);
         let store = self.store(&bucket).await?;
+        // A deletion notification has no value or stream sequence to fetch.
+        if revision == Revision(0) {
+            return Ok(None);
+        }
         // Not the store's own get by revision, which prints where the subject differs.
         match store.stream.direct_get(revision.0).await {
             Ok(m)
@@ -1405,11 +1448,15 @@ impl Hub for NatsHub {
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.write(name, value, None).await
+        self.write(name, DocWrite::Create(value)).await
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.write(name, value, Some(revision)).await
+        self.write(name, DocWrite::Update(value, revision)).await
+    }
+
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.write(name, DocWrite::Delete(revision)).await.map(drop)
     }
 
     /// On a reader from the current revision: a watch's push consumer cannot deliver to
@@ -1423,7 +1470,8 @@ impl Hub for NatsHub {
         let current = store.entry(key).await;
         let current = current.map_err(|e| self.conn.failed(&format!("reading {name}"), e))?;
         let start_sequence = match current {
-            Some(e) => e.revision,
+            Some(e) if e.operation == kv::Operation::Put => e.revision,
+            Some(e) => e.revision + 1,
             None => {
                 let status = store.status().await;
                 let status =
@@ -1438,15 +1486,26 @@ impl Hub for NatsHub {
         };
         let reader = self.reader(&format!("KV_{bucket}"), config).await?;
         let name = name.to_owned();
-        let puts = |m: &Result<jetstream::Message>| {
-            std::future::ready(m.as_ref().map_or(true, |m| is_put(m.headers.as_ref())))
-        };
         Ok(pulled(reader)
-            .filter(puts)
+            // doc_delete publishes PURGE. Keep skipping raw DEL and server
+            // markers so a watch waiting for a lost row sees its restoration.
+            .try_filter(|m| {
+                let headers = m.headers.as_ref();
+                std::future::ready(
+                    is_put(headers)
+                        || headers
+                            .and_then(|h| h.get("KV-Operation"))
+                            .is_some_and(|op| op.as_str() == "PURGE"),
+                )
+            })
             .map(move |m| {
                 let m = m?;
                 let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
-                doc_of(&name, &m.payload, info.stream_sequence, info.published)
+                if is_put(m.headers.as_ref()) {
+                    doc_of(&name, &m.payload, info.stream_sequence, info.published)
+                } else {
+                    doc_of(&name, b"null", 0, info.published)
+                }
             })
             .boxed())
     }
@@ -1482,6 +1541,29 @@ impl Hub for NatsHub {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn a_watch_skips_a_raw_kv_delete_but_reports_a_document_purge() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout =
+            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let server = LaidOut::start(&layout, &["state"]).await;
+        let hub = server
+            .connect("state", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let store = server.admin().get_key_value(bucket("state")).await.unwrap();
+        let name = "doc.state.row";
+        let first = hub.doc_create(name, Value::from(1)).await.unwrap();
+        let mut watch = hub.doc_watch(name).await.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap().revision, first);
+        store.delete("row").await.unwrap();
+        let restored = hub.doc_create(name, Value::from(1)).await.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap().revision, restored);
+        hub.doc_delete(name, restored).await.unwrap();
+        assert!(watch.next().await.unwrap().unwrap().is_deleted());
+    }
 
     #[cfg(feature = "integration")]
     #[tokio::test]
@@ -1842,7 +1924,7 @@ mod tests {
         let answer = |deny: Value| {
             let v = serde_json::json!({ "data": { "account": "lander", "permissions": {
                 "subscribe": { "allow": ["_INBOX.U.>"], "deny": deny } } } });
-            identity_of(v.to_string().as_bytes())
+            identity_of(&v)
         };
         assert_eq!(
             answer(serde_json::json!(["_identity.bridge.h"])).unwrap(),
@@ -1856,7 +1938,7 @@ mod tests {
             assert!(matches!(answer(bad), Err(HubError::Invalid(_))));
         }
         let refused = br#"{"error":{"code":403,"description":"not allowed"}}"#;
-        assert!(identity_of(refused).is_err());
+        assert!(parse_user_info(refused).is_err());
     }
 
     /// A reply counts only where it is of the reply kind, names the request and is bound
