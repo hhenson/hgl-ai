@@ -525,9 +525,12 @@ impl Proof<'_> {
         mut selected: Set<String>,
         tests: bool,
     ) -> Result<()> {
-        if tests {
-            self.include_inputs(p, &mut selected).await;
-        }
+        let packages = if tests {
+            self.packed_inputs(p, &selected).await
+        } else {
+            Map::new()
+        };
+        selected.extend(packages.keys().cloned());
         // Recompute the invalid dependency from live proof. Older queues
         // can name a still-current package or verdict instead.
         let mut needed = Map::new();
@@ -559,11 +562,14 @@ impl Proof<'_> {
                 }
             }
             let Some(root) = root else { continue };
+            // When only the package selected this input, a refused retry
+            // stalls the package. The input unit may be rolling a newer build.
+            let target = packages.get(build).unwrap_or(build);
             // Older plans may only identify the next not-run attempt
             // through a prior dispatch, even for historical packed inputs.
             let mut id = &root;
             while !needed.contains_key(id) {
-                needed.insert(id.clone(), (root.clone(), build));
+                needed.insert(id.clone(), (root.clone(), target));
                 let Some(next) = p.retried.get(id) else {
                     break;
                 };

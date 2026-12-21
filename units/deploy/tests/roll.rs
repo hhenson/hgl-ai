@@ -1418,6 +1418,36 @@ async fn independent_rolls_on_jetstream() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refused_retry_of_a_packed_build_does_not_mark_its_successor_stalled() {
+    let (f, running) = memory().await;
+    let packed = json!([{
+        "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":BUILD
+    }]);
+    f.seed_platforms("builder", Some(packed), &["linux-x86_64"], false)
+        .await;
+    f.pin(&["builder"]).await;
+    let (artifact, pass) = fresh_pair(&f).await;
+    f.result(artifact).await;
+    f.result(pass).await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    let pending = f.tick().await;
+    assert!(pending.flight.is_none());
+    assert_eq!(pending.retries[RUN], "tester");
+
+    f.pin(&[]).await;
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
+    );
+    assert_eq!(retry.body["id"], RUN);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, FRESH_BUILD);
+    assert!(!p.stalled.contains_key("builder"));
+    assert_eq!(p.stalled["release"], "req.tester.again refused");
+    assert_eq!(f.tick().await.stalled, p.stalled);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_retry_cannot_block_an_unrelated_ordinary_roll() {
     let (f, running) = memory().await;
     f.seed().await;

@@ -702,27 +702,35 @@ impl Proof<'_> {
                 selected.insert(signed.order.operation.build.clone());
             }
         }
-        self.include_inputs(p, &mut selected).await;
+        let inputs = self.packed_inputs(p, &selected).await;
+        selected.extend(inputs.into_keys());
         selected
     }
 
     // A package may be the only remaining user of an old input's verdict.
     // Revalidate its exact inputs before extending retry selection. A broken
     // package is handled by its own retry walk, including replaced inputs.
-    pub(crate) async fn include_inputs(&self, p: &Plan, selected: &mut Set<String>) {
-        let mut inputs = Set::new();
-        for id in selected.iter() {
+    pub(crate) async fn packed_inputs(
+        &self,
+        p: &Plan,
+        selected: &Set<String>,
+    ) -> Map<String, String> {
+        let mut inputs = Map::new();
+        for id in selected {
             if let Some(a) = p.builds.get(id)
                 && a.unit == "release"
                 && a.passed
                 && let Ok(package) = self.indexed_build(p, id, a).await
             {
                 for input in package.inputs {
-                    inputs.insert(string(&input.record["id"]).to_owned());
+                    let build = string(&input.record["id"]);
+                    if !selected.contains(build) {
+                        inputs.insert(build.to_owned(), id.clone());
+                    }
                 }
             }
         }
-        selected.extend(inputs);
+        inputs
     }
 
     // A package or test waiting on a dependency can itself be replaced
