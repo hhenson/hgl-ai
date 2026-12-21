@@ -11,37 +11,18 @@ use std::sync::Weak;
 const CAS_HEADER_BYTES: usize = b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: \r\n\r\n".len()
     + u64::MAX.ilog10() as usize
     + 1;
-const AUTHORIZATION_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
 pub(super) const REPLAY_PROTOCOL: u32 = 1;
 
-fn event_authorization(row: &Value) -> Option<Revision> {
-    let revision = row["authorization"].as_str()?.parse::<u64>().ok()?;
-    (revision != 0).then_some(Revision(revision))
-}
-
-fn pending_row<'a>(record: &'a Value, id: &str) -> Option<&'a Value> {
+pub(super) fn pending_row<'a>(record: &'a Value, id: &str) -> Option<&'a Value> {
     record["events"]
         .as_array()?
         .iter()
         .find(|row| row["id"] == id)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Authorization {
-    pub revision: Revision,
-    pub seat_revision: Option<Revision>,
-}
-
-#[derive(Default)]
-struct Publication {
-    // A moved seat still publishes from the original bridge. Share the latest
-    // authorization before any read that could return stale and lock through
-    // publication.
-    sender: tokio::sync::Mutex<Option<Revision>>,
-    // A full legacy seat can reuse its existing publishing flag. Its holder
-    // remembers the latest attempt across refreshes of the same record.
-    holder: Mutex<Option<Revision>>,
-}
+// A moved seat still publishes from the original bridge. Share the latest
+// authorization before a read that could return stale and lock through publication.
+type Publication = tokio::sync::Mutex<Option<Revision>>;
 
 #[derive(Default)]
 pub(super) struct Publications(Mutex<BTreeMap<String, Weak<Publication>>>);
@@ -199,10 +180,9 @@ impl Event {
             row["event_id"] = json!(self.id);
             note_send::Handler::insert_ask(&mut next, row)?;
         }
-        // Reserve space for replay authorization at staging.
+        // Reserve space for the flag while staging the event.
         let mut staged = json!(self);
         staged["publishing"] = json!(false);
-        staged["authorization"] = json!("0".repeat(AUTHORIZATION_DIGITS));
         let fields = next.as_object_mut().unwrap();
         fields
             .entry("events")
@@ -228,7 +208,7 @@ impl Event {
         // A successor can admit closure while the staging reply is in flight.
         // Authorize on the staged revision before publishing. Keep the lock
         // through the first attempt so only its definite denial can roll back.
-        if !matches!(self.authorize(bus, &mut doc, None).await, Ok(true)) {
+        if !matches!(self.mark_publishing(bus, &mut doc, true).await, Ok(true)) {
             return Err(self.unknown().into());
         }
         // A successor needs a new revision before it can replay under this
@@ -244,7 +224,7 @@ impl Event {
         }) {
             return Err(self.unknown().into());
         }
-        let latest_replay = publication.sender.lock().await;
+        let latest_replay = publication.lock().await;
         if latest_replay.is_some() {
             return Err(self.unknown().into());
         }
@@ -265,42 +245,27 @@ impl Event {
         Ok(json!({"id":self.id}))
     }
 
-    async fn authorize(
-        &self,
-        bus: &Bus,
-        doc: &mut Record,
-        replay: Option<Revision>,
-    ) -> Result<bool> {
-        let mut next = doc.value.clone();
-        let Some(index) = next["events"]
+    async fn mark_publishing(&self, bus: &Bus, doc: &mut Record, first: bool) -> Result<bool> {
+        let Some(index) = doc.value["events"]
             .as_array()
             .and_then(|events| events.iter().position(|e| e["id"] == self.id))
         else {
             return Ok(false);
         };
-        let row = &mut next["events"][index];
+        let row = &doc.value["events"][index];
         ensure!(
             serde_json::from_value::<Self>(row.clone())? == *self,
             "event changed"
         );
-        row["publishing"] = json!(true);
-        if let Some(previous) = replay {
-            // The CAS consumes this revision. Persist it on the event so
-            // later seat writes leave this attempt's authorization intact.
-            let legacy = row.get("authorization").is_none();
-            row["authorization"] = json!(format!(
-                "{:0width$}",
-                previous.0,
-                width = AUTHORIZATION_DIGITS
-            ));
-            if legacy && serde_json::to_vec(&next)?.len() > MAX_DOC_BYTES - CAS_HEADER_BYTES {
-                next["events"][index]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("authorization");
-            }
+        if row["publishing"] == true {
+            return Ok(true);
         }
-        doc.save(bus, next).await?;
+        let mut next = doc.value.clone();
+        next["events"][index]["publishing"] = json!(true);
+        // Replay uses its journal even when a legacy seat cannot fit the flag.
+        if first || serde_json::to_vec(&next)?.len() <= MAX_DOC_BYTES - CAS_HEADER_BYTES {
+            doc.save(bus, next).await?;
+        }
         Ok(true)
     }
 
@@ -389,14 +354,15 @@ impl Event {
         seat: &str,
         owner: &str,
         id: &str,
-        authorization: Option<Authorization>,
+        authorization: Option<Revision>,
         until: Option<Time>,
     ) -> Result<bool> {
         let publication = authorization.map(|_| bus.publications.for_event(id));
         let key = format!("{}{seat}", dispatch::CONTROL);
+        let journal = recovery::read(bus, &key).await?;
         let live = bus.hub.doc_get(&key).await?.context("missing seat")?;
         ensure!(
-            dispatch::replay_owner(&live.value) == Some(owner)
+            journal.owner(&live.value, Some(live.revision)) == Some(owner)
                 && live.value["seat"] == json!({"kind":"control","name":seat}),
             "seat moved"
         );
@@ -404,21 +370,19 @@ impl Event {
             .filter(|row| row["sender"] == bus.hub.identity())
             .context("event no longer pending")?;
         let mut latest = match &publication {
-            Some(publication) => Some(publication.sender.lock().await),
+            Some(publication) => Some(publication.lock().await),
             None => None,
         };
         ensure!(
             until.is_none_or(|t| bus.hub.clock().now() < t),
             "replay expired"
         );
-        if let (Some(authorization), Some(latest)) = (authorization, &mut latest) {
-            let revision = authorization.revision;
-            let authorized = match authorization.seat_revision {
-                Some(at) => live.revision == at && event_authorization(row).is_none(),
-                None => event_authorization(row) == Some(revision),
-            };
+        if let (Some(revision), Some(latest)) = (authorization, &mut latest) {
             ensure!(
-                authorized && row["publishing"] == true,
+                journal
+                    .attempts
+                    .get(id)
+                    .is_some_and(|claim| claim.host == owner && claim.revision == revision),
                 "event not authorized"
             );
             ensure!(
@@ -436,7 +400,7 @@ impl Event {
         &self,
         bus: &Bus,
         seat: &str,
-        authorization: Option<Authorization>,
+        authorization: Option<Revision>,
     ) -> Result<bool> {
         if self.sender == bus.hub.identity() {
             let owner = self
@@ -446,12 +410,8 @@ impl Event {
             Self::at_sender(bus, seat, owner, &self.id, authorization, None).await
         } else {
             let reference = match authorization {
-                Some(authorization) => {
-                    let mut reference = json!({"event":self.id,"protocol":REPLAY_PROTOCOL,"revision":authorization.revision.0});
-                    if let Some(at) = authorization.seat_revision {
-                        reference["seat_revision"] = json!(at.0);
-                    }
-                    reference
+                Some(revision) => {
+                    json!({"event":self.id,"protocol":REPLAY_PROTOCOL,"revision":revision.0})
                 }
                 None => json!({"event":self.id,"protocol":REPLAY_PROTOCOL,"prepare":true}),
             };
@@ -470,7 +430,6 @@ impl Event {
         if pending_row(&bus.record(record).await?.value, &self.id).is_none() {
             return Ok(Replay::Retired);
         }
-        let publication = bus.publications.for_event(&self.id);
         let refused_at = if self.visible(bus, seat).await? {
             None
         } else {
@@ -479,22 +438,10 @@ impl Event {
                 // Closure can win while the sender reads the draft. The CAS
                 // also fences a lost rollback acknowledgement or a lost lease.
                 let mut doc = bus.record(record).await?;
-                let revision = doc.revision.context("missing seat revision")?;
-                if !self.authorize(bus, &mut doc, Some(revision)).await? {
+                if !self.mark_publishing(bus, &mut doc, false).await? {
                     return Ok(Replay::Retired);
                 }
-                *publication.holder.lock().unwrap() = Some(revision);
-                let event =
-                    pending_row(&doc.value, &self.id).context("missing authorized event")?;
-                let seat_revision = if event_authorization(event).is_none() {
-                    doc.revision
-                } else {
-                    None
-                };
-                Authorization {
-                    revision,
-                    seat_revision,
-                }
+                recovery::authorize(bus, &doc, &self.id).await?
             };
             let denied = self.contact(bus, seat, Some(authorization)).await?;
             let visible = self.visible(bus, seat).await?;
@@ -504,16 +451,12 @@ impl Event {
         let mut doc = bus.record(record).await?;
         let refused = refused_at.is_some();
         if let Some(at) = refused_at {
-            let row = pending_row(&doc.value, &self.id).context("missing authorized event")?;
-            let current = match at.seat_revision {
-                Some(_) => {
-                    event_authorization(row).is_none()
-                        && *publication.holder.lock().unwrap() == Some(at.revision)
-                }
-                None => event_authorization(row) == Some(at.revision),
-            };
+            let journal = recovery::read(bus, &doc.name).await?;
             ensure!(
-                current,
+                journal
+                    .attempts
+                    .get(&self.id)
+                    .is_some_and(|claim| claim.revision == at),
                 "replay authorization changed before refusal settlement"
             );
         }

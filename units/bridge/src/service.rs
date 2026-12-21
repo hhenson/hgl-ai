@@ -414,15 +414,15 @@ mod tests {
         let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
             "sender":bridge.bus.hub.identity(),"turn":"20261219T120000Z-first-desk-1",
             "about":{"repo":"demo","issue":12,"ask":"pending"},
-            "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+            "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"},"publishing":true});
         let mut value = json!({"seat":{"kind":"control","name":"desk"},
             "serving":PLAYED_HOST,"asks":[ask],"events":[event]});
         let hub = &bridge.bus.hub;
-        let limit = kit::hub::nats::MAX_DOC_BYTES - 64;
+        let limit = kit::hub::nats::MAX_DOC_BYTES - if retained { 52 } else { 64 };
+        value["padding"] = json!("");
+        let size = serde_json::to_vec(&value).unwrap().len();
+        value["padding"] = json!("a".repeat(limit - size));
         if retained {
-            value["padding"] = json!("");
-            let size = serde_json::to_vec(&value).unwrap().len();
-            value["padding"] = json!("a".repeat(limit - size));
             let about = serde_json::from_value(event["about"].clone()).unwrap();
             hub.publish(
                 Draft::new("evt.roles.asked", event["body"].clone())
@@ -433,7 +433,20 @@ mod tests {
             .await
             .unwrap();
         }
-        let initial = hub.doc_create(key, value).await.unwrap();
+        let initial = if retained {
+            for i in 1..9 {
+                hub.doc_create(&format!("doc.bridge.test.{i}"), json!({}))
+                    .await
+                    .unwrap();
+            }
+            let previous = hub.doc_create(key, value.clone()).await.unwrap();
+            assert_eq!(previous, Revision(9));
+            let revision = hub.doc_update(key, value, previous).await.unwrap();
+            assert_eq!(revision, Revision(10));
+            revision
+        } else {
+            hub.doc_create(key, value).await.unwrap()
+        };
         if retained {
             bridge.state.retiring_docs.push(key.into());
             bridge.recover_retired().await.unwrap();
@@ -451,10 +464,20 @@ mod tests {
                     .filter(|w| w.name == key)
                     .all(|w| serde_json::to_vec(&w.value).unwrap().len() <= limit)
             );
+            let handoff = p
+                .hub
+                .writes()
+                .into_iter()
+                .find(|w| w.name == key && w.revision > initial)
+                .unwrap();
+            assert!(
+                serde_json::to_vec(&handoff.value).unwrap().len() + 53
+                    <= kit::hub::nats::MAX_DOC_BYTES
+            );
             return;
         }
 
-        let mut last = initial;
+        let mut surrendered = None;
         bridge.state.retiring_docs.push(key.into());
         for _ in 0..2 {
             p.hub.cut("evt.roles.asked", 0);
@@ -463,28 +486,76 @@ mod tests {
             assert!(result.is_err());
             bridge.state.retiring_docs.push(key.clone());
             let live = bridge.bus.hub.doc_get(&key).await.unwrap().unwrap();
-            assert!(live.revision > last);
+            assert!(live.value.get("serving").is_none());
+            surrendered.get_or_insert(live.revision);
             assert_eq!(live.value["events"][0]["publishing"], true);
-            last = live.revision;
             p.clock.advance(chrono::Duration::seconds(30));
         }
 
-        let legacy = p.hub.connect("bridge.second");
-        let live = legacy.doc_get(key).await.unwrap().unwrap();
-        assert!(legacy.clock().now() - live.created < activity::GAP);
+        let successor = Bus {
+            hub: Arc::new(p.hub.connect("bridge.second")),
+            publications: Default::default(),
+            contracts: bridge.bus.contracts.clone(),
+        };
+        let live = successor.hub.doc_get(key).await.unwrap().unwrap();
+        assert!(successor.hub.clock().now() - live.created < activity::GAP);
         // Main can claim a fresh record only if it has no serving host.
         assert!(live.value.get("serving").is_none());
         let mut claimed = live.value;
         claimed["serving"] = json!("second");
-        legacy
+        let header = format!(
+            "NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: {}\r\n\r\n",
+            live.revision.0
+        )
+        .len();
+        assert!(
+            serde_json::to_vec(&claimed).unwrap().len() + header <= kit::hub::nats::MAX_DOC_BYTES
+        );
+        assert_eq!(Some(live.revision), surrendered);
+        successor
+            .hub
             .doc_update(key, claimed, live.revision)
             .await
             .unwrap();
-        let live = legacy.doc_get(key).await.unwrap().unwrap();
+        let live = successor.hub.doc_get(key).await.unwrap().unwrap();
         assert_eq!(live.value["serving"], "second");
-        assert_eq!(live.value["retired"], PLAYED_HOST);
+        assert!(live.value.get("retired").is_none());
         assert_eq!(live.value["asks"], json!([ask]));
         assert_eq!(live.value["events"][0]["id"], "pending");
+        let sender = &bridge.bus;
+        let legacy_prepare = requests::exchange(
+            &successor,
+            sender.hub.identity(),
+            "desk",
+            json!({"event":"pending","prepare":true}),
+        );
+        tokio::select! {
+            reply = legacy_prepare => assert_eq!(reply.unwrap(), Value::Null),
+            result = requests::serve_replays(sender.clone()) => panic!("sender stopped: {result:?}"),
+        }
+        let opts = Options {
+            host: "second".into(),
+            data_dir: dir.path().join("second"),
+            ..bridge.opts.clone()
+        };
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            text: String::new(),
+            binding: json!({"host":"second","account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+        };
+        let mut upgraded = SeatRt::take_seat(&opts, &successor, cfg)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::select! {
+            result = upgraded.replays.join_next() => result.unwrap().unwrap().unwrap(),
+            result = requests::serve_replays(sender.clone()) => panic!("sender stopped: {result:?}"),
+        }
+        let live = successor.hub.doc_get(key).await.unwrap().unwrap();
+        assert!(live.value.get("events").is_none());
+        assert_eq!(live.value["asks"], json!([ask]));
+        assert!(successor.hub.fetch("pending").await.unwrap().is_some());
         bridge.recover_retired().await.unwrap();
         assert!(bridge.state.retiring_docs.is_empty());
         assert!(bridge.state.retirements.is_empty());

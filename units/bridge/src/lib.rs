@@ -7,6 +7,7 @@ mod dispatch_hold;
 mod events;
 mod lock;
 mod note_send;
+mod recovery;
 mod requests;
 mod role_service;
 mod routing;
@@ -136,7 +137,10 @@ impl Record {
             .strip_prefix("bridge.")
             .context("wrong bridge")?;
         ensure!(
-            dispatch::replay_owner(&self.value) == Some(host),
+            recovery::owner(bus, &self.name, &self.value, self.revision)
+                .await?
+                .as_deref()
+                == Some(host),
             "seat not held"
         );
         let mut live = bus.hub.doc_get(&self.name).await?;
@@ -167,7 +171,10 @@ impl Record {
         let live = live.context("seat disappeared")?;
         ensure!(
             Some(live.revision) > self.revision
-                && dispatch::replay_owner(&live.value) == Some(host)
+                && recovery::owner(bus, &self.name, &live.value, Some(live.revision))
+                    .await?
+                    .as_deref()
+                    == Some(host)
                 && (live.value == writing.value
                     || (writing.fence_pending && live.value == self.value)),
             "seat changed during save"

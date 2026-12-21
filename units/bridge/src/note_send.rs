@@ -726,6 +726,7 @@ mod relay_tests {
 
         let read = format!("get:{key}");
         hub.gate(&read).open(); // The first retry's prepare phase.
+        hub.gate(&read).open(); // Check the seat before recording authorization.
         let publish = hub.gate(&read);
         let first = handler.send(&message);
         tokio::pin!(first);
@@ -762,6 +763,7 @@ mod relay_tests {
         let message = question();
         let read = format!("get:{key}");
         hub.gate(&read).open(); // The first retry's prepare phase.
+        hub.gate(&read).open(); // Authorization checks the seat.
         let first_publish = hub.gate(&read);
         let first = handler.send(&message);
         tokio::pin!(first);
@@ -771,6 +773,7 @@ mod relay_tests {
         }
 
         hub.gate(&read).open(); // The second retry's prepare phase.
+        hub.gate(&read).open(); // Authorization checks the seat.
         let second_publish = hub.gate(&read);
         let second = handler.send(&message);
         tokio::pin!(second);
@@ -795,6 +798,7 @@ mod relay_tests {
         let message = question();
         let read = format!("get:{key}");
         hub.gate(&read).open(); // Prepare.
+        hub.gate(&read).open(); // Authorization checks the seat.
         let publish = hub.gate(&read);
         let replay = handler.send(&message);
         tokio::pin!(replay);
@@ -851,22 +855,86 @@ mod relay_tests {
 
     #[tokio::test(start_paused = true)]
     async fn replay_of_a_full_legacy_seat_does_not_grow_the_document() {
-        let (hub, handler, key, id) = interrupted_refusal().await;
-        let (limit, filled) = fill_legacy_seat(&handler).await;
+        for marked in [false, true] {
+            let (hub, handler, key, id) = interrupted_refusal().await;
+            if !marked {
+                let mut doc = handler.doc.lock().await;
+                let mut next = doc.value.clone();
+                next["events"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("publishing");
+                doc.save(&handler.bus, next).await.unwrap();
+            }
+            let (limit, filled) = fill_legacy_seat(&handler).await;
+            hub.grant("bridge", "evt.roles.>");
+            assert_eq!(handler.send(&question()).await.unwrap()["id"], id);
+            let writes = hub.writes();
+            let mut replay = writes
+                .iter()
+                .filter(|write| write.name == key && write.revision > filled);
+            let settled = replay.next().unwrap();
+            assert!(settled.value.get("events").is_none());
+            assert!(serde_json::to_vec(&settled.value).unwrap().len() < limit);
+            assert!(replay.next().is_none());
+            assert_eq!(settled.value["asks"][0]["event_id"], id);
+            assert_eq!(hub.sent_calls(), vec![("evt.roles.question".into(), id)]);
+        }
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn remote_replay_of_a_full_legacy_seat_survives_refresh_before_the_sender_reads() {
+        let (hub, handler, key, id) = interrupted_refusal().await;
+        // Use the same length as the original host so the test stays at the boundary.
+        let successor = Bus {
+            hub: Arc::new(hub.connect("bridge.other")),
+            contracts: handler.bus.contracts.clone(),
+            publications: Default::default(),
+        };
+        fill_legacy_seat(&handler).await;
+        let mut doc = handler.doc.lock().await;
+        let mut claimed = doc.value.clone();
+        claimed["serving"] = json!("other");
+        doc.save(&successor, claimed).await.unwrap();
+        let event = events::pending(&doc.value).unwrap().pop().unwrap();
+        drop(doc);
         hub.grant("bridge", "evt.roles.>");
-        assert_eq!(handler.send(&question()).await.unwrap()["id"], id);
-        let writes = hub.writes();
-        let mut replay = writes
-            .iter()
-            .filter(|write| write.name == key && write.revision > filled);
-        let authorized = replay.next().unwrap();
-        assert_eq!(authorized.value["events"][0]["publishing"], true);
-        assert!(authorized.value["events"][0].get("authorization").is_none());
-        assert_eq!(serde_json::to_vec(&authorized.value).unwrap().len(), limit);
-        let settled = replay.next().unwrap();
-        assert!(settled.value.get("events").is_none());
-        assert_eq!(settled.value["asks"][0]["event_id"], id);
+
+        let mailbox = "put:doc.bridge.replay.first";
+        hub.gate(mailbox).open(); // Prepare reply.
+        let publish = hub.gate(mailbox);
+        let replay = event.replay(&successor, &handler.doc, "desk");
+        let sender = requests::serve_replays(handler.bus.clone());
+        tokio::pin!(replay, sender);
+        tokio::select! {
+            result = &mut replay => panic!("missed publish request: {result:?}"),
+            result = &mut sender => panic!("sender stopped: {result:?}"),
+            () = publish.reached() => {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut seat = SeatRt {
+            cfg: handler.cfg.clone(),
+            _lock: FileLock::try_exclusive(&dir.path().join("desk.lock"))
+                .unwrap()
+                .unwrap(),
+            activity: Activity::default(),
+            doc: handler.doc.clone(),
+            inbox: Box::pin(futures::stream::empty()),
+            replays: requests::Replays::new(),
+            pending: VecDeque::new(),
+            running: None,
+            retiring: false,
+        };
+        let before = successor.hub.doc_get(&key).await.unwrap().unwrap();
+        seat.refresh(&successor).await.unwrap();
+        let refreshed = successor.hub.doc_get(&key).await.unwrap().unwrap();
+        assert!(refreshed.revision > before.revision);
+        assert_eq!(refreshed.value, before.value);
+        publish.open();
+        tokio::select! {
+            result = &mut replay => assert!(matches!(result.unwrap(), events::Replay::Published)),
+            result = &mut sender => panic!("sender stopped: {result:?}"),
+        }
         assert_eq!(hub.sent_calls(), vec![("evt.roles.question".into(), id)]);
     }
 

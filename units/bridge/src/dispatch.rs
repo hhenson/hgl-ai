@@ -4,15 +4,6 @@ use super::*;
 
 pub(super) const CONTROL: &str = "doc.bridge.seat.control.";
 
-pub(super) fn replay_owner(value: &Value) -> Option<&str> {
-    // A legacy claim preserves unknown fields. Its serving host takes
-    // precedence over any older retirement owner copied into the claim.
-    value
-        .get("serving")
-        .or_else(|| value.get("retired"))?
-        .as_str()
-}
-
 impl Bridge {
     // Only the initial key list is needed. Later removals pass through the
     // live seat loop. Never open a consumer for these retired seats.
@@ -30,7 +21,11 @@ impl Bridge {
             let Some(old) = self.bus.hub.doc_get(&key).await? else {
                 continue;
             };
-            if replay_owner(&old.value) != Some(self.opts.host.as_str()) {
+            if recovery::owner(&self.bus, &key, &old.value, Some(old.revision))
+                .await?
+                .as_deref()
+                != Some(self.opts.host.as_str())
+            {
                 continue;
             }
             ensure!(
@@ -109,10 +104,15 @@ impl Bridge {
                 doc.value.get("turn").is_none(),
                 "retiring seat still has a turn"
             );
+            if let Err(error) = recovery::retire(&self.bus, &doc).await {
+                tracing::warn!("retirement of {} still pending: {error}", doc.name);
+                self.state.retiring_docs.push(doc.name.clone());
+                return Ok(());
+            }
             let mut next = doc.value.clone();
             let fields = next.as_object_mut().unwrap();
-            let owner = fields.remove("serving").unwrap();
-            fields.insert("retired".into(), owner);
+            fields.remove("serving");
+            fields.remove("retired");
             fields.remove("retiring");
             if !doc.save_if_current(&self.bus, next).await? {
                 self.state.retiring_docs.push(doc.name.clone());
@@ -241,9 +241,12 @@ fn waits(asks: &[Value], msg: &Message) -> bool {
 
 // Once the sender has permission to publish, defer only the notes that
 // could retire that publication. Replay completion wakes admission.
-fn publishing(value: &Value, msg: &Message) -> bool {
+fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool {
     value["events"].as_array().into_iter().flatten().any(|e| {
-        e["publishing"] == true
+        (e["publishing"] == true
+            || e["id"]
+                .as_str()
+                .is_some_and(|id| journal.attempts.contains_key(id)))
             && value["asks"]
                 .as_array()
                 .into_iter()
@@ -457,6 +460,14 @@ impl SeatRt {
             return Ok(());
         }
         let mut doc = bus.record(&self.doc).await?;
+        let journal = if doc.value["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty())
+        {
+            recovery::read(bus, &doc.name).await?
+        } else {
+            recovery::Journal::default()
+        };
         let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
@@ -468,7 +479,7 @@ impl SeatRt {
             let msg = d.message.as_ref().unwrap();
             if state.holding(&self.cfg, &task(msg)).is_some()
                 || waits(asks, msg)
-                || publishing(&doc.value, msg)
+                || publishing(&doc.value, &journal, msg)
             {
                 i += 1;
                 continue;
