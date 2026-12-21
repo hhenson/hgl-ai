@@ -320,6 +320,7 @@ pub struct Worker {
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
+    discovery: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     stop: tokio::sync::watch::Sender<bool>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
@@ -337,6 +338,7 @@ impl Worker {
             tasks: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
+            discovery: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
         }
@@ -370,7 +372,12 @@ impl Worker {
                 self.dispatch(field(&r, "id")?.into())
             }
         }
-        self.restore_requests(&h, &rows).await;
+        // Discovery can wait on historical documents. The kit must be
+        // able to serve requests while this worker fills gaps in the queue.
+        let worker = self.clone();
+        *self.discovery.lock().unwrap() = Some(tokio::spawn(async move {
+            worker.restore_requests(&h, rows).await;
+        }));
         Ok(())
     }
     async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
@@ -426,12 +433,21 @@ impl Worker {
             let _ = done.wait_for(|v| *v).await;
         }
     }
+    pub(crate) async fn finish_discovery(&self) {
+        let task = self.discovery.lock().unwrap().take();
+        if let Some(task) = task
+            && let Err(e) = task.await
+        {
+            tracing::error!(%e, "request discovery failed");
+        }
+    }
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         *self.serving.lock().unwrap() = None;
         for (cancel, _) in self.active.lock().unwrap().values() {
             cancel.cancel()
         }
+        self.finish_discovery().await;
         self.drained().await;
     }
     fn check_submission(r: &Value) -> Result<&str> {

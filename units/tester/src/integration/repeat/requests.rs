@@ -7,6 +7,108 @@ const LOG: &str = "req.tester.log.v1";
 const AGAIN: &str = "req.tester.again.v1";
 
 #[tokio::test]
+async fn held_historical_binding_allows_kit_replies_and_later_recovery() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let mut req = custom(&p, &built);
+    let first = "20261218-181501-123456";
+    let later = "20261218-181502-123456";
+    for (name, id) in [("first", first), ("later", later)] {
+        req["env"]["id"] = name.into();
+        req["body"]["id"] = id.into();
+        let mut run = crate::plan::request(h.as_ref(), "test-a", &message(&req))
+            .await
+            .unwrap();
+        h.doc_create(
+            &format!("doc.tester.request.{name}"),
+            json!({"id":id,"submission":run}),
+        )
+        .await
+        .unwrap();
+        if id == first {
+            run["status"] = "pass".into();
+            run["published"] = true.into();
+            h.doc_create(&format!("doc.tester.run.{id}"), run)
+                .await
+                .unwrap();
+        }
+    }
+    let held = p.hub.gate("get:doc.tester.request.first");
+    let writes = h
+        .doc_watch(&format!("doc.tester.run.{later}"))
+        .await
+        .unwrap();
+    let w = worker(dir.path());
+    tokio::select! {
+        biased;
+        result = w.start(h.clone()) => result.unwrap(),
+        _ = held.reached() => panic!("startup waited on the first binding"),
+    }
+    held.reached().await;
+    let mut service = serve(h.clone(), &e, &w).await;
+    let log = fixture(&p, LOG, "step.json");
+    let id = log["body"]["id"].as_str().unwrap();
+    h.doc_create(
+        &format!("doc.tester.run.{id}"),
+        json!({"id":id,"host":"test-a","gone":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ask(&mut p, &mut service, LOG, &log).await,
+        Reply::value(json!({"gone":"with-task","task":null}))
+    );
+    let published = writes
+        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.value["status"], "pass");
+    assert_eq!(events(&p, "evt.tester.run")[0].body["run"], later);
+    held.open();
+    w.finish_discovery().await;
+    w.drained().await;
+    assert!(ask(&mut p, &mut service, RUN, &req).await.repeated);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert_eq!(events(&p, "note.test").len(), 1);
+    assert_eq!(events(&p, "req.builder.artifact").len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_pending_binding_read() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let name = "doc.tester.request.pending";
+    let id = "20261218-181501-123456";
+    h.doc_create(
+        name,
+        json!({"id":id,"submission":{"id":id,"host":"test-a","status":"queued"}}),
+    )
+    .await
+    .unwrap();
+    let held = p.hub.gate(&format!("get:{name}"));
+    let w = worker(dir.path());
+    w.start(h.clone()).await.unwrap();
+    held.reached().await;
+    w.shutdown().await;
+    assert!(
+        h.doc_get(&format!("doc.tester.run.{id}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn startup_retries_one_unreadable_binding_without_blocking_other_runs() {
     let e = Examples::new();
     for historical in [true, false] {
@@ -126,6 +228,7 @@ async fn restart_bound(contract: &str) {
     for _ in 0..2 {
         let w = worker(dir.path());
         w.start(h.clone()).await.unwrap();
+        w.finish_discovery().await;
         w.drained().await;
         w.shutdown().await;
         let run = h

@@ -92,13 +92,13 @@ impl Worker {
     // The kit refuses expired redeliveries before they reach this worker.
     // Each binding gets one attempt here. A missing reply must not hold
     // up dispatch or prevent the kit service from starting.
-    pub(super) async fn restore_requests(&self, h: &Bus, rows: &[Value]) {
+    pub(super) async fn restore_requests(&self, h: &Bus, rows: Vec<Value>) {
         let known = Arc::new(
-            rows.iter()
+            rows.into_iter()
                 .filter_map(|r| r["id"].as_str().map(str::to_owned))
                 .collect(),
         );
-        for prefix in [RUN, AGAIN] {
+        let discover = async |prefix: &str| {
             if let Err(e) = self.restore_prefix(h, prefix, &known).await {
                 tracing::warn!(%prefix, %e, "request list needs recovery");
                 self.retry(
@@ -107,7 +107,8 @@ impl Worker {
                     Recovery::BindingList(known.clone()),
                 );
             }
-        }
+        };
+        tokio::join!(discover(RUN), discover(AGAIN));
     }
 
     pub(super) async fn restore_prefix(
@@ -116,12 +117,25 @@ impl Worker {
         prefix: &str,
         known: &Arc<BTreeSet<String>>,
     ) -> Result<()> {
-        for name in h.doc_keys(prefix).await? {
-            if let Err(e) = self.restore_binding(h.as_ref(), &name, known).await {
-                tracing::warn!(%name, %e, "request binding needs recovery");
-                self.retry(h.clone(), name, Recovery::Binding(known.clone()));
-            }
-        }
+        let mut stop = self.stop.subscribe();
+        let names = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return Ok(()),
+            result = h.doc_keys(prefix) => result?,
+        };
+        // Bound outstanding hub calls independently of test execution
+        // slots. One slow binding cannot monopolize the scan.
+        futures::stream::iter(names)
+            .take_until(async {
+                let _ = stop.wait_for(|s| *s).await;
+            })
+            .for_each_concurrent(16, |name| async move {
+                if let Err(e) = self.restore_binding(h.as_ref(), &name, known).await {
+                    tracing::warn!(%name, %e, "request binding needs recovery");
+                    self.retry(h.clone(), name, Recovery::Binding(known.clone()));
+                }
+            })
+            .await;
         Ok(())
     }
 
@@ -131,7 +145,14 @@ impl Worker {
         name: &str,
         known: &BTreeSet<String>,
     ) -> Result<()> {
-        let Some(mut doc) = h.doc_get(name).await? else {
+        // Shutdown can cancel a read, but must let a queue write finish.
+        let mut stop = self.stop.subscribe();
+        let doc = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => return Ok(()),
+            result = h.doc_get(name) => result?,
+        };
+        let Some(mut doc) = doc else {
             return Ok(());
         };
         let run = doc.value["submission"].take();
