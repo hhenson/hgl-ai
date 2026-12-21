@@ -94,10 +94,29 @@ pub(super) async fn observe(
     pr: u64,
     payload: &Value,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
-    let pull = &payload["pull_request"];
+    let sender = actor(&payload["sender"]).ok_or(BAD)?;
+    pushes(repo, pr, &payload["pull_request"], Some(sender)).await
+}
+
+// Ready has a verified live PR, not a signed push sender. Require the
+// latest push across all authors and bind only that transition.
+pub(super) async fn current_push(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+) -> Result<u64, StatusCode> {
+    let (push, _) = pushes(repo, pr, pull, None).await?.pop().ok_or(UPSTREAM)?;
+    Ok(push)
+}
+
+async fn pushes(
+    repo: &ForgejoForge,
+    pr: u64,
+    pull: &Value,
+    sender: Option<i64>,
+) -> Result<Vec<(u64, String)>, StatusCode> {
     let revision = date(&pull["updated_at"]).ok_or(BAD)?;
     let head = sha(&pull["head"]["sha"]).ok_or(BAD)?;
-    let sender = actor(&payload["sender"]).ok_or(BAD)?;
     let opener = actor(&pull["user"]).ok_or(BAD)?;
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     // Forgejo writes the push row before notifying the synchronized hook.
@@ -123,8 +142,14 @@ pub(super) async fn observe(
         // Forgejo inserts the comment and updates the issue in separate
         // writes. The signed revision bounds the read. The record itself
         // supplies the durable identity and exact target.
-        if author != sender || created > revision {
-            continue;
+        if let Some(sender) = sender {
+            if author != sender || created > revision {
+                continue;
+            }
+        } else if created > revision || ids.last() != Some(&row_id) {
+            // Ready needs the latest push. Retry on a newer timeline
+            // than the live read or an out-of-order push history.
+            return Err(UPSTREAM);
         }
         let body = row["body"].as_str().ok_or(UPSTREAM)?;
         let push: Push = serde_json::from_str(body).map_err(|_| UPSTREAM)?;

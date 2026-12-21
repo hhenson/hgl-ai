@@ -1,6 +1,6 @@
 //! Join a bridge-stamped Ready to a same-repository PR. The task owns
 //! the branch. The forge assigns the PR number. A SHA proves neither.
-use super::{Delivery, ForgejoForge, Ingress, Settings, record};
+use super::{Delivery, ForgejoForge, Ingress, Settings, record, sync};
 use crate::{
     fact::{Binding, ForgeFact, digest, exact_commit},
     invalid,
@@ -484,16 +484,27 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    let payload = json!({"action":"opened","pull_request":pull});
-    let mut events = ingress
-        .observations(repo, Delivery::PullRequest, &payload, None, vec![])
+    let fact = if record::head_changed(hub, name, number, head)
+        .await
+        .map_err(|_| retry())?
+    {
+        let push = sync::current_push(repo, number, &pull)
+            .await
+            .map_err(|_| retry())?;
+        ForgeFact::PullRequestSynchronized { push }
+    } else {
+        ForgeFact::PullRequestOpened
+    };
+    let mut snapshot = fact
+        .into_event(name, Some(number), Some(head))
+        .map_err(|_| retry())?;
+    snapshot.binding = Some(Binding { issue, files });
+    // Include the current labels and thread count in the same ordered batch.
+    let payload = json!({"pull_request":pull});
+    let events = ingress
+        .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|_| retry())?;
-    events
-        .iter_mut()
-        .find(|e| matches!(e.forge, ForgeFact::PullRequestOpened))
-        .ok_or_else(retry)?
-        .binding = Some(Binding { issue, files });
     let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip

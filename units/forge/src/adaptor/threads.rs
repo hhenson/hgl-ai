@@ -280,7 +280,14 @@ pub(super) async fn observe(
             .map(|(c, h)| c.at(h));
         match &mut event.forge {
             ForgeFact::Review { blocking, .. } => *blocking = count,
-            ForgeFact::PullRequestSynchronized { .. } => event.push_blocking = count,
+            ForgeFact::PullRequestSynchronized { .. } => {
+                event.push_blocking = count;
+                // A Ready push is itself the live snapshot. Publication
+                // pairs it with this count, with no second head to refresh.
+                if event.binding.is_some() {
+                    return Ok(());
+                }
+            }
             _ => (),
         }
     }

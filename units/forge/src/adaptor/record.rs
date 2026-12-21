@@ -281,6 +281,46 @@ fn state_key(about: &About, field: &str) -> String {
     )
 }
 
+// Read under the PR lock after draining pending publication. A saved
+// creation intent alone does not prove an opening reached the stream.
+pub(super) async fn head_changed(hub: &dyn Hub, repo: &str, pr: u64, head: &str) -> Outcome<bool> {
+    let about = About {
+        repo: Some(repo.into()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let Some(last) = hub
+        .doc_get(&state_key(&about, "open"))
+        .await
+        .map_err(lookup_error)?
+    else {
+        return Ok(false);
+    };
+    let cursor = last.value;
+    if cursor.get("closed_head").is_some() {
+        return Ok(false);
+    }
+    if let Some(previous) = crate::sha_at(&cursor, "/open_head") {
+        return Ok(previous != head);
+    }
+    // Older cursors kept only the event ID and a snapshot digest.
+    let id = cursor["id"].as_str().ok_or(BAD)?;
+    let event = hub
+        .fetch(id)
+        .await
+        .map_err(lookup_error)?
+        .ok_or(UNAVAILABLE)?;
+    let previous = event.env.about.ok_or(BAD)?;
+    if event.env.sender != "forge"
+        || event.env.kind != "evt.forge.pr"
+        || previous.repo != about.repo
+        || previous.pr != about.pr
+    {
+        return Err(BAD);
+    }
+    Ok(previous.head.as_deref().ok_or(BAD)? != head)
+}
+
 // Provider comment IDs are permanent. The delete receipt is a tombstone,
 // and an edit supersedes a late creation, including across restarts.
 pub(super) async fn superseded(
@@ -372,7 +412,9 @@ pub(super) fn check_binding(
 impl Record {
     fn cursor(&self, state: &State) -> Value {
         let mut cursor = json!({"value":state.value,"id":self.id});
-        if self.body["kind"] == "pull-request-closed" {
+        if self.body["kind"] == "pull-request-opened" || self.is_push() {
+            cursor["open_head"] = json!(self.about.head);
+        } else if self.body["kind"] == "pull-request-closed" {
             cursor["closed_head"] = json!(self.about.head);
             cursor["closed_at"] = self.body["closed_at"].clone();
             cursor["close_id"] = json!(state.close_id);

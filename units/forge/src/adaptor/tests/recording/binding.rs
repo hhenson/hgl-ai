@@ -37,6 +37,7 @@ fn pull(number: u64, branch: &str) -> Value {
 
 struct Forge {
     pulls: Vec<Value>,
+    timeline: Value,
     posts: usize,
     lose_reply: bool,
     delay_commit: bool,
@@ -62,6 +63,7 @@ impl Default for Forge {
     fn default() -> Self {
         Self {
             pulls: vec![pull(39, "another")],
+            timeline: json!([push(81, HEAD), push(82, NEXT)]),
             posts: 0,
             lose_reply: false,
             delay_commit: false,
@@ -83,6 +85,11 @@ impl Default for Forge {
             actor: 7,
         }
     }
+}
+
+fn push(id: u64, head: &str) -> Value {
+    json!({"type":"pull_push","id":id,"user":{"id":8},"created_at":DATE,
+        "body":json!({"is_force_push":false,"commit_ids":[head]}).to_string()})
 }
 
 fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
@@ -131,6 +138,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => json!([{"number":40}]),
             "issues/40" => json!({"number":40,"pull_request":{}}),
+            "issues/40/timeline?page=0" => f.timeline.clone(),
             "pulls/40/reviews?limit=50" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
@@ -270,6 +278,7 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
         );
     }
     let bound = &messages[4];
+    assert_eq!(bound.body["kind"], "pull-request-opened");
     assert_ne!(messages[1].env.id, bound.env.id);
     let about = bound.env.about.as_ref().unwrap();
     assert_eq!(
@@ -302,6 +311,11 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
     let service = start(&bus, &state);
     let old = ready_note(&service);
     assert_eq!(apply(&service, &old).await, Handled::Done);
+    let first = bus.stored()[1].decode().unwrap();
+    assert_eq!(first.body["kind"], "pull-request-opened");
+    assert_eq!(first.env.about.unwrap().issue, Some(12));
+    assert_eq!(first.body["files"], json!(["units/demo/src/lib.rs"]));
+    assert_eq!(first.body["whole"], true);
     let mut msg = ready_note(&service);
     msg.body = json!({"text":"older role without branch"});
     let about = msg.env.about.as_mut().unwrap();
@@ -311,11 +325,28 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
         let mut f = state.lock().unwrap();
         f.head = NEXT;
         f.pulls[1]["head"]["sha"] = json!(NEXT);
+        f.path = "units/demo/src/new.rs";
     }
     let restarted = start(&bus, &state);
     assert_eq!(apply(&restarted, &msg).await, Handled::Done);
+    assert_eq!(apply(&restarted, &msg).await, Handled::Done);
     assert_eq!(apply(&restarted, &old).await, Handled::Done);
-    let latest = bus.stored()[4].decode().unwrap().env.about.unwrap();
+    let bound = bus.stored()[4].decode().unwrap();
+    assert_eq!(bound.body["kind"], "pull-request-synchronized");
+    assert_eq!(bound.body["push"], 82);
+    assert_eq!(bound.body["files"], json!(["units/demo/src/new.rs"]));
+    assert_eq!(bound.body["whole"], true);
+    let dir = contracts();
+    assert!(
+        contract::check(
+            &[dir.path().to_owned()],
+            "evt.forge.pr.v1",
+            &bound.to_json()
+        )
+        .is_empty()
+    );
+    let latest = bound.env.about.unwrap();
+    assert_eq!(latest.pr, Some(40));
     assert_eq!(latest.head.as_deref(), Some(NEXT));
     assert_eq!(latest.issue, Some(12));
     for change in ["stamp", "closed", "foreign", "retarget", "paths"] {

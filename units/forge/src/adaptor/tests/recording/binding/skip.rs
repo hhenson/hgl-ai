@@ -144,6 +144,10 @@ fn unavailable(bus: &MemoryHub) -> Arc<StdMutex<Forge>> {
 }
 
 async fn send(bus: &MemoryHub, id: &str) {
+    send_at(bus, id, HEAD).await;
+}
+
+async fn send_at(bus: &MemoryHub, id: &str, head: &str) {
     bus.connect("bridge.host-a")
         .publish(
             Draft::new(ready::SUBJECT, json!({"text":id,"branch":BRANCH}))
@@ -151,7 +155,7 @@ async fn send(bus: &MemoryHub, id: &str) {
                 .about(About {
                     repo: Some("demo".into()),
                     issue: Some(12),
-                    head: Some(HEAD.into()),
+                    head: Some(head.into()),
                     ..Default::default()
                 })
                 .from_seat("seat-a", "implementor"),
@@ -187,8 +191,8 @@ async fn unreadable_aside_returns_control_to_the_kit_for_health() {
     running.stop().await.unwrap();
 }
 
-async fn skip_blocked(bus: &MemoryHub, ingress: &Arc<Ingress>, running: &mut Running) {
-    send(bus, "blocked").await;
+async fn skip_blocked(bus: &MemoryHub, ingress: &Arc<Ingress>, running: &mut Running, head: &str) {
+    send_at(bus, "blocked", head).await;
     running.wait(|s| !s.handled.is_empty()).await;
     let mut held = ingress
         .hub
@@ -199,6 +203,53 @@ async fn skip_blocked(bus: &MemoryHub, ingress: &Arc<Ingress>, running: &mut Run
     assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "stuck");
     assert_eq!(ask(bus, "skip").await["state"], "done");
     drop(workers);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unskip_binds_only_the_latest_proved_push_once_after_publish_failure() {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    assert_eq!(apply(&ingress, &ready_note(&ingress)).await, Handled::Done);
+    {
+        let mut f = state.lock().unwrap();
+        f.head = NEXT;
+        f.pulls[1]["head"]["sha"] = json!(NEXT);
+        f.timeline = json!([push(82, NEXT), push(83, HEAD)]);
+    }
+    let mut moved = ready_note(&ingress);
+    moved.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    assert!(matches!(apply(&ingress, &moved).await, Handled::Stuck(_)));
+    let mut running = serve(&ingress).await;
+    skip_blocked(&bus, &ingress, &mut running, NEXT).await;
+    assert_eq!(
+        bus.stored()
+            .iter()
+            .filter(|m| m.subject == "evt.forge.pr")
+            .count(),
+        2
+    );
+    state.lock().unwrap().timeline = json!([push(82, NEXT), push(83, HEAD), push(84, NEXT)]);
+    bus.cut("evt.forge.pr", 0);
+    assert_eq!(ask(&bus, "unskip").await["state"], "done");
+    running.stop().await.unwrap();
+    let moved = bus
+        .stored()
+        .into_iter()
+        .filter(|m| m.subject == "evt.forge.pr")
+        .map(|m| m.decode().unwrap())
+        .filter(|m| m.env.about.as_ref().unwrap().head.as_deref() == Some(NEXT))
+        .collect::<Vec<_>>();
+    assert_eq!(moved.len(), 2);
+    assert_eq!(moved[0].env.about.as_ref().unwrap().issue, Some(12));
+    assert_eq!(
+        moved[0].body,
+        json!({"kind":"pull-request-synchronized",
+        "push":84,"files":["units/demo/src/lib.rs"],"whole":true})
+    );
+    assert_eq!(moved[1].body["kind"], "pull-request-labelled");
+    assert_eq!(state.lock().unwrap().posts, 1);
 }
 
 fn reconfigure(ingress: &mut Arc<Ingress>, change: &str) {
@@ -346,7 +397,7 @@ async fn uncommitted_unskip_cannot_inherit_a_replacement_assignment() {
     let state = unavailable(&bus);
     let ingress = start(&bus, &state);
     let mut running = serve(&ingress).await;
-    skip_blocked(&bus, &ingress, &mut running).await;
+    skip_blocked(&bus, &ingress, &mut running, HEAD).await;
     running.stop().await.unwrap();
     state.lock().unwrap().unavailable = false;
     for change in ["widened", "retired"] {
@@ -373,7 +424,7 @@ async fn replay_committed_unskip(change: &str) {
     let hub = ingress.hub.clone();
     let first_hub = Arc::new(fault::FailReads::new(hub.clone()));
     let mut running = serve_with(&ingress, first_hub.clone()).await;
-    skip_blocked(&bus, &ingress, &mut running).await;
+    skip_blocked(&bus, &ingress, &mut running, HEAD).await;
     state.lock().unwrap().unavailable = false;
 
     let pending = record::key("demo", 40);
