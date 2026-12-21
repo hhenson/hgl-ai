@@ -8,9 +8,27 @@ use super::{Target, UPSTREAM};
 struct History {
     initial: String,
     updates: Vec<Value>,
+    // The two most recent status actions for this PR, newest first.
+    statuses: Vec<Value>,
 }
 
 impl History {
+    // Forgejo records the timeline comment ID in each status action.
+    // Only the action's own ID orders it relative to branch updates.
+    fn reopen_action(&self, close: u64, reopen: u64) -> Option<(u64, u64)> {
+        let [opened, closed] = self.statuses.as_slice() else {
+            return None;
+        };
+        if opened["op_type"] != "reopen_pull_request"
+            || opened["comment_id"] != reopen
+            || closed["op_type"] != "close_pull_request"
+            || closed["comment_id"] != close
+        {
+            return None;
+        }
+        Some((reopen, opened["id"].as_u64()?))
+    }
+
     // A push queued before POST can appear just after create in the
     // activity feed. Only a 201 at the base accounts for a missing
     // opening row. Require the complete edge to that exact head.
@@ -67,41 +85,38 @@ pub(super) async fn prove_first_push(
     Err(UPSTREAM)
 }
 
-// A round trip while closed can have exactly the same endpoints as
-// the first push after reopening. Read the activity before checking
-// that this closure has reopened and no push row follows it yet.
-// Use the action ID so a late opening correction cannot shift the bound.
+// A reopen delivery can already see post-reopen updates before their
+// push rows exist. Never infer the end of the closure from the feed tip.
 pub(in crate::adaptor) async fn reopen_boundary(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
     close: u64,
-) -> Option<(u64, u64)> {
-    let api = repo.repo_api(&repo.repo).ok()?;
-    let opener = super::actor(&pull["user"])?;
-    let feed = history(repo, &api, pr, opener, pull).await.ok()?;
-    let mut tip = feed.initial;
-    for action in &feed.updates {
-        tip = transition(action, &tip).ok()?;
+) -> Result<Option<(u64, u64)>, StatusCode> {
+    if !local_head(repo, pull) {
+        return Ok(None);
     }
-    if pull["head"]["sha"] != tip {
-        return None;
-    }
-    let activity = feed.updates.last()?["id"].as_u64()?;
-    let timeline = super::timeline(repo, &api, pr).await.ok()?;
+    let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
+    let timeline = super::timeline(repo, &api, pr).await?;
     let mut rows = timeline
-        .as_array()?
+        .as_array()
+        .ok_or(UPSTREAM)?
         .iter()
         .rev()
-        .filter(|row| matches!(row["type"].as_str(), Some("close" | "reopen" | "pull_push")));
-    let reopened = rows.next()?;
-    let closed = rows.next()?;
-    let id = reopened["id"].as_u64()?;
-    (closed["type"] == "close"
-        && closed["id"] == close
-        && reopened["type"] == "reopen"
-        && id > close)
-        .then_some((id, activity))
+        .filter(|row| matches!(row["type"].as_str(), Some("close" | "reopen")));
+    let (Some(reopened), Some(closed)) = (rows.next(), rows.next()) else {
+        return Ok(None);
+    };
+    if closed["type"] != "close" || closed["id"] != close || reopened["type"] != "reopen" {
+        return Ok(None);
+    }
+    let id = reopened["id"]
+        .as_u64()
+        .filter(|id| *id > close)
+        .ok_or(UPSTREAM)?;
+    let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
+    let feed = history(repo, &api, pr, opener, pull).await?;
+    Ok(feed.reopen_action(close, id))
 }
 
 // Open periods have one row per update, including empty ranges. Only
@@ -110,10 +125,11 @@ pub(in crate::adaptor) async fn reopen_boundary(
 // the live tip, including when it already contains a published push.
 fn positions(
     tips: &[String],
-    updates: &[Value],
+    feed: &History,
     targets: &[Target],
     progress: &super::Progress,
 ) -> Result<Vec<usize>, StatusCode> {
+    let updates = &feed.updates;
     let mut positions = Vec::with_capacity(targets.len());
     let mut consumed = 0;
     for run in targets.chunk_by(|_, next| next.reopen.is_none()) {
@@ -124,29 +140,22 @@ fn positions(
         // a published run independently of the live tip. The final
         // length check then rejects activity beyond that match until
         // the missing timeline rows arrive.
-        let first = if remaining != run.len() {
-            consumed
-        } else if run[0].id > progress.through {
+        let mut first = if remaining == run.len() && run[0].id > progress.through {
             latest
-        } else if let Some((reopen, activity)) = progress.reopen_boundary
-            && run[0].reopen == Some(reopen)
-        {
-            // Never trust a feed shorter than the one seen at reopen.
-            // A delayed reopen can already see open-period activity,
-            // so skip the prefix only if the full run fits after it.
-            // Earlier edges still count as visits below.
-            if updates.last().and_then(|row| row["id"].as_u64()) < Some(activity) {
-                return Err(UPSTREAM);
-            }
-            let prefix = updates.partition_point(|row| row["id"].as_u64() <= Some(activity));
-            if prefix <= latest {
-                consumed.max(prefix)
-            } else {
-                consumed
-            }
         } else {
             consumed
         };
+        // The activity pair can arrive after the reopen snapshot.
+        // With no matching pair, retain the earliest candidate.
+        if let Some((close, reopen)) = run[0].reopen
+            && let Some((_, action)) = progress
+                .reopen_action
+                .filter(|(id, _)| *id == reopen)
+                .or_else(|| feed.reopen_action(close, reopen))
+        {
+            let prefix = updates.partition_point(|row| row["id"].as_u64() <= Some(action));
+            first = first.max(prefix);
+        }
         let last = if run[0].reopen.is_some() { latest } else { 0 };
         let start = (first..=last)
             .find(|&start| {
@@ -181,31 +190,32 @@ pub(super) async fn prove_current(
     targets: &[Target],
     progress: &super::Progress,
 ) -> Result<Option<u64>, StatusCode> {
-    let History { initial, updates } = history(repo, api, pr, opener, pull)
+    let feed = history(repo, api, pr, opener, pull)
         .await?
         .reconcile(progress.empty_opening.as_deref())?;
+    let updates = &feed.updates;
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
     let targets = match targets {
         [opening, rest @ ..]
             if opening.reopen.is_none()
                 && opening.before.is_none()
-                && (opening.head.as_ref() == Some(&initial)
+                && (opening.head.as_ref() == Some(&feed.initial)
                     || (opening.head.is_none() && rest.len() == updates.len())) =>
         {
             rest
         }
         rows => rows,
     };
-    let mut tips = vec![initial];
-    for action in &updates {
+    let mut tips = vec![feed.initial.clone()];
+    for action in updates {
         tips.push(transition(action, tips.last().ok_or(UPSTREAM)?)?);
     }
     let tip = tips.last().ok_or(UPSTREAM)?;
     if pull["head"]["sha"] != *tip {
         return Err(UPSTREAM);
     }
-    let positions = positions(&tips, &updates, targets, progress)?;
+    let positions = positions(&tips, &feed, targets, progress)?;
     let mut remaining = targets.iter().zip(positions).peekable();
     let mut visits = 0;
     let mut pending = progress.moves.as_slice();
@@ -276,7 +286,9 @@ pub(in crate::adaptor) async fn activity_position(
 ) -> Result<(u64, u64, Option<String>), StatusCode> {
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
-    let History { initial, updates } = history(repo, &api, pr, opener, pull)
+    let History {
+        initial, updates, ..
+    } = history(repo, &api, pr, opener, pull)
         .await?
         .reconcile(empty_opening)?;
     let mut tip = initial;
@@ -315,6 +327,12 @@ fn push(action: &Value) -> Option<Value> {
     serde_json::from_str(action["content"].as_str()?).ok()
 }
 
+fn local_head(repo: &ForgejoForge, pull: &Value) -> bool {
+    pull["head"]["repo"]["full_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(&repo.full(&repo.repo)))
+}
+
 async fn history(
     repo: &ForgejoForge,
     api: &str,
@@ -323,11 +341,7 @@ async fn history(
     pull: &Value,
 ) -> Result<History, StatusCode> {
     // The base repo token only reads the configured repository's own feed.
-    let full_name = repo.full(&repo.repo);
-    if !pull["head"]["repo"]["full_name"]
-        .as_str()
-        .is_some_and(|name| name.eq_ignore_ascii_case(&full_name))
-    {
+    if !local_head(repo, pull) {
         return Err(UPSTREAM);
     }
     let branch = pull["head"]["ref"].as_str().ok_or(UPSTREAM)?;
@@ -336,6 +350,7 @@ async fn history(
     // Read the newest-first feed through the last ref activity before
     // creation. Reject shifted pages instead of counting a move twice.
     let mut updates = Vec::new();
+    let mut statuses = Vec::new();
     let mut opened = false;
     let mut last_id = None;
     let mut count = 0;
@@ -368,13 +383,25 @@ async fn history(
             if last_id.replace(id).is_some_and(|last| last <= id) {
                 return Err(UPSTREAM);
             }
-            if row["op_type"] == "create_pull_request"
-                && row["act_user_id"].as_i64() == Some(opener)
-                && row["content"].as_str().is_some_and(|text| {
+            let this_pr = || {
+                row["content"].as_str().is_some_and(|text| {
                     serde_json::from_str::<Vec<String>>(text)
                         .ok()
                         .is_some_and(|fields| fields.first() == Some(&number))
                 })
+            };
+            if !opened
+                && statuses.len() < 2
+                && matches!(
+                    row["op_type"].as_str(),
+                    Some("close_pull_request" | "reopen_pull_request")
+                )
+                && this_pr()
+            {
+                statuses.push(row);
+            } else if row["op_type"] == "create_pull_request"
+                && row["act_user_id"].as_i64() == Some(opener)
+                && this_pr()
             {
                 if opened {
                     return Err(UPSTREAM);
@@ -387,7 +414,11 @@ async fn history(
                         .ok_or(UPSTREAM)?
                         .to_owned();
                     updates.reverse();
-                    return Ok(History { initial, updates });
+                    return Ok(History {
+                        initial,
+                        updates,
+                        statuses,
+                    });
                 }
                 updates.push(row);
             }

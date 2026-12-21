@@ -1,5 +1,7 @@
 use super::*;
 
+mod boundaries;
+
 const D: &str = RETURN;
 const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
@@ -152,24 +154,32 @@ async fn published_after_reopen(
     closed: &[&'static str],
 ) -> (MemoryHub, Arc<StdMutex<Forge>>) {
     let (bus, state, ingress, _) = reopened_with_push(closed, E, range(false, &[E])).await;
+    publish_e(&bus, &state, &ingress, scan).await;
+    (bus, state)
+}
+
+async fn publish_e(bus: &MemoryHub, state: &StdMutex<Forge>, ingress: &Ingress, scan: bool) {
     if scan {
         assert!(ingress.reconcile().await.unwrap().is_empty());
     } else {
-        delivery(&ingress, sync_hook(&state)).await.unwrap();
+        delivery(ingress, sync_hook(state)).await.unwrap();
     }
-    assert_eq!(saved_progress(&ingress).await["through"], 85);
-    let events = snapshots(&bus);
+    assert_eq!(saved_progress(ingress).await["through"], 85);
+    let events = snapshots(bus);
     let published = events.last().unwrap();
     assert_eq!(
         published.env.about.as_ref().unwrap().head.as_deref(),
         Some(E)
     );
     assert!(published.env.about.as_ref().unwrap().issue.is_none());
-    (bus, state)
 }
 
 async fn bind_after_closed_round_trip(scan: bool, intermediate: &'static str) {
     let (bus, state) = published_after_reopen(scan, &[intermediate, NEXT]).await;
+    bind_e(bus, state).await;
+}
+
+async fn bind_e(bus: MemoryHub, state: Arc<StdMutex<Forge>>) {
     let restarted = start(&bus, &state);
     let ready = at(&restarted, &state, E);
     let before = snapshots(&bus).len();

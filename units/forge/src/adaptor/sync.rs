@@ -141,10 +141,10 @@ pub(super) struct Progress {
     /// reads can raise the lower bound without moving this pair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_position: Option<(u64, u64)>,
-    /// Reopen row and last branch activity already visible at reopen.
-    /// The two IDs live in separate provider histories.
+    /// Timeline comment and matching reopen action in the activity feed.
+    /// Legacy reopen_boundary stored an unproved tip and is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reopen_boundary: Option<(u64, u64)>,
+    pub reopen_action: Option<(u64, u64)>,
     /// Feed length at the last live read, possibly ahead of that head.
     #[serde(default)]
     pub activity_length: u64,
@@ -195,7 +195,8 @@ struct Target {
     head: Option<String>,
     created: DateTime<FixedOffset>,
     title_change: Option<DateTime<FixedOffset>>,
-    reopen: Option<u64>,
+    /// Timeline close and reopen comments preceding the first push.
+    reopen: Option<(u64, u64)>,
 }
 
 enum Source {
@@ -282,7 +283,7 @@ async fn pushes(
                     && status > prior
                     && at >= closed_at
                 {
-                    reopen = Some((status, at));
+                    reopen = Some(((prior, status), at));
                 }
             }
             if row["type"] == "change_title"
@@ -302,8 +303,8 @@ async fn pushes(
         close = None;
         let preceding_reopen = reopen
             .take()
-            .filter(|&(status, at)| status < row_id && at <= created)
-            .map(|(status, _)| status);
+            .filter(|&((_, status), at)| status < row_id && at <= created)
+            .map(|(pair, _)| pair);
         // Forgejo inserts the comment and updates the issue in separate
         // writes. The signed revision bounds the read. The record itself
         // supplies the durable identity and exact target.

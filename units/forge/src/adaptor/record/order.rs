@@ -264,17 +264,19 @@ pub(in crate::adaptor) async fn observe_cursor(
     if !tracked && !assigned {
         return Ok((false, seen));
     }
-    // An unchanged reopen can hide a closed-period round trip. Save
-    // the first matching boundary even if the head itself is unchanged.
-    let mut observed_reopen = false;
-    if tracked
+    // Save the exact snapshot even if the provider lookup fails.
+    // A retry must still see the closure and any intervening visit.
+    let boundary = if tracked
         && let Observation::Snapshot { pull, .. } = observation
         && let Some(close) = cursor["close_id"].as_u64()
-        && seen.reopen_boundary.is_none_or(|(id, _)| id < close)
-        && let Some(boundary) = sync::reopen_boundary(repo, pr, pull, close).await
+        && seen.reopen_action.is_none_or(|(id, _)| id < close)
     {
-        seen.reopen_boundary = Some(boundary);
-        observed_reopen = true;
+        sync::reopen_boundary(repo, pr, pull, close).await
+    } else {
+        Ok(None)
+    };
+    if let Ok(Some(action)) = boundary {
+        seen.reopen_action = Some(action);
     }
     let unpublished = cursor["unpublished"] == true;
     let legacy = !closed && !unpublished && cursor.get("open_head").is_none();
@@ -380,7 +382,7 @@ pub(in crate::adaptor) async fn observe_cursor(
         };
         if last == Some(head) {
             if !indexed
-                && !observed_reopen
+                && matches!(boundary, Ok(None))
                 && tracked
                 && !legacy
                 && !matches!(observation, Observation::Claim { .. })
@@ -402,6 +404,7 @@ pub(in crate::adaptor) async fn observe_cursor(
     // Subsequent scans and hooks must retain its observations too.
     cursor["progress"] = json!(seen);
     put(hub, &key, cursor, Some(doc.revision)).await?;
+    boundary?;
     Ok((moved, seen))
 }
 

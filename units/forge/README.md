@@ -111,10 +111,12 @@ activity feed since PR creation. An opening may have no push row.
 While a PR is closed, branch updates appear only in the activity feed.
 An ordered close and reopen can account for those updates before the
 next push row. They count as visits and cannot supply a push ID.
-When the adaptor observes a reopen before its first push row, it saves
-the reopen ID and the last matching branch activity ID. This lets a
-later Ready distinguish a published push from a visit to the same head
-while closed, even after restart.
+The adaptor matches the close and reopen timeline comment IDs to
+the PR's status actions in the activity feed. The reopen action orders
+branch visits even when the delivery arrives after further pushes.
+A failed history read leaves the closure available for retry.
+Without matching actions, Ready keeps the earliest possible placement
+of a published push and defers if the feed runs ahead of the timeline.
 Push rows within each open period must match consecutive ref updates.
 The last period ends at the live tip. A force push checks both endpoints,
 and an empty range still takes one update. A verified push keeps its

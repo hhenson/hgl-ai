@@ -39,6 +39,8 @@ struct Forge {
     pulls: Vec<Value>,
     open_items: Value,
     timeline: Value,
+    timeline_unavailable: bool,
+    status_actions: Vec<(usize, &'static str, u64)>,
     opening: &'static str,
     ref_updates: Vec<&'static str>,
     activity_actor: u64,
@@ -71,6 +73,8 @@ impl Default for Forge {
             pulls: vec![pull(39, "another")],
             open_items: json!([{"number":40}]),
             timeline: json!([push(81, HEAD)]),
+            timeline_unavailable: false,
+            status_actions: vec![],
             opening: HEAD,
             ref_updates: vec![],
             activity_actor: 8,
@@ -111,21 +115,30 @@ impl Forge {
     }
 }
 
-fn activities(opening: &str, updates: &[&str], actor: u64) -> Vec<Value> {
+fn activities(f: &Forge) -> Vec<Value> {
+    let actor = f.activity_actor;
     let action = |id: usize, before: &str, after: &str| {
         json!({"id":id, "op_type":"commit_repo","act_user_id":actor,"ref_name":format!("refs/heads/{BRANCH}"),
             "content":json!({"CompareURL":format!("{REPO}/compare/{before}...{after}"),
                 "HeadCommit":{"Sha1":after}}).to_string()})
     };
     let mut feed = vec![
-        action(11, BASE, opening),
+        action(11, BASE, f.opening),
         json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
             "content":json!(["40","Task #12"]).to_string()}),
     ];
-    let mut prior = opening;
-    for (i, head) in updates.iter().enumerate() {
-        feed.push(action(13 + i, prior, head));
-        prior = head;
+    let mut prior = f.opening;
+    for i in 0..=f.ref_updates.len() {
+        for &(at, op, comment) in &f.status_actions {
+            if at == i {
+                feed.push(json!({"id":11 + feed.len(), "op_type":op, "act_user_id":7,
+                    "content":"[\"40\",\"\"]", "comment_id":comment}));
+            }
+        }
+        if let Some(head) = f.ref_updates.get(i) {
+            feed.push(action(11 + feed.len(), prior, head));
+            prior = head;
+        }
     }
     feed.reverse();
     feed
@@ -181,12 +194,15 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
             "issues/40" => json!({"number":40,"pull_request":{}}),
+            "issues/40/timeline?page=0" if f.timeline_unavailable => {
+                return Ok(Reply::new(503, ""));
+            }
             "issues/40/timeline?page=0" => f.timeline.clone(),
             "activities/feeds?page=1&limit=50" | "activities/feeds?page=2&limit=50" => {
                 if f.activity_unavailable {
                     return Ok(Reply::new(503, ""));
                 }
-                let feed = activities(f.opening, &f.ref_updates, f.activity_actor);
+                let feed = activities(&f);
                 let (newer, older) = feed.split_at(feed.len() - 1);
                 let page = if path.contains("page=1") {
                     newer

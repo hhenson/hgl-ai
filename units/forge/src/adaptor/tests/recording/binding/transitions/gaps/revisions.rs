@@ -486,13 +486,16 @@ fn lifecycle(state: &StdMutex<Forge>, action: &str) -> Request {
 
 fn lifecycle_at(state: &StdMutex<Forge>, action: &str, id: u64) -> Request {
     let mut f = state.lock().unwrap();
+    let updates = f.ref_updates.len();
     let row = match action {
         "closed" => {
+            f.status_actions.push((updates, "close_pull_request", id));
             f.pulls[1]["state"] = json!("closed");
             f.pulls[1]["closed_at"] = json!(DATE);
             json!({"id":id,"type":"close","created_at":DATE})
         }
         "reopened" => {
+            f.status_actions.push((updates, "reopen_pull_request", id));
             f.pulls[1]["state"] = json!("open");
             f.pulls[1]["closed_at"] = Value::Null;
             json!({"id":id,"type":"reopen","created_at":DATE})
