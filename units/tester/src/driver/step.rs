@@ -755,6 +755,49 @@ echo '<testsuite><testcase name="saved"/></testsuite>' >report.xml
 
 #[cfg(all(test, feature = "integration"))]
 #[test]
+fn completed_failures_after_unterminated_diagnostic_attributes_keep_their_ranges() {
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        for (prefix, case) in [
+            (
+                r#"<detail attr="unterminated</detail>"#,
+                r#"<testcase classname='x > y' name="> threshold"><failure/></testcase>"#,
+            ),
+            (
+                r#"<detail><part attr="unterminated</part></detail>"#,
+                r#"<testcase name="> threshold"><failure/></testcase>"#,
+            ),
+        ] {
+            let report = format!("<testsuite>{prefix}{case}</testsuite>");
+            for redirect in ["", ">saved.xml"] {
+                let script = format!("#!/bin/sh\ncat {redirect} <<'END'\n{report}\nEND\n");
+                let dir = tempfile::tempdir().unwrap();
+                let done = packed_completion(
+                    dir.path().canonicalize().unwrap(),
+                    &recipe,
+                    &script,
+                    1,
+                    crate::exec::launch::PIPED_LOG_BYTES,
+                );
+                assert_eq!(done.summary.exit, Some(0));
+                assert_eq!(
+                    done.summary.status,
+                    StepStatus::Fail,
+                    "{parser} {redirect} {report}"
+                );
+                assert!(!done.summary.flaky);
+                assert_eq!(done.parsed.tests.len(), 1);
+                let test = &done.parsed.tests[0];
+                assert_eq!(&report[test.start as usize..test.end as usize], case);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
 fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!(

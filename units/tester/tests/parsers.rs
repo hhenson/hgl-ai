@@ -944,6 +944,8 @@ fn malformed_attribute_ending_in_equals_keeps_the_tag_boundary() {
         r#"<detail example='</sample><sample attr='/>"#,
         r#"<detail example="</sample><sample attr="/>expected ">""#,
         r#"<detail example="</sample><testcase name="/>expected ">""#,
+        r#"<detail example="</detail><testcase classname='x > y'> name="/>expected ">""#,
+        r#"<detail example="</detail><testcase classname='x > y'/> name="/>expected ">""#,
         r#"<detail example="<!-- </detail> --><testcase name="/>expected ">""#,
         r#"<detail example="<![CDATA[</detail>]]><testcase name="/>expected ">""#,
         r#"<detail example="x < y </sample><sample attr="/>"#,
@@ -963,10 +965,34 @@ fn unterminated_attribute_cannot_borrow_a_sibling_quote() {
     for tag in [
         r#"<detail attr="unterminated</detail>"#,
         r#"<detail><part attr="unterminated</detail>"#,
+        r#"<detail><part attr="unterminated</part></detail>"#,
+        r#"<detail><row><part attr="unterminated</part></row></detail>"#,
+        r#"<detail><row><part attr="unterminated</row></detail>"#,
+        r#"<detail><detail><detail attr="unterminated</detail></detail></detail>"#,
         "<detail><part attr='unterminated</detail>",
     ] {
         check_recovered_suite(tag);
         check_diagnostic_in_report(tag);
+    }
+}
+
+#[test]
+fn quoted_greater_than_in_a_sibling_attribute_does_not_end_the_opener() {
+    for (tag, case) in [
+        (
+            r#"<detail attr="unterminated</detail>"#,
+            r#"<testcase classname='x > y' name="> threshold"><failure/></testcase>"#,
+        ),
+        (
+            r#"<detail><part attr="unterminated</part></detail>"#,
+            r#"<testcase file='a/>b' classname='x > y' name="> threshold"><failure/></testcase>"#,
+        ),
+        (
+            "<detail><part attr='unterminated</part></detail>",
+            r#"<testcase classname="x > y" name='> threshold'><failure/></testcase>"#,
+        ),
+    ] {
+        check_report_failure(tag, case, "");
     }
 }
 

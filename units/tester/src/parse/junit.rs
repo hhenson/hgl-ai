@@ -327,6 +327,23 @@ enum Tok {
     Text(String),
 }
 
+/// Already open when a malformed child attribute reaches the next tag.
+#[derive(Clone, Copy)]
+struct Diagnostic<'a> {
+    root: &'a str,
+    children: &'a [(String, Option<usize>)],
+}
+
+impl<'a> Diagnostic<'a> {
+    fn ancestors(self) -> impl Iterator<Item = &'a [u8]> {
+        self.children
+            .iter()
+            .rev()
+            .map(|(name, _)| name.as_bytes())
+            .chain([self.root.as_bytes()])
+    }
+}
+
 #[derive(Default)]
 struct Reader<'a> {
     b: &'a [u8],
@@ -480,7 +497,10 @@ impl<'a> Reader<'a> {
         // repeated unrelated closes.
         let mut children: Vec<(String, Option<usize>)> = Vec::new();
         let mut nearest = HashMap::new();
-        while let Some(token) = self.next(Some(root)) {
+        while let Some(token) = self.next(Some(Diagnostic {
+            root,
+            children: &children,
+        })) {
             let child = match token {
                 Tok::Open { name, empty, .. } => {
                     *incomplete |= matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
@@ -626,7 +646,7 @@ impl<'a> Reader<'a> {
         closed
     }
 
-    fn next(&mut self, diagnostic: Option<&str>) -> Option<Tok> {
+    fn next(&mut self, diagnostic: Option<Diagnostic<'_>>) -> Option<Tok> {
         loop {
             if self.pos >= self.b.len() {
                 return None;
@@ -691,7 +711,11 @@ impl<'a> Reader<'a> {
 
     /// Only start tags have attributes. An end tag always stops at its
     /// first '>' or before the next '<', even if it contains a stray quote.
-    fn consume_tag(&mut self, closing: bool, diagnostic: Option<&str>) -> Option<&'a [u8]> {
+    fn consume_tag(
+        &mut self,
+        closing: bool,
+        diagnostic: Option<Diagnostic<'_>>,
+    ) -> Option<&'a [u8]> {
         let start = self.pos + 1;
         self.pos = start;
         while let Some(&c) = self.b.get(self.pos) {
@@ -712,7 +736,12 @@ impl<'a> Reader<'a> {
     /// XML values span lines and end at the first literal delimiter.
     /// A raw '<' invalidates the value. Only then consider an escaped
     /// diagnostic containing example markup, bounded by its own line.
-    fn consume_attribute(&mut self, tag_start: usize, diagnostic: Option<&str>, quote: u8) {
+    fn consume_attribute(
+        &mut self,
+        tag_start: usize,
+        diagnostic: Option<Diagnostic<'_>>,
+        quote: u8,
+    ) {
         let start = self.pos + 1;
         let end = if quote == b'"' {
             &mut self.ends.xml_double_quote
@@ -746,9 +775,10 @@ impl<'a> Reader<'a> {
             }
         }
         let tail = &self.b[literal_end..];
-        let boundary = diagnostic.map_or(owner, str::as_bytes);
+        let ancestors =
+            std::iter::once(owner).chain(diagnostic.into_iter().flat_map(Diagnostic::ancestors));
         self.pos =
-            if attribute_boundary(tail) && !opens_report_attribute(boundary, value, quote, tail) {
+            if attribute_boundary(tail) && !opens_report_attribute(ancestors, value, quote, tail) {
                 literal_end
             } else {
                 start + markup
@@ -759,7 +789,7 @@ impl<'a> Reader<'a> {
     /// on this line. No parsing or repair of the damaged prefix is needed.
     fn complete_diagnostic(&mut self, root: &[u8], literal_end: usize, quote: u8) -> bool {
         if !attribute_boundary(&self.b[self.pos..])
-            || !Reader::literal(&self.b[literal_end..self.pos - 1]).complete_span(None)
+            || !Reader::literal(&self.b[literal_end..self.pos - 1]).complete_span([])
         {
             return false;
         }
@@ -780,7 +810,7 @@ impl<'a> Reader<'a> {
             // A quoted '/>' in ordinary text is not an empty element.
             return r.b[r.pos..].trim_ascii_start().first() != Some(&quote);
         }
-        r.complete_span(Some(root))
+        r.complete_span([root])
     }
 
     fn literal(b: &'a [u8]) -> Self {
@@ -791,10 +821,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Every element opened in the span must close there. At the top
-    /// level a body ends at its own close. In the quotation a foreign
-    /// close can finish an example from the opaque prefix, never a report.
-    fn complete_span(&mut self, body: Option<&[u8]>) -> bool {
+    /// Elements opened in the span must balance. For a diagnostic body,
+    /// consume the existing ancestry inside out. As in consume_element,
+    /// an explicit ancestor close also retires its broken descendants.
+    /// In a quotation a foreign close can finish an example from the
+    /// opaque prefix, never a report.
+    fn complete_span<'b>(&mut self, ancestors: impl IntoIterator<Item = &'b [u8]>) -> bool {
+        let mut ancestors = ancestors.into_iter().peekable();
+        let in_body = ancestors.peek().is_some();
         let mut saw_element = false;
         let mut elements = Vec::new();
         while let Some(token) = self.next(None) {
@@ -807,7 +841,14 @@ impl<'a> Reader<'a> {
                 }
                 Tok::Close { name, .. } => match elements.pop() {
                     Some(open) if open != name => return false,
-                    None if body.is_some() => return body == Some(name.as_bytes()),
+                    None if in_body => {
+                        if !ancestors.any(|open| open == name.as_bytes()) {
+                            return false;
+                        }
+                        if ancestors.peek().is_none() {
+                            return true;
+                        }
+                    }
                     None if report_element(name.as_bytes()) => return false,
                     _ => {}
                 },
@@ -815,7 +856,7 @@ impl<'a> Reader<'a> {
                 Tok::Text(_) => {}
             }
         }
-        body.is_none() && saw_element && elements.is_empty() && self.pos == self.b.len()
+        !in_body && saw_element && elements.is_empty() && self.pos == self.b.len()
     }
 }
 
@@ -827,7 +868,12 @@ fn tag_name(tag: &[u8]) -> &[u8] {
 
 /// Only a paired attribute on a report tag beyond the diagnostic's
 /// own close can borrow the literal delimiter.
-fn opens_report_attribute(boundary: &[u8], value: &[u8], quote: u8, tail: &[u8]) -> bool {
+fn opens_report_attribute<'a>(
+    ancestors: impl Iterator<Item = &'a [u8]>,
+    value: &[u8],
+    quote: u8,
+    tail: &[u8],
+) -> bool {
     if !value.trim_ascii_end().ends_with(b"=") {
         return false;
     }
@@ -835,13 +881,36 @@ fn opens_report_attribute(boundary: &[u8], value: &[u8], quote: u8, tail: &[u8])
         return false;
     };
     let tag = &value[start + 1..];
-    if !report_element(tag_name(tag)) || tag.contains(&b'>') {
+    if !report_attribute_pending(tag) {
         return false;
     }
     tail.iter()
         .position(|&b| b == quote || b == b'<')
         .is_some_and(|i| tail[i] == quote && attribute_boundary(&tail[i + 1..]))
-        && Reader::literal(&value[..start]).complete_span(Some(boundary))
+        && Reader::literal(&value[..start]).complete_span(ancestors)
+}
+
+/// Consume complete attributes up to the disputed quote. A '>' or '/>'
+/// inside a value is ordinary data. Outside a value it ends the opener.
+fn report_attribute_pending(tag: &[u8]) -> bool {
+    let name = tag_name(tag);
+    if !report_element(name) {
+        return false;
+    }
+    let mut rest = &tag[name.len()..];
+    while let Some(value) = attribute_start(rest) {
+        let Some((&quote, body)) = value.split_first() else {
+            return true;
+        };
+        if !matches!(quote, b'"' | b'\'') {
+            return false;
+        }
+        let Some(end) = body.iter().position(|&b| b == quote) else {
+            return false;
+        };
+        rest = &body[end + 1..];
+    }
+    false
 }
 
 fn report_element(name: &[u8]) -> bool {
@@ -854,16 +923,26 @@ fn report_element(name: &[u8]) -> bool {
 /// A recovered delimiter must lead to a tag end or next key.
 fn attribute_boundary(rest: &[u8]) -> bool {
     let tail = rest.trim_ascii_start();
-    if tail.starts_with(b">") || tail.starts_with(b"/>") {
-        return true;
-    }
+    tail.starts_with(b">") || tail.starts_with(b"/>") || attribute_start(rest).is_some()
+}
+
+fn attribute_start(rest: &[u8]) -> Option<&[u8]> {
+    let tail = rest.trim_ascii_start();
     let key = tail
         .iter()
         .take_while(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-' | 128..=255)
         })
         .count();
-    tail.len() < rest.len() && key != 0 && tail[key..].trim_ascii_start().starts_with(b"=")
+    if tail.len() == rest.len() || key == 0 {
+        return None;
+    }
+    Some(
+        tail[key..]
+            .trim_ascii_start()
+            .strip_prefix(b"=")?
+            .trim_ascii_start(),
+    )
 }
 
 /// A possible XML name or closing tag, excluding log text such as "elapsed < 1s".
