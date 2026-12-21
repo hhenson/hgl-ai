@@ -77,11 +77,6 @@ struct Build {
     work: String,
 }
 
-enum Successor {
-    Verdict(String),
-    NotRun(Value),
-}
-
 fn retry_wait(e: &Event) -> Value {
     let b = e.b;
     let test = e.unit == "tester";
@@ -96,18 +91,61 @@ fn retry_wait(e: &Event) -> Value {
     wait
 }
 
+// Fresh names the verdict it replaces. Again omits that link, and any
+// result may be published before its predecessors. Preserve every verdict
+// until explicit replacement evidence accounts for it, even if another
+// unlinked verdict arrived later.
+#[derive(Default)]
+struct Release {
+    verdicts: BTreeSet<String>,
+    replaced: BTreeSet<String>,
+    retry: Option<Value>,
+}
+
+enum Change {
+    Keep,
+    Settle,
+    Wait(Value),
+}
+
+impl Release {
+    fn record(&mut self, e: &Event) -> Change {
+        let parent = e.b["replaces"].as_str();
+        if let Some(id) = parent
+            && !self.replaced.insert(id.into())
+        {
+            return Change::Keep;
+        }
+        if e.kind == "evt.tester.verdict" {
+            self.verdicts.insert(pipeline::ResultWork::read(e).id);
+        } else if parent.is_some() || self.verdicts.is_subset(&self.replaced) {
+            self.retry = Some(retry_wait(e));
+        }
+
+        if self.verdicts.is_subset(&self.replaced) {
+            return self.retry.clone().map_or(Change::Keep, Change::Wait);
+        }
+        // A missing predecessor could link the stopped run to an older
+        // verdict. Preserve the visible state until the link is known.
+        if self.retry.is_some() && !self.replaced.is_subset(&self.verdicts) {
+            return Change::Keep;
+        }
+        self.retry = None;
+        Change::Settle
+    }
+}
+
 // Either producer can publish a not-run after its retry has finished.
 // Keep judged work past settlement so only a fresh replacement can reopen it.
 #[derive(Default)]
 struct Attempts {
     build: Option<Build>,
-    verdict: Option<String>,
     replaced: BTreeSet<String>,
-    successors: BTreeMap<String, Successor>,
+    release: Release,
 }
 
 impl Attempts {
-    fn accept_or_defer(&mut self, e: &Event, pending: Option<&Pending>) -> bool {
+    fn accepts(&self, e: &Event, pending: Option<&Pending>) -> bool {
         let b = e.b;
         let work = pipeline::ResultWork::read(e);
         if self.replaced.iter().any(|id| work.uses(id)) {
@@ -132,43 +170,19 @@ impl Attempts {
         if let Some(p) = pending {
             return p.wait["on"] == "test" && p.custom == (b["kind"] == "custom");
         }
-        let Some(current) = &self.verdict else {
-            return false;
-        };
-        if b["kind"] != "release" || work.id == *current {
-            return false;
-        }
-        let Some(parent) = b["replaces"].as_str() else {
-            // Tester again drops replaces. Its verdict can supersede the
-            // old one before the intervening fresh not-run arrives.
-            return e.kind == "evt.tester.verdict";
-        };
-        if parent == current {
-            return true;
-        }
-        // Tester can accept fresh against a saved verdict before that
-        // verdict reaches EVT. Keep the link within this request and build.
-        self.successors.entry(parent.into()).or_insert_with(|| {
-            if e.kind == "evt.tester.verdict" {
-                Successor::Verdict(work.id)
-            } else {
-                Successor::NotRun(retry_wait(e))
-            }
-        });
-        false
+        b["kind"] == "release" && !self.release.verdicts.is_empty()
     }
 
     fn record(&mut self, e: &Event) {
         let b = e.b;
-        if let Some(id) = b["replaces"].as_str() {
-            self.replaced.insert(id.into());
-        }
         if e.unit == "builder" {
+            if let Some(id) = b["replaces"].as_str() {
+                self.replaced.insert(id.into());
+            }
             if let Some(old) = &self.build {
                 self.replaced.insert(old.id.clone());
             }
-            self.verdict = None;
-            self.successors.clear();
+            self.release = Release::default();
             // Again carries the same replaces as a fresh build that did
             // not run. Keep requiring that link until the retry runs.
             if e.kind == "evt.builder.built" {
@@ -177,38 +191,14 @@ impl Attempts {
                     work: pipeline::ResultWork::read(e).id,
                 });
             }
-        } else {
-            if self.build.is_none()
-                && let Some(id) = b["build"].as_str()
-            {
-                self.build = Some(Build {
-                    id: id.into(),
-                    work: id.into(),
-                });
-            }
-            if let Some(old) = self.verdict.take() {
-                self.replaced.insert(old);
-            }
-            self.verdict =
-                (e.kind == "evt.tester.verdict").then(|| pipeline::ResultWork::read(e).id);
-        }
-    }
-
-    fn resolve_successors(&mut self) -> Option<Value> {
-        // Each link is consumed once. A chain can arrive in reverse order.
-        while let Some(parent) = &self.verdict
-            && let Some(next) = self.successors.remove(parent)
+        } else if self.build.is_none()
+            && let Some(id) = b["build"].as_str()
         {
-            self.replaced.insert(parent.clone());
-            match next {
-                Successor::Verdict(id) => self.verdict = Some(id),
-                Successor::NotRun(wait) => {
-                    self.verdict = None;
-                    return Some(wait);
-                }
-            }
+            self.build = Some(Build {
+                id: id.into(),
+                work: id.into(),
+            });
         }
-        None
     }
 }
 
@@ -341,8 +331,8 @@ impl Requests {
         let previous = waits.iter().position(|p| p.request == request);
         if self
             .attempts
-            .get_mut(&request)
-            .is_some_and(|a| !a.accept_or_defer(e, previous.map(|i| &waits[i])))
+            .get(&request)
+            .is_some_and(|a| !a.accepts(e, previous.map(|i| &waits[i])))
         {
             return false;
         }
@@ -350,18 +340,29 @@ impl Requests {
         attempts.record(e);
         let test = e.unit == "tester";
         let handoff = !test && b["status"] == "pass" && b["test"].is_object();
+        let change = if test && b["kind"] == "release" {
+            attempts.release.record(e)
+        } else if handoff {
+            Change::Wait(
+                json!({"on":"test", "since":e.stamp, "ask":request.ask, "result":"running"}),
+            )
+        } else if e.kind.ends_with("not_run") {
+            Change::Wait(retry_wait(e))
+        } else {
+            Change::Settle
+        };
+        if matches!(change, Change::Keep) {
+            return false;
+        }
         if let Some(i) = previous {
+            // Filling a gap in the verdicts must not move an existing
+            // retry ahead of another ask that stopped more recently.
+            if test && matches!(&change, Change::Wait(wait) if *wait == waits[i].wait) {
+                return false;
+            }
             waits.remove(i);
         }
-        let wait = if handoff {
-            json!({"on":"test", "since":e.stamp, "ask":request.ask, "result":"running"})
-        } else if e.kind.ends_with("not_run") {
-            retry_wait(e)
-        } else if let Some(wait) = attempts.resolve_successors() {
-            // Both projections learn of the retry at this EVT place,
-            // but its time, reason and run ID belong to the earlier event.
-            wait
-        } else {
+        let Change::Wait(wait) = change else {
             return previous.is_some();
         };
         waits.push(Pending {

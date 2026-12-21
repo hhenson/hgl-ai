@@ -777,3 +777,79 @@ async fn replay_excludes_helper_correlations_refused_live() {
         assert_eq!(get(&c, "task.demo.12").await["state"]["detail"], "report");
     }
 }
+
+#[tokio::test]
+async fn release_wait_follows_replacements_in_every_publication_order() {
+    let pass = built("ready-worker");
+    let a = example("evt.tester.verdict.v1", "ready-worker");
+    let key = "seat.worker.impl.demo.7";
+    // A judged, fresh B judged, fresh C stopped. Or A judged, fresh B
+    // stopped, again C judged without a link to B. All three records can
+    // be saved before any of their results reach EVT.
+    for again in [true, false] {
+        let mut b = if again { test_retry(&pass) } else { a.clone() };
+        b["body"]["id"] = json!("20261220-110000-cd0007");
+        b["body"]["replaces"] = a["body"]["id"].clone();
+        let mut last = if again { a.clone() } else { test_retry(&pass) };
+        last["body"]["id"] = json!("20261220-110100-cd0008");
+        if !again {
+            last["body"]["replaces"] = b["body"]["id"].clone();
+        }
+        let events = [&a, &b, &last];
+        for order in [
+            [2, 0, 1],
+            [2, 1, 0],
+            [1, 2, 0],
+            [1, 0, 2],
+            [0, 2, 1],
+            [0, 1, 2],
+        ] {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, seat(&pass), 1).await;
+            apply(&p, &c, pass.clone(), 2).await;
+            for (i, index) in order.into_iter().enumerate() {
+                apply(&p, &c, events[index].clone(), 3 + i as u64).await;
+                if !again && order[0] == 2 {
+                    assert_eq!(
+                        get(&c, key).await["waits"]["run_id"],
+                        last["body"]["id"],
+                        "{order:?} at {i}"
+                    );
+                    assert_eq!(
+                        get(&c, "task.demo.7").await["state"]["detail"],
+                        last["body"]["reason"]
+                    );
+                }
+                if again && order[0] == 2 {
+                    assert!(
+                        get(&c, key).await.get("waits").is_none(),
+                        "{order:?} at {i}"
+                    );
+                    assert_eq!(get(&c, "task.demo.7").await["state"]["name"], "QUEUED");
+                }
+            }
+            let seat = get(&c, key).await;
+            let task = get(&c, "task.demo.7").await;
+            if again {
+                assert!(seat.get("waits").is_none(), "{order:?}");
+                assert_eq!(task["state"]["name"], "QUEUED", "{order:?}");
+            } else {
+                assert_eq!(seat["waits"]["run_id"], last["body"]["id"], "{order:?}");
+                assert_eq!(task["state"]["for"], "test", "{order:?}");
+                assert_eq!(task["state"]["detail"], last["body"]["reason"]);
+            }
+            let before = picture(&c).await;
+            apply(&Projector::default(), &c, events[order[2]].clone(), 5).await;
+            assert_eq!(before, picture(&c).await, "{order:?}");
+            if again {
+                // C still owns the verdict. Fresh against C can reopen it.
+                let mut fresh = test_retry(&pass);
+                fresh["body"]["id"] = json!("20261220-110200-cd0009");
+                fresh["body"]["replaces"] = last["body"]["id"].clone();
+                apply(&Projector::default(), &c, fresh.clone(), 6).await;
+                assert_eq!(get(&c, key).await["waits"]["run_id"], fresh["body"]["id"]);
+            }
+        }
+    }
+}
