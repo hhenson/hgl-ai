@@ -24,11 +24,24 @@ pub struct Target<'a> {
 /// The hub can retain a redelivery beyond its deduplication window. A
 /// replay cannot move evidence past a finding or a revocation cutoff.
 pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+    ordered_originals(events, false)
+}
+
+/// A tier check rebuilds label history from the unfiltered EVT prefix.
+/// Check places before deduplication: a second delivery can occupy a new place.
+pub(crate) fn complete_originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+    ordered_originals(events, true)
+}
+
+fn ordered_originals(events: &[Message], complete: bool) -> Result<Vec<&Message>, String> {
     let mut places = BTreeMap::new();
     for m in events.iter().filter(|m| m.place.stream == hub::EVENTS) {
         if m.place.seq == 0 || places.insert(m.place.seq, m).is_some_and(|old| old != m) {
             return Err("invalid or conflicting EVT place".into());
         }
+    }
+    if complete && places.keys().next_back().copied() != Some(places.len() as u64) {
+        return Err("incomplete EVT history for landing risk".into());
     }
     let mut ids = BTreeMap::new();
     let mut first = Vec::new();

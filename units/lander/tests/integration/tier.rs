@@ -20,14 +20,19 @@ fn events(t: Target<'_>) -> Vec<Message> {
         ),
         3,
     );
-    for m in [&mut opened, &mut pr] {
+    let mut read = decode(
+        include_bytes!("../../../../contracts/forge/evt.forge.pr.v1.examples/ok/read.json"),
+        4,
+    );
+    for m in [&mut opened, &mut pr, &mut read] {
         let about = m.env.about.as_mut().unwrap();
         about.pr = Some(t.pr);
+        about.issue = Some(t.issue);
         about.head = Some(t.head.into());
     }
     pr.body["names"] = json!(["tier-2"]);
     opened.body["files"] = json!(["docs/base"]);
-    vec![issue, pr, opened]
+    vec![issue, pr, opened, read]
 }
 
 async fn directory(ws: &GitWorkspace, parent: &str, name: &str, subtree: &str) -> Result<String> {
@@ -74,7 +79,7 @@ async fn recompute_both_sides_of_a_rename_and_reread_settings() -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     let settings = file.path();
     let plain = "[landing]\noverriders=[]\n[github.gate.hgl-ai]\n";
-    fs::write(settings, plain)?;
+    fs::write(settings, format!("{plain}tier3_paths=[]"))?;
     let check = async |remote: &Remotes, events: &[Message]| {
         remote.landing_tier(t, &r.mark, events, settings).await
     };
@@ -112,7 +117,7 @@ async fn recompute_both_sides_of_a_rename_and_reread_settings() -> Result<()> {
     assert!(check(&r.remote, &events).await.is_err());
     fs::write(settings, "invalid")?;
     assert!(check(&r.remote, &events).await.is_err());
-    fs::write(settings, plain)?;
+    fs::write(settings, format!("{plain}tier3_paths=[]"))?;
     // The new workspace has no comparison objects, though the primary still agrees.
     let empty = r.restart().await?;
     assert!(check(&empty, &events).await.is_err());
@@ -140,5 +145,90 @@ async fn recompute_both_sides_of_a_rename_and_reread_settings() -> Result<()> {
             .await?;
     }
     assert_eq!(check(&r.remote, &events).await?.tier, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn materialized_prefix_on_either_side_of_a_rename_controls_the_receipt() -> Result<()> {
+    let r = Rig::new().await?;
+    let ws = &r.primary;
+    let gate_file = commit(ws, &[], "gate.rs").await?;
+    let leaf = ws.tree_of(&gate_file).await?;
+    let mut src = leaf.clone();
+    for name in ["src", "gh"] {
+        let dir = directory(ws, &gate_file, name, &src).await?;
+        src = ws.tree_of(&dir).await?;
+    }
+    let file = tempfile::NamedTempFile::new()?;
+    let settings = file.path();
+    let plain = r#"
+[landing]
+overriders = []
+[github.gate.hgl-ai]
+tiers.2.review_receipt = false
+tiers.3.review_receipt = true
+"#;
+    for (old, new) in [
+        (("crates", &src), ("docs", &leaf)),
+        (("docs", &leaf), ("crates", &src)),
+    ] {
+        let main = directory(ws, &r.staged.main, old.0, old.1).await?;
+        let head = directory(ws, &main, new.0, new.1).await?;
+        ws.run_checked(&["update-ref", MAIN, &main], None, None)
+            .await?;
+        ws.run_checked(&["update-ref", "refs/pull/34/head", &head], None, None)
+            .await?;
+        r.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+        let t = Target {
+            repo: "hgl-ai",
+            pr: 34,
+            issue: 2385,
+            head: &head,
+            main: &main,
+        };
+        let mut events = events(t);
+        events[2].body["files"] = json!(["docs/gate.rs"]);
+        let check =
+            async |events: &[Message]| r.remote.landing_tier(t, &r.mark, events, settings).await;
+        fs::write(settings, plain)?;
+        assert!(
+            check(&events)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unresolved tier3_paths")
+        );
+        for list in ["[]", "['unrelated/']"] {
+            fs::write(settings, format!("{plain}tier3_paths={list}"))?;
+            assert_eq!(
+                check(&events).await?,
+                Assessment {
+                    tier: 2,
+                    review_receipt: false,
+                    bar: None
+                }
+            );
+        }
+        fs::write(
+            settings,
+            format!("{plain}tier3_paths=['crates/gh/src/gate.rs']"),
+        )?;
+        assert!(
+            check(&events)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("minimum 3")
+        );
+        events[1].body["names"] = json!(["tier-3"]);
+        assert_eq!(
+            check(&events).await?,
+            Assessment {
+                tier: 3,
+                review_receipt: true,
+                bar: None
+            }
+        );
+    }
     Ok(())
 }

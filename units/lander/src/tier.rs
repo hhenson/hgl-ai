@@ -43,7 +43,7 @@ struct Tier {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Gate {
-    tier3_paths: Vec<String>,
+    tier3_paths: Option<Vec<String>>,
     tiers: BTreeMap<String, Tier>,
     review_receipt: Option<bool>,
     owner_bar: bool,
@@ -75,12 +75,14 @@ impl Gate {
         Ok(serde_json::from_value(gate.clone())?)
     }
 
-    fn assess(
-        &self,
-        files: &BTreeSet<String>,
-        issue: &[String],
-        pr: &[String],
-    ) -> Result<Assessment> {
+    fn assess(&self, files: &BTreeSet<String>, labels: &facts::Labels) -> Result<Assessment> {
+        // Only the owner can resolve the effective prefixes, including [].
+        let tier3_paths = self
+            .tier3_paths
+            .as_deref()
+            .context("unresolved tier3_paths")?;
+        let issue = &labels.issue.current;
+        let pr = &labels.pr.current;
         let touches = |prefixes: &[String]| {
             files
                 .iter()
@@ -98,15 +100,12 @@ impl Gate {
             "invalid or conflicting task risk"
         );
         // Git can count lines but coordinator cannot. Even a small bug stays at 2.
-        let floor = if risk == "sensitive"
-            || has_label(pr, "risk-high")
-            || has_label(issue, "risk-high")
-            || touches(&self.tier3_paths)
-        {
-            3
-        } else {
-            2
-        };
+        let floor =
+            if risk == "sensitive" || labels.pr.high || labels.issue.high || touches(tier3_paths) {
+                3
+            } else {
+                2
+            };
         let minimum = floor.max(highest_tier(issue).unwrap_or(0));
         let tier =
             highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
@@ -152,6 +151,7 @@ impl Remotes {
     }
 
     /// Call inside the repository lease, after fetching the two histories.
+    /// Supply the unfiltered EVT stream through the current observation point.
     /// Reopen the root-owned file each time, including the final dispatch check.
     /// The Git mark detects takeover and does not grant the lease.
     pub async fn landing_tier(
@@ -166,7 +166,9 @@ impl Remotes {
                 && t.issue > 0
                 && t.pr > 0
                 && t.head != t.main
-                && [t.head, t.main, mark].into_iter().all(hub::is_head),
+                && [t.head, t.main, mark]
+                    .into_iter()
+                    .all(|s| hub::is_head(s) && s.bytes().any(|b| b != b'0')),
             "invalid tier target"
         );
         let labels = facts::labels(t, events)?;
@@ -176,7 +178,7 @@ impl Remotes {
         let settings =
             toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
         let gate = Gate::read(&settings, t.repo)?;
-        let result = gate.assess(&files, &labels.issue, &labels.pr)?;
+        let result = gate.assess(&files, &labels)?;
         self.verify_target(t, mark).await?;
         Ok(result)
     }

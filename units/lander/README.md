@@ -20,10 +20,13 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
-- `crates/gh/src/tier.rs` supplies landing tier and label precedence. Require
-  a complete comparison for the head and recompute paths from Git, including
-  both names of a rename. Reopen the landing file on every check. Ordinary
-  paths stay at tier 2 pending shared settings (#2924). No small-fix discount.
+- `crates/gh/src/tier.rs` supplies landing tier and label precedence. Pair the
+  complete, task-bound comparison with a current non-draft read. Recompute both
+  names of a rename from Git. Reopen the landing file on every check. The owner
+  supplies `tier3_paths` explicitly, including an empty list. Ordinary paths
+  stay at tier 2 pending shared settings (#2924). No small-fix discount.
+  Replay the complete EVT prefix to retain `risk-high` separately on task and
+  PR. A v1 snapshot cannot prove owner removal. A gap blocks the decision.
   The Git mark guards against takeover. The service must hold the repository
   lease (#2480) through the final check and dispatch.
 - `crates/gh/src/land/service/record.rs` and `crates/gh/src/landing.rs` supply

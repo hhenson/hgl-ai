@@ -6,6 +6,14 @@ fn paths<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
     items.into_iter().map(String::from).collect()
 }
 
+fn labels(task: &[String], pull: &[String]) -> facts::Labels {
+    let mut issue = facts::LabelHistory::default();
+    let mut pr = facts::LabelHistory::default();
+    issue.replace(task.to_vec());
+    pr.replace(pull.to_vec());
+    facts::Labels { issue, pr }
+}
+
 #[test]
 fn shared_landing_examples_and_invalid_settings() {
     macro_rules! example {
@@ -20,9 +28,18 @@ fn shared_landing_examples_and_invalid_settings() {
     }
     let settings = example!("ok/tiers-and-bar");
     assert!(Gate::read(&settings, "absent").is_err());
-    for settings in [settings, example!("ok/forge-landing")] {
-        let gate = Gate::read(&settings, "hgl-ai").unwrap();
+    for mut settings in [settings, example!("ok/forge-landing")] {
         let task = ["risk:ordinary".into(), "bug".into(), "tier-1".into()];
+        let unresolved = Gate::read(&settings, "hgl-ai").unwrap();
+        assert!(
+            unresolved
+                .assess(&paths([]), &labels(&task, &["tier-2".into()]))
+                .unwrap_err()
+                .to_string()
+                .contains("unresolved tier3_paths")
+        );
+        settings["github"]["gate"]["hgl-ai"]["tier3_paths"] = json!([]);
+        let gate = Gate::read(&settings, "hgl-ai").unwrap();
         for files in [
             paths([]),
             paths(["README.md"]),
@@ -31,7 +48,7 @@ fn shared_landing_examples_and_invalid_settings() {
             paths(["docs/roles.md", "src/lib.rs"]),
             paths(["tests/Cargo.toml"]),
         ] {
-            let check = |pr: &[String]| gate.assess(&files, &task, pr);
+            let check = |pr: &[String]| gate.assess(&files, &labels(&task, pr));
             assert!(
                 check(&[])
                     .unwrap_err()
@@ -98,14 +115,14 @@ fn tier_paths_and_precedence() {
         ),
     ] {
         assert!(
-            gate.assess(&files, &task, &pr)
+            gate.assess(&files, &labels(&task, &pr))
                 .unwrap_err()
                 .to_string()
                 .contains("minimum 3")
         );
         pr.push("tier-3".into());
         assert_eq!(
-            gate.assess(&files, &task, &pr).unwrap(),
+            gate.assess(&files, &labels(&task, &pr)).unwrap(),
             Assessment {
                 tier: 3,
                 review_receipt: true,
@@ -114,7 +131,7 @@ fn tier_paths_and_precedence() {
         );
     }
     assert_eq!(
-        gate.assess(&paths(["Sensitive/x"]), &ordinary, &two)
+        gate.assess(&paths(["Sensitive/x"]), &labels(&ordinary, &two))
             .unwrap(),
         Assessment {
             tier: 2,
@@ -123,7 +140,8 @@ fn tier_paths_and_precedence() {
         }
     );
     assert_eq!(
-        gate.assess(&paths(["design/x"]), &ordinary, &two).unwrap(),
+        gate.assess(&paths(["design/x"]), &labels(&ordinary, &two))
+            .unwrap(),
         Assessment {
             tier: 2,
             review_receipt: true,
@@ -135,7 +153,7 @@ fn tier_paths_and_precedence() {
         ..gate
     };
     assert_eq!(
-        owner.assess(&paths([]), &ordinary, &two).unwrap(),
+        owner.assess(&paths([]), &labels(&ordinary, &two)).unwrap(),
         Assessment {
             tier: 2,
             review_receipt: false,
@@ -147,13 +165,15 @@ fn tier_paths_and_precedence() {
         vec!["risk:low".into(), "risk:sensitive".into()],
         vec!["risk:any".into()],
     ] {
-        assert!(owner.assess(&paths([]), &task, &two).is_err());
+        assert!(owner.assess(&paths([]), &labels(&task, &two)).is_err());
     }
 }
 
-#[test]
-fn only_complete_current_forge_facts_count() {
-    let decode = |bytes: &[u8], seq| Message::decode(bytes, Place::new("EVT", seq)).unwrap();
+fn decode(bytes: &[u8], seq: u64) -> Message {
+    Message::decode(bytes, Place::new("EVT", seq)).unwrap()
+}
+
+fn fixture() -> (Target<'static>, Vec<Message>) {
     let issue = decode(
         include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json"),
         1,
@@ -170,6 +190,11 @@ fn only_complete_current_forge_facts_count() {
         3,
     );
     opened.body["files"] = json!([]);
+    opened.env.about.as_mut().unwrap().issue = Some(2385);
+    let read = decode(
+        include_bytes!("../../../../contracts/forge/evt.forge.pr.v1.examples/ok/read.json"),
+        4,
+    );
     let target = Target {
         repo: "hgl-ai",
         issue: 2385,
@@ -177,17 +202,22 @@ fn only_complete_current_forge_facts_count() {
         head: "1f0d3c4b5a69788796a5b4c3d2e1f00112233445",
         main: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     };
-    let events = [issue, pr, opened];
+    (target, vec![issue, pr, opened, read])
+}
+
+#[test]
+fn only_complete_current_forge_facts_count() {
+    let (target, events) = fixture();
     let check = |events: &[Message]| facts::labels(target, events);
-    assert_eq!(check(&events).unwrap().pr, ["tier-2"]);
-    for i in 0..3 {
+    assert_eq!(check(&events).unwrap().pr.current, ["tier-2"]);
+    for i in 0..4 {
         let mut absent = events.to_vec();
         absent.remove(i);
         assert!(check(&absent).is_err());
     }
     let mut later = events[2].clone();
     later.env.id = "later".into();
-    later.place.seq = 4;
+    later.place.seq = 5;
     later.body["whole"] = json!(false);
     let mut replay = events.to_vec();
     replay.insert(0, later);
@@ -209,5 +239,185 @@ fn only_complete_current_forge_facts_count() {
         include_bytes!("../../../../contracts/forge/evt.forge.pr.v1.examples/ok/unlabelled.json"),
         5,
     ));
-    assert!(check(&removed).unwrap().pr.is_empty());
+    assert!(check(&removed).unwrap().pr.current.is_empty());
+}
+
+fn next(events: &mut Vec<Message>, index: usize) -> &mut Message {
+    let mut m = events[index].clone();
+    m.place.seq = events.len() as u64 + 1;
+    m.env.id = format!("fresh-{}", m.place.seq);
+    events.push(m);
+    events.last_mut().unwrap()
+}
+
+fn push(events: &mut Vec<Message>, head: &str, push: u64) {
+    let sync = next(events, 2);
+    sync.env.about.as_mut().unwrap().head = Some(head.into());
+    sync.body["kind"] = json!("pull-request-synchronized");
+    sync.body["push"] = json!(push);
+}
+
+#[test]
+fn draft_and_binding_are_independent_current_observations() {
+    let (t, mut events) = fixture();
+    let check = |events: &[Message]| facts::labels(t, events);
+    // An early read can precede the binding but cannot supply one.
+    events[3].place.seq = 3;
+    events[2].place.seq = 4;
+    assert!(check(&events).is_ok());
+    events[2].env.about.as_mut().unwrap().issue = None;
+    assert!(check(&events).is_err());
+    events[2].env.about.as_mut().unwrap().issue = Some(t.issue + 1);
+    assert!(check(&events).is_err());
+    let (_, mut events) = fixture();
+    for field in ["head", "pr", "issue", "repo", "draft", "sender"] {
+        let mut bad = events.clone();
+        let read = &mut bad[3];
+        let a = read.env.about.as_mut().unwrap();
+        match field {
+            "head" => a.head = Some("b".repeat(40)),
+            "pr" => a.pr = Some(t.pr + 1),
+            "issue" => a.issue = Some(t.issue + 1),
+            "repo" => a.repo = Some("other".into()),
+            "draft" => read.body["draft"] = json!(null),
+            "sender" => read.env.sender = "tester".into(),
+            _ => unreachable!(),
+        }
+        assert!(check(&bad).is_err(), "{field}");
+    }
+    next(&mut events, 3).body["draft"] = json!(true);
+    assert!(check(&events).is_err());
+    next(&mut events, 3);
+    assert!(check(&events).is_ok());
+    next(&mut events, 3).body["draft"] = json!(true);
+    assert!(check(&events).is_err());
+    // Replaying the earlier non-draft read cannot reopen the gate.
+    let mut old = events[3].clone();
+    old.place.seq = 8;
+    events.push(old);
+    assert!(check(&events).is_err());
+    next(&mut events, 3);
+    assert!(check(&events).is_ok());
+    let edit = next(&mut events, 3);
+    edit.body = json!({"kind":"pull-request-edited","revision":{"updated_at":"2026-12-18T17:00:00Z","fingerprint":"a".repeat(64)}});
+    assert!(check(&events).is_err());
+    next(&mut events, 3);
+    assert!(check(&events).is_err());
+    next(&mut events, 2);
+    assert!(check(&events).is_ok());
+    let close = next(&mut events, 3);
+    close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-18T17:00:00Z"});
+    assert!(check(&events).is_err());
+}
+
+#[test]
+fn returning_head_requires_a_fresh_pair_in_either_order() {
+    for read_first in [false, true] {
+        let (t, mut events) = fixture();
+        let other = "b".repeat(40);
+        push(&mut events, &other, 71);
+        next(&mut events, 3).env.about.as_mut().unwrap().head = Some(other);
+        for stale in [70, 71] {
+            let mut replay = events.clone();
+            push(&mut replay, t.head, stale);
+            next(&mut replay, 3);
+            assert!(facts::labels(t, &replay).is_err());
+        }
+        if read_first {
+            next(&mut events, 3);
+        } else {
+            push(&mut events, t.head, 72);
+        }
+        assert!(facts::labels(t, &events).is_err());
+        let mut replay = events[if read_first { 2 } else { 3 }].clone();
+        replay.place.seq = 8;
+        events.push(replay);
+        assert!(facts::labels(t, &events).is_err());
+        if read_first {
+            push(&mut events, t.head, 72);
+        } else {
+            next(&mut events, 3);
+        }
+        assert!(facts::labels(t, &events).is_ok());
+    }
+}
+
+#[test]
+fn risk_high_survives_omission_push_redelivery_and_restart_per_subject() {
+    let gate = Gate::read(
+        &json!({"github":{"gate":{"demo":{
+        "tier3_paths":[], "tiers":{"2":{"review_receipt":false},"3":{"review_receipt":true}}
+    }}}, "landing":{"overriders":[]}}),
+        "demo",
+    )
+    .unwrap();
+    let files = paths(["docs/a"]);
+    for (issue_high, pr_high) in [(true, false), (false, true), (true, true)] {
+        let (mut t, mut events) = fixture();
+        assert!(
+            !gate
+                .assess(&files, &facts::labels(t, &events).unwrap())
+                .unwrap()
+                .review_receipt
+        );
+        for (index, high) in [(0, issue_high), (1, pr_high)] {
+            if high {
+                let raised = next(&mut events, index);
+                raised.body["names"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("RISK-HIGH"));
+                raised.body["labels"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(99));
+            }
+            next(&mut events, index);
+        }
+        let raised = facts::labels(t, &events).unwrap();
+        assert_eq!((raised.issue.high, raised.pr.high), (issue_high, pr_high));
+        assert!(
+            gate.assess(&files, &raised)
+                .unwrap_err()
+                .to_string()
+                .contains("minimum 3")
+        );
+
+        t.head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        push(&mut events, t.head, 71);
+        for i in [1, 3] {
+            next(&mut events, i).env.about.as_mut().unwrap().head = Some(t.head.into());
+        }
+        let mut lost = events.clone();
+        lost.remove(4);
+        assert!(
+            facts::labels(t, &lost)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("incomplete EVT history")
+        );
+        let raised = facts::labels(t, &events).unwrap();
+        assert!(gate.assess(&files, &raised).is_err());
+        let last_label = events.len() - 2;
+        next(&mut events, last_label).body["names"] = json!(["tier-3"]);
+        let mut old = events[last_label].clone();
+        old.place.seq = events.len() as u64 + 1;
+        events.push(old);
+        // Restart from the retained stream in arbitrary delivery order.
+        events.reverse();
+        let restored = facts::labels(t, &events).unwrap();
+        assert_eq!(
+            (restored.issue.high, restored.pr.high),
+            (issue_high, pr_high)
+        );
+        assert_eq!(
+            gate.assess(&files, &restored).unwrap(),
+            Assessment {
+                tier: 3,
+                review_receipt: true,
+                bar: None
+            }
+        );
+    }
 }
