@@ -454,11 +454,11 @@ async fn claim_replay_only_rebases_counts_that_include_the_opening() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn closing_and_reopening_preserves_the_verified_empty_opening() {
+async fn bound_after_empty_opening(actor: u64) -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {
         opening: BASE,
+        activity_actor: actor,
         timeline: json!([]),
         ..Default::default()
     }));
@@ -468,42 +468,50 @@ async fn closing_and_reopening_preserves_the_verified_empty_opening() {
         Handled::Stuck(_)
     ));
     let c = first_change(&ingress, &state);
+    state.lock().unwrap().timeline[0]["user"]["id"] = json!(actor);
     assert_eq!(apply(&ingress, &c).await, Handled::Done);
     assert_eq!(saved_progress(&ingress).await["through"], 82);
-    let lifecycle = |action| {
-        signed(
-            "pull_request",
-            json!({
-                "repository":{"full_name":REPO}, "action":action,
-                "pull_request":state.lock().unwrap().pulls[1]
-            }),
-        )
+    (bus, state, ingress)
+}
+
+fn lifecycle(state: &StdMutex<Forge>, action: &str) -> Request {
+    let mut f = state.lock().unwrap();
+    let row = match action {
+        "closed" => {
+            f.pulls[1]["state"] = json!("closed");
+            f.pulls[1]["closed_at"] = json!(DATE);
+            json!({"id":83,"type":"close","created_at":DATE})
+        }
+        "reopened" => {
+            f.pulls[1]["state"] = json!("open");
+            f.pulls[1]["closed_at"] = Value::Null;
+            json!({"id":84,"type":"reopen","created_at":DATE})
+        }
+        _ => unreachable!(),
     };
-    {
-        let mut f = state.lock().unwrap();
-        f.pulls[1]["state"] = json!("closed");
-        f.pulls[1]["closed_at"] = json!(DATE);
-        f.timeline
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":83,"type":"close","created_at":DATE}));
-    }
-    delivery(&ingress, lifecycle("closed")).await.unwrap();
+    f.timeline.as_array_mut().unwrap().push(row);
+    signed(
+        "pull_request",
+        json!({
+            "repository":{"full_name":REPO}, "action":action, "pull_request":f.pulls[1]
+        }),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_and_reopening_preserves_the_verified_empty_opening() {
+    let (bus, state, ingress) = bound_after_empty_opening(8).await;
+    delivery(&ingress, lifecycle(&state, "closed"))
+        .await
+        .unwrap();
     assert_eq!(
         snapshots(&bus).last().unwrap().body["kind"],
         "pull-request-closed"
     );
     let restarted = start(&bus, &state);
-    {
-        let mut f = state.lock().unwrap();
-        f.pulls[1]["state"] = json!("open");
-        f.pulls[1]["closed_at"] = Value::Null;
-        f.timeline
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":84,"type":"reopen","created_at":DATE}));
-    }
-    delivery(&restarted, lifecycle("reopened")).await.unwrap();
+    delivery(&restarted, lifecycle(&state, "reopened"))
+        .await
+        .unwrap();
     assert_eq!(
         snapshots(&bus).last().unwrap().body["kind"],
         "pull-request-opened"
@@ -520,4 +528,150 @@ async fn closing_and_reopening_preserves_the_verified_empty_opening() {
     assert_eq!(progress["updates"], 2);
     assert_eq!(progress["empty_opening"], BASE);
     assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_return_before_reopen_publication_cannot_borrow_the_first_visit() {
+    const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    // Deliver reopen before, between or after the deferred reads,
+    // or withhold it until after the return and restart.
+    for publish_after in [None, Some(0), Some(1), Some(2)] {
+        let (bus, state, ingress) = bound_after_empty_opening(8).await;
+        delivery(&ingress, lifecycle(&state, "closed"))
+            .await
+            .unwrap();
+        let mut reopen = Some(lifecycle(&state, "reopened"));
+        if publish_after == Some(0) {
+            delivery(&ingress, reopen.take().unwrap()).await.unwrap();
+        }
+        for (index, head) in [RETURN, E].into_iter().enumerate() {
+            let ready = at(&ingress, &state, head);
+            assert!(matches!(apply(&ingress, &ready).await, Handled::Stuck(_)));
+            if publish_after == Some(index + 1) {
+                delivery(&ingress, reopen.take().unwrap()).await.unwrap();
+            }
+        }
+        let restarted = start(&bus, &state);
+        let current = at(&restarted, &state, RETURN);
+        {
+            let mut f = state.lock().unwrap();
+            f.ref_updates.push(RETURN);
+            f.timeline.as_array_mut().unwrap().push(push(85, RETURN));
+        }
+        let before = bus.stored().len();
+        assert!(
+            matches!(apply(&restarted, &current).await, Handled::Stuck(_)),
+            "{publish_after:?}"
+        );
+        assert_eq!(bus.stored().len(), before);
+        assert_eq!(saved_progress(&restarted).await["through"], 82);
+        if let Some(hook) = reopen {
+            delivery(&restarted, hook).await.unwrap();
+        }
+        {
+            let mut f = state.lock().unwrap();
+            f.ref_updates.extend([E, RETURN]);
+            f.timeline
+                .as_array_mut()
+                .unwrap()
+                .extend([push(86, E), push(87, RETURN)]);
+        }
+        recover_on_distinct_head(&bus, &state, &restarted, &current, 87).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_branch_read_while_closed_is_not_a_reopened_visit() {
+    let (bus, state, ingress) = bound_after_empty_opening(8).await;
+    delivery(&ingress, lifecycle(&state, "closed"))
+        .await
+        .unwrap();
+    let closed = at(&ingress, &state, RETURN);
+    assert!(matches!(
+        apply(&ingress, &closed).await,
+        Handled::Refused(_)
+    ));
+    at(&ingress, &state, NEXT);
+    let reopen = lifecycle(&state, "reopened");
+    let restarted = start(&bus, &state);
+    let fresh = fresh_head(&restarted, &state, 85);
+    assert_eq!(apply(&restarted, &fresh).await, Handled::Done);
+    delivery(&restarted, reopen).await.unwrap();
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2].body["kind"], "pull-request-opened");
+    assert_eq!(events[2].body["whole"], true);
+    assert_eq!(saved_progress(&restarted).await["through"], 85);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_comparison_keeps_the_reopen_snapshot_and_exact_tip() {
+    const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let (bus, state, ingress) = bound_after_empty_opening(8).await;
+    delivery(&ingress, lifecycle(&state, "closed"))
+        .await
+        .unwrap();
+    let reopen = lifecycle(&state, "reopened");
+    let d = at(&ingress, &state, RETURN);
+    {
+        let mut f = state.lock().unwrap();
+        f.unavailable = true;
+        f.pulls[1]["head"]["sha"] = json!(E);
+    }
+    assert!(matches!(apply(&ingress, &d).await, Handled::Stuck(_)));
+    {
+        let mut f = state.lock().unwrap();
+        f.unavailable = false;
+        f.ref_updates.push(RETURN);
+        f.timeline.as_array_mut().unwrap().push(push(85, RETURN));
+    }
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, RETURN);
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    assert_eq!(snapshots(&bus).len(), 2);
+    delivery(&restarted, reopen).await.unwrap();
+    assert_eq!(saved_progress(&restarted).await["through"], 82);
+}
+
+#[tokio::test(start_paused = true)]
+async fn opener_sync_across_restart_preserves_the_closure_in_either_order() {
+    for close_first in [false, true] {
+        let (bus, state, ingress) = bound_after_empty_opening(7).await;
+        let pull = state.lock().unwrap().pulls[1].clone();
+        let sync = || {
+            signed(
+                "pull_request",
+                json!({
+                    "repository":{"full_name":REPO}, "action":"synchronized",
+                    "sender":{"id":7}, "pull_request":pull
+                }),
+            )
+        };
+        delivery(&ingress, sync()).await.unwrap();
+        let close = lifecycle(&state, "closed");
+        let restarted = start(&bus, &state);
+        let pair = if close_first {
+            [close, sync()]
+        } else {
+            [sync(), close]
+        };
+        for hook in pair {
+            delivery(&restarted, hook).await.unwrap();
+            let events = snapshots(&bus);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].body["kind"], "pull-request-closed");
+        }
+        let recovered = start(&bus, &state);
+        delivery(&recovered, sync()).await.unwrap();
+        assert_eq!(snapshots(&bus).len(), 2);
+        delivery(&recovered, lifecycle(&state, "reopened"))
+            .await
+            .unwrap();
+        let fresh = fresh_head(&recovered, &state, 85);
+        assert_eq!(apply(&recovered, &fresh).await, Handled::Done);
+        assert_eq!(snapshots(&bus).last().unwrap().body["push"], 85);
+    }
 }

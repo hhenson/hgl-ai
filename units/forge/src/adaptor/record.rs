@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod order;
-pub(super) use order::{Observation, begin_claim, observe_cursor};
+pub(super) use order::{Observation, begin_claim, observe_cursor, saved_opening};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -620,7 +620,7 @@ impl Record {
             if self.is_push() || self.body["kind"] == "pull-request-opened" {
                 let previous = last.as_ref().map(|d| &d.value).unwrap_or(&Value::Null);
                 self.advance_progress(previous, &mut value)?;
-            } else if self.body["kind"] == "pull-request-closed"
+            } else if value.get("closed_head").is_some()
                 && let Some(progress) = last.as_ref().and_then(|doc| doc.value.get("progress"))
             {
                 // Closing changes the lifecycle, not the PR's opening

@@ -60,6 +60,28 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
+// A signed push may arrive on either side of the closure publication.
+// Read its opening without treating the closed branch as a live move.
+pub(in crate::adaptor) async fn saved_opening(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+) -> Outcome<Option<String>> {
+    let about = About {
+        repo: Some(repo.repo.clone()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let Some(doc) = hub
+        .doc_get(&state_key(&about, "open"))
+        .await
+        .map_err(lookup_error)?
+    else {
+        return Ok(None);
+    };
+    Ok(progress(&doc.value)?.empty_opening)
+}
+
 // A verified create can precede the first opening. Track exact tips
 // here until publication, without manufacturing an event or a receipt.
 // All callers hold the PR lock and have drained the pending batch.
@@ -130,7 +152,7 @@ pub(in crate::adaptor) async fn begin_claim(
 }
 
 pub(in crate::adaptor) enum Observation<'a> {
-    Branch(&'a str),
+    Branch { head: &'a str, verified_open: bool },
     Index(&'a Value),
     Claim { head: &'a str, index: usize },
     Snapshot { pull: &'a Value, assigned: bool },
@@ -148,7 +170,7 @@ pub(in crate::adaptor) async fn observe_cursor(
     observation: Observation<'_>,
 ) -> Outcome<(bool, sync::Progress)> {
     let (head, pull, assigned) = match observation {
-        Observation::Branch(head) | Observation::Claim { head, .. } => (head, None, true),
+        Observation::Branch { head, .. } | Observation::Claim { head, .. } => (head, None, true),
         Observation::Index(pull) => (
             crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
             Some(pull),
@@ -174,10 +196,30 @@ pub(in crate::adaptor) async fn observe_cursor(
         return Ok((false, sync::Progress::default()));
     };
     let mut cursor = doc.value;
-    if cursor.get("closed_head").is_some() {
-        return Ok((false, progress(&cursor)?));
-    }
     let mut seen = progress(&cursor)?;
+    let closed = cursor.get("closed_head").is_some();
+    // A Ready preflight can read the branch before it checks the PR.
+    // A branch alone can move while closed. Once open, retain exact
+    // observations even if no webhook has published the reopen yet.
+    let reopened = if closed
+        && matches!(
+            observation,
+            Observation::Branch {
+                verified_open: false,
+                ..
+            }
+        ) {
+        let item = repo
+            .pr_value(&repo.repo, pr, crate::MAX_JSON)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        if item["number"] != pr || item["state"] != "open" {
+            return Ok((false, seen));
+        }
+        (item["head"]["sha"] != head).then_some(item)
+    } else {
+        None
+    };
     // Commit each imported tip and its position in the same cursor
     // write. Replay after a failed write or a scan cannot invent moves.
     if let Observation::Claim { index, .. } = observation {
@@ -194,14 +236,14 @@ pub(in crate::adaptor) async fn observe_cursor(
         return Ok((false, seen));
     }
     let unpublished = cursor["unpublished"] == true;
-    let legacy = !unpublished && cursor.get("open_head").is_none();
+    let legacy = !closed && !unpublished && cursor.get("open_head").is_none();
     let mut recovered = None;
     if legacy {
         recovered = legacy_head(hub, &cursor, &about, pull).await?;
         // After a failed comparison this snapshot may never be seen
         // again. Only the stored digest can anchor an expired event.
         if recovered.is_none()
-            && matches!(observation, Observation::Branch(_))
+            && matches!(observation, Observation::Branch { .. })
             && let Ok(snapshot) = repo.pr_value(&repo.repo, pr, crate::MAX_JSON).await
             && snapshot["number"] == pr
             && snapshot["state"] == "open"
@@ -230,37 +272,46 @@ pub(in crate::adaptor) async fn observe_cursor(
     // unused push. Never install the new observation as the old head.
     let previous = crate::sha_at(
         &cursor,
-        if unpublished {
+        if closed {
+            "/closed_head"
+        } else if unpublished {
             "/create_head"
         } else {
             "/open_head"
         },
     );
-    let moved = !unpublished && previous != Some(head);
+    // Publication must still reopen the PR, even at a different tip.
+    let moved = !closed && !unpublished && previous != Some(head);
     let first = cursor
         .get("observed_head")
         .map(|_| crate::sha_at(&cursor, "/observed_head").ok_or(BAD))
         .transpose()?;
     let last = seen.moves.last().map(String::as_str).or(first).or(previous);
-    if let Observation::Index(item) = observation {
+    let mut retain_index = |item: &Value| -> Outcome<bool> {
+        let head = crate::sha_at(item, "/head/sha").ok_or(BAD)?;
         // An older indexed revision can repeat a known head. A newer
         // one may witness a return between two identical exact reads.
         let known = previous == Some(head)
             || first == Some(head)
             || seen.gap_start.as_deref() == Some(head)
             || seen.moves.iter().any(|h| h == head);
-        let published = sync::date(&cursor["open_revision"]);
+        let published = sync::date(if closed {
+            &cursor["closed_at"]
+        } else {
+            &cursor["open_revision"]
+        });
         let indexed = sync::date(&item["updated_at"]);
         let newer = match (published, indexed) {
             (Some(published), Some(indexed)) => indexed > published,
             _ => {
-                !unpublished
+                !closed
+                    && !unpublished
                     && previous == Some(head)
                     && cursor["value"] != open_value(&about, item)
             }
         };
         if known && !newer {
-            return Ok((moved, seen));
+            return Ok(false);
         }
         let added = seen.indexed.insert(head.to_owned());
         if previous == Some(head)
@@ -271,22 +322,35 @@ pub(in crate::adaptor) async fn observe_cursor(
             // Keep the latest disagreement. A revision alone cannot
             // distinguish a return from an edit at the previous head.
             seen.revisions.insert(head.to_owned(), at);
-        } else if !added {
+            return Ok(true);
+        }
+        Ok(added)
+    };
+    if let Observation::Index(item) = observation {
+        if !retain_index(item)? {
             return Ok((moved, seen));
         }
-    } else if last == Some(head) {
-        if tracked && !legacy && !matches!(observation, Observation::Claim { .. }) {
-            return Ok((moved, seen));
-        }
-    } else if seen.moves.is_empty() && first.is_none() {
-        cursor["observed_head"] = json!(head);
     } else {
-        if let Some(first) = first {
-            seen.gap_start = previous.map(str::to_owned);
-            seen.moves.push(first.to_owned());
-            cursor.as_object_mut().ok_or(BAD)?.remove("observed_head");
+        // A failed comparison can make this the only read of a
+        // disagreeing reopen snapshot. Save it with the exact tip.
+        let indexed = match &reopened {
+            Some(item) => retain_index(item)?,
+            None => false,
+        };
+        if last == Some(head) {
+            if !indexed && tracked && !legacy && !matches!(observation, Observation::Claim { .. }) {
+                return Ok((moved, seen));
+            }
+        } else if seen.moves.is_empty() && first.is_none() {
+            cursor["observed_head"] = json!(head);
+        } else {
+            if let Some(first) = first {
+                seen.gap_start = previous.map(str::to_owned);
+                seen.moves.push(first.to_owned());
+                cursor.as_object_mut().ok_or(BAD)?.remove("observed_head");
+            }
+            seen.moves.push(head.to_owned());
         }
-        seen.moves.push(head.to_owned());
     }
     // An opening from a scan or hook can precede the first binding.
     // Subsequent scans and hooks must retain its observations too.
@@ -383,7 +447,9 @@ impl Record {
         // Even if neither feed has caught up, every observed change of
         // head requires at least one more update. Never lose an earlier
         // lower bound when a later read returns a shorter history.
-        if let Some(old) = crate::sha_at(previous, "/open_head")
+        let published = crate::sha_at(previous, "/open_head")
+            .or_else(|| crate::sha_at(previous, "/closed_head"));
+        if let Some(old) = published
             && self.about.head.as_deref() != Some(old)
         {
             if !self.is_push() && self.about.issue.is_none() {
@@ -420,8 +486,7 @@ impl Record {
         } else if let Some(head) = self.about.head.as_ref()
             // A scan may first publish the very tip recovered from
             // the claim. Keep that move pending until it is proved.
-            && let Some(old) = crate::sha_at(previous, "/open_head")
-                .or_else(|| crate::sha_at(previous, "/create_head"))
+            && let Some(old) = published.or_else(|| crate::sha_at(previous, "/create_head"))
             && old != head
         {
             if seen.moves.is_empty() {

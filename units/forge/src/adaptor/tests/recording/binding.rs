@@ -41,6 +41,7 @@ struct Forge {
     timeline: Value,
     opening: &'static str,
     ref_updates: Vec<&'static str>,
+    activity_actor: u64,
     activity_unavailable: bool,
     pull_unavailable: bool,
     posts: usize,
@@ -72,6 +73,7 @@ impl Default for Forge {
             timeline: json!([push(81, HEAD)]),
             opening: HEAD,
             ref_updates: vec![],
+            activity_actor: 8,
             activity_unavailable: false,
             pull_unavailable: false,
             posts: 0,
@@ -109,9 +111,9 @@ impl Forge {
     }
 }
 
-fn activities(opening: &str, updates: &[&str]) -> Vec<Value> {
+fn activities(opening: &str, updates: &[&str], actor: u64) -> Vec<Value> {
     let action = |id: usize, before: &str, after: &str| {
-        json!({"id":id, "op_type":"commit_repo","ref_name":format!("refs/heads/{BRANCH}"),
+        json!({"id":id, "op_type":"commit_repo","act_user_id":actor,"ref_name":format!("refs/heads/{BRANCH}"),
             "content":json!({"CompareURL":format!("{REPO}/compare/{before}...{after}"),
                 "HeadCommit":{"Sha1":after}}).to_string()})
     };
@@ -184,7 +186,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 if f.activity_unavailable {
                     return Ok(Reply::new(503, ""));
                 }
-                let feed = activities(f.opening, &f.ref_updates);
+                let feed = activities(f.opening, &f.ref_updates, f.activity_actor);
                 let (newer, older) = feed.split_at(feed.len() - 1);
                 let page = if path.contains("page=1") {
                     newer

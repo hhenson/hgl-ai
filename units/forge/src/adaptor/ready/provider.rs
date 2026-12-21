@@ -1,5 +1,7 @@
 //! Forgejo checks and the single create operation for a task branch.
-use super::{Assignment, ForgejoForge, Hub, Intent, Ready, Result, record, refuse, retry};
+use super::{
+    Assignment, ForgejoForge, Hub, Intent, Ready, Result, Tracking, record, refuse, retry,
+};
 use crate::{
     MAX_JSON,
     http::{Method, Request},
@@ -75,7 +77,7 @@ impl Ready<'_> {
 
     // For an existing PR the caller holds its lock. A stale Ready can
     // be the only reader of a branch tip ahead of the PR and both feeds.
-    pub(super) async fn live(&self, tracking: Option<(&dyn Hub, u64)>) -> Result<String> {
+    pub(super) async fn live(&self, tracking: Option<Tracking<'_>>) -> Result<String> {
         let row = self.assignment;
         let path = format!("{}/issues/{}", self.api()?, row.issue);
         let issue = self
@@ -94,8 +96,12 @@ impl Ready<'_> {
         }
         let base = tip(self.repo, self.base).await?;
         let tip = row.branch_tip(self.repo).await?;
-        if let Some((hub, pr)) = tracking {
-            record::observe_cursor(hub, self.repo, pr, record::Observation::Branch(&tip))
+        if let Some(tracking) = tracking {
+            let branch = record::Observation::Branch {
+                head: &tip,
+                verified_open: tracking.verified_open,
+            };
+            record::observe_cursor(tracking.hub, self.repo, tracking.pr, branch)
                 .await
                 .map_err(|_| retry())?;
         }

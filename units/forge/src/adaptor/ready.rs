@@ -177,6 +177,12 @@ struct Ready<'a> {
     base: &'a str,
 }
 
+struct Tracking<'a> {
+    hub: &'a dyn Hub,
+    pr: u64,
+    verified_open: bool,
+}
+
 // Refused inputs are permanent. Transport, publication and ambiguous
 // mutation outcomes are retried from a durable queue for this task.
 type Result<T> = std::result::Result<T, Handled>;
@@ -463,7 +469,8 @@ async fn apply(
             return Ok(());
         }
         record::resume(hub, &pending).await.map_err(|_| retry())?;
-        if intent.pr.is_none() {
+        let verifying_claim = intent.pr.is_none();
+        if verifying_claim {
             let pull = ready.current(&intent, pr).await?;
             intent
                 .replay_tips(hub, repo, pr, &pull)
@@ -476,7 +483,12 @@ async fn apply(
                     .map_err(|_| retry())?;
             }
         }
-        ready.live(Some((hub, pr))).await?
+        let tracking = Tracking {
+            hub,
+            pr,
+            verified_open: verifying_claim,
+        };
+        ready.live(Some(tracking)).await?
     } else {
         ready.live(None).await?
     };
@@ -577,10 +589,12 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    if ready.live(Some((hub, number))).await? != base
-        || pull["base"]["sha"] != base
-        || indexed != head
-    {
+    let tracking = Tracking {
+        hub,
+        pr: number,
+        verified_open: true,
+    };
+    if ready.live(Some(tracking)).await? != base || pull["base"]["sha"] != base || indexed != head {
         return Err(retry());
     }
     let observation = record::Observation::Snapshot {

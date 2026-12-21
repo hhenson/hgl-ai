@@ -341,8 +341,11 @@ impl Ingress {
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 if head != tip {
-                    record::observe_cursor(hub, repo, number, record::Observation::Branch(&tip))
-                        .await?;
+                    let branch = record::Observation::Branch {
+                        head: &tip,
+                        verified_open: true,
+                    };
+                    record::observe_cursor(hub, repo, number, branch).await?;
                     record::observe_cursor(hub, repo, number, record::Observation::Index(&item))
                         .await?;
                     return Err(StatusCode::BAD_GATEWAY);
@@ -422,6 +425,11 @@ impl Delivery {
                     .is_some_and(|s| s.eq_ignore_ascii_case(&full))
             };
             if local(&payload[key]) && local(&item) {
+                let empty_opening = if item["state"] == "closed" {
+                    record::saved_opening(ingress.hub.as_ref(), repo, number).await?
+                } else {
+                    empty_opening
+                };
                 // Bound the timeline proof by the signed revision even if
                 // the current read has already advanced or closed.
                 pushes = self
