@@ -506,6 +506,63 @@ async fn only_fresh_main_and_a_matching_ticket_install() {
     running.stop().await.unwrap();
 }
 
+// Snapshot after the first tick of 472e8cc7's rehearsal retry fixture,
+// omitting only the service heartbeat. No result events follow the restore.
+async fn restore_pre_upgrade(f: &Fleet, pending_retry: bool) {
+    f.seed().await;
+    let mut old: Value = serde_json::from_str(include_str!("fixtures/pre-upgrade.json")).unwrap();
+    old["seq"] = json!(f.tick().await.seq);
+    if pending_retry {
+        let run = old["rehearsal"]["run"].as_str().unwrap().to_owned();
+        old["retries"][run] = json!("tester");
+    }
+    f.check("doc.deploy.set.v1", &old);
+    let h = f.hub("deploy");
+    let rev = h.doc_get(SET).await.unwrap().unwrap().revision;
+    h.doc_update(SET, old, rev).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_upgrade_proofs_roll_without_replaying_result_events() {
+    let (f, running) = memory().await;
+    restore_pre_upgrade(&f, false).await;
+    let p = f.tick().await;
+    assert_eq!(p.blocked, None);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_upgrade_proofs_still_reject_changed_work() {
+    for (unit, kind, id) in [("builder", "build", BUILD), ("tester", "run", RUN)] {
+        let (f, running) = memory().await;
+        restore_pre_upgrade(&f, false).await;
+        let h = f.hub(unit);
+        let key = format!("doc.{unit}.{kind}.{id}");
+        let mut d = h.doc_get(&key).await.unwrap().unwrap();
+        d.value["recipe_rev"] = json!(99);
+        h.doc_update(&key, d.value, d.revision).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.blocked.unwrap().contains(id));
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_upgrade_rehearsal_retry_is_discarded_before_the_next_request() {
+    let (f, running) = memory().await;
+    restore_pre_upgrade(&f, true).await;
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = f.answer("tester", "req.tester.again", Value::Null) => panic!("retried rehearsal"),
+    };
+    assert!(p.retries.is_empty() && p.retried.is_empty());
+    assert_eq!(p.flight.unwrap().op().build, BUILD);
+    running.stop().await.unwrap();
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test]
 async fn deploy_program_on_jetstream() {
@@ -1129,17 +1186,34 @@ async fn replay_cannot_promote_an_older_pass_over_a_failed_build() {
 async fn reused_release_tests_must_trace_to_the_same_build_work() {
     const GATE: &str = "20261218-160005-100005";
     const TEST: &str = "20261218-161005-100005";
-    for shared in [false, true] {
+    for (shared, mismatch) in [
+        (false, None),
+        (true, None),
+        (true, Some("head")),
+        (true, Some("base_sha")),
+        (true, Some("builder")),
+    ] {
         let (f, running) = memory().await;
         f.seed().await;
         let mut gate = f.work("builder", "build", BUILD).await;
         gate["id"] = json!(GATE);
         gate["purpose"] = json!("gate");
+        gate["head"] = json!(OLD);
+        gate["base_sha"] = json!("3333333333333333333333333333333333333333");
         gate.as_object_mut().unwrap().remove("version");
-        f.result(gate).await;
         let mut source = f.work("tester", "run", RUN).await;
         let mut run = source.clone();
         source["id"] = json!(TEST);
+        source["head"] = gate["head"].clone();
+        source["base_sha"] = gate["base_sha"].clone();
+        f.result(gate).await;
+        if let Some(field) = mismatch {
+            source[field] = if field == "builder" {
+                json!("another")
+            } else {
+                json!(MAIN)
+            };
+        }
         for (key, value) in [("build", GATE), ("purpose", "gate")] {
             source[key] = json!(value);
             source["asked"]["event"][key] = json!(value);
@@ -1158,9 +1232,16 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         run["reused"] = json!({"from":TEST,"how":"pass","host":"test-a"});
         f.result(run).await;
         let p = f.tick().await;
-        assert_eq!(p.flight.is_some(), shared, "{:?}", p.blocked);
+        assert_eq!(
+            p.flight.is_some(),
+            shared && mismatch.is_none(),
+            "{mismatch:?} {:?}",
+            p.blocked
+        );
         if !shared {
             assert!(p.blocked.unwrap().contains("different artifact"));
+        } else if mismatch.is_some() {
+            assert!(p.blocked.unwrap().contains(TEST));
         }
         running.stop().await.unwrap();
     }
@@ -1661,10 +1742,20 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
     f.seed().await;
     let hub = f.hub("deploy");
     let mut other = f.report().await;
+    other["platform"] = json!("macos-arm64");
+    other["units"].as_object_mut().unwrap().remove("deploy");
     other["units"]["builder"]["installed"] = json!("3333333333333333333333333333333333333333");
     hub.doc_create("doc.deploy.host.another", other)
         .await
         .unwrap();
+    let automatic = f.tick().await;
+    assert!(automatic.flight.is_none());
+    assert!(
+        automatic
+            .blocked
+            .unwrap()
+            .contains("missing platform build")
+    );
     let mut latest = f
         .hub("builder")
         .doc_get(&format!("doc.builder.build.{BUILD}"))

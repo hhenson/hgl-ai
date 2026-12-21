@@ -292,8 +292,11 @@ impl Deploy {
                 }
             }
             let candidate = p.candidate(signed_target)?;
-            for host in hosts.values() {
+            for (name, host) in &hosts {
                 for unit in host.units.keys() {
+                    if signed_target.is_some_and(|op| op.host != *name || op.unit != *unit) {
+                        continue;
+                    }
                     let entry = candidate
                         .units
                         .get(unit)

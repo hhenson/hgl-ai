@@ -92,7 +92,18 @@ pub fn platform(b: &Value) -> String {
 impl Plan {
     pub async fn load(h: &dyn Hub) -> Result<(Self, Revision)> {
         match h.doc_get(SET).await? {
-            Some(d) => Ok((serde_json::from_value(d.value)?, d.revision)),
+            Some(d) => {
+                // The old writer queued a not-run rehearsal alongside real
+                // release retries. Identify it before discarding its set field.
+                let rehearsal = d.value["rehearsal"]["run"].as_str().map(str::to_owned);
+                let mut plan: Self = serde_json::from_value(d.value)?;
+                if let Some(run) = rehearsal
+                    && plan.retries.get(&run).is_some_and(|kind| kind == "tester")
+                {
+                    plan.retries.remove(&run);
+                }
+                Ok((plan, d.revision))
+            }
             None => Ok((Self::default(), Revision(0))),
         }
     }
@@ -274,7 +285,7 @@ pub struct Proof<'a> {
 pub(crate) struct Work {
     pub record: Value,
     maker: String,
-    tested: Set<String>,
+    reused_runs: Vec<Value>,
 }
 
 impl Proof<'_> {
@@ -289,7 +300,7 @@ impl Proof<'_> {
         let mut current = id.to_owned();
         let mut first: Option<Value> = None;
         let mut seen = Set::new();
-        let mut tested = Set::new();
+        let mut reused_runs = Vec::new();
         loop {
             ensure!(seen.insert(current.clone()), "cyclic reuse at {current}");
             let d = self
@@ -328,8 +339,8 @@ impl Proof<'_> {
                             .all(|k| ask[*k] == d[*k]),
                     "wrong release tests {current}"
                 );
-                tested.insert(string(&d["build"]).into());
             }
+            let from = d["reused"]["from"].as_str().map(str::to_owned);
             if let Some(initial) = &first {
                 ensure!(
                     [
@@ -346,11 +357,14 @@ impl Proof<'_> {
                         && platform(&d) == platform(initial),
                     "different work at {current}"
                 );
+                if kind == "tester" {
+                    reused_runs.push(d);
+                }
             } else {
-                first = Some(d.clone());
+                first = Some(d);
             }
-            if let Some(from) = d["reused"]["from"].as_str() {
-                current = from.into();
+            if let Some(from) = from {
+                current = from;
             } else {
                 break;
             }
@@ -358,7 +372,7 @@ impl Proof<'_> {
         Ok(Work {
             record: first.unwrap(),
             maker: current,
-            tested,
+            reused_runs,
         })
     }
 
@@ -486,31 +500,18 @@ impl Proof<'_> {
                 ensure!(
                     p.builds
                         .get(id)
-                        .is_some_and(|a| a.evidence == build_key(build)),
+                        .is_some_and(|a| a.evidence == build_key(build)
+                            || a.evidence == legacy_build_key(build)),
                     "changed build {id}"
                 );
                 let run = entry.runs.get(key).context("missing release tests")?;
-                let d = self.verdict(p, run, &work).await?;
-                ensure!(
-                    d["build"] == *id
-                        && d["kind"] == "release"
-                        && d["purpose"] == "artifact"
-                        && d["unit"] == *name
-                        && d["head"] == build["head"]
-                        && d["base_sha"] == build["base_sha"]
-                        && (d["builder"].is_null() || d["builder"] == build["host"])
-                        && (d["tree"].is_null()
-                            || build["tree"].is_null()
-                            || d["tree"] == build["tree"])
-                        && platform(&d) == *key,
-                    "wrong release tests {run}"
-                );
+                self.verdict(p, run, &work).await?;
             }
         }
         Ok(())
     }
 
-    async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<Value> {
+    async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<()> {
         let v = p
             .verdicts
             .get(id)
@@ -518,21 +519,46 @@ impl Proof<'_> {
         let run = self.work("tester", id).await?;
         let d = run.record;
         ensure!(
-            *v == verdict_key(&d, &d["status"]),
+            *v == verdict_key(&d, &d["status"])
+                || *v == verdict_key_with(&d, &d["status"], &d["set"]),
             "failed or mismatched verdict {id}"
         );
-        // A reused gate run may name a different build id. It must still
-        // trace to the very same artifact, through unreplaced work.
-        for tested in run.tested {
-            if tested != build.record["id"] && tested != build.maker {
+        check_tested_build(&d, &build.record)?;
+        // A gate and its artifact restatement can have different heads and
+        // bases. Bind every run to its own build before accepting shared work.
+        for source in run.reused_runs {
+            let tested = string(&source["build"]);
+            if tested == build.record["id"] {
+                check_tested_build(&source, &build.record)?;
+            } else {
+                let original = self.work("builder", tested).await?;
+                check_tested_build(&source, &original.record)?;
                 ensure!(
-                    self.work("builder", &tested).await?.maker == build.maker,
+                    original.maker == build.maker,
                     "different artifact tested by {id}"
                 );
             }
         }
-        Ok(d)
+        Ok(())
     }
+}
+
+fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
+    ensure!(
+        run["kind"] == "release"
+            && run["build"] == build["id"]
+            && run["head"].is_string()
+            && (run["purpose"] == "ready" || run["base_sha"].is_string())
+            && ["purpose", "unit", "head", "base_sha"]
+                .iter()
+                .all(|k| run[*k] == build[*k])
+            && (run["builder"].is_null() || run["builder"] == build["host"])
+            && (run["tree"].is_null() || build["tree"].is_null() || run["tree"] == build["tree"])
+            && platform(run) == platform(build),
+        "wrong release tests {}",
+        string(&run["id"])
+    );
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -544,11 +570,17 @@ pub struct Replaced {
 }
 
 fn verdict_key(d: &Value, word: &Value) -> String {
+    verdict_key_with(d, word, (&d["tree"], &d["builder"], &d["steps"]))
+}
+
+// The v1 event cursor may already be past results hashed by the old
+// writer. It used the set in this slot and fewer fields for the build.
+fn verdict_key_with(d: &Value, word: &Value, details: impl Serialize) -> String {
     digest((
         word,
         &d["status"],
         &d["kind"],
-        (&d["tree"], &d["builder"], &d["steps"]),
+        details,
         &d["build"],
         &d["recipe_rev"],
         &d["purpose"],
@@ -558,6 +590,16 @@ fn verdict_key(d: &Value, word: &Value) -> String {
         &d["reused"],
         &d["full"],
         platform(d),
+    ))
+}
+
+fn legacy_build_key(b: &Value) -> String {
+    digest((
+        &b["recipe_rev"],
+        &b["reused"],
+        &b["steps"],
+        &b["without"],
+        &b["packed"],
     ))
 }
 
