@@ -39,7 +39,7 @@ impl Gate {
             doc["tree"] = json!("a".repeat(40));
         }
         for doc in [&mut built.body, &mut maker] {
-            doc["steps"] = json!([{"name":"fmt","status":"pass"},{"name":"compile","status":"pass"},{"name":"pack","status":"skipped"}]);
+            doc["steps"] = json!([{"name":"fmt","status":"pass"},{"name":"compile","status":"pass"},{"name":"pack","status":"skipped","trigger_skip":"main-only"}]);
         }
         built.body["reused"] = json!({"from":maker["id"],"host":maker["host"],"how":"pass"});
         run["reused"] = json!({"from":tested["id"],"host":tested["host"],"how":"pass"});
@@ -295,4 +295,151 @@ async fn packed_artifacts_allow_explicit_false_or_omitted_full() {
             .await;
         assert_eq!(result.is_ok(), flag != Some(true), "{flag:?} {result:?}");
     }
+}
+
+#[tokio::test]
+async fn result_correlation_is_optional_but_must_name_the_gate_request() {
+    for v in [1, 2] {
+        for (build, test) in [(true, false), (false, true), (true, true)] {
+            let mut g = Gate::new();
+            let id = string(&g.build["asked"]["request"]["env"]["id"]).to_owned();
+            g.built.env.v = v;
+            g.built.env.about.as_mut().unwrap().ask = build.then(|| id.clone());
+            g.verdict.env.about.as_mut().unwrap().ask = test.then_some(id);
+            g.pass().await.unwrap();
+            g.verdict.env.about.as_mut().unwrap().ask = Some("foreign".into());
+            assert!(g.pass().await.is_err());
+        }
+    }
+    let mut g = Gate::new();
+    g.run["asked"]["event"]["ask"] = g.build["asked"]["request"]["env"]["id"].clone();
+    assert!(g.pass().await.is_err());
+}
+
+impl Gate {
+    fn direct(&mut self) {
+        for d in [
+            &mut self.build,
+            &mut self.run,
+            &mut self.built.body,
+            &mut self.verdict.body,
+        ] {
+            d.as_object_mut().unwrap().remove("reused");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_full_steps_and_explained_omissions_prove_a_gate() {
+    for build in [true, false] {
+        for (valid, row) in [
+            (true, json!({"status":"pass","selection":"full"})),
+            (true, json!({"status":"skipped","trigger_skip":"main-only"})),
+            (
+                true,
+                json!({"status":"skipped","reason":"left out by the landed recipe"}),
+            ),
+            (false, json!({"status":"skipped","selection":"unrelated"})),
+            (
+                false,
+                json!({"status":"skipped","reason":"left out by the override (without)"}),
+            ),
+            (false, json!({"status":"skipped"})),
+            (false, json!({"status":"pass","selection":"matched"})),
+            (
+                false,
+                json!({"status":"pass","trigger_skip":"release-only"}),
+            ),
+            (
+                false,
+                json!({"status":"skipped","selection":"unrelated","trigger_skip":"main-only"}),
+            ),
+        ] {
+            let mut g = Gate::new();
+            g.direct();
+            let mut step = row;
+            step["name"] = json!("compile");
+            let pair = if build {
+                [&mut g.build, &mut g.built.body]
+            } else {
+                [&mut g.run, &mut g.verdict.body]
+            };
+            for d in pair {
+                d["steps"] = json!([{"name":"fmt","status":"pass"},step]);
+            }
+            assert_eq!(g.pass().await.is_ok(), valid, "build={build} {step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn reuse_cannot_rewrite_why_a_step_ran_or_was_skipped() {
+    for row in [
+        json!({"name":"pack","status":"skipped","selection":"unrelated"}),
+        json!({"name":"pack","status":"skipped","trigger_skip":"release-only"}),
+        json!({"name":"pack","status":"skipped","reason":"left out by the landed recipe"}),
+    ] {
+        let mut g = Gate::new();
+        g.maker["steps"][2] = row;
+        assert!(g.pass().await.is_err());
+    }
+    let mut g = Gate::new();
+    g.tested["steps"][0]["selection"] = json!("full");
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn default_iterate_can_supply_an_identical_complete_plan() {
+    let mut g = Gate::new();
+    g.direct();
+    for d in [&mut g.build, &mut g.built.body, &mut g.maker] {
+        d["steps"] = json!([{"name":"compile","status":"pass"}]);
+    }
+    for d in [&mut g.build, &mut g.built.body] {
+        d["reused"] = json!({"from":g.maker["id"],"host":g.maker["host"],"how":"pass"});
+    }
+    g.maker["purpose"] = json!("iterate");
+    g.maker.as_object_mut().unwrap().remove("test");
+    let job = &mut g.maker["asked"]["request"]["body"];
+    job["purpose"] = json!("iterate");
+    job.as_object_mut().unwrap().remove("test");
+    g.pass().await.unwrap();
+    g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn worker_role_and_binding_are_part_of_the_original_ask() {
+    for (worker, role) in [
+        ("impl", "implementor"),
+        ("test", "test-writer"),
+        ("debug", "debugger"),
+        ("review", "reviewer"),
+        ("review-final", "reviewer"),
+        ("pin", "pin-updater"),
+    ] {
+        let mut g = Gate::new();
+        g.maker["notify_parts"]["role"] = json!(worker);
+        g.tested["notify_parts"]["role"] = json!(worker);
+        g.tested["asked"]["event"]["notify_parts"]["role"] = json!(worker);
+        let env = &mut g.maker["asked"]["request"]["env"];
+        env["seat_parts"]["role"] = json!(worker);
+        env["role"] = json!(role);
+        if worker == "pin" {
+            env.as_object_mut().unwrap().remove("account");
+            env.as_object_mut().unwrap().remove("model");
+        }
+        g.pass().await.unwrap();
+        g.maker["asked"]["request"]["env"]["role"] = json!(if worker == "impl" {
+            "reviewer"
+        } else {
+            "implementor"
+        });
+        assert!(g.pass().await.is_err(), "{worker}");
+    }
+    let mut g = Gate::new();
+    let env = g.maker["asked"]["request"]["env"].as_object_mut().unwrap();
+    env.remove("account");
+    env.remove("model");
+    assert!(g.pass().await.is_err());
 }

@@ -10,6 +10,23 @@ pub(super) fn absent(d: &Value) -> bool {
         .all(|k| d.get(k).is_none())
 }
 
+fn valid_worker(stamp: &Envelope) -> bool {
+    let Some(hub::Seat::Worker { role, .. }) = stamp.from_seat() else {
+        return true;
+    };
+    let expected = match role.as_str() {
+        "impl" => "implementor",
+        "debug" => "debugger",
+        "test" => "test-writer",
+        "pin" => "pin-updater",
+        "review" => "reviewer",
+        stage if stage.starts_with("review-") => "reviewer",
+        _ => return false,
+    };
+    // Envelope::check enforces paired fields and their absence on pin.
+    stamp.role.as_deref() == Some(expected) && (role == "pin" || stamp.account.is_some())
+}
+
 pub(super) fn build(d: &Value, job: &Value) -> Result<()> {
     let env = &d["asked"]["request"]["env"];
     if !matches!(d["purpose"].as_str(), Some("ready" | "iterate")) {
@@ -27,6 +44,7 @@ pub(super) fn build(d: &Value, job: &Value) -> Result<()> {
     let about = &env["about"];
     ensure!(
         stamp.check().is_ok()
+            && valid_worker(&stamp)
             && stamp
                 .sender
                 .strip_prefix("bridge.")

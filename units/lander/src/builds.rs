@@ -69,6 +69,25 @@ fn valid_id(id: &str) -> bool {
         })
 }
 
+// A path filter is not a gate. The builder records an approved omission
+// separately from trigger exclusions and from operator overrides.
+fn full_step(r: &Value) -> bool {
+    if r.get("changed_paths").is_some() {
+        return false;
+    }
+    match string(&r["status"]) {
+        "pass" => r.get("trigger_skip").is_none() && r.get("selection").is_none_or(|v| v == "full"),
+        "skipped" => {
+            r.get("selection").is_none()
+                && match r.get("trigger_skip") {
+                    Some(_) => r.get("reason").is_none(),
+                    None => r["reason"] == "left out by the landed recipe",
+                }
+        }
+        _ => false,
+    }
+}
+
 fn complete(d: &Value) -> bool {
     d["v"] == 1
         && d["status"] == "pass"
@@ -88,21 +107,18 @@ fn complete(d: &Value) -> bool {
                 && d["total_steps"]
                     .as_u64()
                     .is_none_or(|n| n == rows.len() as u64)
-                && rows.iter().all(|r| {
-                    r["changed_paths"].is_null()
-                        && matches!(string(&r["status"]), "pass" | "skipped")
-                })
+                && rows.iter().all(full_step)
         })
 }
 
 // Reuse preserves the actual work, including skipped lines. Timing and
 // other measurements need not be copied into a restatement.
-fn steps(d: &Value) -> impl Iterator<Item = (&Value, &Value)> {
+fn steps(d: &Value) -> impl Iterator<Item = [&Value; 5]> {
     d["steps"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|r| (&r["name"], &r["status"]))
+        .map(|r| ["name", "status", "selection", "trigger_skip", "reason"].map(|k| &r[k]))
 }
 
 fn check_build_scope(d: &Value) -> Result<()> {
@@ -127,7 +143,7 @@ fn check_build_scope(d: &Value) -> Result<()> {
                 "gate" | "ready" => job.get("full").is_none_or(|v| v == true),
                 // An artifact uses Trigger::Full even with full=false.
                 "artifact" | "release" => job.get("full").is_none_or(|v| v == false),
-                "iterate" => job["worktree_trigger"] == "full",
+                "iterate" => job.get("worktree_trigger").is_none_or(|v| v == "full"),
                 _ => false,
             }
             && d.get("test").is_none_or(|test| test["release"] == true
@@ -295,8 +311,7 @@ impl Want<'_> {
             && m.env.from_seat().is_none()
             && targets::absent(b)
             && m.env.about.as_ref().is_some_and(|a| {
-                a.ask.is_none()
-                    && a.repo.as_deref() == Some(t.repo)
+                a.repo.as_deref() == Some(t.repo)
                     && a.pr == Some(t.pr)
                     && a.head.as_deref() == Some(t.head)
                     && a.issue.unwrap_or(t.pr) == t.issue
@@ -354,9 +369,16 @@ impl Want<'_> {
         };
         let build = pass.work(h, BUILD, string(&b["id"])).await?;
         let run = pass.work(h, RUN, string(&v["id"])).await?;
-        let about = &build.record["asked"]["request"]["env"]["about"];
+        let request = &build.record["asked"]["request"]["env"];
+        let about = &request["about"];
         ensure!(
-            about["pr"] == self.target.pr
+            [built, tested].iter().all(|m| m
+                .env
+                .about
+                .as_ref()
+                .and_then(|a| a.ask.as_deref())
+                .is_none_or(|id| request["id"] == id))
+                && about["pr"] == self.target.pr
                 && about
                     .get("issue")
                     .map_or(Some(self.target.pr), Value::as_u64)
