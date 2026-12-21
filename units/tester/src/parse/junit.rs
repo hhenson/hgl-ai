@@ -76,9 +76,6 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut suite_id = None;
     let mut parents = Vec::new();
     let mut case: Option<Case> = None;
-    // An open `<failure>`/`<error>`/`<skipped>`: outcome, message, type, and its text so
-    // far, apart from the case's message (a second failure must not touch the first's).
-    let mut in_result: Option<(Outcome, String, String, String)> = None;
     while let Some(tok) = r.next() {
         // An artifact must be a single document. Only the log can carry
         // unrelated text or multiple independent suite roots.
@@ -94,15 +91,33 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 }
             }
         }
-        // Consume the outermost diagnostic as one subtree, just as we do
-        // between reports. A broken child must not take over its boundary.
+        // Consume a result as one subtree. Its explicit close bounds even
+        // malformed diagnostics, and only their text contributes to the result.
+        if let Tok::Open {
+            name, attrs, empty, ..
+        } = &tok
+            && matches!(name.as_str(), "failure" | "error" | "skipped")
+            && let Some(c) = case.as_mut()
+        {
+            let mut text = String::new();
+            if !empty && !r.consume_element(name, &mut p.incomplete_xml, Some(&mut text)) {
+                break;
+            }
+            let outcome = if name == "skipped" {
+                Outcome::Skip
+            } else {
+                Outcome::Fail
+            };
+            let msg = attr(attrs, "message").unwrap_or_default();
+            let kind = attr(attrs, "type").unwrap_or_default();
+            apply(c, outcome, &msg, &kind, &text);
+            continue;
+        }
         let diagnostic = match &tok {
             Tok::BrokenOpen(_) => true,
-            Tok::Open { name, .. } if in_result.is_none() => match name.as_str() {
-                "testsuite" | "testsuites" | "testcase" => false,
-                "failure" | "error" | "skipped" => case.is_none(),
-                _ => true,
-            },
+            Tok::Open { name, .. } => {
+                !matches!(name.as_str(), "testsuite" | "testsuites" | "testcase")
+            }
             _ => false,
         };
         if diagnostic {
@@ -121,7 +136,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                     && elements.len() != parents.len()
                 {
                     p.incomplete_xml = true;
-                    if !empty && !r.skip_element(name.clone(), &mut p.incomplete_xml) {
+                    if !empty && !r.consume_element(name, &mut p.incomplete_xml, None) {
                         break;
                     }
                     continue;
@@ -197,35 +212,12 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                         case = Some(c);
                     }
                 }
-                "failure" | "error" | "skipped" if case.is_some() => {
-                    let outcome = if name == "skipped" {
-                        Outcome::Skip
-                    } else {
-                        Outcome::Fail
-                    };
-                    let msg = attr(&attrs, "message").unwrap_or_default();
-                    let kind = attr(&attrs, "type").unwrap_or_default();
-                    if empty {
-                        apply(case.as_mut(), outcome, &msg, &kind, "");
-                    } else {
-                        in_result = Some((outcome, msg, kind, String::new()));
-                    }
-                }
                 _ => {}
             },
-            Tok::Text(t) => {
-                if let Some((_, _, _, text)) = in_result.as_mut() {
-                    text.push_str(&t);
-                }
-            }
+            Tok::Text(_) => {}
             Tok::Close { name, end } => match name.as_str() {
                 "testsuite" | "testsuites" => {
                     suite_id = parents.pop().flatten();
-                }
-                "failure" | "error" | "skipped" => {
-                    if let Some((outcome, msg, kind, text)) = in_result.take() {
-                        apply(case.as_mut(), outcome, &msg, &kind, &text);
-                    }
                 }
                 "testcase" => {
                     if let Some(mut c) = case.take() {
@@ -244,8 +236,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
         }
     }
     // An unterminated token with no recovery boundary stops the reader.
-    p.incomplete_xml |=
-        r.pos != xml.len() || !elements.is_empty() || case.is_some() || in_result.is_some();
+    p.incomplete_xml |= r.pos != xml.len() || !elements.is_empty() || case.is_some();
     p.incomplete_xml |= !suite;
     if !suite && source.is_some() {
         let mut f = Found::new(Severity::Error, "the report is not JUnit XML", 0, 0);
@@ -286,8 +277,7 @@ impl Case {
 
 /// Record a `<failure>`/`<error>`/`<skipped>`: its message attribute, else the first
 /// lines of its text, and a Catch2 `at file:line` when the text has one.
-fn apply(c: Option<&mut Case>, outcome: Outcome, msg: &str, kind: &str, text: &str) {
-    let Some(c) = c else { return };
+fn apply(c: &mut Case, outcome: Outcome, msg: &str, kind: &str, text: &str) {
     if c.outcome == Outcome::Fail {
         return; // the first failure is the one to show
     }
@@ -462,14 +452,19 @@ impl<'a> Reader<'a> {
                 return true;
             }
         };
-        let closed = !root.is_empty() && self.skip_element(root, incomplete);
+        let closed = !root.is_empty() && self.consume_element(&root, incomplete, None);
         *incomplete |= !closed;
         closed
     }
 
-    /// Consume a foreign subtree with the same tokenizer used for reports.
+    /// Consume a result or diagnostic subtree, optionally collecting its text.
     /// A nested suite makes the evidence ambiguous, even if its cases pass.
-    fn skip_element(&mut self, root: String, incomplete: &mut bool) -> bool {
+    fn consume_element(
+        &mut self,
+        root: &str,
+        incomplete: &mut bool,
+        mut text: Option<&mut String>,
+    ) -> bool {
         // A mismatched child close must neither release the wrapper early
         // nor prevent recovery at its own explicit close. Track nested
         // elements of the same name independently of child validation.
@@ -503,7 +498,11 @@ impl<'a> Reader<'a> {
                     }
                 }
                 Tok::Malformed => *incomplete = true,
-                Tok::Text(_) => {}
+                Tok::Text(t) => {
+                    if let Some(out) = text.as_deref_mut() {
+                        out.push_str(&t);
+                    }
+                }
             }
         }
         false
@@ -669,11 +668,17 @@ impl<'a> Reader<'a> {
         while let Some(&c) = self.b.get(self.pos) {
             if c == b'<' {
                 if let Some((q, at)) = quote {
-                    self.pos = at;
-                    // Keep a quoted example opaque. A same-line closing
-                    // quote lets us distinguish a malformed '/>' from a
-                    // wrapper whose contents still need to be skipped.
-                    if self.skip_log_quote(q) {
+                    // A raw '<' invalidates the attribute. Recover its
+                    // same-line delimiter using XML rules: backslashes
+                    // are literal, even immediately before the quote.
+                    self.pos = at + 1;
+                    let rest = &self.b[self.pos..];
+                    self.pos += rest
+                        .iter()
+                        .position(|&b| b == q || matches!(b, b'\r' | b'\n'))
+                        .unwrap_or(rest.len());
+                    if self.b.get(self.pos) == Some(&q) {
+                        self.pos += 1;
                         quote = None;
                         continue;
                     }

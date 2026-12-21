@@ -822,6 +822,8 @@ fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
     let real = "<testcase name='real'><failure/></testcase>";
     for kind in [ParserKind::Junit, ParserKind::Catch2] {
         for diagnostic in [
+            r#"<detail example="<sample>\"/>"#.to_string(),
+            r#"<detail example='<sample>\'/>"#.to_string(),
             "<system-out><detail </system-out>".to_string(),
             format!("<system-out><detail {example}</system-out>"),
             format!("<system-err><a><b {example}</system-err>"),
@@ -862,6 +864,48 @@ fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
 }
 
 #[test]
+fn result_bodies_keep_nested_text_and_recover_at_their_own_close() {
+    let real = "<testcase name='real'><failure/></testcase>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for (body, incomplete, message) in [
+            ("<detail><part </detail>", true, ""),
+            ("<part ", true, ""),
+            ("<detail><part>value</detail>", true, "value"),
+            (
+                "before<detail>nested<![CDATA[ & text]]></detail>after",
+                false,
+                "beforenested & textafter",
+            ),
+        ] {
+            for result in ["failure", "error"] {
+                let first =
+                    format!("<testcase name='first'><{result}>{body}</{result}></testcase>");
+                let report = format!("<testsuite>\n  {first}\n  {real}\n</testsuite>");
+                let saved = Reports {
+                    files: vec![("saved.xml".into(), report.as_bytes())],
+                };
+                for (p, source) in [
+                    (
+                        parse(kind, report.as_bytes(), None, &Reports { files: vec![] }),
+                        None,
+                    ),
+                    (parse(kind, b"", None, &saved), Some("saved.xml")),
+                ] {
+                    assert_eq!(p.incomplete_xml, incomplete, "{report}");
+                    assert_eq!(p.tests.len(), 2, "{report}");
+                    assert_eq!(p.tests[0].message, message, "{report}");
+                    for (test, original) in p.tests.iter().zip([first.as_str(), real]) {
+                        assert_eq!(test.outcome, Outcome::Fail);
+                        assert_eq!(test.source.as_deref(), source);
+                        assert_eq!(at(report.as_bytes(), test.start, test.end), original);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn broken_outer_diagnostics_do_not_expose_example_suites() {
     let example = "<testsuite><testcase name='example'><failure/></testcase></testsuite>";
     let first = "<testsuite><testcase name='first'/></testsuite>";
@@ -894,6 +938,12 @@ fn broken_outer_diagnostics_do_not_expose_example_suites() {
 #[test]
 fn malformed_quoted_attributes_do_not_promote_examples() {
     let fake = "<testsuite><testcase name='fake'><failure/></testcase></testsuite>";
+    for tag in [
+        r#"<detail example="<sample>\"/>"#,
+        r#"<detail example='<sample>\'/>"#,
+    ] {
+        check_recovered_suite(&format!("{tag}\n"));
+    }
     check_recovered_suite(&format!("diagnostic: <detail example=\"{fake}\"/> "));
     check_recovered_suite(&format!("<detail example=\"{fake}\" kind='test'/> "));
     check_recovered_suite(&format!("<detail example=\"{fake}\">{fake}</detail>"));
