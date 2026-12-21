@@ -782,7 +782,33 @@ pub(super) fn verify(
 pub(crate) mod fixtures {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
+
+    /// Runs a fixture program to its exit status. A program exec'd while any process
+    /// holds it open for writing fails with ETXTBSY before it runs: a sibling test's
+    /// fork can inherit the descriptor these fixtures or `Bundle::install` used to
+    /// write it, until that child execs (hgl-ai#1083, #1961). Nothing ran, so a retry
+    /// is side-effect-free; the failed exec and a yield are the pacing, not a clock.
+    trait Run {
+        fn run(&mut self) -> std::io::Result<ExitStatus>;
+    }
+
+    impl Run for Command {
+        fn run(&mut self) -> std::io::Result<ExitStatus> {
+            let mut busy = None;
+            for _ in 0..200 {
+                match self.status() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        busy = Some(e);
+                        std::thread::yield_now();
+                    }
+                    other => return other,
+                }
+            }
+            Err(busy.unwrap_or_else(|| std::io::Error::other("busy")))
+        }
+    }
+
     fn shared_host(dir: &OwnedDir) -> Result<Host> {
         let home = dir.path().canonicalize()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
@@ -839,7 +865,7 @@ pub(crate) mod fixtures {
         assert!(
             Command::new(host.base.join("bin/roles"))
                 .arg(&checkout)
-                .status()?
+                .run()?
                 .success()
         );
         let further = OwnedDir::new("further")?;
@@ -862,20 +888,20 @@ pub(crate) mod fixtures {
             crate::further::target(&peer, "claude", true)?
                 .arg("run")
                 .arg(&checkout)
-                .status()?
+                .run()?
                 .success()
         );
         assert!(
             crate::further::target(&peer, "claude", false)?
                 .arg("usage")
-                .status()?
+                .run()?
                 .success()
         );
         assert!(
             Command::new(host.base.join("bin/bridge"))
                 .current_dir(&checkout)
                 .env("PRIVATE", host.home.join("private"))
-                .status()?
+                .run()?
                 .success()
         );
         for home in [&host.home, &peer] {
@@ -919,7 +945,7 @@ pub(crate) mod fixtures {
                 cmd.arg("tree");
             }
             let place = home.join(name);
-            assert!(cmd.arg(&place).status()?.success());
+            assert!(cmd.arg(&place).run()?.success());
             assert_eq!(place.metadata()?.mode() & 0o777, 0o770);
             assert_eq!(place.join("file").metadata()?.mode() & 0o777, 0o660);
         }
@@ -1385,8 +1411,8 @@ if [ "$1" = builder ]; then checks change; fi
             cmd.env_clear()
                 .env("HOME", &home)
                 .env("EXPECTED_FILE", &file);
-            assert!(cmd.status()?.success());
-            assert!(!cmd.arg("other").status()?.success());
+            assert!(cmd.run()?.success());
+            assert!(!cmd.arg("other").run()?.success());
         }
         Ok(settings)
     }
