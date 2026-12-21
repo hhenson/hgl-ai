@@ -139,8 +139,12 @@ check_account() (
     [ -n "$groups" ] || exit 1
     case " $groups " in *" admin "*|*" wheel "*) exit 1 ;; esac
     record=/Users/$name
-    hidden=$(dscl . -read "$record" IsHidden) || exit 1
-    case "$hidden" in
+    # Preserve trailing newlines, then strip at most one line terminator.
+    hidden=$(dscl . -read "$record" IsHidden && printf .) || exit 1
+    hidden=${hidden%.}
+    newline='
+'
+    case "${hidden%"$newline"}" in
         'IsHidden: 1'|'dsAttrTypeNative:IsHidden: 1') ;;
         *) exit 1 ;;
     esac

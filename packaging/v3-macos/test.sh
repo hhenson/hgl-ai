@@ -120,11 +120,11 @@ pass plan
 [ "$(cat "$state/git-probes")" = "$(printf "471\n472")" ] || fail
 grep -q 'pending tester definition' "$out" || fail
 [ ! -e "$parent/a/work" ] && [ ! -e "$state/writes" ] || fail
-echo 'IsHidden: 1' > "$state/_v3seat.IsHidden"
+printf '%s' 'IsHidden: 1' > "$state/_v3seat.IsHidden"
 pass plan
-for hidden in 'dsAttrTypeNative:IsHidden: 0' 'IsHidden: 0' '' 'foo: 1' 'IsHidden: 1
-dsAttrTypeNative:IsHidden: 1'; do
-    printf '%s\n' "$hidden" > "$state/_v3seat.IsHidden"
+for hidden in 'dsAttrTypeNative:IsHidden: 0' 'IsHidden: 0' '' 'foo: 1' \
+    'IsHidden: 1\ndsAttrTypeNative:IsHidden: 1' 'dsAttrTypeNative:IsHidden: 1\n' 'IsHidden: 1\n'; do
+    printf '%b\n' "$hidden" > "$state/_v3seat.IsHidden"
     before_writes "IsHidden $hidden"
     grep -q '^failed seat account and home$' "$out" || fail
 done
