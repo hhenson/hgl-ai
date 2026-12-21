@@ -16,7 +16,7 @@ async fn serve(ingress: &Arc<Ingress>) -> Running {
 
 async fn ask(bus: &MemoryHub, way: &str) -> Value {
     let operator = bus.connect("operator");
-    let until = operator.clock().now() + chrono::Duration::minutes(1);
+    let until = operator.clock().now() + chrono::Duration::minutes(5);
     let request = if way == "health" {
         Draft::new("req.forge.health", json!({}))
     } else {
@@ -34,9 +34,7 @@ async fn ask(bus: &MemoryHub, way: &str) -> Value {
 #[tokio::test(start_paused = true)]
 async fn persistent_write_failure_can_be_skipped_and_unskip_must_actually_publish() {
     let (bus, _) = MemoryHub::scripted();
-    bus.only("req.forge.*", &["operator"]);
-    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
-    bus.grant("bridge", ready::SUBJECT);
+    setup(&bus);
     let state = Arc::new(StdMutex::new(Forge {
         delay_commit: true,
         ..Default::default()
@@ -44,22 +42,8 @@ async fn persistent_write_failure_can_be_skipped_and_unskip_must_actually_publis
     let ingress = start(&bus, &state);
     let hub = ingress.hub.clone();
     let mut running = serve(&ingress).await;
-    let bridge = bus.connect("bridge.host-a");
     for id in ["blocked", "behind"] {
-        bridge
-            .publish(
-                Draft::new(ready::SUBJECT, json!({"text":id,"branch":BRANCH}))
-                    .id(id)
-                    .about(About {
-                        repo: Some("demo".into()),
-                        issue: Some(12),
-                        head: Some(HEAD.into()),
-                        ..Default::default()
-                    })
-                    .from_seat("seat-a", "implementor"),
-            )
-            .await
-            .unwrap();
+        send(&bus, id).await;
     }
     let status = running
         .wait(|s| s.handled.len() == 2 || s.stuck.is_some())
@@ -112,6 +96,9 @@ async fn persistent_write_failure_can_be_skipped_and_unskip_must_actually_publis
     let workers = ready::workers(&restarted);
     advanced.reached().await;
     advanced.open();
+    // Losing the first publish after the commit must not turn a
+    // recoverable unskip into a permanent refusal.
+    bus.cut("evt.forge.pr", 0);
     let done = ask(&bus, "unskip").await;
     assert_eq!(done["state"], "done", "{done}");
     assert_eq!(
@@ -134,6 +121,155 @@ async fn persistent_write_failure_can_be_skipped_and_unskip_must_actually_publis
             .iter()
             .all(|c| c["level"] == "ok")
     );
+    running.stop().await.unwrap();
+    drop(workers);
+}
+
+fn setup(bus: &MemoryHub) {
+    bus.only("req.forge.*", &["operator"]);
+    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    bus.grant("bridge", ready::SUBJECT);
+}
+
+fn unavailable(bus: &MemoryHub) -> Arc<StdMutex<Forge>> {
+    setup(bus);
+    Arc::new(StdMutex::new(Forge {
+        unavailable: true,
+        ..Default::default()
+    }))
+}
+
+async fn send(bus: &MemoryHub, id: &str) {
+    bus.connect("bridge.host-a")
+        .publish(
+            Draft::new(ready::SUBJECT, json!({"text":id,"branch":BRANCH}))
+                .id(id)
+                .about(About {
+                    repo: Some("demo".into()),
+                    issue: Some(12),
+                    head: Some(HEAD.into()),
+                    ..Default::default()
+                })
+                .from_seat("seat-a", "implementor"),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_unskip_lease_leaves_the_batch_for_fenced_replay_only() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let mut running = serve(&ingress).await;
+    send(&bus, "blocked").await;
+    running.wait(|s| !s.handled.is_empty()).await;
+    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    let workers = ready::workers(&ingress);
+    assert_eq!(held.next().await.unwrap().unwrap().value["hold"], "stuck");
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    drop(workers);
+    state.lock().unwrap().unavailable = false;
+
+    let pending = record::key("demo", 40);
+    let mut committed = hub.doc_watch(&pending).await.unwrap();
+    let aside = "doc.forge.aside.blocked";
+    bus.cut("evt.forge.pr", 0);
+    bus.cut("evt.forge.pr", 0);
+    // The attempt acquires its lease but cannot renew it.
+    bus.cut(aside, 1);
+    let restart = async {
+        let first = committed.next().await.unwrap().unwrap();
+        assert_eq!(first.value["request"], "unskip:blocked");
+        clock.advance(chrono::Duration::seconds(30));
+        assert!(running.join().await.is_err());
+        let restarted = start(&bus, &state);
+        restarted.reconcile().await.unwrap();
+        let opened = signed(
+            "pull_request",
+            json!({"repository":{"full_name":REPO},"action":"opened","pull_request":{"number":40}}),
+        );
+        assert_eq!(delivery(&restarted, opened).await, Err(StatusCode::LOCKED));
+        assert_eq!(
+            hub.doc_get(&pending).await.unwrap().unwrap().revision,
+            first.revision
+        );
+        assert_ne!(
+            hub.doc_get(aside).await.unwrap().unwrap().value["unskip"]["given"],
+            true
+        );
+        assert!(!bus.stored().iter().any(|m| m.subject == "evt.forge.pr"));
+
+        // The same override takes over only after expiry and retry.
+        clock.advance(chrono::Duration::seconds(61));
+        serve(&restarted).await
+    };
+    let (reply, second) = tokio::join!(ask(&bus, "unskip"), restart);
+    assert_eq!(reply["state"], "done");
+    second.stop().await.unwrap();
+    assert_eq!(
+        hub.doc_get(aside).await.unwrap().unwrap().value["unskip"]["given"],
+        true
+    );
+    assert!(
+        hub.doc_get(&pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .is_null()
+    );
+    assert_eq!(
+        bus.stored()
+            .iter()
+            .filter(|m| m.subject == "evt.forge.pr")
+            .count(),
+        2
+    );
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncertain_append_wakes_an_idle_worker_even_when_the_kit_skips_before_retry() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let cursor = format!("doc.forge.retry.{}", crate::fact::digest(&("demo", 12)));
+    let slot = format!("{cursor}.0");
+    let idle = bus.gate(&format!("get:{slot}"));
+    let workers = ready::workers(&ingress);
+    idle.reached().await;
+    idle.open();
+    // The producer has read an empty slot. Commit that same slot
+    // externally so its create sees an error despite the durable write.
+    let empty = bus.gate(&format!("get:{slot}"));
+    let mut advanced = hub.doc_watch(&cursor).await.unwrap();
+    let mut running = serve(&ingress).await;
+    send(&bus, "blocked").await;
+    empty.reached().await;
+    let msg = hub.fetch("blocked").await.unwrap().unwrap();
+    hub.doc_create(&slot, ready::slot_for_test(&ingress, &msg))
+        .await
+        .unwrap();
+    empty.open();
+    let status = running
+        .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+        .await;
+    assert_eq!(status.stuck.unwrap().0, "blocked");
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    clock.advance(chrono::Duration::seconds(1));
+    assert_eq!(advanced.next().await.unwrap().unwrap().value, 1);
+    let health = ask(&bus, "health").await;
+    assert!(
+        health["value"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["level"] == "ok")
+    );
+    assert_eq!(state.lock().unwrap().posts, 0);
     running.stop().await.unwrap();
     drop(workers);
 }

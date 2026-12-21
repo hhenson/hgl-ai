@@ -80,6 +80,9 @@ the kit's `doc.forge.stuck.*` states. A retry and `skip` compete for the
 same revision. After the kit sets the record aside and marks it termed,
 the next item can proceed. An `unskip` retries the original inline under
 the kit lease and must finish publication before reporting success.
+On lease loss, startup leaves that batch for the redelivered override.
+Until it finishes, other deliveries for that PR receive HTTP 423 so
+they cannot publish the leased snapshot or overtake it.
 
 A fresh PR snapshot carries the issue, PR and head together, with
 `files` and `whole`. A prior webhook stays in the stream. The snapshot

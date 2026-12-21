@@ -85,9 +85,12 @@ impl Ingress {
             .map_err(|_| invalid("could not list pending forge records"))?
         {
             let _guard = self.lock(&key).await;
-            record::resume(hub, &key)
-                .await
-                .map_err(|_| invalid("could not replay pending forge records"))?;
+            // Start the kit even if a prior unskip lost its lease. Its
+            // redelivered override must finish that PR on a fenced hub.
+            match record::resume(hub, &key).await {
+                Ok(_) | Err(StatusCode::LOCKED) => (),
+                Err(_) => return Err(invalid("could not replay pending forge records")),
+            }
         }
         for repo in self.repos.values() {
             let api = repo.repo_api(&repo.repo)?;
@@ -112,7 +115,7 @@ impl Ingress {
                     .filter(|n| *n > 0)
                     .ok_or_else(|| invalid("invalid open issue number"))?;
                 match self.read(hub, repo, number, None).await {
-                    Ok(()) => {}
+                    Ok(()) | Err(StatusCode::LOCKED) => {}
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }

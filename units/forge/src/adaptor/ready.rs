@@ -251,7 +251,32 @@ fn publication_error(status: axum::http::StatusCode) -> Handled {
     }
 }
 
-async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Attempt {
+    Delivery,
+    Unskip,
+}
+
+// A committed unskip must settle before the kit records its outcome.
+// The kit renews the lease while this runs and stops polling on lease loss.
+// Use only its fenced hub, including after an ambiguous commit reply.
+async fn finish_unskip(hub: &dyn Hub, key: &str, request: &str) -> Result<bool> {
+    loop {
+        match record::completed(hub, key, request).await {
+            Ok(done) => return Ok(done),
+            Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) => super::read::backoff(hub).await,
+            Err(status) => return Err(publication_error(status)),
+        }
+    }
+}
+
+async fn apply(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    row: &Assignment,
+    work: &Work,
+    attempt: Attempt,
+) -> Result<()> {
     let _task = row.serial.lock().await;
     if work.assignment != assignment_id(ingress, row) {
         return Err(refuse());
@@ -310,11 +335,22 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) 
     if !work.has_branch && intent.pr.is_none() {
         return Err(refuse());
     }
-    let request = format!("ready:{}", work.id);
+    let request = match attempt {
+        Attempt::Delivery => format!("ready:{}", work.id),
+        Attempt::Unskip => record::unskip_request(&work.id),
+    };
     if let Some(pr) = intent.pr {
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
-        if record::completed(hub, &pending, &request)
+        if attempt == Attempt::Unskip {
+            // A worker may already have committed the original delivery.
+            // Resume either batch without reading a newer forge snapshot.
+            if finish_unskip(hub, &pending, &request).await?
+                || finish_unskip(hub, &pending, &format!("ready:{}", work.id)).await?
+            {
+                return Ok(());
+            }
+        } else if record::completed(hub, &pending, &request)
             .await
             .map_err(|_| retry())?
         {
@@ -418,19 +454,31 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) 
         .await
         .map_err(|_| retry())?;
     events.first_mut().ok_or_else(retry)?.binding = Some(Binding { issue, files });
-    record::publish(hub, repo, events, &payload, Some(&request))
-        .await
-        .map_err(publication_error)
+    let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
+    if attempt == Attempt::Unskip
+        && result == Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        && finish_unskip(hub, &pending, &request).await?
+    {
+        return Ok(());
+    }
+    result.map_err(publication_error)
 }
 
 #[cfg(test)]
 pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
     match checked(ingress, msg) {
-        Ok(Some((row, work))) => apply(ingress, ingress.hub.as_ref(), row, &work)
-            .await
-            .err()
-            .unwrap_or(Handled::Done),
+        Ok(Some((row, work))) => {
+            apply(ingress, ingress.hub.as_ref(), row, &work, Attempt::Delivery)
+                .await
+                .err()
+                .unwrap_or(Handled::Done)
+        }
         Ok(None) => Handled::Done,
         Err(result) => result,
     }
+}
+
+#[cfg(test)]
+pub(super) fn slot_for_test(ingress: &Ingress, msg: &Message) -> serde_json::Value {
+    json!(checked(ingress, msg).unwrap().unwrap().1)
 }

@@ -127,6 +127,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         assert_eq!(req.method, Method::Get);
         let value = match path {
             "issues/12" => f.issue.clone(),
+            "issues?state=open&limit=50" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
             }

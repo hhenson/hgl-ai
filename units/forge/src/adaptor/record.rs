@@ -612,10 +612,30 @@ async fn drain(
     Ok(revision)
 }
 
+// ':' is outside the kit ID alphabet, so a read override cannot
+// impersonate a leased request. The same tag follows every batch link.
+const UNSKIP: &str = "unskip:";
+pub(super) fn unskip_request(id: &str) -> String {
+    format!("{UNSKIP}{id}")
+}
+
 pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
+    // Only the kit's unskip handler may finish this batch. Keep its
+    // place in PR order across a restart or a lease takeover. A durable
+    // completion receipt means only clearing the last link remains.
+    if let Some(request) = doc.value["request"].as_str()
+        && request.starts_with(UNSKIP)
+    {
+        if !recorded(hub, key, request).await? {
+            return Err(StatusCode::LOCKED);
+        }
+        return put(hub, key, Value::Null, Some(doc.revision))
+            .await
+            .map(Some);
+    }
     drain(hub, key, doc.value, doc.revision, true)
         .await
         .map(Some)

@@ -3,7 +3,8 @@
 //! The single kit producer appends immutable slots. A task's single
 //! worker advances its cursor after publication, refusal or a kit skip.
 use super::{
-    Assignment, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest, refuse, retry,
+    Assignment, Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest,
+    refuse, retry,
 };
 use crate::adaptor::read::backoff;
 use futures::StreamExt;
@@ -84,12 +85,12 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         {
             return Err(refuse());
         }
-        return apply(ingress, hub, row, &work).await;
+        return apply(ingress, hub, row, &work, Attempt::Unskip).await;
     }
     let mut cursor = Cursor::load(hub, row).await?;
     let mut pending = cursor.front(hub).await?;
     if pending.is_none() {
-        match apply(ingress, hub, row, &work).await {
+        match apply(ingress, hub, row, &work, Attempt::Delivery).await {
             Err(Handled::Stuck(_)) => (),
             outcome => return outcome,
         }
@@ -115,11 +116,11 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
         }
     }
     let slot = format!("{}.{}", cursor.key, cursor.next);
-    hub.doc_create(&slot, json!(work))
-        .await
-        .map_err(|_| retry())?;
+    // A lost reply can hide a committed slot. Even if the kit skips the
+    // original delivery before retry, the worker must observe settlement.
+    let appended = hub.doc_create(&slot, json!(work)).await;
     row.wake.notify_one();
-    Ok(())
+    appended.map(|_| ()).map_err(|_| retry())
 }
 
 fn source(id: &str) -> String {
@@ -180,7 +181,7 @@ async fn run_front(ingress: &Ingress, row: &Assignment, work: &Work) -> Result<F
             }
         }
     };
-    let outcome = apply(ingress, hub, row, work).await;
+    let outcome = apply(ingress, hub, row, work, Attempt::Delivery).await;
     if let Err(Handled::Stuck(why)) = outcome {
         held["hold"] = json!("stuck");
         held["why"] = json!(why);
