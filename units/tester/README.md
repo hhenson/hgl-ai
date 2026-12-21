@@ -1,0 +1,110 @@
+# Tester
+
+Runs the packed programs of a passing unit build. A release run reads
+the whole platform recipe in `artifacts/pack/tests.toml`. Nightly ticks
+select the night-only suites on the newest artifact of each unit.
+Named runs can repeat a test. Only release runs produce verdicts.
+
+Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
+The shared run path uses the landed #2406 port of v2
+`d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
+
+| v2 source | Tester |
+| --- | --- |
+| build driver, schedule, admission, step and scripted tests | driver and driver/ |
+| build exec, records and orphan handling | exec, cap, container and procs |
+| build parse, summary, log, store, live and lock | same modules and parser fixtures |
+| build service, jobs and admit | service, lane, plan, admit and integration |
+| build-client recipe, summary, flakes, request and store | recipe, client, flakes, plan and service |
+| build command | cli and render |
+
+The kit owns delivery. The hub run document holds the frozen ask and
+result. The admission document points at the run that did the work.
+The `fresh` override commits when the leader records both the replacement
+ID and its frozen submission. If the write acknowledgement is lost, the
+tester reserves the ID and retries reading the leader on the hub clock
+before answering. Failed successor creation keeps the reservation and
+retries the saved submission during service and on restart.
+
+Before `end` or `fresh` acts, the tester saves the original run under
+the override request ID. If the kit exits before recording the answer,
+the tester drains active work, releases its lock and returns the error.
+Redelivery reuses the saved value and retries transient hub failures
+before answering. If the command reports an unknown outcome, repeat
+the same command with `--id ID` using the printed request ID. Keep the
+same `--thread THREAD` if supplied. For a request file, retry with
+`test override --request FILE --id ID` using the unchanged file.
+Run `test override` alone to list the available ways offline.
+
+The first `again` delivery binds the request ID, fixed envelope and body
+to one retry ID in a private hub document. Renewing the timestamp, deadline
+or reply inbox returns that same run.
+
+Each run saves its outcome before tree release. Failed sends retry on
+the hub clock. Restart restores a saved final summary, finishes pending
+sends and ends interrupted work as not run. A recorded task closure
+also ends pending runs during recovery or publication retry. Recovery waits for cap's
+private result when the test may have started. Before authorizing the
+test, the launcher atomically replaces the setup record. A surviving
+setup record proves the test was never authorized, so recovery can
+release the claim once cap exits. Ambiguous records still block startup.
+
+The first permit starts cap. Its inner launcher reports readiness and
+waits for a second permit before starting a test. Cancellation before
+readiness closes the permit pipe. Later cancellation signals cap.
+The tester records program exits separately from launch errors.
+
+A suite shares 64 MiB of log space across attempts. Lost output makes
+an otherwise passing attempt inconclusive. The same applies to JUnit
+and Catch2 when a matching XML report is missing during collection,
+unreadable or truncated. A flaky pass requires complete evidence from
+both attempts and a fresh pass for each failed XML case. Matching uses
+suite, class and case names with XML attribute whitespace normalized
+before character references are decoded. Anonymous `<testsuites>`
+wrappers leave the suite identity unchanged. Each failed case needs a
+nonblank name and must occur exactly once per attempt across inline
+and saved XML. A report can be copied into the failed report's
+path, so a matching path cannot resolve duplicate identities. An otherwise
+passing retry with ambiguous evidence is inconclusive. Separate XML
+elements retain their own results and byte ranges.
+
+A saved XML report must have one suite root. Inline reports may appear
+between log messages. A suite inside a diagnostic element makes the
+evidence incomplete and contributes no cases. Standalone XML comments,
+processing instructions and CDATA can span lines. After ordinary log text, those spans and
+diagnostic quotes must close on the same line. A processing instruction
+or CDATA span in such a message cannot safely hide markup. Ambiguous
+framing makes the evidence incomplete. The tester resumes after a known
+terminator to report independent failures, even on the same line. Earlier
+errors leave later standalone spans opaque. The tester stops reading a
+source at a DTD or other unsupported declaration and never expands
+declared entities.
+
+A raw `<` in an attribute always makes the evidence incomplete. The
+reader preserves the first close of the damaged element or an ancestor
+when a following report tag owns a pair of attribute quotes. The outer
+diagnostic can still be open, so any examples inside it stay hidden.
+For an escaped quote the reader treats the damaged prefix as text and
+checks the disputed span and the diagnostic's end on the same line.
+Each element opened in that span must close there. A nonempty diagnostic
+needs its own matching close.
+
+The host keeps the full report inventory and streams individual entries
+from a separate index when status exceeds 4 MiB. Shared diagnostics use
+a short reference for report paths that would be clipped or redacted.
+Pass the published source unchanged to `hgl-ai test log --step`.
+
+## Running
+
+`hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
+section with `host`, `root`, `contracts` and the `tree` executable.
+`resources` and `sdk` are optional. `HGL_AI_CAP` selects the cap program.
+Task output lives in the task's place. Only the local log index records
+its path. An applied close or landing releases the place through tree.
+
+Run `cargo test --locked` for unit and contract tests. With
+`--features integration` the suite also runs the installed command and
+packed programs with the kit hub, a simulated builder and test doubles
+for cap and tree. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
+cap command or its `hgl-ai` binary to exercise the real cap boundary,
+including takeover. It uses no live JetStream.
