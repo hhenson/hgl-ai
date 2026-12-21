@@ -10,11 +10,13 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
     s.open_pr_caps.insert("alpha".into(), 5);
+    let mut batch: serde_json::Value = serde_json::from_str(&fixture("coord-batch.json")).unwrap();
+    batch["data"]["r0"]["pullRequests"]["pageInfo"] = serde_json::json!({"hasNextPage": false});
     let gh = FakeGh::default()
         .on("auth status", "")
         .on("query Backlog", &fixture("backlog-batch.json"))
         .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &fixture("coord-batch.json"));
+        .on("graphql", &batch.to_string());
     let opts = CoordOpts {
         once: true,
         dry_run: false,
@@ -32,6 +34,7 @@ async fn coordinator_runs_train_hook_once_and_never_under_hold() {
     let current = Snapshot::read(&caps.value, published.observed + 22 * 60).unwrap();
     let alpha = &current.repos["alpha"];
     assert_eq!(alpha.cap, Some(5));
+    assert_eq!(alpha.count, 4);
     assert!(alpha.available());
 
     b.state_put(state::KEY_HOLD, "2100-01-01T00:00:00Z")
