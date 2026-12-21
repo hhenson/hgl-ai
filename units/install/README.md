@@ -215,13 +215,15 @@ user and direct `ExecStart` (`binary web --config DATA/custom/conf/app.ini`),
 the effective `WorkingDirectory`, INI work path, TCP listener, web URL
 and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
-It checks whether the effective `PrivateTmp` or `ProtectHome` hides the
-binary, work directory or config file, or makes the work directory
-read-only. Use a static service user. Under a read-only parent the
-work directory needs a more specific writable mount. The check supports
-literal absolute `ReadWritePaths` and `ReadOnlyPaths`, including repeated
-assignments and empty resets. Review other mount forms manually. Use
-complete percent escapes in URL paths.
+Use a static service user. The check considers `PrivateTmp`, `ProtectHome`,
+`ProtectSystem` and explicit mounts. The binary must remain executable,
+the config visible and the work directory writable. With the v2
+`ProtectSystem=strict` layout, preserve the `ReadWritePaths` entry for
+the work directory across drop-ins. The check supports literal absolute
+paths in `ReadWritePaths`, `ReadOnlyPaths`, `InaccessiblePaths`,
+`NoExecPaths` and `ExecPaths`, including repeated assignments and empty
+resets. Exceptions must be more specific than the restriction. Review
+other mount forms manually. Use complete percent escapes in URL paths.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or

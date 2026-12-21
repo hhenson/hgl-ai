@@ -153,12 +153,21 @@ fn pinned_settings_and_late_overrides_are_checked_together() {
         write(&service, &unit);
         check(root, &ini, &unit, false);
     }
+    let hardened = format!(
+        "{UNIT}PrivateTmp=true\nProtectSystem=strict\nProtectHome=true\nReadWritePaths=/var/lib/forgejo\n"
+    );
+    write(&service, &hardened);
+    check(root, &ini, &hardened, true);
     for extra in [
+        "ReadWritePaths=",
+        "InaccessibleDirectories=/var/lib/forgejo",
+        "InaccessiblePaths=/var/lib/forgejo/custom/conf",
+        "NoExecPaths=/x",
         "WorkingDirectory=/private-marker",
         "RootDirectory=/private-marker",
         "BindPaths=/private-marker:/x",
     ] {
-        let unit = format!("{UNIT}\n[Service]\n{extra}");
+        let unit = format!("{hardened}\n[Service]\n{extra}");
         write(&service, &unit);
         check(root, &ini, &unit, false);
     }

@@ -114,8 +114,27 @@ fn boolean(value: &str) -> Option<bool> {
 }
 
 #[derive(Default)]
+enum ProtectSystem {
+    #[default]
+    Off,
+    Yes,
+    Full,
+    Strict,
+}
+
+enum Access {
+    Read,
+    Write,
+    Execute,
+}
+
+#[derive(Default)]
 struct Sandbox {
     dynamic_user: bool,
+    protect_system: ProtectSystem,
+    inaccessible: Vec<String>,
+    no_exec: Vec<String>,
+    exec: Vec<String>,
     read_write: Vec<String>,
     read_only: Vec<String>,
     private_tmp: bool,
@@ -147,7 +166,7 @@ impl Sandbox {
         Some(())
     }
 
-    fn covers(&self, path: &str, writable: bool) -> bool {
+    fn blocks(&self, path: &str, access: Access) -> bool {
         // Mount points relative to the service root, as listed in systemd's
         // namespace.c. Compare path components, including for repeated slashes.
         let Ok(relative) = Path::new(path).strip_prefix("/") else {
@@ -161,11 +180,8 @@ impl Sandbox {
         if self.hide_home && home.is_some() {
             return true;
         }
-        if !writable {
-            return false;
-        }
-        // A writable child mount survives a read-only parent. Require a
-        // strictly more specific exception, including for ProtectHome.
+        // Compare mount depths independently for visibility, execution
+        // and writes. A child cannot reopen an inaccessible parent.
         let depth = |mount: &str| Path::new(mount).components().count();
         let path = Path::new(path);
         let deepest = |mounts: &[String]| {
@@ -176,10 +192,40 @@ impl Sandbox {
                 .max()
                 .unwrap_or(0)
         };
+        if deepest(&self.inaccessible) > 0 {
+            return true;
+        }
+        match access {
+            Access::Read => return false,
+            Access::Execute => {
+                let denied = deepest(&self.no_exec);
+                return denied > 0 && deepest(&self.exec) <= denied;
+            }
+            Access::Write => {}
+        }
+        // systemd v257 namespace.c protect_system_*_table. Strict mounts
+        // the root read-only but delegates home and API mounts separately.
+        let system: &[&str] = match self.protect_system {
+            ProtectSystem::Off => &[],
+            ProtectSystem::Yes => &["/usr", "/boot", "/efi"],
+            ProtectSystem::Full => &["/usr", "/boot", "/efi", "/etc"],
+            ProtectSystem::Strict
+                if home.is_some() || under("dev") || under("proc") || under("sys") =>
+            {
+                &[]
+            }
+            ProtectSystem::Strict => &["/"],
+        };
+        // Require a strictly more specific writable mount. An exception
+        // to one setting cannot clear a deeper restriction from another.
         let protected = home
             .filter(|_| self.read_only_home)
             .map_or(0, |mount| 1 + depth(mount));
-        let read_only = protected.max(deepest(&self.read_only));
+        let system = system
+            .iter()
+            .find(|p| path.starts_with(p))
+            .map_or(0, |p| depth(p));
+        let read_only = system.max(protected).max(deepest(&self.read_only));
         read_only > 0 && deepest(&self.read_write) <= read_only
     }
 }
@@ -267,6 +313,19 @@ fn service(unit_text: &str) -> Option<Service> {
         let v = value.trim_matches(SPACE);
         match key.trim_matches(SPACE) {
             "DynamicUser" => sandbox.dynamic_user = boolean(v)?,
+            "ProtectSystem" => {
+                sandbox.protect_system = match v {
+                    "full" => ProtectSystem::Full,
+                    "strict" => ProtectSystem::Strict,
+                    _ if boolean(v)? => ProtectSystem::Yes,
+                    _ => ProtectSystem::Off,
+                };
+            }
+            "InaccessiblePaths" | "InaccessibleDirectories" => {
+                Sandbox::mounts(&mut sandbox.inaccessible, v)?
+            }
+            "NoExecPaths" => Sandbox::mounts(&mut sandbox.no_exec, v)?,
+            "ExecPaths" => Sandbox::mounts(&mut sandbox.exec, v)?,
             "ReadWritePaths" | "ReadWriteDirectories" => {
                 Sandbox::mounts(&mut sandbox.read_write, v)?
             }
@@ -299,7 +358,6 @@ fn service(unit_text: &str) -> Option<Service> {
             | "MountImages"
             | "ExtensionImages"
             | "ExtensionDirectories"
-            | "InaccessiblePaths"
             | "RootEphemeral"
             | "MountAPIVFS"
             | "PrivateMounts"
@@ -365,9 +423,9 @@ pub(super) fn matches(unit: &str, binary: &str, run_user: &str, data_dir: &str, 
         return false;
     };
     if user != run_user
-        || sandbox.covers(binary, false)
-        || sandbox.covers(&working, true)
-        || sandbox.covers(ini, false)
+        || sandbox.blocks(binary, Access::Execute)
+        || sandbox.blocks(&working, Access::Write)
+        || sandbox.blocks(ini, Access::Read)
         || program != binary
         || verb != "web"
         || working.trim_end_matches('/') != data_dir.trim_end_matches('/')
@@ -545,6 +603,79 @@ mod tests {
                 "/a"
             ));
         }
+    }
+
+    #[test]
+    fn system_protection_requires_an_effective_data_grant() {
+        let check = |data: &str, options: &str| {
+            let unit = format!(
+                "[Service]\nUser=svc\nWorkingDirectory={data}\nExecStart=/usr/bin/forge web -c=/etc/app.ini\n{options}"
+            );
+            matches(&unit, "/usr/bin/forge", "svc", data, "/etc/app.ini")
+        };
+        let strict = "ProtectSystem=strict\nReadWritePaths=/var/lib/forgejo";
+        let work = "/var/lib/forgejo";
+        assert!(check(work, strict));
+        assert!(check(
+            work,
+            "ProtectSystem=strict\nReadWriteDirectories=/var/lib"
+        ));
+        for change in [
+            "ReadWritePaths=",
+            "ReadWriteDirectories=\nReadWritePaths=/var/lib/forgejo/data",
+            "ReadOnlyDirectories=/var/lib/forgejo",
+            "ProtectSystem=unknown",
+        ] {
+            assert!(
+                !check(work, &format!("{strict}\n[Service]\n{change}")),
+                "{change}"
+            );
+        }
+        for data in ["/usr/local/data", "/boot/data", "/efi/data"] {
+            assert!(!check(data, "ProtectSystem=on"));
+            assert!(!check(data, "ProtectSystem=full"));
+            assert!(check(
+                data,
+                "ProtectSystem=yes\n[Service]\nProtectSystem=off"
+            ));
+        }
+        assert!(check("/etc/data", "ProtectSystem=yes"));
+        assert!(!check("/etc/data", "ProtectSystem=full"));
+        assert!(check(
+            "/etc/data",
+            "ProtectSystem=full\nReadWritePaths=/etc/data"
+        ));
+        assert!(check("/etc-data", "ProtectSystem=full"));
+        assert!(check("/home/data", "ProtectSystem=strict"));
+        assert!(!check(
+            "/home/data",
+            "ProtectSystem=strict\nProtectHome=read-only"
+        ));
+    }
+
+    #[test]
+    fn inaccessible_and_execution_mounts_apply_to_their_targets() {
+        let check = |options: &str| {
+            let unit = format!(
+                "[Service]\nUser=svc\nWorkingDirectory=/data\nExecStart=/opt/bin/forge web -c=/etc/app.ini\n{options}"
+            );
+            matches(&unit, "/opt/bin/forge", "svc", "/data", "/etc/app.ini")
+        };
+        for key in ["InaccessiblePaths", "InaccessibleDirectories"] {
+            for path in ["/opt", "/data", "/etc/app.ini"] {
+                let hidden = format!("{key}=/else\n[Service]\n{key}={path}");
+                assert!(!check(&hidden));
+                assert!(check(&format!("{hidden}\nInaccessiblePaths=")));
+            }
+        }
+        assert!(!check("NoExecPaths=/opt/bin/forge"));
+        assert!(!check("NoExecPaths=/opt\nExecPaths=/opt/bin/other"));
+        assert!(check("NoExecPaths=/opt\nExecPaths=/opt/bin"));
+        assert!(!check(
+            "NoExecPaths=/opt\nExecPaths=/opt/bin\n[Service]\nExecPaths="
+        ));
+        assert!(check("NoExecPaths=/opt\nNoExecPaths="));
+        assert!(check("NoExecPaths=/data /etc /opt/bin2"));
     }
 
     #[test]
