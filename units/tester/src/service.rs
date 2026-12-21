@@ -211,13 +211,41 @@ enum Recovery {
     Replacement(Value),
 }
 
+// Set the first deadline before spawning background work. A stop can
+// interrupt a wait, but must not cancel a write already in progress.
+async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
+    clock: Arc<dyn hgl_ai_kit::Clock>,
+    start: hgl_ai_kit::Time,
+    id: &str,
+    stop: impl Future<Output = T>,
+    mut attempt: impl FnMut() -> F,
+) -> T {
+    let mut delay = chrono::Duration::seconds(1);
+    let mut next = start + delay;
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut stop => return result,
+            _ = clock.until(next) => {}
+        }
+        match attempt().await {
+            Ok(value) => return value,
+            Err(e) => tracing::warn!(%id,%e,"still recovering run"),
+        }
+        delay = (delay * 2).min(chrono::Duration::minutes(1));
+        next = clock.now() + delay;
+    }
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
     tasks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
-    // A committed replacement owns its id even while creation is retrying.
+    // A replacement owns its id from the leader write through creation,
+    // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
     intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -289,30 +317,27 @@ impl Worker {
     fn retry(&self, h: Bus, id: String, work: Recovery) {
         let worker = self.clone();
         let mut stop = self.stop.subscribe();
-        let mut delay = chrono::Duration::seconds(1);
         let clock = h.clock();
-        let mut next = clock.now() + delay;
+        let start = clock.now();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _=stop.wait_for(|s|*s)=>return,
-                    _=clock.until(next)=>{}
-                }
-                let attempt = match &work {
-                    Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
-                    Recovery::Run => worker.recover(h.as_ref(), &id).await,
-                    Recovery::Replacement(run) => {
-                        worker.submit(h.clone(), run.clone()).await.map(|_| ())
+            retry_on_clock(
+                clock,
+                start,
+                &id,
+                async {
+                    let _ = stop.wait_for(|s| *s).await;
+                },
+                || async {
+                    match &work {
+                        Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                        Recovery::Run => worker.recover(h.as_ref(), &id).await,
+                        Recovery::Replacement(run) => {
+                            worker.submit(h.clone(), run.clone()).await.map(|_| ())
+                        }
                     }
-                };
-                match attempt {
-                    Ok(()) => return,
-                    Err(e) => tracing::warn!(%id,%e,"still recovering run"),
-                }
-                delay = (delay * 2).min(chrono::Duration::minutes(1));
-                next = clock.now() + delay;
-            }
+                },
+            )
+            .await
         });
     }
 
@@ -652,7 +677,8 @@ impl Worker {
             "no verdict to replace"
         );
         let mut reserved = self.intake.lock().await;
-        let mut leader = get(h.as_ref(), work(old)).await?;
+        let read_leader = || get(h.as_ref(), work(old));
+        let mut leader = read_leader().await?;
         if leader.value["replaced"].is_null() {
             let id = next_id(m, "fresh");
             ensure!(
@@ -675,9 +701,22 @@ impl Worker {
                 .doc_update(&leader.name, leader.value.clone(), leader.revision)
                 .await
             {
-                // An acknowledgement can be lost after the write. Use the
-                // same durable decision as a redelivery of this override.
-                leader = get(h.as_ref(), work(old)).await?;
+                // The kit records even a refusal for replay. Keep this id
+                // reserved, but let unrelated intake proceed while we wait
+                // for a definitive read of the leader.
+                reserved.insert(id.clone());
+                drop(reserved);
+                leader = match read_leader().await {
+                    Ok(current) => current,
+                    Err(read) => {
+                        tracing::warn!(%id, %e, %read, "replacement commit uncertain");
+                        let clock = h.clock();
+                        let start = clock.now();
+                        retry_on_clock(clock, start, &id, std::future::pending(), read_leader).await
+                    }
+                };
+                reserved = self.intake.lock().await;
+                reserved.remove(&id);
                 if leader.value["replaced"].is_null() {
                     return Err(e.into());
                 }

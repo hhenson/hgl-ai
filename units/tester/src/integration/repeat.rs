@@ -1,6 +1,9 @@
 //! Deliver repeat requests through the kit, including its override record and ACK.
 use super::*;
-use hgl_ai_kit::Running;
+use hgl_ai_kit::{Hub, Running};
+use std::sync::Arc;
+
+mod cut;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
     let files = BTreeMap::from([
@@ -24,8 +27,11 @@ async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
 }
 
 async fn start(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
+    start_on(p.connect("tester"), e, dir).await
+}
+
+async fn start_on(h: Arc<dyn Hub>, e: &Examples, dir: &Path) -> (Worker, Running) {
     let w = worker(dir);
-    let h = p.connect("tester");
     w.start(h.clone()).await.unwrap();
     let service = Tester::service(h.clone())
         .boot(h.clock().now(), Some("test-a"))
@@ -39,6 +45,16 @@ async fn start(p: &Player, e: &Examples, dir: &Path) -> (Worker, Running) {
 async fn ask(p: &mut Player, service: &mut Running, contract: &str, request: &Value) -> Reply {
     let before = p.hub.replies().len();
     let place = p.give_raw(contract, request).unwrap();
+    answer(p, service, request, before, place).await
+}
+
+async fn answer(
+    p: &Player,
+    service: &mut Running,
+    request: &Value,
+    before: usize,
+    place: Place,
+) -> Reply {
     let status = service.wait(|s| s.settled.contains(&place)).await;
     assert!(status.settled.contains(&place), "{status:?}");
     let replies = p.hub.replies();
@@ -49,6 +65,106 @@ async fn ask(p: &mut Player, service: &mut Running, contract: &str, request: &Va
     assert_eq!(inbox, &request["env"]["reply"]);
     assert!(answers.next().is_none());
     Reply::of(&reply.body).unwrap().1
+}
+
+#[tokio::test]
+async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    for (committed, second_cut) in [(true, false), (true, true), (false, false)] {
+        let mut p = Player::new(&e.roots()).unwrap();
+        p.limit_reads(&manifest);
+        let dir = tempfile::tempdir().unwrap();
+        let h = p.connect("tester");
+        let cut = cut::Cut::new(h.clone());
+        let (built, server) = pack(&p).await;
+        let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+        deliver_build(&mut p, &mut service, &built).await;
+        w.drained().await;
+        let pass = events(&p, "evt.tester.verdict")[0].body.clone();
+        assert_eq!(pass["status"], "pass");
+        let mut ov = fixture(&p, "override.tester.v2", "fresh.json");
+        ov["body"]["item"]["id"] = pass["id"].clone();
+        let leader = format!("doc.tester.run.{}", pass["id"].as_str().unwrap());
+        if !committed {
+            p.hub.cut(&leader, 0);
+        }
+        let before = p.hub.replies().len();
+        let place = p.give_raw("override.tester.v2", &ov).unwrap();
+        cut.read_failed.notified().await;
+        assert_eq!(
+            h.doc_get(&leader).await.unwrap().unwrap().value["replaced"].is_object(),
+            committed
+        );
+        assert!(events(&p, "evt.tester.override").is_empty());
+        assert!(!service.status().settled.contains(&place));
+
+        // Enter the same worker directly while the kit is handling fresh.
+        let id = "20261218-164107-562718";
+        let mut competing = fixture(&p, "req.tester.run.v1", "custom.json");
+        competing["env"]["about"] = built["env"]["about"].clone();
+        competing["body"]["repo"] = "demo".into();
+        competing["body"]["build"] = pass["build"].clone();
+        competing["body"]["id"] = id.into();
+        competing["body"]["steps"] = json!(["unit"]);
+        let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+        let ctx = Ctx {
+            unit: "tester".into(),
+            hub: h.clone(),
+        };
+        let request = message(&competing);
+        let rejected = tester.request(&ctx, &request).await;
+        assert_eq!(rejected, Reply::refused("replacement id reserved"));
+        assert!(
+            h.doc_get(&format!("doc.tester.run.{id}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if second_cut {
+            cut.fail_next_read(&leader);
+            p.clock.advance(chrono::Duration::seconds(1));
+            cut.read_failed.notified().await;
+            assert!(events(&p, "evt.tester.override").is_empty());
+            assert_eq!(tester.request(&ctx, &request).await, rejected);
+            p.clock.advance(chrono::Duration::seconds(2));
+        } else {
+            p.clock.advance(chrono::Duration::seconds(1));
+        }
+        let reply = answer(&p, &mut service, &ov, before, place).await;
+        assert_eq!(
+            reply.state,
+            if committed {
+                State::Done
+            } else {
+                State::Refused
+            }
+        );
+        assert_eq!(
+            ask(&mut p, &mut service, "override.tester.v2", &ov).await,
+            reply.repeated()
+        );
+        w.drained().await;
+        let changes = events(&p, "evt.tester.override");
+        assert_eq!(changes.len(), 1);
+        let results = events(&p, "evt.tester.verdict");
+        assert_eq!(results.len(), 1 + usize::from(committed));
+        if committed {
+            assert_eq!(changes[0].body["after"]["id"], id);
+            assert_eq!(results[1].body["id"], id);
+            assert_eq!(results[1].body["replaces"], pass["id"]);
+            assert_eq!(results[1].body["status"], "pass");
+            assert_eq!(events(&p, "req.builder.artifact").len(), 4);
+        } else {
+            assert_eq!(tester.request(&ctx, &request).await.state, State::Accepted);
+            w.drained().await;
+        }
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }
 
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {
