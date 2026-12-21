@@ -155,11 +155,27 @@ pub async fn read_forgotten(hub: &dyn Hub) -> Result<BTreeMap<String, Forgotten>
     Ok(out)
 }
 
+/// The forgotten-key marker for one account, failing on hub errors or unreadable data.
+pub async fn read_forgotten_for(hub: &dyn Hub, account: &str) -> Result<Forgotten> {
+    check_account(account)?;
+    let key = forgotten_doc_name(account);
+    match hub.doc_get(&key).await? {
+        Some(doc) => serde_json::from_value(doc.value).with_context(|| format!("reading {key}")),
+        None => Ok(Forgotten::default()),
+    }
+}
+
+pub fn is_record_forgotten(record: &UsageRecord, forgotten: &Forgotten) -> bool {
+    forgotten
+        .keys
+        .get(&record.key())
+        .is_some_and(|&place| record.place <= place)
+}
+
 pub fn is_forgotten(record: &UsageRecord, forgotten: &BTreeMap<String, Forgotten>) -> bool {
     forgotten
         .get(&record.account)
-        .and_then(|f| f.keys.get(&record.key()))
-        .is_some_and(|&place| record.place <= place)
+        .is_some_and(|f| is_record_forgotten(record, f))
 }
 
 /// Mark every live `doc.usage.account.*.<account>` record forgotten at its current place.
@@ -229,6 +245,23 @@ pub async fn load_record(hub: &dyn Hub, name: &str) -> Result<Option<(UsageRecor
         anyhow::bail!("{name} holds record for {}", record.doc_name());
     }
     Ok(Some((record, doc.revision)))
+}
+
+/// Read one `doc.usage.account.*` document, propagating hub errors and skipping only
+/// unreadable, invalid or mis-keyed records (matching v2 `Bus::usage_supersede`).
+async fn load_winning_record(hub: &dyn Hub, name: &str) -> Result<Option<UsageRecord>> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(None);
+    };
+    let Ok(record) = serde_json::from_value::<UsageRecord>(doc.value) else {
+        tracing::warn!(name, "skipping an unreadable usage record");
+        return Ok(None);
+    };
+    if record.validate().is_err() || record.doc_name() != name {
+        tracing::warn!(name, "skipping an invalid or mis-keyed usage record");
+        return Ok(None);
+    }
+    Ok(Some(record))
 }
 
 /// Every non-forgotten usage record ordered by `<runtime>.<account>`, with live labels applied.
@@ -333,7 +366,7 @@ pub async fn supersede(hub: &dyn Hub, rec: &UsageRecord) -> Result<Vec<String>> 
         if name == own {
             continue;
         }
-        let Some((other, _)) = load_record(hub, &name).await.ok().flatten() else {
+        let Some(other) = load_winning_record(hub, &name).await? else {
             continue;
         };
         if is_forgotten(&other, &forgotten)

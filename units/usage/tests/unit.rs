@@ -916,11 +916,19 @@ async fn rewrite_recovers_from_pending_journal_and_is_idempotent() {
     let after_val = serde_json::to_value(&after_rec).unwrap();
 
     // Simulate crash after writing Pending journal and before updating target.
+    let buckets = vec![UsageBucket {
+        scope: "all".into(),
+        window: "5h".into(),
+        used_pct: 0.0,
+        resets_at: Some("20261218T200000Z".into()),
+    }];
     hub.doc_create(
         &rewrite_doc_name("ov-recover"),
         json!({
             "state": "pending",
             "target": target,
+            "request_id": "ov-recover",
+            "buckets": buckets,
             "before_rev": before_rev.0,
             "before": before_val,
             "after": after_val,
@@ -1212,11 +1220,19 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
     // Pending journal pointing at an old revision while target moved concurrently.
     let target = rec2.doc_name();
     let stale_before = serde_json::to_value(&rec2).unwrap();
+    let recompute_buckets = vec![UsageBucket {
+        scope: "all".into(),
+        window: "5h".into(),
+        used_pct: 15.0,
+        resets_at: Some("20261218T200000Z".into()),
+    }];
     hub.doc_create(
         &rewrite_doc_name("ov-recompute"),
         json!({
             "state": "pending",
             "target": target,
+            "request_id": "ov-recompute",
+            "buckets": recompute_buckets,
             "before_rev": rev.0,
             "before": stale_before,
             "after": stale_before,
@@ -1262,4 +1278,658 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
     assert_eq!(updated.buckets[0].used_pct, 15.0);
     assert_eq!(updated.place, sent.place.seq);
     assert_eq!(updated.operator.unwrap().windows[0].request, "ov-recompute");
+}
+
+fn rewrite_req(
+    id: &str,
+    runtime: &str,
+    account: &str,
+    used_pct: f64,
+    resets_at: &str,
+) -> (Message, hgl_ai_kit::Override) {
+    let body = json!({
+        "way": "rewrite",
+        "item": { "runtime": runtime, "id": account },
+        "reason": "test rewrite",
+        "value": {
+            "buckets": [{
+                "scope": "all",
+                "window": "5h",
+                "used_pct": used_pct,
+                "resets_at": resets_at
+            }]
+        }
+    });
+    let ov: hgl_ai_kit::Override = serde_json::from_value(body.clone()).unwrap();
+    let req = Message::decode(
+        &serde_json::to_vec(&json!({
+            "env": {
+                "id": id,
+                "kind": "req.usage.override",
+                "v": 1,
+                "time": "20261218T170000Z",
+                "sender": "operator"
+            },
+            "body": body
+        }))
+        .unwrap(),
+        Place::new("REQ", 1),
+    )
+    .unwrap();
+    (req, ov)
+}
+
+/// Wrapper hub that injects a single `Unreachable` error on `doc_get` or drops one
+/// `doc_update` ack after committing the write to the underlying hub.
+struct FaultHub {
+    inner: Arc<dyn Hub>,
+    fail_get: std::sync::Mutex<Option<String>>,
+    lose_update_ack: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl Hub for FaultHub {
+    fn identity(&self) -> &str {
+        self.inner.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.inner.host()
+    }
+    fn clock(&self) -> Arc<dyn hgl_ai_kit::Clock> {
+        self.inner.clock()
+    }
+    async fn publish(&self, event: Draft) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.publish(event).await
+    }
+    async fn send_note(
+        &self,
+        seat: &str,
+        note: Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.send_note(seat, note).await
+    }
+    async fn send_note_to(
+        &self,
+        seat: &hgl_ai_kit::Seat,
+        note: Draft,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.send_note_to(seat, note).await
+    }
+    async fn request(
+        &self,
+        request: Draft,
+        until: hgl_ai_kit::Time,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
+        self.inner.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.inner.requests(unit).await
+    }
+    async fn pass(
+        &self,
+        request: &Message,
+        host: &str,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::SendReceipt> {
+        self.inner.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> hgl_ai_kit::hub::Result<()> {
+        self.inner.answer(request, body).await
+    }
+    async fn consume(
+        &self,
+        durable: &str,
+        filters: &[String],
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
+        self.inner.consume(durable, filters).await
+    }
+    async fn fetch(&self, id: &str) -> hgl_ai_kit::hub::Result<Option<Message>> {
+        self.inner.fetch(id).await
+    }
+    async fn settled(
+        &self,
+        identity: &str,
+        durable: &str,
+        place: &Place,
+    ) -> hgl_ai_kit::hub::Result<bool> {
+        self.inner.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        let hit = {
+            let mut slot = self.fail_get.lock().unwrap();
+            if slot.as_deref() == Some(name) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if hit {
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: format!("injected read failure at {name}"),
+            });
+        }
+        self.inner.doc_get(name).await
+    }
+    async fn doc_get_at(
+        &self,
+        name: &str,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.inner.doc_get_at(name, revision).await
+    }
+    async fn doc_create(
+        &self,
+        name: &str,
+        value: Value,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        self.inner.doc_create(name, value).await
+    }
+    async fn doc_update(
+        &self,
+        name: &str,
+        value: Value,
+        revision: hgl_ai_kit::Revision,
+    ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
+        let res = self.inner.doc_update(name, value, revision).await?;
+        let lose = {
+            let mut slot = self.lose_update_ack.lock().unwrap();
+            if slot.as_deref() == Some(name) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
+        if lose {
+            return Err(hgl_ai_kit::HubError::Unreachable {
+                url: "memory".into(),
+                reason: format!("lost update ack at {name}"),
+            });
+        }
+        Ok(res)
+    }
+    async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        self.inner.doc_watch(name).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> hgl_ai_kit::hub::Result<Vec<String>> {
+        self.inner.doc_keys(prefix).await
+    }
+}
+
+/// F1: schema-valid readings failing fold/validation return Refused and never block other accounts.
+#[tokio::test]
+async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let bridge = bus.connect("bridge");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+
+    for (idx, (host, profile, observed_at)) in [
+        ("Host.A", None, "20261218T160000Z"),
+        ("host-a", Some("Max_1"), "20261218T160000Z"),
+        ("host-a", None, "20261399T000000Z"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut r = reading(host, &format!("bad-{idx}"), observed_at);
+        r.profile = profile.map(str::to_owned);
+        let mut d = reading_draft(&r);
+        d.body = strip_nulls(d.body);
+        let sent = bridge.publish(d.id(format!("f1-bad-{idx}"))).await.unwrap();
+        let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                svc.handle(&ctx, &msg).await,
+                hgl_ai_kit::Handled::Refused(_)
+            ),
+            "case {idx} should be refused"
+        );
+    }
+
+    let ok_r = reading("host-a", "f1-good", "20261218T160000Z");
+    let mut d = reading_draft(&ok_r);
+    d.body = strip_nulls(d.body);
+    let sent = bridge.publish(d.id("f1-good")).await.unwrap();
+    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+    assert!(
+        hub.doc_get(&usage_doc_name(Runtime::Codex, &ok_r.account))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// F2: once Pending journal exists, cut errors or lost update acks retry to Done, never Refused.
+#[tokio::test]
+async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+
+    let r = reading("host-f2", "f2-acct", "20261218T160000Z");
+    let rec = record_from(&r, 10);
+    let target = rec.doc_name();
+    hub.doc_create(&target, serde_json::to_value(&rec).unwrap())
+        .await
+        .unwrap();
+
+    // Cut on the target write.
+    bus.cut(&target, 0);
+    let (req1, ov1) = rewrite_req("ov-f2-target", "codex", &r.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req1, &ov1).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let j1 = hub
+        .doc_get(&rewrite_doc_name("ov-f2-target"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j1.value["state"], "done");
+
+    // Cut on the second journal write (after Pending create and target update).
+    bus.cut(&rewrite_doc_name("ov-f2-journal"), 1);
+    let (req2, ov2) = rewrite_req(
+        "ov-f2-journal",
+        "codex",
+        &r.account,
+        5.0,
+        "20261218T210000Z",
+    );
+    assert!(matches!(
+        svc.way(&ctx, &req2, &ov2).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let j2 = hub
+        .doc_get(&rewrite_doc_name("ov-f2-journal"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j2.value["state"], "done");
+
+    // Lost ack after committing target write, and after committing Done journal write.
+    let fault_target = Arc::new(FaultHub {
+        inner: Arc::new(hub.clone()),
+        fail_get: std::sync::Mutex::new(None),
+        lose_update_ack: std::sync::Mutex::new(Some(target.clone())),
+    });
+    let fctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: fault_target,
+    };
+    let (req3, ov3) = rewrite_req(
+        "ov-f2-lost-target",
+        "codex",
+        &r.account,
+        12.0,
+        "20261218T220000Z",
+    );
+    assert!(matches!(
+        svc.way(&fctx, &req3, &ov3).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let j3 = hub
+        .doc_get(&rewrite_doc_name("ov-f2-lost-target"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j3.value["state"], "done");
+
+    let j4_key = rewrite_doc_name("ov-f2-lost-journal");
+    let fault_journal = Arc::new(FaultHub {
+        inner: Arc::new(hub.clone()),
+        fail_get: std::sync::Mutex::new(None),
+        lose_update_ack: std::sync::Mutex::new(Some(j4_key.clone())),
+    });
+    let fctx2 = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: fault_journal,
+    };
+    let (req4, ov4) = rewrite_req(
+        "ov-f2-lost-journal",
+        "codex",
+        &r.account,
+        18.0,
+        "20261218T230000Z",
+    );
+    assert!(matches!(
+        svc.way(&fctx2, &req4, &ov4).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let j4 = hub.doc_get(&j4_key).await.unwrap().unwrap();
+    assert_eq!(j4.value["state"], "done");
+    let final_rec: UsageRecord =
+        serde_json::from_value(hub.doc_get(&target).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(final_rec.buckets[0].used_pct, 18.0);
+}
+
+/// F3: pending rewrite journals stopping *after* target write settle before another rewrite,
+/// a reading past `until`, or startup can erase their evidence.
+#[tokio::test]
+async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let bridge = bus.connect("bridge");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+
+    // Case 1: rewrite A stops after target write; rewrite B runs; redelivered A cannot revert B.
+    let r = reading("host-f3a", "f3-acct-a", "20261218T160000Z");
+    let base = record_from(&r, 10);
+    let target = base.doc_name();
+    let before_val = serde_json::to_value(&base).unwrap();
+    let before_rev = hub.doc_create(&target, before_val.clone()).await.unwrap();
+    let a_buckets = vec![UsageBucket {
+        scope: "all".into(),
+        window: "5h".into(),
+        used_pct: 10.0,
+        resets_at: Some("20261218T200000Z".into()),
+    }];
+    let a_rec = apply_rewrite(&base, "ov-f3-a", &a_buckets).unwrap();
+    let a_val = serde_json::to_value(&a_rec).unwrap();
+    hub.doc_update(&target, a_val.clone(), before_rev)
+        .await
+        .unwrap();
+    hub.doc_create(
+        &rewrite_doc_name("ov-f3-a"),
+        json!({
+            "state": "pending",
+            "target": target,
+            "request_id": "ov-f3-a",
+            "buckets": a_buckets,
+            "before_rev": before_rev.0,
+            "before": before_val,
+            "after": a_val,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (req_b, ov_b) = rewrite_req("ov-f3-b", "codex", &r.account, 90.0, "20261218T210000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req_b, &ov_b).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let (req_a, ov_a) = rewrite_req("ov-f3-a", "codex", &r.account, 10.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req_a, &ov_a).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let after_a: UsageRecord =
+        serde_json::from_value(hub.doc_get(&target).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(after_a.buckets[0].used_pct, 90.0);
+    assert_eq!(after_a.operator.unwrap().windows[0].request, "ov-f3-b");
+
+    // Case 2: rewrite C stops after target write; reading past `until` prunes hold; redelivered C cannot restore it.
+    let r2 = reading("host-f3b", "f3-acct-b", "20261218T160000Z");
+    let base2 = record_from(&r2, 20);
+    let target2 = base2.doc_name();
+    let before2_val = serde_json::to_value(&base2).unwrap();
+    let before2_rev = hub.doc_create(&target2, before2_val.clone()).await.unwrap();
+    let c_buckets = vec![UsageBucket {
+        scope: "all".into(),
+        window: "5h".into(),
+        used_pct: 10.0,
+        resets_at: Some("20261218T200000Z".into()),
+    }];
+    let c_rec = apply_rewrite(&base2, "ov-f3-c", &c_buckets).unwrap();
+    let c_val = serde_json::to_value(&c_rec).unwrap();
+    hub.doc_update(&target2, c_val.clone(), before2_rev)
+        .await
+        .unwrap();
+    hub.doc_create(
+        &rewrite_doc_name("ov-f3-c"),
+        json!({
+            "state": "pending",
+            "target": target2,
+            "request_id": "ov-f3-c",
+            "buckets": c_buckets,
+            "before_rev": before2_rev.0,
+            "before": before2_val,
+            "after": c_val,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut past_until = reading("host-f3b", "f3-acct-b", "20261218T203000Z");
+    past_until.buckets[0].used_pct = 55.0;
+    past_until.buckets[0].resets_at = Some("20261219T013000Z".into());
+    let mut d = reading_draft(&past_until);
+    d.body = strip_nulls(d.body);
+    let sent = bridge.publish(d.id("f3-past-until")).await.unwrap();
+    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
+    let mut msg_past = msg.clone();
+    msg_past.place = Place::new("EVT", 25);
+    assert_eq!(svc.handle(&ctx, &msg_past).await, hgl_ai_kit::Handled::Done);
+    let (req_c, ov_c) = rewrite_req("ov-f3-c", "codex", &r2.account, 10.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req_c, &ov_c).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let after_c: UsageRecord =
+        serde_json::from_value(hub.doc_get(&target2).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(after_c.buckets[0].used_pct, 55.0);
+    assert!(after_c.operator.is_none());
+
+    // Case 3: start() settles pending journals written before restart.
+    let r3 = reading("host-f3c", "f3-acct-c", "20261218T160000Z");
+    let base3 = record_from(&r3, 30);
+    let target3 = base3.doc_name();
+    let before3_val = serde_json::to_value(&base3).unwrap();
+    let before3_rev = hub.doc_create(&target3, before3_val.clone()).await.unwrap();
+    let d_buckets = vec![UsageBucket {
+        scope: "all".into(),
+        window: "5h".into(),
+        used_pct: 7.0,
+        resets_at: Some("20261218T200000Z".into()),
+    }];
+    let d_rec = apply_rewrite(&base3, "ov-f3-d", &d_buckets).unwrap();
+    let d_val = serde_json::to_value(&d_rec).unwrap();
+    hub.doc_update(&target3, d_val.clone(), before3_rev)
+        .await
+        .unwrap();
+    hub.doc_create(
+        &rewrite_doc_name("ov-f3-d"),
+        json!({
+            "state": "pending",
+            "target": target3,
+            "request_id": "ov-f3-d",
+            "buckets": d_buckets,
+            "before_rev": before3_rev.0,
+            "before": before3_val,
+            "after": d_val,
+        }),
+    )
+    .await
+    .unwrap();
+    let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+    let settled_j = hub
+        .doc_get(&rewrite_doc_name("ov-f3-d"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled_j.value["state"], "done");
+    running.stop().await.unwrap();
+}
+
+/// F4: after forget, the next reading at a newer place starts with no prior fold state.
+#[tokio::test]
+async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let bridge = bus.connect("bridge");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+
+    // Clock-ahead 100% reading with exhaustion, operator hold and forecast.
+    let mut bad = reading("host-f4", "f4-acct", "20270101T000000Z");
+    bad.buckets[0].used_pct = 100.0;
+    bad.buckets[0].resets_at = Some("20270102T000000Z".into());
+    bad.exhaustion = vec![UsageExhaustion {
+        scope: "all".into(),
+        window: "5h".into(),
+        observed_at: "20270101T000000Z".into(),
+        resets_at: "20270102T000000Z".into(),
+    }];
+    let mut d = reading_draft(&bad);
+    d.body = strip_nulls(d.body);
+    let sent1 = bridge.publish(d.id("f4-bad")).await.unwrap();
+    let msg1 = hub.fetch(&sent1.id).await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
+
+    // Add an operator hold and forecast on the stored record before forgetting.
+    let target = usage_doc_name(Runtime::Codex, &bad.account);
+    let (mut stored, rev) = store::load_record(&hub, &target).await.unwrap().unwrap();
+    stored.forecast.push(hgl_ai_usage::ForecastEntry {
+        scope: "all".into(),
+        window: "5h".into(),
+        spent_at: "20270101T120000Z".into(),
+    });
+    stored.operator = Some(OperatorHold {
+        windows: vec![OperatorWindow {
+            scope: "all".into(),
+            window: "5h".into(),
+            until: "20270102T000000Z".into(),
+            request: "ov-f4".into(),
+            place: sent1.place.seq,
+        }],
+        limit_reached: vec![],
+    });
+    hub.doc_update(&target, serde_json::to_value(&stored).unwrap(), rev)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store::forget_account(&hub, &bad.account).await.unwrap(),
+        [format!("codex.{}", bad.account)]
+    );
+
+    // Replaying the forgotten reading at its own place is ignored.
+    assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
+    assert!(store::read_records(&hub).await.unwrap().is_empty());
+
+    // A fresh reading at a newer place with an earlier observed_at succeeds with clean state.
+    let mut good = reading("host-f4", "f4-acct", "20261218T120000Z");
+    good.buckets[0].used_pct = 5.0;
+    let mut d2 = reading_draft(&good);
+    d2.body = strip_nulls(d2.body);
+    let sent2 = bridge.publish(d2.id("f4-good")).await.unwrap();
+    let msg2 = hub.fetch(&sent2.id).await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &msg2).await, hgl_ai_kit::Handled::Done);
+
+    let recs = store::read_records(&hub).await.unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].observed_at, "20261218T120000Z");
+    assert_eq!(recs[0].buckets[0].used_pct, 5.0);
+    assert!(recs[0].exhaustion.is_empty());
+    assert!(recs[0].operator.is_none());
+    assert!(recs[0].forecast.is_empty());
+}
+
+/// F5: supersede propagates hub errors and skips only unreadable/invalid sibling records.
+#[tokio::test]
+async fn f5_supersede_propagates_hub_error_and_skips_invalid_sibling() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+
+    let old = record_from(&reading("host-f5", "f5-old", "20261218T160000Z"), 1);
+    let cur = record_from(&reading("host-f5", "f5-cur", "20261218T170000Z"), 2);
+    hub.doc_create(&old.doc_name(), serde_json::to_value(&old).unwrap())
+        .await
+        .unwrap();
+    hub.doc_create(&cur.doc_name(), serde_json::to_value(&cur).unwrap())
+        .await
+        .unwrap();
+    hub.doc_create(
+        &usage_doc_name(Runtime::Codex, "deadbeef0000"),
+        json!({"not": "a record"}),
+    )
+    .await
+    .unwrap();
+
+    let fault = FaultHub {
+        inner: Arc::new(hub.clone()),
+        fail_get: std::sync::Mutex::new(Some(old.doc_name())),
+        lose_update_ack: std::sync::Mutex::new(None),
+    };
+    assert!(store::supersede(&fault, &cur).await.is_err());
+
+    // Without the hub error, the invalid sibling is skipped and `old` is marked replaced.
+    assert_eq!(store::supersede(&hub, &cur).await.unwrap(), [old.key()]);
+}
+
+/// F6: a late evt.usage.override never lifts a forgotten record's place over its tombstone.
+#[tokio::test]
+async fn f6_late_override_event_does_not_unforget_a_forgotten_record() {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let svc = UsageService::default();
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+
+    let r = reading("host-f6", "f6-acct", "20261218T160000Z");
+    let rec = record_from(&r, 10);
+    let target = rec.doc_name();
+    hub.doc_create(&target, serde_json::to_value(&rec).unwrap())
+        .await
+        .unwrap();
+
+    let (req, ov) = rewrite_req("ov-f6", "codex", &r.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    assert_eq!(
+        store::forget_account(&hub, &r.account).await.unwrap(),
+        [format!("codex.{}", r.account)]
+    );
+
+    let ov_evt = Message::decode(
+        &serde_json::to_vec(&json!({
+            "env": {
+                "id": "evt-ov-f6",
+                "kind": "evt.usage.override",
+                "v": 1,
+                "time": "20261218T170001Z",
+                "sender": "usage"
+            },
+            "body": {
+                "request": "ov-f6",
+                "by": "operator",
+                "way": "rewrite",
+                "item": { "runtime": "codex", "id": r.account },
+                "reason": "test rewrite",
+                "outcome": "done"
+            }
+        }))
+        .unwrap(),
+        Place::new("EVT", 15),
+    )
+    .unwrap();
+    assert_eq!(svc.handle(&ctx, &ov_evt).await, hgl_ai_kit::Handled::Done);
+
+    let stored: UsageRecord =
+        serde_json::from_value(hub.doc_get(&target).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(stored.place, 10);
+    assert!(store::read_records(&hub).await.unwrap().is_empty());
 }

@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 use hgl_ai_kit::clock::parse_stamp;
+use hgl_ai_kit::hub::{is_host, is_seat};
 use serde::Deserialize;
 
 use crate::record::{
-    OperatorHold, OperatorLimit, OperatorWindow, Runtime, UsageBucket, UsageExhaustion,
-    UsageRecord, check_account, check_stamp,
+    MAX_UNPARSED_CHARS, OperatorHold, OperatorLimit, OperatorWindow, Runtime, UsageBucket,
+    UsageExhaustion, UsageRecord, check_account, check_profile, check_stamp, check_user,
 };
 
 /// Signed-in payload fields of `evt.bridge.account.v1`.
@@ -40,6 +41,60 @@ pub struct AccountReading {
     pub user: String,
 }
 
+impl AccountReading {
+    /// Validate reading fields against `doc.usage.account.v1` rules, which are stricter
+    /// than `evt.bridge.account.v1` for `host`, `profile` and compact UTC stamps.
+    pub fn validate(&self) -> Result<()> {
+        check_account(&self.account)?;
+        if !is_host(&self.host) {
+            bail!("invalid host {:?}", self.host);
+        }
+        if let Some(p) = &self.profile {
+            check_profile(p)?;
+        }
+        if let Some(p) = &self.plan
+            && p.is_empty()
+        {
+            bail!("empty plan");
+        }
+        if !is_seat(&self.login) {
+            bail!("invalid login {:?}", self.login);
+        }
+        check_user(&self.user)?;
+        check_stamp(&self.observed_at)?;
+        check_stamp(&self.collected_at)?;
+        if let Some(l) = &self.limit_reached
+            && l.is_empty()
+        {
+            bail!("empty limit_reached");
+        }
+        for b in &self.buckets {
+            if b.scope.is_empty() {
+                bail!("empty bucket scope");
+            }
+            if !b.used_pct.is_finite() || !(0.0..=100.0).contains(&b.used_pct) {
+                bail!("bucket used_pct out of range: {}", b.used_pct);
+            }
+            if let Some(r) = &b.resets_at {
+                check_stamp(r)?;
+            }
+        }
+        for spent in &self.exhaustion {
+            if spent.scope.is_empty() {
+                bail!("empty exhaustion scope");
+            }
+            check_stamp(&spent.observed_at)?;
+            check_stamp(&spent.resets_at)?;
+        }
+        for u in &self.unparsed {
+            if u.chars().count() > MAX_UNPARSED_CHARS {
+                bail!("unparsed line exceeds {MAX_UNPARSED_CHARS} chars");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What folding a reading onto an existing document decided.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FoldOutcome {
@@ -61,6 +116,7 @@ pub fn fold_reading(
     if place == 0 {
         bail!("event place must be 1 or more");
     }
+    reading.validate()?;
     let new_obs = parse_stamp(&reading.observed_at)
         .ok_or_else(|| anyhow::anyhow!("invalid reading observed_at"))?;
 

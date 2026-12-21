@@ -98,7 +98,7 @@ pub fn check_label(l: &str) -> Result<()> {
     }
 }
 
-fn check_profile(p: &str) -> Result<()> {
+pub(crate) fn check_profile(p: &str) -> Result<()> {
     let ok = (1..=23).contains(&p.len())
         && p.starts_with(|c: char| c.is_ascii_lowercase())
         && p.bytes()
@@ -110,7 +110,7 @@ fn check_profile(p: &str) -> Result<()> {
     }
 }
 
-fn check_user(u: &str) -> Result<()> {
+pub(crate) fn check_user(u: &str) -> Result<()> {
     let ok = (1..=32).contains(&u.len())
         && u.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && u.bytes()
