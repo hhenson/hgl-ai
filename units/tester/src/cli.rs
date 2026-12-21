@@ -114,15 +114,22 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     served?;
     display(json!({"stopped":true}))
 }
-fn override_body(args: &[String]) -> Result<Value> {
-    let [way, id, rest @ ..] = args else {
-        bail!("override WAY ITEM --reason REASON")
+fn override_args(args: &[String]) -> Result<(Value, Option<&str>)> {
+    let [way, item, rest @ ..] = args else {
+        bail!("override WAY ITEM --reason REASON [--thread THREAD] [--id ID]")
     };
-    let mut b = json!({"way":way,"item":{"id":id}});
+    let mut b = json!({"way":way,"item":{"id":item}});
+    let mut request_id = None;
     let mut tail = rest;
     while let [flag, value, rest @ ..] = tail {
         match flag.as_str() {
             "--reason" => b["reason"] = value.clone().into(),
+            "--thread" => b["thread"] = value.clone().into(),
+            "--id" => {
+                ensure!(request_id.is_none(), "duplicate --id");
+                ensure!(hgl_ai_kit::hub::is_id(value), "invalid request id");
+                request_id = Some(value.as_str());
+            }
             _ => bail!("unexpected option {flag}"),
         }
         tail = rest;
@@ -131,14 +138,14 @@ fn override_body(args: &[String]) -> Result<Value> {
         tail.is_empty() && b["reason"].as_str().is_some_and(|s| !s.trim().is_empty()),
         "override requires --reason"
     );
-    Ok(b)
+    Ok((b, request_id))
 }
-async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
-    let request = if cmd == "override" && !args.is_empty() {
-        Some(override_body(args)?)
-    } else {
-        request
-    };
+pub(crate) async fn client(
+    h: &dyn Hub,
+    cmd: &str,
+    args: &[String],
+    request: Option<Value>,
+) -> Result<Done> {
     match cmd {
         "list" | "flakes" => {
             let mut rows = records(h).await?;
@@ -162,7 +169,11 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
             Ok(Done::new(r, crate::summary::render(&s)))
         }
         "run" | "again" | "log" | "override" => {
-            let mut b = request.unwrap_or_else(|| json!({}));
+            let (mut b, request_id) = if cmd == "override" && !args.is_empty() {
+                override_args(args)?
+            } else {
+                (request.unwrap_or_else(|| json!({})), None)
+            };
             ensure!(b.is_object(), "expected a request object");
             let mut args = if cmd == "override" {
                 [].iter()
@@ -206,12 +217,15 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 check_build_id(b["id"].as_str().context("run id")?)?;
             }
             let version = if cmd == "override" { 2 } else { 1 };
-            let draft = Draft::new(format!("req.tester.{cmd}"), b).v(version);
-            let reply = match h
+            let mut draft = Draft::new(format!("req.tester.{cmd}"), b).v(version);
+            if let Some(id) = request_id {
+                draft = draft.id(id);
+            }
+            let (id, reply) = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))
                 .await?
             {
-                Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?.1,
+                Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
                 Answer::NoAnswer { id } => bail!("outcome unknown for {id}"),
             };
             ensure!(
@@ -219,6 +233,9 @@ async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>)
                 "{}",
                 reply.reason.unwrap_or_default()
             );
+            if cmd == "override" {
+                return display(reply.body(&id));
+            }
             let v = reply.value.unwrap_or_default();
             if let Some(id) = v["id"].as_str() {
                 return Ok(Done::new(v.clone(), id));

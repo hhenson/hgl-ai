@@ -5,6 +5,12 @@ use futures::StreamExt;
 use hgl_ai_kit::testing::player::Player;
 use std::path::Path;
 
+impl Worker {
+    pub(crate) fn run_cancel(&self, id: &str) -> Cancel {
+        self.active.lock().unwrap()[id].0.clone()
+    }
+}
+
 fn worker(root: &Path) -> Worker {
     let cfg = serde_json::from_value(json!({
         "host":"test-a", "root":root, "contracts":"unused",

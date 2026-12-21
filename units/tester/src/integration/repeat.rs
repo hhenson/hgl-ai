@@ -4,6 +4,7 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 mod cut;
+mod overrides;
 mod replay;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {

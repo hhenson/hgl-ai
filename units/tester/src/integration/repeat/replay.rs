@@ -31,6 +31,7 @@ async fn fresh_redelivery_retries_each_entry_read_after_restart() {
             "doc.tester.run.{}",
             ov["body"]["item"]["id"].as_str().unwrap()
         );
+        let original = h.doc_get(&leader).await.unwrap().unwrap().value;
         let place = p.give_raw("override.tester.v2", &ov).unwrap();
         let err = service.join().await.unwrap_err();
         assert!(err.to_string().contains(&record), "{err}");
@@ -64,6 +65,7 @@ async fn fresh_redelivery_retries_each_entry_read_after_restart() {
         w.drained().await;
         let changes = events(&p, "evt.tester.override");
         assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].body["before"], original);
         assert_eq!(changes[0].body["after"]["id"], SUCCESSOR);
         assert_eq!(events(&p, "evt.tester.verdict").len(), 2);
         assert_eq!(events(&p, "req.builder.artifact").len(), 4);

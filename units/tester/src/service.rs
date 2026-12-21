@@ -239,14 +239,14 @@ async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
 }
 
 // A delivery can resume after the override took effect but before the
-// kit recorded its answer. Only a definitive read can justify refusal.
-async fn override_read<T, F: Future<Output = Result<T>>>(
+// kit recorded its answer. Retry reads and idempotent operations only.
+async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     h: &dyn Hub,
     id: &str,
-    read: impl Fn() -> F,
+    operation: impl Fn() -> F,
 ) -> Result<T> {
     let attempt = || async {
-        match read().await {
+        match operation().await {
             Err(e)
                 if matches!(
                     e.downcast_ref::<HubError>(),
@@ -261,11 +261,27 @@ async fn override_read<T, F: Future<Output = Result<T>>>(
     match attempt().await {
         Ok(result) => result,
         Err(e) => {
-            tracing::warn!(%id, %e, "override read needs recovery");
+            tracing::warn!(%id, %e, "override needs recovery");
             let clock = h.clock();
             let start = clock.now();
             retry_on_clock(clock, start, id, std::future::pending(), attempt).await
         }
+    }
+}
+
+// The kit binds the request ID to the fixed envelope and body. Preserve
+// the original value under that same ID before changing the run, even
+// if the kit's later override record write is lost.
+async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Value> {
+    let name = format!("doc.tester.override-before.{request}");
+    match h.doc_create(&name, run.clone()).await {
+        Ok(_) => Ok(run.clone()),
+        Err(HubError::Conflict { .. }) => {
+            let saved = h.doc_get(&name).await?.context("missing original run")?;
+            ensure!(saved.value["id"] == run["id"], "override names another run");
+            Ok(saved.value)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -710,7 +726,7 @@ impl Worker {
         let read_leader = || get(h.as_ref(), work(old));
         // Serialize a successful read with submission, releasing intake
         // between attempts if the hub is unavailable.
-        let (mut reserved, mut leader) = override_read(h.as_ref(), work(old), || async {
+        let (mut reserved, mut leader) = retry_unreachable(h.as_ref(), work(old), || async {
             let guard = self.intake.lock().await;
             Ok((guard, read_leader().await?))
         })
@@ -823,14 +839,18 @@ impl Worker {
     }
     async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
         let id = field(&m.body["item"], "id")?;
-        let d = override_read(h.as_ref(), id, || get(h.as_ref(), id)).await?;
+        let d = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
+        let before = retry_unreachable(h.as_ref(), id, || {
+            override_before(h.as_ref(), &m.env.id, &d.value)
+        })
+        .await?;
         let mut change = Changed {
-            before: Some(d.value.clone()),
+            before: Some(before),
             ..Changed::default()
         };
         match ov.way.as_str() {
             "end" => {
-                let ended = self.end(h.as_ref(), id).await?;
+                let ended = retry_unreachable(h.as_ref(), id, || self.end(h.as_ref(), id)).await?;
                 change.revision = Some(ended.revision.0);
                 change.after = Some(ended.value)
             }
