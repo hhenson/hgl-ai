@@ -11,7 +11,7 @@ pub struct Table {
     replacement_only: BTreeMap<(String, u64), Row>,
     links: BTreeMap<(String, u64), Task>,
     history: BTreeMap<((String, u64), String), Task>,
-    pending_ready: BTreeMap<(String, u64), BTreeMap<String, Task>>,
+    pending_ready: BTreeMap<(String, u64), BTreeMap<String, PendingReady>>,
     first_link: BTreeMap<(String, u64), Task>,
     first_head_link: BTreeMap<((String, u64), String), Task>,
     review_tasks: BTreeMap<((String, u64), u64), Task>,
@@ -391,10 +391,14 @@ impl Table {
                     || (!self.heads.seen.contains(&(key.clone(), h.into()))
                         && !self.history.contains_key(&(key.clone(), h.into()))))
             {
+                let ready = PendingReady {
+                    task: t,
+                    place: e.msg.place.seq,
+                };
                 self.pending_ready
                     .entry(key.clone())
                     .or_default()
-                    .insert(h.into(), t);
+                    .insert(h.into(), ready);
             }
             if self.link(&key).is_none() {
                 self.orphans.insert(key.clone());
@@ -423,7 +427,7 @@ impl Table {
                 // pushes eligible for a later confirmation.
                 e.confirmed_ready = heads
                     .remove(h)
-                    .filter(|t| e.task().is_none_or(|named| &named == t));
+                    .filter(|ready| e.task().is_none_or(|named| named == ready.task));
                 if let Some(old) = self.rows.get(&key) {
                     heads.remove(text(&old.doc["head"]));
                 }
@@ -435,7 +439,7 @@ impl Table {
         let head = e.head();
         if let Some(t) = e
             .task()
-            .or_else(|| e.confirmed_ready.clone())
+            .or_else(|| e.confirmed_ready.as_ref().map(|ready| ready.task.clone()))
             .filter(|t| t.repo == repo)
         {
             self.links.insert(key.clone(), t);

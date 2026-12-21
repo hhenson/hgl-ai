@@ -100,6 +100,14 @@ struct Assignment {
     ended: bool,
     row: Value,
 }
+// The decision, delivery and admission can describe the same work.
+// Keep its first EVT place even when the seat changes.
+enum NoteState {
+    Pending(u64),
+    Stale,
+    Retired,
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Wait {
     Note(String, String),
@@ -119,7 +127,10 @@ enum Wait {
     },
     Gate,
     Ready,
-    Owner,
+    Owner {
+        place: u64,
+        ask: Option<String>,
+    },
     Landing,
 }
 
@@ -130,7 +141,7 @@ pub(super) struct Work {
     pending: BTreeMap<u64, Assignment>,
     pub(super) evidence: Admissions,
     closed_through: u64,
-    retired_notes: BTreeSet<String>,
+    note_states: BTreeMap<String, NoteState>,
     sendbacks: BTreeSet<String>,
     closed_notes: BTreeSet<u64>,
     turns: BTreeMap<String, (String, String)>,
@@ -270,8 +281,12 @@ impl Work {
         self.waiting
             .insert(key, (on.into(), single_line(detail, 200)));
     }
-    fn await_turn(&mut self, kind: &str, id: &str, seat: &str) {
-        if self.retired_notes.contains(id) {
+    fn await_turn(&mut self, kind: &str, id: &str, seat: &str, place: u64) {
+        let state = self
+            .note_states
+            .entry(id.into())
+            .or_insert(NoteState::Pending(place));
+        if matches!(state, NoteState::Retired) {
             return;
         }
         let key = Wait::Note(id.into(), seat.into());
@@ -283,7 +298,7 @@ impl Work {
         }
     }
     fn retire_note(&mut self, id: &str) {
-        self.retired_notes.insert(id.into());
+        self.note_states.insert(id.into(), NoteState::Retired);
         self.waiting
             .retain(|k, _| !matches!(k,Wait::Note(note,_) if note==id));
     }
@@ -313,20 +328,35 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } if *n == number))
     }
-    fn unblock(&mut self) {
-        self.waiting.remove(&Wait::Owner);
+    fn block(&mut self, e: &Event, detail: &str) {
+        let place = e.msg.place.seq;
+        self.unblock(place);
+        let ask = e.about["ask"].as_str().map(str::to_owned);
+        self.wait(Wait::Owner { place, ask }, "owner", detail);
     }
-    fn ready(&mut self) {
-        self.unblock();
+    fn unblock(&mut self, origin: u64) {
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Owner { place, .. } if *place < origin));
+    }
+    fn resume_note(&mut self, id: &str, place: u64) {
+        match self.note_states.get(id) {
+            Some(NoteState::Retired | NoteState::Stale) => {}
+            Some(NoteState::Pending(first)) => self.unblock(*first),
+            None => self.unblock(place),
+        }
+    }
+    fn ready(&mut self, place: u64) {
+        self.unblock(place);
         self.fixing = false;
         self.wait(Wait::Ready, "review", "");
     }
-    fn decision(&mut self, e: &Event) {
+    fn decision(&mut self, e: &Event, current: bool) {
         let b = e.b;
         if b["state"] != "applied" {
             return;
         }
         let action = text(&b["action"]);
+        let place = e.msg.place.seq;
         let note = &b["note"];
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
         let to = fleet::address(b.get("to").filter(|v| v.is_string()).unwrap_or(worker));
@@ -342,22 +372,34 @@ impl Work {
         }
         match action {
             "land" => {
-                self.unblock();
+                self.unblock(place);
                 self.landing = true;
             }
-            "block" | "park" | "escalate" => self.wait(Wait::Owner, "owner", text(&b["reason"])),
-            "unblock" => self.unblock(),
+            "block" | "park" | "escalate" => self.block(e, text(&b["reason"])),
+            "unblock" => self.unblock(place),
             action if directed(action) => {
-                // A decision can arrive after the turn it started has blocked.
-                if !self.retired_notes.contains(text(&note["id"])) {
-                    self.unblock();
-                }
+                // An assignment may name the head without the PR number.
+                let current = current
+                    && e.head()
+                        .zip(self.row["pr"]["head"].as_str())
+                        .is_none_or(|(given, selected)| given == selected);
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
                 if let Some(id) = note["id"].as_str() {
-                    self.await_turn(action, id, &to)
-                } else if worker.is_object() {
+                    self.await_turn(action, id, &to, place);
+                    if current {
+                        self.resume_note(id, place);
+                    } else if let Some(state @ NoteState::Pending(_)) = self.note_states.get_mut(id)
+                    {
+                        *state = NoteState::Stale;
+                    }
+                    return;
+                }
+                if current {
+                    self.unblock(place);
+                }
+                if worker.is_object() {
                     self.wait(
                         Wait::Bound(to),
                         if matches!(action, "review" | "signoff") {
@@ -372,7 +414,7 @@ impl Work {
             _ => {}
         }
     }
-    fn turn(&mut self, e: &Event) {
+    fn turn(&mut self, e: &Event, current: bool) {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
@@ -382,12 +424,21 @@ impl Work {
                 .or(e.msg.env.seat.as_deref())
                 .or_else(|| control_name(&b["seat"]))
                 .unwrap_or(&seat);
+            let kind = text(&n["kind"]);
+            // Control inbox traffic can mention a task without resuming it.
+            if current
+                && b["phase"] == "started"
+                && (directed(kind)
+                    || (b["seat"]["kind"] == "worker"
+                        && matches!(kind, "answer" | "report" | "build" | "test")))
+            {
+                self.resume_note(text(&n["id"]), e.msg.place.seq);
+            }
             self.retire_note(text(&n["id"]));
-            self.note(n, text(&n["kind"]), recipient, false, &e.stamp);
+            self.note(n, kind, recipient, false, &e.stamp);
         }
         match text(&b["phase"]) {
             "started" => {
-                self.unblock();
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(seat.clone()));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
@@ -422,7 +473,7 @@ impl Work {
                 } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
                     self.wait(Wait::Allowance(seat), "allowance", "");
                 } else if b["outcome"] == "blocked" {
-                    self.wait(Wait::Owner, "owner", "");
+                    self.block(e, "");
                 }
             }
             _ => {}
@@ -462,15 +513,20 @@ impl Work {
                 }
                 _ => {}
             },
-            "evt.coordinator.decision" => self.decision(e),
-            "evt.owner.answer" => self.unblock(),
-            "evt.bridge.turn" => self.turn(e),
+            "evt.coordinator.decision" => self.decision(e, current),
+            "evt.owner.answer" => {
+                // The task alone cannot distinguish two owner questions.
+                self.waiting.retain(
+                    |key, _| !matches!(key, Wait::Owner { ask: Some(ask), .. } if b["id"] == *ask),
+                );
+            }
+            "evt.bridge.turn" => self.turn(e, current),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
                 self.holds.remove(&seat);
                 match text(&b["state"]) {
                     "bound" => {
-                        self.unblock();
+                        self.unblock(e.msg.place.seq);
                         if let Some(binding) = fleet.binding(&b["seat"]) {
                             self.bind(&b["seat"], binding);
                         }
@@ -498,7 +554,12 @@ impl Work {
                 if kind == "sendback" && self.sendbacks.insert(text(&b["note"]).into()) {
                     self.fixing = true
                 }
-                self.await_turn(kind, text(&b["note"]), &fleet::address(&b["seat"]));
+                self.await_turn(
+                    kind,
+                    text(&b["note"]),
+                    &fleet::address(&b["seat"]),
+                    e.msg.place.seq,
+                );
             }
             "evt.bridge.note" if b["state"] == "ended" => {
                 let id = text(&b["note"]);
@@ -510,8 +571,8 @@ impl Work {
                     _ => {}
                 }
             }
-            "evt.roles.ready" => self.ready(),
-            "evt.roles.blocked" => self.wait(Wait::Owner, "owner", "blocked"),
+            "evt.roles.ready" => self.ready(e.msg.place.seq),
+            "evt.roles.blocked" => self.block(e, "blocked"),
             "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
             "evt.roles.receipt" | "evt.roles.signoff" => {
                 let kind = if e.kind == "evt.roles.receipt" {
@@ -731,8 +792,11 @@ impl Work {
         }
         self.update_pr(t, table);
         let current = table.current(t, e);
-        if current && e.confirmed_ready.as_ref() == Some(t) {
-            self.ready();
+        if current
+            && let Some(ready) = &e.confirmed_ready
+            && &ready.task == t
+        {
+            self.ready(ready.place);
         }
         // Occupancy follows NOTE places even if the PR is closed. A
         // completion settles the original work, even after a push or rebind.

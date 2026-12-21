@@ -88,6 +88,11 @@ impl Task {
     }
 }
 
+struct PendingReady {
+    task: Task,
+    place: u64,
+}
+
 struct Event<'a> {
     msg: &'a Message,
     kind: &'a str,
@@ -98,7 +103,7 @@ struct Event<'a> {
     stamp: String,
     folded: Value,
     admitted: Vec<Value>,
-    confirmed_ready: Option<Task>,
+    confirmed_ready: Option<PendingReady>,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
