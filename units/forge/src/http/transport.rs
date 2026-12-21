@@ -236,6 +236,12 @@ impl fmt::Debug for Reply {
 pub trait Transport: Send + Sync {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>>;
 
+    /// A create needs the body only on 201. Keep a rejection status even
+    /// if the server drops the connection before sending its error page.
+    fn send_create<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        self.send(request)
+    }
+
     /// For writes whose effect is checked separately. The status is the
     /// acknowledgement even if the response body never arrives.
     fn send_status<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<u16>> {
@@ -287,6 +293,16 @@ impl Transport for Http {
         Box::pin(async move { read_reply(self.response(request).await?, request.max).await })
     }
 
+    fn send_create<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        Box::pin(async move {
+            let response = self.response(request).await?;
+            if response.status() != reqwest::StatusCode::CREATED {
+                return Ok(Reply::new(response.status().as_u16(), ""));
+            }
+            read_reply(response, request.max).await
+        })
+    }
+
     fn send_status<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<u16>> {
         Box::pin(async move { Ok(self.response(request).await?.status().as_u16()) })
     }
@@ -311,16 +327,16 @@ impl Http {
         if let Some(body) = request.body {
             req = req
                 .header(reqwest::header::CONTENT_TYPE, JSON)
-                .body(serde_json::to_vec(body).map_err(|_| transport_error("bad body"))?);
+                .body(serde_json::to_vec(body).map_err(|_| Error::NotSent)?);
         }
         req.send().await.map_err(|e| {
-            transport_error(if e.is_timeout() {
-                "timed out"
-            } else if e.is_connect() {
-                "cannot connect"
+            if e.is_builder() || e.is_connect() {
+                Error::NotSent
+            } else if e.is_timeout() {
+                transport_error("timed out")
             } else {
-                "request failed"
-            })
+                transport_error("request failed")
+            }
         })
     }
 }

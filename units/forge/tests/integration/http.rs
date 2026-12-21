@@ -179,6 +179,32 @@ fn oversized_error(path: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn create_distinguishes_connection_refusal_rejection_and_a_lost_response() {
+    // Reserve a port without listening. No other process can accept this POST.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    let http = Http::new().unwrap();
+    let post = |url| Request::write(Method::Post, url, None, None, 1024);
+    assert!(matches!(
+        http.send_create(post(&url)).await,
+        Err(Error::NotSent)
+    ));
+
+    let (base, _) = serve(|_| {
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{"
+            .to_vec()
+    })
+    .await;
+    assert_eq!(http.send_create(post(&base)).await.unwrap().status, 429);
+
+    let (base, seen) = serve(|_| Vec::new()).await;
+    let err = http.send_create(post(&base)).await.unwrap_err();
+    assert!(!matches!(err, Error::NotSent));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_status_only_post_keeps_created_when_the_response_body_breaks() {
     let (base, _) = serve(|_| {
         b"HTTP/1.1 201 Created\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{".to_vec()

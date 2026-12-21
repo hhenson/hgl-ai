@@ -6,7 +6,7 @@ use crate::{
     invalid,
 };
 use hgl_ai_kit::{
-    Doc, Handled, Hub, Message,
+    Doc, Handled, Hub, Message, Revision,
     hub::{Seat, is_host, is_id, new_id},
 };
 use serde::{Deserialize, Serialize};
@@ -117,8 +117,8 @@ struct Intent {
     base: String,
     writer_id: u64,
     marker: String,
-    // A missing flag (including an older claim) is uncertain. Only a
-    // writer that has not attempted the POST may restore this proof.
+    // A missing flag (including an older claim) is uncertain. Only the
+    // claimant can restore it, with proof that no PR was created.
     #[serde(default)]
     unsent: bool,
     // A 201 supplies a constraint, not yet a verified binding.
@@ -139,6 +139,19 @@ struct Intent {
 }
 
 impl Intent {
+    // A later delivery cannot reconstruct the proof of non-creation.
+    // Retry an interrupted reset only at the original claim revision.
+    async fn restore(&mut self, hub: &dyn Hub, key: &str, claim: Revision) -> Result<()> {
+        self.unsent = true;
+        loop {
+            match hub.doc_update(key, json!(self), claim).await {
+                Ok(_) => return Ok(()),
+                Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
+                Err(_) => return Err(retry()),
+            }
+        }
+    }
+
     fn body(&self) -> String {
         format!(
             "Refs #{}\n\n<!-- forge-task-{} -->",
@@ -538,20 +551,14 @@ async fn apply(
                 .doc_update(&key, json!(intent), available)
                 .await
                 .map_err(|_| retry())?;
-            // The claim may have waited behind other hub writes. Check
-            // the live evidence again with no hub round trip before POST.
-            let checked = ready
-                .live(None)
-                .await
-                .and_then(|now| if now == base { Ok(()) } else { Err(retry()) });
-            if let Err(reason) = checked {
-                intent.unsent = true;
-                hub.doc_update(&key, json!(intent), claim)
-                    .await
-                    .map_err(|_| retry())?;
-                return Err(reason);
+            match ready.open(&mut intent, &base).await {
+                Ok(()) => (),
+                Err(provider::OpenFailure::Uncertain) => return Err(retry()),
+                Err(provider::OpenFailure::NotCreated(reason)) => {
+                    intent.restore(hub, &key, claim).await?;
+                    return Err(reason);
+                }
             }
-            ready.open(&mut intent).await?;
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await

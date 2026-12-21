@@ -1,6 +1,6 @@
 //! Forgejo checks and the single create operation for a task branch.
 use super::{
-    Assignment, ForgejoForge, Hub, Intent, Ready, Result, Tracking, record, refuse, retry,
+    Assignment, ForgejoForge, Handled, Hub, Intent, Ready, Result, Tracking, record, refuse, retry,
 };
 use crate::{
     MAX_JSON,
@@ -9,6 +9,11 @@ use crate::{
 };
 use hgl_ai_kit::hub::is_repo;
 use serde_json::{Value, json};
+
+pub(super) enum OpenFailure {
+    NotCreated(Handled),
+    Uncertain,
+}
 
 impl Assignment {
     pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
@@ -177,19 +182,32 @@ impl Ready<'_> {
         Ok(())
     }
 
-    pub(super) async fn open(&self, intent: &mut Intent) -> Result<()> {
+    pub(super) async fn open(
+        &self,
+        intent: &mut Intent,
+        base: &str,
+    ) -> std::result::Result<(), OpenFailure> {
+        use OpenFailure::{NotCreated, Uncertain};
+
+        // The claim may have waited behind other hub writes. Recheck
+        // live evidence with no hub round trip before the POST.
+        if self.live(None).await.map_err(NotCreated)? != base {
+            return Err(NotCreated(retry()));
+        }
         let body = json!({
             "title": format!("Task #{}",intent.issue),
             "body":intent.body(),
             "head":intent.branch,
             "base":intent.base
         });
-        let url = self.repo.url(&format!("{}/pulls", self.api()?));
+        let url = self
+            .repo
+            .url(&format!("{}/pulls", self.api().map_err(NotCreated)?));
         let authorization = self.repo.read_authorization();
         let reply = self
             .repo
             .transport
-            .send(Request::write(
+            .send_create(Request::write(
                 Method::Post,
                 &url,
                 Some(&body),
@@ -197,15 +215,29 @@ impl Ready<'_> {
                 MAX_JSON,
             ))
             .await
-            .map_err(|_| retry())?;
-        if reply.status != 201 {
-            return Err(retry());
+            .map_err(|err| match err {
+                crate::Error::NotSent => NotCreated(retry()),
+                _ => Uncertain,
+            })?;
+        match reply.status {
+            201 => (),
+            421 | 425 | 429 => return Err(NotCreated(retry())),
+            // Explicit request, permission, or protocol rejections. Avoid
+            // treating arbitrary client-range proxy codes as proof.
+            400..=407 | 409..=415 | 417 | 422..=424 | 426 | 428 | 431 | 451 | 501 | 505 => {
+                return Err(NotCreated(Handled::Refused(format!(
+                    "forge rejected PR creation (HTTP {})",
+                    reply.status
+                ))));
+            }
+            // A gateway or internal failure can follow a committed write.
+            _ => return Err(Uncertain),
         }
-        let made: Value = serde_json::from_str(&reply.body).map_err(|_| retry())?;
+        let made: Value = serde_json::from_str(&reply.body).map_err(|_| Uncertain)?;
         let number = made["number"]
             .as_u64()
             .filter(|&n| n > 0)
-            .ok_or_else(retry)?;
+            .ok_or(Uncertain)?;
         intent.created = Some(number);
         if let Some(head) = sha_at(&made, "/head/sha") {
             if Some(head) == sha_at(&made, "/base/sha") {

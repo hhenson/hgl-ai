@@ -57,7 +57,7 @@ pub enum Step {
     Unsupported(String),
 }
 
-type Handler = Box<dyn Fn(&Request<'_>) -> std::result::Result<Reply, String> + Send + Sync>;
+type Handler = Box<dyn Fn(&Request<'_>) -> Result<Reply> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Scripted {
@@ -80,10 +80,9 @@ impl Scripted {
     }
 
     /// A scripted transport backed by a handler function for any HTTP method.
-    /// An `Err(msg)` becomes a transport [`Error::Response`].
     pub fn handler(
         base: &str,
-        f: impl Fn(&Request<'_>) -> std::result::Result<Reply, String> + Send + Sync + 'static,
+        f: impl Fn(&Request<'_>) -> Result<Reply> + Send + Sync + 'static,
     ) -> Self {
         Self {
             base: base.trim_end_matches('/').to_owned(),
@@ -184,11 +183,7 @@ impl Transport for Scripted {
                 .push(Recorded::from_request(&request));
             match handler(&request) {
                 Ok(r) if r.body.len() > request.max => Err(Error::ResponseTooLarge),
-                Ok(r) => Ok(r),
-                Err(msg) => Err(Error::Response {
-                    what: "forge request".into(),
-                    msg,
-                }),
+                result => result,
             }
         } else if request.method != Method::Get {
             Err(Error::Unsupported("forge write".into()))
