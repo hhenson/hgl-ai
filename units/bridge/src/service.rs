@@ -373,17 +373,29 @@ impl RunningTurn {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy)]
+    enum ReplayPhase {
+        Proposing,
+        Confirming,
+        Confirmed,
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_late_retirement_proposal_does_not_block_closure() {
-        closure_during_retired_replay(false).await;
+        closure_during_retired_replay(ReplayPhase::Proposing).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_retirement_confirmation_does_not_block_closure() {
+        closure_during_retired_replay(ReplayPhase::Confirming).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn takeover_preserves_an_authorized_retirement_replay() {
-        closure_during_retired_replay(true).await;
+        closure_during_retired_replay(ReplayPhase::Confirmed).await;
     }
 
-    async fn closure_during_retired_replay(confirmed: bool) {
+    async fn closure_during_retired_replay(phase: ReplayPhase) {
         use kit::testing::player::{PLAYED_HOST, Player};
         let dir = tempfile::tempdir().unwrap();
         let opts = Options {
@@ -435,15 +447,22 @@ mod tests {
         };
         // These gates apply to the replay. Recording retirement creates the
         // journal, which does not pass the update gates.
-        let before_write = (!confirmed).then(|| p.hub.gate(&format!("put:{journal}")));
-        if confirmed {
-            p.hub.gate(&format!("wrote:{journal}")).open(); // Proposal reply.
-        }
-        let after_write = p.hub.gate(&format!("wrote:{journal}"));
+        let confirmed = matches!(phase, ReplayPhase::Confirmed);
+        let (before_write, mut after_write) = match phase {
+            ReplayPhase::Proposing => (Some(p.hub.gate(&format!("put:{journal}"))), None),
+            ReplayPhase::Confirming => {
+                p.hub.gate(&format!("put:{journal}")).open(); // Proposal.
+                (Some(p.hub.gate(&format!("put:{journal}"))), None)
+            }
+            ReplayPhase::Confirmed => {
+                p.hub.gate(&format!("wrote:{journal}")).open(); // Proposal reply.
+                (None, Some(p.hub.gate(&format!("wrote:{journal}"))))
+            }
+        };
         bridge.recover_retired().await.unwrap();
         match &before_write {
             Some(gate) => gate.reached().await,
-            None => after_write.reached().await,
+            None => after_write.as_ref().unwrap().reached().await,
         }
 
         let opts = Options {
@@ -472,8 +491,10 @@ mod tests {
             .until(|hub| hub.writes().iter().any(|write| write.name == mailbox))
             .await;
         if let Some(gate) = before_write {
+            let reply = p.hub.gate(&format!("wrote:{journal}"));
             gate.open();
-            after_write.reached().await;
+            reply.reached().await;
+            after_write = Some(reply);
         }
         p.connect("coordinator")
             .send_note(
@@ -512,7 +533,7 @@ mod tests {
             assert!(live.value.get("events").is_none());
         }
 
-        after_write.open();
+        after_write.unwrap().open();
         let (_, result) = bridge.state.retirements.join_next().await.unwrap().unwrap();
         assert!(result.is_err());
         assert!(successor.hub.fetch("pending").await.unwrap().is_none());

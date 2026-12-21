@@ -298,7 +298,7 @@ impl SeatRt {
         let now = bus.hub.clock().now();
         let name = format!("doc.bridge.seat.control.{}", cfg.name);
         let old = bus.hub.doc_get(&name).await?;
-        let mut value = old
+        let value = old
             .as_ref()
             .map(|d| d.value.clone())
             .unwrap_or_else(|| json!({"seat":cfg.seat(),"asks":[],"topics":[],"turns":[]}));
@@ -316,13 +316,28 @@ impl SeatRt {
         {
             return Ok(None);
         }
-        value["serving"] = json!(opts.host);
-        let fields = value.as_object_mut().unwrap();
-        fields.remove("retired");
-        fields.remove("retiring");
-        if !recovery::seat_write_fits(&value, old.as_ref().map_or(Revision(0), |doc| doc.revision))?
-        {
+        let mut claimed = recovery::claimed_value(&value, &opts.host);
+        if !recovery::seat_write_fits(
+            &claimed,
+            old.as_ref().map_or(Revision(0), |doc| doc.revision),
+        )? {
             return Ok(None);
+        }
+        let mut claimant = opts.host.clone();
+        if let Some(old) = &old
+            && value["events"]
+                .as_array()
+                .is_some_and(|events| !events.is_empty())
+        {
+            let Some(host) = recovery::fence_claim(bus, old, &opts.host).await? else {
+                return Ok(None);
+            };
+            if host != claimant {
+                // Finish the original contender's claim if it stopped after
+                // sealing replay. Its lease expires on the usual schedule.
+                claimed = recovery::claimed_value(&value, &host);
+                claimant = host;
+            }
         }
         let mut record = Record {
             name,
@@ -330,7 +345,7 @@ impl SeatRt {
             value: Value::Null,
             writing: None,
         };
-        if !record.save_if_current(bus, value).await? {
+        if !record.save_if_current(bus, claimed).await? || claimant != opts.host {
             return Ok(None);
         }
         let mut activity = Activity::load(

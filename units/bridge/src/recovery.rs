@@ -17,6 +17,8 @@ pub(super) struct Journal {
     retirement: Option<Claim>,
     #[serde(default)]
     proposal: Option<Proposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    takeover: Option<Claim>,
     #[serde(default)]
     pub attempts: BTreeMap<String, Claim>,
 }
@@ -52,6 +54,13 @@ pub(super) async fn read(bus: &Bus, seat: &str) -> Result<Journal> {
 }
 
 impl Journal {
+    fn claimant(&self, at: Revision) -> Option<&str> {
+        self.takeover
+            .as_ref()
+            .filter(|claim| claim.revision == at)
+            .map(|claim| claim.host.as_str())
+    }
+
     pub fn owner<'a>(&'a self, value: &'a Value, at: Option<Revision>) -> Option<&'a str> {
         if let Some(serving) = value.get("serving") {
             return serving.as_str();
@@ -60,6 +69,49 @@ impl Journal {
             .as_ref()
             .filter(|claim| at.is_some_and(|at| at > claim.revision))
             .map(|claim| claim.host.as_str())
+    }
+}
+
+pub(super) fn claimed_value(seat: &Value, host: &str) -> Value {
+    let mut value = seat.clone();
+    let fields = value.as_object_mut().unwrap();
+    fields.remove("retired");
+    fields.remove("retiring");
+    fields.insert("serving".into(), json!(host));
+    value
+}
+
+// Seal the source revision in the same journal that confirms replay. The
+// claimant must then use that exact revision for its seat CAS.
+pub(super) async fn fence_claim(bus: &Bus, seat: &Doc, host: &str) -> Result<Option<String>> {
+    let key = key(&seat.name);
+    loop {
+        let old = bus.hub.doc_get(&key).await?;
+        let mut journal = decode(&old)?;
+        if bus
+            .hub
+            .doc_get(&seat.name)
+            .await?
+            .is_none_or(|live| live.revision != seat.revision)
+        {
+            return Ok(None);
+        }
+        if let Some(claimant) = journal.claimant(seat.revision) {
+            return Ok(Some(claimant.into()));
+        }
+        journal.takeover = Some(Claim {
+            host: host.into(),
+            revision: seat.revision,
+        });
+        let previous = old.map(|doc| doc.revision);
+        match bus
+            .put(&key, serde_json::to_value(journal)?, previous)
+            .await
+        {
+            Ok(_) => return Ok(Some(host.into())),
+            Err(kit::HubError::Conflict { .. }) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -102,6 +154,21 @@ async fn update(bus: &Bus, seat: &Record, change: Change<'_>) -> Result<Revision
                 && journal.owner(&live.value, Some(live.revision)) == Some(host),
             "seat changed"
         );
+        if let Some(claimant) = journal.claimant(live.revision) {
+            // Complete an interrupted claim using the reserved seat revision.
+            // The contender already checked that this value fits.
+            match bus
+                .put(
+                    &seat.name,
+                    claimed_value(&live.value, claimant),
+                    Some(live.revision),
+                )
+                .await
+            {
+                Ok(_) | Err(kit::HubError::Conflict { .. }) => anyhow::bail!("seat changed"),
+                Err(error) => return Err(error.into()),
+            }
+        }
         journal
             .attempts
             .retain(|id, _| events::pending_row(&live.value, id).is_some());
@@ -168,9 +235,50 @@ pub(super) async fn retire(bus: &Bus, seat: &Record) -> Result<()> {
 }
 
 pub(super) async fn authorize(bus: &Bus, seat: &Record, id: &str) -> Result<Revision> {
-    // A proposal can commit after the seat moves. Admission sees only
-    // confirmed attempts, and confirmation reads the seat after the proposal
-    // commits. An earlier confirmed attempt stays visible during a retry.
+    // Keep an earlier confirmed attempt visible during a retry. A claim
+    // seals the journal before changing the seat, fencing either CAS.
     let revision = update(bus, seat, Change::Propose(id)).await?;
     update(bus, seat, Change::Confirm(id, revision)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::testing::player::{PLAYED_HOST, Player};
+
+    #[tokio::test(start_paused = true)]
+    async fn replay_completes_an_interrupted_claim() {
+        let contracts = ["../../contracts".into()];
+        let p = Player::new(&contracts).unwrap();
+        let holder = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(Contracts::open(&contracts).unwrap())),
+            publications: Default::default(),
+        };
+        let key = "doc.bridge.seat.control.desk";
+        let value = json!({"seat":{"kind":"control","name":"desk"},
+            "serving":PLAYED_HOST,"asks":[],"events":[{"id":"pending"}]});
+        let revision = holder.hub.doc_create(key, value.clone()).await.unwrap();
+        let record = Record {
+            name: key.into(),
+            revision: Some(revision),
+            value,
+            writing: None,
+        };
+        let successor = Bus {
+            hub: p.connect("bridge.second"),
+            ..holder.clone()
+        };
+        let seat = successor.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(
+            fence_claim(&successor, &seat, "second").await.unwrap(),
+            Some("second".into())
+        );
+        // The successor stops before writing the seat. Replay finishes the
+        // claim and loses authority over the draft.
+        assert!(authorize(&holder, &record, "pending").await.is_err());
+        let live = holder.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(live.value, claimed_value(&record.value, "second"));
+        assert!(read(&holder, key).await.unwrap().attempts.is_empty());
+    }
 }
