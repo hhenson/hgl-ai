@@ -176,6 +176,10 @@ impl Journal {
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
+        if self.queue.redelivery(msg, intake) {
+            // Confirm ownership again before returning the previous success.
+            return self.refresh().await;
+        }
         let mut queue = self.queue.clone();
         queue.apply(msg, intake)?;
         self.save(queue, self.attempt.clone()).await

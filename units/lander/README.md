@@ -7,7 +7,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/land/queue.rs` supplies the fold, order and age of pending asks.
   The private dispatch document holds REQ order, the task binding, any
   active drop and the saved attempt under one kit lease (#2480). Only
-  fenced writes advance that state. The public projection and pending
+  fenced writes advance that state. The serial request handler can retry
+  the last saved delivery after a lost acknowledgment without renewing
+  or recreating the ask. The public projection and pending
   display sort by intake time and PR. Tests supply intake pending #2915.
 - `crates/proto/src/review_{facts,policy,judge}.rs` supply the judgement and dated
   fixtures. Check the rules document against its retained hub revision.

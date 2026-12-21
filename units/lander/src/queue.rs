@@ -7,6 +7,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const OVERDUE_AFTER: u64 = 30 * 60;
@@ -33,6 +34,7 @@ pub struct Queue {
     repo: String,
     asks: Vec<LandAsk>,
     through: u64,
+    last_delivery: Option<[u8; 32]>,
     dropping: Option<LandAsk>,
 }
 
@@ -151,6 +153,7 @@ impl Queue {
             repo: repo.into(),
             asks: vec![],
             through: 0,
+            last_delivery: None,
             dropping: None,
         })
     }
@@ -162,6 +165,7 @@ impl Queue {
     pub fn restore(repo: &str, value: &Value) -> Result<Self> {
         let asks = entries(repo, value)?;
         let through = value["through"].as_u64().context("missing REQ position")?;
+        let last_delivery = Option::deserialize(&value["last_delivery"])?;
         ensure!(
             through >= asks.len() as u64 && !asks.iter().skip(1).any(|a| a.under_way),
             "invalid dispatch order"
@@ -178,6 +182,7 @@ impl Queue {
             repo: repo.into(),
             asks,
             through,
+            last_delivery,
             dropping,
         })
     }
@@ -190,6 +195,26 @@ impl Queue {
 
     pub fn document(&self) -> Value {
         json!({"repo":self.repo,"asks":self.display_order()})
+    }
+
+    // The serial request handler can stop between its fenced save and ack.
+    // A same-head renewal keeps the first ask's ID and time, so the front
+    // alone cannot identify the delivery that last changed it.
+    fn delivery(m: &Message, intake: Time) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(m.place.seq.to_be_bytes())
+            .chain_update(intake.timestamp().to_be_bytes())
+            .chain_update(intake.timestamp_subsec_nanos().to_be_bytes())
+            .chain_update(m.encode())
+            .finalize()
+            .into()
+    }
+
+    pub(crate) fn redelivery(&self, m: &Message, intake: Time) -> bool {
+        m.place.stream == hub::memory::REQUESTS
+            && self.through > 0
+            && m.place.seq == self.through
+            && self.last_delivery == Some(Self::delivery(m, intake))
     }
 
     /// Fold only after request deduplication. While a push is unresolved, settle it
@@ -234,22 +259,22 @@ impl Queue {
         );
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
             current.bump()?;
-            self.through = m.place.seq;
-            return Ok(());
+        } else {
+            self.asks.retain(|ask| ask.pr != pr);
+            self.asks.push(LandAsk {
+                repo: self.repo.clone(),
+                pr,
+                issue,
+                head: head.clone(),
+                asked_at: Time::from_timestamp(intake.timestamp(), 0)
+                    .expect("whole second of valid intake"),
+                request: env.id.clone(),
+                revision: 1,
+                under_way: false,
+            });
         }
-        self.asks.retain(|ask| ask.pr != pr);
-        self.asks.push(LandAsk {
-            repo: self.repo.clone(),
-            pr,
-            issue,
-            head: head.clone(),
-            asked_at: Time::from_timestamp(intake.timestamp(), 0)
-                .expect("whole second of valid intake"),
-            request: env.id.clone(),
-            revision: 1,
-            under_way: false,
-        });
         self.through = m.place.seq;
+        self.last_delivery = Some(Self::delivery(m, intake));
         Ok(())
     }
 

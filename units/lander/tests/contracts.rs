@@ -451,6 +451,7 @@ async fn lease_takeover_preserves_task_and_fences_an_old_holder() -> anyhow::Res
     .unwrap();
     let time = parse_stamp("20261219T101300Z").unwrap();
     first.enqueue(&m, time).await?;
+    let original = m.clone();
     let expected: Value = serde_json::from_str(include_str!(
         "../../../contracts/lander/doc.lander.queue.v1.examples/ok/coordinator-task.json"
     ))?;
@@ -477,9 +478,102 @@ async fn lease_takeover_preserves_task_and_fences_an_old_holder() -> anyhow::Res
     }
     assert_eq!(second.queue().document(), expected);
     assert_eq!(second.withdraw(&item).await?, Withdrawal::Removed);
+    second.enqueue(&original, time).await?;
+    assert!(second.queue().asks().is_empty());
     m.env.about.as_mut().unwrap().issue = Some(34);
     second.enqueue(&m, time).await?;
     assert_eq!(second.queue().asks()[0].task(), 34);
     assert!(second.queue().document()["asks"][0].get("issue").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retained_request_after_save_before_ack_replays_the_same_decision() -> anyhow::Result<()> {
+    use futures::StreamExt;
+    use hgl_ai_kit::{Clock, Draft};
+    use std::sync::Arc;
+
+    let (hub, clock) = MemoryHub::scripted();
+    hub.rights(&toml::from_str(include_str!(
+        "../../../contracts/lander/hub.toml"
+    ))?);
+    clock.set(intake());
+    let h = Arc::new(hub.connect("lander"));
+    let sender = hub.connect("coordinator");
+    let ttl = chrono::Duration::seconds(30);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let mut requests = h.requests("lander").await?;
+    // A second request for the same head renews the queue entry but keeps
+    // the initial request id and intake, even after a process restart.
+    let ask = |id: &str| {
+        Draft::new("req.lander.land", request().body)
+            .id(id)
+            .about(request().env.about.unwrap())
+    };
+    let until = intake() + chrono::Duration::minutes(5);
+    let initial = tokio::select! {
+        r=sender.request(ask("initial"),until)=>panic!("ended before delivery {r:?}"),
+        d=requests.next()=>d.unwrap()?,
+    };
+    first
+        .enqueue(initial.message.as_ref().unwrap(), intake())
+        .await?;
+    initial.ack().await?;
+    clock.advance(chrono::Duration::seconds(7));
+    let renewed = clock.now();
+    let delivery = tokio::select! {
+        r=sender.request(ask("renew"),until)=>panic!("ended before delivery {r:?}"),
+        d=requests.next()=>d.unwrap()?,
+    };
+    let m = delivery.message.as_ref().unwrap();
+    first.enqueue(m, renewed).await?;
+    let saved = first.queue().clone();
+    let front = &saved.asks()[0];
+    assert_eq!(front.request, "initial");
+    assert_eq!(front.revision, 2);
+    assert_eq!(front.asked_at, intake());
+    assert!(
+        !saved
+            .document()
+            .as_object()
+            .unwrap()
+            .contains_key("last_delivery")
+    );
+
+    drop(requests);
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert!(first.enqueue(m, renewed).await.is_err());
+    // A retry before acknowledgment joins the still retained record.
+    sender.request(ask("renew"), clock.now()).await?;
+    hub.redeliver(&m.place);
+    let mut reopened = h.requests("lander").await?;
+    let again = reopened.next().await.unwrap()?;
+    assert_eq!(again.delivered, 2);
+    let replay = again.message.as_ref().unwrap();
+    assert_eq!(replay, m);
+    assert_eq!(next.queue(), &saved);
+    assert!(
+        next.enqueue(initial.message.as_ref().unwrap(), intake())
+            .await
+            .is_err()
+    );
+    let mut conflict = replay.clone();
+    conflict.body = json!({"thread":"conflict"});
+    assert!(next.enqueue(&conflict, renewed).await.is_err());
+    assert!(next.enqueue(replay, clock.now()).await.is_err());
+    next.enqueue(replay, renewed).await?;
+    assert_eq!(next.queue(), &saved);
+    again.ack().await?;
+    let later = tokio::select! {
+        r=sender.request(ask("fresh"),until)=>panic!("ended before delivery {r:?}"),
+        d=reopened.next()=>d.unwrap()?,
+    };
+    let fresh = later.message.as_ref().unwrap();
+    assert_eq!(fresh.env.id, "fresh");
+    assert!(fresh.place.seq > replay.place.seq);
+    next.enqueue(fresh, clock.now()).await?;
+    later.ack().await?;
+    assert_eq!(next.queue().asks()[0].revision, 3);
     Ok(())
 }
