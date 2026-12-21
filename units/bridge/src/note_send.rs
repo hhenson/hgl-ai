@@ -727,6 +727,7 @@ mod relay_tests {
         let read = format!("get:{key}");
         hub.gate(&read).open(); // The first retry's prepare phase.
         hub.gate(&read).open(); // Check the seat before recording authorization.
+        hub.gate(&read).open(); // Confirm the proposal against the seat.
         let publish = hub.gate(&read);
         let first = handler.send(&message);
         tokio::pin!(first);
@@ -764,6 +765,7 @@ mod relay_tests {
         let read = format!("get:{key}");
         hub.gate(&read).open(); // The first retry's prepare phase.
         hub.gate(&read).open(); // Authorization checks the seat.
+        hub.gate(&read).open(); // Confirmation checks the seat again.
         let first_publish = hub.gate(&read);
         let first = handler.send(&message);
         tokio::pin!(first);
@@ -774,6 +776,7 @@ mod relay_tests {
 
         hub.gate(&read).open(); // The second retry's prepare phase.
         hub.gate(&read).open(); // Authorization checks the seat.
+        hub.gate(&read).open(); // Confirmation checks the seat again.
         let second_publish = hub.gate(&read);
         let second = handler.send(&message);
         tokio::pin!(second);
@@ -799,6 +802,7 @@ mod relay_tests {
         let read = format!("get:{key}");
         hub.gate(&read).open(); // Prepare.
         hub.gate(&read).open(); // Authorization checks the seat.
+        hub.gate(&read).open(); // Confirmation checks the seat again.
         let publish = hub.gate(&read);
         let replay = handler.send(&message);
         tokio::pin!(replay);

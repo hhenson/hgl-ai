@@ -373,6 +373,156 @@ impl RunningTurn {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn a_late_retirement_proposal_does_not_block_closure() {
+        closure_during_retired_replay(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_preserves_an_authorized_retirement_replay() {
+        closure_during_retired_replay(true).await;
+    }
+
+    async fn closure_during_retired_replay(confirmed: bool) {
+        use kit::testing::player::{PLAYED_HOST, Player};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            host: PLAYED_HOST.into(),
+            roles: "roles".into(),
+            data_dir: dir.path().into(),
+            contracts: "../../contracts".into(),
+            models: Default::default(),
+        };
+        let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(
+                Contracts::open(std::slice::from_ref(&opts.contracts)).unwrap(),
+            )),
+            publications: Default::default(),
+        };
+        let key = "doc.bridge.seat.control.desk";
+        let journal = "doc.bridge.recovery.desk";
+        let about = json!({"repo":"demo","issue":12,"ask":"pending"});
+        let event = json!({"kind":"evt.roles.asked","v":1,"id":"pending","role":"designer",
+            "sender":bus.hub.identity(),"turn":"20261219T120000Z-first-desk-1","about":about,
+            "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+        let ask = json!({"id":"pending","event_id":"pending","kind":"debug","task":{"repo":"demo","issue":12}});
+        bus.hub
+            .doc_create(
+                key,
+                json!({"seat":{"kind":"control","name":"desk"},
+            "serving":PLAYED_HOST,"asks":[ask],"events":[event]}),
+            )
+            .await
+            .unwrap();
+        let rules = p
+            .connect("rules")
+            .doc_create(RULES, json!({}))
+            .await
+            .unwrap();
+        let mut bridge = Bridge {
+            drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
+            opts: opts.clone(),
+            boot: utc_stamp(bus.hub.clock().now()),
+            seats: BTreeMap::new(),
+            state: RunState {
+                retiring_docs: vec![key.into()],
+                ..Default::default()
+            },
+            turns: Turns::new(),
+            bus,
+        };
+        // These gates apply to the replay. Recording retirement creates the
+        // journal, which does not pass the update gates.
+        let before_write = (!confirmed).then(|| p.hub.gate(&format!("put:{journal}")));
+        if confirmed {
+            p.hub.gate(&format!("wrote:{journal}")).open(); // Proposal reply.
+        }
+        let after_write = p.hub.gate(&format!("wrote:{journal}"));
+        bridge.recover_retired().await.unwrap();
+        match &before_write {
+            Some(gate) => gate.reached().await,
+            None => after_write.reached().await,
+        }
+
+        let opts = Options {
+            host: "second".into(),
+            data_dir: dir.path().join("second"),
+            ..opts
+        };
+        let successor = Bus {
+            hub: p.connect("bridge.second"),
+            contracts: bridge.bus.contracts.clone(),
+            publications: Default::default(),
+        };
+        let cfg = SeatConfig {
+            name: "desk".into(),
+            role: "designer".into(),
+            text: String::new(),
+            binding: json!({"host":"second","account":"login","runtime":"codex","family":"gpt","model":"model-a"}),
+        };
+        let mut seat = SeatRt::take_seat(&opts, &successor, cfg)
+            .await
+            .unwrap()
+            .unwrap();
+        // B's prepare stays unanswered while A is unavailable.
+        let mailbox = format!("doc.bridge.replay.{PLAYED_HOST}");
+        p.hub
+            .until(|hub| hub.writes().iter().any(|write| write.name == mailbox))
+            .await;
+        if let Some(gate) = before_write {
+            gate.open();
+            after_write.reached().await;
+        }
+        p.connect("coordinator")
+            .send_note(
+                "desk",
+                Draft::new("note.closed", json!({"text":"Closed"}))
+                    .id("closed")
+                    .about(kit::About {
+                        repo: Some("demo".into()),
+                        issue: Some(12),
+                        ..Default::default()
+                    }),
+            )
+            .await
+            .unwrap();
+        let close = successor.hub.fetch("closed").await.unwrap().unwrap();
+        seat.on_delivery(&successor, Delivery::detached(close))
+            .await
+            .unwrap();
+        let state = RunState {
+            revision: rules.0,
+            ..Default::default()
+        };
+        let mut turns = Turns::new();
+        seat.start_next(&successor, &state, &opts, &mut turns)
+            .await
+            .unwrap();
+        turns.abort_all();
+        let live = successor.hub.doc_get(key).await.unwrap().unwrap();
+        assert_eq!(live.value["serving"], "second");
+        if confirmed {
+            assert!(live.value.get("turn").is_none());
+            assert_eq!(live.value["asks"], json!([ask]));
+        } else {
+            assert_eq!(live.value["turn"]["notes"], json!(["closed"]));
+            assert_eq!(live.value["asks"], json!([]));
+            assert!(live.value.get("events").is_none());
+        }
+
+        after_write.open();
+        let (_, result) = bridge.state.retirements.join_next().await.unwrap().unwrap();
+        assert!(result.is_err());
+        assert!(successor.hub.fetch("pending").await.unwrap().is_none());
+        assert_eq!(
+            successor.hub.doc_get(key).await.unwrap().unwrap().revision,
+            live.revision
+        );
+        seat.replays.shutdown().await;
+    }
+
     enum RetirementCase {
         MarkedHandoff,
         UnmarkedHandoff,

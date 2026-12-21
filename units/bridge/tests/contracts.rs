@@ -1535,6 +1535,7 @@ async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
     claimed.open();
     authorized.reached().await;
     h.p.hub.gate(&format!("get:{SEAT}")).open(); // Authorize in the recovery journal.
+    h.p.hub.gate(&format!("get:{SEAT}")).open(); // Confirm the proposal.
     let publish = h.p.hub.gate(&format!("get:{SEAT}"));
     authorized.open();
     publish.reached().await;

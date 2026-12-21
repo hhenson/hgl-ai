@@ -72,10 +72,11 @@ fresh ID requires the same record lock or a takeover. A successor that claims
 the seat before authorization can admit closure and remove the draft. On replay, the holder
 checks the retained envelope and body. For a missing event, the sender checks
 durable authorization before publishing, using the replay mailbox after a move.
-The holder writes a per-event authorization in the recovery document after
-the sender confirms readiness and protocol support. Seat refreshes leave
-the authorization intact. The original sender serializes attempts for each
-ID and fences stale snapshots with the latest authorization. Denial can
+After the sender confirms readiness and protocol support, the holder
+proposes authorization in the recovery document and confirms it after
+rechecking seat ownership. Closure waits only on confirmed authorizations.
+Seat refreshes leave the authorization intact. The original sender serializes
+attempts for each ID and fences stale snapshots with the latest authorization. Denial can
 settle only while that attempt remains current. On full legacy records,
 admission also checks the recovery document, allowing replay without
 adding a publication flag to the seat value.

@@ -16,6 +16,8 @@ pub(super) struct Journal {
     #[serde(default)]
     retirement: Option<Claim>,
     #[serde(default)]
+    proposal: Option<Proposal>,
+    #[serde(default)]
     pub attempts: BTreeMap<String, Claim>,
 }
 
@@ -23,6 +25,12 @@ pub(super) struct Journal {
 pub(super) struct Claim {
     pub host: String,
     pub revision: Revision,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Proposal {
+    event: String,
+    claim: Claim,
 }
 
 fn key(seat: &str) -> String {
@@ -70,10 +78,15 @@ pub(super) async fn owner(
     Ok(read(bus, seat).await?.owner(value, at).map(str::to_owned))
 }
 
-// Check the seat after reading the journal. A new owner either replaces a
-// competing journal CAS, or the sender sees the new claim before publishing.
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    Retire,
+    Propose(&'a str),
+    Confirm(&'a str, Revision),
+}
+
 // Keep one journal per seat, retaining entries only for drafts still pending.
-async fn update(bus: &Bus, seat: &Record, event: Option<&str>) -> Result<Revision> {
+async fn update(bus: &Bus, seat: &Record, change: Change<'_>) -> Result<Revision> {
     let key = key(&seat.name);
     let host = bus
         .hub
@@ -92,26 +105,52 @@ async fn update(bus: &Bus, seat: &Record, event: Option<&str>) -> Result<Revisio
         journal
             .attempts
             .retain(|id, _| events::pending_row(&live.value, id).is_some());
-        let previous = old.as_ref().map(|doc| doc.revision);
-        let revision = previous.unwrap_or(Revision(0));
-        if let Some(id) = event {
-            ensure!(
-                events::pending_row(&live.value, id).is_some(),
-                "event no longer pending"
-            );
-            journal.attempts.insert(
-                id.into(),
-                Claim {
-                    host: host.into(),
-                    revision,
-                },
-            );
-        } else {
-            journal.retirement = Some(Claim {
-                host: host.into(),
-                revision: live.revision,
-            });
+        if journal
+            .proposal
+            .as_ref()
+            .is_some_and(|proposal| events::pending_row(&live.value, &proposal.event).is_none())
+        {
+            journal.proposal = None;
         }
+        let previous = old.as_ref().map(|doc| doc.revision);
+        let revision = match change {
+            Change::Retire => {
+                journal.retirement = Some(Claim {
+                    host: host.into(),
+                    revision: live.revision,
+                });
+                live.revision
+            }
+            Change::Propose(id) => {
+                ensure!(
+                    events::pending_row(&live.value, id).is_some(),
+                    "event no longer pending"
+                );
+                let revision = previous.unwrap_or(Revision(0));
+                // The holder serializes proposals under the seat record lock.
+                journal.proposal = Some(Proposal {
+                    event: id.into(),
+                    claim: Claim {
+                        host: host.into(),
+                        revision,
+                    },
+                });
+                revision
+            }
+            Change::Confirm(id, revision) => {
+                let proposal = journal
+                    .proposal
+                    .take()
+                    .filter(|proposal| {
+                        proposal.event == id
+                            && proposal.claim.host == host
+                            && proposal.claim.revision == revision
+                    })
+                    .context("replay proposal changed")?;
+                journal.attempts.insert(id.into(), proposal.claim);
+                revision
+            }
+        };
         match bus
             .put(&key, serde_json::to_value(journal)?, previous)
             .await
@@ -124,10 +163,14 @@ async fn update(bus: &Bus, seat: &Record, event: Option<&str>) -> Result<Revisio
 }
 
 pub(super) async fn retire(bus: &Bus, seat: &Record) -> Result<()> {
-    update(bus, seat, None).await?;
+    update(bus, seat, Change::Retire).await?;
     Ok(())
 }
 
 pub(super) async fn authorize(bus: &Bus, seat: &Record, id: &str) -> Result<Revision> {
-    update(bus, seat, Some(id)).await
+    // A proposal can commit after the seat moves. Admission sees only
+    // confirmed attempts, and confirmation reads the seat after the proposal
+    // commits. An earlier confirmed attempt stays visible during a retry.
+    let revision = update(bus, seat, Change::Propose(id)).await?;
+    update(bus, seat, Change::Confirm(id, revision)).await
 }
