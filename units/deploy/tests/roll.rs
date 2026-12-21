@@ -1608,6 +1608,130 @@ async fn a_restatement_cannot_hide_a_short_tester_event() {
     check_short_source("tester").await;
 }
 
+const INPUT: &str = "20261218-181000-ccddff";
+
+async fn indirect_build(f: &Fleet, key: &Credential, packed: bool, arch: &str) {
+    let inputs = packed.then(|| {
+        json!([{
+            "unit":"builder","version":MAIN,"platform":"linux","arch":"x86_64","build":INPUT
+        }])
+    });
+    f.seed_with_package("builder", inputs).await;
+    let (mut artifact, run) = fresh_pair(f).await;
+    artifact["tree"] = run["tree"].clone();
+    let mut source = artifact.clone();
+    source["id"] = json!(INPUT);
+    source["asked"]["event"]["body"]["id"] = json!(INPUT);
+    source["arch"] = json!(arch);
+    f.result(source).await;
+    if packed {
+        request_signed_roll(f, key, "release", "20261218-161020-123456").await;
+    } else {
+        artifact["reused"] = json!({"from":INPUT,"how":"pass","host":artifact["host"]});
+        f.result(artifact).await;
+        f.result(run).await;
+    }
+}
+
+async fn check_indirect_platform(packed: bool) {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    indirect_build(&f, &key, packed, "aarch64").await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(INPUT));
+    assert_eq!(p.builds[INPUT].platform, "linux-arm64");
+    let h = f.hub("builder");
+    let path = format!("doc.builder.build.{INPUT}");
+    let mut d = h.doc_get(&path).await.unwrap().unwrap();
+    d.value["arch"] = json!("x86_64");
+    f.check("doc.builder.build.v2", &d.value);
+    h.doc_update(&path, d.value, d.revision).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.blocked.unwrap().contains(INPUT));
+    let mut event = f.work("builder", "build", INPUT).await;
+    event.as_object_mut().unwrap().remove("asked");
+    f.publish("builder", "built", event).await;
+    let p = f.tick().await;
+    assert_eq!(p.builds[INPUT].platform, "linux-x86_64");
+    let helper = Fake::new(false);
+    f.apply(&p, &helper).await.unwrap();
+    assert_eq!(
+        *helper.calls.lock().unwrap(),
+        ["check", "install", "health"]
+    );
+    running.stop().await.unwrap();
+}
+
+async fn check_indirect_unit_after_signing(packed: bool) {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    indirect_build(&f, &key, packed, "x86_64").await;
+    let p = f.tick().await;
+    let order = p.flight.as_ref().unwrap();
+    let mut event = f.work("builder", "build", INPUT).await;
+    event.as_object_mut().unwrap().remove("asked");
+    event["unit"] = json!("tester");
+    f.publish("builder", "built", event).await;
+    let latest = f.tick().await;
+    assert_eq!(latest.flight.unwrap().id(), order.id());
+    assert_eq!(latest.builds[INPUT].unit, "tester");
+    let helper = Fake::new(false);
+    f.apply(&p, &helper).await.unwrap();
+    assert!(helper.calls.lock().unwrap().is_empty());
+    assert_eq!(f.report().await["units"][&order.op().unit]["build"], BASE);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn restated_source_keeps_its_indexed_platform() {
+    check_indirect_platform(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn packed_input_keeps_its_indexed_platform() {
+    check_indirect_platform(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_rechecks_indexed_unit_for_restated_source() {
+    check_indirect_unit_after_signing(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_rechecks_indexed_unit_for_packed_input() {
+    check_indirect_unit_after_signing(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_tree_does_not_replace_the_indexed_artifact_identity() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    indirect_build(&f, &key, false, "x86_64").await;
+    let h = f.hub("builder");
+    let path = format!("doc.builder.build.{INPUT}");
+    let original = h.doc_get(&path).await.unwrap().unwrap();
+    let mut rev = original.revision;
+    for (field, value) in [
+        ("purpose", "gate"),
+        ("version", OLD),
+        ("head", OLD),
+        ("base_sha", OLD),
+    ] {
+        let mut d = original.value.clone();
+        d[field] = json!(value);
+        f.check("doc.builder.build.v2", &d);
+        rev = h.doc_update(&path, d, rev).await.unwrap();
+        let p = f.tick().await;
+        assert!(
+            p.flight.is_none() && p.blocked.unwrap().contains(INPUT),
+            "{field}"
+        );
+    }
+    h.doc_update(&path, original.value, rev).await.unwrap();
+    assert!(f.tick().await.flight.is_some());
+    running.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn signed_release_rejects_a_short_packed_input_event() {
     let key = Credential::generate("signer").unwrap();

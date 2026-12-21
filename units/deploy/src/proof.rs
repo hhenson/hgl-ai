@@ -427,6 +427,17 @@ pub(crate) struct Work {
     reused_runs: Vec<Value>,
 }
 
+// Compare each artifact to its own event, even when a different build
+// restates its work. The evidence digests alone do not bind its identity.
+fn artifact_matches(d: &Value, unit: &str, version: &str, platform_key: &str) -> bool {
+    d["purpose"] == "artifact"
+        && d["unit"] == unit
+        && d["version"] == version
+        && d["head"] == version
+        && d["base_sha"] == version
+        && platform(d) == platform_key
+}
+
 impl Plan {
     // Gate work and package inputs may predate the deploy index. Whenever
     // we did record a result, its document must still match that event.
@@ -436,6 +447,7 @@ impl Plan {
                 let key = build_key(d);
                 ensure!(
                     a.passed
+                        && artifact_matches(d, &a.unit, &a.version, &a.platform)
                         && (a.evidence == key
                             || a.evidence == counted_key(d, key)
                             || a.evidence == legacy_build_key(d)),
@@ -574,12 +586,7 @@ impl Proof<'_> {
         let work = self.work(plan, "builder", &op.build).await?;
         let d = &work.record;
         ensure!(
-            d["purpose"] == "artifact"
-                && d["unit"] == op.unit
-                && d["version"] == op.version
-                && d["head"] == op.version
-                && d["base_sha"] == op.version
-                && platform(d) == platform_key
+            artifact_matches(d, &op.unit, &op.version, platform_key)
                 && d["without"]
                     .as_str()
                     .into_iter()
@@ -653,13 +660,7 @@ impl Proof<'_> {
             })?;
             let input = input.record;
             ensure!(
-                input["purpose"] == "artifact"
-                    && input["unit"] == unit
-                    && input["version"] == *version
-                    && input["head"] == *version
-                    && input["base_sha"] == *version
-                    && platform(&input) == key
-                    && input["without"].is_null(),
+                artifact_matches(&input, unit, version, key) && input["without"].is_null(),
                 "invalid packed build {id}"
             );
         }
