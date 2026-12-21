@@ -139,9 +139,17 @@ check_account() (
     [ -n "$groups" ] || exit 1
     case " $groups " in *" admin "*|*" wheel "*) exit 1 ;; esac
     record=/Users/$name
+    # Preserve trailing newlines, then strip at most one line terminator.
+    hidden=$(dscl . -read "$record" IsHidden && printf .) || exit 1
+    hidden=${hidden%.}
+    newline='
+'
+    case "${hidden%"$newline"}" in
+        'IsHidden: 1'|'dsAttrTypeNative:IsHidden: 1') ;;
+        *) exit 1 ;;
+    esac
     [ "$(dscl . -read "$record" UniqueID)" = "UniqueID: $uid" ] &&
         [ "$(dscl . -read "$record" PrimaryGroupID)" = "PrimaryGroupID: $gid" ] &&
-        [ "$(dscl . -read "$record" IsHidden)" = 'IsHidden: 1' ] &&
         [ "$(dscl . -read "$record" UserShell)" = 'UserShell: /usr/bin/false' ] &&
         [ "$(dscl . -read "$record" NFSHomeDirectory)" = "NFSHomeDirectory: $home" ] || exit 1
     [ -d "$home" ] && [ ! -L "$home" ] && [ "$(stat -f %u "$home")" = "$uid" ] &&
