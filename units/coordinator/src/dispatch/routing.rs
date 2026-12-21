@@ -12,6 +12,12 @@ use crate::{
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 
+enum Delivery {
+    Sent,
+    Pending,
+    Refused,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Routing {
     review: Option<Order>,
@@ -64,10 +70,10 @@ impl Intent {
             answered: None,
         }
     }
-    fn alert(c: &Candidate, rules: &Rules, why: String) -> Self {
+    fn escalate(c: &Candidate, rules: &Rules, why: String) -> Self {
         Self::new(
             c,
-            "alert",
+            "escalate",
             control(rules, "controller"),
             single_line(&why, 1024),
         )
@@ -114,25 +120,28 @@ impl Order {
             .id(&self.id)
             .about(self.about(t))
     }
-    fn note(&self, t: &Task) -> Draft {
+    fn note(&self, t: &Task, notes: &dyn Notes) -> Option<Draft> {
         let i = &self.intent;
-        let (kind, v, title) = match i.action.as_str() {
-            "review" => ("note.review", 2, "Review"),
-            "signoff" => ("note.signoff", 1, "Sign off"),
-            _ => ("note.assign", 1, "Review routing needs attention for"),
+        let title = match i.action.as_str() {
+            "review" => "Review",
+            "signoff" => "Sign off",
+            "escalate" => "Review routing needs attention for",
+            _ => return None,
         };
         let mut body =
             json!({"text":format!("[coord] {title} {}#{} at {}. {}",t.repo,i.pr,i.head,i.reason)});
         if let Some(stamp) = &i.stamp {
             body["review"] = stamp.clone()
         }
-        Draft::new(kind, body)
-            .v(v)
-            .id(format!("note-{}", self.id))
-            .about(About {
-                step: Some(self.id.clone()),
-                ..self.about(t)
-            })
+        let note = match i.action.as_str() {
+            "review" => Draft::new("note.review", body).v(2),
+            "signoff" => Draft::new("note.signoff", body),
+            _ => notes.escalation(body)?,
+        };
+        Some(note.id(format!("note-{}", self.id)).about(About {
+            step: Some(self.id.clone()),
+            ..self.about(t)
+        }))
     }
 }
 
@@ -158,10 +167,6 @@ fn plan_item(
             Err(judgement.to_string())
         };
     };
-    // An authenticated checkout is not proof of current main or a carry.
-    if main.is_none() && !checked.receipts.is_empty() {
-        return Err(format!("{judgement}: current main unknown"));
-    }
     alternatives_for(
         doc,
         &checked.change,
@@ -169,6 +174,14 @@ fn plan_item(
         &judgement,
         |path, index, refuses| {
             let stage = &path.stage[index].id;
+            // MainNeed::Any is independent of a baseline. A checkout alone
+            // cannot establish current main for the other two relations.
+            if main.is_none()
+                && !checked.receipts.is_empty()
+                && path.stage[index].main != crate::review_policy::MainNeed::Any
+            {
+                return Err("current main unknown".into());
+            }
             let role = if index == 0 {
                 "review".to_owned()
             } else {
@@ -186,7 +199,7 @@ fn plan_item(
                     seat: key.clone(),
                     family: family.into(),
                     model: model.into(),
-                    effort: row.proofs.effort(&w, b, family),
+                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
                     runtime: KnownFact::Known(pool.rules.accounts[login].runtime.clone()),
                     proof: ProofFact::Proven {
                         kind: Proof::Bridge,
@@ -301,7 +314,7 @@ impl Dispatch {
                 signoff = Some(if independent {
                     Intent::new(&c, "signoff", signer, "architect bar applies".into())
                 } else {
-                    Intent::alert(&c, &rules, "no independent architect configured".into())
+                    Intent::escalate(&c, &rules, "no independent architect configured".into())
                 });
             }
             if c.assessment.review_receipt {
@@ -314,7 +327,7 @@ impl Dispatch {
                     .and_then(|facts| plan_item(&j.row, &c, &doc, &facts, &pool, main))
                 {
                     Ok(want) => want,
-                    Err(e) => Some(Intent::alert(&c, &rules, e)),
+                    Err(e) => Some(Intent::escalate(&c, &rules, e)),
                 };
             }
         }
@@ -345,70 +358,79 @@ impl Dispatch {
             if !architect && !same {
                 j.row.routing.waiting = None
             }
-            let order =
-                if same {
-                    old.unwrap()
-                } else {
-                    if let Some(previous) = &old
-                        && !previous.sent
+            let order = if same {
+                old.unwrap()
+            } else {
+                if let Some(previous) = &old
+                    && !previous.sent
+                {
+                    self.retire(hub, &mut j, previous).await?;
+                    // A late write or void can consume the proposed number.
+                    // Rebuild this pick from the updated history on redelivery.
+                    if let Some(step) = previous.step()
+                        && want
+                            .as_ref()
+                            .and_then(|i| i.reviewer.as_ref())
+                            .is_some_and(|(w, b)| {
+                                w == step.worker && b.number == step.binding.number
+                            })
+                        && snapshot
+                            .workers
+                            .get(step.worker)
+                            .is_none_or(|h| h.last_number < step.binding.number)
                     {
-                        self.retire(hub, &mut j, previous).await?;
-                        // A late write or void can consume the proposed number.
-                        // Rebuild this pick from the updated history on redelivery.
-                        if let Some(step) = previous.step()
-                            && want.as_ref().and_then(|i| i.reviewer.as_ref()).is_some_and(
-                                |(w, b)| w == step.worker && b.number == step.binding.number,
-                            )
-                            && snapshot
-                                .workers
-                                .get(step.worker)
-                                .is_none_or(|h| h.last_number < step.binding.number)
-                        {
-                            j.row.routing.review = None;
-                            j.save(hub, Some(rev)).await?;
-                            bail!("review binding settled during routing");
-                        }
+                        j.row.routing.review = None;
+                        j.save(hub, Some(rev)).await?;
+                        bail!("review binding settled during routing");
                     }
-                    let next = want.map(|intent| {
-                        let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
-                            snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
-                        });
-                        Order {
-                            id: format!("review-{trigger}-{}", rev.0),
-                            trigger,
-                            intent,
-                            revision: rules_doc.revision,
-                            supersedes: old.as_ref().filter(|o| o.sent).map(|o| o.id.clone()),
-                            bind,
-                            sent: false,
-                        }
-                    });
-                    if architect {
-                        j.row.routing.signoff = next.clone()
-                    } else {
-                        j.row.routing.review = next.clone()
-                    }
-                    let Some(order) = next else {
-                        rev = j.save(hub, Some(rev)).await?;
-                        continue;
-                    };
-                    if order.bind
-                        && let Some((w, b)) = &order.intent.reviewer
-                    {
-                        j.reservations.push((w.clone(), b.clone()));
-                    }
-                    order
+                }
+                let supersedes = match &old {
+                    Some(o) if o.sent || hub.fetch(&o.id).await?.is_some() => Some(o.id.clone()),
+                    _ => None,
                 };
+                let next = want.map(|intent| {
+                    let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
+                        snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
+                    });
+                    Order {
+                        id: format!("review-{trigger}-{}", rev.0),
+                        trigger,
+                        intent,
+                        revision: rules_doc.revision,
+                        supersedes,
+                        bind,
+                        sent: false,
+                    }
+                });
+                if architect {
+                    j.row.routing.signoff = next.clone()
+                } else {
+                    j.row.routing.review = next.clone()
+                }
+                let Some(order) = next else {
+                    rev = j.save(hub, Some(rev)).await?;
+                    continue;
+                };
+                if order.bind
+                    && let Some((w, b)) = &order.intent.reviewer
+                {
+                    j.reservations.push((w.clone(), b.clone()));
+                }
+                order
+            };
             rev = j.save(hub, Some(rev)).await?;
             let done = self
                 .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
                 .await?;
-            if architect {
-                j.row.routing.signoff.as_mut().unwrap().sent = true
-            } else if done {
-                j.row.routing.review.as_mut().unwrap().sent = true
+            let slot = if architect {
+                &mut j.row.routing.signoff
             } else {
-                j.row.routing.review = None
+                &mut j.row.routing.review
+            };
+            match done {
+                Delivery::Sent => slot.as_mut().unwrap().sent = true,
+                Delivery::Pending => continue,
+                Delivery::Refused => *slot = None,
             }
             rev = j.save(hub, Some(rev)).await?;
         }
@@ -448,7 +470,7 @@ impl Dispatch {
         rev: &mut Revision,
         rules: Revision,
         retry: bool,
-    ) -> Result<bool> {
+    ) -> Result<Delivery> {
         let decision = order.decision(&j.row.task);
         let check = async |rev: Revision| {
             ensure!(
@@ -475,7 +497,7 @@ impl Dispatch {
                 let b = step.binding;
                 match reconcile(hub, &step, "", &mut None).await? {
                     Evidence::Written => (),
-                    Evidence::Voided => return Ok(false),
+                    Evidence::Voided => return Ok(Delivery::Refused),
                     Evidence::Unknown => {
                         let until =
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
@@ -513,7 +535,7 @@ impl Dispatch {
                             if evidence != Evidence::Written {
                                 j.reservations
                                     .retain(|(w, held)| w != step.worker || held != b);
-                                return Ok(false);
+                                return Ok(Delivery::Refused);
                             }
                         }
                     }
@@ -527,7 +549,9 @@ impl Dispatch {
         }
         if let Some(to) = &order.intent.recipient {
             check(*rev).await?;
-            let note = order.note(&j.row.task);
+            let Some(note) = order.note(&j.row.task, self.notes.as_ref()) else {
+                return Ok(Delivery::Pending);
+            };
             let seq = if let Some(m) = hub.fetch(note.id.as_ref().unwrap()).await? {
                 ensure!(
                     m.env.sender == hub.identity()
@@ -548,6 +572,6 @@ impl Dispatch {
                     .sent(seq, &order.intent.head, j.row.review.ready_after(), w, b)
             }
         }
-        Ok(true)
+        Ok(Delivery::Sent)
     }
 }

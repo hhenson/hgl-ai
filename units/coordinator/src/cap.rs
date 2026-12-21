@@ -35,6 +35,8 @@ pub struct Work {
 pub struct History {
     pub last_number: u64,
     pub(crate) written: BTreeMap<u64, Binding>,
+    // A reservation restored from a decision is insufficient for effort.
+    pub(crate) observed: Option<u64>,
     pub hosts: BTreeSet<String>,
     pub current: Option<Binding>,
     pub owed: Option<String>,
@@ -48,6 +50,8 @@ struct Entry {
     left_work: Option<String>,
     #[serde(default)]
     void: bool,
+    #[serde(default)]
+    released: bool,
     #[serde(default)]
     wrote: Vec<String>,
 }
@@ -148,6 +152,7 @@ impl Snapshot {
                     worker.role == "pin" || (b.account.is_some() && b.model.is_some()),
                     "incomplete worker binding"
                 );
+                history.observed = (!entry.released).then_some(b.number);
                 history.current = Some(b);
             }
         }

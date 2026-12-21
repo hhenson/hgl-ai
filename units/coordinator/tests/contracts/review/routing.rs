@@ -47,6 +47,15 @@ fn decisions(p: &Player, action: &str) -> Vec<Message> {
         .collect()
 }
 async fn setup_route(day: u8, neon: bool, architect: bool) -> (Player, UnitToml, Ctx, Message) {
+    setup_with_main(day, neon, architect, Some(MAIN)).await
+}
+
+async fn setup_with_main(
+    day: u8,
+    neon: bool,
+    architect: bool,
+    main: Option<&str>,
+) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup().await;
     revise(&p,"rules","doc.rules.rules",|r|{
         r["tasks_in_hand"]=json!(0);
@@ -75,7 +84,9 @@ async fn setup_route(day: u8, neon: bool, architect: bool) -> (Player, UnitToml,
     let mut w = writer(3);
     w.body["family"] = json!("gpt");
     play(&ctx, &w).await;
-    play(&ctx, &status(4, MAIN)).await;
+    if let Some(main) = main {
+        play(&ctx, &status(4, main)).await;
+    }
     let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
     if architect {
         opened.body["files"] = json!(["design/card"])
@@ -114,6 +125,20 @@ fn effort(seq: u64, value: &str) -> Message {
     m.body["binding"] =
         json!({"host":"host-b","number":1,"model":ASTRA,"account":"codex-b","level":"full"});
     m
+}
+
+async fn final_history(p: &Player, bindings: Value) {
+    let seat = effort(42, "high").body["seat"].clone();
+    let worker: Seat = serde_json::from_value(seat.clone()).unwrap();
+    let key = format!("doc.bridge.seat.{}", worker.key().unwrap());
+    p.connect("bridge.host-b")
+        .doc_create(&key, json!({"seat":seat, "bindings":bindings}))
+        .await
+        .unwrap();
+}
+
+async fn bound_astra(p: &Player) {
+    final_history(p, json!([effort(42, "high").body["binding"]])).await
 }
 
 // Independently assemble the #2410 inputs at the receipt boundary. Compare
@@ -170,7 +195,7 @@ async fn dated_fixtures_route_the_judges_missing_stage_with_n_full() {
         play(&ctx, &m).await;
         assert_eq!(all(&p, "note.signoff").len(), 1);
         let reviews = decisions(&p, "review");
-        assert_eq!(reviews.len(), 1, "{:?}", decisions(&p, "alert"));
+        assert_eq!(reviews.len(), 1, "{:?}", decisions(&p, "escalate"));
         assert_eq!(reviews[0].body["binding"]["model"], first);
         let note = &asks(&p)[0];
         assert_eq!(note.body["review"], json!({"round":1}));
@@ -184,9 +209,10 @@ async fn dated_fixtures_route_the_judges_missing_stage_with_n_full() {
         play(&ctx, &response).await;
         play(&ctx, &response).await;
         if last == Some(ASTRA) {
-            play(&ctx, &effort(42, "low")).await;
             assert_eq!(asks(&p).len(), 1);
+            bound_astra(&p).await;
             play(&ctx, &effort(43, "high")).await;
+            assert_eq!(all(&p, "req.bridge.bind").len(), 1);
         }
         let mut replies = vec![response];
         if let Some(last) = last {
@@ -198,7 +224,7 @@ async fn dated_fixtures_route_the_judges_missing_stage_with_n_full() {
             };
             assert_eq!(stage, "final");
             let reviews = decisions(&p, "review");
-            assert_eq!(reviews.len(), 2, "{:?}", decisions(&p, "alert"));
+            assert_eq!(reviews.len(), 2, "{:?}", decisions(&p, "escalate"));
             assert_eq!(reviews[1].body["binding"]["model"], last);
             assert!(
                 reviews[1].body["reason"]
@@ -229,6 +255,211 @@ async fn dated_fixtures_route_the_judges_missing_stage_with_n_full() {
 }
 
 #[tokio::test]
+async fn empty_history_allows_the_first_request_but_a_checkout_cannot_prove_main() {
+    for any in [false, true] {
+        let (p, unit, ctx, m) = setup_with_main(19, true, false, None).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let first = &asks(&p)[0];
+        play(&ctx, &receipt(first, 41, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 1);
+        assert!(
+            decisions(&p, "escalate")[0].body["reason"]
+                .as_str()
+                .unwrap()
+                .contains("current main unknown")
+        );
+        if any {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                for stage in r["review"]["rule"][0]["path"][0]["stage"]
+                    .as_array_mut()
+                    .unwrap()
+                {
+                    stage["main"] = json!("any");
+                }
+            })
+            .await;
+            play(&ctx, &changed(42)).await;
+        } else {
+            play(&ctx, &status(42, MAIN)).await;
+        }
+        assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_writer_cannot_take_sol_even_if_the_model_matches_the_december_14_selector() {
+    for issued in [false, true] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        if issued {
+            play(&ctx, &m).await;
+            bound_astra(&p).await;
+            play(&ctx, &effort(40, "high")).await;
+        }
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["models"][SOL]["family"] = json!("gpt")
+        })
+        .await;
+        if issued {
+            let mut proof = receipt(&asks(&p)[0], 41, SOL, "clean");
+            proof.body["family"] = json!("gpt");
+            play(&ctx, &proof).await;
+        } else {
+            play(&ctx, &m).await;
+        }
+        assert_eq!(asks(&p).len(), usize::from(issued));
+        let escalation = &decisions(&p, "escalate")[0];
+        assert!(
+            escalation.body["reason"]
+                .as_str()
+                .unwrap()
+                .contains("stage first")
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn constrained_final_requires_consistent_effort_on_the_current_binding() {
+    for case in [
+        "cold", "proposed", "stale", "released", "void", "host", "account", "family", "model",
+        "missing", "low", "conflict", "delayed", "rebound",
+    ] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut event = effort(40, "high");
+        let mut b = event.body["binding"].clone();
+        match case {
+            "cold" | "proposed" => (),
+            "stale" => {
+                let mut latest = b.clone();
+                latest["number"] = json!(2);
+                final_history(&p, json!([b, latest])).await;
+            }
+            "released" | "void" => {
+                b[case] = json!(true);
+                final_history(&p, json!([b])).await;
+            }
+            _ => bound_astra(&p).await,
+        }
+        match case {
+            "host" => {
+                event.env.sender = "bridge.host-a".into();
+                event.body["host"] = json!("host-a");
+                event.body["binding"]["host"] = json!("host-a");
+            }
+            "account" => event.body["account"] = json!("codex-a"),
+            "family" => event.body["family"] = json!("gpt"),
+            "model" => event.body["model"] = json!(CARBON),
+            "missing" => {
+                event.body.as_object_mut().unwrap().remove("effort");
+            }
+            "low" => event.body["effort"] = json!("low"),
+            "conflict" => play(&ctx, &effort(39, "low")).await,
+            _ => (),
+        }
+        play(&ctx, &event).await;
+        if case == "delayed" {
+            play(&ctx, &effort(39, "low")).await;
+        }
+        if case == "rebound" {
+            let worker: Seat = serde_json::from_value(event.body["seat"].clone()).unwrap();
+            revise(
+                &p,
+                "bridge.host-b",
+                &format!("doc.bridge.seat.{}", worker.key().unwrap()),
+                |doc| {
+                    let mut next = doc["bindings"][0].clone();
+                    next["number"] = json!(2);
+                    doc["bindings"].as_array_mut().unwrap().push(next);
+                },
+            )
+            .await;
+        }
+        if case == "proposed" {
+            bound_astra(&p).await;
+        }
+        play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+        assert_eq!(asks(&p).len(), 1, "{case}");
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1, "{case}");
+        assert_eq!(decisions(&p, "escalate").len(), 1, "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn seat_effort_cannot_fill_in_a_missing_or_low_receipt_effort() {
+    for recorded in [None, Some("low"), Some("xhigh")] {
+        let (p, unit, ctx, m) = setup_route(14, false, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        bound_astra(&p).await;
+        play(&ctx, &effort(40, "xhigh")).await;
+        play(&ctx, &receipt(&asks(&p)[0], 41, SOL, "clean")).await;
+        let mut final_reply = receipt(&asks(&p)[1], 42, ASTRA, "clean");
+        if let Some(value) = recorded {
+            final_reply.body["receipt_effort"] = json!(value);
+        } else {
+            final_reply
+                .body
+                .as_object_mut()
+                .unwrap()
+                .remove("receipt_effort");
+        }
+        play(&ctx, &final_reply).await;
+        assert_eq!(
+            asks(&p).len(),
+            if recorded == Some("xhigh") { 2 } else { 3 }
+        );
+        assert!(answering.findings().is_empty());
+    }
+}
+
+// The live inbox has no safe control note until #2947. Play the recipient
+// and lose its acknowledgement after the NOTE write, then start afresh.
+struct PlayedController {
+    lose_ack: bool,
+}
+#[async_trait::async_trait]
+impl Notes for PlayedController {
+    fn escalation(&self, body: Value) -> Option<Draft> {
+        Some(Draft::new("note.escalate", body))
+    }
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        let escalate = note.kind == "note.escalate";
+        if escalate {
+            let decision = hub
+                .fetch(note.about.as_ref().unwrap().step.as_ref().unwrap())
+                .await?
+                .unwrap();
+            assert_eq!(decision.body["action"], "escalate");
+            assert_eq!(decision.body["to"], "controller");
+            assert_eq!(
+                seat,
+                &Seat::Control {
+                    name: "controller".into()
+                }
+            );
+        }
+        let seq = Inbox.send(hub, seat, note).await?;
+        if escalate && self.lose_ack {
+            anyhow::bail!("lost controller acknowledgement")
+        }
+        Ok(seq)
+    }
+}
+
+fn played(lose_ack: bool) -> Dispatch {
+    Dispatch {
+        notes: Arc::new(PlayedController { lose_ack }),
+        ..service()
+    }
+}
+
+#[tokio::test]
 async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
     let (p, unit, ctx, m) = setup_route(19, true, true).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -240,7 +471,25 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
     play(&ctx, &changed(8)).await;
     assert!(asks(&p).is_empty());
     assert_eq!(all(&p, "note.signoff").len(), 1);
-    let alerts = all(&p, "note.assign");
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(all(&p, "note.assign").is_empty());
+    assert!(all(&p, "note.escalate").is_empty());
+    assert!(matches!(
+        played(true).handle(&ctx, &m).await,
+        Handled::Stuck(_)
+    ));
+    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(played(false).handle(&ctx, &changed(8)).await, Handled::Done);
+    let alerts = all(&p, "note.escalate");
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    let calls = p.hub.sent_calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(_, id)| id == &alerts[0].env.id)
+            .count(),
+        1
+    );
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].env.to.as_deref(), Some("controller"));
     let text = alerts[0].body["text"].as_str().unwrap();
@@ -258,8 +507,12 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
         r["review"]["rule"][0]["path"][0]["stage"] = json!([])
     })
     .await;
-    play(&ctx, &changed(10)).await;
-    assert_eq!(all(&p, "note.assign").len(), 2);
+    assert_eq!(
+        played(false).handle(&ctx, &changed(10)).await,
+        Handled::Done
+    );
+    assert_eq!(all(&p, "note.escalate").len(), 2);
+    assert!(all(&p, "note.assign").is_empty());
     assert_eq!(asks(&p).len(), 1);
     assert_eq!(all(&p, "note.signoff").len(), 1);
     assert!(answering.findings().is_empty());
@@ -274,8 +527,12 @@ async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
     let obsolete = asks(&p)[1].clone();
     let mut next = effort(42, "high");
     next.body["binding"]["number"] = json!(2);
-    play(&ctx, &next).await;
+    let mut carbon = next.body["binding"].clone();
+    carbon["number"] = json!(1);
+    carbon["model"] = json!(CARBON);
+    final_history(&p, json!([carbon, next.body["binding"]])).await;
     revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(14)).await;
+    play(&ctx, &next).await;
     play(&ctx, &changed(43)).await;
     let decisions = decisions(&p, "review");
     assert_eq!(decisions.len(), 3);
@@ -317,7 +574,7 @@ async fn foreign_sender_and_conflicting_or_stale_proof_cannot_advance() {
     assert_eq!(asks(&p)[1].body["review"], note.body["review"]);
     play(&ctx, &receipt(&note, 13, NEON, "findings")).await;
     assert_eq!(asks(&p).len(), 2);
-    assert_eq!(decisions(&p, "alert").len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
     assert!(answering.findings().is_empty());
 }
 
@@ -365,7 +622,7 @@ async fn conflicting_review_proofs_do_not_reopen_an_accepted_signoff() {
     play(&ctx, &receipt(note, 9, NEON, "findings")).await;
     play(&ctx, &receipt(note, 10, NEON, "clean")).await;
     assert_eq!(asks(&p).len(), 1);
-    assert_eq!(decisions(&p, "alert").len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
     assert_eq!(all(&p, "note.signoff").len(), 1);
     assert!(answering.findings().is_empty());
 }
@@ -387,6 +644,7 @@ async fn service_routes_both_policies_through_the_subscriptions() {
         deliver_to_service(&p, &mut running, &mut m).await;
         let mut reply = receipt(&asks(&p)[0], 41, first, "clean");
         if day == 14 {
+            bound_astra(&p).await;
             deliver_to_service(&p, &mut running, &mut effort(40, "high")).await;
         }
         deliver_to_service(&p, &mut running, &mut reply).await;
@@ -635,9 +893,9 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
     play(&ctx, &turn).await;
     play(&ctx, &receipt(&first, 9, NEON, "clean")).await;
     assert_eq!(asks(&p).len(), 1);
-    assert_eq!(decisions(&p, "alert").len(), 1);
+    assert_eq!(decisions(&p, "escalate").len(), 1);
     assert!(
-        decisions(&p, "alert")[0].body["reason"]
+        decisions(&p, "escalate")[0].body["reason"]
             .as_str()
             .unwrap()
             .contains("wrote")

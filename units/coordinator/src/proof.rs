@@ -16,7 +16,23 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) struct Proofs {
     seen: BTreeMap<String, Seen>,
     requests: BTreeMap<u64, Request>,
-    seats: BTreeMap<String, (u64, Value)>,
+    #[serde(default)]
+    observed: BTreeMap<String, EffortHistory>,
+    conflict: bool,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize)]
+struct EffortHistory {
+    at: u64,
+    available: bool,
+    evidence: Option<SeatEffort>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SeatEffort {
+    binding: Binding,
+    family: String,
+    effort: String,
     conflict: bool,
 }
 
@@ -200,35 +216,80 @@ impl Proofs {
         }
     }
 
-    pub fn seat(&mut self, m: &Message, worker: &Worker) {
-        if self
-            .seats
-            .get(&worker.role)
-            .is_none_or(|(at, _)| *at < m.place.seq)
+    pub fn seat(&mut self, m: &Message, worker: &Worker, history: Option<&crate::History>) {
+        // A proposed number cannot become evidence later when a bind writes.
+        let v = &m.body;
+        let observation = history.and_then(|history| {
+            let b = history.current.as_ref()?;
+            if history.cleared
+                || history.observed != Some(b.number)
+                || v["state"] != "bound"
+                || v["role"] != "reviewer"
+                || v["seat"] != worker.parts()
+                || m.env.sender.strip_prefix("bridge.") != Some(&b.host)
+                || v["host"] != b.host
+                || v["account"] != json!(b.account)
+                || v["model"] != json!(b.model)
+                || serde_json::from_value::<Binding>(v["binding"].clone())
+                    .ok()
+                    .as_ref()
+                    != Some(b)
+            {
+                return None;
+            }
+            let family = v["family"].as_str()?;
+            let effort = v["effort"].as_str()?;
+            Some(SeatEffort {
+                binding: b.clone(),
+                family: family.into(),
+                effort: effort.into(),
+                conflict: false,
+            })
+        });
+        let record = self.observed.entry(worker.role.clone()).or_default();
+        // The last event controls availability, but an older contradictory
+        // observation still disqualifies this binding on delayed delivery.
+        if let Some(old) = &mut record.evidence
+            && let Some(new) = &observation
+            && old.binding == new.binding
         {
-            self.seats
-                .insert(worker.role.clone(), (m.place.seq, m.body.clone()));
+            old.conflict |= old.effort != new.effort || old.family != new.family;
+        }
+        if record.at < m.place.seq {
+            record.at = m.place.seq;
+            record.available = observation.is_some();
+            if let Some(new) = observation
+                && record
+                    .evidence
+                    .as_ref()
+                    .is_none_or(|old| old.binding != new.binding)
+            {
+                record.evidence = Some(new);
+            }
         }
     }
-    pub fn effort(&self, w: &Worker, b: &Binding, family: &str) -> Fact<String> {
-        let known = self.seats.get(&w.role).and_then(|(_, v)| {
-            (v["role"] == "reviewer"
-                && v["family"] == family
-                && v["host"] == b.host
-                && v["account"] == json!(b.account)
-                && v["model"] == json!(b.model)
-                && v["binding"]["number"] == b.number
-                && v["binding"]["host"] == b.host
-                && v["binding"]["account"] == v["account"]
-                && v["binding"]["model"] == v["model"]
-                && v["state"] == "bound")
-                .then(|| v["effort"].as_str())
-                .flatten()
-        });
-        known.map_or_else(
-            || Fact::Unknown("no matching bridge seat effort".into()),
-            |v| Fact::Known(v.into()),
-        )
+
+    pub fn effort(
+        &self,
+        w: &Worker,
+        b: &Binding,
+        family: &str,
+        snapshot: &crate::Snapshot,
+    ) -> Fact<String> {
+        if let Some(record) = self.observed.get(&w.role)
+            && record.available
+            && let Some(e) = &record.evidence
+            && !e.conflict
+            && &e.binding == b
+            && e.family == family
+            && snapshot.workers.get(w).is_some_and(|h| {
+                !h.cleared && h.observed == Some(b.number) && h.current.as_ref() == Some(b)
+            })
+        {
+            Fact::Known(e.effort.clone())
+        } else {
+            Fact::Unknown("no matching current bridge seat effort".into())
+        }
     }
 
     pub fn check<'a>(

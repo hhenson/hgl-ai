@@ -30,6 +30,12 @@ pub struct Settings {
 
 #[async_trait]
 pub trait Notes: Send + Sync {
+    // Only the played controller has a non-assigning inbox until #2947
+    // and its readers land. Keep the order pending in the live service.
+    fn escalation(&self, _body: Value) -> Option<hgl_ai_kit::Draft> {
+        None
+    }
+
     async fn send(
         &self,
         hub: &dyn Hub,
@@ -817,7 +823,12 @@ impl Dispatch {
         let mut changed = false;
         let attempt = match fact {
             Fact::Seat(w) => {
-                row.proofs.seat(m, &w);
+                let mut observed = Snapshot::default();
+                let key = w.seat().key().map_err(anyhow::Error::msg)?;
+                if let Some(d) = hub.doc_get(&format!("doc.bridge.seat.{key}")).await? {
+                    observed.seat(d.value)?;
+                }
+                row.proofs.seat(m, &w, observed.workers.get(&w));
                 false
             }
             Fact::Receipt(_, proof) => {

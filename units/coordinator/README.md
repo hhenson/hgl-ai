@@ -108,14 +108,21 @@ receipts against the retained rules revision, try the closest path's first
 miss, then the remaining paths in policy order. Apply stage constraints
 and writer independence before preferences. The first worker is `review`,
 later workers are `review-<stage>`. Preserve an eligible binding across
-rounds. A missing route sends the controller one assignment with the
-rule, stage and constraint. The pool records the order before binding,
-then the decision precedes the note. Replay checks both IDs.
+rounds. The pool records the order before binding, then the decision
+precedes the note. Replay checks both IDs.
 
-Receipts must match the sent request and its historical binding. Only a
-matching bound seat event proves effort for a prospective reviewer.
-Lander status and landing events supply the observed main. A current or
-disjoint requirement waits for main evidence. Only the lander proves Git
-carry. A configured architect outside the contributors can sign the
-current visit independently. Findings delivery and landing requests
-follow in later slices.
+A missing route records one `escalate` decision for the controller with
+the rule, stage and constraint. Live delivery stays pending until #2947
+and its readers land. A played recipient checks the note and lost reply.
+An assignment would change task admission.
+
+Receipts must match the sent request and its historical binding. Only
+the original receipt supplies its effort. Effort-constrained selection
+requires a bound seat event corroborated by bridge history. A fresh binding
+cannot satisfy an effort constraint until #2948.
+
+Lander status and landing events supply the observed main. The first
+request can precede this evidence. Current and disjoint proofs wait for
+a baseline. Only the lander proves Git carry. A configured architect
+outside the contributors can sign the current visit independently.
+Findings delivery and landing requests follow in later slices.
