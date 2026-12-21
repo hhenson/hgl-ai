@@ -233,11 +233,13 @@ pub(crate) fn reviews<'a>(
     originals: &[&'a Message],
     writers: &Writers,
     revoked: impl Fn(&str, u64) -> bool,
-) -> Vec<Review<'a>> {
+) -> Result<Vec<Review<'a>>, String> {
     let mut reviews = Vec::new();
+    let mut answers = BTreeMap::<u64, &Message>::new();
+    let mut revoked_answers = BTreeSet::new();
     for &m in originals {
         let signoff = bridge(m, "evt.roles.signoff");
-        if !(signoff || bridge(m, "evt.roles.receipt")) || revoked(&m.env.sender, m.place.seq) {
+        if !(signoff || bridge(m, "evt.roles.receipt")) {
             continue;
         }
         let Some(a) = m.env.about.as_ref() else {
@@ -254,6 +256,33 @@ pub(crate) fn reviews<'a>(
             continue;
         }
         let seat = identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat"));
+        let revoked = revoked(&m.env.sender, m.place.seq);
+        // A bridge can redeliver the same checkout answer under a new
+        // event ID. It cannot move past findings or change the answer.
+        if !signoff
+            && seat.is_ok()
+            && let Some(request) = m.body["receipt_checkout"]["request"].as_u64()
+        {
+            let key = (&m.env.sender, request);
+            if revoked {
+                revoked_answers.insert(key);
+            }
+            if revoked_answers.contains(&key) {
+                continue;
+            }
+            if let Some(first) = answers.get(&request) {
+                let mut fixed = m.env.fixed();
+                fixed["id"] = json!(first.env.id);
+                if first.body != m.body || first.env.fixed() != fixed {
+                    return Err(format!("conflicting review answers for checkout {request}"));
+                }
+                continue;
+            }
+            answers.insert(request, m);
+        }
+        if revoked {
+            continue;
+        }
         if signoff && seat.as_ref().is_ok_and(|key| writers.seats.contains(key)) {
             continue;
         }
@@ -270,7 +299,7 @@ pub(crate) fn reviews<'a>(
             writer_family,
         });
     }
-    reviews
+    Ok(reviews)
 }
 
 impl<'a> Checked<'a> {
@@ -300,7 +329,7 @@ impl<'a> Checked<'a> {
     ) -> Result<Self, String> {
         let events = originals(events)?;
         let writers = Writers::from_originals(&t, &events, &on_main)?;
-        let reviews = reviews(t, &events, &writers, revoked);
+        let reviews = reviews(t, &events, &writers, revoked)?;
         Ok(Self::from_originals(
             t, &events, writers, reviews, on_main, main_fact,
         ))

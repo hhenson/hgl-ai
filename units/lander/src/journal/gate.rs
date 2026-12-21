@@ -63,11 +63,25 @@ impl Gate<'_> {
             main: &staged.main,
         };
         let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
-        let mut on_main = writer_ancestors(remote, target, &originals).await?;
-        let writers = Writers::from_originals(&target, &originals, |s| on_main.contains(s))
+        let chain = Writers::trace(&target, &originals).map_err(anyhow::Error::msg)?;
+        ensure!(
+            hub::is_head(target.main) && remote.ws.commit_exists(target.main).await?,
+            "missing staged main"
+        );
+        let mut on_main = BTreeSet::from([target.main]);
+        prove_ancestors(
+            remote,
+            target.main,
+            [target.head].into_iter().chain(chain.root),
+            &mut on_main,
+        )
+        .await?;
+        let writers = chain
+            .prove(&target, |s| on_main.contains(s))
             .map_err(anyhow::Error::msg)?;
         // A writer's own signoff must never cause a Git read.
-        let reviews = reviews(target, &originals, &writers, self.revoked);
+        let reviews =
+            reviews(target, &originals, &writers, self.revoked).map_err(anyhow::Error::msg)?;
         prove_ancestors(
             remote,
             target.main,
@@ -173,32 +187,8 @@ impl Gate<'_> {
     }
 }
 
-// Prove only the candidate roots and review deltas for this task. The
+// Prove only the validated writer chain and eligible review deltas. The
 // staged main is immutable and its full history was fetched at staging.
-async fn writer_ancestors<'a>(
-    remote: &Remotes,
-    t: Target<'a>,
-    events: &[&'a Message],
-) -> Result<BTreeSet<&'a str>> {
-    ensure!(
-        hub::is_head(t.main) && remote.ws.commit_exists(t.main).await?,
-        "missing staged main"
-    );
-    let starts = events
-        .iter()
-        .filter(|m| {
-            m.env.kind == "evt.bridge.turn"
-                && m.env
-                    .about
-                    .as_ref()
-                    .is_some_and(|a| a.repo.as_deref() == Some(t.repo) && a.issue == Some(t.issue))
-        })
-        .filter_map(|m| m.body["start_head"].as_str());
-    let mut proven = BTreeSet::from([t.main]);
-    prove_ancestors(remote, t.main, starts, &mut proven).await?;
-    Ok(proven)
-}
-
 async fn prove_ancestors<'a>(
     remote: &Remotes,
     main: &str,

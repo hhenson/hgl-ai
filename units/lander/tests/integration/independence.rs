@@ -202,6 +202,7 @@ async fn writer_family_finding_still_invalidates_earlier_neon_on_replay() -> Res
     finding.body["verdict"] = json!("findings");
     finding.body["findings"] = json!([{"rule":"PC-10"}]);
     neon.place.seq = 10;
+    neon.env.id = "neon-republished".into();
     peers.events.extend([finding.clone(), neon.clone()]);
     let error = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
     assert!(error.downcast_ref::<WriterConflict>().is_none());
@@ -219,6 +220,7 @@ async fn writer_family_finding_still_invalidates_earlier_neon_on_replay() -> Res
     neon.env.id = "fresh-neon".into();
     neon.body["receipt_checkout"]["request"] = json!(22);
     finding.place.seq = 12;
+    finding.env.id = "finding-republished".into();
     peers.events.extend([neon, finding]);
     dispatch(&mut journal, &r, &peers, 12).await?;
     let review = landed_review(&mut journal, &r, h.as_ref()).await?;

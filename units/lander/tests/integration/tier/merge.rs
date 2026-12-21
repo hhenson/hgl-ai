@@ -204,6 +204,69 @@ async fn an_unproved_mirror_merge_cannot_supply_landing_paths() -> Result<()> {
 }
 
 #[tokio::test]
+async fn carried_authors_still_exclude_a_review_when_main_has_the_base() -> Result<()> {
+    let mut r = Rig::new().await?;
+    r.staged = sibling(&r, false).await?;
+    let base = r.remote.ws.parents_of(&r.staged.head).await?.remove(0);
+    assert!(r.remote.ws.is_ancestor(&base, &r.staged.main).await?);
+    let (hub, _) = MemoryHub::scripted();
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h, "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    peers.events[2].body["files"] = json!(["units/base.rs"]);
+    let mut start = Message::decode(
+        include_bytes!(
+            "../../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json"
+        ),
+        Place::new("EVT", 5),
+    )
+    .unwrap();
+    start.body["start_head"] = json!(base);
+    start.body["carried"] = json!(base);
+    start.body["wrote"] = json!(["gemini"]);
+    let mut end = std::mem::replace(&mut peers.events[4], start);
+    end.place.seq = 9;
+    end.body["family"] = json!("claude");
+    end.body["start_head"] = json!(base);
+
+    // The start alone cannot cover the missing end. After late delivery
+    // both the original v2 writer and the completing family count.
+    for through in [8, 9] {
+        if through == 9 {
+            peers.events.push(end.clone());
+        }
+        let mut gate = peers.gate();
+        gate.scope = &["units/"];
+        let error = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &gate,
+                async || Ok(through),
+            )
+            .await
+            .unwrap_err();
+        if through == 8 {
+            assert_eq!(error.to_string(), base);
+        } else {
+            let conflict = error
+                .downcast_ref::<hgl_ai_lander::evidence::WriterConflict>()
+                .unwrap();
+            assert_eq!(json!(conflict), json!({"wrote":["claude","gemini"]}));
+        }
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() -> Result<()> {
     for delta in [false, true] {
         let mut r = Rig::new().await?;
@@ -230,6 +293,9 @@ async fn dispatch_proves_writer_roots_and_delta_bases_against_advanced_main() ->
         let (index, field) = if delta {
             (5, "review_base")
         } else {
+            // The required task and worker seat identify this writer even
+            // without the optional envelope about. Git must prove its root.
+            peers.events[4].env.about = None;
             (4, "start_head")
         };
         peers.events[index].body[field] = json!(outside);

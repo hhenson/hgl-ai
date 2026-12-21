@@ -19,7 +19,12 @@ fn target() -> Target<'static> {
 macro_rules! evt {
     ($path:literal,$seq:expr) => {
         Message::decode(
-            include_bytes!(concat!("../../../../contracts/", $path, ".json")),
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../contracts/",
+                $path,
+                ".json"
+            )),
             Place::new("EVT", $seq),
         )
         .unwrap()
@@ -31,6 +36,8 @@ fn writer() -> Message {
     m.body["family"] = json!("gpt");
     m
 }
+
+mod replay;
 
 fn review(seq: u64, final_stage: bool, main: &str) -> Message {
     let mut m = evt!("roles/evt.roles.receipt.v2.examples/ok/findings", seq);
@@ -194,7 +201,14 @@ fn unchanged_writer_still_excludes_its_family_across_bindings_and_replay() {
         }
     }
     assert!(Writers::chain(&target(), &[gemini.clone()], |s| s == BASE).is_err());
-    for field in ["start_head", "end_head", "family", "binding", "forge_has"] {
+    for field in [
+        "task",
+        "start_head",
+        "end_head",
+        "family",
+        "binding",
+        "forge_has",
+    ] {
         let mut broken = gemini.clone();
         broken.body.as_object_mut().unwrap().remove(field);
         assert!(
@@ -274,6 +288,7 @@ fn missing_or_changed_round_end_breaks_at_the_exact_head() {
 #[test]
 fn only_the_first_worker_stamp_can_start_a_carried_chain() {
     let mut first = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 3);
+    first.body["family"] = json!("gpt");
     let mut later = first.clone();
     later.place.seq = 4;
     later.env.id = "later".into();
@@ -286,8 +301,9 @@ fn only_the_first_worker_stamp_can_start_a_carried_chain() {
     );
     first.body["carried"] = json!(BASE);
     first.body["wrote"] = json!(["earlier"]);
+    assert!(chain(&[first.clone(), later, writer()]).is_err());
     assert_eq!(
-        chain(&[first, later, writer()]).unwrap().families,
+        chain(&[first, writer()]).unwrap().families,
         BTreeSet::from(["earlier".into(), "gpt".into()])
     );
 }
@@ -375,7 +391,8 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
         let eligible = reviews(target(), &originals, &Writers::default(), |_, seq| {
             seq <= cutoff
-        });
+        })
+        .unwrap();
         let bases: Vec<_> = eligible
             .iter()
             .filter_map(|r| r.base().map(|_| r.event.place.seq))
@@ -483,20 +500,31 @@ fn carried_head_needs_known_writers_even_after_another_family_writes() {
     let mut start = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
     start.body["carried"] = json!(BASE);
     let end = evt!("bridge/evt.bridge.turn.v2.examples/ok/ended", 2);
-    let facts = |start| {
+    let facts = |start, base_on_main| {
         Checked::check(
             target(),
             &[start, end.clone(), review(4, false, MAIN)],
-            |_| false,
+            |h| base_on_main && h == BASE,
             |_| unreachable!(),
             |_, _| false,
         )
     };
-    start.body["wrote"] = json!([]);
-    assert_eq!(facts(start.clone()).err().as_deref(), Some(BASE));
-    start.body["wrote"] = json!(["gemini"]);
-    let c = facts(start).unwrap();
-    assert!(!judge(Ok(&policy(1, DEC19)), &c.change, &c.receipts).holds());
+    for base_on_main in [true, false] {
+        start.body["wrote"] = json!([]);
+        assert_eq!(
+            facts(start.clone(), base_on_main).err().as_deref(),
+            Some(BASE)
+        );
+        start.body["wrote"] = json!(["gemini"]);
+        let c = facts(start.clone(), base_on_main).unwrap();
+        assert_eq!(
+            c.change.authors,
+            Fact::Known(vec!["claude".into(), "gemini".into()])
+        );
+        for fixture in [DEC14, DEC19] {
+            assert!(!judge(Ok(&policy(1, fixture)), &c.change, &c.receipts).holds());
+        }
+    }
 }
 
 #[test]
@@ -632,6 +660,7 @@ fn writer_conflict_projects_the_full_family_list_only_for_a_missing_review() {
     let mut start = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
     start.body["carried"] = json!(BASE);
     start.body["wrote"] = json!(["claude"]);
+    start.body["family"] = json!("gpt");
     let mut end = writer();
     end.place.seq = 2;
     let mut events = vec![start, end, sol_or_astra(41, false, "gpt")];

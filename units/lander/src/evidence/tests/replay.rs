@@ -1,0 +1,178 @@
+use super::*;
+
+fn chain(events: &[Message]) -> Result<Writers, String> {
+    Writers::chain(&target(), events, |h| h == BASE)
+}
+
+fn turns() -> (Message, Message, Message) {
+    let start = evt!("bridge/evt.bridge.turn.v2.examples/ok/started", 1);
+    let mut stationary = evt!("bridge/evt.bridge.turn.v2.examples/ok/ended", 2);
+    stationary.body["end_head"] = json!(BASE);
+    let mut next = writer();
+    next.place.seq = 3;
+    next.env.id = "next".into();
+    next.body["id"] = json!("20261219T090000Z-host-a-impl-demo-12-2-1");
+    next.body["binding"] = json!(2);
+    (start, stationary, next)
+}
+
+#[test]
+fn optional_about_does_not_hide_a_task_or_replace_required_stamps() {
+    let (_, mut stationary, next) = turns();
+    stationary.env.about = None;
+    assert!(
+        chain(&[stationary.clone(), next.clone()])
+            .unwrap()
+            .families
+            .contains("claude")
+    );
+    for key in ["task", "seat"] {
+        let mut wrong = stationary.clone();
+        wrong.body[key]["issue"] = json!(13);
+        assert_eq!(chain(&[wrong, next.clone()]).unwrap_err(), BASE);
+    }
+    stationary.env.about = next.env.about.clone();
+    stationary.env.about.as_mut().unwrap().issue = Some(13);
+    assert_eq!(
+        chain(&[stationary.clone(), next.clone()]).unwrap_err(),
+        BASE
+    );
+    for key in ["seat", "task", "target"] {
+        stationary.body[key]["issue"] = json!(13);
+    }
+    assert_eq!(chain(&[stationary, next.clone()]), chain(&[next]));
+}
+
+#[test]
+fn missing_duplicate_and_inconsistent_writer_ends_block_until_repaired() {
+    let (start, end, next) = turns();
+    assert_eq!(chain(&[start.clone(), next.clone()]).unwrap_err(), BASE);
+    let mut inputs = [next, end.clone(), start];
+    assert!(chain(&inputs).unwrap().families.contains("claude"));
+    let mut duplicate = end;
+    duplicate.place.seq = 4;
+    duplicate.env.id = "other-end".into();
+    let mut extra = inputs.to_vec();
+    extra.push(duplicate);
+    assert!(chain(&extra).is_err());
+    for key in [
+        "binding",
+        "host",
+        "family",
+        "model",
+        "role",
+        "account",
+        "start_head",
+    ] {
+        let mut inconsistent = inputs.clone();
+        inconsistent[2].body[key] = match key {
+            "binding" => json!(2),
+            "start_head" => json!(MAIN),
+            _ => json!("other"),
+        };
+        assert!(chain(&inconsistent).is_err(), "{key}");
+    }
+    inputs[2].body["from_turn"] = json!("missing");
+    assert!(chain(&inputs).is_err());
+}
+
+#[test]
+fn predecessor_names_an_end_at_the_start_head_and_cannot_cycle() {
+    let (_, mut end, mut next) = turns();
+    next.body["from_turn"] = json!(end.env.id);
+    assert_eq!(chain(&[next.clone()]).unwrap_err(), BASE);
+    assert!(chain(&[next.clone(), end.clone()]).is_ok());
+    end.body["from_turn"] = json!(next.env.id);
+    assert!(chain(&[next.clone(), end.clone()]).is_err());
+    end.body["from_turn"] = json!(end.env.id);
+    assert!(chain(&[next.clone(), end.clone()]).is_err());
+    let mut middle = end.clone();
+    middle.env.id = "middle".into();
+    middle.place.seq = 4;
+    middle.body["id"] = json!("20261219T085000Z-host-a-impl-demo-12-1-2");
+    end.body["from_turn"] = json!(middle.env.id);
+    assert!(chain(&[next, end, middle]).is_err());
+}
+
+#[test]
+fn a_second_id_cannot_upgrade_the_answer_to_a_checkout() {
+    let mut astra = sol_or_astra(53, true, "test-final");
+    astra.body.as_object_mut().unwrap().remove("receipt_effort");
+    let mut replay = astra.clone();
+    replay.place.seq = 54;
+    replay.env.id = "second-answer".into();
+    let mut events = [
+        replay,
+        astra,
+        sol_or_astra(41, false, "test-first"),
+        writer(),
+    ];
+    let assess = |events: &[Message]| {
+        Checked::check(
+            target(),
+            events,
+            |s| s == BASE,
+            |_| unreachable!(),
+            |_, _| false,
+        )
+    };
+    let original = assess(&events).unwrap();
+    assert_eq!(original.receipts.len(), 2);
+    assert_eq!(original.receipts[1].seq, 53);
+    let revoked = Checked::check(
+        target(),
+        &events,
+        |s| s == BASE,
+        |_| unreachable!(),
+        |_, seq| seq <= 53,
+    )
+    .unwrap();
+    assert!(revoked.receipts.is_empty());
+    let doc = policy(1, DEC14);
+    assert!(!judge(Ok(&doc), &original.change, &original.receipts).holds());
+    events[0].body["receipt_effort"] = json!("high");
+    assert!(assess(&events).err().unwrap().contains("checkout 53"));
+    events[0].body["receipt_checkout"]["request"] = json!(54);
+    let fresh = assess(&events).unwrap();
+    assert!(judge(Ok(&doc), &fresh.change, &fresh.receipts).holds());
+}
+
+#[test]
+fn refused_finding_keeps_its_original_cutoff_for_a_replayed_sol() {
+    for bad_stamp in [false, true] {
+        let sol = sol_or_astra(41, false, "test-first");
+        let mut replay = sol.clone();
+        replay.place.seq = 60;
+        replay.env.id = "later-sol".into();
+        let mut finding = sol_or_astra(53, true, if bad_stamp { "test-final" } else { "gpt" });
+        finding.env.sender = "bridge.host-b".into();
+        finding.body["verdict"] = json!("findings");
+        finding.body["findings"] = json!([{"rule":"PC-10"}]);
+        if bad_stamp {
+            finding.env.model = Some("other".into());
+        }
+        let events = [replay, finding, sol, writer()];
+        let facts = check(&events, false);
+        assert_eq!(facts.change.last_finding, Fact::Known(Some(53)));
+        assert!(matches!(facts.receipts[1].proof, ProofFact::Refused(_)));
+        let doc = policy(1, DEC14);
+        let result = judge(Ok(&doc), &facts.change, &facts.receipts);
+        assert!(
+            matches!(result.outcome, Outcome::Stage { ref stage, .. } if stage == "first"),
+            "{result}"
+        );
+        let revoked = Checked::check(
+            target(),
+            &events,
+            |s| s == BASE,
+            |_| unreachable!(),
+            |sender, seq| sender == "bridge.host-b" && seq <= 53,
+        )
+        .unwrap();
+        let result = judge(Ok(&doc), &revoked.change, &revoked.receipts);
+        assert!(
+            matches!(result.outcome, Outcome::Stage { ref stage, .. } if stage == "final"),
+            "{result}"
+        );
+    }
+}

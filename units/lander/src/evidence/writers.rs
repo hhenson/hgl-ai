@@ -12,25 +12,41 @@ pub struct Writers {
     pub seats: BTreeSet<String>,
 }
 
-fn belongs(m: &Message, t: &Target<'_>) -> bool {
+// Association precedes validation. A missing or conflicting task cannot
+// hide a writer identified by the bridge's other stamps.
+fn candidate(m: &Message, t: &Target<'_>) -> bool {
     let b = &m.body;
-    b["task"]["repo"] == t.repo
-        && b["task"]["issue"] == t.issue
-        && m.env
+    ["task", "seat"]
+        .iter()
+        .any(|k| b[k]["repo"] == t.repo && b[k]["issue"] == t.issue)
+        || m.env
             .about
             .as_ref()
             .is_some_and(|a| a.repo.as_deref() == Some(t.repo) && a.issue == Some(t.issue))
+        || matches!(m.env.from_seat(), Some(Seat::Worker { repo, issue, .. } | Seat::Topic {repo,issue,..}) if repo == t.repo && issue == t.issue)
+}
+
+fn valid_turn(m: &Message, t: &Target<'_>) -> bool {
+    let b = &m.body;
+    b["task"]["repo"] == t.repo
+        && b["task"]["issue"] == t.issue
+        && m.env.about.as_ref().is_none_or(|a| {
+            a.repo.as_deref().is_none_or(|repo| repo == t.repo)
+                && a.issue.is_none_or(|issue| issue == t.issue)
+        })
+        && m.env.seat_parts.as_ref().is_none_or(|s| {
+            serde_json::from_value::<Seat>(b["seat"].clone())
+                .ok()
+                .as_ref()
+                == Some(&s.seat)
+        })
+        && b["binding"].as_u64().is_some_and(|n| n > 0)
+        && crate::schema::accepts("evt.bridge.turn.v2", b)
 }
 
 fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
     let b = &m.body;
     let seat: Seat = serde_json::from_value(b["seat"].clone()).ok()?;
-    if !belongs(m, t)
-        || !crate::schema::accepts("evt.bridge.turn.v2", b)
-        || b["binding"].as_u64()? == 0
-    {
-        return None;
-    }
     let role = b["role"].as_str()?;
     match &seat {
         Seat::Worker {
@@ -60,6 +76,124 @@ fn writer(m: &Message, t: &Target<'_>) -> Option<Seat> {
     }
 }
 
+pub(crate) struct Chain<'a> {
+    writers: Writers,
+    // Only a validated carried stamp can replace the Git root proof.
+    pub root: Option<&'a str>,
+}
+
+impl Chain<'_> {
+    pub fn prove(self, t: &Target<'_>, on_main: impl Fn(&str) -> bool) -> Result<Writers, String> {
+        if on_main(t.head) {
+            return Err(t.head.into());
+        }
+        if let Some(root) = self.root
+            && !on_main(root)
+        {
+            return Err(root.into());
+        }
+        Ok(self.writers)
+    }
+}
+
+// A stationary turn adds no SHA edge. Check the separately named end
+// events as well, including predecessors supplied on the start only.
+fn predecessors<'a>(
+    tips: &BTreeMap<&'a str, &'a str>,
+    prior: &BTreeMap<&'a str, (&'a str, &'a str)>,
+) -> Result<(), String> {
+    let mut checked = BTreeSet::new();
+    for &id in prior.keys() {
+        let mut path = BTreeSet::new();
+        let mut cursor = id;
+        while let Some(&(from, start)) = prior.get(cursor) {
+            if checked.contains(cursor) {
+                break;
+            }
+            if !path.insert(cursor) || tips.get(from).copied() != Some(start) {
+                return Err(start.into());
+            }
+            cursor = from;
+        }
+        checked.extend(path);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Turns<'a> {
+    starts: BTreeMap<&'a str, &'a Message>,
+    ends: Vec<&'a Message>,
+    owed: BTreeMap<&'a str, &'a Message>,
+}
+
+impl<'a> Turns<'a> {
+    fn read(t: &Target<'_>, events: &[&'a Message]) -> Result<Self, String> {
+        let mut turns = Self::default();
+        for m in events
+            .iter()
+            .copied()
+            .filter(|m| bridge(m, "evt.bridge.turn") && candidate(m, t))
+        {
+            let b = &m.body;
+            if b["phase"] != "round-end-done" && b["can_write"] == false {
+                continue;
+            }
+            let field = if b["phase"] == "started" {
+                "start_head"
+            } else {
+                "end_head"
+            };
+            let at = b[field]
+                .as_str()
+                .filter(|s| hub::is_head(s))
+                .unwrap_or(t.head);
+            if !valid_turn(m, t) {
+                return Err(at.into());
+            }
+            match b["phase"].as_str() {
+                Some("started") => {
+                    let id = b["id"].as_str().ok_or(at)?;
+                    if turns.starts.entry(id).or_insert(m).body != m.body {
+                        return Err(at.into());
+                    }
+                }
+                Some("round-end-done") => {
+                    if let Some(id) = b["from_turn"].as_str()
+                        && let Some(prev) = turns.owed.insert(id, m)
+                        && prev != m
+                    {
+                        return Err(t.head.to_owned());
+                    }
+                }
+                Some("ended" | "failed") => turns.ends.push(m),
+                _ => return Err(at.into()),
+            }
+        }
+        Ok(turns)
+    }
+}
+
+fn consistent(start: &serde_json::Value, end: &serde_json::Value) -> bool {
+    let same = [
+        "host",
+        "task",
+        "seat",
+        "role",
+        "binding",
+        "model",
+        "family",
+        "account",
+        "runtime",
+        "start_head",
+        "started_at",
+    ];
+    same.iter().all(|k| start[k] == end[k])
+        && ["from_turn", "carried", "wrote"]
+            .iter()
+            .all(|k| start.get(k).is_none() || end.get(k).is_none() || start[k] == end[k])
+}
+
 impl Writers {
     /// The error is the first unproved head, as reported in item 2.
     /// A late replay may fill an earlier gap. Follow heads, never arrival times.
@@ -76,36 +210,26 @@ impl Writers {
         events: &[&Message],
         on_main: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
+        Self::trace(t, events)?.prove(t, on_main)
+    }
+
+    pub(crate) fn trace<'a>(t: &Target<'a>, events: &[&'a Message]) -> Result<Chain<'a>, String> {
         let mut writers = Self::default();
         let mut links = BTreeMap::new();
-        let mut tips = BTreeSet::new();
-        let mut owed = BTreeMap::new();
-        let mut first: Option<&Message> = None;
-        let mut ends = Vec::new();
-        for m in events
-            .iter()
-            .copied()
-            .filter(|m| bridge(m, "evt.bridge.turn") && belongs(m, t))
-        {
-            let b = &m.body;
-            match b["phase"].as_str() {
-                Some("started") if b["can_write"] == true && b["seat"]["kind"] == "worker" => {
-                    if first.is_none_or(|e| e.place.seq > m.place.seq) {
-                        first = Some(m)
-                    }
-                }
-                Some("round-end-done") => {
-                    if let Some(id) = b["from_turn"].as_str()
-                        && let Some(prev) = owed.insert(id, m)
-                        && prev != m
-                    {
-                        return Err(t.head.to_owned());
-                    }
-                }
-                Some("ended" | "failed") if b["can_write"] == true => ends.push(m),
-                _ => (),
-            }
-        }
+        let mut tips = BTreeMap::new();
+        let mut prior = BTreeMap::new();
+        let Turns {
+            starts,
+            ends,
+            mut owed,
+        } = Turns::read(t, events)?;
+        let mut completed = BTreeSet::new();
+        let first = starts
+            .values()
+            .filter(|m| m.body["seat"]["kind"] == "worker")
+            .min_by_key(|m| m.place.seq)
+            .map(|m| &m.body["id"]);
+        let mut carried = None;
         for m in ends {
             let b = &m.body;
             let reported = b["end_head"].as_str().filter(|s| hub::is_head(s));
@@ -116,8 +240,7 @@ impl Writers {
                         .remove(m.env.id.as_str())
                         .ok_or(reported.unwrap_or(t.head))?;
                     let d = &done.body;
-                    if !crate::schema::accepts("evt.bridge.turn.v2", d)
-                        || d["forge_has"] != true
+                    if d["forge_has"] != true
                         || ["id", "host", "seat", "task", "binding", "family"]
                             .iter()
                             .any(|k| b[k] != d[k])
@@ -134,6 +257,39 @@ impl Writers {
                 .as_str()
                 .filter(|s| hub::is_head(s))
                 .ok_or(end)?;
+            let id = b["id"].as_str().ok_or(end)?;
+            let began = starts.get(id).map(|s| &s.body);
+            if !completed.insert(id) || began.is_some_and(|s| !consistent(s, b)) {
+                return Err(end.into());
+            }
+            if let Some(from) = b["from_turn"]
+                .as_str()
+                .or_else(|| began.and_then(|s| s["from_turn"].as_str()))
+            {
+                prior.insert(m.env.id.as_str(), (from, start));
+            }
+            let origin = began
+                .filter(|s| s.get("carried").is_some() || s.get("wrote").is_some())
+                .unwrap_or(b);
+            if origin.get("carried").is_some() || origin.get("wrote").is_some() {
+                if origin["carried"] != start
+                    || b["binding"] != 1
+                    || b["seat"]["kind"] != "worker"
+                    || first != Some(&b["id"])
+                    || carried.replace(start).is_some()
+                {
+                    return Err(start.into());
+                }
+                let wrote = origin["wrote"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .ok_or(start)?;
+                for f in wrote {
+                    writers
+                        .families
+                        .insert(f.as_str().filter(|s| family(s)).ok_or(start)?.into());
+                }
+            }
             // Independence covers every completed write-capable turn, even
             // when it leaves no new commit to traverse (#2658).
             let seat = writer(m, t).ok_or(end)?;
@@ -151,7 +307,7 @@ impl Writers {
                         .into(),
                 );
             }
-            tips.insert(end);
+            tips.insert(m.env.id.as_str(), end);
             if start != end && links.insert(end, start).is_some() {
                 return Err(end.into());
             }
@@ -163,42 +319,38 @@ impl Writers {
                 .unwrap_or(t.head)
                 .into());
         }
-        if on_main(t.head) {
+        if let Some((_, m)) = starts.iter().find(|(id, _)| !completed.contains(*id)) {
+            return Err(m.body["start_head"]
+                .as_str()
+                .filter(|s| hub::is_head(s))
+                .unwrap_or(t.head)
+                .into());
+        }
+        predecessors(&tips, &prior)?;
+        if !tips.values().any(|&h| h == t.head) {
             return Err(t.head.into());
         }
         let mut at = t.head;
         let mut seen = BTreeSet::new();
-        while links.contains_key(at) || !on_main(at) {
+        while let Some(&start) = links.get(at) {
             if !seen.insert(at) {
                 return Err(at.into());
             }
-            if let Some(m) = first
-                && m.body["carried"] == at
-                && m.body["start_head"] == at
-                && m.body["binding"] == 1
-            {
-                let seat = writer(m, t).ok_or(at)?;
-                let wrote = m.body["wrote"]
-                    .as_array()
-                    .filter(|a| !a.is_empty())
-                    .ok_or(at)?;
-                for f in wrote {
-                    writers
-                        .families
-                        .insert(f.as_str().filter(|s| family(s)).ok_or(at)?.into());
-                }
-                writers.seats.insert(seat.key().map_err(|_| at)?);
-                break;
-            }
-            at = links.get(at).ok_or(at)?;
+            at = start;
         }
         // A stationary turn must still sit on the chain, including its root.
         if let Some(gap) = tips
-            .into_iter()
+            .into_values()
             .find(|tip| *tip != at && !seen.contains(tip))
         {
             return Err(gap.into());
         }
-        Ok(writers)
+        if carried.is_some_and(|root| root != at) {
+            return Err(at.into());
+        }
+        Ok(Chain {
+            writers,
+            root: carried.is_none().then_some(at),
+        })
     }
 }

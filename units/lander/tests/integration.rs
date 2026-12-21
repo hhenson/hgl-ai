@@ -746,6 +746,7 @@ async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     copy.env.id = "other-review".into();
     copy.env.sender = "bridge.host-b".into();
     copy.place.seq = 9;
+    copy.body["receipt_checkout"]["request"] = json!(21);
     copy.body["review_base"] = json!(r.staged.tree);
     peers.events.push(copy);
 

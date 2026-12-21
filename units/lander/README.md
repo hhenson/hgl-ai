@@ -25,10 +25,15 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Read task labels as in `units/coordinator/src/class.rs`. Git must prove
   writer roots and review delta bases are on the staged main's history.
   Each completed write-capable turn contributes its seat and any model
-  family even when the head stays put (#2658). Exclude writers' own
+  family even when the head stays put (#2658). Match starts with unique
+  ends and verify named predecessors separately from the Git chain.
+  Carried authors count even after their base reaches main. Exclude writers' own
   signoffs and writer-family reviews before reading delta bases. This
   applies to every policy stage. A missing review due to a writer-family
   receipt carries the writer list for `evt.lander.status.v1` in `review.wrote`.
+  A checkout answer keeps its first EVT place across new event IDs.
+  Conflicting answers block dispatch. Findings on the target from an
+  unrevoked bridge still set the cutoff when a review cannot earn credit.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.
