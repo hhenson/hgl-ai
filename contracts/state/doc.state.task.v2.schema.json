@@ -237,7 +237,7 @@
           "seq": {
             "type": "integer",
             "minimum": 1,
-            "description": "The place in NOTE of the assign or sendback note: v2's Assignment.seq, the seq of that note in its notes stream, which cap.rs fold keys the row by. The decision that issued the note names it as `note.seq`, and the evt.bridge.turn that admitted it names the same place in its `notes`: one row, whichever is folded first."
+            "description": "The assign or sendback note's place in NOTE (v2 Assignment.seq). Use evt.coordinator.decision.note.seq or evt.bridge.turn.notes[].seq when present. A binding decision has no note, so admission supplies the sequence."
           },
           "class": {
             "type": "string",
@@ -246,11 +246,11 @@
               "standard",
               "complex"
             ],
-            "description": "v2's TaskClass (crates/proto/src/kinds.rs), as the note set it: the decision's note.class (v2's fold reads note.class). Absent on a row that a turn created until that decision is folded."
+            "description": "Copy the decision's note.class (v2 TaskClass) only when supplied."
           },
           "branch": {
             "type": "string",
-            "description": "v2's branch: the head branch the note names, the decision's note.branch (v2's fold reads note.branch). Absent on a row that a turn created until that decision is folded."
+            "description": "Copy the head branch from the decision's note.branch only when supplied."
           },
           "in_flight": {
             "type": "boolean",
@@ -263,7 +263,7 @@
           "seq"
         ]
       },
-      "description": "Open assign and sendback notes keyed by NOTE sequence (v2 Snapshot.pending, crates/proto/src/capacity.rs). Use the decision's worker, binding.worker or legacy to, or the admitting turn's seat. Omit a row until both seat and sequence are known. A decision creates an in-flight row with class and branch. A turn admits it, or creates it admitted until the decision supplies those fields. Merge either order once. Ended work stays retired through late evidence and closing. Only slot determines cap occupancy."
+      "description": "Open assign and sendback notes keyed by NOTE sequence (v2 Snapshot.pending, crates/proto/src/capacity.rs). Omit a row until both seat and sequence are known. Only a decision carrying note.seq can create an in-flight row, using worker or legacy to. A binding alone creates no row. Admission creates or updates the row as admitted using the turn's seat. Merge evidence in either order, copying class and branch only when supplied. A late decision leaves admitted work admitted and ended work retired. Only slot determines cap occupancy."
     },
     "closed_at": {
       "type": "string",
@@ -331,7 +331,7 @@
     },
     "slot": {
       "type": "object",
-      "description": "A repository slot starts with the first assign or sendback, whichever of decision or admission is folded first. It lasts through seat ends, Ready, review and gate or landing waits. Landing, a closed note or issue closing (closed_at) ends it. Retained trees hold no slot. A fresh assign or sendback after that end takes a new slot with its own NOTE seq, even with landed still present (#2391). After issue closing this requires reopening. Late evidence of an ended note never retakes a slot.",
+      "description": "A repository slot starts when a decision or admission first supplies the NOTE sequence of an assign or sendback. A binding alone takes no slot. It lasts through seat ends, Ready, review and gate or landing waits. Landing, a closed note or issue closing (closed_at) ends it. Retained trees hold no slot. A fresh assign or sendback after that end takes a new slot with its own NOTE seq, even with landed still present (#2391). After issue closing this requires reopening. Late evidence of an ended note never retakes a slot.",
       "properties": {
         "stream": {
           "const": "NOTE"
