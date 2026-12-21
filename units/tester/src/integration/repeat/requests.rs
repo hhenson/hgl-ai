@@ -7,6 +7,123 @@ const LOG: &str = "req.tester.log.v1";
 const AGAIN: &str = "req.tester.again.v1";
 
 #[tokio::test]
+async fn held_recovery_create_allows_other_recovery_intake_and_log() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let cut = cut::Cut::new(h.clone());
+    let (built, server) = pack(&p).await;
+    let first = "20261218-181501-123456";
+    let later = "20261218-181502-123456";
+    let fresh = "20261218-181503-123456";
+    let request = |name: &str, id: &str| {
+        let mut req = custom(&p, &built);
+        req["env"]["id"] = name.into();
+        req["body"]["id"] = id.into();
+        req
+    };
+    let original = request("first", first);
+    let next = request("later", later);
+    let new = request("new", fresh);
+    for req in [&original, &next] {
+        let run = crate::plan::request(h.as_ref(), "test-a", &message(req))
+            .await
+            .unwrap();
+        let name = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
+        h.doc_create(&name, json!({"id":run["id"],"submission":run}))
+            .await
+            .unwrap();
+    }
+    let key = format!("doc.tester.run.{first}");
+    let mut created = h.doc_watch(&key).await.unwrap();
+    let later_read = p.hub.gate("get:doc.tester.request.later");
+    let held = cut.hold_create_reply(&key);
+    let (w, mut service) = start_on(cut, &e, dir.path()).await;
+    assert_eq!(
+        created.next().await.unwrap().unwrap().value["status"],
+        "queued"
+    );
+    later_read.reached().await;
+    // Fail at the lock boundary instead of waiting forever on a regression.
+    w.assert_intake_free();
+    later_read.open();
+    let accepted = ask(&mut p, &mut service, RUN, &new).await;
+    assert_eq!(accepted.state, State::Accepted);
+    assert_eq!(accepted.value, Some(json!({"id":fresh})));
+    check_log(&mut p, &mut service, h.as_ref()).await;
+    let writes = h
+        .doc_watch(&format!("doc.tester.run.{later}"))
+        .await
+        .unwrap();
+    let published = writes
+        .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(published.value["status"], "pass");
+    w.drained().await;
+    assert_eq!(events(&p, "note.test").len(), 2);
+    assert_eq!(
+        h.doc_get(&key).await.unwrap().unwrap().value["status"],
+        "queued"
+    );
+
+    // A different ask for the held ID reaches its binding before release.
+    // It must not dispatch or replace the recovery's submission.
+    let mut collision = original.clone();
+    collision["env"]["id"] = "different".into();
+    collision["body"]["times"] = 2.into();
+    let mut binding = h.doc_watch("doc.tester.request.different").await.unwrap();
+    let before = p.hub.replies().len();
+    let place = p.give_raw(RUN, &collision).unwrap();
+    assert_eq!(binding.next().await.unwrap().unwrap().value["id"], first);
+    assert!(!service.status().settled.contains(&place));
+    held.send(()).unwrap();
+    assert_eq!(
+        answer(&p, &mut service, &collision, before, place).await,
+        Reply::refused("run id is already taken")
+    );
+    w.finish_discovery().await;
+    w.drained().await;
+    for req in [&original, &next, &new] {
+        let reply = ask(&mut p, &mut service, RUN, req).await;
+        assert!(reply.repeated);
+        assert_eq!(reply.value, Some(json!({"id":req["body"]["id"]})));
+    }
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    let events = events(&p, "evt.tester.run");
+    assert_eq!(events.len(), 6);
+    for id in [first, later, fresh] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|m| m.body["run"] == id && m.body["event"] == "started")
+                .count(),
+            1
+        );
+    }
+    server.abort();
+}
+
+async fn check_log(p: &mut Player, service: &mut Running, h: &dyn Hub) {
+    let log = fixture(p, LOG, "step.json");
+    let id = log["body"]["id"].as_str().unwrap();
+    h.doc_create(
+        &format!("doc.tester.run.{id}"),
+        json!({"id":id,"host":"test-a","gone":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ask(p, service, LOG, &log).await,
+        Reply::value(json!({"gone":"with-task","task":null}))
+    );
+}
+
+#[tokio::test]
 async fn held_historical_binding_allows_kit_replies_and_later_recovery() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
@@ -49,18 +166,7 @@ async fn held_historical_binding_allows_kit_replies_and_later_recovery() {
     }
     held.reached().await;
     let mut service = serve(h.clone(), &e, &w).await;
-    let log = fixture(&p, LOG, "step.json");
-    let id = log["body"]["id"].as_str().unwrap();
-    h.doc_create(
-        &format!("doc.tester.run.{id}"),
-        json!({"id":id,"host":"test-a","gone":true}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        ask(&mut p, &mut service, LOG, &log).await,
-        Reply::value(json!({"gone":"with-task","task":null}))
-    );
+    check_log(&mut p, &mut service, h.as_ref()).await;
     let published = writes
         .filter(|d| std::future::ready(d.as_ref().unwrap().value["published"] == true))
         .next()

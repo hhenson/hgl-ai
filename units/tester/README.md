@@ -51,7 +51,8 @@ ID in a private hub document. After a lost write acknowledgement the
 tester checks the saved value even past expiry. At startup the worker
 checks bindings concurrently in the background and queues missing runs
 without waiting for redelivery. An unreachable binding retries on the
-hub clock while the kit answers requests. Renewing the timestamp,
+hub clock while the kit answers requests. A pending queue write holds
+only its run ID through readback and dispatch. Renewing the timestamp,
 deadline or reply inbox returns that same run.
 
 Each run saves its outcome before tree release. Failed sends retry on

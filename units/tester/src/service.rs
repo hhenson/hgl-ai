@@ -310,12 +310,32 @@ async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Valu
     }
 }
 
+// Only active callers retain a lock. Run IDs and task trees use separate
+// maps so queuing work never waits for execution in the same tree.
+#[derive(Clone, Default)]
+struct KeyLocks(Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>);
+
+impl KeyLocks {
+    fn get(&self, key: String) -> Arc<tokio::sync::Semaphore> {
+        let mut locks = self.0.lock().unwrap();
+        locks.retain(|_, w| w.strong_count() != 0);
+        let entry = locks.entry(key).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Semaphore::new(1));
+        *entry = Arc::downgrade(&lock);
+        lock
+    }
+}
+
 #[derive(Clone)]
 pub struct Worker {
     lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
-    tasks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
+    tasks: KeyLocks,
+    queues: KeyLocks,
     // A replacement owns its id from the leader write through creation,
     // including any interval where the write's outcome is unknown.
     // Startup restores these reservations from the leaders before serving.
@@ -336,6 +356,7 @@ impl Worker {
             lane: Arc::new(lane),
             active: Default::default(),
             tasks: Default::default(),
+            queues: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             discovery: Default::default(),
@@ -476,9 +497,11 @@ impl Worker {
 
     async fn queue(&self, h: &dyn Hub, r: Value, delivery: bool) -> Result<Reply> {
         let id = Self::check_submission(&r)?;
-        let mut reserved = self.intake.lock().await;
+        // Serialize this ID through readback and dispatch. Never wait on
+        // its hub reply while holding intake for unrelated IDs.
+        let _queue = self.queues.get(id.into()).acquire_owned().await?;
         ensure!(
-            !reserved.contains(id) || r["replaces"].is_string(),
+            !self.intake.lock().await.contains(id) || r["replaces"].is_string(),
             "replacement id reserved"
         );
         let mut reply = Reply {
@@ -493,16 +516,7 @@ impl Worker {
                     || (delivery && matches!(e, HubError::Unreachable { .. })) =>
             {
                 let saved = if delivery {
-                    // Keep the successful read and dispatch under intake,
-                    // but never hold it across a hub-clock retry wait.
-                    drop(reserved);
-                    let (guard, saved) = retry_unreachable(h, id, || async {
-                        let guard = self.intake.lock().await;
-                        Ok((guard, h.doc_get(&key(id)).await?))
-                    })
-                    .await?;
-                    reserved = guard;
-                    saved
+                    retry_unreachable(h, id, || async { Ok(h.doc_get(&key(id)).await?) }).await?
                 } else {
                     h.doc_get(&key(id)).await?
                 };
@@ -522,6 +536,8 @@ impl Worker {
             }
             Err(e) => return Err(e.into()),
         };
+        // Keep dispatch ordered with the task closure fence.
+        let mut reserved = self.intake.lock().await;
         if queued {
             self.dispatch(id.into());
         }
@@ -548,17 +564,6 @@ impl Worker {
             worker.active.lock().unwrap().remove(&id);
             tx.send_replace(true);
         });
-    }
-    fn tree_lock(&self, t: &Value) -> Arc<tokio::sync::Semaphore> {
-        let mut locks = self.tasks.lock().unwrap();
-        locks.retain(|_, w| w.strong_count() != 0);
-        let entry = locks.entry(t.to_string()).or_default();
-        if let Some(lock) = entry.upgrade() {
-            return lock;
-        }
-        let lock = Arc::new(tokio::sync::Semaphore::new(1));
-        *entry = Arc::downgrade(&lock);
-        lock
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
@@ -605,7 +610,7 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let lock = task(r).map(|t| self.tree_lock(&t));
+        let lock = task(r).map(|t| self.tasks.get(t.to_string()));
         let _tree = match &lock {
             Some(l) => Some(acquire(l, cancel).await?),
             None => None,
@@ -802,15 +807,17 @@ impl Worker {
             "no verdict to replace"
         );
         let read_leader = || get(h.as_ref(), work(old));
-        // Serialize a successful read with submission, releasing intake
-        // between attempts if the hub is unavailable.
+        let id = next_id(m, "fresh");
+        // Wait for an earlier create of this ID before taking intake.
+        // Once we have intake, no new create can pass its reservation
+        // check until the replacement is reserved or abandoned.
         let (mut reserved, mut leader) = retry_unreachable(h.as_ref(), work(old), || async {
+            let _queue = self.queues.get(id.clone()).acquire_owned().await?;
             let guard = self.intake.lock().await;
             Ok((guard, read_leader().await?))
         })
         .await?;
         if leader.value["replaced"].is_null() {
-            let id = next_id(m, "fresh");
             ensure!(
                 !reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
                 "replacement id taken"
