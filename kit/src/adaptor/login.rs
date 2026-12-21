@@ -154,7 +154,56 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn where_and_forget_keep_case_distinct_bindings_separate() {
+        let d = crate::testing::hub_process::OwnedDir::new("kit-binding").unwrap();
+        let login = d.path();
+        let binding = |repo| {
+            Binding::from_value(&serde_json::json!({
+                "seat": {"kind": "worker", "role": "impl", "repo": repo, "issue": 12},
+                "number": 2,
+            }))
+            .unwrap()
+        };
+        let original = binding("Demo");
+        let lower = binding("demo");
+        let original_dir = binding_dir(login, &original);
+        let original_mark = forgotten_mark(login, &original);
+        let lower_dir = binding_dir(login, &lower);
+        let lower_mark = forgotten_mark(login, &lower);
+        assert_eq!(lower_dir, login.join("sessions/worker.impl.demo.12.2"));
+        assert_eq!(
+            lower_mark,
+            login.join("sessions/.forgotten/worker.impl.demo.12.2")
+        );
+        for (original, lower) in [(&original_dir, &lower_dir), (&original_mark, &lower_mark)] {
+            // Detect aliases on a case-sensitive test volume as well.
+            let name = |path: &Path| path.file_name().unwrap().to_ascii_lowercase();
+            assert_ne!(name(original), name(lower));
+        }
+
+        private_dir(&original_dir).unwrap();
+        let original_session = original_dir.join("session");
+        fs::write(&original_session, "original session").unwrap();
+        private_dir(original_mark.parent().unwrap()).unwrap();
+        fs::write(&original_mark, "original mark").unwrap();
+        assert!(!lower_dir.exists());
+        assert!(!lower_mark.exists());
+
+        private_dir(&lower_dir).unwrap();
+        fs::write(lower_dir.join("session"), "second session").unwrap();
+        fs::write(&lower_mark, "second mark").unwrap();
+        fs::remove_dir_all(&lower_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(&original_session).unwrap(),
+            "original session"
+        );
+        assert_eq!(fs::read_to_string(&original_mark).unwrap(), "original mark");
+        assert_eq!(fs::read_to_string(&lower_mark).unwrap(), "second mark");
+    }
 
     /// v2's `profiles_sharing_a_directory_are_refused`, as placement has it: two accounts
     /// are two directories; a relative root, a shared mode or the native directory are
