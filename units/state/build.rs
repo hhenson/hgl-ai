@@ -28,7 +28,10 @@ fn references(v: &Value, refs: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
             if let Some(r) = v["$ref"].as_str() {
-                refs.push(r.into());
+                let (file, _) = r.split_once('#').unwrap_or((r, ""));
+                if !file.is_empty() {
+                    refs.push(file.into());
+                }
             }
             for x in m.values() {
                 references(x, refs);
