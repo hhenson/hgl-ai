@@ -9,7 +9,7 @@ use super::{
 use crate::adaptor::read::{backoff, transient_lookup};
 use futures::StreamExt;
 use hgl_ai_kit::{Aside, Check, Revision};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 
@@ -98,9 +98,10 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
             return Ok(());
         }
         let (row, work) = checked(ingress, msg)?.ok_or_else(refuse)?;
-        if let Some(saved) = lookup(hub, &source(&work.id)).await?
-            && saved.value["assignment"] != work.assignment
-        {
+        // The kit can skip before deferral. Its aside alone cannot
+        // prove which assignment applied to the original delivery.
+        let saved = lookup(hub, &source(&work.id)).await?.ok_or_else(refuse)?;
+        if saved.value != original(&work, msg) {
             return Err(refuse());
         }
         return apply(ingress, hub, row, &work, Attempt::Unskip).await;
@@ -128,7 +129,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     // Keep the whole original at its place for skip, independently of
     // the event retention window. A lost write reply is safe to replay.
     let name = source(&work.id);
-    let original = json!({"assignment":work.assignment,"message":msg.to_json(),"place":msg.place});
+    let original = original(&work, msg);
     match hub.doc_get(&name).await.map_err(|_| retry())? {
         Some(saved) if saved.value != original => return Err(refuse()),
         Some(_) => (),
@@ -146,6 +147,10 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
 
 fn source(id: &str) -> String {
     format!("doc.forge.deferred.{id}")
+}
+
+fn original(work: &Work, msg: &Message) -> Value {
+    json!({"assignment":work.assignment,"message":msg.to_json(),"place":msg.place})
 }
 
 enum Front {

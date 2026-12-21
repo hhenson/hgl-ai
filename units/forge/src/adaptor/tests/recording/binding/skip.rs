@@ -216,6 +216,49 @@ fn reconfigure(ingress: &mut Arc<Ingress>, change: &str) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn skip_before_deferral_cannot_authorize_work_under_a_wider_assignment() {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge {
+        path: "docs/new.md",
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let faults = fault::FailReads::new(ingress.hub.clone());
+    faults
+        .reads
+        .lock()
+        .unwrap()
+        .push_back("doc.forge.aside.blocked".into());
+    let mut running = serve_with(&ingress, Arc::new(faults)).await;
+    send(&bus, "blocked").await;
+    let status = running
+        .wait(|s| s.stuck.is_some() || !s.handled.is_empty())
+        .await;
+    assert_eq!(status.stuck.unwrap().0, "blocked");
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    running.stop().await.unwrap();
+    assert!(
+        ingress
+            .hub
+            .doc_get("doc.forge.deferred.blocked")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // The new row permits docs/new.md, but nothing saved the original
+    // assignment before the operator skipped this delivery.
+    let mut restarted = start(&bus, &state);
+    reconfigure(&mut restarted, "widened");
+    let running = serve(&restarted).await;
+    let reply = ask(&bus, "unskip").await;
+    running.stop().await.unwrap();
+    assert_eq!(state.lock().unwrap().posts, 0);
+    assert_eq!(reply["state"], "refused", "{reply}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn uncommitted_unskip_cannot_inherit_a_replacement_assignment() {
     let (bus, _) = MemoryHub::scripted();
     let state = unavailable(&bus);

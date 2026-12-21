@@ -82,8 +82,10 @@ the next item can proceed. An `unskip` retries the original inline under
 the kit lease and must finish publication before reporting success.
 On lease loss, startup leaves that batch for the redelivered override.
 Takeover finishes the saved batch under the new lease even if the
-assignment changed or was retired. New work still requires the original
-assignment. The adaptor retries transient lookup failures and reports
+assignment changed or was retired. To start new work, `unskip` requires
+the saved assignment, message and stream position to match. If the kit
+skipped the delivery before deferral, send a fresh Ready instead.
+The adaptor retries transient lookup failures and reports
 unreadable documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
 For each open item blocked during startup, the adaptor watches for the
