@@ -86,7 +86,7 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestCase {
-    /// Stable across changing report paths and inline byte offsets.
+    /// Named XML cases only. Stable across report paths and inline byte offsets.
     pub xml_id: Option<[u8; 32]>,
     pub name: String,
     pub outcome: Outcome,
@@ -125,17 +125,17 @@ impl Parsed {
     /// into the first, counting them. Text logs can repeat the same result,
     /// so keep the last one per binary. Each XML testcase element is a
     /// separate observation, identified by its source and byte range.
-    pub fn dedupe(&mut self) {
+    fn dedupe(&mut self, kind: ParserKind) {
         self.errors = dedupe(std::mem::take(&mut self.errors));
         self.warnings = dedupe(std::mem::take(&mut self.warnings));
+        if matches!(kind, ParserKind::Junit | ParserKind::Catch2) {
+            // Even unnamed XML cases are distinct observations.
+            return;
+        }
         type TestKey = (Option<String>, Option<String>, String);
         let mut at: HashMap<TestKey, usize> = HashMap::new();
         let mut tests: Vec<TestCase> = Vec::new();
         for t in std::mem::take(&mut self.tests) {
-            if t.xml_id.is_some() {
-                tests.push(t);
-                continue;
-            }
             let k = (t.group.clone(), t.source.clone(), t.name.clone());
             match at.get(&k) {
                 Some(&i) => tests[i] = t,
@@ -186,8 +186,8 @@ pub struct Reports<'a> {
     pub files: Vec<(String, &'a [u8])>,
 }
 
-/// Parse `log` with `kind`. `reports` are the step's XML artifacts, which `junit` and
-/// `catch2` read in place of the log when there are any.
+/// Parse the log and any XML reports together. A saved report cannot
+/// supersede an inline failure or establish that a repeated case is unique.
 pub fn parse(
     kind: ParserKind,
     log: &[u8],
@@ -200,28 +200,19 @@ pub fn parse(
         ParserKind::Msvc => msvc::parse(log),
         ParserKind::Ctest => ctest::parse(log),
         ParserKind::Junit | ParserKind::Catch2 => {
-            let xml: Vec<_> = reports
-                .files
-                .iter()
-                .filter(|(n, _)| n.ends_with(".xml"))
-                .collect();
-            if xml.is_empty() {
-                junit::parse(log, None)
-            } else {
-                let mut all = Parsed::default();
-                for (name, bytes) in xml {
-                    let p = junit::parse(bytes, Some(name));
-                    all.incomplete_xml |= p.incomplete_xml;
-                    all.errors.extend(p.errors);
-                    all.tests.extend(p.tests);
-                }
-                all
+            let mut all = junit::parse(log, None);
+            for (name, bytes) in reports.files.iter().filter(|(n, _)| n.ends_with(".xml")) {
+                let p = junit::parse(bytes, Some(name));
+                all.incomplete_xml |= p.incomplete_xml;
+                all.errors.extend(p.errors);
+                all.tests.extend(p.tests);
             }
+            all
         }
         ParserKind::HglTest => hgltest::parse(log),
         ParserKind::Lines => lines::parse(log, patterns),
     };
-    p.dedupe();
+    p.dedupe(kind);
     p
 }
 

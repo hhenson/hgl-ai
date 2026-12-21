@@ -564,6 +564,53 @@ fn incomplete_xml_keeps_completed_failures_across_reports_and_logs() {
 }
 
 #[test]
+fn unnamed_xml_observations_keep_diagnostics_without_retry_keys() {
+    let bad = "<testcase classname='c'><failure message='bad'/></testcase>";
+    let xml = format!(
+        "<testsuite>{bad}<testcase classname='c' name=''/><testcase name=' \t'/></testsuite>"
+    );
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let reports = Reports {
+            files: vec![("a.xml".into(), xml.as_bytes())],
+        };
+        let p = parse(kind, xml.as_bytes(), None, &reports);
+        assert_eq!(p.tests.len(), 6);
+        assert!(p.tests.iter().all(|t| t.xml_id.is_none()));
+        for (failed, source) in [(&p.tests[0], None), (&p.tests[3], Some("a.xml"))] {
+            assert_eq!(failed.outcome, Outcome::Fail);
+            assert_eq!(failed.source.as_deref(), source);
+            assert_eq!(failed.message, "bad");
+            assert_eq!(at(xml.as_bytes(), failed.start, failed.end), bad);
+        }
+    }
+}
+
+#[test]
+fn xml_identity_normalizes_literal_whitespace_before_references() {
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for template in [
+            "<testsuites name='a_b'><testsuite><testcase name='x'/></testsuite></testsuites>",
+            "<testsuite name='a_b'><testcase name='x'/></testsuite>",
+            "<testsuite><testcase classname='a_b' name='x'/></testsuite>",
+            "<testsuite><testcase name='a_b'/></testsuite>",
+        ] {
+            let key = |sep: &str| {
+                let xml = template.replace('_', sep);
+                let p = parse(kind, xml.as_bytes(), None, &Reports { files: vec![] });
+                p.tests[0].xml_id.unwrap()
+            };
+            let space = key(" ");
+            for sep in ["\t", "\n", "\r", "\r\n", "&#x20;"] {
+                assert_eq!(key(sep), space, "{kind:?} {template} {sep:?}");
+            }
+            for sep in ["&#9;", "&#xA;", "&#13;", "  ", "\n\r"] {
+                assert_ne!(key(sep), space, "{kind:?} {template} {sep:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn inline_xml_skips_noise_between_reports_and_checks_each_root() {
     let prefix = "hello < 2\n<testsuites><testsuite><testcase name='one'/></testsuite></testsuites>\nelapsed < 1s\n";
     for kind in [ParserKind::Junit, ParserKind::Catch2] {

@@ -291,9 +291,16 @@ impl StepContext<'_> {
             return first;
         }
         let mut failed = first.summary;
+        let saved = format!("{}@first", step.name);
+        let saved_path = |path: &str| {
+            path.replacen(
+                &format!("artifacts/{}/", step.name),
+                &format!("artifacts/{saved}/"),
+                1,
+            )
+        };
         if !failed.artifacts.is_empty() {
             let root = self.opts.log_dir.join("artifacts");
-            let saved = format!("{}@first", step.name);
             if let Err(e) = std::fs::rename(root.join(&step.name), root.join(&saved)) {
                 return Completion {
                     summary: StepSummary {
@@ -306,11 +313,7 @@ impl StepContext<'_> {
                 };
             }
             for path in &mut failed.artifacts {
-                *path = path.replacen(
-                    &format!("artifacts/{}/", step.name),
-                    &format!("artifacts/{saved}/"),
-                    1,
-                );
+                *path = saved_path(path);
             }
         }
         // Keep the first inventory so an unchanged XML report cannot judge the retry.
@@ -328,15 +331,30 @@ impl StepContext<'_> {
         let result = &mut done.summary;
         // A successful process exit alone cannot overturn a reported failure.
         // Only fresh artifacts or this invocation's inline XML reach the parser.
-        if result.status == StepStatus::Pass
-            && matches!(
-                step.parser,
-                crate::ParserKind::Junit | crate::ParserKind::Catch2
-            )
+        let uses_xml = matches!(
+            step.parser,
+            crate::ParserKind::Junit | crate::ParserKind::Catch2
+        );
+        if uses_xml
+            && result.status == StepStatus::Pass
             && !first.parsed.xml_failures_covered_by(&done.parsed)
         {
             result.status = StepStatus::NotRun;
             result.reason = Some("incomplete or ambiguous XML evidence for retry".into());
+        }
+        if uses_xml && result.status == StepStatus::NotRun {
+            // Keep unresolved failures and point their ranges at the
+            // original evidence, which moved before the retry was parsed.
+            for mut test in first.parsed.tests {
+                if test.outcome == parse::Outcome::Fail {
+                    test.source = Some(
+                        test.source
+                            .as_deref()
+                            .map_or_else(|| saved.clone(), saved_path),
+                    );
+                    done.parsed.tests.push(test);
+                }
+            }
         }
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
@@ -525,6 +543,17 @@ fn packed_suite(
     times: u32,
     budget: u64,
 ) -> StepSummary {
+    packed_completion(root, recipe, script, times, budget).summary
+}
+
+#[cfg(all(test, feature = "integration"))]
+fn packed_completion(
+    root: PathBuf,
+    recipe: &Recipe,
+    script: &str,
+    times: u32,
+    budget: u64,
+) -> Completion {
     use crate::exec::{launch::Launcher, local::Local};
     use std::os::unix::fs::PermissionsExt;
     let step = &recipe.steps[0];
@@ -570,7 +599,69 @@ fn packed_suite(
 
     spec.log_budget = budget;
     let initial = StepSummary::new("suite", StepStatus::Running);
-    ctx.execute(step, spec, initial, &cancel, || {}).summary
+    ctx.execute(step, spec, initial, &cancel, || {})
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn retry_needs_a_unique_named_case_across_inline_and_saved_xml() {
+    use crate::exec::launch::PIPED_LOG_BYTES;
+    let fail = r#"<testcase classname="c" name="x"><failure message="bad"/></testcase>"#;
+    let pass = r#"<testcase classname="c" name="x"/>"#;
+    let unnamed = r#"<testcase classname="c"><failure message="bad"/></testcase>"#;
+    let empty = r#"<testcase classname="c" name=""/>"#;
+    let spaces = fail.replace('x', "a b") + &pass.replace('x', "a\tb");
+    let fresh = pass.replace('x', "a b");
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        for (first, stdout, retry, retry_stdout) in [
+            (fail, pass, pass, ""),
+            (pass, fail, pass, ""),
+            (fail, "", pass, pass),
+            (unnamed, "", empty, ""),
+            (&spaces, "", &fresh, ""),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+if test -f failed.xml; then
+  printf '%s\n' '<testsuite name="s">{retry}</testsuite>' >fresh.xml
+  printf '%s\n' '<testsuite name="s">{retry_stdout}</testsuite>'
+else
+  printf '%s\n' '<testsuite name="s">{first}</testsuite>' >failed.xml
+  printf '%s\n' '<testsuite name="s">{stdout}</testsuite>'
+fi
+"#
+            );
+            let done = packed_completion(root.clone(), &recipe, &script, 1, PIPED_LOG_BYTES);
+            let got = done.summary;
+            assert_eq!(got.exit, Some(0), "{got:?}");
+            assert_eq!(got.status, StepStatus::NotRun, "{parser} {script} {got:?}");
+            assert!(!got.flaky);
+            let first = got.first_attempt.unwrap();
+            let bad = done
+                .parsed
+                .tests
+                .iter()
+                .find(|t| t.outcome == parse::Outcome::Fail)
+                .unwrap();
+            assert_eq!(bad.message, "bad");
+            let source = bad.source.as_deref().unwrap();
+            let file = if stdout == fail {
+                assert_eq!(source, "suite@first");
+                root.join("suite@first.log")
+            } else {
+                assert_eq!(source, first.artifacts[0]);
+                root.join(source)
+            };
+            let evidence = std::fs::read_to_string(file).unwrap();
+            assert!(evidence[bad.start as usize..bad.end as usize].contains("<failure"));
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]

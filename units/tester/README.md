@@ -40,8 +40,10 @@ an otherwise passing attempt inconclusive. The same applies to JUnit
 and Catch2 when a matching XML report is missing during collection,
 unreadable or truncated. A flaky pass requires complete evidence from
 both attempts and a fresh pass for each failed XML case. Matching uses
-suite, class and case names. Each failed identity must occur exactly
-once in each attempt. A report can be copied into the failed report's
+suite, class and case names with XML attribute whitespace normalized
+before character references are decoded. Each failed case needs a
+nonblank name and must occur exactly once per attempt across inline
+and saved XML. A report can be copied into the failed report's
 path, so a matching path cannot resolve duplicate identities. An otherwise
 passing retry with ambiguous evidence is inconclusive. Separate XML
 elements retain their own results and byte ranges.

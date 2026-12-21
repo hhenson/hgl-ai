@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use super::xml::unescape;
 use super::{Found, Outcome, Parsed, Severity, TestCase, clip};
 
-/// Keep the raw XML names separate. Display names can collapse distinct
+/// Keep normalized XML names separate. Display names can collapse distinct
 /// classes, and a retry may write a different file or use stdout.
 /// Extend a fixed-size suite key so each case takes constant space even
 /// with deeply nested suites or long ancestor names.
@@ -95,7 +95,12 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 "testcase" => {
                     let n = attr(&attrs, "name").unwrap_or_default();
                     let class = attr(&attrs, "classname").unwrap_or_default();
-                    let id = identity(suites.last(), &[&class, &n]);
+                    let id = (!n.trim().is_empty()).then(|| identity(suites.last(), &[&class, &n]));
+                    let n = if id.is_none() {
+                        "(unnamed)".to_string()
+                    } else {
+                        n
+                    };
                     let full = if class.is_empty() || class.ends_with(".global") || class == n {
                         n
                     } else {
@@ -190,7 +195,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
 }
 
 struct Case {
-    id: [u8; 32],
+    id: Option<[u8; 32]>,
     name: String,
     outcome: Outcome,
     message: String,
@@ -201,7 +206,7 @@ struct Case {
 impl Case {
     fn finish(self, source: Option<&str>) -> TestCase {
         TestCase {
-            xml_id: Some(self.id),
+            xml_id: self.id,
             name: self.name,
             outcome: self.outcome,
             message: clip(self.message.trim()),
@@ -382,8 +387,19 @@ fn parse_tag(t: &str) -> (String, Vec<(String, String)>) {
         };
         let body = &after[1..];
         let Some(close) = body.find(q) else { break };
-        attrs.push((key, unescape(&body[..close]).into_owned()));
+        attrs.push((key, attribute_value(&body[..close])));
         rest = &body[close + 1..];
     }
     (name.to_string(), attrs)
+}
+
+/// XML 1.0 normalizes line endings first, then replaces each literal
+/// whitespace character with a space. Character references retain their
+/// exact values. Work on the attribute alone to preserve raw byte ranges.
+fn attribute_value(raw: &str) -> String {
+    if !raw.contains(['\r', '\n', '\t']) {
+        return unescape(raw).into_owned();
+    }
+    let normalized = raw.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ");
+    unescape(&normalized).into_owned()
 }
