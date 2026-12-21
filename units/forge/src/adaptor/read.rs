@@ -65,7 +65,7 @@ impl Unit for Reader {
     }
 }
 
-async fn backoff(hub: &dyn Hub) {
+pub(super) async fn backoff(hub: &dyn Hub) {
     let clock = hub.clock();
     clock
         .until(clock.now() + chrono::Duration::seconds(1))

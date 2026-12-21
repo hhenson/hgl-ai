@@ -250,8 +250,7 @@ async fn draft(
     // and comparison value as an ordinary webhook so its replay is a no-op.
     if let Some(binding) = event.binding {
         about.issue = Some(binding.issue);
-        body["files"] = json!(binding.files);
-        body["whole"] = json!(true);
+        bind_files(&mut body, &binding.files);
     }
     let id = format!("forge-{}", digest(&(event.id, &about, read)));
     Ok(Record {
@@ -319,6 +318,44 @@ pub(super) fn key(repo: &str, number: u64) -> String {
 
 fn read_key(id: &str) -> String {
     format!("doc.forge.read.{}", digest(id))
+}
+
+fn bind_files(body: &mut Value, files: &[String]) {
+    body["files"] = json!(files);
+    body["whole"] = json!(true);
+}
+
+// Before creating a PR, reserve the widest possible PR number and
+// mergeability value. Use the same wire encoder as publication, including
+// the envelope and escaped file names. A whole comparison cannot be cut.
+pub(super) fn check_binding(
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    head: &str,
+    files: &[String],
+) -> Outcome<()> {
+    if files.iter().map(String::len).sum::<usize>() > MAX_MESSAGE_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut body = json!(ForgeFact::PullRequestOpened);
+    body["mergeable"] = json!(false);
+    bind_files(&mut body, files);
+    Record {
+        state: None,
+        historical: false,
+        kind: "evt.forge.pr".into(),
+        id: format!("forge-{}", digest(&head)),
+        about: About {
+            repo: Some(repo.into()),
+            issue: Some(issue),
+            pr: Some(u64::MAX),
+            head: Some(head.into()),
+            ..Default::default()
+        },
+        body,
+    }
+    .validate(hub)
 }
 
 impl Record {

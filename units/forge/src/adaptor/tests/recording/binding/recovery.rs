@@ -1,0 +1,269 @@
+use super::*;
+use hgl_ai_kit::hub::Seat;
+
+#[tokio::test(start_paused = true)]
+async fn only_matching_structured_implementor_may_write() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let ingress = start(&bus, &state);
+    for (role, repo, issue) in [
+        ("impl", "demo", 11),
+        ("impl", "other", 12),
+        ("review", "demo", 12),
+        ("impl", "demo", 12),
+    ] {
+        let mut msg = ready_note(&ingress);
+        msg.env.seat = None;
+        msg.env.seat_parts = Some(
+            Seat::Worker {
+                role: role.into(),
+                repo: repo.into(),
+                issue,
+            }
+            .into(),
+        );
+        let outcome = ready::handle(&ingress, ingress.hub.as_ref(), &msg).await;
+        if (role, repo, issue) == ("impl", "demo", 12) {
+            assert_eq!(outcome, Handled::Done);
+            assert_eq!(state.lock().unwrap().posts, 1);
+        } else {
+            assert!(matches!(outcome, Handled::Refused(_)));
+            assert!(ingress.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+            assert_eq!(state.lock().unwrap().posts, 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn invisible_in_flight_post_is_not_repeated_across_restart() {
+    for closed in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            delay_commit: true,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        drop(service);
+        // The request is still in flight when the restarted process lists PRs.
+        let restarted = start(&bus, &state);
+        assert!(matches!(apply(&restarted, &msg).await, Handled::Stuck(_)));
+        assert_eq!(state.lock().unwrap().posts, 1);
+        let mut in_flight = state.lock().unwrap().in_flight.take().unwrap();
+        if closed {
+            in_flight["state"] = json!("closed");
+        }
+        state.lock().unwrap().pulls.push(in_flight);
+        let outcome = apply(&restarted, &msg).await;
+        if closed {
+            assert!(matches!(outcome, Handled::Refused(_)));
+        } else {
+            assert_eq!(outcome, Handled::Done);
+        }
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn created_number_survives_failed_list_and_constrains_recovery() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        fail_after_post: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    let keys = service.hub.doc_keys("doc.forge.binding.").await.unwrap();
+    let saved = service.hub.doc_get(&keys[0]).await.unwrap().unwrap();
+    assert_eq!(saved.value["created"], 40);
+    assert!(saved.value["pr"].is_null());
+    {
+        let mut f = state.lock().unwrap();
+        f.fail_after_post = false;
+        f.pulls[1]["number"] = json!(41);
+    }
+    assert!(matches!(
+        apply(&start(&bus, &state), &msg).await,
+        Handled::Refused(_)
+    ));
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+// v2 forgejo_2b_branch_pulls B1-B3. Ready searches all states.
+#[tokio::test(start_paused = true)]
+async fn branch_lookup_needs_every_page_before_creation() {
+    for fail in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let mut fork = pull(39, BRANCH);
+        fork["head"]["repo"]["full_name"] = json!("fork/demo");
+        let state = Arc::new(StdMutex::new(Forge {
+            pulls: vec![fork, pull(40, BRANCH)],
+            paged: true,
+            fail_page: fail,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let outcome = apply(&service, &ready_note(&service)).await;
+        if fail {
+            assert!(matches!(outcome, Handled::Stuck(_)));
+        } else {
+            assert!(matches!(outcome, Handled::Refused(_)));
+        }
+        assert_eq!(state.lock().unwrap().posts, 0);
+        assert!(
+            service
+                .hub
+                .doc_keys("doc.forge.binding.")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whole_comparison_must_fit_after_escaping_before_claim() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        oversize: true,
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let outcome = ready::handle(&service, service.hub.as_ref(), &ready_note(&service)).await;
+    assert!(matches!(outcome,Handled::Refused(reason) if reason.contains("event limit")));
+    assert_eq!(state.lock().unwrap().posts, 0);
+    assert!(service.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn lagging_bound_pr_retries_only_while_live_ref_matches() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let service = start(&bus, &state);
+    assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+    let mut msg = ready_note(&service);
+    msg.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    state.lock().unwrap().head = NEXT;
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    assert!(matches!(
+        apply(&service, &ready_note(&service)).await,
+        Handled::Refused(_)
+    ));
+    state.lock().unwrap().pulls[1]["head"]["sha"] = json!(NEXT);
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    let bound = bus.stored()[2].decode().unwrap();
+    assert_eq!(bound.env.about.unwrap().head.as_deref(), Some(NEXT));
+    assert_eq!(bound.body["whole"], true);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+fn two_repos(
+    bus: &MemoryHub,
+    demo: &Arc<StdMutex<Forge>>,
+    other: &Arc<StdMutex<Forge>>,
+) -> Arc<Ingress> {
+    let mut service = start(bus, demo);
+    let second = Arc::into_inner(start_repo(bus, other, "other")).unwrap();
+    let both = Arc::get_mut(&mut service).unwrap();
+    both.ready.extend(second.ready);
+    both.repos.extend(second.repos);
+    service
+}
+
+#[tokio::test(start_paused = true)]
+async fn kit_keeps_consuming_past_permanent_and_transient_failures_and_recovers_in_order() {
+    for permanent in [true, false] {
+        let (bus, _) = MemoryHub::scripted();
+        let demo = Arc::new(StdMutex::new(Forge {
+            criss_cross: permanent,
+            lose_reply: !permanent,
+            ..Default::default()
+        }));
+        let other = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = two_repos(&bus, &demo, &other);
+        let hub = ingress.hub.clone();
+        let now = hub.clock().now();
+        // Stop before the retry workers run. The kit must be able to
+        // acknowledge each delivery and continue to the other repository.
+        let mut running = Service::new(ROLE, "test", hub.clone())
+            .boot(now, None)
+            .started(now)
+            .consume(&[ready::SUBJECT])
+            .start(read::Reader(ingress))
+            .await
+            .unwrap();
+        bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+        bus.grant("bridge", ready::SUBJECT);
+        let bridge = bus.connect("bridge.host-a");
+        for (repo, id) in [("demo", "first"), ("demo", "second"), ("other", "healthy")] {
+            bridge
+                .publish(
+                    Draft::new(ready::SUBJECT, json!({"text":"ready","branch":BRANCH}))
+                        .id(id)
+                        .about(About {
+                            repo: Some(repo.into()),
+                            issue: Some(12),
+                            head: Some(HEAD.into()),
+                            ..Default::default()
+                        })
+                        .from_parts(
+                            Seat::Worker {
+                                role: "impl".into(),
+                                repo: repo.into(),
+                                issue: 12,
+                            },
+                            "implementor",
+                        ),
+                )
+                .await
+                .unwrap();
+        }
+        let status = running
+            .wait(|s| s.handled.len() == 3 || s.stuck.is_some())
+            .await;
+        assert!(status.stuck.is_none(), "{status:?}");
+        assert_eq!(status.handled[2].2, Handled::Done);
+        assert_eq!(other.lock().unwrap().posts, 1);
+        running.stop().await.unwrap();
+        let queued = hub.doc_keys("doc.forge.retry.").await.unwrap();
+        if permanent {
+            assert!(matches!(status.handled[0].2, Handled::Refused(_)));
+            assert!(queued.is_empty());
+            assert_eq!(demo.lock().unwrap().posts, 0);
+            continue;
+        }
+        assert_eq!(queued.len(), 2);
+        let cursor = queued[0].rsplit_once('.').unwrap().0;
+        for (i, id) in ["first", "second"].iter().enumerate() {
+            let work = hub
+                .doc_get(&format!("{cursor}.{i}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(work.value["id"], *id);
+            assert!(work.value.get("text").is_none());
+        }
+        let first = bus.gate(&format!("get:{cursor}.1"));
+        let workers = ready::workers(&two_repos(&bus, &demo, &other));
+        first.reached().await;
+        assert_eq!(hub.doc_get(cursor).await.unwrap().unwrap().value, 1);
+        let second = bus.gate(&format!("wrote:{cursor}"));
+        first.open();
+        second.reached().await;
+        assert_eq!(hub.doc_get(cursor).await.unwrap().unwrap().value, 2);
+        second.open();
+        drop(workers);
+        assert_eq!(demo.lock().unwrap().posts, 1);
+        assert_eq!(
+            bus.stored()
+                .into_iter()
+                .map(|s| s.decode().unwrap())
+                .filter(|m| m.env.kind == "evt.forge.pr" && m.body["whole"] == true)
+                .map(|m| m.env.about.unwrap().repo.unwrap())
+                .collect::<Vec<_>>(),
+            ["other", "demo", "demo"]
+        );
+    }
+}

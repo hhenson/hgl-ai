@@ -7,8 +7,8 @@ Webhook and Ready slices of #2392. Copied from v2 at
   and the repository reads in `forgejo.rs`
 - `forgejo.rs` commit ranges, merge base and tree comparisons,
   `forgejo/reads.rs` branch lookup and `forgejo/write.rs` PR creation,
-  with cases from `crates/gh/src/forge/tests/forgejo.rs` and
-  `crates/forge/src/forge/write/conformance.rs`
+  with cases from `crates/gh/src/forge/tests/forgejo.rs`,
+  `forgejo/two_b.rs` and `crates/forge/src/forge/write/conformance.rs`
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
@@ -43,15 +43,32 @@ its own identity, repository data and Git objects, and create pull
 requests. The adaptor makes no Git pushes.
 
 An implementor Ready from that bridge must name the task and exact live
-head. First creation also needs the checked branch (#2664, #2666). The
+head. A structured seat must be the task's `impl` worker.
+First creation also needs the checked branch (#2664, #2666). The
 adaptor checks the open issue, required label, branch, main and complete
-changed paths from the unique merge base. It saves a random marker in
-`doc.forge.binding.*` before opening the PR. A lost reply is reconciled
-by branch, writer, marker and current PR fields. Keep the marker until
+changed paths from the unique merge base. A comparison with inconsistent
+tree pages, incompatible Git modes or an oversized encoded snapshot is
+refused before creation. The v2 branch cases use all states here because
+even a closed PR spends the branch. The comparison cases cover range
+parents and recursive trees. Merge commit verification, status, review
+threads and root-only reads are outside this slice.
+
+Only the creator of the `doc.forge.binding.*` claim can POST. A returned
+number is saved before the next read. After a lost reply or restart, the
+adaptor reconciles by branch, writer, marker, any saved number and current
+PR fields. An empty list cannot rule out an in-flight write. A crash after
+claiming but before sending therefore needs operator investigation and
+proof of non-creation before the claim can be reset. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
 the PR on the forge. Each subsequent Ready rechecks the association
 and comparison. A stamped PR must agree. Branchless Ready can refresh
 an established association only.
+
+A transient failure hands the checked routing fields to a per-task FIFO
+in `doc.forge.retry.*` before the kit acknowledges the delivery. Each
+worker resumes at its saved cursor and rechecks the assignment and live
+refs. A lagging PR can catch up while its branch still matches. A newer
+branch head supersedes the old Ready. Other tasks continue independently.
 
 A fresh PR snapshot carries the issue, PR and head together, with
 `files` and `whole`. A prior webhook stays in the stream. The snapshot

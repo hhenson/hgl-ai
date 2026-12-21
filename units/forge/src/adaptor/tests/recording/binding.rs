@@ -9,12 +9,6 @@ const BRANCH: &str = "tasks/demo-12";
 const API: &str = "https://forge.example/api/v1";
 const REPO: &str = "Owner/demo";
 
-fn assignment() -> Assignment {
-    serde_json::from_value(json!({"repo":"demo","issue":12,"bridge":"bridge.host-a",
-        "branch":BRANCH,"paths":["units/demo/"],"label":"unit:demo","writer_id":7}))
-    .unwrap()
-}
-
 fn ready_note(ingress: &Ingress) -> Message {
     let (env, body) = Draft::new(
         ready::SUBJECT,
@@ -45,6 +39,13 @@ struct Forge {
     pulls: Vec<Value>,
     posts: usize,
     lose_reply: bool,
+    delay_commit: bool,
+    in_flight: Option<Value>,
+    paged: bool,
+    fail_page: bool,
+    fail_after_post: bool,
+    oversize: bool,
+    criss_cross: bool,
     omit: Option<&'static str>,
     head: &'static str,
     move_during_compare: bool,
@@ -59,6 +60,13 @@ impl Default for Forge {
             pulls: vec![pull(39, "another")],
             posts: 0,
             lose_reply: false,
+            delay_commit: false,
+            in_flight: None,
+            paged: false,
+            fail_page: false,
+            fail_after_post: false,
+            oversize: false,
+            criss_cross: false,
             omit: None,
             head: HEAD,
             move_during_compare: false,
@@ -70,6 +78,10 @@ impl Default for Forge {
 }
 
 fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
+    start_repo(bus, state, "demo")
+}
+
+fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str) -> Arc<Ingress> {
     let shared = state.clone();
     let script = Scripted::handler(API, move |req| {
         let mut f = shared.lock().unwrap();
@@ -78,7 +90,7 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
         if path == "/user" {
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
-        let path = path.strip_prefix("/repos/Owner/demo/").unwrap();
+        let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
         let head = f.head;
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
@@ -88,8 +100,15 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
             assert_eq!(input["title"], "Task #12");
             assert!(!input["body"].as_str().unwrap().contains("#999"));
             let mut made = pull(40, BRANCH);
+            for side in ["base", "head"] {
+                made[side]["repo"]["full_name"] = json!(format!("Owner/{name}"));
+            }
             made["body"] = input["body"].clone();
             f.posts += 1;
+            if f.delay_commit {
+                f.in_flight = Some(made);
+                return Err("reply lost before commit".into());
+            }
             f.pulls.push(made.clone());
             if f.lose_reply {
                 return Err("lost reply".into());
@@ -102,11 +121,30 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
         assert_eq!(req.method, Method::Get);
         let value = match path {
             "issues/12" => f.issue.clone(),
+            "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
+                return Ok(Reply::new(503, ""));
+            }
+            "pulls?state=all&limit=50" if f.paged => {
+                return Ok(Reply::new(200, json!([f.pulls[0]]).to_string())
+                    .with_header("x-total-count", f.pulls.len().to_string()));
+            }
+            "pulls?state=all&limit=50&page=2" if f.fail_page => return Ok(Reply::new(500, "")),
+            "pulls?state=all&limit=50&page=2" => {
+                return Ok(Reply::new(200, json!(&f.pulls[1..]).to_string())
+                    .with_header("x-total-count", f.pulls.len().to_string()));
+            }
             "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
             "git/refs/heads/main" | "git/refs/heads/tasks/demo-12" => {
                 let sha = if path.ends_with("/main") { BASE } else { head };
                 json!([{"ref":&path[4..],"object":{"type":"commit","sha":sha}}])
+            }
+            _ if path.starts_with("commits?") && f.criss_cross => {
+                if path.contains("&limit=1&") {
+                    json!([{"sha":BASE}])
+                } else {
+                    json!([{"sha":head,"parents":[{"sha":BASE},{"sha":NEXT}]}])
+                }
             }
             _ if path.starts_with("commits?") => {
                 assert!(path.starts_with(&format!("commits?sha={head}&not={BASE}&")));
@@ -121,7 +159,12 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
                     if f.move_during_compare {
                         f.head = NEXT;
                     }
-                    json!([{"mode":"100644","path":f.path,"type":"blob","sha":HEAD}])
+                    let name = if f.oversize {
+                        format!("units/demo/{}", "\"".repeat(524_160))
+                    } else {
+                        f.path.to_owned()
+                    };
+                    json!([{"mode":"100644","path":name,"type":"blob","sha":HEAD}])
                 };
                 json!({"sha":sha,"page":1,"total_count":entries.as_array().unwrap().len(),"tree":entries})
             }
@@ -134,14 +177,17 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
         Ok(reply)
     });
     let mut repo = provider(Arc::new(script));
-    repo.repo = "demo".into();
+    repo.repo = name.into();
     let mut ingress = fixture(Arc::new(bus.connect(ROLE)), repo);
-    Arc::get_mut(&mut ingress).unwrap().ready.push(assignment());
+    let row = serde_json::from_value(json!({"repo":name,"issue":12,"bridge":"bridge.host-a",
+        "branch":BRANCH,"paths":["units/demo/"],"label":"unit:demo","writer_id":7}))
+    .unwrap();
+    Arc::get_mut(&mut ingress).unwrap().ready.push(row);
     ingress
 }
 
 async fn apply(ingress: &Ingress, msg: &Message) -> Handled {
-    ready::handle(ingress, ingress.hub.as_ref(), msg).await
+    ready::attempt(ingress, msg).await
 }
 
 #[tokio::test(start_paused = true)]
@@ -362,3 +408,5 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
         assert_eq!(state.lock().unwrap().posts, 1);
     }
 }
+
+mod recovery;

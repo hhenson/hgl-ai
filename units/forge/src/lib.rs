@@ -23,6 +23,8 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0} changed during pagination")]
     ListingChanged(String),
+    #[error("incomplete comparison: {0}")]
+    IncompleteComparison(String),
     #[error("response too large")]
     ResponseTooLarge,
     #[error("unsupported: {0}")]

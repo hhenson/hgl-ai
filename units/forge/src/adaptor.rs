@@ -178,12 +178,19 @@ impl Receiver {
         let ingress = self.ingress.clone();
         let service = async move {
             ingress.reconcile().await?;
+            let mut workers = ready::workers(&ingress);
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
                 .consume(&[ready::SUBJECT])
                 .ways(&["read"])
                 .start(read::Reader(ingress))
                 .await?;
-            running.join().await?;
+            tokio::select! {
+                result = running.join() => result?,
+                Some(result) = workers.join_next() => {
+                    result?;
+                    anyhow::bail!("forge Ready worker stopped");
+                }
+            }
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {

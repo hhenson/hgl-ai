@@ -97,7 +97,7 @@ impl Ready<'_> {
 
     // v2 open_pull_request, always to the configured base. No model text
     // or forge credentials are included in a write or a diagnostic.
-    pub(super) async fn open(&self, intent: &Intent, base: &str) -> Result<u64> {
+    pub(super) async fn check_create(&self, intent: &Intent, base: &str) -> Result<()> {
         let actor = self
             .repo
             .get("forge writer", "user", MAX_JSON)
@@ -109,6 +109,10 @@ impl Ready<'_> {
         if self.live().await? != base {
             return Err(retry());
         }
+        Ok(())
+    }
+
+    pub(super) async fn open(&self, intent: &Intent) -> Result<(u64, bool)> {
         let body = json!({
             "title": format!("Task #{}",intent.issue),
             "body":intent.body(),
@@ -133,10 +137,11 @@ impl Ready<'_> {
             return Err(retry());
         }
         let made: Value = serde_json::from_str(&reply.body).map_err(|_| retry())?;
-        if sha_at(&made, "/head/sha") != Some(self.head) {
-            return Err(retry());
-        }
-        made["number"].as_u64().filter(|&n| n > 0).ok_or_else(retry)
+        let number = made["number"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(retry)?;
+        Ok((number, sha_at(&made, "/head/sha") == Some(self.head)))
     }
 
     // Pushing the checked branch updates an existing PR on Forgejo.
@@ -161,12 +166,16 @@ impl Ready<'_> {
             || pull["user"]["id"] != intent.writer_id
             || pull["head"]["ref"] != intent.branch
             || pull["base"]["ref"] != intent.base
-            || pull["head"]["sha"] != self.head
             || (intent.pr.is_none() && pull["body"] != intent.body())
         {
             return Err(refuse());
         }
-        if pull["base"]["sha"] != base || self.live().await? != base {
+        // The branch can move before the PR index catches up. Only the
+        // live ref can prove that a different head superseded this Ready.
+        if self.live().await? != base
+            || pull["base"]["sha"] != base
+            || pull["head"]["sha"] != self.head
+        {
             return Err(retry());
         }
         Ok(pull)

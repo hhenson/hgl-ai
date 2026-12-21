@@ -143,3 +143,77 @@ async fn comparisons_use_the_merge_base_and_exact_trees() {
     assert!(fx.f.compare_files("alpha", "main", head).await.is_err());
     assert!(fx.t.calls().is_empty());
 }
+
+// v2 forgejo_conformance_exact_parents_and_malformed_entries, capped
+// comparison and duplicate directories. Exercise the public comparison
+// path so a failed proof cannot turn into a successful empty diff.
+fn comparison() -> Scripted {
+    script().page(
+        &range_url(MAIN, HEAD),
+        &json!([commit(HEAD, &[MAIN])]).to_string(),
+        1,
+        None,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_parent_or_entry_prevents_a_whole_comparison() {
+    let bad = json!([{"sha":HEAD,"parents":[{"sha":MAIN},null]}]);
+    let fx = forgejo(script().page(&range_url(MAIN, HEAD), &bad.to_string(), 1, None));
+    assert!(matches!(
+        fx.f.compare_files("alpha", MAIN, HEAD).await,
+        Err(crate::Error::IncompleteComparison(_))
+    ));
+    for (path, mode, kind, truncated) in [
+        (json!(false), "100644", "blob", false),
+        (json!("file"), "100644", "tree", false),
+        (json!("file"), "040000", "blob", false),
+        (json!("file"), "100755", "commit", false),
+        (json!("file"), "100644", "blob", true),
+    ] {
+        let page = json!({"sha":HEAD,"page":1,"total_count":1,"truncated":truncated,
+            "tree":[{"path":path,"mode":mode,"type":kind,"sha":sha('d')}]});
+        let fx = forgejo(
+            comparison()
+                .ok(&tree_url(MAIN, 1, true), &tree(MAIN, 1, 0, &[]))
+                .ok(&tree_url(HEAD, 1, true), &page.to_string()),
+        );
+        assert!(
+            matches!(
+                fx.f.compare_files("alpha", MAIN, HEAD).await,
+                Err(crate::Error::IncompleteComparison(_))
+            ),
+            "{page}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tree_pages_must_complete_without_repeating_directories() {
+    let dir = ("docs", "040000", "tree", MAIN);
+    let file = ("docs/a.md", "100644", "blob", HEAD);
+    let first = tree(MAIN, 1, 3, &[dir, file]).replace("\"truncated\":false", "\"truncated\":true");
+    let pages = || comparison().ok(&tree_url(MAIN, 1, true), &first);
+    for bad in [tree(MAIN, 2, 3, &[]), tree(MAIN, 2, 3, &[dir])] {
+        let fx = forgejo(pages().ok(&tree_url(MAIN, 2, true), &bad));
+        assert!(matches!(
+            fx.f.compare_files("alpha", MAIN, HEAD).await,
+            Err(crate::Error::IncompleteComparison(_))
+        ));
+    }
+    let fx = forgejo(
+        pages()
+            .ok(
+                &tree_url(MAIN, 2, true),
+                &tree(MAIN, 2, 3, &[("link", "120000", "blob", HEAD)]),
+            )
+            .ok(
+                &tree_url(HEAD, 1, true),
+                &tree(HEAD, 1, 1, &[("sub", "160000", "commit", MAIN)]),
+            ),
+    );
+    assert_eq!(
+        fx.f.compare_files("alpha", MAIN, HEAD).await.unwrap(),
+        ["docs/a.md", "link", "sub"]
+    );
+}

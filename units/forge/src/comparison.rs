@@ -1,5 +1,5 @@
 //! Changed paths from immutable trees, including both sides of a rename.
-use super::{ForgejoForge, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, resp, sha_at};
+use super::{ForgejoForge, MAX_JSON, MAX_LIST, Result, http, invalid, not_found, sha_at};
 use crate::fact::exact_commit;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,19 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 const TREE_PAGE: usize = 1000;
 const MAX_BOUNDARY: usize = 16;
 fn incomplete(msg: &str) -> crate::Error {
-    resp("incomplete comparison", msg)
+    crate::Error::IncompleteComparison(msg.into())
 }
 
-fn parse_parents(what: &str, commit: &Value) -> Result<Vec<String>> {
+fn parse_parents(commit: &Value) -> Result<Vec<String>> {
     let arr = commit
         .get("parents")
         .and_then(Value::as_array)
-        .ok_or_else(|| resp(what, "missing commit parents array"))?;
+        .ok_or_else(|| incomplete("missing commit parents array"))?;
     arr.iter()
         .map(|p| {
             sha_at(p, "/sha")
                 .map(str::to_owned)
-                .ok_or_else(|| resp(what, "malformed parent commit SHA"))
+                .ok_or_else(|| incomplete("malformed parent commit SHA"))
         })
         .collect()
 }
@@ -64,17 +64,17 @@ impl ForgejoForge {
         let count = reply
             .header("x-total-count")
             .and_then(|t| t.trim().parse::<usize>().ok())
-            .ok_or_else(|| resp("commit count", "no X-Total-Count"))?;
+            .ok_or_else(|| incomplete("no X-Total-Count"))?;
         // The limit-one page must agree with the count: empty for zero, one commit
         // reachable from `from` otherwise.
         let page = match serde_json::from_str::<Value>(&reply.body) {
             Ok(Value::Array(page)) => page,
-            _ => return Err(resp("commit count", "page is not a JSON array")),
+            _ => return Err(incomplete("page is not a JSON array")),
         };
         match (count, page.as_slice()) {
             (0, []) => {}
             (n, [c]) if n > 0 && sha_at(c, "/sha").is_some() => {}
-            _ => return Err(resp("commit count", "count and page disagree")),
+            _ => return Err(incomplete("count and page disagree")),
         }
         Ok(Some(count))
     }
@@ -97,11 +97,11 @@ impl ForgejoForge {
         let mut out = BTreeMap::new();
         for c in &list {
             let sha = sha_at(c, "/sha")
-                .ok_or_else(|| resp("comparison commits", "invalid commit ID"))?
+                .ok_or_else(|| incomplete("invalid commit ID"))?
                 .to_owned();
-            let parents = parse_parents("comparison commits", c)?;
+            let parents = parse_parents(c)?;
             if out.insert(sha, parents).is_some() {
-                return Err(resp("comparison commits", "a commit repeats"));
+                return Err(incomplete("a commit repeats"));
             }
         }
         Ok(out)
@@ -169,26 +169,26 @@ impl ForgejoForge {
                 return Err(crate::Error::ResponseTooLarge);
             }
             let v: Value =
-                serde_json::from_str(&reply.body).map_err(|_| resp(what, "invalid JSON"))?;
+                serde_json::from_str(&reply.body).map_err(|_| incomplete("invalid JSON"))?;
             let count = v
                 .get("total_count")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
-                .ok_or_else(|| resp(what, "no total_count"))?;
+                .ok_or_else(|| incomplete("no total_count"))?;
             if total.replace(count).is_some_and(|prev| prev != count) {
                 return Err(incomplete("tree total_count changed between pages"));
             }
             if v.get("page").and_then(Value::as_u64) != Some(page as u64) {
-                return Err(resp(what, "tree page number differs from the one asked"));
+                return Err(incomplete("tree page number differs from the one asked"));
             }
             // Every page names the commit or tree asked for (r5 5877).
             if v.get("sha").and_then(Value::as_str) != Some(sha) {
-                return Err(resp(what, "tree page names a different object"));
+                return Err(incomplete("tree page names a different object"));
             }
             let list = match v.get("tree") {
                 Some(Value::Array(list)) => list.as_slice(),
                 Some(Value::Null) if count == 0 => &[],
-                _ => return Err(resp(what, "missing tree array")),
+                _ => return Err(incomplete("missing tree array")),
             };
             if list.is_empty() && entries.len() < count {
                 return Err(incomplete(
@@ -201,7 +201,7 @@ impl ForgejoForge {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
-                        .ok_or_else(|| resp(what, "malformed tree entry"))
+                        .ok_or_else(|| incomplete("malformed tree entry"))
                 };
                 let entry = TreeEntry {
                     path: field("path")?,
@@ -210,9 +210,14 @@ impl ForgejoForge {
                     kind: field("type")?,
                 };
                 if !exact_commit(&entry.sha)
-                    || !matches!(entry.kind.as_str(), "tree" | "blob" | "commit")
+                    || !matches!(
+                        (entry.kind.as_str(), entry.mode.as_str()),
+                        ("tree", "040000" | "40000")
+                            | ("blob", "100644" | "100755" | "120000")
+                            | ("commit", "160000")
+                    )
                 {
-                    return Err(resp(what, "malformed tree entry"));
+                    return Err(incomplete("malformed tree entry"));
                 }
                 // A path seen twice (a page repeated or shifted) is not a complete listing.
                 if !paths.insert(entry.path.clone()) {
@@ -222,6 +227,12 @@ impl ForgejoForge {
             }
             if entries.len() > count {
                 return Err(incomplete("more tree entries than total_count"));
+            }
+            // A partial page is fine only if the total promises more entries.
+            if let Some(flag) = v.get("truncated")
+                && (!flag.is_boolean() || (flag == true && entries.len() == count))
+            {
+                return Err(incomplete("inconsistent tree truncation"));
             }
             if entries.len() == count {
                 return Ok(Some(entries));
@@ -242,7 +253,7 @@ impl ForgejoForge {
                 continue;
             }
             if out.insert(e.path.clone(), e).is_some() {
-                return Err(resp("tree", "a path repeats"));
+                return Err(incomplete("a path repeats"));
             }
         }
         Ok(out)

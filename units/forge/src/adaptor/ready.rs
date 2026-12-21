@@ -7,19 +7,21 @@ use crate::{
 };
 use hgl_ai_kit::{
     Handled, Hub, Message,
-    hub::{is_host, is_id, new_id},
+    hub::{Seat, is_host, is_id, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
 mod provider;
+mod queue;
+pub(super) use queue::{handle, workers};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
 // Explicit, opt-in ownership on a shared forge. No inferred association
 // from issue text, a branch name convention, or the PR's current commit.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assignment {
     repo: String,
@@ -29,6 +31,8 @@ pub struct Assignment {
     label: String,
     paths: Vec<String>,
     writer_id: u64,
+    #[serde(skip)]
+    wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 fn branch_ok(branch: &str) -> bool {
@@ -99,6 +103,9 @@ struct Intent {
     base: String,
     writer_id: u64,
     marker: String,
+    // A 201 supplies a constraint, not yet a verified binding.
+    #[serde(default)]
+    created: Option<u64>,
     pr: Option<u64>,
 }
 
@@ -119,7 +126,7 @@ struct Ready<'a> {
 }
 
 // Refused inputs are permanent. Transport, publication and ambiguous
-// mutation outcomes stay with the kit for retry or the operator's skip.
+// mutation outcomes are retried from a durable queue for this task.
 type Result<T> = std::result::Result<T, Handled>;
 fn retry() -> Handled {
     Handled::Stuck("could not confirm Ready on the forge".into())
@@ -167,13 +174,27 @@ fn check(msg: &Message) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
-    apply(ingress, hub, msg)
-        .await
-        .map_or_else(|result| result, |()| Handled::Done)
+// Keep only checked routing fields. A queued Ready must never inherit
+// authority from a replacement assignment or a different repository.
+#[derive(Serialize, Deserialize)]
+struct Work {
+    assignment: String,
+    id: String,
+    head: String,
+    pr: Option<u64>,
+    has_branch: bool,
 }
 
-async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
+fn assignment_id(ingress: &Ingress, row: &Assignment) -> String {
+    let target = ingress
+        .repos
+        .values()
+        .find(|r| r.repo == row.repo)
+        .map(|r| (&r.api_base, &r.owner));
+    digest(&(row, &ingress.main_branch, target))
+}
+
+fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assignment, Work)>> {
     check(msg)?;
     let about = msg.env.about.as_ref().ok_or_else(refuse)?;
     let name = about.repo.as_ref().ok_or_else(refuse)?;
@@ -189,8 +210,14 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
         .find(|r| &r.repo == name && r.issue == issue)
     else {
         // Other stacks share the stream.
-        return Ok(());
+        return Ok(None);
     };
+    if let Some(parts) = &msg.env.seat_parts
+        && !matches!(&parts.seat, Seat::Worker { role, repo, issue: task }
+            if role == "impl" && repo == name && *task == issue)
+    {
+        return Err(refuse());
+    }
     let branch = msg.body["branch"].as_str();
     if row.bridge != msg.env.sender
         || branch.is_some_and(|s| s != row.branch)
@@ -198,6 +225,33 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
     {
         return Err(refuse());
     }
+    Ok(Some((
+        row,
+        Work {
+            assignment: assignment_id(ingress, row),
+            id: msg.env.id.clone(),
+            head: head.to_owned(),
+            pr: about.pr,
+            has_branch: branch.is_some(),
+        },
+    )))
+}
+
+fn publication_error(status: axum::http::StatusCode) -> Handled {
+    if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        Handled::Refused("whole Ready comparison exceeds the event limit".into())
+    } else {
+        retry()
+    }
+}
+
+async fn apply(ingress: &Ingress, hub: &dyn Hub, row: &Assignment, work: &Work) -> Result<()> {
+    if work.assignment != assignment_id(ingress, row) {
+        return Err(refuse());
+    }
+    let name = &row.repo;
+    let issue = row.issue;
+    let head = work.head.as_str();
     let repo = ingress
         .repos
         .values()
@@ -220,7 +274,11 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
                 || intent.branch != row.branch
                 || intent.base != ready.base
                 || intent.writer_id != row.writer_id
-                || intent.pr.zip(about.pr).is_some_and(|(a, b)| a != b)
+                || intent
+                    .pr
+                    .or(intent.created)
+                    .zip(work.pr)
+                    .is_some_and(|(a, b)| a != b)
             {
                 return Err(refuse());
             }
@@ -234,16 +292,17 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
                 base: ready.base.into(),
                 writer_id: row.writer_id,
                 marker: new_id(),
+                created: None,
                 pr: None,
             },
             None,
         ),
     };
     // Old branchless messages can refresh an independently proven binding.
-    if branch.is_none() && intent.pr.is_none() {
+    if !work.has_branch && intent.pr.is_none() {
         return Err(refuse());
     }
-    let request = format!("ready:{}", msg.env.id);
+    let request = format!("ready:{}", work.id);
     if let Some(pr) = intent.pr {
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
@@ -259,39 +318,50 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
     let files = repo
         .compare_files(name, &base, head)
         .await
-        .map_err(|_| retry())?;
+        .map_err(|err| match err {
+            crate::Error::IncompleteComparison(_)
+            | crate::Error::Invalid(_)
+            | crate::Error::ResponseTooLarge => {
+                Handled::Refused("cannot prove a whole Ready comparison".into())
+            }
+            _ => retry(),
+        })?;
     if files.is_empty() || !files.iter().all(|p| row.owns(p)) {
         return Err(refuse());
     }
 
-    // The kit serializes Ready handling. Commit the random marker before
-    // the first POST. Always reconcile before retrying an uncertain write.
+    record::check_binding(hub, name, issue, head, &files).map_err(publication_error)?;
+
     let existing = ready.branch_pr().await?;
-    let revision = match revision {
-        Some(r) => r,
+    let (number, revision) = match revision {
+        // Only the successful creator of the claim may POST. A restart
+        // cannot distinguish a pre-send crash from an in-flight request.
+        // Even an empty all-states listing cannot prove non-creation.
+        Some(r) => (existing.ok_or_else(retry)?, r),
         None => {
-            if existing.is_some() || about.pr.is_some() {
+            if existing.is_some() || work.pr.is_some() {
                 return Err(refuse());
             }
-            hub.doc_create(&key, json!(intent))
+            ready.check_create(&intent, &base).await?;
+            let claim = hub
+                .doc_create(&key, json!(intent))
                 .await
-                .map_err(|_| retry())?
-        }
-    };
-    let number = match existing {
-        Some(n) => n,
-        None if intent.pr.is_some() || about.pr.is_some() => return Err(refuse()),
-        None => {
-            let created = ready.open(&intent, &base).await?;
-            if ready.branch_pr().await? != Some(created) {
+                .map_err(|_| retry())?;
+            let (created, head_matches) = ready.open(&intent).await?;
+            intent.created = Some(created);
+            let saved = hub
+                .doc_update(&key, json!(intent), claim)
+                .await
+                .map_err(|_| retry())?;
+            if !head_matches {
                 return Err(retry());
             }
-            created
+            (ready.branch_pr().await?.ok_or_else(retry)?, saved)
         }
     };
     if number == issue
-        || intent.pr.is_some_and(|p| p != number)
-        || about.pr.is_some_and(|p| p != number)
+        || intent.pr.or(intent.created).is_some_and(|p| p != number)
+        || work.pr.is_some_and(|p| p != number)
     {
         return Err(refuse());
     }
@@ -316,5 +386,17 @@ async fn apply(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
     events.first_mut().ok_or_else(retry)?.binding = Some(Binding { issue, files });
     record::publish(hub, repo, events, &payload, Some(&request))
         .await
-        .map_err(|_| retry())
+        .map_err(publication_error)
+}
+
+#[cfg(test)]
+pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
+    match checked(ingress, msg) {
+        Ok(Some((row, work))) => apply(ingress, ingress.hub.as_ref(), row, &work)
+            .await
+            .err()
+            .unwrap_or(Handled::Done),
+        Ok(None) => Handled::Done,
+        Err(result) => result,
+    }
 }
