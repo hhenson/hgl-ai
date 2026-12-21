@@ -35,7 +35,7 @@ pub struct Fleet {
     handoffs: BTreeMap<TreeKey, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
-    work_waits: BTreeMap<String, Value>,
+    pub(super) requests: requests::Requests,
 }
 impl Fleet {
     pub fn skip(&mut self, e: &Event, seq: u64, wire: Value) {
@@ -375,14 +375,7 @@ impl Fleet {
                 remove(s, &["turn"]);
                 s["state"] = json!("idle");
             }
-            if let Some(wait) = self.work_waits.get(&key)
-                && wait["on"] == "test"
-                && rows(&b["notes"])
-                    .iter()
-                    .any(|n| n["kind"] == "test" && n["ask"].is_string() && n["ask"] == wait["ask"])
-            {
-                self.work_waits.remove(&key);
-            }
+            self.requests.admit(&key, e);
         } else {
             if b["turn"]["started_at"].is_null()
                 || b["turn"]["started_at"] != s["turn"]["started_at"]
@@ -403,12 +396,12 @@ impl Fleet {
                 self.bridge_waits.remove(&key);
             }
             if state == "cleared" {
-                self.work_waits.remove(&key);
+                self.requests.clear(&key);
             } else if state == "bound" {
                 remove(s, &["pending"]);
             }
         }
-        project_wait(s, self.work_waits.get(&key), self.bridge_waits.get(&key));
+        project_wait(s, self.requests.visible(&key), self.bridge_waits.get(&key));
         if let Some(topics) = self.topics.get(&key) {
             s["topics"] = json!(topics);
         }
@@ -429,76 +422,17 @@ impl Fleet {
         }
     }
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
-        let b = e.b;
-        // A custom test can use a gate build's artifacts. Its purpose is
-        // inherited from the build, while its kind still identifies role work.
-        let seat_work = match (e.unit, text(&b["kind"])) {
-            ("tester", "custom") => true,
-            ("tester", "rehearsal") => false,
-            _ => !matches!(
-                text(&b["purpose"]),
-                "gate" | "release" | "artifact" | "nightly"
-            ),
-        };
-        if !seat_work {
-            return;
-        }
-        let Some(ask) = e.about["ask"].as_str() else {
+        let Ok(Some(request)) = &e.request else {
             return;
         };
-        // A bare notify names a control seat. Workers and topics carry
-        // their parts, so results can use the same key before a seat exists.
-        let key = match (e.field("notify").as_str(), e.field("notify_parts")) {
-            (Some(name), Value::Null) => format!("control.{}", token(name)),
-            (None, parts) if parts.is_object() => {
-                let Some(task) = Task::read(parts) else {
-                    return;
-                };
-                if e.repo().is_some_and(|repo| repo != task.repo)
-                    || [&e.about["issue"], e.field("issue")]
-                        .into_iter()
-                        .filter_map(Value::as_u64)
-                        .any(|issue| issue != task.issue)
-                    || e.tasks().any(|other| other != task)
-                {
-                    return;
-                }
-                address(parts)
-            }
-            _ => return,
-        };
-        if self
-            .seats
-            .get(&key)
-            .is_some_and(|s| s["state"] == "cleared")
+        let key = &request.seat;
+        if self.seats.get(key).is_some_and(|s| s["state"] == "cleared")
+            || !self.requests.result(request.clone(), e)
         {
             return;
         }
-        let (on, id) = if e.unit == "tester" {
-            ("test", "run_id")
-        } else {
-            ("build", "build_id")
-        };
-        if e.kind.ends_with("not_run") {
-            let mut wait =
-                json!({"on":on,"result":"not-run","since":e.stamp,"ask":ask,"reason":b["reason"]});
-            wait[id] = b["id"].clone();
-            wait[e.unit] = b["host"].clone();
-            if let Some(c) = b.get("not_run_cause") {
-                wait["cause"] = c.clone();
-            }
-            self.work_waits.insert(key.clone(), wait);
-        } else if self
-            .work_waits
-            .get(&key)
-            .is_some_and(|v| v["ask"] == ask && v["on"] == on)
-        {
-            self.work_waits.remove(&key);
-        } else {
-            return;
-        }
-        if let Some(s) = self.seats.get_mut(&key) {
-            project_wait(s, self.work_waits.get(&key), self.bridge_waits.get(&key));
+        if let Some(s) = self.seats.get_mut(key) {
+            project_wait(s, self.requests.visible(key), self.bridge_waits.get(key));
             emit(s, e, out);
         }
     }
@@ -543,7 +477,11 @@ impl Fleet {
 }
 
 fn project_wait(seat: &mut Value, work: Option<&Value>, bridge: Option<&Value>) {
-    if let Some(wait) = work.or(bridge) {
+    if let Some(wait) = work
+        .filter(|w| w["result"] == "not-run")
+        .or(bridge)
+        .or(work)
+    {
         seat["waits"] = wait.clone();
     } else {
         remove(seat, &["waits"]);
@@ -662,6 +600,12 @@ mod tests {
         fleet.fold(&event, docs);
     }
 
+    fn refused(wire: &Value) {
+        let msg =
+            Message::decode(&serde_json::to_vec(wire).unwrap(), Place::new(EVENTS, 1)).unwrap();
+        assert!(!Event::new(&msg, utc_stamp(msg.env.time)).valid());
+    }
+
     fn check_result_wait(seat: &Value, key: &str, blocked: &Value, complete: &Value, on: &str) {
         let ask = &blocked["env"]["about"]["ask"];
         let mut other = complete.clone();
@@ -775,6 +719,11 @@ mod tests {
         {
             notify_control(&mut blocked);
             notify_control(&mut complete);
+            if on == "build" {
+                // A failure is terminal. A pass with tests is a handoff.
+                complete["body"]["status"] = json!("fail");
+                remove(&mut complete["body"], &["test"]);
+            }
             check_result_wait(&control_seat(), CONTROL, &blocked, &complete, on);
         }
     }
@@ -825,15 +774,15 @@ mod tests {
 
         let mut fleet = Fleet::default();
         let mut docs = BTreeMap::new();
-        fold(&mut fleet, &mut docs, &wrong_issue, 1);
+        refused(&wrong_issue);
         fold(&mut fleet, &mut docs, &seat, 2);
         assert!(docs[TOPIC].get("waits").is_none());
-        fold(&mut fleet, &mut docs, &wrong_repo, 3);
+        refused(&wrong_repo);
         assert!(docs[TOPIC].get("waits").is_none());
         fold(&mut fleet, &mut docs, &blocked, 4);
         let wait = docs[TOPIC]["waits"].clone();
         assert_eq!(wait["on"], "test");
-        fold(&mut fleet, &mut docs, &wrong_verdict, 5);
+        refused(&wrong_verdict);
         assert_eq!(docs[TOPIC]["waits"], wait);
         fold(&mut fleet, &mut docs, &complete, 6);
         assert!(docs[TOPIC].get("waits").is_none());
@@ -847,10 +796,10 @@ mod tests {
         fold(&mut fleet, &mut docs, &worker_seat(), 1);
 
         blocked["body"]["issue"] = json!(8);
-        fold(&mut fleet, &mut docs, &blocked, 2);
+        refused(&blocked);
         assert!(docs[WORKER].get("waits").is_none());
         remove(&mut blocked["env"]["about"], &["issue"]);
-        fold(&mut fleet, &mut docs, &blocked, 3);
+        refused(&blocked);
         assert!(docs[WORKER].get("waits").is_none());
 
         blocked["body"]["issue"] = json!(7);
@@ -870,7 +819,7 @@ mod tests {
 
         remove(&mut complete["env"]["about"], &["issue"]);
         complete["body"]["issue"] = json!(8);
-        fold(&mut fleet, &mut docs, &complete, 3);
+        refused(&complete);
         assert_eq!(docs[WORKER]["waits"], wait);
 
         complete["body"]["issue"] = json!(7);
@@ -892,6 +841,8 @@ mod tests {
             let mut fleet = Fleet::default();
             let mut docs = BTreeMap::new();
             fold(&mut fleet, &mut docs, &seat, 1);
+            let mut blocked = blocked.clone();
+            let mut complete = complete.clone();
             let original = docs[CONTROL]["waits"].clone();
             assert_eq!(
                 original["on"],
@@ -901,6 +852,9 @@ mod tests {
             assert_eq!(docs[CONTROL]["waits"]["on"], "build");
             fold(&mut fleet, &mut docs, &complete, 3);
             assert_eq!(docs[CONTROL]["waits"], original);
+            for event in [&mut blocked, &mut complete] {
+                event["env"]["about"]["ask"] = json!("second");
+            }
 
             fold(&mut fleet, &mut docs, &blocked, 4);
             seat["env"]["time"] = json!("20261220T020100Z");
@@ -939,15 +893,15 @@ mod tests {
 
         let mut fleet = Fleet::default();
         let mut docs = BTreeMap::new();
-        fold(&mut fleet, &mut docs, &gate_build, 1);
+        refused(&gate_build);
         fold(&mut fleet, &mut docs, &control_seat(), 2);
         assert!(docs[CONTROL].get("waits").is_none());
-        fold(&mut fleet, &mut docs, &gate_test, 3);
+        refused(&gate_test);
         assert!(docs[CONTROL].get("waits").is_none());
         fold(&mut fleet, &mut docs, &custom, 4);
         let wait = docs[CONTROL]["waits"].clone();
         assert_eq!(wait["run_id"], custom["body"]["id"]);
-        fold(&mut fleet, &mut docs, &gate_verdict, 5);
+        refused(&gate_verdict);
         assert_eq!(docs[CONTROL]["waits"], wait);
     }
 }

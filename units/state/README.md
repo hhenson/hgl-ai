@@ -28,6 +28,18 @@ as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
 - The event projector, unit history, timeline and editable thread are new.
   The kit owns transport and conditional writes. The contracts supply wire types.
 
+For #2669 the same port keeps the table and pipeline tests. No tests were
+omitted from #2391. Typed requester and ask matching has no v2 source.
+State reads both built majors. A name selects a control seat. Worker and
+topic results use the kit's seat parts. Only the request envelope ID
+correlates a result with its ask, within that seat and task.
+
+The seat document shows one wait. The newest outstanding retry takes
+precedence, followed by the current bridge wait and then a test handoff.
+Replay retains the other asks. A release verdict ends its test wait.
+Named and custom tests need a matching admitted test note. A helper's
+done does not deliver the report to its requester.
+
 ## Recovery and limits
 
 The single writer indexes accepted events under private

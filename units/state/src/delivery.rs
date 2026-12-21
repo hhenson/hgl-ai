@@ -7,6 +7,7 @@ pub(super) struct Delivery {
     seat: String,
     task: Option<Task>,
     kind: Option<String>,
+    ask: Option<String>,
     dropped: bool,
     coordinator: bool,
     pub(super) moved: bool,
@@ -36,6 +37,12 @@ impl Delivery {
             }
             note["kind"] = json!(kind);
         }
+        if let Some(ask) = &self.ask {
+            if !note["ask"].is_null() && note["ask"] != *ask {
+                return None;
+            }
+            note["ask"] = json!(ask);
+        }
         Some(())
     }
 
@@ -53,6 +60,7 @@ impl Picture {
         let task = e.task();
         let prior = self.deliveries.get(id);
         let kind = b["kind"].as_str().and_then(|k| k.strip_prefix("note."));
+        let ask = e.about["ask"].as_str();
         let end = if b["state"] == "ended" {
             text(&b["end"])
         } else {
@@ -85,6 +93,7 @@ impl Picture {
             old.check_task(e)?;
             if old.seat != note_address(seat)
                 || old.kind.as_deref().zip(kind).is_some_and(|(a, b)| a != b)
+                || old.ask.as_deref().zip(ask).is_some_and(|(a, b)| a != b)
                 || (old.dropped && end != "drop")
                 || old.turn.as_ref().is_some_and(|t| match end {
                     "turn" => b["turn"] != *t,
@@ -105,6 +114,7 @@ impl Picture {
             seat: note_address(destination),
             task,
             kind: kind.or_else(|| prior?.kind.as_deref()).map(str::to_owned),
+            ask: ask.or_else(|| prior?.ask.as_deref()).map(str::to_owned),
             dropped: end == "drop",
             moved,
             coordinator,

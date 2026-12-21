@@ -161,9 +161,13 @@ enum Wait {
     Work {
         unit: String,
         work: pipeline::ResultWork,
-        ask: Option<String>,
         pr: Option<u64>,
     },
+    Request {
+        key: requests::Request,
+        pr: Option<u64>,
+    },
+    Report(String, String),
     Gate,
     Ready,
     Owner {
@@ -382,7 +386,7 @@ impl Work {
     pub fn waiting_on_pr(&self, number: u64) -> bool {
         self.waiting
             .keys()
-            .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } if *n == number))
+            .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
     fn block(&mut self, e: &Event, detail: &str) {
         let place = e.msg.place.seq;
@@ -533,6 +537,11 @@ impl Work {
                 // initiating note. A secondary sendback can be confirmed later.
                 let primary =
                     e.admitted.len() == 1 || (n["seq"].is_u64() && n["seq"] == b["note"]["seq"]);
+                if kind == "report"
+                    && let Some(ask) = n["ask"].as_str()
+                {
+                    self.waiting.remove(&Wait::Report(seat.clone(), ask.into()));
+                }
                 match kind {
                     _ if primary && !current => {}
                     _ if self.requires_target(kind) => {
@@ -714,6 +723,23 @@ impl Work {
                 self.ready(e.msg.place.seq)
             }
             "evt.roles.blocked" => self.block(e, "blocked"),
+            // Helper done closes the helper's assignment. The requester
+            // still awaits admission of the corresponding report.
+            "evt.roles.asked" => {
+                let env = &e.msg.env;
+                if let Some(seat) = env
+                    .seat_parts
+                    .as_ref()
+                    .and_then(|parts| parts.seat.key().ok())
+                    .or_else(|| {
+                        env.seat
+                            .as_ref()
+                            .map(|name| format!("control.{}", token(name)))
+                    })
+                {
+                    self.wait(Wait::Report(seat, env.id.clone()), "turn", "report");
+                }
+            }
             "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
             "evt.roles.receipt" | "evt.roles.signoff" => {
                 let kind = if e.kind == "evt.roles.receipt" {
@@ -793,27 +819,38 @@ impl Work {
                     }
                     self.progress.remove(&(e.unit.into(), id.into()));
                 }
+                if let Ok(Some(request)) = &e.request {
+                    if current
+                        && request.for_task(t)
+                        && let Some((place, wait)) = fleet.requests.get(request)
+                        && place == e.msg.place.seq
+                    {
+                        self.waiting.retain(
+                            |k, _| !matches!(k, Wait::Request { key, .. } if key == request),
+                        );
+                        self.wait(
+                            Wait::Request {
+                                key: request.clone(),
+                                pr: e.pr().map(|(_, n)| n),
+                            },
+                            text(&wait["on"]),
+                            text(&wait["reason"]),
+                        );
+                    }
+                    return;
+                }
                 let result = pipeline::ResultWork::read(e);
                 if result.replaced(table.replaced(&t.repo)) {
                     return;
                 }
-                let ask = e.about["ask"].as_str().map(str::to_owned);
                 self.waiting.retain(|key, _| match key {
-                    Wait::Work {
-                        unit,
-                        work,
-                        ask: previous,
-                        ..
-                    } if unit == e.unit => {
-                        result.id != work.id && (ask.is_none() || *previous != ask)
-                    }
+                    Wait::Work { unit, work, .. } if unit == e.unit => result.id != work.id,
                     _ => true,
                 });
                 if current && e.kind.ends_with("not_run") && !pipeline::gate_result(e) {
                     let key = Wait::Work {
                         unit: e.unit.into(),
                         work: result,
-                        ask,
                         pr: e.pr().map(|(_, n)| n),
                     };
                     self.wait(
@@ -876,6 +913,7 @@ impl Work {
         }
         let prior_count = self.waiting.len();
         self.waiting.retain(|key, _| match key {
+            Wait::Request { pr, .. } => pr.is_none_or(|n| table.accepts_pr(t, n, current)),
             Wait::Work { work, pr, .. } => {
                 !work.replaced(table.replaced(&t.repo))
                     && pr.is_none_or(|n| table.accepts_pr(t, n, current))
@@ -899,7 +937,10 @@ impl Work {
             self.waiting.retain(|key, (reason, _)| {
                 !matches!(
                     key,
-                    Wait::Landing | Wait::Ready | Wait::Work { pr: Some(_), .. }
+                    Wait::Landing
+                        | Wait::Ready
+                        | Wait::Work { pr: Some(_), .. }
+                        | Wait::Request { pr: Some(_), .. }
                 ) && !matches!(reason.as_str(), "review" | "signoff")
             });
             remove(&mut self.row, &["pr", "round"]);
@@ -1028,6 +1069,11 @@ impl Work {
             "progress",
             self.progress.values().cloned().collect(),
         );
+        // An admitted custom test note or a seat clear can retire the
+        // request without a tester verdict.
+        self.waiting.retain(
+            |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
+        );
         let (name, on, detail) = self.state();
         let prev = &self.row["state"];
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
@@ -1110,6 +1156,17 @@ fn summary(e: &Event) -> Option<String> {
             b["binding"]
         )),
         "evt.builder.progress" | "evt.tester.progress" => Some(b["fields"].to_string()),
+        _ if pipeline::is_result(e.kind) => {
+            let status = if e.kind.ends_with("not_run") {
+                "not-run"
+            } else {
+                text(&b["status"])
+            };
+            match &e.request {
+                Ok(Some(r)) => Some(format!("{status} {} {}", r.ask, r.seat)),
+                _ => Some(status.into()),
+            }
+        }
         "evt.lander.landed" => Some(landed_line(
             &e.at,
             text(&e.about["repo"]),

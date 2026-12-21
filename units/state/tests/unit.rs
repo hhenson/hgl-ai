@@ -2879,6 +2879,8 @@ async fn replay_between_retry_and_record_uses_the_kits_attempt_outcome() {
     }
 }
 
+#[path = "support/requests.rs"]
+mod requests;
 mod support;
 
 #[tokio::test]
