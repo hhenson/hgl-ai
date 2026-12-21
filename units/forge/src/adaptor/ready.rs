@@ -393,20 +393,22 @@ async fn apply(
         return Err(refuse());
     }
     let request = attempt.request(&work.id);
-    if attempt == Attempt::Delivery
-        && let Some(pr) = intent.pr
-    {
+    let base = if let Some(pr) = intent.pr.or(intent.created) {
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
-        if record::completed(hub, &pending, &request)
-            .await
-            .map_err(|_| retry())?
+        if attempt == Attempt::Delivery
+            && record::completed(hub, &pending, &request)
+                .await
+                .map_err(|_| retry())?
         {
             return Ok(());
         }
-    }
+        record::resume(hub, &pending).await.map_err(|_| retry())?;
+        ready.live(Some((hub, pr))).await?
+    } else {
+        ready.live(None).await?
+    };
 
-    let base = ready.live().await?;
     let files = repo
         .compare_files(name, &base, head)
         .await
@@ -455,7 +457,7 @@ async fn apply(
             // The claim may have waited behind other hub writes. Check
             // the live evidence again with no hub round trip before POST.
             let checked = ready
-                .live()
+                .live(None)
                 .await
                 .and_then(|now| if now == base { Ok(()) } else { Err(retry()) });
             if let Err(reason) = checked {
@@ -490,12 +492,19 @@ async fn apply(
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
-    let (moved, progress) = record::ready_progress(hub, name, number, &pull)
+    let observation = record::Observation::Ready {
+        pull: &pull,
+        tip: head,
+    };
+    let (moved, progress) = record::observe_cursor(hub, name, number, observation)
         .await
         .map_err(|_| retry())?;
     // The live ref can supersede Ready while the PR still shows the
     // intervening head. Save that visit before rechecking both tips.
-    if ready.live().await? != base || pull["base"]["sha"] != base || pull["head"]["sha"] != head {
+    if ready.live(Some((hub, number))).await? != base
+        || pull["base"]["sha"] != base
+        || pull["head"]["sha"] != head
+    {
         return Err(retry());
     }
     if intent.pr.is_none() {

@@ -565,18 +565,106 @@ async fn unbound_opening_keeps_the_first_deferred_move_across_restart() {
     deferred_move(bus, state, ingress).await;
 }
 
+const RETURN: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+#[tokio::test(start_paused = true)]
+async fn stale_ready_keeps_the_final_branch_tip_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    let c = at(&ingress, &state, RETURN);
+    // The PR endpoint still has C82. Only the final exact ref read sees B83.
+    state.lock().unwrap().move_during_compare = true;
+    assert!(matches!(apply(&ingress, &c).await, Handled::Refused(_)));
+    state.lock().unwrap().move_during_compare = false;
+    reject_old_push(bus, state, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_ready_keeps_the_initial_branch_tip_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    let c = at(&ingress, &state, RETURN);
+    state.lock().unwrap().head = NEXT;
+    assert!(matches!(apply(&ingress, &c).await, Handled::Refused(_)));
+    reject_old_push(bus, state, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_comparison_keeps_the_confirmed_branch_tip_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    at(&ingress, &state, RETURN);
+    let b = at(&ingress, &state, NEXT);
+    state.lock().unwrap().unavailable = true;
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    state.lock().unwrap().unavailable = false;
+    reject_old_push(bus, state, false).await;
+}
+
+async fn deferred_scan(ingress: &Ingress, state: &StdMutex<Forge>) {
+    state.lock().unwrap().pull_unavailable = true;
+    let deferred = ingress.reconcile().await.unwrap();
+    state.lock().unwrap().pull_unavailable = false;
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].1, 40);
+}
+
+#[tokio::test(start_paused = true)]
+async fn legacy_opening_keeps_the_first_move_despite_deferred_scans() {
+    legacy_move(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_legacy_opening_keeps_the_first_move_despite_deferred_scans() {
+    legacy_move(true).await;
+}
+
+async fn legacy_move(expired: bool) {
+    let (bus, state, ingress) = opened().await;
+    let key = format!(
+        "doc.forge.last.{}",
+        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
+    );
+    let saved = ingress.hub.doc_get(&key).await.unwrap().unwrap();
+    let mut legacy = json!({"id":saved.value["id"],"value":saved.value["value"]});
+    if expired {
+        legacy["id"] = json!("forge-expired");
+    }
+    ingress
+        .hub
+        .doc_update(&key, legacy, saved.revision)
+        .await
+        .unwrap();
+    let restarted = start(&bus, &state);
+    at(&restarted, &state, RETURN);
+    let b = at(&restarted, &state, NEXT);
+    deferred_scan(&restarted, &state).await;
+    assert!(matches!(apply(&restarted, &b).await, Handled::Stuck(_)));
+    let observed = restarted.hub.doc_get(&key).await.unwrap().unwrap();
+    reject_old_push(bus, state, true).await;
+    assert_eq!(observed.value["observed_head"], NEXT);
+    if expired {
+        assert!(observed.value.get("open_head").is_none());
+    } else {
+        assert_eq!(observed.value["open_head"], HEAD);
+    }
+}
+
 async fn deferred_move(bus: MemoryHub, state: Arc<StdMutex<Forge>>, ingress: Arc<Ingress>) {
-    const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
     // C82, B83 and C84 outrun the histories. Only Ready sees B83.
-    at(&ingress, &state, THIRD);
+    at(&ingress, &state, RETURN);
     let b = at(&ingress, &state, NEXT);
     assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    reject_old_push(bus, state, false).await;
+}
+
+async fn reject_old_push(bus: MemoryHub, state: Arc<StdMutex<Forge>>, defer_scan: bool) {
     let restarted = start(&bus, &state);
-    let c = at(&restarted, &state, THIRD);
+    let c = at(&restarted, &state, RETURN);
     {
         let mut f = state.lock().unwrap();
-        f.timeline = json!([push(81, HEAD), push(82, THIRD)]);
-        f.ref_updates = vec![THIRD];
+        f.timeline = json!([push(81, HEAD), push(82, RETURN)]);
+        f.ref_updates = vec![RETURN];
+    }
+    if defer_scan {
+        deferred_scan(&restarted, &state).await;
     }
     let before = bus.stored().len();
     assert!(matches!(apply(&restarted, &c).await, Handled::Stuck(_)));
@@ -586,8 +674,8 @@ async fn deferred_move(bus: MemoryHub, state: Arc<StdMutex<Forge>>, ingress: Arc
         f.timeline
             .as_array_mut()
             .unwrap()
-            .extend([push(83, NEXT), push(84, THIRD)]);
-        f.ref_updates.extend([NEXT, THIRD]);
+            .extend([push(83, NEXT), push(84, RETURN)]);
+        f.ref_updates.extend([NEXT, RETURN]);
     }
     recover_on_distinct_head(&bus, &state, &restarted, &c, 84).await;
 }

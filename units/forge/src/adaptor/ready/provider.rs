@@ -1,5 +1,5 @@
 //! Forgejo checks and the single create operation for a task branch.
-use super::{Intent, Ready, Result, refuse, retry};
+use super::{Hub, Intent, Ready, Result, record, refuse, retry};
 use crate::{
     MAX_JSON,
     http::{Method, Request},
@@ -43,7 +43,9 @@ impl Ready<'_> {
             .ok_or_else(refuse)
     }
 
-    pub(super) async fn live(&self) -> Result<String> {
+    // For an existing PR the caller holds its lock. A stale Ready can
+    // be the only reader of a branch tip ahead of the PR and both feeds.
+    pub(super) async fn live(&self, tracking: Option<(&dyn Hub, u64)>) -> Result<String> {
         let row = self.assignment;
         let path = format!("{}/issues/{}", self.api()?, row.issue);
         let issue = self
@@ -61,7 +63,13 @@ impl Ready<'_> {
             return Err(refuse());
         }
         let base = self.tip(self.base).await?;
-        if self.tip(&row.branch).await? != self.head {
+        let tip = self.tip(&row.branch).await?;
+        if let Some((hub, pr)) = tracking {
+            record::observe_cursor(hub, &row.repo, pr, record::Observation::Branch(&tip))
+                .await
+                .map_err(|_| retry())?;
+        }
+        if tip != self.head {
             return Err(refuse());
         }
         Ok(base)
@@ -121,7 +129,7 @@ impl Ready<'_> {
         if actor["id"] != intent.writer_id {
             return Err(refuse());
         }
-        if self.live().await? != base {
+        if self.live(None).await? != base {
             return Err(retry());
         }
         Ok(())

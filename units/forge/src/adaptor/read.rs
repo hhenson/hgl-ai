@@ -319,10 +319,14 @@ impl Ingress {
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if item["number"] == number
             && item["state"] == "open"
-            && let Some(head) = crate::sha_at(&item, "/head/sha")
+            && crate::sha_at(&item, "/head/sha").is_some()
         {
             let assigned = self.ready.iter().any(|row| row.tracks(repo, &item));
-            record::observe_cursor(hub, &repo.repo, number, head, assigned).await?;
+            let observation = record::Observation::Snapshot {
+                pull: &item,
+                assigned,
+            };
+            record::observe_cursor(hub, &repo.repo, number, observation).await?;
         }
         Ok(item)
     }

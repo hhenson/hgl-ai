@@ -114,6 +114,14 @@ saves both the timeline position and the branch update count.
 Both histories can lag the live branch. Tracking starts on the assigned
 branch even if a scan or hook published the opening before the first
 binding. Review and thread refreshes also record the live PR head.
+Once Ready knows the PR number, it saves exact task branch tips under
+the PR lock before comparison and on the final check, including a tip
+that supersedes the request. An unchanged PR index can lag the first
+new tip. For an older cursor, the adaptor recovers the published head
+from its opening event or a matching snapshot digest and stores it
+with the first observation. An expired event with a different digest
+still requires a verified push.
+
 A published head change raises the minimum update count by at least one
 and records any moves missing from the timeline. Only updates through
 the observed head count toward its position. A later update in the feed

@@ -23,40 +23,20 @@ async fn last_push(hub: &dyn Hub, key: &str) -> Outcome<(u64, Option<Revision>)>
     }
 }
 
-// Read under the PR lock after draining pending publication. A saved
-// creation intent alone does not prove an opening reached the stream.
-pub(in crate::adaptor) async fn ready_progress(
+// Before open_head was stored, the event was the only source of the
+// published head. An exact opening digest also works after retention.
+async fn legacy_head(
     hub: &dyn Hub,
-    repo: &str,
-    pr: u64,
-    pull: &Value,
-) -> Outcome<(bool, sync::Progress)> {
-    let head = crate::sha_at(pull, "/head/sha").ok_or(BAD)?;
-    let about = About {
-        repo: Some(repo.into()),
-        pr: Some(pr),
-        head: Some(head.into()),
-        ..Default::default()
-    };
-    let Some((cursor, seen)) = observe_cursor(hub, repo, pr, head, true).await? else {
-        return Ok((false, sync::Progress::default()));
-    };
-    if cursor.get("closed_head").is_some() {
-        return Ok((false, sync::Progress::default()));
-    }
-    if let Some(previous) = crate::sha_at(&cursor, "/open_head") {
-        return Ok((previous != head, seen));
-    }
-    // An unchanged startup scan can leave a legacy cursor in place
-    // beyond stream retention. Its digest still proves an exact match.
-    if cursor["value"] == open_value(&about, pull) {
-        return Ok((false, sync::Progress::default()));
+    cursor: &Value,
+    about: &About,
+    pull: Option<&Value>,
+) -> Outcome<Option<String>> {
+    if pull.is_some_and(|pull| cursor["value"] == open_value(about, pull)) {
+        return Ok(about.head.clone());
     }
     let id = cursor["id"].as_str().ok_or(BAD)?;
     let Some(event) = hub.fetch(id).await.map_err(lookup_error)? else {
-        // A different snapshot alone cannot prove a move. Require a
-        // verified, unused timeline push before publishing the binding.
-        return Ok((true, sync::Progress::default()));
+        return Ok(None);
     };
     let previous = event.env.about.ok_or(BAD)?;
     if event.env.sender != "forge"
@@ -66,10 +46,11 @@ pub(in crate::adaptor) async fn ready_progress(
     {
         return Err(BAD);
     }
-    Ok((
-        previous.head.as_deref().ok_or(BAD)? != head,
-        sync::Progress::default(),
-    ))
+    let head = previous
+        .head
+        .filter(|h| crate::fact::exact_commit(h))
+        .ok_or(BAD)?;
+    Ok(Some(head))
 }
 
 pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
@@ -77,6 +58,12 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
         Some(saved) => serde_json::from_value(saved.clone()).map_err(|_| BAD),
         None => Ok(sync::Progress::default()),
     }
+}
+
+pub(in crate::adaptor) enum Observation<'a> {
+    Branch(&'a str),
+    Ready { pull: &'a Value, tip: &'a str },
+    Snapshot { pull: &'a Value, assigned: bool },
 }
 
 // Called once per live read under the PR lock, after pending publication
@@ -88,44 +75,76 @@ pub(in crate::adaptor) async fn observe_cursor(
     hub: &dyn Hub,
     repo: &str,
     pr: u64,
-    head: &str,
-    assigned: bool,
-) -> Outcome<Option<(Value, sync::Progress)>> {
+    observation: Observation<'_>,
+) -> Outcome<(bool, sync::Progress)> {
+    let (head, pull, assigned) = match observation {
+        Observation::Branch(head) => (head, None, true),
+        Observation::Ready { pull, .. } => (
+            crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
+            Some(pull),
+            true,
+        ),
+        Observation::Snapshot { pull, assigned } => (
+            crate::sha_at(pull, "/head/sha").ok_or(BAD)?,
+            Some(pull),
+            assigned,
+        ),
+    };
     let about = About {
         repo: Some(repo.into()),
         pr: Some(pr),
+        head: Some(head.into()),
         ..Default::default()
     };
     let key = state_key(&about, "open");
     let Some(mut cursor) = hub.doc_get(&key).await.map_err(lookup_error)? else {
-        return Ok(None);
+        return Ok((false, sync::Progress::default()));
     };
+    if cursor.value.get("closed_head").is_some() {
+        return Ok((false, sync::Progress::default()));
+    }
     let mut seen = progress(&cursor.value)?;
     let tracked = cursor.value.get("progress").is_some();
-    let Some(previous) = crate::sha_at(&cursor.value, "/open_head").filter(|_| assigned || tracked)
-    else {
-        return Ok(Some((cursor.value, seen)));
-    };
+    if !tracked && !assigned {
+        return Ok((false, seen));
+    }
+    let legacy = cursor.value.get("open_head").is_none();
+    if legacy && let Some(previous) = legacy_head(hub, &cursor.value, &about, pull).await? {
+        // A ref alone cannot match the opening digest. The PR read can
+        // still prove that this provisional observation was unchanged.
+        if cursor.value["observed_head"] == previous {
+            cursor
+                .value
+                .as_object_mut()
+                .ok_or(BAD)?
+                .remove("observed_head");
+        }
+        cursor.value["open_head"] = json!(previous);
+    }
+    // With an expired event and a different digest we still need an
+    // unused push. Never install the new observation as the old head.
+    let previous = crate::sha_at(&cursor.value, "/open_head");
+    let moved = previous != Some(head);
     let first = cursor
         .value
         .get("observed_head")
         .map(|_| crate::sha_at(&cursor.value, "/observed_head").ok_or(BAD))
         .transpose()?;
-    let last = seen
-        .moves
-        .last()
-        .map(String::as_str)
-        .or(first)
-        .unwrap_or(previous);
-    if last == head {
-        if tracked {
-            return Ok(Some((cursor.value, seen)));
+    let last = seen.moves.last().map(String::as_str).or(first).or(previous);
+    // The exact branch ref can advance before the PR index. Seeing the
+    // unchanged published PR while its first new tip is provisional is
+    // not a second move. The final ref read still records any reversal.
+    let lagging =
+        !moved && matches!(observation, Observation::Ready { tip, .. } if first == Some(tip));
+    if last == Some(head) || lagging {
+        if tracked && !legacy {
+            return Ok((moved, seen));
         }
     } else if seen.moves.is_empty() && first.is_none() {
         cursor.value["observed_head"] = json!(head);
     } else {
         if let Some(first) = first {
-            seen.gap_start = Some(previous.to_owned());
+            seen.gap_start = previous.map(str::to_owned);
             seen.moves.push(first.to_owned());
             cursor
                 .value
@@ -138,10 +157,10 @@ pub(in crate::adaptor) async fn observe_cursor(
     // An opening from a scan or hook can precede the first binding.
     // Subsequent scans and hooks must retain its observations too.
     cursor.value["progress"] = json!(seen);
-    hub.doc_update(&key, cursor.value.clone(), cursor.revision)
+    hub.doc_update(&key, cursor.value, cursor.revision)
         .await
         .map_err(|_| UNAVAILABLE)?;
-    Ok(Some((cursor.value, seen)))
+    Ok((moved, seen))
 }
 
 impl Record {

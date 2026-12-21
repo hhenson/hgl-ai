@@ -41,6 +41,7 @@ struct Forge {
     timeline: Value,
     ref_updates: Vec<&'static str>,
     activity_unavailable: bool,
+    pull_unavailable: bool,
     posts: usize,
     lose_reply: bool,
     delay_commit: bool,
@@ -70,6 +71,7 @@ impl Default for Forge {
             timeline: json!([push(81, HEAD)]),
             ref_updates: vec![],
             activity_unavailable: false,
+            pull_unavailable: false,
             posts: 0,
             lose_reply: false,
             delay_commit: false,
@@ -201,6 +203,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .with_header("x-total-count", f.pulls.len().to_string()));
             }
             "pulls?state=all&limit=50" => json!(f.pulls),
+            "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
             "git/refs/heads/main" if f.task_refs.is_some() => json!([
                 {"ref":"refs/heads/main","object":{"type":"commit","sha":f.main}},
