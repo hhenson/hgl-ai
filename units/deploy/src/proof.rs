@@ -308,7 +308,12 @@ impl Plan {
                     .is_none()
                 {
                     self.waiting.remove(id);
-                    self.select_run(string(&b["build"]), id);
+                    // A fresh result can supersede a dispatched retry before
+                    // its first verdict. Keep the evidence without promoting
+                    // it. The verdict index now guards against replay.
+                    if !self.superseded_runs.remove(id) {
+                        self.select_run(string(&b["build"]), id);
+                    }
                 }
             }
             "evt.tester.not_run"

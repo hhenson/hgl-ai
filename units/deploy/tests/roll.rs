@@ -49,6 +49,12 @@ struct Fleet {
     schemas: Schemas,
     dir: tempfile::TempDir,
 }
+
+enum LateVerdict {
+    Failure,
+    ReusedPass,
+}
+
 impl Fleet {
     fn new(clients: Vec<Arc<dyn Hub>>, key: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -289,7 +295,7 @@ impl Fleet {
     // Played peers only produce the dependent work in response to an
     // authorized fresh request. Repack from the current input records,
     // then run the release tests for exactly the build the builder hands on.
-    async fn play_fresh(&self, unit: &str) -> String {
+    async fn play_fresh(&self, unit: &str, late: Option<LateVerdict>) -> String {
         let h = self.hub(unit);
         let mut stream = h.requests(unit).await.unwrap();
         let request = stream.next().await.unwrap().unwrap();
@@ -318,6 +324,9 @@ impl Fleet {
         h.doc_update(&leader.name, leader.value, leader.revision)
             .await
             .unwrap();
+        h.answer(m, Reply::done().body(&m.env.id)).await.unwrap();
+        request.ack().await.unwrap();
+        drop(stream);
         work.as_object_mut().unwrap().remove("reused");
         work["id"] = json!(fresh);
         if unit == "builder" {
@@ -341,20 +350,45 @@ impl Fleet {
             run["build"] = json!(fresh);
             run["asked"]["event"]["build"] = json!(fresh);
             self.result(run).await;
+        } else if let Some(late) = late {
+            // Deploy can issue again between the replacement marker and
+            // the operator's fresh verdict.
+            let older = "20261218-191005-abcdef";
+            let p = self.tick().await;
+            assert_eq!(p.retries.keys().collect::<Vec<_>>(), [id]);
+            let (p, retry) = tokio::join!(
+                self.tick(),
+                self.answer("tester", "req.tester.again", json!({"id":older}))
+            );
+            assert_eq!(retry.body["id"], id);
+            assert_eq!(p.runs[work["build"].as_str().unwrap()], older);
+            assert!(p.flight.is_none());
+            let mut delayed = match late {
+                LateVerdict::Failure => {
+                    let mut failed = work.clone();
+                    failed["status"] = json!("fail");
+                    failed
+                }
+                LateVerdict::ReusedPass => self.work("tester", "run", id).await,
+            };
+            delayed["id"] = json!(older);
+            self.result(work).await;
+            self.result(delayed.clone()).await;
+            delayed.as_object_mut().unwrap().remove("asked");
+            delayed["word"] = delayed["status"].clone();
+            self.publish("tester", "verdict", delayed).await;
         } else {
             self.result(work).await;
         }
-        h.answer(m, Reply::done().body(&m.env.id)).await.unwrap();
-        request.ack().await.unwrap();
         id.into()
     }
 
-    async fn recover(&self, unit: &str, id: &str) {
+    async fn recover(&self, unit: &str, id: &str, late: Option<LateVerdict>) {
         let call = self
             .opts
             .recover(self.hub("operator"), id, "replaced dependency");
         let (_, requested) =
-            tokio::try_join!(call, async { Ok(self.play_fresh(unit).await) }).unwrap();
+            tokio::try_join!(call, async { Ok(self.play_fresh(unit, late).await) }).unwrap();
         assert_eq!(requested, id);
     }
 
@@ -804,7 +838,7 @@ async fn dependent_recovery_on_jetstream() {
         f.result(input).await;
         f.result(pass).await;
         assert_eq!(f.tick().await.waiting[PACKAGE], BUILD);
-        f.recover("builder", PACKAGE).await;
+        f.recover("builder", PACKAGE, None).await;
         let p = f.tick().await;
         assert_eq!(
             p.release.units["release"].builds["linux-x86_64"],
@@ -813,7 +847,9 @@ async fn dependent_recovery_on_jetstream() {
         assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
     })
     .await;
-    jetstream(async |f| recover_side_build(f, "gate", false).await).await;
+    jetstream(async |f| recover_side_build(f, "gate", false, None).await).await;
+    jetstream(async |f| recover_side_build(f, "ready", false, Some(LateVerdict::ReusedPass)).await)
+        .await;
 }
 
 #[cfg(feature = "integration")]
@@ -2111,12 +2147,26 @@ async fn builder_reuse_without_tree_requires_both_commits_to_match() {
 async fn replaced_build_under_reused_tests_recovers_the_build_before_fresh_tests() {
     for purpose in ["gate", "ready"] {
         let (f, running) = memory().await;
-        recover_side_build(&f, purpose, true).await;
+        recover_side_build(&f, purpose, true, None).await;
         running.stop().await.unwrap();
     }
 }
 
-async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool) {
+#[tokio::test(start_paused = true)]
+async fn a_late_tester_failure_cannot_displace_the_operator_pass() {
+    let (f, running) = memory().await;
+    recover_side_build(&f, "gate", false, Some(LateVerdict::Failure)).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_reused_verdict_cannot_displace_the_operator_pass() {
+    let (f, running) = memory().await;
+    recover_side_build(&f, "ready", false, Some(LateVerdict::ReusedPass)).await;
+    running.stop().await.unwrap();
+}
+
+async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool, late: Option<LateVerdict>) {
     f.seed().await;
     let side = "20261218-161005-100005";
     let (mut artifact, mut run) = fresh_pair(f).await;
@@ -2249,9 +2299,14 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool) {
             .await
             .is_err()
     );
-    f.recover("tester", "20261218-190001-101010").await;
+    let concurrent = late.is_some();
+    f.recover("tester", "20261218-190001-101010", late).await;
     let p = f.tick().await;
     assert_eq!(p.runs[rebuilt], "20261218-191003-abcdef");
+    if concurrent {
+        assert!(p.verdicts.contains_key("20261218-191005-abcdef"));
+    }
+    assert!(p.retries.is_empty());
     assert_eq!(p.flight.as_ref().unwrap().op().build, rebuilt);
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], rebuilt);
@@ -3222,7 +3277,7 @@ async fn repack_historical_input(f: &Fleet, current: &str) {
             .await
             .is_err()
     );
-    f.recover("builder", PACKAGE).await;
+    f.recover("builder", PACKAGE, None).await;
     let package = f.work("builder", "build", repacked).await;
     assert_eq!(package["packed"][0]["build"], current);
     replay.as_object_mut().unwrap().remove("asked");
