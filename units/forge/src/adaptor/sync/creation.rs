@@ -10,6 +10,26 @@ struct History {
     updates: Vec<Value>,
 }
 
+impl History {
+    // A push queued before POST can appear just after create in the
+    // activity feed. Only a 201 at the base accounts for a missing
+    // opening row. Require the complete edge to that exact head.
+    fn reconcile(mut self, empty_opening: Option<&str>) -> Result<Self, StatusCode> {
+        if let Some(opening) = empty_opening
+            && self.initial != opening
+        {
+            let first = self.updates.first().ok_or(UPSTREAM)?;
+            let head = transition(first, &self.initial)?;
+            if head != opening {
+                return Err(UPSTREAM);
+            }
+            self.initial = head;
+            self.updates.remove(0);
+        }
+        Ok(self)
+    }
+}
+
 pub(in crate::adaptor) async fn opening_head(
     repo: &ForgejoForge,
     pr: u64,
@@ -27,8 +47,11 @@ pub(super) async fn prove_first_push(
     opener: i64,
     pull: &Value,
     head: &str,
+    empty_opening: Option<&str>,
 ) -> Result<(), StatusCode> {
-    let history = history(repo, api, pr, opener, pull).await?;
+    let history = history(repo, api, pr, opener, pull)
+        .await?
+        .reconcile(empty_opening)?;
     let first = history.updates.first().ok_or(UPSTREAM)?;
     if first["act_user_id"].as_i64() != Some(opener) || transition(first, &history.initial)? != head
     {
@@ -49,7 +72,9 @@ pub(super) async fn prove_current(
     targets: &[Target],
     progress: &super::Progress,
 ) -> Result<Option<u64>, StatusCode> {
-    let History { initial, updates } = history(repo, api, pr, opener, pull).await?;
+    let History { initial, updates } = history(repo, api, pr, opener, pull)
+        .await?
+        .reconcile(progress.empty_opening.as_deref())?;
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
     let targets = match targets {
@@ -72,12 +97,18 @@ pub(super) async fn prove_current(
     for (action, target) in updates.iter().zip(targets) {
         // Only the first transition beyond the saved position can
         // explain a revision at the preceding head without a return.
-        // A same-second edit needs provider order from the timeline.
+        // An earlier title row cannot identify a snapshot in the
+        // same second. Keep that push ineligible until a distinct,
+        // later target passes the visit checks below.
         if first && target.id > progress.through {
             first = false;
             if let Some(&at) = progress.revisions.get(&tip)
                 && (at < target.created
-                    || (at == target.created && target.title_change == Some(at)))
+                    || (at == target.created
+                        && target.title_change == Some(at)
+                        && targets
+                            .last()
+                            .is_some_and(|last| last.created > at && last.head != target.head)))
             {
                 indexed.remove(&tip);
             }
@@ -116,10 +147,13 @@ pub(in crate::adaptor) async fn activity_position(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
+    empty_opening: Option<&str>,
 ) -> Result<(u64, u64), StatusCode> {
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
-    let History { initial, updates } = history(repo, &api, pr, opener, pull).await?;
+    let History { initial, updates } = history(repo, &api, pr, opener, pull)
+        .await?
+        .reconcile(empty_opening)?;
     let mut tip = initial;
     let mut position = 0;
     for (index, action) in updates.iter().enumerate() {
@@ -233,4 +267,120 @@ async fn history(
         }
     }
     Err(UPSTREAM)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Progress, current_position, observe};
+    use super::*;
+    use crate::{http::scripted::Scripted, provider};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const AT: &str = "2026-12-18T17:00:01Z";
+
+    fn action(id: u64, before: &str, after: &str) -> Value {
+        json!({"id":id,"op_type":"commit_repo","act_user_id":7,"ref_name":"refs/heads/work",
+            "content":json!({"HeadCommit":{"Sha1":after},
+                "CompareURL":format!("Owner/alpha/compare/{before}...{after}")}).to_string()})
+    }
+
+    fn push(id: u64, head: &str) -> Value {
+        json!({"type":"pull_push","id":id,"user":{"id":7},"created_at":AT,
+            "body":json!({"is_force_push":false,"commit_ids":[head]}).to_string()})
+    }
+
+    fn restart(
+        saved: Value,
+        head: &str,
+        timeline: Value,
+        mut feed: Vec<Value>,
+    ) -> (ForgejoForge, Value, Progress) {
+        feed.push(
+            json!({"id":12,"op_type":"create_pull_request","act_user_id":7,
+            "content":"[\"7\",\"Task\"]"}),
+        );
+        feed.push(action(11, C, A));
+        let mut script = Scripted::new("https://forge.example.test/api/v1");
+        for _ in 0..2 {
+            script = script
+                .ok(
+                    "repos/Owner/alpha/issues/7/timeline?page=0",
+                    &timeline.to_string(),
+                )
+                .page(
+                    "repos/Owner/alpha/activities/feeds?page=1&limit=50",
+                    &json!(feed).to_string(),
+                    feed.len(),
+                    None,
+                );
+        }
+        let pull = json!({"user":{"id":7},"updated_at":AT,"head":{"sha":head,"ref":"work",
+            "repo":{"full_name":"Owner/alpha"}}});
+        (
+            provider(Arc::new(script)),
+            pull,
+            serde_json::from_value(saved).unwrap(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restored_empty_opening_keeps_the_openers_first_sync_and_ready_on_the_same_row() {
+        let (repo, pull, seen) = restart(
+            json!({"through":0,"moves":[],"empty_opening":B}),
+            C,
+            json!([push(82, C)]),
+            vec![action(14, B, C), action(13, A, B)],
+        );
+        let hook = json!({"sender":{"id":7},"pull_request":pull});
+        let rows = observe(&repo, 7, &hook, seen.empty_opening.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(rows, [(82, C.to_owned())]);
+        assert_eq!(
+            current_position(&repo, 7, &pull, &seen, true, None).await,
+            Ok((Some(82), 1))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_row_requires_both_the_saved_opening_and_a_matching_first_action() {
+        for (opening, first) in [
+            (None, action(13, A, B)),
+            (Some(B), action(13, C, B)),
+            (Some(B), action(13, A, C)),
+        ] {
+            let (repo, pull, seen) = restart(
+                json!({"through":0,"moves":[],"empty_opening":opening}),
+                C,
+                json!([push(82, C)]),
+                vec![action(14, B, C), first],
+            );
+            assert_eq!(
+                current_position(&repo, 7, &pull, &seen, true, None).await,
+                Err(UPSTREAM)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restored_tied_revision_blocks_both_ready_and_the_delayed_signed_push() {
+        let (repo, pull, seen) = restart(
+            json!({"through":81,"moves":[],"indexed":[A],"revisions":{(A):AT}}),
+            B,
+            json!([push(81,A),{"id":82,"type":"change_title","created_at":AT},push(83,B)]),
+            vec![action(13, A, B)],
+        );
+        assert_eq!(
+            current_position(&repo, 7, &pull, &seen, true, None).await,
+            Err(UPSTREAM)
+        );
+        assert_eq!(
+            current_position(&repo, 7, &pull, &seen, true, Some(83)).await,
+            Ok((None, 0))
+        );
+    }
 }

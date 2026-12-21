@@ -129,6 +129,10 @@ struct Intent {
     // Older claims saved just the preflight tip under create_head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_head: Option<String>,
+    // A 201 at the base has no opening pull_push. Its ref action can
+    // be queued behind creation and must not consume the next push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    empty_opening: Option<String>,
     // Exact refs seen before an uncertain POST could be reconciled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tips: Vec<String>,
@@ -149,7 +153,15 @@ impl Intent {
         pr: u64,
         pull: &serde_json::Value,
     ) -> std::result::Result<(), axum::http::StatusCode> {
-        record::begin_claim(hub, repo, pr, pull, self.confirmed_head.as_deref()).await?;
+        record::begin_claim(
+            hub,
+            repo,
+            pr,
+            pull,
+            self.confirmed_head.as_deref(),
+            self.empty_opening.as_deref(),
+        )
+        .await?;
         for (index, head) in self.tips.iter().enumerate() {
             let observation = record::Observation::Claim { head, index };
             record::observe_cursor(hub, repo, pr, observation).await?;
@@ -407,6 +419,7 @@ async fn apply(
                 created: None,
                 pr: None,
                 confirmed_head: None,
+                empty_opening: None,
                 tips: Vec::new(),
             },
             None,
@@ -526,15 +539,7 @@ async fn apply(
                     .map_err(|_| retry())?;
                 return Err(reason);
             }
-            let (created, reported) = ready.open(&intent).await?;
-            intent.created = Some(created);
-            // The branch moved during creation. The reported tip might
-            // be the opening or a later update. Preserve it either way.
-            if reported.as_deref() == Some(head) {
-                intent.confirmed_head = reported;
-            } else {
-                intent.tips.extend(reported);
-            }
+            ready.open(&mut intent).await?;
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await

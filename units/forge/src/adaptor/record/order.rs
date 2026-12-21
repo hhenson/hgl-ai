@@ -69,6 +69,7 @@ pub(in crate::adaptor) async fn begin_claim(
     pr: u64,
     pull: &Value,
     create_head: Option<&str>,
+    empty_opening: Option<&str>,
 ) -> Outcome<()> {
     let about = About {
         repo: Some(repo.repo.clone()),
@@ -76,16 +77,46 @@ pub(in crate::adaptor) async fn begin_claim(
         ..Default::default()
     };
     let key = state_key(&about, "open");
-    if hub.doc_get(&key).await.map_err(lookup_error)?.is_none() {
-        // With a missing or mismatched 201, only activity preceding PR
-        // creation identifies the opening. Reconcile tips against it.
-        let opening = match create_head {
-            Some(head) => head.to_owned(),
-            None => sync::opening_head(repo, pr, pull).await?,
-        };
-        let cursor = json!({"unpublished":true, "create_head":opening});
-        put(hub, &key, cursor, None).await?;
+    let (mut cursor, revision) = match hub.doc_get(&key).await.map_err(lookup_error)? {
+        Some(doc) => {
+            // A scan can precede the write of the create response.
+            if empty_opening.is_none() || doc.value.get("closed_head").is_some() {
+                return Ok(());
+            }
+            (doc.value, Some(doc.revision))
+        }
+        None => {
+            let opening = match create_head.or(empty_opening) {
+                Some(head) => head.to_owned(),
+                None => sync::opening_head(repo, pr, pull).await?,
+            };
+            (json!({"unpublished":true, "create_head":opening}), None)
+        }
+    };
+    if let Some(head) = empty_opening {
+        let mut seen = progress(&cursor)?;
+        if let Some(previous) = seen.empty_opening {
+            return if previous == head { Ok(()) } else { Err(BAD) };
+        }
+        // A scan while POST was in flight used the pre-create activity
+        // as its anchor. Rebase only that first observation before any
+        // verified position, preserving all subsequent visits.
+        if seen.through == 0 && seen.claimed == 0 {
+            if cursor["unpublished"] == true {
+                cursor["create_head"] = json!(head);
+                if cursor["observed_head"] == head {
+                    cursor.as_object_mut().ok_or(BAD)?.remove("observed_head");
+                }
+            }
+            if seen.moves.first().is_some_and(|first| first == head) {
+                seen.moves.remove(0);
+                seen.gap_start = (!seen.moves.is_empty()).then(|| head.to_owned());
+            }
+        }
+        seen.empty_opening = Some(head.to_owned());
+        cursor["progress"] = json!(seen);
     }
+    put(hub, &key, cursor, revision).await?;
     Ok(())
 }
 
@@ -288,7 +319,10 @@ impl Record {
                 // push in its activity position before its timeline row
                 // arrived. Follow the current snapshot without rewinding.
                 stale = !moved || seen.live || seen.needs_sync || seen.has_gap();
-            } else if seen.has_gap() || seen.needs_sync {
+            } else if seen.has_gap()
+                || seen.needs_sync
+                || (seen.empty_opening.is_some() && seen.through == 0)
+            {
                 let pr = self.about.pr.ok_or(BAD)?;
                 match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
                     (Some(id), updates) if id == push => self.observed_updates = updates,

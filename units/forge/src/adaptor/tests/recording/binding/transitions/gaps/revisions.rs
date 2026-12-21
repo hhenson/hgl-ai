@@ -103,7 +103,7 @@ async fn retitle(scan: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_same_second_retitle_needs_ordered_evidence_before_the_push() {
+async fn a_same_second_retitle_waits_for_a_distinct_later_push() {
     let (bus, state, ingress) = opened().await;
     let b = at(&ingress, &state, NEXT);
     let at_edit = "2026-12-18T17:00:01Z";
@@ -135,8 +135,19 @@ async fn a_same_second_retitle_needs_ordered_evidence_before_the_push() {
             1,
             json!({"type":"change_title","id":82,"created_at":at_edit}),
         );
-    assert_eq!(apply(&start(&bus, &state), &b).await, Handled::Done);
-    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 83);
+    let retry = start(&bus, &state);
+    assert!(matches!(apply(&retry, &b).await, Handled::Stuck(_)));
+    assert_eq!(bus.stored().len(), before);
+    // A distinct transition in a later second resolves the tie without
+    // ever assigning 83 to the ambiguous visit.
+    let fresh = fresh_head(&retry, &state, 84);
+    {
+        let mut f = state.lock().unwrap();
+        f.pulls[1]["updated_at"] = json!("2026-12-18T17:00:02Z");
+        f.timeline[3]["created_at"] = json!("2026-12-18T17:00:02Z");
+    }
+    assert_eq!(apply(&retry, &fresh).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 84);
 }
 
 #[tokio::test(start_paused = true)]
@@ -198,4 +209,159 @@ async fn a_changed_create_response_is_a_tip_if_the_history_opened_elsewhere() {
     // opening at A. B must still be accounted for before live C.
     state.lock().unwrap().opening = HEAD;
     reject_old_push(bus, state, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_opening_at_main_does_not_spend_the_first_real_push() {
+    delayed_opening(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unbound_scan_preserves_the_delayed_opening_across_restart() {
+    delayed_opening(true).await;
+}
+
+async fn delayed_opening(scan: bool) {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        opening: BASE,
+        timeline: json!([]),
+        fail_after_post: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    // POST sees the branch at main, so the opening has no comparison
+    // row. The queued branch update is recorded after the create action.
+    assert!(matches!(
+        apply(&ingress, &ready_note(&ingress)).await,
+        Handled::Stuck(_)
+    ));
+    let b = at(&ingress, &state, BASE);
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    assert!(bus.stored().is_empty());
+    {
+        let mut f = state.lock().unwrap();
+        f.opening = HEAD;
+        f.ref_updates = vec![BASE];
+        f.fail_after_post = false;
+    }
+    if scan {
+        ingress.reconcile().await.unwrap();
+        assert_eq!(snapshots(&bus).len(), 1);
+    }
+    let restarted = start(&bus, &state);
+    let c = at(&restarted, &state, NEXT);
+    {
+        let mut f = state.lock().unwrap();
+        f.ref_updates.push(NEXT);
+        f.timeline = json!([push(82, NEXT)]);
+    }
+    assert_eq!(apply(&restarted, &c).await, Handled::Done);
+    let recovered = start(&bus, &state);
+    assert_eq!(apply(&recovered, &c).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), if scan { 2 } else { 1 });
+    let bound = events.last().unwrap();
+    if scan {
+        assert_eq!(bound.body["kind"], "pull-request-synchronized");
+        assert_eq!(bound.body["push"], 82);
+    } else {
+        assert_eq!(bound.body["kind"], "pull-request-opened");
+    }
+    let about = bound.env.about.as_ref().unwrap();
+    assert_eq!(about.issue, Some(12));
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    assert_eq!(bound.body["whole"], true);
+    let key = format!(
+        "doc.forge.last.{}",
+        crate::fact::digest(&("demo", None::<u64>, 40, "open"))
+    );
+    let cursor = recovered.hub.doc_get(&key).await.unwrap().unwrap().value;
+    assert_eq!(cursor["progress"]["through"], 82);
+    assert_eq!(cursor["progress"]["updates"], 1);
+    let next = fresh_head(&recovered, &state, 83);
+    assert_eq!(apply(&recovered, &next).await, Handled::Done);
+    assert_eq!(snapshots(&bus).last().unwrap().body["push"], 83);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_second_title_change_does_not_identify_a_return_after_restart() {
+    let (bus, state, ingress) = opened().await;
+    let b = at(&ingress, &state, NEXT);
+    let second = "2026-12-18T17:00:01Z";
+    let row = |id, head| {
+        let mut p = push(id, head);
+        p["created_at"] = json!(second);
+        p
+    };
+    {
+        let mut f = state.lock().unwrap();
+        f.pulls[1]["title"] = json!("Rename");
+        f.pulls[1]["updated_at"] = json!(second);
+        f.pulls[1]["head"]["sha"] = json!(HEAD);
+        f.ref_updates = vec![NEXT];
+        f.timeline = json!([push(81, HEAD),
+            {"type":"change_title","id":82,"created_at":second},
+            row(83, NEXT)]);
+    }
+    // The snapshot is A84, the ref is B85. The rename at 82 does not
+    // prove that the snapshot describes the earlier visit to A.
+    assert!(matches!(apply(&ingress, &b).await, Handled::Stuck(_)));
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, NEXT);
+    let before = bus.stored().len();
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    assert_eq!(bus.stored().len(), before);
+    delivery(&restarted, sync_hook(&state)).await.unwrap();
+    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 83));
+    {
+        let mut f = state.lock().unwrap();
+        f.timeline
+            .as_array_mut()
+            .unwrap()
+            .extend([row(84, HEAD), row(85, NEXT)]);
+        f.ref_updates.extend([HEAD, NEXT]);
+    }
+    recover_on_distinct_head(&bus, &state, &restarted, &current, 85).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_scan_before_the_create_reply_is_saved_does_not_count_the_opening_twice() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        opening: BASE,
+        timeline: json!([]),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let claim = bus.gate(&format!("wrote:{key}"));
+    let scan = async {
+        claim.reached().await;
+        let response = bus.gate(&format!("put:{key}"));
+        claim.open();
+        response.reached().await;
+        {
+            let mut f = state.lock().unwrap();
+            f.opening = HEAD;
+            f.ref_updates = vec![BASE];
+        }
+        ingress.reconcile().await.unwrap();
+        response.open();
+    };
+    let ready = ready_note(&ingress);
+    let (outcome, ()) = tokio::join!(apply(&ingress, &ready), scan);
+    assert!(matches!(outcome, Handled::Stuck(_)));
+    assert_eq!(snapshots(&bus).len(), 1);
+    let restarted = start(&bus, &state);
+    let c = fresh_head(&restarted, &state, 82);
+    assert_eq!(apply(&restarted, &c).await, Handled::Done);
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].body["push"], 82);
+    assert_eq!(events[1].body["whole"], true);
 }

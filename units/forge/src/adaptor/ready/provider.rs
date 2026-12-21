@@ -165,7 +165,7 @@ impl Ready<'_> {
         Ok(())
     }
 
-    pub(super) async fn open(&self, intent: &Intent) -> Result<(u64, Option<String>)> {
+    pub(super) async fn open(&self, intent: &mut Intent) -> Result<()> {
         let body = json!({
             "title": format!("Task #{}",intent.issue),
             "body":intent.body(),
@@ -194,7 +194,21 @@ impl Ready<'_> {
             .as_u64()
             .filter(|&n| n > 0)
             .ok_or_else(retry)?;
-        Ok((number, sha_at(&made, "/head/sha").map(str::to_owned)))
+        intent.created = Some(number);
+        if let Some(head) = sha_at(&made, "/head/sha") {
+            if Some(head) == sha_at(&made, "/base/sha") {
+                // The create response establishes an empty opening even
+                // when the branch moved during POST.
+                intent.empty_opening = Some(head.to_owned());
+            } else if head == self.head {
+                intent.confirmed_head = Some(head.to_owned());
+            } else {
+                // A different reported tip can be the opening or a later
+                // update. Reconcile it with the feed on the next attempt.
+                intent.tips.push(head.to_owned());
+            }
+        }
+        Ok(())
     }
 
     // Pushing the checked branch updates an existing PR on Forgejo.

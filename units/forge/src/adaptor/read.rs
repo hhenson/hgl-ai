@@ -283,7 +283,7 @@ impl Ingress {
         mut facts: Vec<Event>,
     ) -> std::result::Result<Vec<Event>, StatusCode> {
         let normalize = |delivery: Delivery| {
-            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload)
+            delivery.normalize(repo, &self.main_branch, &self.review_bot, payload, None)
         };
         let observed = normalize(kind).await?;
         facts.extend(observed.events);
@@ -312,6 +312,15 @@ impl Ingress {
         repo: &ForgejoForge,
         number: u64,
     ) -> std::result::Result<Value, StatusCode> {
+        Ok(self.tracked_pull(hub, repo, number).await?.0)
+    }
+
+    async fn tracked_pull(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+    ) -> std::result::Result<(Value, Option<String>), StatusCode> {
         record::resume(hub, &record::key(&repo.repo, number)).await?;
         let item = repo
             .pr_value(&repo.repo, number, MAX_JSON)
@@ -343,9 +352,10 @@ impl Ingress {
                 pull: &item,
                 assigned: assignment.is_some(),
             };
-            record::observe_cursor(hub, repo, number, observation).await?;
+            let (_, progress) = record::observe_cursor(hub, repo, number, observation).await?;
+            return Ok((item, progress.empty_opening));
         }
-        Ok(item)
+        Ok((item, None))
     }
 }
 
@@ -383,14 +393,16 @@ impl Delivery {
             }
             _ => return Ok((self, payload, vec![])),
         };
-        let item = if pull {
+        let (item, empty_opening) = if pull {
             ingress
-                .live_pull(ingress.hub.as_ref(), repo, number)
+                .tracked_pull(ingress.hub.as_ref(), repo, number)
                 .await?
         } else {
-            repo.get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
+            let issue = repo
+                .get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
-                .map_err(|_| fail)?
+                .map_err(|_| fail)?;
+            (issue, None)
         };
         if item["number"] != number || (!pull && item["pull_request"].is_object()) {
             return Err(fail);
@@ -413,7 +425,13 @@ impl Delivery {
                 // Bound the timeline proof by the signed revision even if
                 // the current read has already advanced or closed.
                 pushes = self
-                    .normalize(repo, &ingress.main_branch, &ingress.review_bot, &payload)
+                    .normalize(
+                        repo,
+                        &ingress.main_branch,
+                        &ingress.review_bot,
+                        &payload,
+                        empty_opening.as_deref(),
+                    )
                     .await?
                     .events;
             }

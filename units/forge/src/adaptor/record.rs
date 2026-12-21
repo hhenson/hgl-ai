@@ -539,7 +539,9 @@ impl Record {
                     if !progress.has_gap() && !progress.needs_sync {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
-                    let (position, length) = sync::activity_position(repo, pr, pull).await?;
+                    let (position, length) =
+                        sync::activity_position(repo, pr, pull, progress.empty_opening.as_deref())
+                            .await?;
                     self.observed_updates = position;
                     self.activity_length = Some(length);
                 }

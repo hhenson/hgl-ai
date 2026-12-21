@@ -94,6 +94,7 @@ pub(super) async fn observe(
     repo: &ForgejoForge,
     pr: u64,
     payload: &Value,
+    empty_opening: Option<&str>,
 ) -> Result<Vec<(u64, String)>, StatusCode> {
     let sender = actor(&payload["sender"]).ok_or(BAD)?;
     pushes(
@@ -101,7 +102,12 @@ pub(super) async fn observe(
         pr,
         &payload["pull_request"],
         Source::Hook(sender),
-        &Progress::default(),
+        // Hook lookup finds the signed row first. Stage publication
+        // separately against the full cursor, including any gap.
+        &Progress {
+            empty_opening: empty_opening.map(str::to_owned),
+            ..Progress::default()
+        },
     )
     .await
     .map(|rows| rows.exact)
@@ -113,6 +119,9 @@ pub(super) async fn observe(
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Progress {
     pub through: u64,
+    /// Head equal to base in the 201, even after later base movement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_opening: Option<String>,
     pub moves: Vec<String>,
     /// A disagreeing PR index can lag or lead a ref read. Require
     /// evidence of these heads without guessing their order.
@@ -346,7 +355,16 @@ async fn pushes(
     if first_by_opener == Some(last) {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
-        creation::prove_first_push(repo, &api, pr, opener, pull, head).await?;
+        creation::prove_first_push(
+            repo,
+            &api,
+            pr,
+            opener,
+            pull,
+            head,
+            progress.empty_opening.as_deref(),
+        )
+        .await?;
         exact.push((last, head.to_owned()));
     }
     Ok(PushRows { exact, updates: 0 })
