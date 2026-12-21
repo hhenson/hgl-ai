@@ -878,6 +878,55 @@ fn malformed_multiline_attributes_end_before_the_next_failure() {
 }
 
 #[test]
+fn malformed_attribute_ending_in_equals_keeps_the_tag_boundary() {
+    for tag in [
+        r#"<detail example="<sample attr="/>"#,
+        r#"<detail example='<sample attr='/>"#,
+        r#"<detail example="<sample attr=" kind='trace'/>"#,
+        r#"<detail example="<sample attr=" kind="trace"/>"#,
+        r#"<detail example="<sample attr=" kind="> threshold"/>"#,
+        r#"<detail example="<sample attr="/>">""#,
+    ] {
+        check_recovered_suite(tag);
+        check_diagnostic_in_report(tag);
+    }
+}
+
+#[test]
+fn unterminated_attribute_cannot_borrow_a_sibling_quote() {
+    for tag in [
+        r#"<detail><part attr="unterminated</detail>"#,
+        "<detail><part attr='unterminated</detail>",
+    ] {
+        check_recovered_suite(tag);
+        check_diagnostic_in_report(tag);
+    }
+}
+
+#[test]
+fn escaped_attribute_cannot_end_inside_later_xml() {
+    for suffix in [
+        r#"<![CDATA[">]]>"#,
+        r#"<![CDATA[example > "/>]]>"#,
+        r#"<!-- "> -->"#,
+        r#"<?hint "/>?>"#,
+        r#"<system-out>"></system-out>"#,
+        r#"<system-err>line > "/></system-err>"#,
+    ] {
+        check_report_failure(
+            r#"<detail example="<sample>\"/>"#,
+            "<testcase name='real'><failure/></testcase>",
+            suffix,
+        );
+    }
+    check_report_failure(
+        r#"<detail example="<sample>\"/>"#,
+        r#"<testcase name='real'><failure>"></failure></testcase>"#,
+        "",
+    );
+}
+
+#[test]
 fn escaped_diagnostic_attributes_keep_examples_opaque() {
     let case = "<testcase name='example'><failure/></testcase>";
     let suite = format!("<testsuite>{case}</testsuite>");
@@ -909,25 +958,29 @@ fn check_diagnostic_in_report(tag: &str) {
         r#"<testcase name = "> threshold"><failure/></testcase>"#,
         "<testcase name='> threshold'><failure/></testcase>",
     ] {
-        let report = format!("<testsuite>\n{tag}{real}\n</testsuite>");
-        let saved = Reports {
-            files: vec![("saved.xml".into(), report.as_bytes())],
-        };
-        for kind in [ParserKind::Junit, ParserKind::Catch2] {
-            for (p, source) in [
-                (
-                    parse(kind, report.as_bytes(), None, &Reports { files: vec![] }),
-                    None,
-                ),
-                (parse(kind, b"", None, &saved), Some("saved.xml")),
-            ] {
-                assert!(p.incomplete_xml, "{report}");
-                assert_eq!(p.tests.len(), 1, "{report}");
-                let t = &p.tests[0];
-                assert_eq!(t.outcome, Outcome::Fail);
-                assert_eq!(t.source.as_deref(), source);
-                assert_eq!(at(report.as_bytes(), t.start, t.end), real);
-            }
+        check_report_failure(tag, real, "");
+    }
+}
+
+fn check_report_failure(tag: &str, real: &str, suffix: &str) {
+    let report = format!("<testsuite>{tag}{real}{suffix}</testsuite>");
+    let saved = Reports {
+        files: vec![("saved.xml".into(), report.as_bytes())],
+    };
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for (p, source) in [
+            (
+                parse(kind, report.as_bytes(), None, &Reports { files: vec![] }),
+                None,
+            ),
+            (parse(kind, b"", None, &saved), Some("saved.xml")),
+        ] {
+            assert!(p.incomplete_xml, "{report}");
+            assert_eq!(p.tests.len(), 1, "{report}");
+            let t = &p.tests[0];
+            assert_eq!(t.outcome, Outcome::Fail);
+            assert_eq!(t.source.as_deref(), source);
+            assert_eq!(at(report.as_bytes(), t.start, t.end), real);
         }
     }
 }

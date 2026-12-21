@@ -65,8 +65,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
         } else {
             0
         },
-        ends: Ends::default(),
-        log_prefix: None,
+        ..Reader::default()
     };
     if source.is_none() && !r.seek_report(&mut p.incomplete_xml) {
         return p;
@@ -328,10 +327,14 @@ enum Tok {
     Text(String),
 }
 
+#[derive(Default)]
 struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
     ends: Ends,
+    // Speculative fragments use literal XML delimiters only, so recovery
+    // cannot recursively start another lookahead.
+    literal_only: bool,
     // Offset since which a line break would end a diagnostic prefix.
     log_prefix: Option<usize>,
 }
@@ -725,17 +728,26 @@ impl<'a> Reader<'a> {
             self.pos = literal_end;
             return;
         };
-        if self.pos < self.b.len()
+        if !self.literal_only
+            && self.pos < self.b.len()
             && value.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
             && self.skip_log_quote(quote)
-            && attribute_boundary(&self.b[start..self.pos - 1], &self.b[self.pos..])
+            && attribute_boundary(&self.b[self.pos..])
+            && complete_fragment(&self.b[literal_end..self.pos - 1])
         {
             return;
         }
-        // A missing delimiter can leave the first quote of a sibling
-        // as our candidate. Return the markup to the ancestry scanner
-        // unless we found a delimiter that actually ends an attribute.
-        self.pos = if attribute_boundary(value, &self.b[literal_end..]) {
+        // A malformed value may end in '='. Only rewind for a sibling
+        // if we crossed an explicit close and the sibling's attribute
+        // has its own closing quote before the next markup.
+        let tail = &self.b[literal_end..];
+        let sibling = value.trim_ascii_end().ends_with(b"=")
+            && find(value, b"</").is_some()
+            && tail
+                .iter()
+                .position(|&b| b == quote || b == b'<')
+                .is_some_and(|i| tail[i] == quote && attribute_boundary(&tail[i + 1..]));
+        self.pos = if !sibling && attribute_boundary(tail) {
             literal_end
         } else {
             start + markup
@@ -743,14 +755,30 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// A recovered delimiter must not open a sibling's attribute (even when
-/// its value starts with '>'), and must lead to a tag end or next key.
-fn attribute_boundary(value: &[u8], rest: &[u8]) -> bool {
-    if value.trim_ascii_end().ends_with(b"=")
-        && value.iter().rev().find(|&&b| matches!(b, b'<' | b'>')) == Some(&b'<')
-    {
-        return false;
+/// The longer diagnostic interpretation may contain complete examples,
+/// but its delimiter cannot belong to a tag, body or metadata span.
+fn complete_fragment(b: &[u8]) -> bool {
+    let mut r = Reader {
+        b,
+        literal_only: true,
+        ..Reader::default()
+    };
+    let mut elements = Vec::new();
+    while let Some(token) = r.next() {
+        match token {
+            Tok::Open {
+                name, empty: false, ..
+            } => elements.push(name),
+            Tok::Close { name, .. } if elements.pop().as_ref() != Some(&name) => return false,
+            Tok::Malformed | Tok::BrokenOpen(_) => return false,
+            _ => {}
+        }
     }
+    r.pos == b.len() && elements.is_empty()
+}
+
+/// A recovered delimiter must lead to a tag end or next key.
+fn attribute_boundary(rest: &[u8]) -> bool {
     let tail = rest.trim_ascii_start();
     if tail.starts_with(b">") || tail.starts_with(b"/>") {
         return true;
