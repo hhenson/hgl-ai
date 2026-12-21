@@ -56,7 +56,15 @@ impl Worker {
                 &cancel,
                 &mut progress,
             );
-            ensure!(!d.unreachable, "test supervision failed");
+            if d.unreachable {
+                // The scheduler stops publishing progress on supervision
+                // loss. Index its last snapshot locally, without creating
+                // a final result that recovery could publish as a verdict.
+                if let Err(e) = crate::store::write_status(&job.opts.log_dir, &d.summary) {
+                    tracing::warn!(%e, id = %d.summary.id, "could not index partial test logs");
+                }
+                bail!("test supervision failed");
+            }
             if let Err(e) = crate::store::write_final(&job.opts.log_dir, &d.summary) {
                 // A local storage failure must not replace a completed outcome
                 // while the hub can still accept it.

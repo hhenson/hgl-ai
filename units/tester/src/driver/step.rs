@@ -27,6 +27,23 @@ pub(super) struct Completion {
     pub unreachable: bool,
 }
 
+impl StepSummary {
+    fn include_first_measurements(&mut self, first: &StepSummary) {
+        self.wall_ms = self.wall_ms.saturating_add(first.wall_ms);
+        self.cpu_ms = match (first.cpu_ms, self.cpu_ms) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (a, b) => a.or(b),
+        };
+        self.peak_bytes = self.peak_bytes.max(first.peak_bytes);
+        self.cap_bytes = first.cap_bytes.or(self.cap_bytes);
+        self.start_offset_ms = first.start_offset_ms.or(self.start_offset_ms);
+        // The first attempt can warm the target for its retry.
+        if first.cache.is_some() {
+            self.cache.clone_from(&first.cache);
+        }
+    }
+}
+
 impl Completion {
     fn take_first_attempt(&mut self) -> Box<FailedAttempt> {
         Box::new(FailedAttempt {
@@ -54,10 +71,12 @@ impl Completion {
         retry.status = StepStatus::NotRun;
         retry.reason = Some(reason);
         retry.exit = run.exit;
-        retry.wall_ms = self
-            .summary
-            .wall_ms
-            .saturating_add(run.wall.as_millis() as u64);
+        retry.wall_ms = run.wall.as_millis() as u64;
+        retry.cpu_ms = run.cpu.map(|cpu| cpu.as_millis() as u64);
+        retry.peak_bytes = run.peak;
+        retry.cap_bytes = run.cap;
+        retry.limit = run.limit.map(String::from);
+        retry.include_first_measurements(&self.summary);
         retry.log_bytes = std::fs::metadata(log).map_or(0, |m| m.len());
         for test in &mut self.parsed.tests {
             test.source.get_or_insert_with(|| saved.clone());
@@ -382,7 +401,7 @@ impl StepContext<'_> {
             result.status = StepStatus::NotRun;
             result.reason = Some("incomplete or ambiguous XML evidence for retry".into());
         }
-        if uses_xml && result.status == StepStatus::NotRun {
+        if uses_xml && (result.status == StepStatus::NotRun || done.unreachable) {
             // Keep unresolved failures and point their ranges at the
             // original evidence, which moved before the retry was parsed.
             for mut test in first.parsed.tests {
@@ -397,17 +416,7 @@ impl StepContext<'_> {
             }
         }
         result.flaky = result.status == StepStatus::Pass;
-        result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
-        result.cpu_ms = result
-            .cpu_ms
-            .zip(failed.cpu_ms)
-            .map(|(a, b)| a.saturating_add(b));
-        result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
-        // The step's place on the build timeline is its first launch.
-        result.start_offset_ms = failed.start_offset_ms.or(result.start_offset_ms);
-        // The first attempt warms the target for the retry: report the cache the
-        // step started from, so a cold build stays a miss.
-        result.cache = failed.cache.or(result.cache.take());
+        result.include_first_measurements(&failed);
         done
     }
 
@@ -567,6 +576,53 @@ fn read_report(path: &std::path::Path, expected: u64) -> std::io::Result<Vec<u8>
 }
 
 #[test]
+fn failed_rotation_preserves_observed_attempt_costs() {
+    let mut row = StepSummary::new("suite", StepStatus::Fail);
+    row.start_offset_ms = Some(37);
+    row.wall_ms = 15;
+    row.cpu_ms = Some(12);
+    row.peak_bytes = Some(45);
+    row.cap_bytes = Some(1024);
+    let dir = tempfile::tempdir().unwrap();
+    for (run, cpu, peak) in [
+        (
+            StepRun {
+                unreachable: true,
+                ..Default::default()
+            },
+            12,
+            45,
+        ),
+        (
+            StepRun {
+                cpu: Some(std::time::Duration::from_millis(8)),
+                peak: Some(78),
+                ..Default::default()
+            },
+            20,
+            78,
+        ),
+    ] {
+        let first = Completion {
+            summary: row.clone(),
+            parsed: Parsed::default(),
+            unreachable: false,
+        };
+        let done = first.rotation_failed(
+            StepSummary::new("suite", StepStatus::Running),
+            &dir.path().join("suite.log"),
+            &run,
+            "rotation failed".into(),
+        );
+        assert_eq!(done.summary.start_offset_ms, Some(37));
+        assert_eq!(done.summary.cpu_ms, Some(cpu));
+        assert_eq!(done.summary.peak_bytes, Some(peak));
+        assert_eq!(done.summary.cap_bytes, Some(1024));
+        assert_eq!(done.unreachable, run.unreachable);
+    }
+}
+
+#[test]
 fn unreadable_or_short_report_is_incomplete() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("report.xml");
@@ -641,6 +697,34 @@ fn packed_completion(
     let mut initial = StepSummary::new("suite", StepStatus::Running);
     initial.log = Some(ctx.log(step).display().to_string());
     ctx.execute(step, spec, initial, &cancel, || {})
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[test]
+fn quoted_comment_opener_cannot_hide_a_packed_failure() {
+    let script = r#"#!/bin/sh
+echo 'diagnostic: expected "<!--"'
+echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>'
+echo '<!-- actual XML trailer -->'
+echo '<testsuite><testcase name="saved"/></testsuite>' >report.xml
+"#;
+    for parser in ["junit", "catch2"] {
+        let recipe = Recipe::parse(&format!(
+            "repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']"
+        )).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let done = packed_completion(
+            root,
+            &recipe,
+            script,
+            1,
+            crate::exec::launch::PIPED_LOG_BYTES,
+        );
+        assert_eq!(done.summary.status, StepStatus::Fail);
+        assert!(!done.summary.flaky);
+        assert_eq!(done.parsed.tests[0].name, "broken");
+    }
 }
 
 #[cfg(all(test, feature = "integration"))]

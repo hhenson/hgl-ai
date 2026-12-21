@@ -52,6 +52,110 @@ async fn check_ended(p: &Player, h: &dyn Hub, id: &str, root: &Path) {
 }
 
 #[tokio::test]
+async fn lost_cap_result_during_failed_rotation_indexes_evidence_and_keeps_claim() {
+    for block_rotation in [true, false] {
+        check_lost_cap_result(block_rotation).await;
+    }
+}
+
+async fn check_lost_cap_result(block_rotation: bool) {
+    use crate::{
+        driver,
+        exec::{Workspace, local::Local},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let (run, _) = running(&p, h.as_ref()).await;
+    let id = field(&run, "id").unwrap();
+    let dir = w.lane.take(&run).unwrap();
+    if block_rotation {
+        let blocked = dir.join("artifacts/suite@first");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("block"), b"occupied").unwrap();
+    }
+    let mkdir = |name: &str| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path.display().to_string()
+    };
+    let ws = Workspace {
+        src: mkdir("pack"),
+        build: mkdir("out"),
+        tmp: mkdir("tmp"),
+    };
+    mkdir("pack/tests");
+    let program = dir.join("pack/tests/check");
+    let inline = r#"<testcase name="inline"><failure/></testcase>"#;
+    let report = r#"<testcase name="saved"><failure/></testcase>"#;
+    std::fs::write(
+        &program,
+        format!(
+            r#"#!/bin/sh
+set -eu
+if test -f report.xml; then
+    echo 'retry log'
+else
+    echo '<testsuite>{inline}</testsuite>'
+    echo '<testsuite>{report}</testsuite>' >report.xml
+fi
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut launcher = w.lane.launcher.clone();
+    let first_log = dir.join("suite@first.log");
+    launcher.before_result = Some(Arc::new(move |file| {
+        if first_log.exists() {
+            // Lose the retry's proof after cap exits, before the supervisor reads it.
+            file.set_len(0).unwrap();
+        }
+    }));
+    let job = lane::Prepared {
+        exec: Local { launcher, input_root: dir.clone(), inputs: Default::default(), sdk: Default::default() },
+        ws,
+        recipe: crate::Recipe::parse("repo='demo'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='junit'\nartifacts=['*.xml']").unwrap(),
+        opts: driver::Options { release: true, log_dir: dir.clone(), times: 1, ..Default::default() },
+        meta: driver::Meta { id: id.into(), repo: "demo".into(), host: "test-a".into(), ..Default::default() },
+    };
+    let result = w.execute(h.clone(), &run, job, Cancel::default()).await;
+    assert_eq!(
+        result.as_ref().unwrap_err().to_string(),
+        "test supervision failed"
+    );
+    assert!(w.lane.launcher.fenced());
+    assert!(w.finish(h.as_ref(), id, &result).await.is_err());
+    assert!(!root.path().join("free-succeeded").exists());
+    assert!(w.lane.saved_result(&run).unwrap().is_none());
+    let status = crate::store::read_status(&dir).unwrap();
+    assert!(!status.status.is_final());
+    assert!(status.steps[0].first_attempt.is_some());
+    assert_eq!(
+        status.steps[0].status,
+        if block_rotation {
+            StepStatus::NotRun
+        } else {
+            StepStatus::Stopped
+        }
+    );
+    assert!(status.steps[0].start_offset_ms.is_some());
+    assert!(status.steps[0].cpu_ms.is_some());
+    assert!(status.steps[0].cap_bytes.is_some());
+    assert_eq!(status.tests.failures.len(), 2);
+    for (failure, expected) in status.tests.failures.iter().zip([inline, report]) {
+        let body =
+            json!({"step":failure.source, "bytes":format!("{}-{}", failure.start, failure.end)});
+        assert_eq!(w.lane.log(id, &body).unwrap(), expected.as_bytes());
+    }
+    assert!(worker(root.path()).start(h).await.is_err());
+    assert!(!root.path().join("free-succeeded").exists());
+}
+
+#[tokio::test]
 async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
     let examples = Examples::new();
     for restart in [true, false] {

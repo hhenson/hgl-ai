@@ -60,6 +60,8 @@ pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
 /// Starts a lane's children; see the module documentation.
 #[derive(Clone, Default)]
 pub struct Launcher {
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) before_result: Option<ResultProbe>,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
 }
@@ -127,9 +129,13 @@ impl StepLog {
 
 #[cfg(all(test, feature = "integration"))]
 type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
+#[cfg(all(test, feature = "integration"))]
+type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 
 /// One command about to start, recorded or not.
 pub struct Launch {
+    #[cfg(all(test, feature = "integration"))]
+    before_result: Option<ResultProbe>,
     #[cfg(all(test, feature = "integration"))]
     before_permit: Option<GateProbe>,
     #[cfg(all(test, feature = "integration"))]
@@ -168,6 +174,8 @@ impl Launcher {
     /// [`Method::Scope`], else a session.
     pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
         Launcher {
+            #[cfg(all(test, feature = "integration"))]
+            before_result: None,
             fenced: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
@@ -211,6 +219,8 @@ impl Launcher {
             None
         };
         Ok(Launch {
+            #[cfg(all(test, feature = "integration"))]
+            before_result: self.before_result.clone(),
             #[cfg(all(test, feature = "integration"))]
             before_permit: None,
             #[cfg(all(test, feature = "integration"))]
@@ -570,6 +580,10 @@ impl Launch {
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
             use std::io::Seek;
             let mut evidence = evidence;
+            #[cfg(all(test, feature = "integration"))]
+            if let Some(probe) = &self.before_result {
+                probe(&evidence);
+            }
             evidence.rewind()?;
             let reply = cap_output(evidence, output)?;
             let missing_launch = self.packed

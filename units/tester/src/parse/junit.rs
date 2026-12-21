@@ -58,7 +58,7 @@ impl Parsed {
 pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
     let mut p = Parsed::default();
     let mut r = Reader { b: xml, pos: 0 };
-    if source.is_none() && !r.seek_report() {
+    if source.is_none() && !r.seek_report(&mut p.incomplete_xml) {
         return p;
     }
     let mut elements = Vec::new();
@@ -175,7 +175,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             },
         }
         if source.is_none() && suite && elements.is_empty() {
-            if !r.seek_report() {
+            if !r.seek_report(&mut p.incomplete_xml) {
                 break;
             }
             suite = false;
@@ -276,21 +276,51 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     /// Find the next declaration or suite root without tokenizing log noise.
-    fn seek_report(&mut self) -> bool {
+    fn seek_report(&mut self, incomplete: &mut bool) -> bool {
         static START: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {
             regex::bytes::Regex::new(r"(?-u:<!--|<\?xml(?:\s|\?|$)|<testsuites?(?:[\s/>]|$))")
                 .expect("JUnit report start")
         });
         while let Some(m) = START.find_at(self.b, self.pos) {
             self.pos = m.start();
-            // Skip examples in comments before or between reports. Leave
-            // a truncated comment at its opener for the completeness check.
-            if m.as_bytes() != b"<!--" || self.skip_past(b"-->").is_none() {
+            if m.as_bytes() != b"<!--" {
                 return true;
+            }
+            // A diagnostic can quote the opener itself. Do not consume
+            // the next report looking for a terminator in a later line.
+            let quote = self.b[..m.start()].last();
+            if matches!(quote, Some(b'"' | b'\'' | b'`')) && quote == self.b.get(m.end()) {
+                self.pos = m.end();
+            } else if self.skip_comment().is_none() {
+                // A malformed span cannot prove a pass. Keep looking for
+                // complete observations, including any reported failures.
+                *incomplete = true;
+                self.pos = m.end();
             }
         }
         self.pos = self.b.len();
         false
+    }
+
+    /// In XML the first double hyphen must close the comment. Tolerate
+    /// flags like --gtest_output in plain text, but never skip markup in
+    /// such a malformed comment (including a nested comment opener).
+    fn skip_comment(&mut self) -> Option<()> {
+        let body = self.pos + b"<!--".len();
+        let mut markup = false;
+        let mut malformed = false;
+        for (offset, bytes) in self.b[body..].windows(3).enumerate() {
+            if bytes == b"-->" {
+                self.pos = body + offset + 3;
+                return Some(());
+            }
+            markup |= bytes[0] == b'<';
+            malformed |= bytes.starts_with(b"--");
+            if markup && malformed {
+                return None;
+            }
+        }
+        None
     }
 
     fn next(&mut self) -> Option<Tok> {
@@ -300,7 +330,7 @@ impl Reader<'_> {
             }
             let rest = &self.b[self.pos..];
             if rest.starts_with(b"<!--") {
-                self.skip_past(b"-->")?;
+                self.skip_comment()?;
                 continue;
             }
             if rest.starts_with(b"<![CDATA[") {

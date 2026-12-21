@@ -631,6 +631,48 @@ fn anonymous_xml_wrappers_leave_the_named_hierarchy_intact() {
 }
 
 #[test]
+fn quoted_and_malformed_comment_openers_do_not_hide_inline_failures() {
+    let broken = "<testcase name='broken'><failure/></testcase>";
+    let saved = Reports {
+        files: vec![(
+            "passing.xml".into(),
+            b"<testsuite><testcase name='ok'/></testsuite>",
+        )],
+    };
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for (prefix, tail, incomplete) in [
+            ("expected \"<!--\"", "<!-- trailer -->", false),
+            ("expected '<!--'", "-->", false),
+            ("<!--", "<!-- trailer -->", true),
+            ("<!-- text -- text", "-->", true),
+            ("<!--", "", true),
+        ] {
+            let log = format!("<testsuite/>\n{prefix}\n<testsuite>{broken}</testsuite>\n{tail}");
+            let p = parse(kind, log.as_bytes(), None, &saved);
+            assert_eq!(p.incomplete_xml, incomplete, "{log}");
+            assert_eq!(p.tests.len(), 2);
+            let failure = &p.tests[0];
+            assert_eq!(failure.outcome, Outcome::Fail);
+            assert_eq!(at(log.as_bytes(), failure.start, failure.end), broken);
+        }
+        let invalid = b"<testsuite><!-- outer <!-- inner --> </testsuite>";
+        for p in [
+            parse(kind, invalid, None, &saved),
+            parse(
+                kind,
+                b"",
+                None,
+                &Reports {
+                    files: vec![("invalid.xml".into(), invalid)],
+                },
+            ),
+        ] {
+            assert!(p.incomplete_xml);
+        }
+    }
+}
+
+#[test]
 fn comments_before_and_between_inline_reports_cannot_add_cases() {
     let comment = "<!-- Example: <testsuite> -->";
     let fake = "<!-- <?xml version='1.0'?><testsuite><testcase name='fake'><failure/></testcase></testsuite> -->";
