@@ -229,9 +229,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 bridge && crate::schema::accepts(schema, b),
                 "invalid bridge review event"
             );
-            // Legacy, batch or unstamped examples are well-formed messages
-            // but give no v3 worker identity or verified task.
-            if !b["reviewer"].is_object() || about()?.issue.is_none() || m.env.from_seat().is_none()
+            // A targeted bridge finding can set the cutoff even when
+            // its reviewer stamp cannot prove a checkout or a round.
+            let finding = m.env.kind == "evt.roles.receipt" && b["verdict"] == "findings";
+            if about()?.issue.is_none()
+                || b.get("batch").is_some()
+                || (!finding && (!b["reviewer"].is_object() || m.env.from_seat().is_none()))
             {
                 return Ok(Fact::Other);
             }

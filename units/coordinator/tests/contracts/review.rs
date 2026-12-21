@@ -472,12 +472,13 @@ async fn skipped_comparison_can_complete_a_bound_read_and_replays_keep_the_origi
 #[tokio::test]
 async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure() {
     let (p, _, ctx) = prepared().await;
-    let mut began = event("bridge/evt.bridge.turn.v2.examples/ok/started", 4);
+    let mut began = event("bridge/evt.bridge.turn.v2.examples/ok/started", 5);
     began.body["id"] = json!("20261219T100000Z-carried");
     began.body["start_head"] = json!(HEAD);
     began.body["model"] = json!("model-b");
     began.body["family"] = json!("two");
-    let mut carried = event("bridge/evt.bridge.turn.v2.examples/ok/started", 5);
+    // Deliver the earlier worker start last.
+    let mut carried = event("bridge/evt.bridge.turn.v2.examples/ok/started", 4);
     carried.body["model"] = json!("model-a");
     carried.body["family"] = json!("one");
     carried.body["carried"] = carried.body["start_head"].clone();

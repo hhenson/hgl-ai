@@ -225,6 +225,7 @@ async fn only_a_change_to_the_current_binding_invalidates_corroborated_effort() 
     for (change, available) in [
         ("idle", true),
         ("prior", true),
+        ("proposed", true),
         ("released", false),
         ("missing", false),
     ] {
@@ -242,6 +243,7 @@ async fn only_a_change_to_the_current_binding_invalidates_corroborated_effort() 
         event.body.as_object_mut().unwrap().remove("effort");
         match change {
             "idle" => event.body["state"] = json!("idle"),
+            "proposed" => event.body["binding"]["number"] = json!(3),
             "prior" => {
                 event.env.sender = "bridge.host-a".into();
                 event.body["host"] = json!("host-a");
@@ -260,4 +262,40 @@ async fn only_a_change_to_the_current_binding_invalidates_corroborated_effort() 
         assert_eq!(asks(&p).len(), 1 + usize::from(available), "{change}");
         assert!(answering.findings().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_delivered_review_survives_supersession_before_the_pool_save() {
+    struct LostReviewAck;
+    #[async_trait::async_trait]
+    impl Notes for LostReviewAck {
+        async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+            assert_eq!(note.kind, "note.review");
+            Inbox.send(hub, seat, note).await?;
+            anyhow::bail!("lost review acknowledgement")
+        }
+    }
+
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let d = Dispatch {
+        notes: Arc::new(LostReviewAck),
+        ..service()
+    };
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    let first = asks(&p)[0].clone();
+    bridge_wrote(&p, &all(&p, "req.bridge.bind")[0]).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["review"]["reviewers"]["first"]["runtime"] = json!(["codex"]);
+    })
+    .await;
+    play(&ctx, &changed(9)).await;
+    assert_eq!(decisions(&p, "escalate").len(), 1);
+    play(&ctx, &receipt(&first, 10, NEON, "clean")).await;
+    revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(19)).await;
+    play(&ctx, &changed(11)).await;
+    play(&ctx, &m).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+    assert!(answering.findings().is_empty());
 }

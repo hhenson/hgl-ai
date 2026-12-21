@@ -107,8 +107,12 @@ Each candidate has separate review and architect orders. Judge authenticated
 receipts against the retained rules revision, try the closest path's first
 miss, then the remaining paths in policy order. Try other equally long
 prefixes within the path's search budget. Apply stage constraints and
-writer independence before preferences. A writer's authenticated findings
-still count for the next round. The first worker is `review`,
+writer independence before preferences. Include carried families from the
+first worker start on binding 1 at the root, even if main has reached it.
+
+A bridge finding on this PR and head sets the cutoff at its original
+event, even with a writer conflict or a mismatched reviewer stamp. A bad
+stamp proves no binding, effort or round. The first worker is `review`,
 later workers are `review-<stage>`. Preserve an eligible binding across
 rounds. The pool records the order before binding, then the decision
 precedes the note. Replay checks both IDs.

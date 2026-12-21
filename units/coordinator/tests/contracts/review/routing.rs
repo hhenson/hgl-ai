@@ -735,12 +735,24 @@ async fn bridge_wrote(p: &Player, request: &Message) {
 
 #[tokio::test]
 async fn findings_wait_for_a_new_head_then_stamp_scope_and_reuse_the_worker() {
+    next_round(true).await;
+}
+
+#[tokio::test]
+async fn mismatched_finding_cannot_claim_a_round_on_the_next_head() {
+    next_round(false).await;
+}
+
+async fn next_round(verified: bool) {
     let (p, unit, ctx, m) = setup_route(19, true, true).await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
     bridge_wrote(&p, &all(&p, "req.bridge.bind")[0]).await;
     let first = asks(&p)[0].clone();
-    let finding = receipt(&first, 10, NEON, "findings");
+    let mut finding = receipt(&first, 10, NEON, "findings");
+    if !verified {
+        finding.env.model = Some(SOL.into());
+    }
     play(&ctx, &finding).await;
     play(&ctx, &finding).await;
     play(&ctx, &arch(11, HEAD)).await;
@@ -764,13 +776,17 @@ async fn findings_wait_for_a_new_head_then_stamp_scope_and_reuse_the_worker() {
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[1].env.recipient(), first.env.recipient());
     let stamp = &notes[1].body["review"];
+    assert!(answering.findings().is_empty());
+    if !verified {
+        assert_eq!(*stamp, json!({"round":1}));
+        return;
+    }
     assert_eq!(stamp["round"], 2);
     assert_eq!(stamp["earlier"], HEAD);
     assert_eq!(stamp["earlier_scope"], json!([MAIN, null]));
     assert_eq!(stamp["findings"][0]["seq"], 10);
     assert_eq!(stamp["findings"][0]["reviewer"], finding.body["reviewer"]);
     assert_eq!(stamp["findings"][0]["text"], r"Check this\nline");
-    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
@@ -975,3 +991,6 @@ async fn a_new_writer_invalidates_an_outstanding_stage() {
 
 #[path = "routing/recovery.rs"]
 mod recovery;
+
+#[path = "routing/originals.rs"]
+mod originals;

@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Writers {
     starts: BTreeMap<String, Link>,
+    #[serde(default)]
+    first_worker: Option<(u64, String)>,
     // A recovery can publish the completion before we recover the owing end.
     ends: BTreeMap<String, Link>,
     done: BTreeMap<String, Link>,
@@ -65,6 +67,18 @@ impl Writers {
 
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
+        // A skipped delivery can put the first worker start after later
+        // turns in this fold. Keep the original EVT order for carried work.
+        let earlier = b["can_write"] == true
+            && b["phase"] == "started"
+            && b["seat"]["kind"] == "worker"
+            && self
+                .first_worker
+                .as_ref()
+                .is_none_or(|(at, _)| m.place.seq < *at);
+        if earlier {
+            self.first_worker = Some((m.place.seq, b["id"].as_str().unwrap().into()));
+        }
         let (table, key) = if b["phase"] == "round-end-done" {
             (&mut self.done, b["from_turn"].as_str().unwrap())
         } else if b["can_write"] != true {
@@ -77,7 +91,7 @@ impl Writers {
         let link: Link = serde_json::from_value(b.clone())?;
         if let Some(previous) = table.get(key) {
             if previous == &link || self.conflict {
-                return Ok(false);
+                return Ok(earlier);
             }
             self.conflict = true;
         } else {
@@ -165,6 +179,12 @@ impl Writers {
             match (&origin.carried, &origin.wrote) {
                 (Some(base), Some(wrote))
                     if base == start
+                        && turn.binding == Some(1)
+                        && turn.seat["kind"] == "worker"
+                        && self
+                            .first_worker
+                            .as_ref()
+                            .is_some_and(|(_, first)| first == &turn.id)
                         && !wrote.is_empty()
                         && wrote.iter().all(|f| valid_family(f)) =>
                 {

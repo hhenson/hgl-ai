@@ -61,6 +61,8 @@ struct Missing {
 struct Order {
     id: String,
     trigger: u64,
+    #[serde(default)]
+    visit: u64,
     intent: Intent,
     revision: Revision,
     supersedes: Option<String>,
@@ -281,6 +283,25 @@ fn main_key(repo: &str) -> Result<String> {
     ))
 }
 
+async fn published(hub: &dyn Hub, draft: &Draft, to: Option<&Seat>) -> Result<Option<u64>> {
+    let Some(m) = hub
+        .fetch(draft.id.as_deref().context("missing routing id")?)
+        .await?
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        m.env.sender == hub.identity()
+            && m.env.kind == draft.kind
+            && m.env.v == draft.v
+            && m.env.about == draft.about
+            && to.is_none_or(|seat| m.env.recipient().as_ref() == Some(seat))
+            && m.body == draft.body,
+        "review routing id already used"
+    );
+    Ok(Some(m.place.seq))
+}
+
 impl Dispatch {
     pub(super) async fn save_main(&self, hub: &dyn Hub, m: &Message) -> Result<Option<String>> {
         let repo = m
@@ -311,6 +332,23 @@ impl Dispatch {
         let mut rev = rev.context("missing task pool")?;
         if j.row.review.step.is_none() {
             return Ok(());
+        }
+        // The NOTE write can have succeeded just before a lost reply or
+        // failed pool save. Recover its request even when today's policy
+        // would choose a different reviewer, or the PR has moved on.
+        if let Some(order) = &mut j.row.routing.review
+            && !order.sent
+            && let Some((w, b)) = &order.intent.reviewer
+            && let Some(to) = &order.intent.recipient
+            && published(hub, &order.decision(task), None).await?.is_some()
+            && let Some(note) = order.note(task, self.notes.as_ref())
+            && let Some(seq) = published(hub, &note, Some(to)).await?
+        {
+            j.row
+                .proofs
+                .sent(seq, &order.intent.head, order.visit, w, b);
+            order.sent = true;
+            rev = j.save(hub, Some(rev)).await?;
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
@@ -388,7 +426,9 @@ impl Dispatch {
             }
             .clone();
             let same = match (&old, &want) {
-                (Some(o), Some(i)) => o.matches(i, rules_doc.revision),
+                (Some(o), Some(i)) => {
+                    o.visit == j.row.review.ready_after() && o.matches(i, rules_doc.revision)
+                }
                 (None, None) => true,
                 _ => false,
             };
@@ -462,6 +502,7 @@ impl Dispatch {
                     Order {
                         id: format!("review-{trigger}-{}", rev.0),
                         trigger,
+                        visit: j.row.review.ready_after(),
                         intent,
                         revision: rules_doc.revision,
                         supersedes,
@@ -555,16 +596,7 @@ impl Dispatch {
             Ok::<_, anyhow::Error>(())
         };
         check(*rev).await?;
-        if let Some(m) = hub.fetch(&order.id).await? {
-            ensure!(
-                m.env.sender == hub.identity()
-                    && m.env.kind == decision.kind
-                    && m.env.v == decision.v
-                    && m.env.about == decision.about
-                    && m.body == decision.body,
-                "review decision id already used"
-            );
-        } else {
+        if published(hub, &decision, None).await?.is_none() {
             if let Some(step) = order.step() {
                 let b = step.binding;
                 match reconcile(hub, &step, "", &mut None).await? {
@@ -624,24 +656,15 @@ impl Dispatch {
             let Some(note) = order.note(&j.row.task, self.notes.as_ref()) else {
                 return Ok(Delivery::Pending);
             };
-            let seq = if let Some(m) = hub.fetch(note.id.as_ref().unwrap()).await? {
-                ensure!(
-                    m.env.sender == hub.identity()
-                        && m.env.kind == note.kind
-                        && m.env.v == note.v
-                        && m.env.about == note.about
-                        && m.env.recipient().as_ref() == Some(to)
-                        && m.body == note.body,
-                    "review note id already used"
-                );
-                m.place.seq
+            let seq = if let Some(seq) = published(hub, &note, Some(to)).await? {
+                seq
             } else {
                 self.notes.send(hub, to, note).await?
             };
             if let Some((w, b)) = &order.intent.reviewer {
                 j.row
                     .proofs
-                    .sent(seq, &order.intent.head, j.row.review.ready_after(), w, b)
+                    .sent(seq, &order.intent.head, order.visit, w, b)
             }
         }
         Ok(Delivery::Sent)

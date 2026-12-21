@@ -51,7 +51,8 @@ pub(crate) struct Seen {
     pr: u64,
     head: String,
     main: String,
-    reviewer: Seat,
+    // Absent only for a targeted finding with an unverified stamp.
+    reviewer: Option<Seat>,
     model: String,
     family: String,
     effort: Option<String>,
@@ -195,7 +196,12 @@ impl Seen {
                 && b["main"].as_str().is_some_and(commit),
             "invalid review target"
         );
-        let reviewer = identity(m, task, signoff).map_err(anyhow::Error::msg)?;
+        let reviewer = match identity(m, task, signoff) {
+            Ok(seat) => Some(seat),
+            Err(_) if !signoff && b["verdict"] == "findings" => None,
+            Err(why) => anyhow::bail!(why),
+        };
+        let verified = reviewer.is_some();
         let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
         Ok(Self {
             seq: m.place.seq,
@@ -206,9 +212,14 @@ impl Seen {
             reviewer,
             model: text("model"),
             family: text("family"),
-            effort: b["receipt_effort"].as_str().map(str::to_owned),
-            account: m.env.account.clone(),
-            request: b["receipt_checkout"]["request"].as_u64(),
+            effort: b["receipt_effort"]
+                .as_str()
+                .filter(|s| verified && !s.trim().is_empty())
+                .map(str::to_owned),
+            account: m.env.account.clone().filter(|_| verified),
+            request: b["receipt_checkout"]["request"]
+                .as_u64()
+                .filter(|_| verified && !signoff),
             verdict: text("verdict"),
             evidence: single_line(&text("evidence"), 1200),
             base: b["review_base"].as_str().map(str::to_owned),
@@ -228,10 +239,12 @@ pub(crate) struct Checked<'a> {
 
 impl Proofs {
     pub fn record(&mut self, id: &str, seen: Seen) {
-        if let Some(old) = self.seen.get(id) {
+        if let Some(old) = self.seen.get_mut(id) {
             let mut copy = seen;
+            let first = old.seq.min(copy.seq);
             copy.seq = old.seq;
             self.conflict |= old != &copy;
+            old.seq = first;
         } else {
             self.conflict |= self.seen.values().any(|s| s.seq == seen.seq);
             self.seen.insert(id.into(), seen);
@@ -279,11 +292,9 @@ impl Proofs {
                     && v["binding"]["host"] == b.host
                     && v["host"] == b.host
             }),
-            Some("bound") => current.is_none_or(|b| {
-                v["binding"]["number"]
-                    .as_u64()
-                    .is_some_and(|n| n >= b.number)
-            }),
+            Some("bound") => {
+                current.is_some_and(|b| v["binding"]["number"] == b.number && v["host"] == b.host)
+            }
             Some("cleared") => true,
             _ => false,
         };
@@ -382,19 +393,39 @@ impl Proofs {
         let mut receipts = Vec::new();
         let mut signers = BTreeSet::new();
         let mut answered = BTreeMap::new();
+        let mut revoked = BTreeSet::new();
+        let mut findings_seen = BTreeSet::new();
+        let mut last_finding = None;
         let mut conflict = false;
         let mut proofs: Vec<_> = self.seen.values().collect();
         proofs.sort_by_key(|s| s.seq);
         for s in proofs {
-            if s.pr != c.pr || settings.revoked(&s.sender, s.seq) {
+            if s.pr != c.pr {
+                continue;
+            }
+            let answer = s.request.map(|q| (&s.sender, &s.head, q));
+            if settings.revoked(&s.sender, s.seq) {
+                revoked.extend(answer);
+                continue;
+            }
+            if answer.is_some_and(|key| revoked.contains(&key)) {
                 continue;
             }
             let here = s.head == c.head && s.seq > after;
-            let key = s.reviewer.key()?;
+            // The target and bridge authenticate the finding independently
+            // of any stage credit. A copied answer retains its first place.
+            if s.verdict == "findings" && answer.is_none_or(|key| findings_seen.insert(key)) && here
+            {
+                last_finding = Some(s.seq);
+            }
+            let Some(reviewer) = &s.reviewer else {
+                continue;
+            };
+            let key = reviewer.key()?;
             if contributors.contains(&key) {
                 continue;
             }
-            if let Seat::Control { name } = &s.reviewer {
+            if let Seat::Control { name } = reviewer {
                 if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
                 }
@@ -409,7 +440,7 @@ impl Proofs {
                 .workers
                 .get(&request.worker)
                 .is_none_or(|h| h.cleared || h.written.get(&b.number) != Some(b))
-                || request.worker.seat() != s.reviewer
+                || &request.worker.seat() != reviewer
                 || request.head != s.head
                 || b.account != s.account
                 || b.model.as_ref() != Some(&s.model)
@@ -469,13 +500,7 @@ impl Proofs {
             signers: Fact::Known(signers.into_iter().collect()),
             class: Fact::Known(format!("{:?}", c.class.complexity).to_ascii_lowercase()),
             risk: Fact::Known(format!("{:?}", c.class.risk).to_ascii_lowercase()),
-            last_finding: Fact::Known(
-                receipts
-                    .iter()
-                    .filter(|r| r.verdict == "findings")
-                    .map(|r| r.seq)
-                    .max(),
-            ),
+            last_finding: Fact::Known(last_finding),
         };
         Ok(Checked {
             change,
@@ -493,7 +518,7 @@ impl Checked<'_> {
     pub fn latest(&self, seat: &Seat, head: &str, binding: &Binding) -> Option<u64> {
         self.past
             .iter()
-            .filter(|s| s.head == head && &s.reviewer == seat)
+            .filter(|s| s.head == head && s.reviewer.as_ref() == Some(seat))
             .filter_map(|s| s.request)
             .filter(|q| self.requests.get(q).is_some_and(|r| &r.binding == binding))
             .max()
@@ -503,7 +528,7 @@ impl Checked<'_> {
         let mine = self
             .past
             .iter()
-            .filter(|s| &s.reviewer == reviewer && s.head != c.head);
+            .filter(|s| s.reviewer.as_ref() == Some(reviewer) && s.head != c.head);
         let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
         let Some(latest) = mine.max_by_key(|s| s.seq) else {
             return json!({"round":1});
