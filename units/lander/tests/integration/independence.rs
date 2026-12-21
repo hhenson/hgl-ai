@@ -1,26 +1,32 @@
-//! Dec 14 omits family_not_in on the two GPT-only paths (#2410, comment 104950).
+//! Both dated policies omit family_not_in on some GPT-only stages (#2410, comment 104950).
 use super::*;
 use hgl_ai_lander::evidence::WriterConflict;
 
-fn sol_then_astra(peers: &mut Peers, first: &str, last: &str, effort: Option<&str>) -> Result<()> {
+fn sol_then(
+    peers: &mut Peers,
+    first: &str,
+    final_model: &str,
+    last: &str,
+    effort: Option<&str>,
+) -> Result<()> {
     let sol = &mut peers.events[5];
     sol.env.model = Some("gpt-6.2-sol".into());
     sol.body["model"] = json!("gpt-6.2-sol");
     sol.body["family"] = json!(first);
-    let mut astra = sol.clone();
-    astra.place.seq = 9;
-    astra.env.id = "final-review".into();
-    astra.env.account = Some("review-b".into());
-    astra.env.model = Some("gpt-6.3-astra".into());
-    astra.body["model"] = json!("gpt-6.3-astra");
-    astra.body["reviewer"]["role"] = json!("review-final");
-    astra.env.seat_parts = Some(serde_json::from_value(astra.body["reviewer"].clone())?);
-    astra.body["family"] = json!(last);
+    let mut second = sol.clone();
+    second.place.seq = 9;
+    second.env.id = "final-review".into();
+    second.env.account = Some("review-b".into());
+    second.env.model = Some(final_model.into());
+    second.body["model"] = json!(final_model);
+    second.body["reviewer"]["role"] = json!("review-final");
+    second.env.seat_parts = Some(serde_json::from_value(second.body["reviewer"].clone())?);
+    second.body["family"] = json!(last);
     if let Some(value) = effort {
-        astra.body["receipt_effort"] = json!(value);
+        second.body["receipt_effort"] = json!(value);
     }
-    astra.body["receipt_checkout"]["request"] = json!(21);
-    peers.events.push(astra);
+    second.body["receipt_checkout"]["request"] = json!(21);
+    peers.events.push(second);
     Ok(())
 }
 
@@ -41,6 +47,16 @@ async fn landed_review(journal: &mut Journal, r: &Rig, hub: &dyn Hub) -> Result<
     journal.finish(&r.remote).await?;
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
     Ok(hub.fetch(&id).await?.unwrap().body["review"].take())
+}
+
+fn assert_pair(review: &Value, path: &str, first: &str, last: &str) {
+    assert_eq!(review["path"], path);
+    let stages = review["stages"].as_array().unwrap();
+    assert_eq!(stages.len(), 2);
+    for (row, seq, family) in [(&stages[0], 6, first), (&stages[1], 9, last)] {
+        assert_eq!(row["seq"], seq);
+        assert_eq!(row["family"], family);
+    }
 }
 
 #[tokio::test]
@@ -65,18 +81,12 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
         let mut neon = peers.events[5].clone();
-        sol_then_astra(&mut peers, first, last, effort)?;
+        sol_then(&mut peers, first, "gpt-6.3-astra", last, effort)?;
         let result = dispatch(&mut journal, &r, &peers, 9).await;
         let Some(stage) = missing else {
             result?;
             let review = landed_review(&mut journal, &r, h.as_ref()).await?;
-            assert_eq!(review["path"], "sol-then-astra");
-            let stages = review["stages"].as_array().unwrap();
-            assert_eq!(stages.len(), 2);
-            for (row, seq, family) in [(&stages[0], 6, first), (&stages[1], 9, last)] {
-                assert_eq!(row["seq"], seq);
-                assert_eq!(row["family"], family);
-            }
+            assert_pair(&review, "sol-then-astra", first, last);
             continue;
         };
         let error = result.unwrap_err();
@@ -121,6 +131,47 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
             assert_eq!(review["path"], "neon");
             assert_eq!(review["stages"].as_array().unwrap().len(), 1);
             assert_eq!(review["stages"][0]["seq"], 10);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dec19_requires_an_independent_first_review_even_with_carbon_final() -> Result<()> {
+    // Vary only the first family. Neither stage requires recorded effort.
+    for first in ["gpt", "test-first"] {
+        let (hub, _) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        hub.connect("rules")
+            .doc_create("doc.rules.rules", serde_json::from_str(DEC19)?)
+            .await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+        sol_then(&mut peers, first, "gemini-4-carbon", "gemini", None)?;
+        for i in [5, 8] {
+            assert!(peers.events[i].body.get("receipt_effort").is_none());
+        }
+        let result = dispatch(&mut journal, &r, &peers, 9).await;
+        if first == "gpt" {
+            let error = result.unwrap_err();
+            let conflict = error.downcast_ref::<WriterConflict>().unwrap();
+            assert_eq!(json!(conflict), json!({"wrote":["gpt"]}));
+            for detail in [
+                "first-then-carbon",
+                "first missing",
+                "worker.review.demo.12 seq 6",
+            ] {
+                assert!(error.to_string().contains(detail), "{error}");
+            }
+            assert!(journal.record().is_none());
+            assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+            assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+        } else {
+            result?;
+            let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+            assert_pair(&review, "first-then-carbon", first, "gemini");
         }
     }
     Ok(())
