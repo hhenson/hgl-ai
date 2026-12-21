@@ -274,6 +274,7 @@ impl Deployer<'_, '_> {
         );
         ensure!(self.store.host.platform == f.platform, "wrong platform");
         if f.force.is_none() {
+            self.proof.target_manifest(op, &f.platform)?;
             let rules = self
                 .proof
                 .schemas

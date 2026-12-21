@@ -17,13 +17,15 @@ against the versions at that landing. Agents need no signing seed.
 
 The service stores the current set, proof references, pending requests and
 one signed order in `doc.deploy.set`. On a scheduler tick it selects a complete
-artifact and full release-test pass for every platform of each unit's landing.
-Units can have different platforms. The service checks the underlying work,
-including reuse and replacement, before signing. The agent watches the set,
-verifies the order, confirms delivery through `req.deploy.roll` and rechecks
-the selection and work before and after staging. The host
-report journals each transition and the event still owed. The service waits
-for completion before signing the next order. Rollback pins the prior build.
+artifact and full release-test pass for every platform in each unit's landing.
+The gate may cover more platforms than the unit can run on. Installation
+also requires the target platform in that version's archived `unit.toml`.
+The service checks installation permission and the underlying work, including
+reuse and replacement, before signing. The agent verifies the order, confirms
+delivery through `req.deploy.roll` and rechecks the selection, manifest and
+work before and after staging. The host report journals each transition
+and the event still owed. The service waits for completion before signing
+the next order. Rollback pins the prior build.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator

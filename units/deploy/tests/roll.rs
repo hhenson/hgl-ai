@@ -97,6 +97,13 @@ impl Fleet {
     async fn seed(&self) {
         self.seed_with_package("builder", None).await;
     }
+    fn builder_platforms(&self, platforms: &[&str]) {
+        std::fs::write(
+            self.opts.manifests.join(MAIN).join("builder/unit.toml"),
+            format!("name = 'builder'\njob = 'demo'\nplatforms = {platforms:?}\n"),
+        )
+        .unwrap();
+    }
     async fn seed_with_package(&self, input_unit: &str, packed: Option<Value>) {
         self.seed_platforms(input_unit, packed, &["linux-x86_64"], true)
             .await;
@@ -333,6 +340,7 @@ struct Fake {
     calls: Mutex<Vec<&'static str>>,
     fail: bool,
     replace: Option<(Arc<dyn Hub>, String)>,
+    remove_manifest: Option<PathBuf>,
     broken: bool,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
@@ -351,6 +359,7 @@ impl Fake {
             calls: Mutex::new(vec![]),
             fail,
             replace: None,
+            remove_manifest: None,
             broken: false,
             stop: None,
             busy: false,
@@ -379,6 +388,9 @@ impl Helper for Fake {
         self.log("check");
         if let Some((hub, key)) = &self.replace {
             replace(hub.as_ref(), key).await;
+        }
+        if let Some(path) = &self.remove_manifest {
+            std::fs::remove_file(path)?;
         }
         *self.image.lock().unwrap() = Inspection::Complete {
             installed: base.clone(),
@@ -1050,12 +1062,50 @@ async fn an_ordinary_landing_needs_no_deploy_artifact() {
     let (f, running) = memory().await;
     f.seed_platforms("builder", None, &["linux-x86_64"], false)
         .await;
+    f.builder_platforms(&["linux-x86_64", "macos-arm64"]);
     let p = f.tick().await;
     assert_eq!(p.release.units.len(), 1);
+    assert_eq!(p.release.units["builder"].builds.len(), 1);
+    assert_eq!(p.release.units["builder"].runs.len(), 1);
     assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn target_manifest_is_required_at_signing_and_on_both_sides_of_staging() {
+    for after_stage in [false, true] {
+        let (f, running) = memory().await;
+        f.seed_platforms("builder", None, &["linux-x86_64"], false)
+            .await;
+        f.builder_platforms(&["macos-arm64"]);
+        let blocked = f.tick().await;
+        assert!(blocked.flight.is_none());
+        assert!(blocked.blocked.unwrap().contains("unsupported platform"));
+
+        f.builder_platforms(&["linux-x86_64"]);
+        let p = f.tick().await;
+        let mut local = Fake::new(false);
+        if after_stage {
+            local.remove_manifest = Some(f.opts.manifests.join(MAIN).join("builder/unit.toml"));
+        } else {
+            f.builder_platforms(&["macos-arm64"]);
+        }
+        f.apply(&p, &local).await.unwrap();
+        let report = f.report().await;
+        let record = &report["units"]["builder"];
+        assert_eq!(record["build"], BASE);
+        let reason = record["reason"].as_str().unwrap();
+        if after_stage {
+            assert!(reason.contains("missing manifest"));
+            assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+        } else {
+            assert!(reason.contains("unsupported platform"));
+            assert!(local.calls.lock().unwrap().is_empty());
+        }
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1118,12 +1168,21 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
 
 #[tokio::test(start_paused = true)]
 async fn mixed_gates_wait_for_the_mac_build_and_its_own_full_release_pass() {
+    mixed_gates(true).await;
+    mixed_gates(false).await;
+}
+
+async fn mixed_gates(install_mac: bool) {
     const MAC: &str = "macos-arm64";
     const MAC_BUILD: &str = "20261218-162020-123456";
     const MAC_RUN: &str = "20261218-172255-123456";
     let (mut f, running) = memory().await;
     f.seed_platforms("builder", None, &["linux-x86_64", MAC], true)
         .await;
+    if !install_mac {
+        // Even without permission to install on Mac, the gate requires its proof.
+        f.builder_platforms(&["linux-x86_64"]);
+    }
     let p = f.tick().await;
     assert!(p.flight.is_none() && p.blocked.unwrap().contains(MAC));
 
@@ -1148,13 +1207,15 @@ async fn mixed_gates_wait_for_the_mac_build_and_its_own_full_release_pass() {
     assert!(!p.verdicts.contains_key(late["id"].as_str().unwrap()));
 
     // The Mac host runs only builder. Its Linux peer also runs deploy.
-    let mut mac = f.report().await;
-    mac["platform"] = json!(MAC);
-    mac["units"].as_object_mut().unwrap().remove("deploy");
-    f.hub("deploy")
-        .doc_create("doc.deploy.host.apple", mac)
-        .await
-        .unwrap();
+    if install_mac {
+        let mut mac = f.report().await;
+        mac["platform"] = json!(MAC);
+        mac["units"].as_object_mut().unwrap().remove("deploy");
+        f.hub("deploy")
+            .doc_create("doc.deploy.host.apple", mac)
+            .await
+            .unwrap();
+    }
     let mut v = f.work("tester", "run", RUN).await;
     v["build"] = json!(MAC_BUILD);
     v["asked"]["event"]["build"] = json!(MAC_BUILD);
@@ -1168,17 +1229,24 @@ async fn mixed_gates_wait_for_the_mac_build_and_its_own_full_release_pass() {
     f.result(v).await;
     let p = f.tick().await;
     let flight = p.flight.as_ref().unwrap();
-    assert_eq!(flight.op().host, "apple");
-    assert_eq!(flight.op().build, MAC_BUILD);
     assert_eq!(p.release.units["builder"].runs[MAC], MAC_RUN);
     assert_eq!(p.release.units["deploy"].runs.len(), 1);
-    f.opts.host = "apple".into();
+    if install_mac {
+        assert_eq!(flight.op().host, "apple");
+        assert_eq!(flight.op().build, MAC_BUILD);
+        f.opts.host = "apple".into();
+    } else {
+        assert_eq!(flight.op().host, "demo");
+        assert_eq!(flight.op().build, BUILD);
+    }
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
     assert_eq!(*local.calls.lock().unwrap(), ["check", "install", "health"]);
-    let linux = f.tick().await.flight.unwrap();
-    assert_eq!(linux.op().host, "demo");
-    assert_eq!(linux.op().build, BUILD);
+    if install_mac {
+        let linux = f.tick().await.flight.unwrap();
+        assert_eq!(linux.op().host, "demo");
+        assert_eq!(linux.op().build, BUILD);
+    }
     running.stop().await.unwrap();
 }
 

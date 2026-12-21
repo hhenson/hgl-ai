@@ -369,7 +369,7 @@ impl Deploy {
                 };
                 if !forced
                     && let Err(e) = allowed(&op, r, &rules, &stamp(h))
-                        .and_then(|_| self.compatible(&op, &hosts, &p.release))
+                        .and_then(|_| proof.compatible(&op, &hosts, &p.release))
                 {
                     if started {
                         return Err(e);
@@ -416,18 +416,15 @@ impl Deploy {
         }
         Ok(())
     }
+}
 
+impl Proof<'_> {
     fn manifest(&self, unit: &str, version: &str) -> Result<hgl_ai_kit::testing::player::UnitToml> {
         ensure!(
             hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
             "invalid manifest name"
         );
-        let path = self
-            .options
-            .manifests
-            .join(version)
-            .join(unit)
-            .join("unit.toml");
+        let path = self.manifests.join(version).join(unit).join("unit.toml");
         let value: toml::Value = toml::from_str(
             &std::fs::read_to_string(path)
                 .with_context(|| format!("missing manifest {unit} {version}"))?,
@@ -438,18 +435,30 @@ impl Deploy {
         Ok(manifest)
     }
 
+    // A gate can prove platforms where this version is never installed.
+    pub(crate) fn target_manifest(
+        &self,
+        op: &Operation,
+        platform: &str,
+    ) -> Result<hgl_ai_kit::testing::player::UnitToml> {
+        let manifest = self.manifest(&op.unit, &op.version)?;
+        ensure!(
+            manifest.platforms.iter().any(|p| p == platform),
+            "unsupported platform {platform} for {} {}",
+            op.unit,
+            op.version
+        );
+        Ok(manifest)
+    }
+
     fn compatible(
         &self,
         op: &Operation,
         hosts: &Map<String, Host>,
         release: &Release,
     ) -> Result<()> {
-        let new = self.manifest(&op.unit, &op.version)?;
+        let new = self.target_manifest(op, &hosts[&op.host].platform)?;
         let old = self.manifest(&op.unit, &op.prior)?;
-        ensure!(
-            new.platforms.contains(&hosts[&op.host].platform),
-            "unsupported platform"
-        );
         // A contract can have alternative providers. Require one to be
         // installed and check every installed instance for readiness.
         let mut providers = Map::new();
