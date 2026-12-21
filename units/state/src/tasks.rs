@@ -105,7 +105,9 @@ struct Assignment {
 enum NoteState {
     Pending(u64),
     Stale,
-    Retired,
+    // Admission retires the turn wait. A headless sendback can still
+    // have its original EVT place confirmed by the later decision.
+    Retired { unconfirmed: Option<u64> },
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -286,7 +288,7 @@ impl Work {
             .note_states
             .entry(id.into())
             .or_insert(NoteState::Pending(place));
-        if matches!(state, NoteState::Retired) {
+        if matches!(state, NoteState::Retired { .. }) {
             return;
         }
         let key = Wait::Note(id.into(), seat.into());
@@ -297,8 +299,13 @@ impl Work {
             self.wait(key, "turn", kind);
         }
     }
-    fn retire_note(&mut self, id: &str) {
-        self.note_states.insert(id.into(), NoteState::Retired);
+    fn retire_note(&mut self, id: &str, unconfirmed: Option<u64>) {
+        // The end can repeat the start's admissions before the decision.
+        if matches!(self.note_states.get(id), Some(NoteState::Retired { .. })) {
+            return;
+        }
+        self.note_states
+            .insert(id.into(), NoteState::Retired { unconfirmed });
         self.waiting
             .retain(|k, _| !matches!(k,Wait::Note(note,_) if note==id));
     }
@@ -338,19 +345,30 @@ impl Work {
         self.waiting
             .retain(|key, _| !matches!(key, Wait::Owner { place, .. } if *place < origin));
     }
-    fn resume_note(&mut self, id: &str, place: u64) {
+    fn answer(&mut self, ask: &str, origin: u64) {
+        self.waiting.retain(|key, _| {
+            !matches!(key, Wait::Owner { ask: Some(id), place } if id == ask && *place < origin)
+        });
+    }
+    fn note_origin(&self, id: &str, place: u64) -> Option<u64> {
         match self.note_states.get(id) {
-            Some(NoteState::Retired | NoteState::Stale) => {}
-            Some(NoteState::Pending(first)) => self.unblock(*first),
-            None => self.unblock(place),
+            Some(NoteState::Retired { .. } | NoteState::Stale) => None,
+            Some(NoteState::Pending(first)) => Some(*first),
+            None => Some(place),
         }
+    }
+    // An assignment or turn may name the head without the PR number.
+    fn matches_head(&self, e: &Event) -> bool {
+        e.head()
+            .zip(self.row["pr"]["head"].as_str())
+            .is_none_or(|(given, selected)| given == selected)
     }
     fn ready(&mut self, place: u64) {
         self.unblock(place);
         self.fixing = false;
         self.wait(Wait::Ready, "review", "");
     }
-    fn decision(&mut self, e: &Event, current: bool) {
+    fn decision(&mut self, e: &Event, current: bool, fleet: &Fleet) {
         let b = e.b;
         if b["state"] != "applied" {
             return;
@@ -378,26 +396,31 @@ impl Work {
             "block" | "park" | "escalate" => self.block(e, text(&b["reason"])),
             "unblock" => self.unblock(place),
             action if directed(action) => {
-                // An assignment may name the head without the PR number.
-                let current = current
-                    && e.head()
-                        .zip(self.row["pr"]["head"].as_str())
-                        .is_none_or(|(given, selected)| given == selected);
+                let current = current && self.matches_head(e);
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
                 if let Some(id) = note["id"].as_str() {
                     self.await_turn(action, id, &to, place);
-                    if current {
-                        self.resume_note(id, place);
-                    } else if let Some(state @ NoteState::Pending(_)) = self.note_states.get_mut(id)
-                    {
-                        *state = NoteState::Stale;
+                    let origin = match self.note_states.get_mut(id) {
+                        Some(NoteState::Retired { unconfirmed }) => unconfirmed.take(),
+                        Some(state @ NoteState::Pending(_)) if !current => {
+                            *state = NoteState::Stale;
+                            None
+                        }
+                        Some(NoteState::Pending(first)) => Some(*first),
+                        _ => None,
+                    };
+                    if current && let Some(origin) = origin {
+                        self.unblock(origin);
                     }
                     return;
                 }
                 if current {
-                    self.unblock(place);
+                    let origin = fleet
+                        .binding(&b["binding"]["worker"])
+                        .map_or(place, |v| v.place);
+                    self.unblock(origin);
                 }
                 if worker.is_object() {
                     self.wait(
@@ -418,6 +441,7 @@ impl Work {
         let b = e.b;
         let seat = fleet::address(&b["seat"]);
         let id = text(&b["id"]).to_string();
+        let starting = current && b["phase"] == "started" && self.matches_head(e);
         for n in &e.admitted {
             let recipient = n["to"]
                 .as_str()
@@ -425,16 +449,22 @@ impl Work {
                 .or_else(|| control_name(&b["seat"]))
                 .unwrap_or(&seat);
             let kind = text(&n["kind"]);
-            // Control inbox traffic can mention a task without resuming it.
-            if current
-                && b["phase"] == "started"
-                && (directed(kind)
-                    || (b["seat"]["kind"] == "worker"
-                        && matches!(kind, "answer" | "report" | "build" | "test")))
-            {
-                self.resume_note(text(&n["id"]), e.msg.place.seq);
+            let note = text(&n["id"]);
+            let mut unconfirmed = None;
+            if starting && let Some(origin) = self.note_origin(note, e.msg.place.seq) {
+                let worker = b["seat"]["kind"] == "worker";
+                match kind {
+                    // start_head identifies the checkout. The decision supplies the target.
+                    "sendback" if self.row["pr"]["head"].is_string() && e.head().is_none() => {
+                        unconfirmed = Some(origin)
+                    }
+                    "answer" if worker => self.answer(text(&e.about["ask"]), origin),
+                    "report" | "build" | "test" if worker => self.unblock(origin),
+                    _ if directed(kind) => self.unblock(origin),
+                    _ => {}
+                }
             }
-            self.retire_note(text(&n["id"]));
+            self.retire_note(note, unconfirmed);
             self.note(n, kind, recipient, false, &e.stamp);
         }
         match text(&b["phase"]) {
@@ -513,22 +543,17 @@ impl Work {
                 }
                 _ => {}
             },
-            "evt.coordinator.decision" => self.decision(e, current),
-            "evt.owner.answer" => {
-                // The task alone cannot distinguish two owner questions.
-                self.waiting.retain(
-                    |key, _| !matches!(key, Wait::Owner { ask: Some(ask), .. } if b["id"] == *ask),
-                );
-            }
+            "evt.coordinator.decision" => self.decision(e, current, fleet),
+            "evt.owner.answer" => self.answer(text(&b["id"]), e.msg.place.seq),
             "evt.bridge.turn" => self.turn(e, current),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
                 self.holds.remove(&seat);
                 match text(&b["state"]) {
                     "bound" => {
-                        self.unblock(e.msg.place.seq);
                         if let Some(binding) = fleet.binding(&b["seat"]) {
-                            self.bind(&b["seat"], binding);
+                            self.unblock(binding.place);
+                            self.bind(&b["seat"], &binding.row);
                         }
                         self.turns.retain(|_, (s, _)| *s != seat);
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
@@ -564,7 +589,7 @@ impl Work {
             "evt.bridge.note" if b["state"] == "ended" => {
                 let id = text(&b["note"]);
                 match text(&b["end"]) {
-                    "drop" => self.retire_note(id),
+                    "drop" => self.retire_note(id, None),
                     "move" => self.move_note(id, &b["moved_to"]),
                     // The bridge publishes end=turn before the turn starts.
                     // Only the admission itself retires the wait.
