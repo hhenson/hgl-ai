@@ -456,6 +456,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "hgl-ai-kit",
+ "regex",
  "serde",
  "serde_json",
  "sha2",

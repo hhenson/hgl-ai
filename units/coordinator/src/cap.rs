@@ -34,6 +34,7 @@ pub struct Work {
 #[derive(Clone, Debug, Default)]
 pub struct History {
     pub last_number: u64,
+    pub(crate) written: BTreeMap<u64, Binding>,
     pub hosts: BTreeSet<String>,
     pub current: Option<Binding>,
     pub owed: Option<String>,
@@ -89,7 +90,7 @@ impl Snapshot {
         let seat: Seat = serde_json::from_value(doc)?;
         let mut history = History {
             cleared: seat.cleared,
-            last_number: seat.voided.into_iter().max().unwrap_or_default(),
+            last_number: seat.voided.iter().copied().max().unwrap_or_default(),
             ..History::default()
         };
         let bindings = seat.bindings.unwrap_or_default();
@@ -130,6 +131,11 @@ impl Snapshot {
             let b = entry.binding;
             history.last_number = history.last_number.max(b.number);
             if !entry.void {
+                anyhow::ensure!(
+                    !seat.voided.contains(&b.number)
+                        && history.written.insert(b.number, b.clone()).is_none(),
+                    "conflicting worker bindings"
+                );
                 history.hosts.insert(b.host.clone());
             }
             if !entry.void

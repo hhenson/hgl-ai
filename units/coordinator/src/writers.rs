@@ -33,6 +33,24 @@ struct Link {
 }
 
 impl Writers {
+    pub fn contributors(&self) -> Result<BTreeSet<String>, String> {
+        use hgl_ai_kit::Seat;
+        self.ends
+            .values()
+            .map(|end| {
+                let seat: Seat = serde_json::from_value(end.seat.clone())
+                    .map_err(|_| "invalid contributor seat")?;
+                match seat {
+                    Seat::Topic { name, .. } => Seat::Control { name }.key(),
+                    Seat::Worker { ref role, .. } if matches!(role.as_str(), "impl" | "pin") => {
+                        seat.key()
+                    }
+                    _ => Err("unknown contributor".into()),
+                }
+            })
+            .collect()
+    }
+
     pub fn author(&self, name: &str, role: &str, rules: &Rules) -> bool {
         rules
             .seat

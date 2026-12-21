@@ -12,10 +12,17 @@ pub struct LandingSettings {
 
 #[derive(Debug, Deserialize)]
 struct Landing {
+    #[serde(default)]
+    revoked: Vec<Revocation>,
     #[serde(rename = "overriders")]
     _overriders: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Revocation {
+    identity: String,
+    through_seq: Option<NonZeroU64>,
+}
 #[derive(Debug, Deserialize)]
 struct Github {
     gate: BTreeMap<String, Gate>,
@@ -151,6 +158,12 @@ fn classify_diff(prefixes: &[String], files: &[String], risk_high: bool) -> u8 {
 }
 
 impl LandingSettings {
+    pub(crate) fn revoked(&self, sender: &str, seq: u64) -> bool {
+        self._landing
+            .revoked
+            .iter()
+            .any(|r| r.identity == sender && r.through_seq.is_none_or(|n| seq <= n.get()))
+    }
     pub(crate) fn for_routing(
         &self,
         repo: &str,

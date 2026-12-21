@@ -50,9 +50,8 @@ again. Tests exercise the reservation methods directly until ask routing
 is wired.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
-memory. The player supplies a worker inbox after checking its parts against
-the published decision. Live delivery requires #2493 for the kit to accept
-a worker address. The integration tier follows in the last slice.
+memory with kit seat parts for worker messages. Live delivery tests follow
+in the last slice.
 
 ## Review inputs
 
@@ -94,4 +93,29 @@ the first start is on main. Label snapshots cannot prove owner removal
 of `risk-high`, so its floor persists. Omitted tier-3 prefixes wait for
 resolved settings in the landing file. Ordinary files keep the
 tier-2 floor. No line counts or configured tier-1 path list are available
-for a discount. Review policy and delivery follow in #2658.
+for a discount.
+
+## Review routing
+
+Slice 3 adapts `crates/gh/src/routing.rs` and `routing/stamp.rs` from
+`0cb43f9d704156dfccfe040feea0f391d7b18663`. The dated fixtures come
+from `crates/proto/src/review_policy/`. The policy, facts, judge and
+table tests use #2410's port of the three proto review modules at
+`3bc843436787d094a901357f982d1555accd6f7d`.
+
+Each candidate has separate review and architect orders. Judge authenticated
+receipts against the retained rules revision, try the closest path's first
+miss, then the remaining paths in policy order. Apply stage constraints
+and writer independence before preferences. The first worker is `review`,
+later workers are `review-<stage>`. Preserve an eligible binding across
+rounds. A missing route sends the controller one assignment with the
+rule, stage and constraint. The pool records the order before binding,
+then the decision precedes the note. Replay checks both IDs.
+
+Receipts must match the sent request and its historical binding. Only a
+matching bound seat event proves effort for a prospective reviewer.
+Lander status and landing events supply the observed main. A current or
+disjoint requirement waits for main evidence. Only the lander proves Git
+carry. A configured architect outside the contributors can sign the
+current visit independently. Findings delivery and landing requests
+follow in later slices.

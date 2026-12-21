@@ -69,6 +69,10 @@ impl History {
         }
     }
 
+    pub fn ready_after(&self) -> u64 {
+        self.pull.as_ref().map_or(0, |p| p.current().ready_after)
+    }
+
     pub fn active(&self) -> bool {
         self.pull.is_some() || !self.ready.is_empty()
     }

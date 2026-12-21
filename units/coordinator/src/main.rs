@@ -1,22 +1,7 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Notes, Settings, Worker};
-use hgl_ai_kit::{Draft, Hub, Service, UtcClock, hub::nats::NatsHub, settings};
+use hgl_ai_coordinator::{Dispatch, Settings};
+use hgl_ai_kit::{Service, UtcClock, hub::nats::NatsHub, settings};
 use std::sync::Arc;
-
-struct WorkerNotes;
-
-#[async_trait::async_trait]
-impl Notes for WorkerNotes {
-    fn addressed_to(&self, worker: &Worker, recipient: Option<&str>) -> bool {
-        recipient == Some(worker.address().as_str())
-    }
-
-    async fn send(&self, hub: &dyn Hub, worker: &Worker, note: Draft) -> Result<()> {
-        // seat-parts.v1, key-token.v1. No fallback to a legacy seat name.
-        hub.send_note(&worker.address(), note).await?;
-        Ok(())
-    }
-}
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -30,9 +15,9 @@ async fn main() -> Result<()> {
     .await?;
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), Arc::new(hub));
     let dispatch = Dispatch {
+        notes: Arc::new(hgl_ai_coordinator::Inbox),
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
-        notes: Arc::new(WorkerNotes),
     };
     dispatch.start(service).await?.join().await?;
     Ok(())

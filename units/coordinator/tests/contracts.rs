@@ -1,10 +1,10 @@
 //! Exercise the unit and each of its neighbours on the kit's hub in memory.
-use hgl_ai_coordinator::{Dispatch, Notes, Worker};
+use hgl_ai_coordinator::{Dispatch, Inbox, Notes, Worker};
 use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
         contract,
-        player::{Fixtures, PLAYED_SEAT, Player, UnitToml},
+        player::{Fixtures, Player, UnitToml},
     },
 };
 use serde_json::{Value, json};
@@ -83,43 +83,34 @@ fn fixtures(player: &mut Player) {
     player.fixtures = f;
 }
 
-// #2493: the player stands for the worker inbox. Verify the parts and
-// decision at delivery, and pass the draft through the kit's note checks.
-struct Inbox(bool);
-#[async_trait::async_trait]
-impl Notes for Inbox {
-    fn addressed_to(&self, _: &Worker, recipient: Option<&str>) -> bool {
-        recipient == Some(PLAYED_SEAT)
-    }
+const IMPL_INBOX: &str = "note.worker.impl.hgl-ai.2385";
 
-    async fn send(&self, hub: &dyn Hub, w: &Worker, note: Draft) -> anyhow::Result<()> {
+struct CutDelivery;
+#[async_trait::async_trait]
+impl Notes for CutDelivery {
+    async fn send(
+        &self,
+        hub: &dyn Hub,
+        seat: &hgl_ai_kit::Seat,
+        note: Draft,
+    ) -> anyhow::Result<u64> {
         let step = note.about.as_ref().unwrap().step.as_ref().unwrap();
         let decision = hub.fetch(step).await?.unwrap();
-        assert_eq!(decision.body["binding"]["worker"], w.parts());
-        if self.0 {
-            anyhow::bail!("inbox unavailable");
+        if note.kind == "note.assign" || note.kind == "note.review" {
+            assert_eq!(decision.body["binding"]["worker"], json!(seat));
         }
-        let (env, body) = note.clone().stamp("coordinator", hub.clock().as_ref());
-        assert_eq!(env.kind, "note.assign");
-        assert_eq!(body["class"], "complex");
-        assert_eq!(w.role, "impl");
-        let about = env.about.as_ref().unwrap();
-        assert_eq!(Some(w.task.issue), about.issue);
-        assert_eq!(Some(&w.task.repo), about.repo.as_ref());
-        assert!(step.starts_with("route-"));
-        hub.send_note(PLAYED_SEAT, note).await?;
-        Ok(())
+        anyhow::bail!("inbox unavailable")
     }
 }
 
 fn dispatch() -> Dispatch {
     Dispatch {
+        notes: Arc::new(Inbox),
         landing: serde_json::from_value(example(
             "lander/file.lander.landing.v1.examples/ok/tiers-and-bar.json",
         ))
         .unwrap(),
         bind_seconds: 30,
-        notes: Arc::new(Inbox(false)),
     }
 }
 
@@ -143,8 +134,7 @@ async fn setup() -> (Player, UnitToml, Ctx, Message) {
     let mut p = Player::new(&contracts()).unwrap();
     let unit = UnitToml::load(&manifest()).unwrap();
     p.limit_reads(&unit);
-    // The typed port's one played inbox can look up its own delivery.
-    p.hub.reads("coordinator", &[format!("note.{PLAYED_SEAT}")]);
+    p.hub.reads("coordinator", &["note.>".into()]);
     fixtures(&mut p);
     assert_eq!(p.supply_docs(&unit).await, Vec::<String>::new());
     let ctx = Ctx {
@@ -184,14 +174,14 @@ async fn issue_opened_checks_the_optional_title_in_utf8_bytes() {
 async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
     for (point, after) in [
         ("evt.coordinator.decision", 0),
-        ("worker delivery", 0),
+        (IMPL_INBOX, 0),
         ("doc.coordinator.pool", 1),
     ] {
         let (mut p, unit, ctx, m) = setup().await;
         let answering = p.answer_requests(&unit).await;
         let mut d = dispatch();
-        if point == "worker delivery" {
-            d.notes = Arc::new(Inbox(true));
+        if point == IMPL_INBOX {
+            d.notes = Arc::new(CutDelivery);
         } else {
             p.hub.cut(point, after);
         }
@@ -223,7 +213,7 @@ async fn replay_after_exact_write_keeps_the_last_slot_without_a_tree() {
             p.hub
                 .sent_calls()
                 .iter()
-                .filter(|(subject, _)| *subject == format!("note.{PLAYED_SEAT}"))
+                .filter(|(subject, _)| *subject == IMPL_INBOX)
                 .count(),
             1
         );
@@ -532,7 +522,7 @@ async fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
     assert_eq!(calls[1].0, "req.bridge.bind");
     assert_ne!(calls[0].1, calls[1].1);
     assert_eq!(calls[2].0, "evt.coordinator.decision");
-    assert_eq!(calls[3].0, format!("note.{PLAYED_SEAT}"));
+    assert_eq!(calls[3].0, IMPL_INBOX.to_owned());
     assert!(answering.findings().is_empty());
 }
 
@@ -1009,7 +999,7 @@ async fn a_cut_after_void_preserves_the_turn_wait_and_retries_once() {
     assert!(answering.findings().is_empty());
 }
 
-async fn deliver_during_skip(p: &Player, running: &mut hgl_ai_kit::Running, m: &mut Message) {
+async fn deliver_to_service(p: &Player, running: &mut hgl_ai_kit::Running, m: &mut Message) {
     inject(p, m);
     let status = running
         .wait(|s| s.handled.iter().any(|(_, id, _)| *id == m.env.id) || s.stuck.is_some())
@@ -1078,11 +1068,11 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
                 .as_array_mut()
                 .unwrap()
                 .push(json!("priority"));
-            deliver_during_skip(&p, &mut running, &mut relabel).await;
+            deliver_to_service(&p, &mut running, &mut relabel).await;
             events.push(&relabel);
         }
         if waiting {
-            deliver_during_skip(&p, &mut running, &mut finish).await;
+            deliver_to_service(&p, &mut running, &mut finish).await;
             events.push(&finish);
         }
         let latest = *events.last().unwrap();
@@ -1150,7 +1140,7 @@ async fn a_turn_completed_during_skip_retries_only_a_voided_bind() {
                 "evt.coordinator.decision".to_owned(),
                 format!("route-{trigger}"),
             ),
-            (format!("note.{PLAYED_SEAT}"), format!("assign-{trigger}")),
+            (IMPL_INBOX.to_owned(), format!("assign-{trigger}")),
         ] {
             let ids: Vec<_> = log
                 .iter()
@@ -1488,7 +1478,7 @@ async fn a_routing_sidecar_keeps_the_decision_identity_but_no_recipient() {
         p.hub
             .stored()
             .iter()
-            .filter(|s| s.subject == format!("note.{PLAYED_SEAT}"))
+            .filter(|s| s.subject == IMPL_INBOX)
             .count(),
         1
     );
@@ -1557,7 +1547,7 @@ async fn bound_helpers(
     for worker in [&author, &helper, &peer] {
         p.connect("bridge.host-a")
             .doc_create(
-                &format!("doc.bridge.seat.{}", worker.address()),
+                &format!("doc.bridge.seat.{}", worker.seat().key().unwrap()),
                 json!({"seat":worker.parts(),"bindings":[bind]}),
             )
             .await
