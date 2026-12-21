@@ -46,7 +46,18 @@ pub struct Dispatch {
 struct Journal {
     // Until the bridge document is visible, keep the binding that was asked.
     reservations: Vec<(Worker, Binding)>,
+    // A later ask reuses a visible binding. Only the ask's own transition
+    // can turn this reservation into an open ask or release it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reserved_asks: Vec<ReservedAsk>,
     row: Row,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReservedAsk {
+    worker: Worker,
+    binding: Binding,
+    ask: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,6 +138,7 @@ impl Journal {
             None => Ok((
                 Self {
                     reservations: Vec::new(),
+                    reserved_asks: Vec::new(),
                     row: Row::read(hub, task).await?,
                 },
                 None,
@@ -140,6 +152,41 @@ impl Journal {
             None => hub.doc_create(KEY, value).await?,
             Some(r) => hub.doc_update(KEY, value, r).await?,
         })
+    }
+
+    async fn snapshot(&mut self, hub: &dyn Hub) -> Result<Snapshot> {
+        let mut s = Snapshot::default();
+        for doc in documents(hub, "doc.bridge.seat.").await? {
+            s.seat(doc)?;
+        }
+        // Only a bind is settled by the bridge consuming its number.
+        self.reservations.retain(|(w, b)| {
+            !s.workers
+                .get(w)
+                .is_some_and(|h| h.cleared || h.last_number >= b.number)
+        });
+        s.pending.extend(self.reservations.iter().cloned());
+        for r in &self.reserved_asks {
+            s.pending.insert(r.worker.clone(), r.binding.clone());
+        }
+        if let Some(history) = s.tasks.remove(&self.row.task) {
+            self.row.work.writers.extend(history.writers);
+        }
+        Ok(s)
+    }
+
+    fn release_ask(&mut self, worker: &Worker, ask: &str) -> bool {
+        let before = self.reserved_asks.len();
+        self.reserved_asks
+            .retain(|r| &r.worker != worker || r.ask != ask);
+        self.reserved_asks.len() != before
+    }
+
+    fn end_ask(&mut self, worker: &Worker, ask: &str) {
+        self.release_ask(worker, ask);
+        if let Some(asks) = self.row.work.asks.get_mut(&worker.role) {
+            asks.remove(ask);
+        }
     }
 }
 
@@ -366,16 +413,65 @@ impl Dispatch {
         Ok(Handled::Done)
     }
 
-    async fn bindings(hub: &dyn Hub, s: &mut Snapshot) -> Result<()> {
-        for doc in documents(hub, "doc.bridge.seat.").await? {
-            s.seat(doc)?;
+    /// Reserve a later ask before sending its note. No bridge bind is needed.
+    pub async fn reserve_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<Binding> {
+        ensure!(
+            worker.helper() && hgl_ai_kit::hub::is_id(ask),
+            "invalid helper ask"
+        );
+        let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        if let Some(r) = journal
+            .reserved_asks
+            .iter()
+            .find(|r| &r.worker == worker && r.ask == ask)
+        {
+            return Ok(r.binding.clone());
         }
-        // A newer binding replaces our reservation. A re-read cannot count both.
-        s.pending.retain(|w, b| {
-            !s.workers
-                .get(w)
-                .is_some_and(|h| h.cleared || h.last_number >= b.number)
+        let mut s = journal.snapshot(hub).await?;
+        let work = &journal.row.work;
+        let class = work.class.context("missing task class")?;
+        s.tasks.insert(worker.task.clone(), work.clone());
+        let pick = self
+            .recommend(hub, worker, class, &mut s)
+            .await?
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            s.workers.get(worker).and_then(|h| h.current.as_ref()) == Some(&pick.binding),
+            "ask requires a bind"
+        );
+        journal.reserved_asks.push(ReservedAsk {
+            worker: worker.clone(),
+            binding: pick.binding.clone(),
+            ask: ask.into(),
         });
+        journal.save(hub, revision).await?;
+        Ok(pick.binding)
+    }
+
+    /// Transfer the reservation to the task's open asks in one pool revision.
+    pub async fn open_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
+        let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        let reserved = journal.release_ask(worker, ask);
+        let open = journal
+            .row
+            .work
+            .asks
+            .entry(worker.role.clone())
+            .or_default();
+        if reserved {
+            open.insert(ask.into());
+            journal.save(hub, revision).await?;
+        } else {
+            ensure!(open.contains(ask), "ask not reserved");
+        }
+        Ok(())
+    }
+
+    /// A coordinator cancellation has the same scope as the helper's done.
+    pub async fn cancel_ask(&self, hub: &dyn Hub, worker: &Worker, ask: &str) -> Result<()> {
+        let (mut journal, revision) = Journal::load(hub, &worker.task).await?;
+        journal.end_ask(worker, ask);
+        journal.save(hub, revision).await?;
         Ok(())
     }
 
@@ -491,9 +587,6 @@ impl Dispatch {
         s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
-        if let Ok(pick) = &choice {
-            s.pending.insert(worker.clone(), pick.binding.clone());
-        }
         Ok(Some(Step {
             trigger,
             completed: None,
@@ -512,17 +605,8 @@ impl Dispatch {
         trigger: u64,
         previous_class: Option<Complexity>,
     ) -> Result<()> {
+        let mut snapshot = journal.snapshot(hub).await?;
         let row = &mut journal.row;
-        let mut snapshot = Snapshot {
-            pending: std::mem::take(&mut journal.reservations)
-                .into_iter()
-                .collect(),
-            ..Snapshot::default()
-        };
-        Self::bindings(hub, &mut snapshot).await?;
-        if let Some(history) = snapshot.tasks.remove(&row.task) {
-            row.work.writers.extend(history.writers);
-        }
         row.deferred = None;
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
@@ -531,8 +615,14 @@ impl Dispatch {
         } else if row.work.class.is_some() || trigger > row.work.labels_at {
             // A skipped relabel before a turn end can restore the class.
             row.pending = self.ready(hub, row, trigger, &mut snapshot).await?;
+            if let Some(step) = &row.pending
+                && let Ok(pick) = &step.choice
+            {
+                journal
+                    .reservations
+                    .push((step.worker.clone(), pick.binding.clone()));
+            }
         }
-        journal.reservations = snapshot.pending.into_iter().collect();
         Ok(())
     }
 
@@ -578,6 +668,7 @@ impl Dispatch {
             }
             Fact::Closed(task) => {
                 journal.reservations.retain(|(w, _)| w.task != task);
+                journal.reserved_asks.retain(|r| r.worker.task != task);
                 row.pending = None;
                 row.deferred = None;
                 row.work = Work {
@@ -587,9 +678,7 @@ impl Dispatch {
                 false
             }
             Fact::Done(w, ask) => {
-                if let Some(asks) = row.work.asks.get_mut(&w.role) {
-                    asks.remove(&ask);
-                }
+                journal.end_ask(&w, &ask);
                 false
             }
             Fact::Labelled(_, class) => {
