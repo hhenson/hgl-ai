@@ -1,0 +1,27 @@
+# How install is built (file.builder.recipe.v1, design/v3/5-build-and-change.md).
+# Until v3's builder reads it, `sh ci/v3-gate.sh install` runs these steps.
+# No platform is left out.
+repo = "hgl-ai"
+unit = "install"
+
+[[step]]
+name = "fmt"
+run = "cargo fmt --check"
+needs = ["tool:cargo"]
+time = "5m"
+
+[[step]]
+name = "clippy"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+parser = "cargo"
+needs = ["tool:cargo", "step:fmt"]
+time = "30m"
+
+[[step]]
+name = "compile"
+run = "sh pack.sh"
+artifacts = ["$HGL_AI_BUILD_DIR/hgl-ai-install", "$HGL_AI_BUILD_DIR/install-tests.tar"]
+parser = "cargo"
+needs = ["tool:cargo", "tool:tar", "tool:jq", "step:clippy"]
+memcap_gb = 8
+time = "30m"

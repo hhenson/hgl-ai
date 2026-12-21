@@ -1,0 +1,900 @@
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{
+    hub::{cred::Credential, new_id},
+    testing::layout::Layout,
+};
+
+use crate::{
+    Mode, Profile,
+    hub::{self, Keys},
+    managed::Managed,
+};
+
+pub const HUB: &str = "nats";
+const SERVICE: &str = "hgl-v3-nats.service";
+
+pub fn services() -> impl Iterator<Item = &'static str> {
+    std::iter::once(HUB).chain(hub::APPLICATIONS.iter().copied())
+}
+
+pub struct Paths {
+    pub root: PathBuf,
+    units: PathBuf,
+    logs: PathBuf,
+    work: PathBuf,
+    pub managed: Managed,
+}
+
+impl Paths {
+    fn open(p: &Profile) -> Result<Self> {
+        let check = |suffix: &str| -> Result<PathBuf> {
+            let mut path = p.home.clone();
+            for part in suffix.split('/') {
+                path.push(part);
+                owned_dir(&path, p.uid)?;
+            }
+            Ok(path)
+        };
+        Ok(Self {
+            root: check(".local/share/hgl-v3/nats")?,
+            units: check(".config/systemd/user")?,
+            logs: check(".local/state/hgl-v3/logs")?,
+            work: check("work")?.join("hgl-v3"),
+            managed: Managed::new(&p.home, p.uid),
+        })
+    }
+
+    pub fn unit(&self, role: &str) -> PathBuf {
+        self.units.join(format!("hgl-v3-{role}.service"))
+    }
+}
+
+pub fn owned_dir(path: &Path, uid: u32) -> Result<()> {
+    let m = path
+        .symlink_metadata()
+        .context("required directory missing")?;
+    ensure!(
+        m.is_dir() && m.uid() == uid && m.mode() & 0o022 == 0,
+        "unsafe directory"
+    );
+    Ok(())
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn regular(path: &Path, uid: u32) -> Result<bool> {
+    if !present(path)? {
+        return Ok(false);
+    }
+    let m = path.symlink_metadata()?;
+    ensure!(
+        m.is_file() && m.uid() == uid && m.mode() & 0o777 == 0o600 && m.nlink() == 1,
+        "unsafe managed file"
+    );
+    Ok(true)
+}
+
+// systemd --user owns startup. Only the hub is enabled by this installer.
+fn service(role: &str, server: &Path, monitor: std::net::SocketAddrV4) -> String {
+    if role == HUB {
+        unit_text(
+            role,
+            String::new(),
+            format!(
+                "ExecStart={} -c %h/.local/share/hgl-v3/nats/nats.conf\n\
+             ExecStartPost=/usr/bin/curl -q -fsS --noproxy '*' --retry-connrefused --retry 10 --retry-max-time 60 --max-time 5 http://{monitor}/healthz?js-enabled-only=true\n",
+                server.display()
+            ),
+        )
+    } else {
+        application(role)
+    }
+}
+
+fn application(role: &str) -> String {
+    let program = format!("%h/.local/share/hgl-v3/bin/{role}");
+    let env = if role == "bridge" {
+        "Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml\n"
+    } else {
+        ""
+    };
+    unit_text(
+        role,
+        format!("After={SERVICE}\nConditionFileIsExecutable={program}\n"),
+        format!("{env}ExecStart={program}\n"),
+    )
+}
+
+fn unit_text(role: &str, condition: String, start: String) -> String {
+    format!(
+        "# Written by hgl-v3-linux\n\
+        [Unit]\nDescription=HGL v3 {role}\n{condition}\n\
+        [Service]\nType=exec\nUMask=0077\n{start}\
+        Restart=on-failure\nRestartSec=10\n\
+        StandardOutput=append:%h/.local/state/hgl-v3/logs/{role}.log\n\
+        StandardError=append:%h/.local/state/hgl-v3/logs/{role}.log\n\n\
+        [Install]\nWantedBy=default.target\n"
+    )
+}
+
+// Read-only adoption is also valid after the operator enables a staged
+// application. Keep stopped/disabled requirements on the mutating hub plan.
+pub fn check_app(home: &Path, managed: &Managed, role: &str, staged: bool) -> Result<()> {
+    ensure!(hub::APPLICATIONS.contains(&role), "unexpected application");
+    let units = home.join(".config/systemd/user");
+    let name = format!("hgl-v3-{role}.service");
+    let path = units.join(&name);
+    ensure!(
+        managed.read(&path)?.as_ref() == Some(&application(role))
+            && !present(&path.with_extension("service.d"))?,
+        "application definition drift"
+    );
+    let wants = units.join("default.target.wants");
+    if present(&wants)? {
+        managed.dir(&wants)?;
+        let link = wants.join(&name);
+        if present(&link)? {
+            let target = fs::read_link(link)?;
+            ensure!(
+                staged && (target == path || target == Path::new("..").join(name)),
+                "unexpected application enable link"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn stub(base: &Path, host: &str) -> String {
+    format!(
+        "[bridge]\nhost = \"{}\"\nroles = \"{base}/bin/roles\"\ndata_dir = \"{base}/bridge\"\ncontracts = \"{base}/contracts\"\n",
+        host,
+        base = base.display()
+    )
+}
+fn bootstrap_settings(text: &str, bridge: &str) -> Result<bool> {
+    let expected: toml::Table = toml::from_str(bridge)?;
+    let actual: toml::Table =
+        toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid bridge settings"))?;
+    Ok(expected["bridge"]
+        .as_table()
+        .unwrap()
+        .iter()
+        .all(|(k, v)| actual.get("bridge").and_then(|b| b.get(k)) == Some(v)))
+}
+
+// A worker launcher's service file is pinned by stage. Changing the
+// grants cannot migrate those pins. Refuse even an interrupted stage
+// with an incompatible file, before writing a candidate or retiring REQ.
+fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()> {
+    let base = paths.root.parent().unwrap();
+    let services = base.join("services");
+    let has_services = present(&services)?;
+    if has_services {
+        paths.managed.dir(&services)?;
+    }
+    for unit in crate::requests::WORKERS {
+        let file = services.join(format!("{unit}.toml"));
+        if !has_services || !present(&file)? {
+            ensure!(
+                !present(&base.join("bin").join(unit))?,
+                "missing {unit} service settings"
+            );
+            continue;
+        }
+        let text = paths
+            .managed
+            .read(&file)?
+            .context("worker settings disappeared")?;
+        let worker = layout
+            .units
+            .iter()
+            .find(|u| u.unit == unit)
+            .context("worker contract")?;
+        let principal = if worker.per_host {
+            format!("{unit}.{host}")
+        } else {
+            unit.to_owned()
+        };
+        let credential = paths.root.join(format!("credentials/{principal}.cred"));
+        let config: toml::Table =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid worker settings"))?;
+        ensure!(
+            config
+                .get("hub")
+                .and_then(|hub| hub.get("credential"))
+                .and_then(|v| v.as_str())
+                == credential.to_str(),
+            "staged {unit} credential incompatible with requested grants, migrate worker pins before changing scope"
+        );
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement {
+    issuer: String,
+    host: String,
+    keys: std::collections::BTreeMap<String, String>,
+}
+
+impl Retirement {
+    fn read_key(&self, paths: &Paths, id: &str) -> Result<Option<String>> {
+        let path = paths.root.join(format!("credentials/{id}.cred"));
+        let Some(text) = paths.managed.read(&path)? else {
+            return Ok(None);
+        };
+        let key = Credential::parse(&text).map_err(|_| anyhow::anyhow!("invalid retiring key"))?;
+        ensure!(
+            key.identity == id
+                && text == format!("# issued by {} for {id}\n{}", self.issuer, key.render()),
+            "foreign retiring key"
+        );
+        Ok(Some(key.public_key()))
+    }
+
+    fn validate(&self, paths: &Paths, prior: Option<&str>) -> Result<()> {
+        ensure!(
+            self.keys.contains_key(&format!("bridge.{}", self.host)),
+            "missing retiring bridge"
+        );
+        for id in self.keys.keys() {
+            ensure!(
+                ["bridge", "builder", "tester"]
+                    .iter()
+                    .any(|u| *id == format!("{u}.{}", self.host)),
+                "foreign removal intent"
+            );
+        }
+        for unit in ["bridge", "builder", "tester"] {
+            let id = format!("{unit}.{}", self.host);
+            let expected = self.keys.get(&id);
+            if let Some(key) = self.read_key(paths, &id)? {
+                ensure!(expected == Some(&key), "retiring issuance changed");
+            } else {
+                ensure!(prior.is_none() || expected.is_none(), "missing active key");
+            }
+            if let Some(conf) = prior {
+                let lines = conf
+                    .lines()
+                    .filter(|l| l.ends_with(&format!("  # {id}")))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    match (expected, lines.as_slice()) {
+                        (None, []) => true,
+                        (Some(key), [line]) => line.contains(&format!(r#"nkey: "{}","#, key)),
+                        _ => false,
+                    },
+                    "retiring grant mismatch"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Plan {
+    initializing: bool,
+    retiring: Vec<Retirement>,
+    keys: Keys,
+    conf: String,
+    files: Vec<(PathBuf, String)>,
+    dirs: Vec<PathBuf>,
+    config_changed: bool,
+    old: Option<String>,
+    journal: Option<String>,
+}
+
+impl Plan {
+    fn build(p: &Profile, paths: &Paths, server: &Path, layout: &Layout) -> Result<Self> {
+        let root = &paths.root;
+        let managed = &paths.managed;
+        for dest in [
+            root.as_path(),
+            root.parent().unwrap(),
+            &paths.units,
+            &paths.logs,
+            paths.work.parent().unwrap(),
+        ] {
+            managed.destination(dest)?;
+        }
+        ensure!(
+            managed.dir(root)?.metadata()?.dev()
+                == managed.dir(root.parent().unwrap())?.metadata()?.dev(),
+            "admin staging and NATS root require the same filesystem"
+        );
+        let marker = root.join("admin.cred");
+        let binding = format!(
+            "# hgl-v3 {} {} {} {} {} {} {} {}\n",
+            p.uid,
+            p.machine,
+            p.host,
+            p.home.display(),
+            p.listen,
+            p.client,
+            p.local,
+            p.monitor_addr()
+        );
+        let mut files = Vec::new();
+        let existing = managed.read(&marker)?;
+        let admin = if let Some(text) = &existing {
+            ensure!(
+                root.symlink_metadata()?.mode() & 0o777 == 0o700,
+                "nonprivate hub root"
+            );
+            ensure!(
+                text.starts_with(&binding),
+                "profile does not own this instance"
+            );
+            let key = Credential::parse(text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
+            ensure!(
+                key.identity == "admin" && *text == format!("{binding}{}", key.render()),
+                "invalid admin credential"
+            );
+            key
+        } else {
+            ensure!(
+                fs::read_dir(root)?.next().is_none(),
+                "refusing existing data"
+            );
+            let admin = Credential::generate("admin")?;
+            files.push((marker, binding + &admin.render()));
+            admin
+        };
+        let old = managed.read(&root.join("nats.conf"))?;
+        let journal = managed.read(&root.join("generation"))?;
+        // #2685 predates this marker. Treat every prior installation as
+        // established unless it still has our first-provision intent.
+        let marker = root.join("initializing");
+        let initializing = if let Some(value) = managed.read(&marker)? {
+            ensure!(value == admin.public_key(), "foreign initialization marker");
+            true
+        } else if old.is_none() {
+            ensure!(journal.is_none(), "lost installation configuration");
+            let issued = root.join("credentials");
+            if present(&issued)? {
+                managed.dir(&issued)?;
+                ensure!(
+                    fs::read_dir(&issued)?.next().is_none(),
+                    "lost installation configuration"
+                );
+            }
+            files.push((marker, admin.public_key()));
+            true
+        } else {
+            false
+        };
+        if let Some(conf) = &old {
+            let disk = hub::checked_name(conf)?;
+            let names = journal
+                .as_deref()
+                .context("missing generation")?
+                .lines()
+                .collect::<Vec<_>>();
+            ensure!(
+                match names.as_slice() {
+                    [only] => *only == disk,
+                    [previous, next] | [_, previous, next] => *previous == disk || *next == disk,
+                    _ => false,
+                },
+                "untracked disk generation"
+            );
+            ensure!(
+                conf.contains(&format!(
+                    r#"nkey: "{}" }}  # administrator"#,
+                    admin.public_key()
+                )),
+                "admin mismatch"
+            );
+        }
+        let creds = root.join("credentials");
+        let store = root.join("store");
+        for dir in [&creds, &store] {
+            if present(dir)? {
+                managed.destination(dir)?;
+                ensure!(
+                    dir.symlink_metadata()?.mode() & 0o077 == 0,
+                    "private directory required"
+                );
+            } else {
+                ensure!(old.is_none(), "missing credential directory or store");
+            }
+        }
+        if present(&store)? {
+            if old.is_none() {
+                ensure!(fs::read_dir(&store)?.next().is_none(), "unmanaged store");
+            }
+            managed.check_store(root)?;
+            if !initializing {
+                crate::forge::check_established(&store)?;
+            }
+        }
+        if regular(&root.join("nats.pid"), p.uid)? {
+            ensure!(old.is_some(), "unknown PID file");
+        }
+        // Journal intent before the config rename. An interrupted revocation
+        // cannot be forgotten by running with a profile that omits the host.
+        let mut retiring = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if let Some(h) = entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix("retiring-")
+            {
+                ensure!(
+                    p.remove_hosts.iter().any(|v| v == h),
+                    "complete pending host removal first"
+                );
+            }
+        }
+        for h in &p.remove_hosts {
+            let path = root.join(format!("retiring-{h}"));
+            let active = old.as_deref().filter(|conf| {
+                conf.lines()
+                    .any(|l| l.ends_with(&format!("  # bridge.{h}")))
+            });
+            let intent = if let Some(found) = managed.read(&path)? {
+                let intent: Retirement = toml::from_str(&found)
+                    .map_err(|_| anyhow::anyhow!("invalid removal record"))?;
+                ensure!(
+                    intent.host == *h && intent.issuer == admin.public_key(),
+                    "foreign removal intent"
+                );
+                intent
+            } else if active.is_some() {
+                let mut intent = Retirement {
+                    issuer: admin.public_key(),
+                    host: h.clone(),
+                    keys: Default::default(),
+                };
+                for unit in ["bridge", "builder", "tester"] {
+                    let id = format!("{unit}.{h}");
+                    if let Some(key) = intent.read_key(paths, &id)? {
+                        intent.keys.insert(id, key);
+                    }
+                }
+                files.push((path, toml::to_string(&intent)?));
+                intent
+            } else {
+                continue;
+            };
+            intent.validate(paths, active)?;
+            retiring.push(intent);
+        }
+        let mut users = Vec::new();
+        let principals = hub::principals(layout, &p.hosts())?;
+        if let Some(old) = &old {
+            for identity in old
+                .lines()
+                .filter_map(|l| l.split_once("  # ").map(|(_, id)| id))
+            {
+                if let Some((unit, host)) = identity.split_once('.')
+                    && matches!(unit, "builder" | "tester" | "bridge")
+                {
+                    ensure!(
+                        p.hosts().iter().chain(&p.remove_hosts).any(|h| h == host),
+                        "omitted host requires explicit removal"
+                    );
+                }
+            }
+        }
+        for (principal, id) in principals {
+            let origin = format!("# issued by {} for {principal}\n", admin.public_key());
+            let file = creds.join(format!("{principal}.cred"));
+            let label = format!("  # {id}");
+            let prior: Vec<_> = old
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.ends_with(&label))
+                .collect();
+            let issued = if present(&creds)? {
+                managed.read(&file)?
+            } else {
+                None
+            };
+            let c = if let Some(text) = issued {
+                let key = Credential::parse(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                ensure!(
+                    key.identity == id && text == format!("{origin}{}", key.render()),
+                    "foreign identity file"
+                );
+                if !prior.is_empty() {
+                    ensure!(
+                        prior.iter().any(|line|line.contains(&format!(r#"nkey: "{}","#, key.public_key()))),
+                        "identity key mismatch"
+                    );
+                }
+                key
+            } else {
+                ensure!(prior.is_empty(), "missing issued key, restore it");
+                let c = Credential::generate(&id)?;
+                files.push((file, format!("{origin}{}", c.render())));
+                c
+            };
+            users.push(c);
+        }
+        let keys = Keys { admin, users };
+        let conf = keys.render(layout, p, root)?;
+        let config_changed = old.as_deref() != Some(&conf);
+        let base = root.parent().unwrap();
+        let mut dirs = Vec::new();
+        for path in [
+            "bin",
+            "tools",
+            "skills",
+            "logins",
+            "sessions",
+            "build",
+            "test",
+            "bridge",
+            "contracts",
+        ]
+        .into_iter()
+        .map(|name| base.join(name))
+        .chain([paths.work.clone()])
+        {
+            if present(&path)? {
+                managed.destination(&path)?;
+                ensure!(
+                    path.symlink_metadata()?.mode() & 0o777 == 0o700,
+                    "nonprivate application directory"
+                );
+            } else {
+                dirs.push(path);
+            }
+        }
+        let settings = base.join("bridge/host.toml");
+        let bridge = stub(base, &p.host);
+        if present(settings.parent().unwrap())?
+            && let Some(text) = managed.read(&settings)?
+        {
+            ensure!(
+                existing.is_some() && bootstrap_settings(&text, &bridge)?,
+                "bridge settings collision"
+            );
+            crate::client::verify_host(managed, base, &p.home, Some(&text))?;
+        } else {
+            ensure!(
+                managed.read(&base.join(".host-generation"))?.is_none(),
+                "missing adopted host file"
+            );
+            files.push((settings, bridge));
+        }
+        check_worker_layout(paths, layout, &p.host)?;
+        let wants = paths.units.join("default.target.wants");
+        if present(&wants)? {
+            managed.destination(&wants)?;
+        }
+        for role in services() {
+            let unit = paths.unit(role);
+            let link = wants.join(unit.file_name().unwrap());
+            if present(&link)? {
+                let target = fs::read_link(&link)?;
+                ensure!(
+                    role == HUB
+                        && existing.is_some()
+                        && (target == unit || target == Path::new("..").join(SERVICE)),
+                    "enable link collision"
+                );
+            }
+            let wanted = service(role, server, p.monitor_addr());
+            let log = paths.logs.join(format!("{role}.log"));
+            if regular(&log, p.uid)? {
+                ensure!(existing.is_some(), "log collision");
+            }
+            ensure!(
+                !present(&unit.with_extension("service.d"))?,
+                "unit overrides present"
+            );
+            if let Some(text) = managed.read(&unit)? {
+                ensure!(existing.is_some() && text == wanted, "unit collision");
+            } else {
+                files.push((unit, wanted));
+            }
+        }
+        Ok(Self {
+            initializing,
+            retiring,
+            keys,
+            conf,
+            files,
+            dirs,
+            config_changed,
+            old,
+            journal,
+        })
+    }
+
+    fn accepts(&self, running: &str) -> Result<()> {
+        let disk = hub::checked_name(self.old.as_deref().context("running without config")?)?;
+        let journal = self.journal.as_deref().context("untracked instance")?;
+        ensure!(
+            running == disk || journal.lines().next() == Some(running),
+            "unknown running generation"
+        );
+        Ok(())
+    }
+
+    // When replacing an unactivated candidate, the running generation can
+    // differ from both sides of the rename. Keep all three until activation.
+    fn intent(&self, running: Option<&str>) -> Result<String> {
+        let next = hub::checked_name(&self.conf)?;
+        let Some(old) = &self.old else {
+            return Ok(next);
+        };
+        let disk = hub::checked_name(old)?;
+        Ok(match running {
+            Some(live) if live != disk => format!("{live}\n{disk}\n{next}"),
+            _ => format!("{disk}\n{next}"),
+        })
+    }
+
+    fn install(&self, paths: &Paths, server: &Path, running: Option<&str>) -> Result<()> {
+        let root = &paths.root;
+        let managed = &paths.managed;
+        // An interruption before the first commit must leave an empty root.
+        // The validation file contains only public keys.
+        let candidate = root.parent().unwrap().join(format!(".nats-{}", new_id()));
+        managed.write(&candidate, &self.conf, None)?;
+        let test = Command::new(server)
+            .arg("-t")
+            .arg("-c")
+            .arg(&candidate)
+            .stdin(Stdio::null())
+            .output();
+        let validated = managed.read(&candidate)?.as_deref() == Some(&self.conf);
+        managed.remove_temp(&candidate)?;
+        ensure!(validated, "candidate changed during validation");
+        ensure!(test?.status.success(), "nats-server rejected candidate");
+        let pinned = managed.destination(root)?;
+        if pinned.metadata()?.mode() & 0o777 != 0o700 {
+            pinned.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        for (path, data) in &self.files {
+            if path.ends_with("admin.cred") {
+                managed.write(path, data, None)?;
+            }
+        }
+        for dir in ["credentials", "store"] {
+            let path = root.join(dir);
+            if !present(&path)? {
+                managed.mkdir(&path)?;
+            } else {
+                managed.destination(&path)?;
+            }
+        }
+        for dir in &self.dirs {
+            managed.mkdir(dir)?;
+        }
+        for (path, data) in &self.files {
+            if !path.ends_with("admin.cred") {
+                managed.write(path, data, None)?;
+            }
+        }
+        if self.config_changed {
+            let intent = self.intent(running)?;
+            managed.write(&root.join("generation"), &intent, self.journal.as_deref())?;
+            managed.write(&root.join("nats.conf"), &self.conf, self.old.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn per_host_workers(layout: &Layout) -> bool {
+    crate::requests::WORKERS
+        .iter()
+        .all(|unit| layout.units.iter().any(|u| u.unit == *unit && u.per_host))
+}
+
+// A fixture exercises the complete transition with real ephemeral NATS servers.
+pub trait Manager {
+    fn server(&self) -> &Path;
+    fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>>;
+    fn control(&self, args: &[&str]) -> Result<String>;
+    fn url(&self) -> String;
+    fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
+    fn health(&self, paths: &Paths) -> Result<()>;
+}
+
+async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Result<()> {
+    if !plan.retiring.is_empty() {
+        let req = js.get_stream("REQ").await?;
+        for intent in &plan.retiring {
+            crate::requests::check_removal(&req, &intent.host).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(p: &Profile, host: &impl Manager, mode: Mode) -> Result<()> {
+    let layout = hub::contracts()?;
+    let paths = Paths::open(p)?;
+    let lock = paths.managed.dir(&paths.root)?;
+    let lock =
+        crate::files::DirectoryLock::acquire(lock).context("another installer owns the hub")?;
+    let plan = Plan::build(p, &paths, host.server(), &layout)?;
+    let pid = host.inspect(&paths, false)?;
+    let name = hub::checked_name(&plan.conf)?;
+    // Only authenticated JetStream usage counts toward the ceiling. When
+    // stopped, require space for the entire budget even on an existing store.
+    let (before, memory, storage) = if pid.is_some() {
+        let (running, js) = plan.keys.admin(&host.url()).await?;
+        plan.accepts(&running)?;
+        if !plan.initializing {
+            hub::provision(&js, &layout, false).await?;
+        }
+        if running != name {
+            check_removals(&plan, &js).await?;
+        }
+        let usage = js.query_account().await?;
+        (Some(running), usage.memory, usage.storage)
+    } else {
+        ensure!(
+            plan.retiring.is_empty() || !plan.config_changed,
+            "start the existing hub to check deliveries before removing a host"
+        );
+        (None, 0, 0)
+    };
+    let current = before.as_ref() == Some(&name);
+    if matches!(mode, Mode::Prepare | Mode::Apply) {
+        host.capacity(&paths, memory, storage)?;
+    }
+    report!(
+        "preflight passed, {} new directories, {} new files, config change {}, activation needed {}",
+        plan.dirs.len(),
+        plan.files.len(),
+        plan.config_changed,
+        !current
+    );
+    report!("applications stopped (including bridge, builder and tester), pending configuration");
+    report!("#2479 pending: all units can read all events, notes and identified buckets");
+    match mode {
+        Mode::Prepare => return Ok(()),
+        Mode::Apply
+            if plan.files.is_empty()
+                && plan.dirs.is_empty()
+                && !plan.config_changed
+                && current
+                && host
+                    .control(&["is-enabled", SERVICE])
+                    .is_ok_and(|s| s == "enabled") => {}
+        Mode::Apply => {
+            plan.install(&paths, host.server(), before.as_deref())?;
+            host.control(&["daemon-reload"])?;
+            ensure!(
+                host.inspect(&paths, true)? == pid,
+                "service changed during apply"
+            );
+            host.control(&["enable", SERVICE])?;
+            if !current {
+                if let Some(before) = &before {
+                    let (running, js) = plan.keys.admin(&host.url()).await?;
+                    check_removals(&plan, &js).await?;
+                    ensure!(&running == before, "running generation changed");
+                }
+                ensure!(
+                    host.inspect(&paths, true)? == pid,
+                    "service changed before activation"
+                );
+                host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
+            }
+        }
+        // Recovery can only finish cleanup on a matching running
+        // generation. It cannot write a new configuration or revoke access.
+        Mode::Verify | Mode::Switch | Mode::RecoverRemoval => {
+            ensure!(
+                plan.dirs.is_empty()
+                    && plan.files.is_empty()
+                    && !plan.config_changed
+                    && current
+                    && !plan.initializing,
+                "service drift"
+            );
+            if mode == Mode::RecoverRemoval {
+                ensure!(!plan.retiring.is_empty(), "no matching pending removal");
+            } else {
+                ensure!(plan.retiring.is_empty(), "pending host removal");
+            }
+        }
+    }
+    ensure!(
+        host.control(&["is-enabled", SERVICE])? == "enabled"
+            && host.inspect(&paths, true)?.is_some(),
+        "hub inactive"
+    );
+    host.health(&paths)?;
+    let (running, js) = plan.keys.admin(&host.url()).await?;
+    ensure!(running == name, "wrong server generation");
+    ensure!(
+        paths.managed.read(&paths.root.join("nats.conf"))?.as_ref() == Some(&plan.conf),
+        "configuration changed during activation"
+    );
+    let journal = paths.root.join("generation");
+    let recorded = paths
+        .managed
+        .read(&journal)?
+        .context("lost generation record")?;
+    if recorded != name {
+        ensure!(
+            matches!(mode, Mode::Apply | Mode::RecoverRemoval),
+            "pending activation"
+        );
+        let expected = if plan.config_changed {
+            plan.intent(before.as_deref())?
+        } else {
+            plan.journal.context("missing generation")?
+        };
+        ensure!(recorded == expected, "generation changed during activation");
+        paths.managed.write(&journal, &name, Some(&recorded))?;
+    }
+    paths.managed.check_store(&paths.root)?;
+    hub::provision(&js, &layout, mode == Mode::Apply && plan.initializing).await?;
+    if plan.initializing {
+        crate::forge::check_established(&paths.root.join("store"))?;
+        paths
+            .managed
+            .remove_temp(&paths.root.join("initializing"))?;
+        lock.sync_all()?;
+    }
+    plan.keys.access(&host.url(), &layout).await?;
+    let req = js.get_stream("REQ").await?;
+    if matches!(mode, Mode::Apply | Mode::RecoverRemoval) {
+        for intent in &plan.retiring {
+            let removed = &intent.host;
+            let record = paths.root.join(format!("retiring-{removed}"));
+            ensure!(
+                paths.managed.read(&record)? == Some(toml::to_string(intent)?),
+                "changed removal record"
+            );
+            intent.validate(&paths, None)?;
+            // Revoke first, including any running generation. Keep the key
+            // until the purge succeeds so interruption can be retried.
+            let n = crate::requests::forget(&req, removed, mode == Mode::RecoverRemoval).await?;
+            report!("removed {n} addressed requests for {removed}");
+            for (id, key) in &intent.keys {
+                if let Some(found) = intent.read_key(&paths, id)? {
+                    ensure!(&found == key, "changed retiring key");
+                    paths
+                        .managed
+                        .remove_temp(&paths.root.join(format!("credentials/{id}.cred")))?;
+                }
+            }
+            paths
+                .managed
+                .dir(&paths.root.join("credentials"))?
+                .sync_all()?;
+            paths
+                .managed
+                .remove_temp(&paths.root.join(format!("retiring-{removed}")))?;
+            lock.sync_all()?;
+        }
+    }
+    if mode == Mode::Switch {
+        ensure!(
+            per_host_workers(&layout),
+            "singleton contracts still installed"
+        );
+        crate::requests::retire(&req).await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "integration"))]
+#[path = "tests.rs"]
+mod fixtures;

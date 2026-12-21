@@ -1,0 +1,369 @@
+use std::{collections::BTreeSet, path::Path, sync::Arc};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use async_nats::jetstream::{
+    self,
+    stream::{Config, DiscardPolicy, RetentionPolicy, StorageType},
+};
+use hgl_ai_kit::{
+    Hub, HubError, Place, UtcClock,
+    hub::{
+        cred::Credential,
+        is_host,
+        nats::{self, NatsHub, REPLIES, REQUESTS},
+    },
+    testing::layout::{DUPLICATE_WINDOW, Layout, MAX_AGE, MAX_PAYLOAD},
+};
+use sha2::{Digest, Sha256};
+
+use crate::Profile;
+
+pub fn contracts() -> Result<Layout> {
+    let files: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/contracts.rs"));
+    let inputs = files
+        .iter()
+        .map(|(name, text)| (name.to_string(), text.to_string()))
+        .collect::<Vec<_>>();
+    Layout::from_files(&inputs).map_err(anyhow::Error::msg)
+}
+
+// Installed processes for the first Linux deployment (#2675). Only the kit
+// assigns identities and grants. A second deploy key serves the local agent.
+pub const APPLICATIONS: &[&str] = &[
+    "rules",
+    "state",
+    "usage",
+    "forge",
+    "coordinator",
+    "lander",
+    "builder",
+    "tester",
+    "bridge",
+    "deploy",
+    "deploy-agent",
+];
+
+pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = vec![("operator".into(), layout.operator.clone())];
+    for &role in APPLICATIONS {
+        let account = if role == "deploy-agent" {
+            "deploy"
+        } else {
+            role
+        };
+        let unit = layout
+            .units
+            .iter()
+            .find(|u| u.unit == account)
+            .context("missing service contract")?;
+        let id = unit.identity.as_ref().context("service has no identity")?;
+        if unit.per_host {
+            ensure!(
+                role == "bridge" || crate::requests::WORKERS.contains(&role),
+                "unexpected host scope"
+            );
+            for host in hosts {
+                ensure!(is_host(host), "invalid host");
+                let identity = format!("{id}.{host}");
+                ensure!(
+                    layout.account_of(&identity).as_deref() == Some(account),
+                    "unexpected account"
+                );
+                out.push((identity.clone(), identity));
+            }
+        } else {
+            ensure!(
+                role != "bridge" && layout.account_of(id).as_deref() == Some(account),
+                "unexpected account"
+            );
+            out.push((role.into(), id.clone()));
+        }
+    }
+    Ok(out)
+}
+
+pub struct Keys {
+    pub admin: Credential,
+    pub users: Vec<Credential>,
+}
+
+impl Keys {
+    // v2 render_conf_ws without a console, with a private monitor and server-wide limits.
+    pub fn render(&self, layout: &Layout, profile: &Profile, root: &Path) -> Result<String> {
+        let accounts = self.accounts(layout)?;
+        let body = self.body(profile, root, &accounts);
+        Ok(format!("server_name: {}\n{body}", generation(&body)))
+    }
+    pub fn accounts(&self, layout: &Layout) -> Result<String> {
+        let users = self
+            .users
+            .iter()
+            .map(|c| (c.identity.clone(), c.public_key()))
+            .collect::<Vec<_>>();
+        let admin = self.admin.public_key();
+        let distinct = users
+            .iter()
+            .map(|(_, key)| key)
+            .chain([&admin])
+            .collect::<BTreeSet<_>>();
+        ensure!(distinct.len() == users.len() + 1, "repeated public key");
+        layout
+            .render_accounts(&[admin], &users)
+            .map_err(anyhow::Error::msg)
+    }
+    pub fn audit(&self, layout: &Layout, conf: &str) -> Result<()> {
+        let accounts = self.accounts(layout)?;
+        ensure!(
+            conf.ends_with(&accounts) && !conf.contains("authorization"),
+            "hub grants differ from contracts"
+        );
+        Ok(())
+    }
+    fn body(&self, profile: &Profile, root: &Path, accounts: &str) -> String {
+        format!(
+            r#"host: "{listen}"
+port: {client}
+max_payload: {MAX_PAYLOAD}
+pid_file: "{root}/nats.pid"
+http: "{monitor}"
+jetstream {{
+  store_dir: "{root}/store"
+  max_memory_store: {memory}
+  max_file_store: {file}
+}}
+{accounts}"#,
+            listen = profile.listen,
+            client = profile.client,
+            monitor = profile.monitor_addr(),
+            root = root.display(),
+            memory = profile.memory_bytes(),
+            file = profile.file_bytes()
+        )
+    }
+
+    pub async fn admin(&self, url: &str) -> Result<(String, jetstream::Context)> {
+        let seed = self
+            .admin
+            .keypair()
+            .seed()
+            .map_err(|_| anyhow!("admin credential"))?;
+        let client = async_nats::ConnectOptions::new()
+            .nkey(seed)
+            .max_reconnects(0)
+            .connect(url)
+            .await
+            .map_err(|e| match e.kind() {
+                async_nats::ConnectErrorKind::AuthorizationViolation => {
+                    anyhow!("admin authentication failed")
+                }
+                _ => anyhow::Error::new(HubError::Unreachable {
+                    url: "hub".into(),
+                    reason: "connection failed".into(),
+                }),
+            })?;
+        let name = client.server_info().server_name;
+        let js = jetstream::new(client);
+        js.query_account().await.context("JetStream admin access")?;
+        Ok((name, js))
+    }
+
+    pub async fn access(&self, url: &str, layout: &Layout) -> Result<()> {
+        for c in &self.users {
+            let hub = NatsHub::connect_with(url, c, Arc::new(UtcClock))
+                .await
+                .context("identity attestation failed")?;
+            check_access(&hub, layout).await?;
+        }
+        report!(
+            "authorized access confirmed for {} credentials",
+            self.users.len()
+        );
+        Ok(())
+    }
+}
+
+pub(crate) async fn check_access(hub: &dyn Hub, layout: &Layout) -> Result<()> {
+    let identity = hub.identity();
+    if identity == layout.operator {
+        // A metadata probe outside all operator grants must be denied.
+        // Transport failure establishes neither permission nor denial.
+        match hub
+            .settled(identity, "verify", &Place::new(REQUESTS, 1))
+            .await
+        {
+            Err(HubError::Denied { .. }) => report!("denied access confirmed"),
+            Err(e) => return Err(e).context("checking operator denial"),
+            Ok(_) => anyhow::bail!("operator denial missing"),
+        }
+    } else {
+        let unit = layout.account_of(identity).context("missing account")?;
+        hub.doc_get(&format!("doc.{unit}.install-check"))
+            .await
+            .context("own bucket read failed")?;
+    }
+    Ok(())
+}
+
+// A crash between replacing the file and restarting leaves the old name on
+// the authenticated connection. On retry we still know to restart.
+fn generation(body: &str) -> String {
+    format!("hgl-v3-{:x}", Sha256::digest(body))
+}
+
+pub fn checked_name(conf: &str) -> Result<String> {
+    let (header, body) = conf.split_once('\n').context("unknown config")?;
+    let name = generation(body);
+    ensure!(
+        header == format!("server_name: {name}"),
+        "unmanaged or edited config"
+    );
+    Ok(name)
+}
+
+fn stream_limits(cfg: &Config) -> bool {
+    cfg.storage == StorageType::File
+        && cfg.max_messages == -1
+        && cfg.max_bytes == -1
+        && cfg.max_message_size == (nats::MAX_MESSAGE_BYTES + (64 << 10)) as i32
+        && cfg.duplicate_window == DUPLICATE_WINDOW
+        && cfg.discard == DiscardPolicy::Old
+        && !cfg.no_ack
+        && !cfg.sealed
+}
+
+pub async fn provision(js: &jetstream::Context, layout: &Layout, apply: bool) -> Result<()> {
+    if apply {
+        let mut made = 0;
+        layout
+            .apply(js, |_| made += 1)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        report!("layout applied, {made} created");
+    }
+    for row in &layout.streams {
+        let stream = js.get_stream(&row.name).await?;
+        let cfg = &stream.cached_info().config;
+        ensure!(
+            stream_limits(cfg)
+                && cfg.retention == RetentionPolicy::Limits
+                && cfg.max_messages_per_subject == -1
+                && cfg.allow_direct
+                && cfg.subjects == row.subjects
+                && cfg.max_age == MAX_AGE,
+            "common stream drift"
+        );
+    }
+    let req = js.get_stream(REQUESTS).await?;
+    let cfg = &req.cached_info().config;
+    ensure!(
+        stream_limits(cfg)
+            && cfg.max_messages_per_subject == -1
+            && cfg.retention == RetentionPolicy::WorkQueue
+            && cfg.max_age.is_zero()
+            && cfg.subjects == ["req.>", "_req.>"],
+        "request stream drift"
+    );
+    let reply = js.get_stream(REPLIES).await?;
+    let cfg = &reply.cached_info().config;
+    ensure!(
+        stream_limits(cfg)
+            && cfg.retention == RetentionPolicy::Limits
+            && cfg.max_messages_per_subject == 1
+            && cfg.max_age == DUPLICATE_WINDOW
+            && cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
+        "reply stream drift"
+    );
+    for u in layout.units.iter().filter(|u| u.identity.is_some()) {
+        let kv = js.get_key_value(nats::bucket(&u.unit)).await?;
+        let cfg = &kv.stream.cached_info().config;
+        ensure!(
+            cfg.storage == StorageType::File
+                && cfg.subjects == [format!("$KV.{}.>", nats::bucket(&u.unit))]
+                && cfg.retention == RetentionPolicy::Limits
+                && cfg.max_age.is_zero()
+                && cfg.max_bytes == -1
+                && cfg.max_messages == -1
+                && cfg.allow_direct
+                && cfg.allow_rollup
+                && cfg.deny_delete
+                && !cfg.deny_purge
+                && cfg.discard == DiscardPolicy::New
+                && !cfg.sealed
+                && !cfg.no_ack
+                && cfg.max_messages_per_subject == nats::HISTORY
+                && cfg.max_message_size == nats::MAX_DOC_BYTES as i32,
+            "bucket drift"
+        );
+    }
+    report!("stream and bucket layout verified");
+    Ok(())
+}
+
+pub fn endpoint(text: &str) -> Result<String> {
+    let config = crate::conf::parse(text).map_err(|_| anyhow!("invalid NATS configuration"))?;
+    ensure!(
+        config.repeated_keys().is_empty(),
+        "ambiguous NATS configuration"
+    );
+    let value = |k| {
+        config
+            .get(k)
+            .and_then(crate::conf::Value::as_str)
+            .context("missing endpoint")
+    };
+    let accounts = config.get("accounts").context("missing accounts")?;
+    ensure!(
+        accounts
+            .get("HUB")
+            .and_then(|a| a.get("users"))
+            .is_some_and(|u| u.items().len() == 1),
+        "unexpected administrators"
+    );
+    Ok(local_url(value("host")?, value("port")?.parse()?))
+}
+fn unspecified(addr: &str) -> bool {
+    addr.is_empty()
+        || addr
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
+}
+
+fn url_host(addr: &str) -> String {
+    let a = addr.trim_start_matches('[').trim_end_matches(']');
+    if a.contains(':') {
+        format!("[{a}]")
+    } else {
+        a.to_string()
+    }
+}
+
+/// The address a client on this host dials.
+pub fn connect_host(listen: &str) -> String {
+    if unspecified(listen) {
+        if listen.contains(':') {
+            std::net::Ipv6Addr::LOCALHOST.to_string()
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.to_string()
+        }
+    } else {
+        listen.trim_start_matches('[').trim_end_matches(']').into()
+    }
+}
+
+/// `nats://<host>:<port>` for clients on this host.
+pub fn local_url(listen: &str, port: u16) -> String {
+    format!("nats://{}:{port}", url_host(&connect_host(listen)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn urls() {
+        assert_eq!(local_url("192.0.2.10", 4222), "nats://192.0.2.10:4222");
+        assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
+        assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
+        assert_eq!(connect_host("::"), "::1");
+    }
+}

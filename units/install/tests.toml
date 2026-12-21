@@ -1,0 +1,24 @@
+# The release tests of install (file.tester.tests.v1, design/v3/5-build-and-change.md),
+# run whole on a build's artifacts. Until v3's tester reads it, `sh ci/v3-gate.sh
+# install` runs these tiers.
+repo = "hgl-ai"
+unit = "install"
+
+# No real time, no process, no hub.
+[[step]]
+name = "unit"
+run = "tar -xf artifacts/compile/install-tests.tar && cd units/install && tests/unit --skip fixtures:: --skip requests::tests --skip exec_input --skip backup_copies"
+needs = ["tool:tar"]
+time = "10m"
+
+[[step]]
+name = "contracts"
+run = "cd units/install && tests/contracts"
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration"
+needs = ["step:contracts", "tool:nats-server"]
+time = "20m"

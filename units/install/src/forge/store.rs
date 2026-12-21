@@ -1,0 +1,114 @@
+use anyhow::{Result, anyhow};
+use hgl_ai_kit::hub::nats::{REPLIES, REQUESTS, bucket};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+pub(super) fn required_streams() -> Result<Vec<String>> {
+    let layout = crate::hub::contracts()?;
+    Ok(layout
+        .streams
+        .iter()
+        .map(|s| s.name.clone())
+        .chain([REQUESTS.to_string(), REPLIES.to_string()])
+        .chain(
+            layout
+                .units
+                .iter()
+                .filter(|u| u.identity.is_some())
+                .map(|u| format!("KV_{}", bucket(&u.unit))),
+        )
+        .collect())
+}
+
+/// Record the logical size of every regular file, regardless of compression or sparse blocks.
+/// The PID belongs to the running server and is excluded from the archive.
+#[derive(Default)]
+pub(super) struct Inventory(pub(super) BTreeMap<PathBuf, u64>);
+
+impl Inventory {
+    pub(super) fn read(root: &Path) -> Result<Self> {
+        let mut inventory = Self::default();
+        inventory.walk(root, Path::new(""))?;
+        Ok(inventory)
+    }
+
+    fn walk(&mut self, root: &Path, relative: &Path) -> Result<()> {
+        let dir = root.join(relative);
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = relative.join(entry.file_name());
+            if name == Path::new("nats.pid") {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                self.walk(root, &name)?;
+            } else if metadata.is_file() && metadata.nlink() == 1 {
+                self.0.insert(name, metadata.len());
+            } else {
+                return Err(anyhow!(format!(
+                    "unexpected file type in hub store: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_hub(&self, root: &Path) -> Result<()> {
+        let required = required_streams()?;
+        let dir = Path::new("jetstream/HUB/streams");
+        if !required.is_empty()
+            && !required.iter().any(|name| {
+                ["meta.inf", "meta.sum"]
+                    .iter()
+                    .any(|file| self.0.get(&dir.join(name).join(file)).copied().unwrap_or(0) == 0)
+            })
+            && required
+                .iter()
+                .filter(|name| name.starts_with("KV_"))
+                .any(|bucket| {
+                    let messages = dir.join(bucket).join("msgs");
+                    self.0.iter().any(|(path, len)| {
+                        path.parent() == Some(messages.as_path())
+                            && path.extension() == Some(OsStr::new("blk"))
+                            && *len > 0
+                    })
+                })
+        {
+            return Ok(());
+        }
+        Err(anyhow!(format!(
+            "hub store {} is empty or incomplete ({} bytes): expected JetStream streams {} and persisted hub records; check the configured store directory",
+            root.display(),
+            self.bytes(),
+            required.join(", ")
+        )))
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.0.values().sum()
+    }
+
+    pub(super) fn verify_capture(&self, stage: &str, capture: &Self) -> Result<()> {
+        if self.0 == capture.0 {
+            return Ok(());
+        }
+        let changed = self
+            .0
+            .iter()
+            .find(|(path, len)| capture.0.get(*path) != Some(*len));
+        let detail = changed.map_or_else(
+            || "unexpected files".to_string(),
+            |(path, _)| format!("missing or changed file {}", path.display()),
+        );
+        Err(anyhow!(format!(
+            "incomplete hub store {stage}: captured {} of {} source bytes ({detail})",
+            capture.bytes(),
+            self.bytes()
+        )))
+    }
+}

@@ -1,0 +1,18 @@
+# Written by hgl-v3-linux
+[Unit]
+Description=HGL v3 bridge
+After=hgl-v3-nats.service
+ConditionFileIsExecutable=%h/.local/share/hgl-v3/bin/bridge
+
+[Service]
+Type=exec
+UMask=0077
+Environment=HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml
+ExecStart=%h/.local/share/hgl-v3/bin/bridge
+Restart=on-failure
+RestartSec=10
+StandardOutput=append:%h/.local/state/hgl-v3/logs/bridge.log
+StandardError=append:%h/.local/state/hgl-v3/logs/bridge.log
+
+[Install]
+WantedBy=default.target

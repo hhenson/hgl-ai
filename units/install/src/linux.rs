@@ -1,0 +1,437 @@
+// Linux observations and changes. Never echo command output or the profile.
+use anyhow::{Context, Result, anyhow, ensure};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use crate::{
+    Profile,
+    plan::{HUB, Manager, Paths, owned_dir},
+};
+
+pub struct Host<'a> {
+    profile: &'a Profile,
+    pub server: PathBuf,
+    runtime: String,
+}
+
+fn output(tool: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    ensure!(out.status.success(), "{tool} failed");
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn resources(
+    profile: &Profile,
+    memory: &str,
+    disk: &str,
+    used_memory: u64,
+    used_disk: u64,
+) -> Result<()> {
+    let available = memory
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|s| s.split_whitespace().next())
+        .context("memory availability")?
+        .parse::<u64>()?;
+    let free = disk
+        .lines()
+        .last()
+        .and_then(|s| s.split_whitespace().nth(3))
+        .context("disk availability")?
+        .parse::<u64>()?;
+    ensure!(
+        available.saturating_mul(1024) >= profile.memory_bytes().saturating_sub(used_memory)
+            && free.saturating_mul(1024) >= profile.file_bytes().saturating_sub(used_disk),
+        "insufficient free memory or disk for profile"
+    );
+    Ok(())
+}
+
+fn system_binary(path: &Path) -> Result<()> {
+    for p in path.ancestors() {
+        let m = p.symlink_metadata()?;
+        ensure!(
+            m.uid() == 0
+                && m.mode() & 0o022 == 0
+                && if p == path {
+                    m.is_file() && m.mode() & 0o111 != 0
+                } else {
+                    m.is_dir()
+                },
+            "unsafe system tool"
+        );
+    }
+    Ok(())
+}
+
+impl<'a> Host<'a> {
+    pub fn open(p: &'a Profile) -> Result<Self> {
+        ensure!(
+            output("uname", &["-s"])? == "Linux" && output("uname", &["-n"])? == p.machine,
+            "wrong machine"
+        );
+        let uid = p.uid.to_string();
+        ensure!(
+            output("id", &["-u"])? == uid && output("id", &["-un"])? == p.account,
+            "wrong service user"
+        );
+        let entry = output("getent", &["passwd", &uid])?;
+        let fields = entry.split(':').collect::<Vec<_>>();
+        ensure!(
+            fields.len() == 7
+                && fields[0] == p.account
+                && fields[2] == uid
+                && Path::new(fields[5]) == p.home
+                && matches!(fields[6], "/usr/sbin/nologin" | "/sbin/nologin"),
+            "wrong account registration"
+        );
+        for dir in p.home.ancestors().skip(1) {
+            owned_dir(dir, 0)?;
+        }
+        owned_dir(&p.home, p.uid)?;
+        let runtime = format!("/run/user/{uid}");
+        owned_dir(Path::new(&runtime), p.uid)?;
+        ensure!(
+            output("loginctl", &["show-user", &uid, "-p", "Linger", "--value"])? == "yes",
+            "linger required"
+        );
+        let server = ["/usr/bin/nats-server", "/usr/local/bin/nats-server"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|path| path.is_file())
+            .context("nats-server missing")?;
+        system_binary(&server)?;
+        system_binary(Path::new("/usr/bin/curl"))?;
+        ensure!(
+            output(server.to_str().unwrap(), &["-v"])?.starts_with("nats-server: v2."),
+            "expected nats-server v2"
+        );
+        let host = Self {
+            profile: p,
+            server,
+            runtime,
+        };
+        let version = host
+            .control(&["show", "-p", "Version", "--value"])
+            .context("user manager unavailable")?;
+        ensure!(!version.is_empty(), "user manager unavailable");
+        Ok(host)
+    }
+}
+impl crate::plan::Manager for Host<'_> {
+    fn control(&self, args: &[&str]) -> Result<String> {
+        let out = Command::new("systemctl")
+            .args(["--user", "--no-ask-password", "--no-pager"])
+            .args(args)
+            .env("HOME", &self.profile.home)
+            .env("XDG_RUNTIME_DIR", &self.runtime)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/bus", self.runtime),
+            )
+            .stdin(Stdio::null())
+            .output()?;
+        let text = String::from_utf8(out.stdout)?;
+        ensure!(
+            out.status.success()
+                || (args[0] == "show"
+                    && out.status.code() == Some(4)
+                    && text.lines().any(|s| s == "LoadState=not-found")),
+            "user manager {} failed",
+            args[0]
+        );
+        Ok(text.trim().to_owned())
+    }
+
+    fn server(&self) -> &Path {
+        &self.server
+    }
+    fn url(&self) -> String {
+        crate::hub::local_url(&self.profile.listen.to_string(), self.profile.client)
+    }
+    fn health(&self, paths: &Paths) -> Result<()> {
+        health(self.profile, paths)
+    }
+    fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()> {
+        resources(
+            self.profile,
+            &fs::read_to_string("/proc/meminfo")?,
+            &output("df", &["-Pk", paths.root.to_str().unwrap()])?,
+            used_memory,
+            used_disk,
+        )
+    }
+
+    fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
+        paths.managed.check_store(&paths.root)?;
+        let mut pid = None;
+        for role in crate::plan::services() {
+            let path = paths.unit(role);
+            let state = self.control(&[
+                "show",
+                "--all",
+                path.file_name().unwrap().to_str().unwrap(),
+                "-p",
+                "LoadState,FragmentPath,DropInPaths,ActiveState,MainPID,UnitFileState,Id",
+            ])?;
+            let running = manager(&state, &path, role == HUB, installed)?;
+            if role == HUB {
+                pid = running;
+            }
+        }
+        let conf = paths.root.join("nats.conf");
+        // Even a process that has not bound its sockets yet must not be duplicated.
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let path = entry.path();
+            if fs::read_to_string(path.join("comm")).is_ok_and(|s| s.trim() == "nats-server")
+                && path.metadata().is_ok_and(|m| m.uid() == self.profile.uid)
+            {
+                ensure!(pid == Some(id), "unexpected server under service account");
+            }
+        }
+        if let Some(id) = pid {
+            let process = PathBuf::from(format!("/proc/{id}"));
+            ensure!(
+                process.metadata()?.uid() == self.profile.uid
+                    && fs::read_link(process.join("exe"))? == self.server
+                    && fs::read(process.join("cmdline"))?
+                        == format!("{}\0-c\0{}\0", self.server.display(), conf.display())
+                            .as_bytes()
+                    && paths
+                        .managed
+                        .read(&paths.root.join("nats.pid"))?
+                        .is_some_and(|s| s.trim() == id.to_string()),
+                "unknown hub process"
+            );
+        }
+        listeners(self.profile, &output("ss", &["-H", "-ltnp"])?, pid)?;
+        if pid.is_none() {
+            // Also catch a wrong client address or a socket bound without listen().
+            for (addr, port) in [
+                (self.profile.listen, self.profile.client),
+                (self.profile.loopback, self.profile.monitor),
+            ] {
+                std::net::TcpListener::bind((addr, port))
+                    .context("cannot bind requested endpoint")?;
+            }
+        }
+        std::net::TcpListener::bind((self.profile.loopback, self.profile.local))
+            .context("reserved console port in use")?;
+        Ok(pid)
+    }
+}
+
+pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
+    let read = |endpoint: &str| -> Result<serde_json::Value> {
+        let url = format!("http://{}/{endpoint}", p.monitor_addr());
+        let response = output(
+            "/usr/bin/curl",
+            &["-q", "-fsS", "--noproxy", "*", "--max-time", "10", &url],
+        )?;
+        Ok(serde_json::from_str(&response)?)
+    };
+    ensure!(
+        read("healthz?js-enabled-only=true")?["status"] == "ok",
+        "JetStream health failed"
+    );
+    let varz = read("varz")?;
+    let config = &varz["jetstream"]["config"];
+    ensure!(
+        config["max_memory"] == p.memory_bytes()
+            && config["max_storage"] == p.file_bytes()
+            && config["store_dir"] == paths.root.join("store/jetstream").to_str().unwrap(),
+        "unexpected live JetStream limits or path"
+    );
+    report!("server healthy, storage bounds verified");
+    Ok(())
+}
+
+pub(crate) fn manager(
+    text: &str,
+    expected: &Path,
+    hub: bool,
+    installed: bool,
+) -> Result<Option<u32>> {
+    let fields = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .collect::<BTreeMap<_, _>>();
+    let get = |key| {
+        fields
+            .get(key)
+            .copied()
+            .ok_or_else(|| anyhow!("user manager missing {key}"))
+    };
+    ensure!(
+        get("Id")? == expected.file_name().unwrap().to_str().unwrap()
+            && get("DropInPaths")?.is_empty(),
+        "unexpected unit alias or overrides"
+    );
+    if get("LoadState")? == "not-found" {
+        ensure!(
+            !installed
+                && fields.get("MainPID").is_none_or(|pid| *pid == "0")
+                && get("ActiveState")? == "inactive",
+            "missing or unknown service"
+        );
+        return Ok(None);
+    }
+    let pid = get("MainPID")?.parse::<u32>()?;
+    ensure!(
+        get("LoadState")? == "loaded"
+            && Path::new(get("FragmentPath")?) == expected
+            && expected.is_file(),
+        "foreign service definition"
+    );
+    if !hub {
+        ensure!(
+            get("UnitFileState")? == "disabled",
+            "application already enabled"
+        );
+    }
+    match (get("ActiveState")?, pid) {
+        ("inactive" | "failed", 0) => Ok(None),
+        ("active", 1..) if hub => Ok(Some(pid)),
+        _ => anyhow::bail!("unexpected service state"),
+    }
+}
+
+fn listeners(p: &Profile, text: &str, pid: Option<u32>) -> Result<()> {
+    let mut seen = Vec::new();
+    for line in text.lines() {
+        let endpoint = line
+            .split_whitespace()
+            .nth(3)
+            .context("unreadable socket table")?;
+        let (addr, port) = endpoint.rsplit_once(':').context("unreadable listener")?;
+        let port = port.parse::<u16>()?;
+        if p.ports().contains(&port) {
+            ensure!(port != p.local, "reserved console port in use");
+            let id = pid.context("port occupied")?;
+            let expected = if port == p.client {
+                p.listen
+            } else {
+                p.loopback
+            };
+            ensure!(
+                addr == expected.to_string()
+                    && line.contains(&format!("pid={id},"))
+                    && line.matches("pid=").count() == 1
+                    && !seen.contains(&port),
+                "foreign listener"
+            );
+            seen.push(port);
+        }
+    }
+    ensure!(pid.is_none() || seen.len() == 2, "missing hub endpoint");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Profile {
+        Profile {
+            machine: "fixture".into(),
+            account: "svc".into(),
+            uid: 42,
+            home: "/srv/example".into(),
+            host: "work".into(),
+            loopback: std::net::Ipv4Addr::LOCALHOST,
+            listen: "10.0.0.8".parse().unwrap(),
+            client: 18001,
+            local: 18002,
+            monitor: 18003,
+            memory_mib: 128,
+            file_mib: 256,
+            other_hosts: vec![],
+            remove_hosts: vec![],
+        }
+    }
+
+    #[test]
+    fn absent_user_manager_and_conflicting_units_fail_closed() {
+        let path = Path::new("hgl-v3-nats.service");
+        let state = "Id=hgl-v3-nats.service\nDropInPaths=\nLoadState=not-found\nActiveState=inactive\nMainPID=0";
+        assert!(manager("", path, true, false).is_err());
+        assert_eq!(manager(state, path, true, false).unwrap(), None);
+        assert!(manager(state, path, true, true).is_err());
+        assert!(manager(&state.replace("not-found", "masked"), path, true, false).is_err());
+        assert!(
+            manager(
+                &state.replace("DropInPaths=", "DropInPaths=unknown"),
+                path,
+                true,
+                false
+            )
+            .is_err()
+        );
+        assert!(manager(&state.replace("MainPID=0", "MainPID=42"), path, true, false).is_err());
+    }
+
+    #[test]
+    fn ports_are_exclusive_to_the_manager_pid() {
+        let p = profile();
+        let table = "LISTEN 0 64 10.0.0.8:18001 *:* users:((\"nats-server\",pid=72,fd=3))
+LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
+        listeners(&p, table, Some(72)).unwrap();
+        assert!(listeners(&p, &table.replace("18003", "18002"), Some(72)).is_err());
+        assert!(listeners(&p, table, None).is_err());
+        assert!(listeners(&p, table, Some(2)).is_err());
+        assert!(listeners(&p, &table.replace("127.0.0.1", "0.0.0.0"), Some(72)).is_err());
+        assert!(listeners(&p, "LISTEN 0 64 *:18002 *:*", None).is_err());
+        assert!(listeners(&p, "", Some(72)).is_err());
+        listeners(&p, "LISTEN 0 64 *:12345 *:*", None).unwrap();
+    }
+
+    #[test]
+    fn private_endpoints_and_available_resources() {
+        let mut p = profile();
+        p.validate().unwrap();
+        p.loopback = p.listen;
+        assert!(p.validate().is_err());
+        p = profile();
+        p.local = p.client;
+        assert!(p.validate().is_err());
+        p = profile();
+        p.listen = "0.0.0.0".parse().unwrap();
+        assert!(p.validate().is_err());
+        p = profile();
+        let memory = "MemAvailable:  131072 kB";
+        let disk = "fs 400000 0 262144 0% /";
+        resources(&p, memory, disk, 0, 0).unwrap();
+        p.file_mib += 1;
+        assert!(resources(&p, memory, disk, 0, 0).is_err());
+        resources(&p, memory, disk, 0, 1 << 20).unwrap();
+        p.file_mib -= 1;
+        p.memory_mib += 1;
+        assert!(resources(&p, memory, disk, 0, 0).is_err());
+        resources(&p, memory, disk, 1 << 20, 0).unwrap();
+        p.file_mib = 0;
+        assert!(p.validate().is_err());
+        p.memory_mib = 4096;
+        p.file_mib = 65536;
+        p.validate().unwrap();
+        p.memory_mib += 1;
+        assert!(p.validate().is_err());
+        p.memory_mib -= 1;
+        p.file_mib += 1;
+        assert!(p.validate().is_err());
+        p = profile();
+        p.home = "/srv/../elsewhere".into();
+        assert!(p.validate().is_err());
+    }
+}
