@@ -1,4 +1,5 @@
 use super::*;
+mod closures;
 
 #[tokio::test(start_paused = true)]
 async fn created_head_is_the_opening_when_the_branch_moves_during_post() {
@@ -454,7 +455,7 @@ async fn claim_replay_only_rebases_counts_that_include_the_opening() {
     }
 }
 
-async fn bound_after_empty_opening(actor: u64) -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
+async fn empty_claim(actor: u64) -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge {
         opening: BASE,
@@ -467,6 +468,11 @@ async fn bound_after_empty_opening(actor: u64) -> (MemoryHub, Arc<StdMutex<Forge
         apply(&ingress, &ready_note(&ingress)).await,
         Handled::Stuck(_)
     ));
+    (bus, state, ingress)
+}
+
+async fn bound_after_empty_opening(actor: u64) -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
+    let (bus, state, ingress) = empty_claim(actor).await;
     let c = first_change(&ingress, &state);
     state.lock().unwrap().timeline[0]["user"]["id"] = json!(actor);
     assert_eq!(apply(&ingress, &c).await, Handled::Done);
@@ -475,17 +481,21 @@ async fn bound_after_empty_opening(actor: u64) -> (MemoryHub, Arc<StdMutex<Forge
 }
 
 fn lifecycle(state: &StdMutex<Forge>, action: &str) -> Request {
+    lifecycle_at(state, action, if action == "closed" { 83 } else { 84 })
+}
+
+fn lifecycle_at(state: &StdMutex<Forge>, action: &str, id: u64) -> Request {
     let mut f = state.lock().unwrap();
     let row = match action {
         "closed" => {
             f.pulls[1]["state"] = json!("closed");
             f.pulls[1]["closed_at"] = json!(DATE);
-            json!({"id":83,"type":"close","created_at":DATE})
+            json!({"id":id,"type":"close","created_at":DATE})
         }
         "reopened" => {
             f.pulls[1]["state"] = json!("open");
             f.pulls[1]["closed_at"] = Value::Null;
-            json!({"id":84,"type":"reopen","created_at":DATE})
+            json!({"id":id,"type":"reopen","created_at":DATE})
         }
         _ => unreachable!(),
     };

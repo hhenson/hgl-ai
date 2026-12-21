@@ -335,7 +335,7 @@ impl Ingress {
             // Ready. Keep the exact tip and retry the entire snapshot
             // before exposing a head or a thread count for the old tip.
             if let Some(row) = assignment {
-                row.replay_claim(hub, repo, number, &item).await?;
+                row.recover_claim(hub, repo, number, &item).await?;
                 let tip = row
                     .branch_tip(repo)
                     .await
@@ -426,7 +426,15 @@ impl Delivery {
             };
             if local(&payload[key]) && local(&item) {
                 let empty_opening = if item["state"] == "closed" {
-                    record::saved_opening(ingress.hub.as_ref(), repo, number).await?
+                    let hub = ingress.hub.as_ref();
+                    let saved = record::saved_opening(hub, repo, number).await?;
+                    if saved.is_none()
+                        && let Some(row) = ingress.ready.iter().find(|row| row.tracks(repo, &item))
+                    {
+                        row.recover_claim(hub, repo, number, &item).await?
+                    } else {
+                        saved
+                    }
                 } else {
                     empty_opening
                 };

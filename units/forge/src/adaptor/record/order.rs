@@ -60,6 +60,35 @@ pub(super) fn progress(cursor: &Value) -> Outcome<sync::Progress> {
     }
 }
 
+// A closure can be published before the preceding reopen. Fold the
+// provisional observation and the stored pull ref into the pending
+// visits without advancing either provider position.
+pub(super) fn close_progress(previous: &Value, value: &mut Value) -> Outcome<()> {
+    if previous.get("progress").is_none() {
+        return Ok(());
+    }
+    let mut seen = progress(previous)?;
+    let anchor = crate::sha_at(previous, "/open_head")
+        .or_else(|| crate::sha_at(previous, "/closed_head"))
+        .or_else(|| crate::sha_at(previous, "/create_head"));
+    for head in [
+        crate::sha_at(previous, "/observed_head"),
+        crate::sha_at(value, "/closed_head"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if seen.moves.last().map(String::as_str).or(anchor) != Some(head) {
+            if seen.moves.is_empty() {
+                seen.gap_start = anchor.map(str::to_owned);
+            }
+            seen.moves.push(head.to_owned());
+        }
+    }
+    value["progress"] = json!(seen);
+    Ok(())
+}
+
 // A signed push may arrive on either side of the closure publication.
 // Read its opening without treating the closed branch as a live move.
 pub(in crate::adaptor) async fn saved_opening(

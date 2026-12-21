@@ -108,6 +108,9 @@ head needs a new push ID. If the timeline lags the live PR, Ready retries.
 Before any Ready publication, including a same-head supplement, the
 adaptor matches the timeline to the branch updates in the repository
 activity feed since PR creation. An opening may have no push row.
+While a PR is closed, branch updates appear only in the activity feed.
+An ordered close and reopen can account for those updates before the
+next push row. They count as visits and cannot supply a push ID.
 Missing or inconsistent history defers publication. The pending batch
 saves both the timeline position and the branch update count.
 
@@ -194,6 +197,10 @@ push could restore an obsolete head and count a move twice. For an
 unmerged PR, the close timeline ID distinguishes closures that share a
 `closed_at` timestamp. The adaptor reads `refs/pull/N/head` on first
 observation of a closed PR and reuses the recorded head for that closure.
+Closing preserves both pending observations and the closing head.
+If the PR closed before its first open read, a late sync can recover
+the empty opening from the saved create response after checking the PR
+number, repository, branches, writer and task marker.
 Missing or conflicting ref or timeline evidence fails the read for retry.
 A fork sync uses only the base repository's current PR. A merge outside
 `main_branch` records an ordinary closure.

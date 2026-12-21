@@ -621,11 +621,9 @@ impl Record {
                 let previous = last.as_ref().map(|d| &d.value).unwrap_or(&Value::Null);
                 self.advance_progress(previous, &mut value)?;
             } else if value.get("closed_head").is_some()
-                && let Some(progress) = last.as_ref().and_then(|doc| doc.value.get("progress"))
+                && let Some(doc) = &last
             {
-                // Closing changes the lifecycle, not the PR's opening
-                // or the positions already proved in its histories.
-                value["progress"] = progress.clone();
+                order::close_progress(&doc.value, &mut value)?;
             }
             match last {
                 Some(doc) if doc.value == value => return Ok(()),

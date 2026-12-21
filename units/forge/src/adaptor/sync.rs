@@ -186,6 +186,7 @@ struct Target {
     head: Option<String>,
     created: DateTime<FixedOffset>,
     title_change: Option<DateTime<FixedOffset>>,
+    after_reopen: bool,
 }
 
 enum Source {
@@ -251,12 +252,30 @@ async fn pushes(
     let mut exact = Vec::new();
     let mut targets = Vec::new();
     let mut title_change = None;
+    let mut close = None;
+    let mut reopen = None;
     let mut first_by_opener = None;
     let mut latest = None;
     let mut latest_exact = None;
     let mut latest_omitted = None;
     for row in timeline.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {
+            // Only a complete close/reopen pair between push rows can
+            // explain branch activity with no PR timeline counterpart.
+            if matches!(row["type"].as_str(), Some("close" | "reopen")) {
+                let status = id(&row["id"]).map_err(|_| UPSTREAM)?;
+                let at = date(&row["created_at"]).ok_or(UPSTREAM)?;
+                if row["type"] == "close" {
+                    reopen = None;
+                    close =
+                        (status > ids.last().copied().unwrap_or_default()).then_some((status, at));
+                } else if let Some((prior, closed_at)) = close.take()
+                    && status > prior
+                    && at >= closed_at
+                {
+                    reopen = Some((status, at));
+                }
+            }
             if row["type"] == "change_title"
                 && let (Ok(id), Some(at)) = (id(&row["id"]), date(&row["created_at"]))
             {
@@ -271,6 +290,10 @@ async fn pushes(
         }
         let author = actor(&row["user"]).ok_or(UPSTREAM)?;
         let created = date(&row["created_at"]).ok_or(UPSTREAM)?;
+        close = None;
+        let after_reopen = reopen
+            .take()
+            .is_some_and(|(status, at)| status < row_id && at <= created);
         // Forgejo inserts the comment and updates the issue in separate
         // writes. The signed revision bounds the read. The record itself
         // supplies the durable identity and exact target.
@@ -293,6 +316,7 @@ async fn pushes(
                 id: row_id,
                 head: push.commit_ids.last().cloned(),
                 created,
+                after_reopen,
                 title_change: title_change
                     .take()
                     .filter(|(id, _)| *id > progress.through && *id < row_id)
@@ -311,7 +335,7 @@ async fn pushes(
                     && author == opener
                     && !push.is_force_push
                 {
-                    first_by_opener = Some(row_id);
+                    first_by_opener = Some((row_id, after_reopen));
                 } else {
                     exact.push((row_id, commit.clone()));
                 }
@@ -359,7 +383,9 @@ async fn pushes(
     if matches!(source, Source::Hook(_)) && latest_omitted >= latest_exact {
         return Err(UPSTREAM);
     }
-    if first_by_opener == Some(last) {
+    if let Some((id, after_reopen)) = first_by_opener
+        && id == last
+    {
         // Opening snapshots and genuine first pushes have the same timeline
         // shape. Corroborate a real ref update using the repository feed.
         creation::prove_first_push(
@@ -368,8 +394,8 @@ async fn pushes(
             pr,
             opener,
             pull,
-            head,
             progress.empty_opening.as_deref(),
+            after_reopen,
         )
         .await?;
         exact.push((last, head.to_owned()));

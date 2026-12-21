@@ -46,23 +46,30 @@ pub(super) async fn prove_first_push(
     pr: u64,
     opener: i64,
     pull: &Value,
-    head: &str,
     empty_opening: Option<&str>,
+    after_reopen: bool,
 ) -> Result<(), StatusCode> {
     let history = history(repo, api, pr, opener, pull)
         .await?
         .reconcile(empty_opening)?;
-    let first = history.updates.first().ok_or(UPSTREAM)?;
-    if first["act_user_id"].as_i64() != Some(opener) || transition(first, &history.initial)? != head
-    {
-        return Err(UPSTREAM);
+    let mut tip = history.initial;
+    for action in &history.updates {
+        tip = transition(action, &tip)?;
+        if pull["head"]["sha"] == tip {
+            return (action["act_user_id"].as_i64() == Some(opener))
+                .then_some(())
+                .ok_or(UPSTREAM);
+        }
+        if !after_reopen {
+            break;
+        }
     }
-    Ok(())
+    Err(UPSTREAM)
 }
 
 // The live ref can visit B repeatedly while the timeline still ends at
-// an earlier B. Match every post-opening ref update, in order, against
-// the independent push rows before using the final ID for a binding.
+// an earlier B. Check the full chain of ref updates and match every
+// PR push in order before using the final ID for a binding.
 pub(super) async fn prove_current(
     repo: &ForgejoForge,
     api: &str,
@@ -77,15 +84,15 @@ pub(super) async fn prove_current(
         .reconcile(progress.empty_opening.as_deref())?;
     // Forgejo can include an opening snapshot as the first pull_push.
     // An empty range occupies a row but supplies no target.
-    let targets = match targets {
+    let mut remaining = match targets {
         [opening, rest @ ..]
-            if rest.len() == updates.len()
-                && opening.head.as_ref().is_none_or(|head| head == &initial) =>
+            if !opening.after_reopen
+                && (opening.head.as_ref() == Some(&initial)
+                    || (opening.head.is_none() && rest.len() == updates.len())) =>
         {
             rest
         }
-        rows if rows.len() == updates.len() => rows,
-        _ => return Err(UPSTREAM),
+        rows => rows,
     };
     let mut tip = initial;
     let mut visits = 0;
@@ -94,7 +101,21 @@ pub(super) async fn prove_current(
     // opening. Never count the opening itself as a pending ref move.
     let mut indexed = progress.indexed.clone();
     let mut first = true;
-    for (action, target) in updates.iter().zip(targets) {
+    let mut unmatched = false;
+    for action in &updates {
+        let (target, rest) = remaining.split_first().ok_or(UPSTREAM)?;
+        let next = transition(action, &tip)?;
+        // Forgejo omits push comments while closed. Only the first
+        // push after reopening permits intervening ref updates. Consume
+        // its first matching action, never skip a visit to fit a return.
+        let matched = target.head.as_ref().is_none_or(|head| head == &next);
+        if matched {
+            remaining = rest;
+        } else if !target.after_reopen {
+            return Err(UPSTREAM);
+        } else if target.id > progress.through {
+            unmatched = true;
+        }
         // Only the first transition beyond the saved position can
         // explain a revision at the preceding head without a return.
         // An earlier title row cannot identify a snapshot in the
@@ -102,7 +123,8 @@ pub(super) async fn prove_current(
         // later target passes the visit checks below.
         if first && target.id > progress.through {
             first = false;
-            if let Some(&at) = progress.revisions.get(&tip)
+            if matched
+                && let Some(&at) = progress.revisions.get(&tip)
                 && (at < target.created
                     || (at == target.created
                         && target.title_change == Some(at)
@@ -113,10 +135,7 @@ pub(super) async fn prove_current(
                 indexed.remove(&tip);
             }
         }
-        tip = transition(action, &tip)?;
-        if target.head.as_ref().is_some_and(|head| head != &tip) {
-            return Err(UPSTREAM);
-        }
+        tip = next;
         // The ref transition supplies the target even if the timeline
         // range was empty. It still counts as a visit in the gap.
         if target.id > progress.through {
@@ -131,10 +150,14 @@ pub(super) async fn prove_current(
             }
         }
     }
-    if pull["head"]["sha"] != tip {
+    if !remaining.is_empty() || pull["head"]["sha"] != tip {
         return Err(UPSTREAM);
     }
-    if !indexed.is_empty() || !pending.is_empty() || !progress.identifies_visit(&tip, visits) {
+    if !indexed.is_empty()
+        || !pending.is_empty()
+        || (unmatched && visits > 1)
+        || !progress.identifies_visit(&tip, visits)
+    {
         return Ok(None);
     }
     Ok(Some(updates.len() as u64))

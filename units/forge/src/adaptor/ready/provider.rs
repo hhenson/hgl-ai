@@ -17,17 +17,17 @@ impl Assignment {
 
     // A scan or sync may recover this PR before the next Ready attempt.
     // Only import the claim's observations after verifying its marker.
-    pub(in crate::adaptor) async fn replay_claim(
+    pub(in crate::adaptor) async fn recover_claim(
         &self,
         hub: &dyn Hub,
         repo: &ForgejoForge,
         number: u64,
         pull: &Value,
-    ) -> std::result::Result<(), axum::http::StatusCode> {
+    ) -> std::result::Result<Option<String>, axum::http::StatusCode> {
         let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
         let key = super::binding_key(&self.repo, self.issue);
         let Some(doc) = hub.doc_get(&key).await.map_err(|_| unavailable)? else {
-            return Ok(());
+            return Ok(None);
         };
         let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unavailable)?;
         if !intent.unsent
@@ -36,11 +36,17 @@ impl Assignment {
             && intent.repository == repo.full(&self.repo)
             && intent.issue == self.issue
             && intent.writer_id == self.writer_id
-            && intent.matches(number, pull)
+            && intent.matches_identity(number, pull)
         {
-            intent.replay_tips(hub, repo, number, pull).await?;
+            if pull["state"] == "open" && pull["merged"] == false {
+                intent.replay_tips(hub, repo, number, pull).await?;
+            } else if pull["state"] == "closed" && intent.created == Some(number) {
+                // A late sync needs the verified 201 even if no open
+                // read imported the claim. Never replay tips while closed.
+                return Ok(intent.empty_opening);
+            }
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -234,13 +240,15 @@ impl Ready<'_> {
 
 impl Intent {
     fn matches(&self, number: u64, pull: &Value) -> bool {
+        pull["state"] == "open" && pull["merged"] == false && self.matches_identity(number, pull)
+    }
+
+    fn matches_identity(&self, number: u64, pull: &Value) -> bool {
         ["head", "base"].iter().all(|side| {
             pull[*side]["repo"]["full_name"]
                 .as_str()
                 .is_some_and(|s| s.eq_ignore_ascii_case(&self.repository))
         }) && pull["number"] == number
-            && pull["state"] == "open"
-            && pull["merged"] == false
             && pull["user"]["id"] == self.writer_id
             && pull["head"]["ref"] == self.branch
             && pull["base"]["ref"] == self.base
