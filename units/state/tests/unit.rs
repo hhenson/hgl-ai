@@ -1208,6 +1208,52 @@ async fn owner_wait_requires_a_target_for_each_coalesced_sendback() {
 }
 
 #[tokio::test]
+async fn owner_wait_needs_an_open_target_for_a_late_sendback() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for (closed, head_only) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, mut start, mut end] = worker_turn("sendback", "coordinator");
+        start["body"]["start_head"] = json!(b);
+        end["body"]["start_head"] = json!(b);
+        end["body"]["end_head"] = json!(b);
+        let mut route = decision("sendback", 115923);
+        route["body"]["note"]["id"] = taken["body"]["note"].clone();
+        route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":b});
+        if head_only {
+            route["env"]["about"].as_object_mut().unwrap().remove("pr");
+        }
+        apply(&p, &c, forge_pr_at("opened", &a), 1).await;
+        apply(&p, &c, ready_for(12, &a), 2).await;
+        apply(&p, &c, forge_pr_at("synchronized", &b), 3).await;
+        if closed {
+            apply(&p, &c, close_at(&b), 4).await;
+        }
+        apply(&p, &c, park(), 5).await;
+        apply(&p, &c, taken, 6).await;
+        apply(&p, &c, start, 7).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "FIXING");
+        let restored = Projector::default();
+        for handler in [&p, &restored] {
+            apply(handler, &c, end.clone(), 8).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task.get("pr").is_none(), closed);
+            assert_eq!(task["state"]["for"], "owner");
+        }
+        for handler in [&restored, &Projector::default()] {
+            apply(handler, &c, route.clone(), 9).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task["slot"]["seq"], 115923);
+            if closed {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_wait_rechecks_a_sendback_target_at_admission() {
     let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
     for (pushed, push_place, park_first, delivery_head) in [

@@ -198,6 +198,7 @@ pub(super) struct Work {
     workers: BTreeMap<String, Value>,
     waiting: BTreeMap<Wait, (String, String)>,
     holds: BTreeSet<String>,
+    had_pr: bool,
     landing: bool,
     fixing: bool,
     done: bool,
@@ -436,9 +437,13 @@ impl Work {
             .zip(self.row["pr"]["head"].as_str())
             .is_none_or(|(given, selected)| given == selected)
     }
-    // The checkout's start_head cannot identify the requested revision.
+    // A task can receive task-only decisions before its first PR. Losing
+    // the selection on closure must not make old PR work task-only again.
     fn requires_target(&self, kind: &str) -> bool {
-        matches!(kind, "sendback" | "review" | "signoff") && self.row["pr"]["head"].is_string()
+        self.had_pr && matches!(kind, "sendback" | "review" | "signoff")
+    }
+    fn confirms_target(&self, head: Option<&str>) -> bool {
+        head.is_some_and(|h| self.row["pr"]["head"] == h)
     }
     fn ready(&mut self, place: u64) {
         self.unblock(place);
@@ -474,7 +479,8 @@ impl Work {
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let current = current && self.matches_head(e);
-                let confirmed = current && (!self.requires_target(action) || e.head().is_some());
+                let confirmed =
+                    current && (!self.requires_target(action) || self.confirms_target(e.head()));
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -539,7 +545,9 @@ impl Work {
                 match kind {
                     _ if primary && !current => {}
                     _ if self.requires_target(kind) => {
-                        if target.head.is_some() || (primary && e.head().is_some()) {
+                        if self.confirms_target(target.head.as_deref())
+                            || (primary && self.confirms_target(e.head()))
+                        {
                             self.unblock(origin);
                         } else {
                             unconfirmed = Some(origin);
@@ -901,6 +909,7 @@ impl Work {
             remove(&mut self.row, &["pr", "round"]);
         }
         if let Some(pr) = pr {
+            self.had_pr = true;
             self.row["pr"] = pr;
         }
         true
