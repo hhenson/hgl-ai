@@ -208,7 +208,7 @@ fn a_pin_worker_without_an_account_removes_its_place() {
     pin["turn_id"] = json!("20261219T110000Z-host-a-pin-demo-12-1-1");
     pin["seat"]["role"] = json!("pin");
     pin["role"] = json!("pin-updater");
-    pin["binding"] = json!({"number":1,"host":"host-a"});
+    pin["binding"] = json!({"number":1,"host":"host-a","later":true});
     pin.as_object_mut().unwrap().remove("handoff");
     let r = f.turn(&pin);
     assert_eq!(
@@ -306,6 +306,7 @@ fn a_gone_without_its_error_or_a_bare_key_is_not_a_removal() {
     let f = Fixture::new();
     for (answer, exit) in [
         (json!({"code":"gone"}), 1),
+        (json!({"code":"gone","error":"gone","id":42}), 1),
         (json!({"key":"host-a=demo=12"}), 0),
         (
             json!({"key":"host-a=demo=12","dir":"d","freed_bytes":0,"deregistered":true,"marked":false}),
@@ -346,12 +347,39 @@ fn a_v3_recipient_must_be_this_worker_before_any_removal() {
     login["seat"]["role"] = json!("pin");
     login["role"] = json!("pin-updater");
     login["binding"] = json!({"number":1,"host":"host-a","profile":"login-b"});
-    for req in [no_head, login] {
+    let mut no_recipient = landed();
+    no_recipient["notes"][0]["note"]["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("to");
+    let mut false_recipient = landed();
+    false_recipient["notes"][0]["note"]["env"]["to"] = json!(false);
+    let mut null_handoff = landed();
+    null_handoff["handoff"] = Value::Null;
+    let mut done = landed();
+    done["handoff"]["record"]["model"]["done"] = json!(42);
+    let mut long = landed();
+    long["handoff"]["record"]["model"]["next"] = json!("x".repeat(4001));
+    let mut index = login.clone();
+    index["binding"] = json!({"number":1,"host":"host-a","index":-1});
+    for req in [
+        no_head,
+        login,
+        no_recipient,
+        false_recipient,
+        null_handoff,
+        done,
+        long,
+        index,
+    ] {
         assert!(f.refused(&req)["error"].is_string());
     }
+    // No malformed request reaches tree.
     assert!(f.removals().is_empty());
+    assert!(f.remove.runs().is_empty());
     let r = f.turn(&to(
-        json!({"kind":"worker","role":"impl","repo":"demo","issue":12}),
+        json!({"kind":"worker","role":"impl","repo":"demo","issue":12,
+        "later":{"x":[1,2]}}),
     ));
     assert_eq!(r, example()["result"]);
 }

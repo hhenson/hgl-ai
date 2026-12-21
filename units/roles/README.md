@@ -55,14 +55,16 @@ The bridge publishes it and the forge posts it. No task round end runs.
 
 The coordinator's `note.landed` or `note.closed` for a worker starts its
 last turn. The note comes alone, names the task by repository and issue
-(a landing's PR number is its own) and the coordinator as sender. A
-`to_parts` recipient must be this worker; it conflicts with a `to`. A
+(a landing's PR number is its own) and the coordinator as sender. It names
+its recipient once: a legacy seat name in `to`, or `to_parts` naming
+this worker by kind, role, repository and issue. Parts a reader does not
+know are ignored (V5). A
 control seat, another task or recipient, or another sender is refused,
 as is a handoff record that a turn would refuse. The turn runs no model
 or seat adaptor and starts no checkout. Implementors, reviewers and pin
 workers close from the task's tree, a debugger and a test writer from
-their own tree of the place. A pin worker's binding names its host and
-number alone.
+their own tree of the place. A pin worker's binding has no login or run
+field.
 
 An owed round end, in the request or the handoff record, fails the turn
 and keeps the place: a closing note cannot erase it. Otherwise the role

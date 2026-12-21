@@ -79,9 +79,14 @@ pub fn check_handoff(h: &Value) -> Result<()> {
                     .iter()
                     .all(|i| i.as_str().is_some_and(|s| crate::check_head(s).is_ok()))))
             && role.get("owed").is_none_or(Value::is_boolean)
-            && h["record"]
-                .get("model")
-                .is_none_or(|m| m["turn"].as_str().is_some_and(turn_id))
+            && h["record"].get("model").is_none_or(|m| {
+                m["turn"].as_str().is_some_and(turn_id)
+                    && ["done", "next", "open", "found"].iter().all(|k| {
+                        m.get(*k)
+                            .is_none_or(|t| t.as_str().is_some_and(|t| t.chars().count() <= 4000))
+                    })
+                    && m.get("layer").is_none_or(Value::is_array)
+            })
             && role["head"]
                 .as_str()
                 .is_some_and(|s| crate::check_head(s).is_ok()),

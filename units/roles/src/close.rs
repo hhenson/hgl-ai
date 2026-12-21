@@ -38,6 +38,29 @@ fn closing_kind(note: &Value) -> bool {
         .is_some_and(|k| CLOSING.contains(&k))
 }
 
+/// The login and run fields that a host-only pin binding never has.
+const PIN_REFUSES: [&str; 8] = [
+    "account", "model", "session", "runtime", "family", "level", "profile", "effort",
+];
+
+/// The note is addressed to this worker in exactly one form: a legacy seat
+/// name in `to`, or `to_parts` naming this worker by kind, role (with its
+/// stage), repository and issue. Parts that a reader does not know are
+/// ignored (V5); a name conflicts with a worker's parts.
+fn addressed(env: &Value, seat: &Value) -> bool {
+    match (env.get("to"), env.get("to_parts")) {
+        (Some(to), None) => text(to, r"^[a-z0-9][a-z0-9_-]{0,31}$"),
+        (None, Some(p)) => {
+            p["kind"] == "worker"
+                && p.get("name").is_none()
+                && ["role", "repo", "issue"]
+                    .iter()
+                    .all(|k| p.get(*k).is_some() && p[*k] == seat[*k])
+        }
+        _ => false,
+    }
+}
+
 fn text(v: &Value, pattern: &str) -> bool {
     v.as_str().is_some_and(|s| matches(s, pattern))
 }
@@ -79,11 +102,9 @@ impl Closing {
         let b = &v["binding"];
         let fits = if role == "pin-updater" {
             // A pin worker's binding names a host alone (review 11006, 6):
-            // no login, model or option of a run.
-            b.as_object().is_some_and(|o| {
-                o.keys()
-                    .all(|k| matches!(k.as_str(), "host" | "number" | "index"))
-            })
+            // no login, model or option of a run. A reader ignores a part
+            // it does not know (V5).
+            b.is_object() && PIN_REFUSES.iter().all(|k| b.get(*k).is_none())
         } else {
             text(&b["account"], r"^[a-z0-9][a-z0-9_-]{0,31}$")
                 && text(&b["family"], r"^[a-z][a-z0-9-]{0,22}$")
@@ -98,6 +119,7 @@ impl Closing {
         ensure!(
             v["turn_id"].as_str().is_some_and(turn_id)
                 && b["number"].as_u64().is_some_and(|n| n > 0)
+                && b.get("index").is_none_or(Value::is_u64)
                 && text(&b["host"], r"^[a-z0-9][a-z0-9-]{0,31}$")
                 && fits,
             "invalid turn id or binding"
@@ -120,11 +142,7 @@ impl Closing {
                 && env["id"].as_str().is_some_and(id)
                 && env["v"] == 1
                 && env["sender"] == "coordinator"
-                // The recipient, where the envelope names one by its parts,
-                // is this worker. A legacy `to` alone names its seat.
-                && env
-                    .get("to_parts")
-                    .is_none_or(|t| t == seat && env.get("to").is_none())
+                && addressed(env, seat)
                 && about["repo"] == repo
                 && about["issue"] == issue
                 && about
@@ -138,7 +156,11 @@ impl Closing {
                             .is_none_or(|b| b.as_str().is_some_and(|s| !s.is_empty())))),
             "bad or foreign closing note"
         );
-        let handoff = v.get("handoff").filter(|h| !h.is_null()).cloned();
+        let handoff = match v.get("handoff") {
+            None => None,
+            Some(h) if h.is_object() => Some(h.clone()),
+            Some(_) => anyhow::bail!("bad handoff record"),
+        };
         let mut unpaid = v.get("owed").is_some_and(|o| !o.is_null());
         if let Some(h) = &handoff {
             check_handoff(h)?;
@@ -280,7 +302,11 @@ pub(crate) fn removal(key: &str, exit: Option<i32>, v: &Value) -> std::result::R
                 Err("tree remove: not a removal of the task's place".into())
             }
         }
-        Some(1 | 3 | 10) if text(&v["error"]) && optional(v, "code", text) => {
+        Some(1 | 3 | 10)
+            if text(&v["error"])
+                && optional(v, "code", text)
+                && optional(v, "id", |i| i.as_str().is_some_and(id)) =>
+        {
             // A removal already done is safe to replay: the place is gone.
             if v["code"] == "gone" {
                 return Ok(());
@@ -552,6 +578,13 @@ mod tests {
         assert!(removal(key, Some(2), &json!({"code":"gone","error":"x"})).is_err());
         assert!(removal(key, None, &json!({"code":"gone","error":"x"})).is_err());
         assert!(removal(key, Some(1), &ok).is_err());
+        let gone = json!({"code":"gone","error":"gone","id":"evt-0111-7c1e"});
+        assert!(removal(key, Some(1), &gone).is_ok());
+        for id in [json!(42), json!(""), json!("a b")] {
+            let mut bad = gone.clone();
+            bad["id"] = id;
+            assert!(removal(key, Some(1), &bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -573,10 +606,26 @@ mod tests {
         ] {
             assert!(to(other.clone()).is_err(), "{other}");
         }
-        // Both forms at once conflict.
+        // A part a reader does not know is ignored (V5); a name conflicts.
+        let mut later = me.clone();
+        later["later"] = json!({"x":[1,2]});
+        assert!(to(later).is_ok());
+        let mut named = me.clone();
+        named["name"] = json!("seat-a");
+        assert!(to(named).is_err());
+        // Both forms at once conflict, and one is needed.
         let mut v = landed();
         v["notes"][0]["note"]["env"]["to_parts"] = me;
         assert!(Closing::parse(&v).is_err());
+        for to in [None, Some(json!(false)), Some(json!("Seat A"))] {
+            let mut v = landed();
+            let env = v["notes"][0]["note"]["env"].as_object_mut().unwrap();
+            env.remove("to");
+            if let Some(to) = to {
+                env.insert("to".into(), to);
+            }
+            assert!(Closing::parse(&v).is_err());
+        }
     }
 
     #[test]
@@ -634,6 +683,22 @@ mod tests {
             }
             assert!(Closing::parse(&v).is_err(), "{path}");
         }
+        let mut v = landed();
+        v["handoff"] = Value::Null;
+        assert!(Closing::parse(&v).is_err(), "a present null record");
+        for (field, value) in [
+            ("done", json!(42)),
+            ("next", json!("x".repeat(4001))),
+            ("turn", json!("then")),
+            ("layer", json!({"layer":"core"})),
+        ] {
+            let mut v = landed();
+            v["handoff"]["record"]["model"][field] = value;
+            assert!(Closing::parse(&v).is_err(), "model {field}");
+        }
+        let mut v = landed();
+        v["handoff"]["record"]["model"]["next"] = json!("é".repeat(4000));
+        assert!(Closing::parse(&v).is_ok(), "4000 characters fit");
     }
 
     #[test]
@@ -641,9 +706,13 @@ mod tests {
         let mut pin = landed();
         pin["seat"]["role"] = json!("pin");
         pin["role"] = json!("pin-updater");
-        pin["binding"] = json!({"number":1,"host":"host-b","index":0});
+        pin["binding"] = json!({"number":1,"host":"host-b","index":0,"later":true});
         assert!(Closing::parse(&pin).is_ok());
         for (k, v) in [
+            ("index", json!(-1)),
+            ("index", json!("0")),
+            ("model", json!("m")),
+            ("runtime", json!("claude")),
             ("profile", json!("login-b")),
             ("effort", json!("high")),
             ("account", json!("claude-b")),
