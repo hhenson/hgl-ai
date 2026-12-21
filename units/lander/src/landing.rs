@@ -36,7 +36,7 @@ fn lander_identity() -> CommitIdentity {
         email: "lander@hgl-ai.invalid".into(),
     }
 }
-fn pull_ref(number: u64) -> String {
+pub(crate) fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
 

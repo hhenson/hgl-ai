@@ -6,13 +6,55 @@ use hgl_ai_kit::hub::is_head;
 use std::collections::BTreeSet;
 
 async fn files(ws: &GitWorkspace, base: &str, to: &str, removed: bool) -> Result<BTreeSet<String>> {
-    let mut args = vec!["diff", "-z", "--name-only", "--no-renames"];
+    // A rename contributes both names, even when only the old path is sensitive.
+    let mut args = vec![
+        "diff",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--no-ext-diff",
+    ];
     if removed {
         args.push("--diff-filter=D")
     }
     args.extend([base, to, "--"]);
     let paths = ws.run_checked(&args, None, None).await?;
-    Ok(paths.split_terminator('\0').map(String::from).collect())
+    ensure!(
+        paths.is_empty() || paths.ends_with('\0'),
+        "incomplete Git paths"
+    );
+    paths
+        .split_terminator('\0')
+        .map(|path| {
+            ensure!(!path.is_empty(), "empty Git path");
+            Ok(path.to_owned())
+        })
+        .collect()
+}
+
+pub(crate) async fn comparison(
+    ws: &GitWorkspace,
+    main: &str,
+    head: &str,
+) -> Result<(String, BTreeSet<String>)> {
+    ensure!(is_head(main) && is_head(head), "not a full commit");
+    ensure!(
+        ws.run_checked(&["rev-parse", "--is-shallow-repository"], None, None)
+            .await?
+            .trim()
+            == "false",
+        "incomplete Git history"
+    );
+    let bases = ws
+        .run_checked(&["merge-base", "--all", main, head], None, None)
+        .await?;
+    let mut bases = bases.lines();
+    let Some(base) = bases.next().filter(|s| is_head(s)) else {
+        anyhow::bail!("no merge base")
+    };
+    ensure!(bases.next().is_none(), "ambiguous merge base");
+    Ok((base.into(), files(ws, base, head, false).await?))
 }
 
 pub async fn main_carries(
@@ -45,15 +87,7 @@ pub async fn main_carries(
             "the head holds commits main took since the review".into(),
         ));
     }
-    let bases = ws
-        .run_checked(&["merge-base", "--all", main, head], None, None)
-        .await?;
-    let mut bases = bases.lines();
-    let Some(base) = bases.next().filter(|s| is_head(s)) else {
-        anyhow::bail!("no merge base")
-    };
-    ensure!(bases.next().is_none(), "ambiguous merge base");
-    let mine = files(ws, base, head, false).await?;
+    let (base, mine) = comparison(ws, main, head).await?;
     if mine.is_empty() {
         return Ok(MainFact::NotCarried(
             "the head changes no file against main".into(),
@@ -72,7 +106,7 @@ pub async fn main_carries(
             256,
         )));
     }
-    let renamed: Vec<_> = files(ws, base, main, true)
+    let renamed: Vec<_> = files(ws, &base, main, true)
         .await?
         .into_iter()
         .filter(|gone| mine.iter().any(|path| moves_with(path, gone)))

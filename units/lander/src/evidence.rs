@@ -1,5 +1,5 @@
 //! One fact per original authenticated EVT place (#2630). No routed copies.
-mod carry;
+pub(crate) mod carry;
 pub use carry::main_carries;
 mod writers;
 pub use writers::Writers;
@@ -23,7 +23,7 @@ pub struct Target<'a> {
 
 /// The hub can retain a redelivery beyond its deduplication window. A
 /// replay cannot move evidence past a finding or a revocation cutoff.
-fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
+pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
     let mut places = BTreeMap::new();
     for m in events.iter().filter(|m| m.place.stream == hub::EVENTS) {
         if m.place.seq == 0 || places.insert(m.place.seq, m).is_some_and(|old| old != m) {

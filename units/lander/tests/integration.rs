@@ -414,3 +414,6 @@ async fn main_disjoint_global_overlap_shared_then_reverted_and_renamed() -> Resu
     ));
     Ok(())
 }
+
+#[path = "integration/tier.rs"]
+mod tier;

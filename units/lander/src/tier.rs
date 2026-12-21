@@ -1,0 +1,183 @@
+//! Landing side of crates/gh/src/tier.rs. The comparison is local and
+//! complete. Path reductions await shared settings and count evidence.
+use crate::{
+    evidence::{Target, carry::comparison},
+    git::parse_ls_remote_head,
+    landing::{MAIN, MARK, Remotes, pull_ref},
+    schema,
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Message, hub};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+mod facts;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bar {
+    #[default]
+    Architect,
+    Owner,
+}
+
+/// Requirements only. A bar always needs its own evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    pub tier: u8,
+    pub review_receipt: bool,
+    pub bar: Option<Bar>,
+}
+
+#[derive(Deserialize)]
+struct Tier {
+    review_receipt: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Gate {
+    tier3_paths: Vec<String>,
+    tiers: BTreeMap<String, Tier>,
+    review_receipt: Option<bool>,
+    owner_bar: bool,
+    bar: Bar,
+    signoff_paths: Vec<String>,
+}
+
+const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
+
+fn has_label(labels: &[String], name: &str) -> bool {
+    labels.iter().any(|label| label.eq_ignore_ascii_case(name))
+}
+
+fn highest_tier(labels: &[String]) -> Option<u8> {
+    TIER_LABELS
+        .into_iter()
+        .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
+}
+
+impl Gate {
+    fn read(settings: &Value, repo: &str) -> Result<Self> {
+        ensure!(
+            schema::accepts("file.lander.landing.v1", settings),
+            "invalid landing settings"
+        );
+        let gate = settings["github"]["gate"]
+            .get(repo)
+            .context("missing repository gate")?;
+        Ok(serde_json::from_value(gate.clone())?)
+    }
+
+    fn assess(
+        &self,
+        files: &BTreeSet<String>,
+        issue: &[String],
+        pr: &[String],
+    ) -> Result<Assessment> {
+        let touches = |prefixes: &[String]| {
+            files
+                .iter()
+                .any(|path| prefixes.iter().any(|p| path.starts_with(p)))
+        };
+        let mut risks = issue.iter().filter_map(|label| {
+            let (scope, value) = label.split_once(':')?;
+            scope
+                .eq_ignore_ascii_case("risk")
+                .then_some(value.to_ascii_lowercase())
+        });
+        let risk = risks.next().context("missing task risk")?;
+        ensure!(
+            matches!(risk.as_str(), "low" | "ordinary" | "sensitive") && risks.all(|r| r == risk),
+            "invalid or conflicting task risk"
+        );
+        // Git can count lines but coordinator cannot. Even a small bug stays at 2.
+        let floor = if risk == "sensitive"
+            || has_label(pr, "risk-high")
+            || has_label(issue, "risk-high")
+            || touches(&self.tier3_paths)
+        {
+            3
+        } else {
+            2
+        };
+        let minimum = floor.max(highest_tier(issue).unwrap_or(0));
+        let tier =
+            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
+        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+        let bar = (self.owner_bar
+            && (self.bar == Bar::Owner
+                || self.signoff_paths.is_empty()
+                || touches(&self.signoff_paths)))
+        .then_some(self.bar);
+        let review_receipt = bar == Some(Bar::Architect)
+            || self
+                .tiers
+                .get(&tier.to_string())
+                .and_then(|t| t.review_receipt)
+                .or(self.review_receipt)
+                .unwrap_or(true);
+        Ok(Assessment {
+            tier,
+            review_receipt,
+            bar,
+        })
+    }
+}
+
+impl Remotes {
+    async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<()> {
+        let pull = pull_ref(t.pr);
+        let refs = self
+            .ws
+            .run_checked(
+                &["ls-remote", "--", &self.forge.url, MAIN, &pull, MARK],
+                Some(&self.forge),
+                None,
+            )
+            .await?;
+        for (name, expected) in [(MAIN, t.main), (&pull, t.head), (MARK, mark)] {
+            ensure!(
+                parse_ls_remote_head(&refs, name)?.as_deref() == Some(expected),
+                "landing ref moved or missing: {name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Call inside the repository lease, after fetching the two histories.
+    /// Reopen the root-owned file each time, including the final dispatch check.
+    /// The Git mark detects takeover and does not grant the lease.
+    pub async fn landing_tier(
+        &self,
+        t: Target<'_>,
+        mark: &str,
+        events: &[Message],
+        settings: &Path,
+    ) -> Result<Assessment> {
+        ensure!(
+            hub::is_repo(t.repo)
+                && t.issue > 0
+                && t.pr > 0
+                && t.head != t.main
+                && [t.head, t.main, mark].into_iter().all(hub::is_head),
+            "invalid tier target"
+        );
+        let labels = facts::labels(t, events)?;
+        self.verify_target(t, mark).await?;
+        let (_, files) = comparison(&self.ws, t.main, t.head).await?;
+        let text = std::fs::read_to_string(settings).context("cannot read landing settings")?;
+        let settings =
+            toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
+        let gate = Gate::read(&settings, t.repo)?;
+        let result = gate.assess(&files, &labels.issue, &labels.pr)?;
+        self.verify_target(t, mark).await?;
+        Ok(result)
+    }
+}
