@@ -432,6 +432,25 @@ fn archived_manifests_are_reviewed_versioned_and_never_replaced() {
     let e = a.stage(&a.profile(&version, &next)).unwrap_err();
     assert!(e.contains("staged artifact changed"), "{e}");
     assert_eq!(fs::read_to_string(&file).unwrap(), Archive::unit("tree"));
+
+    // No deploy role is staged, yet deploy would read this file.
+    let doctor = || {
+        let out = run(&f.home, &["doctor", "--json"], "");
+        let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let row = checks.iter().find(|c| c["name"] == "deploy manifests");
+        row.map(|c| c["level"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(doctor().as_deref(), Some("ok"));
+    let stray = root.join("c".repeat(40)).join("tree");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&stray)
+        .unwrap();
+    write(&stray.join("unit.toml"), &Archive::unit("tree"));
+    assert_eq!(doctor().as_deref(), Some("fail"));
+    fs::remove_file(stray.join("unit.toml")).unwrap();
+
     write(&file, "changed");
     assert!(a.stage(&profile).unwrap_err().contains("artifact drift"));
 }
@@ -546,8 +565,8 @@ cat "$root/$VERSION/tree/unit.toml"
             .replace("[program.'deploy']", &format!("[program.{app}]"));
         let settings = format!("[program.{app}.settings");
         let common = format!(
-            "{settings}]\nrepo='example'\nkeys={{install=['U{}'],restart=[]}}\n",
-            "A".repeat(55)
+            "{settings}]\nrepo='example'\nkeys={{install=['{}'],restart=[]}}\n",
+            Credential::generate("deploy").unwrap().public_key()
         );
         if app == "deploy" {
             return format!("{base}{common}signer='/fixture/signer'\n");
@@ -654,15 +673,43 @@ cat "$root/$VERSION/tree/unit.toml"
             let a = Archive(&f);
             let tree = a.entry("tree/unit.toml", &Archive::unit("tree"));
             let complete = format!("{}[manifests.{}]\n{tree}", profile(&f, app), "a".repeat(40));
-            for (setting, reason) in [
-                ("repo=", "deploy setting repo"),
-                ("keys=", "deploy setting keys.install"),
+            let key = complete
+                .split("install=['")
+                .nth(1)
+                .unwrap()
+                .split('\'')
+                .next()
+                .unwrap()
+                .to_owned();
+            let typo = format!(
+                "{}{}",
+                &key[..55],
+                if key.ends_with('A') { 'B' } else { 'A' }
+            );
+            for (setting, change, reason) in [
+                ("repo=", None, "deploy setting repo"),
+                ("keys=", None, "deploy setting keys.install"),
+                (
+                    "keys=",
+                    Some((key.as_str(), typo.as_str())),
+                    "public user keys",
+                ),
+                (
+                    "keys=",
+                    Some(("restart=", "restarts=")),
+                    "install and restart only",
+                ),
             ] {
                 let cut = complete
                     .lines()
-                    .filter(|line| !line.starts_with(setting))
+                    .filter_map(|line| match change {
+                        _ if !line.starts_with(setting) => Some(line.to_owned()),
+                        Some((from, to)) => Some(line.replace(from, to)),
+                        None => None,
+                    })
                     .map(|line| format!("{line}\n"))
                     .collect::<String>();
+                assert_ne!(cut, complete);
                 let e = a.stage(&cut).unwrap_err();
                 assert!(e.contains(reason), "{e}");
                 assert!(!f.base.join(format!("services/{app}.toml")).exists());

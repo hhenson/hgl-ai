@@ -403,7 +403,10 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             )
         });
     }
-    if s.program.contains_key("deploy") || s.program.contains_key("deploy-agent") {
+    if s.program.contains_key("deploy")
+        || s.program.contains_key("deploy-agent")
+        || host.has_archive(&s)
+    {
         checks.push(match host.check_manifests(&s) {
             Ok(()) => Check::ok("deploy manifests", "archive matches reviewed digests"),
             Err(e) => Check::fail(

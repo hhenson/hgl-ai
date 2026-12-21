@@ -22,6 +22,9 @@ const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// The largest managed file `read` accepts.
+pub const READ_LIMIT: usize = 16 * 1024 * 1024;
+
 pub struct Managed {
     home: PathBuf,
     uid: u32,
@@ -117,8 +120,8 @@ impl Managed {
             "unsafe managed file"
         );
         let mut text = String::new();
-        file.take(16 * 1024 * 1024 + 1).read_to_string(&mut text)?;
-        ensure!(text.len() <= 16 * 1024 * 1024, "oversized managed file");
+        file.take(READ_LIMIT as u64 + 1).read_to_string(&mut text)?;
+        ensure!(text.len() <= READ_LIMIT, "oversized managed file");
         Ok(Some(text))
     }
 

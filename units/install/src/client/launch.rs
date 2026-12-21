@@ -49,34 +49,37 @@ fn setting<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str> {
 // does not load or rejects every order.
 fn check_deploy(settings: &toml::Table) -> Result<()> {
     setting(settings, "repo")?;
-    let keys = settings.get("keys").and_then(|v| v.as_table());
-    let list = |name: &str| -> Result<Vec<&str>> {
-        let Some(value) = keys.and_then(|t| t.get(name)) else {
-            return Ok(vec![]);
-        };
-        value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|key| key.as_str().filter(|key| is_user_key(key)))
-            .collect::<Option<Vec<_>>>()
-            .filter(|_| value.is_array())
-            .with_context(|| format!("deploy setting keys.{name} needs public user keys"))
+    // Deploy's own HostKeys: unknown fields refuse to load.
+    #[derive(Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    #[derive(Default)]
+    struct Keys {
+        install: Vec<String>,
+        restart: Vec<String>,
+    }
+    let keys: Keys = match settings.get("keys") {
+        Some(value) => value
+            .clone()
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("deploy setting keys holds install and restart only"))?,
+        None => Keys::default(),
     };
-    let install = list("install")?;
-    ensure!(!install.is_empty(), "missing deploy setting keys.install");
-    let restart = list("restart")?;
+    for key in keys.install.iter().chain(&keys.restart) {
+        // Deploy verifies a signer as a user key (units/deploy/src/proto.rs).
+        ensure!(
+            key.starts_with('U') && nkeys::KeyPair::from_public_key(key).is_ok(),
+            "deploy setting keys needs public user keys"
+        );
+    }
     ensure!(
-        !install.iter().any(|key| restart.contains(key)),
+        !keys.install.is_empty(),
+        "missing deploy setting keys.install"
+    );
+    ensure!(
+        !keys.install.iter().any(|key| keys.restart.contains(key)),
         "deploy install and restart keys overlap"
     );
     Ok(())
-}
-
-fn is_user_key(key: &str) -> bool {
-    key.len() == 56
-        && key.starts_with('U')
-        && key.bytes().all(|c| matches!(c, b'A'..=b'Z' | b'2'..=b'7'))
 }
 
 // Deploy's required `[deploy.agent]` fields. Its platform is what the host
@@ -930,7 +933,7 @@ pub(crate) mod fixtures {
     }
 
     fn fixture_key() -> String {
-        format!("U{}", "A".repeat(55))
+        Credential::generate("deploy").unwrap().public_key()
     }
 
     // Every field deploy requires of an agent (units/deploy/src/local.rs).
@@ -939,6 +942,71 @@ pub(crate) mod fixtures {
             "repo='example'\n[keys]\ninstall=['{key}']\nrestart=[]\n[agent]\nplatform='{platform}'\nlock='/fixture/lock'\nreboot='/fixture/reboot'\n[agent.units.tree]\nhelper='/fixture/helper'\nstage='/fixture/stage'\nbinary='/fixture/tree'\nartifact='compile/hgl-ai-tree'\nservice=false\n",
             key = fixture_key(),
         )
+    }
+
+    // An archive batch that would make the host file unreadable is refused
+    // before any of it is published. The last good generation still opens.
+    #[test]
+    fn a_host_record_over_its_read_limit_is_refused_before_publication() -> Result<()> {
+        let dir = OwnedDir::new("record-limit")?;
+        let host = shared_host(&dir)?;
+        let home = host.home.clone();
+        drop(host);
+        let text = format!("name='tree'\njob='x'\nplatforms=['{}']\n", platform());
+        let path = home.join("reviewed");
+        fs::write(&path, &text)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let versions = |range: std::ops::Range<u32>| {
+            range
+                .map(|n| {
+                    let files = BTreeMap::from([(
+                        "tree/unit.toml".to_owned(),
+                        Policy {
+                            path: path.clone(),
+                            sha256: digest(text.as_bytes()),
+                        },
+                    )]);
+                    (format!("{n:040x}"), files)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let stage = |range, limit: Option<usize>| -> Result<()> {
+            let mut host = Host::open_at(home.clone(), true)?;
+            if let Some(limit) = limit {
+                host.record_limit = limit;
+            }
+            let mut settings: Settings = match host.tables.get("install") {
+                Some(v) => v.clone().try_into()?,
+                None => Settings::default(),
+            };
+            let mut bundle = Bundle::default();
+            bundle.manifests(&host, &versions(range))?;
+            bundle.reconcile(&host, &settings)?;
+            let ready = bundle.check(&host, &mut settings)?;
+            host.preflight(&settings)?;
+            ready.publish(&host)?;
+            host.save(&settings)
+        };
+        stage(0..2, None)?;
+        let file = home.join("host.toml");
+        let good = fs::read_to_string(&file)?;
+        let e = stage(2..40, Some(good.len() + 1024)).unwrap_err();
+        assert!(e.to_string().contains("host file would exceed"), "{e}");
+        assert_eq!(fs::read_to_string(&file)?, good);
+        let archive = home.join(MANIFESTS);
+        let published = fs::read_dir(&archive)?
+            .filter(|v| v.as_ref().unwrap().path().join("tree/unit.toml").exists())
+            .count();
+        assert_eq!(published, 2);
+        let host = Host::open_at(home.clone(), true)?;
+        let settings: Settings = host.tables["install"].clone().try_into()?;
+        host.check_manifests(&settings)?;
+        drop(host);
+        // The same versions in smaller batches.
+        stage(2..20, None)?;
+        stage(20..40, None)?;
+        assert_eq!(fs::read_dir(&archive)?.count(), 40);
+        Ok(())
     }
 
     // Stop a reader's move after each durable step and open the host again.
@@ -1095,7 +1163,7 @@ pub(crate) mod fixtures {
         };
         // Neither a missing manifest nor one for another platform will do.
         let mut refused = |bundle: &mut Bundle, text: &str, reason: &str| {
-            let e = stage(bundle, text).unwrap_err().to_string();
+            let e = stage(bundle, text).expect_err(text).to_string();
             assert!(e.contains(reason), "{reason}: {e}");
         };
         refused(&mut Bundle::default(), profile, "manifest for tree");
@@ -1103,6 +1171,7 @@ pub(crate) mod fixtures {
         bundle.manifests(&host, &archive(&foreign))?;
         refused(&mut bundle, profile, "manifest for tree");
         // The archive holds this platform, which is not what deploy would report.
+        let key = profile.split("install=['").nth(1).unwrap()[..56].to_owned();
         let other = agent_profile("linux-riscv");
         for (text, reason) in [
             (other.as_str(), "agent platform is not"),
@@ -1123,7 +1192,19 @@ pub(crate) mod fixtures {
                 "needs public user keys",
             ),
             (
-                &profile.replace("restart=[]", &format!("restart=['{}']", fixture_key())),
+                // One character changed, so only the checksum differs.
+                &{
+                    let last = if key.ends_with('A') { "B" } else { "A" };
+                    profile.replace(&key, &format!("{}{last}", &key[..55]))
+                },
+                "needs public user keys",
+            ),
+            (
+                &profile.replace("restart=[]", "restart=[]\nrestarts=[]"),
+                "install and restart only",
+            ),
+            (
+                &profile.replace("restart=[]", &format!("restart=['{key}']")),
                 "keys overlap",
             ),
             (
@@ -1193,6 +1274,7 @@ pub(crate) mod fixtures {
             _lock: files::DirectoryLock::acquire(File::open(&base)?)?,
             previous: None,
             tables: toml::Table::new(),
+            record_limit: crate::managed::READ_LIMIT,
         };
         let settings = install_workers(host, layout)?;
         let file = base.join("host.toml");

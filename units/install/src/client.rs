@@ -139,6 +139,8 @@ pub struct Host {
     _lock: files::DirectoryLock,
     previous: Option<String>,
     pub tables: toml::Table,
+    /// Each open reads the host file whole.
+    record_limit: usize,
 }
 
 fn identity(tool: &str, arg: &str) -> Result<String> {
@@ -326,6 +328,7 @@ impl Host {
             _lock: lock,
             previous,
             tables,
+            record_limit: crate::managed::READ_LIMIT,
         })
     }
 
@@ -344,19 +347,36 @@ impl Host {
         Ok(settings)
     }
 
-    pub fn save(&mut self, settings: &Settings) -> Result<()> {
-        // Kit readers see only their own table. Rebuild the bridge view on
-        // every save, including logins installed before bridge staging.
-        let bridge = self
-            .tables
+    // Kit readers see only their own table. Rebuild the bridge view on
+    // every save, including logins installed before bridge staging.
+    fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {
+        let bridge = tables
             .entry("bridge".to_owned())
             .or_insert_with(|| toml::Table::new().into())
             .as_table_mut()
             .context("invalid bridge settings")?;
         bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
-        self.tables
-            .insert("install".into(), toml::Value::try_from(settings)?);
-        let text = toml::to_string(&self.tables)?;
+        tables.insert("install".into(), toml::Value::try_from(settings)?);
+        let text = toml::to_string(tables)?;
+        ensure!(
+            text.len() <= self.record_limit,
+            "the host file would exceed {} bytes",
+            self.record_limit
+        );
+        Ok(text)
+    }
+
+    // Before publication: a saved record that no open can read would leave
+    // the published files without their pins.
+    fn preflight(&self, settings: &Settings) -> Result<()> {
+        self.record(&mut self.tables.clone(), settings).map(drop)
+    }
+
+    pub fn save(&mut self, settings: &Settings) -> Result<()> {
+        let mut tables = std::mem::take(&mut self.tables);
+        let text = self.record(&mut tables, settings);
+        self.tables = tables;
+        let text = text?;
         let journal = self.base.join(".host-generation");
         let before = self.managed.read(&journal)?;
         if Some(&text) != self.previous.as_ref() {
@@ -482,6 +502,11 @@ impl Host {
 
     /// Deploy reads any version it finds, so each file needs a pin, and each
     /// staged reader has to look there.
+    pub fn has_archive(&self, settings: &Settings) -> bool {
+        launch::Bundle::default().has_manifests(self, settings)
+            || self.base.join("manifests").symlink_metadata().is_ok()
+    }
+
     pub fn check_manifests(&self, settings: &Settings) -> Result<()> {
         let staged = launch::Bundle::default();
         staged.reconcile(self, settings)?;
@@ -750,6 +775,7 @@ impl Host {
             bundle.locate_readers(self, &settings)?;
         }
         let ready = bundle.check(self, &mut settings)?;
+        self.preflight(&settings)?;
         self.announce(prior, &ready)?;
         ready.publish(self)?;
         self.save(&settings)?;

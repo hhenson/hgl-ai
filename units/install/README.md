@@ -81,14 +81,18 @@ the command line.
      Staging cannot see the fleet, so compare the archive with
      `doc.deploy.set` and the host reports before a roll.
 
-   Both profiles need `repo` and `keys.install`. The service needs
-   `signer` and the agent its complete `[agent]` table. A pinned profile
-   cannot be completed later. Before a rollout stage a table with only
-   the new versions. A staged version never changes. Take the files from
-   the landing commit: staging checks the digest, contract and unit but
-   cannot confirm the commit. An archived file without a review stops
-   staging and fails doctor. After an interruption repeat the same
-   table.
+   Both profiles need `repo` and `keys.install` with public user NKeys.
+   `keys` holds only `install` and `restart`, which stay disjoint. The
+   service needs `signer` and the agent its complete `[agent]` table. A
+   pinned profile cannot be completed later. Each archived file adds a
+   pin to the host file, which stays under 16 MiB. Staging refuses a
+   batch that would cross it before publishing any file. Before a
+   rollout stage a table with only the new versions. A staged version
+   never changes. Take the files from the landing commit: staging checks
+   the digest, contract and unit but cannot confirm the commit. An
+   archived file without a review stops staging and fails doctor,
+   including when no deploy role is staged. After an interruption repeat
+   the same table.
 
    A deploy role staged before this archive receives the location with
    the first versions, so supply every version it needs in that table
