@@ -1208,6 +1208,57 @@ async fn owner_wait_requires_a_target_for_each_coalesced_sendback() {
 }
 
 #[tokio::test]
+async fn owner_wait_rechecks_a_sendback_target_at_admission() {
+    let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+    for (pushed, push_place, park_first, delivery_head) in [
+        (&b, 6, true, Some(&b)),
+        (&b, 4, true, Some(&b)),
+        (&b, 6, false, Some(&b)),
+        (&b, 6, true, Some(&a)),
+        (&b, 6, true, None),
+        (&c, 6, true, None),
+    ] {
+        let (_, ctx) = context();
+        let p = Projector::default();
+        let [mut taken, mut start, mut end] = worker_turn("sendback", "coordinator");
+        let mut route = decision("sendback", 115923);
+        route["body"]["note"]["id"] = taken["body"]["note"].clone();
+        route["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":b});
+        if let Some(head) = delivery_head {
+            taken["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":head});
+        }
+        // Even a current checkout cannot retarget a sendback for B to C.
+        start["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":pushed});
+        start["body"]["start_head"] = json!(pushed);
+        end["body"]["start_head"] = json!(pushed);
+        end["body"]["end_head"] = json!(pushed);
+        let mut events = vec![
+            forge_pr_at("opened", &a),
+            ready_for(12, &a),
+            route,
+            taken,
+            start,
+        ];
+        events.insert(if park_first { 2 } else { 3 }, park());
+        events.insert(push_place - 1, forge_pr_at("synchronized", pushed));
+        for (i, event) in events.into_iter().enumerate() {
+            apply(&p, &ctx, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&ctx, "task.demo.12").await["state"]["name"], "FIXING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &ctx, end.clone(), 8).await;
+            let task = get(&ctx, "task.demo.12").await;
+            assert_eq!(task["slot"]["seq"], 115923);
+            if pushed == &b && park_first && delivery_head != Some(&a) {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            } else {
+                assert_eq!(task["state"]["for"], "owner");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn owner_wait_survives_a_stale_sendback_without_losing_its_slot() {
     let (_, c) = context();
     let p = Projector::default();
@@ -1414,6 +1465,48 @@ async fn owner_wait_checks_each_coalesced_result_against_its_own_head() {
             } else {
                 assert_eq!(task["state"]["for"], "owner");
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_ignores_a_secondary_result_for_a_closed_pr() {
+    let a = "a".repeat(40);
+    for close_place in [3, 6] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut block = park();
+        block["env"]["about"]["ask"] = json!("second");
+        let [mut first, mut start, mut end] = worker_turn("test", "tester");
+        let mut second = first.clone();
+        second["body"]["note"] = json!("note-0008-7c1e");
+        first["env"]["about"]["ask"] = json!("first");
+        start["env"]["about"] = first["env"]["about"].clone();
+        second["env"]["about"] = json!({"repo":"demo","issue":12,"pr":18,"head":a,"ask":"second"});
+        for turn in [&mut start, &mut end] {
+            turn["body"]["notes"].as_array_mut().unwrap().push(json!({
+                "id":second["body"]["note"],"seq":115924,"kind":"test","from":"tester"
+            }));
+        }
+        let mut events = vec![
+            forge_pr_at("opened", &a),
+            ready_for(12, &a),
+            block,
+            first,
+            second,
+            start,
+        ];
+        // Close before delivery or between delivery and admission.
+        events.insert(close_place - 1, close_at(&a));
+        for (i, event) in events.into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "CODING");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, end.clone(), 8).await;
+            let task = get(&c, "task.demo.12").await;
+            assert!(task.get("pr").is_none());
+            assert_eq!(task["state"]["for"], "owner");
         }
     }
 }
