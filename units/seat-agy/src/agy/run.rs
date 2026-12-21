@@ -597,6 +597,80 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// #2793: `where` runs with the user's HOME; Seatbelt then starts `run` with
+    /// HOME replaced by an empty scratch directory. The `home` setting keeps
+    /// the native login, logins root and tool paths where `where` put them.
+    #[tokio::test]
+    async fn a_seatbelt_scratch_home_finds_the_login_where_prepared() {
+        let d = tempfile::tempdir().unwrap();
+        let user = d.path().join("user");
+        let scratch = d.path().join("seatbelt-x/home");
+        private_dir(&user).unwrap();
+        private_dir(&scratch).unwrap();
+        let (_, file) = setup(&user);
+        let at = |home: &Path, setting: Option<&Path>| {
+            Config::resolve(
+                &Settings {
+                    account: Some("agy-a".into()),
+                    home: setting.map(|p| p.to_string_lossy().into_owned()),
+                    program: Some("/nonexistent/agy".into()),
+                    host: Some("h".into()),
+                    ..Settings::default()
+                },
+                &hgl_ai_kit::command::Ctx {
+                    env: [
+                        ("HOME".into(), home.into()),
+                        ("PATH".into(), "/usr/bin".into()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        // `where`, outside Seatbelt.
+        let outside = at(&user, None);
+        let binding = read_binding(&file).unwrap();
+        let dir = session::prepare(&outside.checked("agy-a").unwrap(), &binding).unwrap();
+        session::link_login(&outside.home, &dir, Some(auth::UNIFIED)).unwrap();
+        let args = Args::parse(&full(&user, &file)).unwrap();
+        let no_probe = async |_: &Config, _: &Path| -> Result<String, String> {
+            panic!("prepared login must not need a native layout probe")
+        };
+
+        // Before #2793 a confined run took the scratch HOME and could not start.
+        let scratch_only = at(&scratch, None);
+        assert!(
+            check_with_policy(&scratch_only, &args, true, no_probe)
+                .await
+                .is_err()
+        );
+        assert!(verify_login(&scratch_only, &dir, Some("1.6.1"), Some(auth::UNIFIED)).is_err());
+
+        let inside = at(&scratch, Some(&user));
+        assert_eq!(inside.logins.root, outside.logins.root);
+        let ready = check_with_policy(&inside, &args, true, no_probe)
+            .await
+            .unwrap();
+        assert_eq!(ready.pinned, Some(auth::UNIFIED));
+        assert_eq!(ready.login, outside.logins.checked("agy-a").unwrap());
+        verify_login(&inside, &dir, Some("1.6.1"), ready.pinned).unwrap();
+        // Cargo's executables come from the user's home, not the scratch one.
+        let input = TurnInput {
+            prompt: b"go on",
+            model: "gemini-4-neon",
+            effort: None,
+            resume: None,
+            cwd: &user,
+            writable: &[],
+        };
+        let spec = command(&inside.program, &input, &inside.env);
+        let path = spec.env.iter().rev().find(|(k, _)| k == "PATH").unwrap();
+        let parts: Vec<_> = std::env::split_paths(&path.1).collect();
+        assert!(parts.contains(&user.join(".cargo/bin")), "{parts:?}");
+        assert!(!parts.iter().any(|p| p.starts_with(&scratch)), "{parts:?}");
+    }
+
     #[tokio::test]
     async fn prepared_seatbelt_turn_needs_only_the_pinned_regular_file() {
         use std::fs;

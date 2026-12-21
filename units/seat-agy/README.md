@@ -13,9 +13,13 @@ adaptor refuses the login. Separate login directories are unavailable (#2453).
 on both platforms. `usage` checks `models` before the structured `/usage` call.
 
 Optional settings are `program` (default `agy` on PATH), `host` (hostname),
-`max_line` (16 MiB), `usage_timeout` (2m) and `logins` (the binding root,
-the user’s `.config/hgl-ai/seat-agy/logins`). The native login stays under
-the user’s `.gemini/antigravity-cli`. The adaptor checks ownership, file type and
+`max_line` (16 MiB), `usage_timeout` (2m), `home` (the user’s absolute
+home, default `$HOME`) and `logins` (the binding root, the home’s
+`.config/hgl-ai/seat-agy/logins`). The native login stays under the home’s
+`.gemini/antigravity-cli`; `~/`, `RUSTUP_HOME`, Cargo’s path and each child’s
+`HOME` follow it too. Set `home` where a confined launch replaces `HOME` with
+a scratch directory, as macOS Seatbelt does (#2793): `where` and a confined
+`run` then agree on the login. The adaptor checks ownership, file type and
 write permissions. Even with a single file, the CLI version selects the legacy
 token before 1.6 and unified from 1.6 onward. Only the #2458 migration link
 from the legacy name to the same directory’s checked unified file is allowed.
