@@ -22,6 +22,7 @@ const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
 const BUILD: &str = "20261218-161000-2b3c4d";
+const DEPLOY_BUILD: &str = "20261218-161010-aaaaaa";
 const PACKAGE: &str = "20261218-161020-123456";
 const RUN: &str = "20261218-172233-9c04ee";
 const HOST: &str = "doc.deploy.host.demo";
@@ -133,7 +134,7 @@ impl Fleet {
         landed["body"]["merge"]["merge_commit"] = json!(MAIN);
         let mut units = vec![(input_unit, BUILD, RUN)];
         if include_deploy {
-            units.push(("deploy", "20261218-161010-aaaaaa", "20261218-172234-bbbbbb"));
+            units.push(("deploy", DEPLOY_BUILD, "20261218-172234-bbbbbb"));
         }
         if packed.is_some() {
             units.push(("release", PACKAGE, "20261218-172235-123456"));
@@ -2118,11 +2119,13 @@ async fn replaced_build_under_reused_tests_recovers_the_build_before_fresh_tests
 async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool) {
     f.seed().await;
     let side = "20261218-161005-100005";
-    let mut source = f.work("tester", "run", RUN).await;
-    let mut run = source.clone();
+    let (mut artifact, mut run) = fresh_pair(f).await;
     let gate = maker_record(side, purpose, &run["tree"]);
     f.result(gate.clone()).await;
-    replace(f.hub("builder"), &format!("doc.builder.build.{side}")).await;
+    artifact["tree"] = run["tree"].clone();
+    artifact["reused"] = json!({"from":side,"how":"pass","host":"lab1"});
+    f.result(artifact.clone()).await;
+    let mut source = run.clone();
     source["id"] = json!("20261218-172005-100005");
     source["head"] = gate["head"].clone();
     source["base_sha"] = gate["base_sha"].clone();
@@ -2136,10 +2139,47 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool) {
         source[key] = json!(value);
         source["asked"]["event"][key] = json!(value);
     }
-    let artifact_run = "20261218-181002-aabbcc";
-    run["id"] = json!(artifact_run);
     run["reused"] = json!({"from":source["id"],"how":"pass","host":"test-a"});
     f.result(source).await;
+    f.result(run.clone()).await;
+    // Both builds share a maker. Prove that the reused verdict admits
+    // this artifact before replacing the side build during staging.
+    let before = f.tick().await;
+    assert_eq!(
+        before.release.units["builder"].runs["linux-x86_64"],
+        FRESH_RUN
+    );
+    assert_eq!(before.flight.as_ref().unwrap().op().build, FRESH_BUILD);
+    let mut local = Fake::new(false);
+    local.replace = Some((
+        f.clients["builder"].clone(),
+        format!("doc.builder.build.{side}"),
+    ));
+    f.apply(&before, &local).await.unwrap();
+    assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    assert!(f.tick().await.flight.is_none());
+
+    // Replacing the common maker invalidates the artifact first.
+    let rebuilt = "20261218-182000-aabbcc";
+    let artifact_run = "20261218-182001-aabbcc";
+    let p = f.tick().await;
+    assert_eq!(p.retries.keys().collect::<Vec<_>>(), [FRESH_BUILD]);
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer("builder", "req.builder.again", json!({"id":rebuilt}))
+    );
+    assert_eq!(retry.body["id"], FRESH_BUILD);
+    assert!(p.flight.is_none());
+    artifact.as_object_mut().unwrap().remove("reused");
+    artifact["id"] = json!(rebuilt);
+    artifact["asked"]["event"]["body"]["id"] = json!(rebuilt);
+    f.result(artifact).await;
+    // A restatement of the previously admissible tests on the rebuilt
+    // artifact still names the replaced side build through its source.
+    run["id"] = json!(artifact_run);
+    run["build"] = json!(rebuilt);
+    run["asked"]["event"]["build"] = json!(rebuilt);
     f.result(run.clone()).await;
     let p = f.tick().await;
     assert!(p.flight.is_none() && p.blocked.unwrap().contains(side));
@@ -2211,10 +2251,10 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool) {
     );
     f.recover("tester", "20261218-190001-101010").await;
     let p = f.tick().await;
-    assert_eq!(p.runs[BUILD], "20261218-191003-abcdef");
-    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    assert_eq!(p.runs[rebuilt], "20261218-191003-abcdef");
+    assert_eq!(p.flight.as_ref().unwrap().op().build, rebuilt);
     f.apply(&p, &Fake::new(false)).await.unwrap();
-    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+    assert_eq!(f.report().await["units"]["builder"]["build"], rebuilt);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2953,6 +2993,15 @@ async fn retry_packed_input(signed: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn retry_the_packed_version_even_after_the_unit_moves_on() {
+    retry_historical_input(PACKAGE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missing_unrelated_verdict_cannot_hide_a_replaced_packed_input() {
+    retry_historical_input(DEPLOY_BUILD).await;
+}
+
+async fn retry_historical_input(missing_verdict: &str) {
     let (f, running) = memory().await;
     // The deployment now targets MAIN, but the release tree still packs OLD.
     let input = "20261218-160001-123456";
@@ -2987,8 +3036,12 @@ async fn retry_the_packed_version_even_after_the_unit_moves_on() {
         .get_mut(MAIN)
         .unwrap()
         .insert("tester".into(), OLD.into());
-    // A package still awaiting its own tests has no complete candidate.
-    p.runs.remove(PACKAGE);
+    // Either gap prevents the normal candidate proof walk.
+    let missing_run = p.runs.remove(missing_verdict).unwrap();
+    p.verdicts.remove(&missing_run).unwrap();
+    if missing_verdict == DEPLOY_BUILD {
+        assert!(p.verdicts.contains_key(&p.runs[PACKAGE]));
+    }
     assert!(p.retries.is_empty());
     p.save(hub, rev).await.unwrap();
     let p = f.tick().await;
@@ -3022,6 +3075,16 @@ async fn retry_the_packed_version_even_after_the_unit_moves_on() {
     let p = f.tick().await;
     assert!(p.retries.is_empty());
     assert_eq!(p.waiting[PACKAGE], input);
+    let p = if missing_verdict == DEPLOY_BUILD {
+        assert!(p.flight.is_none());
+        let mut pass = f.work("tester", "run", &missing_run).await;
+        pass.as_object_mut().unwrap().remove("asked");
+        pass["word"] = pass["status"].clone();
+        f.publish("tester", "verdict", pass).await;
+        f.tick().await
+    } else {
+        p
+    };
     assert_eq!(p.flight.as_ref().unwrap().op().unit, "deploy");
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);

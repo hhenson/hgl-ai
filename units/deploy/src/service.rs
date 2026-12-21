@@ -264,7 +264,8 @@ impl Deploy {
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
-        if forced || signed_target.is_some() {
+        let queued = !p.retries.is_empty();
+        if forced || (queued && signed_target.is_some()) {
             proof.retry_pending(p, signed_target, override_roll).await?;
         }
         p.blocked = None;
@@ -314,10 +315,19 @@ impl Deploy {
                     p.wanted.insert(r.unit.clone(), r.version.clone());
                 }
             }
-            if signed_target.is_none() {
+            if queued && signed_target.is_none() {
                 proof.retry_pending(p, None, None).await?;
             }
-            let candidate = p.candidate(signed_target)?;
+            let candidate = match p.candidate(signed_target) {
+                // A gap anywhere prevents the normal proof walk, even for a
+                // package with a verdict. Check the selected work once and
+                // account for any new holds before admitting other units.
+                Err(_) if !queued => {
+                    proof.retry_pending(p, signed_target, None).await?;
+                    p.candidate(signed_target)?
+                }
+                result => result?,
+            };
             for (name, host) in &hosts {
                 if signed_target.is_some_and(|op| op.host != *name) {
                     continue;
@@ -486,17 +496,6 @@ impl Proof<'_> {
                 .get(build)
                 .filter(|_| override_roll.is_none())
                 .cloned();
-            // Candidate assembly cannot reach an untested package. Check
-            // its inputs even when no earlier failure queued a retry.
-            if queued.is_empty()
-                && !(p
-                    .builds
-                    .get(build)
-                    .is_some_and(|a| a.unit == "release" && a.passed)
-                    && run.as_ref().is_none_or(|id| !p.verdicts.contains_key(id)))
-            {
-                continue;
-            }
             let root = match self.retry_root(p, build, run.as_ref()).await {
                 Ok(root) => root,
                 Err(e) => {
