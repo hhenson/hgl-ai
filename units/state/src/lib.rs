@@ -406,7 +406,16 @@ fn directed(kind: &str) -> bool {
 fn control_name(parts: &Value) -> Option<&str> {
     parts["name"]
         .as_str()
-        .filter(|_| parts["kind"] == "control")
+        .filter(|_| matches!(text(&parts["kind"]), "control" | "topic"))
+}
+
+// A task topic uses its control seat's inbox. The task is checked
+// separately, and the fleet and turn keys still name the actual topic.
+fn note_address(parts: &Value) -> String {
+    match control_name(parts) {
+        Some(name) => format!("control.{}", token(name)),
+        None => fleet::address(parts),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -423,7 +432,7 @@ impl Recipient {
             let legacy = e.msg.env.seat.as_deref();
             let to = &note["to"];
             let seat = &e.b["seat"];
-            if (to.is_object() && fleet::address(to) != fleet::address(seat))
+            if (to.is_object() && note_address(to) != note_address(seat))
                 || (to.is_string() && legacy.is_some_and(|s| to != s))
             {
                 return None;
@@ -436,7 +445,7 @@ impl Recipient {
         }
         Some(Self {
             name: name.or(control).map(str::to_owned),
-            parts: parts.is_object().then(|| fleet::address(parts)),
+            parts: parts.is_object().then(|| note_address(parts)),
         })
     }
 
@@ -531,16 +540,18 @@ impl Picture {
             if decision && let Some(delivery) = delivery {
                 delivery.check_decision(e, kind)?;
             }
+            if delivery.is_some_and(|d| d.moved) && note["from"] == "coordinator" {
+                return None;
+            }
             if kind.is_empty() || directed(kind) {
                 let recipient = Recipient::read(e, note)?;
                 if decision && delivery.is_some_and(|d| !d.origin.agrees(&recipient)) {
                     return None;
                 }
-                if (decision || !delivery.is_some_and(|d| d.moved))
-                    && self
-                        .recipients
-                        .get(id)
-                        .is_some_and(|known| !known.agrees(&recipient))
+                if self
+                    .recipients
+                    .get(id)
+                    .is_some_and(|known| !known.agrees(&recipient))
                 {
                     return None;
                 }
@@ -584,10 +595,6 @@ impl Picture {
                 && let Some(delivery) = self.deliveries.get_mut(id)
             {
                 delivery.turn = Some(text(&e.b["id"]).into());
-                if delivery.moved {
-                    // The original decision still names the source seat.
-                    continue;
-                }
             }
             if (kind.is_empty() || directed(kind))
                 && let Some(recipient) = Recipient::read(e, note)
@@ -686,6 +693,7 @@ impl Picture {
         // to the task named by its decision, delivery or turn.
         let pr = e.pr();
         let previous = pr.as_ref().and_then(|key| self.table.open_owner(key));
+        let mut refresh = BTreeSet::new();
         if let Some(t) = self.table.fold(e, &mut changes)
             && !matches!(
                 e.kind,
@@ -721,8 +729,8 @@ impl Picture {
                 if let Some(id) = e.b["replaces"].as_str() {
                     let repo = e.about["repo"].as_str().or(e.b["repo"].as_str());
                     for (t, work) in &self.work {
-                        if repo == Some(t.repo.as_str()) && work.waiting_on(e.unit, id) {
-                            tasks.insert(t.clone());
+                        if repo == Some(t.repo.as_str()) && work.waiting_on(id) {
+                            refresh.insert(t.clone());
                         }
                     }
                 }
@@ -738,12 +746,13 @@ impl Picture {
         // A replacement can settle another PR by build ID alone. Refresh
         // its gate and any displaced owner without attributing the event
         // itself to those tasks.
-        let refresh: BTreeSet<_> = changes
-            .iter()
-            .filter(|(k, _)| k.starts_with("doc.state.pr."))
-            .filter_map(|(_, doc)| Task::read(&doc["task"]))
-            .chain(previous)
-            .collect();
+        refresh.extend(
+            changes
+                .iter()
+                .filter(|(k, _)| k.starts_with("doc.state.pr."))
+                .filter_map(|(_, doc)| Task::read(&doc["task"]))
+                .chain(previous),
+        );
         for t in refresh.difference(&tasks) {
             if let Some(work) = self.work.get_mut(t) {
                 work.refresh_pr(t, e, &self.fleet, &self.table, &mut changes);

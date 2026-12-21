@@ -101,6 +101,12 @@ impl Heads {
     }
 }
 impl Table {
+    pub fn replaced(&self, repo: &str) -> &[Value] {
+        self.replaced
+            .get(repo)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
     pub fn needs_discovery(&self, e: &Event) -> bool {
         let Some(key) = e.pr() else { return false };
         e.task().is_some()
@@ -308,6 +314,15 @@ impl Table {
                 .and_then(|heads| heads.remove(h))
                 .filter(|t| e.task().is_none_or(|named| &named == t));
         }
+        // The old head's chance to reopen has passed. Keep any unseen
+        // head whose first push can still arrive after this snapshot.
+        if opens
+            && was_closed
+            && let Some(old) = self.rows.get(&key)
+            && let Some(heads) = self.pending_ready.get_mut(&key)
+        {
+            heads.remove(text(&old.doc["head"]));
+        }
         let head = e.head();
         if let Some(t) = e
             .task()
@@ -389,6 +404,31 @@ impl Table {
         historical.or(task)
     }
 }
+// Restatements identify the original work. A test also depends on
+// the build that supplied its artifacts, even without a known base.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ResultWork {
+    pub id: String,
+    build: Option<String>,
+}
+impl ResultWork {
+    pub fn read(e: &Event) -> Self {
+        Self {
+            id: text(e.b["reused"].get("from").unwrap_or(&e.b["id"])).into(),
+            build: e.b["build"]
+                .as_str()
+                .filter(|_| e.unit == "tester")
+                .map(str::to_owned),
+        }
+    }
+    pub fn uses(&self, id: &str) -> bool {
+        self.id == id || self.build.as_deref() == Some(id)
+    }
+    pub fn replaced(&self, ids: &[Value]) -> bool {
+        ids.iter().any(|id| self.uses(text(id)))
+    }
+}
+
 // Only these results have enough information for the PR gate to
 // reconcile different work IDs for the same platform and base.
 pub(super) fn gate_result(e: &Event) -> bool {
@@ -442,10 +482,11 @@ impl Row {
     fn result(&mut self, e: &Event, replaced: &[Value]) {
         let b = e.b;
         let test = e.unit == "tester";
-        let id = b["reused"].get("from").unwrap_or(&b["id"]);
-        if !gate_result(e) || replaced.contains(id) || replaced.contains(&b["build"]) {
+        let result = ResultWork::read(e);
+        if !gate_result(e) || result.replaced(replaced) {
             return;
         }
+        let id = result.id;
         let main = &b["base_sha"];
         let platform = format!(
             "{}-{}",

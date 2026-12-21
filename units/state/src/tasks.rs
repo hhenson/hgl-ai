@@ -49,6 +49,7 @@ impl NotesIndex {
 // note. Keep its retirement even before its NOTE place becomes known.
 #[derive(Default)]
 pub(super) struct NoteEvidence {
+    pub(super) coordinator: bool,
     seq: Option<u64>,
     from: Value,
     kind: String,
@@ -61,6 +62,7 @@ pub(super) type Admissions = BTreeMap<String, NoteEvidence>;
 
 impl NoteEvidence {
     pub(super) fn observe(&mut self, note: &Value, kind: &str, admission: bool) {
+        self.coordinator |= !admission || note["from"] == "coordinator";
         if let Some(seq) = note["seq"].as_u64().filter(|&s| s > 0) {
             self.seq = Some(seq);
         }
@@ -111,7 +113,7 @@ enum Wait {
     },
     Work {
         unit: String,
-        id: String,
+        work: pipeline::ResultWork,
         ask: Option<String>,
         pr: Option<u64>,
     },
@@ -301,11 +303,10 @@ impl Work {
                 .insert(Wait::Note(id.into(), fleet::address(to)), wait);
         }
     }
-    pub fn waiting_on(&self, unit: &str, replaced: &str) -> bool {
-        self.waiting.keys().any(|key| {
-            matches!(key,
-            Wait::Work { unit: u, id, .. } if u == unit && id == replaced)
-        })
+    pub fn waiting_on(&self, replaced: &str) -> bool {
+        self.waiting
+            .keys()
+            .any(|key| matches!(key, Wait::Work { work, .. } if work.uses(replaced)))
     }
     fn ready(&mut self) {
         self.fixing = false;
@@ -412,7 +413,7 @@ impl Work {
             _ => {}
         }
     }
-    fn read(&mut self, e: &Event, fleet: &Fleet, current: bool) {
+    fn read(&mut self, e: &Event, fleet: &Fleet, current: bool, replaced: &[Value]) {
         let b = e.b;
         match e.kind {
             "evt.forge.issue" => match text(&b["kind"]) {
@@ -573,24 +574,26 @@ impl Work {
                     }
                     self.progress.remove(&(e.unit.into(), id.into()));
                 }
+                let result = pipeline::ResultWork::read(e);
+                if result.replaced(replaced) {
+                    return;
+                }
                 let ask = e.about["ask"].as_str().map(str::to_owned);
                 self.waiting.retain(|key, _| match key {
                     Wait::Work {
                         unit,
-                        id,
+                        work,
                         ask: previous,
                         ..
                     } if unit == e.unit => {
-                        b["id"] != *id
-                            && b["replaces"] != *id
-                            && (ask.is_none() || *previous != ask)
+                        result.id != work.id && (ask.is_none() || *previous != ask)
                     }
                     _ => true,
                 });
                 if current && e.kind.ends_with("not_run") && !pipeline::gate_result(e) {
                     let key = Wait::Work {
                         unit: e.unit.into(),
-                        id: text(&b["id"]).into(),
+                        work: result,
                         ask,
                         pr: e.pr().map(|(_, n)| n),
                     };
@@ -648,6 +651,11 @@ impl Work {
         ("QUEUED", "", "")
     }
     fn update_pr(&mut self, t: &Task, table: &Table) -> bool {
+        let prior_count = self.waiting.len();
+        self.waiting.retain(|key, _| {
+            !matches!(key, Wait::Work { work, .. } if work.replaced(table.replaced(&t.repo)))
+        });
+        let retired = self.waiting.len() != prior_count;
         let current = table.task_pr(t);
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
@@ -658,7 +666,7 @@ impl Work {
         }
         let pr = current.map(|doc| pick(doc, &["number", "head"]));
         if self.row.get("pr") == pr.as_ref() {
-            return previous.as_ref() != self.waiting.get(&Wait::Gate);
+            return retired || previous.as_ref() != self.waiting.get(&Wait::Gate);
         }
         if self.row["pr"].is_object() {
             self.landing = false;
@@ -726,7 +734,7 @@ impl Work {
         } else if completion
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
         {
-            self.read(e, fleet, current);
+            self.read(e, fleet, current, table.replaced(&t.repo));
         }
         self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out);
     }

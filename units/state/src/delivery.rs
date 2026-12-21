@@ -1,6 +1,5 @@
-//! A bridge notice records custody, independently of whether a decision
-//! or an admission has arrived. A move changes custody, not the issuer's
-//! original recipient. A drop or a particular turn ends the delivery.
+//! Bridge notices record the seat holding a note. Only non-coordinator
+//! notes can move. A drop or a particular turn ends the delivery.
 use super::*;
 
 pub(super) struct Delivery {
@@ -9,6 +8,7 @@ pub(super) struct Delivery {
     task: Option<Task>,
     kind: Option<String>,
     dropped: bool,
+    coordinator: bool,
     pub(super) moved: bool,
     pub(super) turn: Option<String>,
 }
@@ -24,7 +24,8 @@ impl Delivery {
     pub(super) fn check_turn(&self, e: &Event, note: &mut Value) -> Option<()> {
         self.check_task(e)?;
         if self.dropped
-            || self.seat != fleet::address(&e.b["seat"])
+            || self.seat != note_address(&e.b["seat"])
+            || (e.b["seat"]["kind"] == "topic" && self.task.is_none())
             || self.turn.as_ref().is_some_and(|turn| e.b["id"] != *turn)
         {
             return None;
@@ -40,7 +41,7 @@ impl Delivery {
 
     pub(super) fn check_decision(&self, e: &Event, kind: &str) -> Option<()> {
         self.check_task(e)?;
-        self.kind.as_deref().is_none_or(|k| k == kind).then_some(())
+        (!self.moved && self.kind.as_deref().is_none_or(|k| k == kind)).then_some(())
     }
 }
 
@@ -58,17 +59,22 @@ impl Picture {
             ""
         };
         let destination = if end == "move" { &b["moved_to"] } else { seat };
+        let moved = end == "move" || prior.is_some_and(|old| old.moved);
+        let mut coordinator =
+            b["sender"] == "coordinator" || prior.is_some_and(|old| old.coordinator);
         if let Some(known) = task
             .as_ref()
             .and_then(|t| self.work.get(t))
             .and_then(|work| work.evidence.get(id))
         {
             known.complete(&mut json!({"kind":kind}))?;
+            coordinator |= known.coordinator;
         }
-        if self
-            .note_tasks
-            .get(id)
-            .is_some_and(|t| Some(t) != task.as_ref())
+        if (moved && coordinator)
+            || self
+                .note_tasks
+                .get(id)
+                .is_some_and(|t| Some(t) != task.as_ref())
             || Task::read(destination).is_some_and(|t| Some(&t) != task.as_ref())
             || (end == "move" && destination["kind"] == "topic")
         {
@@ -76,7 +82,7 @@ impl Picture {
         }
         if let Some(old) = prior {
             old.check_task(e)?;
-            if old.seat != fleet::address(seat)
+            if old.seat != note_address(seat)
                 || old.kind.as_deref().zip(kind).is_some_and(|(a, b)| a != b)
                 || (old.dropped && end != "drop")
                 || old.turn.as_ref().is_some_and(|t| match end {
@@ -93,13 +99,14 @@ impl Picture {
                 .map(|old| old.origin.clone())
                 .unwrap_or_else(|| Recipient {
                     name: control_name(seat).map(str::to_owned),
-                    parts: Some(fleet::address(seat)),
+                    parts: Some(note_address(seat)),
                 }),
-            seat: fleet::address(destination),
+            seat: note_address(destination),
             task,
             kind: kind.or_else(|| prior?.kind.as_deref()).map(str::to_owned),
             dropped: end == "drop",
-            moved: end == "move" || prior.is_some_and(|old| old.moved),
+            moved,
+            coordinator,
             turn: if end == "turn" {
                 Some(text(&b["turn"]).into())
             } else {
