@@ -1,0 +1,903 @@
+use super::*;
+use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
+use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
+use std::{
+    fs::DirBuilder,
+    os::unix::fs::{DirBuilderExt, symlink},
+};
+
+fn write(path: &Path, data: &str) -> Result<()> {
+    fs::write(path, data)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
+    let dir = OwnedDir::new("hub-fixture")?;
+    let home = dir.path().join("service");
+    for part in [
+        ".config/systemd/user",
+        ".local/share/hgl-v3/nats",
+        ".local/state/hgl-v3/logs",
+        "work",
+    ] {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(home.join(part))?;
+    }
+    let p = Profile {
+        machine: "fixture".into(),
+        account: "svc".into(),
+        uid: home.metadata()?.uid(),
+        home,
+        host: "one".into(),
+        listen: "127.0.0.1".parse()?,
+        loopback: std::net::Ipv4Addr::LOCALHOST,
+        client: 0,
+        local: 0,
+        monitor: 0,
+        memory_mib: 128,
+        file_mib: 256,
+        other_hosts: vec![],
+        remove_hosts: vec![],
+    };
+    let paths = Paths::open(&p)?;
+    Ok((dir, p, paths, nats_server(true).unwrap()))
+}
+
+#[tokio::test]
+async fn isolated_jetstream() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    assert_eq!(
+        layout,
+        Layout::read(Path::new("../../contracts")).map_err(anyhow::Error::msg)?
+    );
+    let plan = Plan::build(&p, &paths, &server, &layout)?;
+    plan.install(&paths, &server, None)?;
+    let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    assert_eq!(hub::endpoint(&conf)?, "nats://127.0.0.1:0");
+    assert!(
+        conf.contains("max_memory_store: 134217728") && conf.contains("max_file_store: 268435456")
+    );
+    assert!(!conf.contains("seed =") && !conf.contains("websocket"));
+    plan.keys.audit(&layout, &conf)?;
+    let changed = conf.replacen("req.builder.run", "req.>", 1);
+    let (_, body) = changed.split_once('\n').unwrap();
+    let changed = format!(
+        "server_name: hgl-v3-{:x}\n{body}",
+        sha2::Sha256::digest(body)
+    );
+    use sha2::Digest;
+    hub::checked_name(&changed)?;
+    assert!(plan.keys.audit(&layout, &changed).is_err());
+    let hub = HubOptions::conf(conf.replace("127.0.0.1:0", "127.0.0.1:-1"))
+        .dir(dir.path())
+        .start();
+    let logs = fs::read_to_string(dir.path().join("nats-server.stderr"))?;
+    let addr = logs
+        .lines()
+        .find_map(|l| l.split_once("Starting http monitor on ").map(|(_, a)| a))
+        .context("monitor")?;
+    p.monitor = addr.parse::<std::net::SocketAddr>()?.port();
+    crate::linux::health(&p, &paths)?;
+    p.monitor = 0;
+    let (name, js) = plan.keys.admin(hub.url()).await?;
+    assert_eq!(name, hub::checked_name(&conf)?);
+    hub::provision(&js, &layout, true).await?;
+    assert_eq!(js.query_account().await?.streams, 21);
+    plan.keys.access(hub.url(), &layout).await?;
+    let key = Credential::load(
+        "bridge.one",
+        &paths.root.join("credentials/bridge.one.cred"),
+    )?;
+    let clock = std::sync::Arc::new(ScriptedClock::at_epoch());
+    let bridge = NatsHub::connect_with(hub.url(), &key, clock.clone()).await?;
+    assert!(bridge.doc_get("doc.bridge.check").await?.is_none());
+    let denied = bridge
+        .request(
+            Draft::new("req.lander.land", serde_json::json!({})),
+            clock.now(),
+        )
+        .await;
+    assert!(matches!(denied,Err(HubError::Denied{ref subject,..}) if subject=="req.lander.land"));
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
+    let kv = js.get_key_value("doc_builder").await?;
+    kv.put("keep", "data".into()).await?;
+    let again = Plan::build(&p, &paths, &server, &layout)?;
+    assert!(again.files.is_empty() && !again.config_changed);
+    hub::provision(&js, &layout, true).await?;
+    hub::provision(&js, &layout, false).await?;
+    assert_eq!(kv.get("keep").await?, Some("data".into()));
+    for name in ["EVT", "REQ", "KV_doc_builder"] {
+        let original = js.get_stream(name).await?.cached_info().config.clone();
+        let mut drift = original.clone();
+        match name {
+            "EVT" => drift.max_message_size /= 2,
+            "REQ" => drift.duplicate_window /= 2,
+            _ => drift.max_age = std::time::Duration::from_secs(86400),
+        }
+        js.update_stream(&drift).await?;
+        assert!(hub::provision(&js, &layout, false).await.is_err(), "{name}");
+        assert!(
+            hub::provision(&js, &layout, false).await.is_err(),
+            "verify must not repair"
+        );
+        js.update_stream(&original).await?;
+    }
+    hub::provision(&js, &layout, false).await?;
+    Ok(())
+}
+
+#[test]
+fn interruption_collision_and_validation() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    let v2 = dir.path().join("old");
+    fs::create_dir(&v2)?;
+    fs::write(v2.join("keep"), "unchanged")?;
+    let plan = || Plan::build(&p, &paths, &server, &layout);
+    let mut first = plan()?;
+    first.conf.push_str("unknown_field: true\n");
+    assert!(first.install(&paths, &server, None).is_err());
+    assert_eq!(fs::read_dir(&paths.root)?.count(), 0);
+    symlink(&v2, paths.root.join("store"))?;
+    assert!(plan().is_err());
+    fs::remove_file(paths.root.join("store"))?;
+    symlink(v2.join("keep"), paths.unit(HUB))?;
+    assert!(plan().is_err());
+    fs::remove_file(paths.unit(HUB))?;
+    let first = plan()?;
+    let staged = |name: &str| {
+        first
+            .files
+            .iter()
+            .find(|(file, _)| *file == paths.root.join(name))
+            .context("missing staged file")
+    };
+    let (admin, text) = staged("admin.cred")?;
+    write(admin, text)?;
+    let (marker, intent) = staged("initializing")?;
+    assert!(plan()?.files.iter().any(|(file, _)| file == marker));
+    write(marker, "foreign")?;
+    assert!(plan().is_err());
+    write(marker, intent)?;
+    assert!(plan()?.initializing);
+    let creds = paths.root.join("credentials");
+    DirBuilder::new().mode(0o700).create(&creds)?;
+    let (key, data) = staged("credentials/bridge.one.cred")?;
+    write(key, data)?;
+    let retry = plan()?;
+    assert_eq!(retry.keys.admin, first.keys.admin);
+    assert!(!retry.files.iter().any(|(file, _)| file == key));
+    retry.install(&paths, &server, None)?;
+    assert!(fs::read_to_string(key)? == *data);
+    assert_eq!(fs::read_to_string(v2.join("keep"))?, "unchanged");
+    assert_eq!(fs::read_dir(&v2)?.count(), 1);
+    let done = plan()?;
+    assert!(done.files.is_empty() && !done.config_changed);
+    fs::remove_file(key)?;
+    assert!(
+        plan()
+            .err()
+            .context("accepted lost key")?
+            .to_string()
+            .contains("missing issued key")
+    );
+    Ok(())
+}
+
+#[test]
+fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
+    let (_dir, p, paths, server) = setup()?;
+    let mut layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, &server, &layout)?;
+    first.install(&paths, &server, None)?;
+    let builder = paths.root.join("credentials/builder.cred");
+    let original = fs::read(&builder)?;
+    layout.requests.retain(|r| r.name != "req.builder.run");
+    let next = Plan::build(&p, &paths, &server, &layout)?;
+    assert!(next.config_changed);
+    assert!(first.conf.contains("req.builder.run") && !next.conf.contains("req.builder.run"));
+    let line = next
+        .conf
+        .lines()
+        .find(|l| l.ends_with("# bridge.one"))
+        .unwrap();
+    assert!(
+        line.contains("MSG.NEXT.REQ.req_bridge~one")
+            && !line.contains("MSG.NEXT.REQ.req_bridge~two")
+    );
+    assert_ne!(
+        hub::checked_name(&first.conf)?,
+        hub::checked_name(&next.conf)?
+    );
+    next.install(&paths, &server, None)?;
+    assert!(fs::read(&builder)? == original);
+    assert!(!Plan::build(&p, &paths, &server, &layout)?.config_changed);
+    fs::write(&builder, Credential::generate("builder")?.render())?;
+    assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    Ok(())
+}
+
+#[test]
+fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
+    let (_dir, mut p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    let plan = Plan::build(&p, &paths, &server, &layout)?;
+    let base = paths.root.parent().unwrap();
+    assert!(!base.join("bin/bridge").exists());
+    assert_eq!(plan.dirs.len(), 10);
+    plan.install(&paths, &server, None)?;
+    for dir in &plan.dirs {
+        assert_eq!(dir.metadata()?.mode() & 0o777, 0o700);
+        assert!(!paths.root.starts_with(dir) && !dir.starts_with(&paths.root));
+    }
+    let unit = fs::read_to_string(paths.unit("bridge"))?;
+    assert_eq!(unit, include_str!("../tests/bridge.service"));
+    check_app(&p.home, &paths.managed, "bridge", false)?;
+    let wants = paths.units.join("default.target.wants");
+    paths.managed.mkdir(&wants)?;
+    let link = wants.join("hgl-v3-bridge.service");
+    symlink("../hgl-v3-bridge.service", &link)?;
+    assert!(check_app(&p.home, &paths.managed, "bridge", false).is_err());
+    check_app(&p.home, &paths.managed, "bridge", true)?;
+    fs::remove_file(link)?;
+    write(&paths.unit("bridge"), "edited")?;
+    assert!(check_app(&p.home, &paths.managed, "bridge", true).is_err());
+    write(&paths.unit("bridge"), &unit)?;
+    assert!(unit.contains("ConditionFileIsExecutable=%h/.local/share/hgl-v3/bin/bridge"));
+    assert!(unit.contains("HGL_AI_HOST_FILE=%h/.local/share/hgl-v3/bridge/host.toml"));
+    let settings = fs::read_to_string(base.join("bridge/host.toml"))?;
+    let parsed: toml::Value = toml::from_str(&settings)?;
+    assert_eq!(parsed["bridge"]["host"].as_str(), Some("one"));
+    assert!(!settings.contains(".cred"));
+    let path = paths.unit("bridge");
+    let stopped = format!(
+        "Id=hgl-v3-bridge.service\nLoadState=loaded\nFragmentPath={}\nDropInPaths=\nActiveState=inactive\nUnitFileState=disabled\nMainPID=0",
+        path.display()
+    );
+    let state = |text: &str| crate::linux::manager(text, &path, false, true);
+    assert_eq!(state(&stopped)?, None);
+    assert!(state(&stopped.replace("disabled", "enabled")).is_err());
+    assert!(state(&stopped.replace("inactive", "active")).is_err());
+    let mut ids = plan
+        .keys
+        .users
+        .iter()
+        .map(|key| key.identity.as_str())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "bridge.one",
+            "builder",
+            "coordinator",
+            "deploy",
+            "deploy",
+            "forge",
+            "lander",
+            "operator",
+            "rules",
+            "state",
+            "tester",
+            "usage"
+        ]
+    );
+    let load = |name: &str| {
+        Credential::load(
+            "deploy",
+            &paths.root.join(format!("credentials/{name}.cred")),
+        )
+    };
+    assert_ne!(load("deploy")?, load("deploy-agent")?);
+    let line = plan
+        .conf
+        .lines()
+        .find(|l| l.ends_with("# bridge.one"))
+        .unwrap();
+    assert!(line.contains("req.builder.run") && !line.contains("req.lander.land"));
+    assert!(plan.conf.contains("\"console\" {\n    users: [\n    ]"));
+    p.host = "other".into();
+    assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    p.host = "one".into();
+    fs::remove_dir(base.join("tools"))?;
+    symlink(&paths.root, base.join("tools"))?;
+    assert!(Plan::build(&p, &paths, &server, &layout).is_err());
+    Ok(())
+}
+
+#[test]
+fn checked_paths_and_new_files_are_not_replaceable() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    let plan = || Plan::build(&p, &paths, &server, &layout);
+    fs::set_permissions(&paths.units, fs::Permissions::from_mode(0o500))?;
+    assert!(plan().is_err());
+    assert_eq!(fs::read_dir(&paths.root)?.count(), 0);
+    fs::set_permissions(&paths.units, fs::Permissions::from_mode(0o700))?;
+    let first = plan()?;
+    let unit = paths.unit(HUB);
+    write(&unit, "collision")?;
+    assert!(first.install(&paths, &server, None).is_err());
+    assert_eq!(fs::read_to_string(&unit)?, "collision");
+    fs::remove_file(&unit)?;
+    let retry = plan()?;
+    fs::rename(&paths.units, dir.path().join("before"))?;
+    DirBuilder::new().mode(0o700).create(&paths.units)?;
+    assert!(retry.install(&paths, &server, None).is_err());
+    assert!(!unit.exists());
+    let fresh = Paths::open(&p)?;
+    Plan::build(&p, &fresh, &server, &layout)?.install(&fresh, &server, None)?;
+    let foreign = dir.path().join("other");
+    fs::create_dir(&foreign)?;
+    fs::write(foreign.join("keep"), "untouched")?;
+    let account = paths.root.join("store/jetstream/HUB");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&account)?;
+    symlink(&foreign, account.join("streams"))?;
+    assert!(Plan::build(&p, &fresh, &server, &layout).is_err());
+    assert_eq!(fs::read_dir(&foreign)?.count(), 1);
+    assert_eq!(fs::read_to_string(foreign.join("keep"))?, "untouched");
+    Ok(())
+}
+
+#[test]
+fn store_files_cannot_replace_jetstream_directories() -> Result<()> {
+    let (_dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    Plan::build(&p, &paths, &server, &layout)?.install(&paths, &server, None)?;
+    for relative in [
+        "jetstream",
+        "jetstream/HUB",
+        "jetstream/HUB/streams",
+        "jetstream/HUB/streams/EVT",
+        "jetstream/HUB/streams/EVT/msgs",
+        "jetstream/HUB/streams/EVT/obs",
+    ] {
+        let path = paths.root.join("store").join(relative);
+        write(&path, "preserve")?;
+        let error = Plan::build(&p, &paths, &server, &layout)
+            .err()
+            .context("accepted file collision")?;
+        assert_eq!(error.to_string(), "file in place of JetStream directory");
+        assert_eq!(fs::read_to_string(&path)?, "preserve");
+        fs::remove_file(&path)?;
+        DirBuilder::new().mode(0o700).create(&path)?;
+    }
+    Plan::build(&p, &paths, &server, &layout)?;
+    Ok(())
+}
+
+struct FixtureManager {
+    dir: PathBuf,
+    server: PathBuf,
+    profile: Profile,
+    hub: std::cell::RefCell<Option<hgl_ai_kit::testing::hub_process::TestHub>>,
+    starts: std::cell::Cell<usize>,
+    interrupt: std::cell::Cell<bool>,
+    enabled: std::cell::Cell<bool>,
+    credit: std::cell::Cell<u64>,
+}
+
+impl FixtureManager {
+    fn new(dir: &OwnedDir, server: PathBuf, p: &Profile) -> Self {
+        Self {
+            dir: dir.path().into(),
+            server,
+            profile: p.clone(),
+            hub: Default::default(),
+            starts: Default::default(),
+            interrupt: Default::default(),
+            enabled: Default::default(),
+            credit: Default::default(),
+        }
+    }
+
+    fn launch(&self, conf: &str) {
+        if let Some(mut old) = self.hub.take() {
+            old.stop_graceful();
+        }
+        let hub = HubOptions::conf(conf.replace("127.0.0.1:0", "127.0.0.1:-1"))
+            .dir(&self.dir)
+            .start();
+        self.hub.replace(Some(hub));
+        self.starts.set(self.starts.get() + 1);
+    }
+}
+
+impl Manager for FixtureManager {
+    fn server(&self) -> &Path {
+        &self.server
+    }
+    fn url(&self) -> String {
+        self.hub.borrow().as_ref().unwrap().url().into()
+    }
+    fn health(&self, paths: &Paths) -> Result<()> {
+        let mut profile = self.profile.clone();
+        let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
+        let addr = logs
+            .lines()
+            .find_map(|l| l.split_once("Starting http monitor on ").map(|(_, a)| a))
+            .context("monitor")?;
+        profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
+        crate::linux::health(&profile, paths)
+    }
+    fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
+        if installed {
+            for role in services() {
+                ensure!(paths.unit(role).is_file(), "missing unit");
+            }
+        }
+        Ok(self.hub.borrow().as_ref().map(|h| h.pid()))
+    }
+    fn capacity(&self, paths: &Paths, _: u64, storage: u64) -> Result<()> {
+        paths.managed.check_store(&paths.root)?;
+        self.credit.set(storage);
+        Ok(())
+    }
+    fn control(&self, args: &[&str]) -> Result<String> {
+        match args {
+            ["daemon-reload"] => ensure!(!self.interrupt.replace(false), "interrupted"),
+            ["enable", SERVICE] => self.enabled.set(true),
+            ["is-enabled", SERVICE] if self.enabled.get() => return Ok("enabled".into()),
+            ["start" | "restart", SERVICE] => {
+                let paths = Paths::open(&self.profile)?;
+                self.launch(&fs::read_to_string(paths.root.join("nats.conf"))?);
+            }
+            _ => anyhow::bail!("unexpected control call"),
+        }
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn manager_recovers_after_config_rename_and_rejects_unrelated_generation() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    let mut manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Prepare).await?;
+    assert_eq!(fs::read_dir(&paths.root)?.count(), 0);
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    let layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, &manager.server, &layout)?;
+    let generation = fs::read(paths.root.join("generation"))?;
+    let base = paths.root.parent().unwrap();
+    let file = base.join("bridge/host.toml");
+    let pristine = fs::read_to_string(&file)?;
+    write(&file, &format!("{pristine}\n[unknown]\n"))?;
+    assert!(Plan::build(&p, &paths, &manager.server, &layout).is_err());
+    write(&file, &pristine)?;
+    {
+        let mut staged = crate::client::Host::open_at(p.home.clone(), false)?;
+        let settings =
+            crate::client::Settings::bootstrap(&p.host, &p.account, &hub::endpoint(&first.conf)?);
+        let (keys, hosts, name) = staged.audit(&settings)?;
+        assert_eq!(keys.users, first.keys.users);
+        assert_eq!(hosts, p.hosts());
+        assert_eq!(name, hub::checked_name(&first.conf)?);
+        staged.save(&settings)?;
+    }
+    let completed = fs::read_to_string(&file)?;
+    assert_ne!(completed, pristine);
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(fs::read(paths.root.join("generation"))?, generation);
+    assert_eq!(fs::read_to_string(&file)?, completed);
+    write(&file, &format!("{completed}\n[unknown]\n"))?;
+    assert!(Plan::build(&p, &paths, &manager.server, &layout).is_err());
+    write(&file, &completed)?;
+    {
+        let (_, js) = first.keys.admin(&manager.url()).await?;
+        js.get_key_value("doc_builder")
+            .await?
+            .put("keep", "persisted".into())
+            .await?;
+    }
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.starts.get(), 1);
+    p.file_mib += 1;
+    manager.profile.file_mib = p.file_mib;
+    manager.interrupt.set(true);
+    let error = run(&p, &manager, Mode::Apply).await.unwrap_err();
+    assert_eq!(error.to_string(), "interrupted");
+    let pending = Plan::build(&p, &paths, &manager.server, &layout)?;
+    assert_ne!(
+        hub::checked_name(&pending.conf)?,
+        hub::checked_name(&first.conf)?
+    );
+    assert!(run(&p, &manager, Mode::Verify).await.is_err());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(manager.starts.get(), 2);
+    let final_plan = Plan::build(&p, &paths, &manager.server, &layout)?;
+    assert_eq!(first.keys.users, final_plan.keys.users);
+    {
+        let (_, js) = first.keys.admin(&manager.url()).await?;
+        let kv = js.get_key_value("doc_builder").await?;
+        assert_eq!(kv.get("keep").await?, Some("persisted".into()));
+    }
+    let foreign =
+        final_plan
+            .conf
+            .replacen(&hub::checked_name(&final_plan.conf)?, "hgl-v3-unrelated", 1);
+    manager.launch(&foreign);
+    p.file_mib += 1;
+    let error = run(&p, &manager, Mode::Apply).await.unwrap_err();
+    assert_eq!(error.to_string(), "unknown running generation");
+    assert_eq!(manager.starts.get(), 3);
+    assert_eq!(
+        fs::read_to_string(paths.root.join("nats.conf"))?,
+        final_plan.conf
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_authenticated_jetstream_storage_reduces_required_space() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let other = paths.root.join("store/copy.bak");
+    write(&other, &"x".repeat(2 << 20))?;
+    run(&p, &manager, Mode::Prepare).await?;
+    assert_eq!(manager.credit.get(), 0);
+    let plan = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
+    let expected = {
+        let (_, js) = plan.keys.admin(&manager.url()).await?;
+        js.get_key_value("doc_builder")
+            .await?
+            .put("data", vec![1u8; 32 << 10].into())
+            .await?;
+        js.query_account().await?.storage
+    };
+    assert!(expected > 0 && expected < 2 << 20);
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.credit.get(), expected);
+    manager.hub.take().unwrap().stop_graceful();
+    run(&p, &manager, Mode::Prepare).await?;
+    assert_eq!(manager.credit.get(), 0);
+    assert_eq!(other.metadata()?.len(), 2 << 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_config_can_be_revised_or_reverted_on_either_side_of_rename() -> Result<()> {
+    let (dir, original, paths, server) = setup()?;
+    let mut manager = FixtureManager::new(&dir, server, &original);
+    run(&original, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let mut candidate = original.clone();
+    candidate.file_mib += 1;
+    let mut revised = candidate.clone();
+    revised.file_mib += 1;
+    let journal = paths.root.join("generation");
+    let live = fs::read_to_string(&journal)?;
+
+    // Crash after recording intent but before replacing the config.
+    let second = Plan::build(&candidate, &paths, &manager.server, &layout)?;
+    paths
+        .managed
+        .write(&journal, &second.intent(Some(&live))?, Some(&live))?;
+    assert!(run(&original, &manager, Mode::Verify).await.is_err());
+    run(&original, &manager, Mode::Apply).await?;
+    assert_eq!(fs::read_to_string(&journal)?, live);
+
+    // Crash after rename, then revert to the already running generation.
+    manager.interrupt.set(true);
+    assert_eq!(
+        run(&candidate, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "interrupted"
+    );
+    run(&original, &manager, Mode::Prepare).await?;
+    run(&original, &manager, Mode::Apply).await?;
+    run(&original, &manager, Mode::Verify).await?;
+    assert_eq!(manager.starts.get(), 1);
+
+    // The live G1 must remain authorized while replacing an unactivated G2
+    // with G3, even through another interruption on each side of the rename.
+    manager.interrupt.set(true);
+    assert_eq!(
+        run(&candidate, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "interrupted"
+    );
+    run(&revised, &manager, Mode::Prepare).await?;
+    let third = Plan::build(&revised, &paths, &manager.server, &layout)?;
+    paths.managed.write(
+        &journal,
+        &third.intent(Some(&live))?,
+        third.journal.as_deref(),
+    )?;
+    manager.interrupt.set(true);
+    assert_eq!(
+        run(&revised, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "interrupted"
+    );
+    manager.profile = revised.clone();
+    run(&revised, &manager, Mode::Apply).await?;
+    run(&revised, &manager, Mode::Verify).await?;
+    assert_eq!(manager.starts.get(), 2);
+    assert_eq!(
+        fs::read_to_string(&journal)?,
+        hub::checked_name(&third.conf)?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_bridge_is_revoked_before_purge_and_recovery_keeps_other_work() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    p.other_hosts.push("two".into());
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let key = paths.root.join("credentials/bridge.two.cred");
+    let local = paths.root.join("credentials/bridge.one.cred");
+    let before = fs::read(&local)?;
+    let layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, manager.server(), &layout)?;
+    {
+        let (_, js) = first.keys.admin(&manager.url()).await?;
+        for subject in [
+            "_req.builder.two.ask.run",
+            "_req.bridge.two.pass.run",
+            "_req.bridge.one.ask.run",
+            "req.tester.run",
+        ] {
+            js.publish(subject, "work".into()).await?.await?;
+        }
+    }
+    p.other_hosts.clear();
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    p.remove_hosts.push("two".into());
+    let original = fs::read_to_string(&key)?;
+    let changed = format!(
+        "# issued by {} for bridge.two\n{}",
+        first.keys.admin.public_key(),
+        Credential::generate("bridge.two")?.render()
+    );
+    write(&key, &changed)?;
+    assert!(Plan::build(&p, &paths, manager.server(), &layout).is_err());
+    write(&key, &original)?;
+    manager.interrupt.set(true);
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(key.exists());
+    write(&key, &changed)?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert_eq!(fs::read_to_string(&key)?, changed);
+    write(&key, &original)?;
+    p.remove_hosts.clear();
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    p.remove_hosts.push("two".into());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Apply).await?;
+    assert!(!key.exists());
+    assert_eq!(fs::read(local)?, before);
+    let done = Plan::build(&p, &paths, manager.server(), &layout)?;
+    assert!(!done.conf.contains("# bridge.two"));
+    let (_, js) = done.keys.admin(&manager.url()).await?;
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn established_store_loss_never_reprovisions() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let (_, js) = first.keys.admin(&manager.url()).await?;
+    js.delete_stream("KV_doc_builder").await?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(js.get_stream("KV_doc_builder").await.is_err());
+    manager.hub.take().unwrap().stop_graceful();
+    fs::rename(paths.root.join("store"), dir.path().join("lost"))?;
+    DirBuilder::new()
+        .mode(0o700)
+        .create(paths.root.join("store"))?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert_eq!(manager.starts.get(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connection_refusal_survives_context() -> Result<()> {
+    let keys = Keys {
+        admin: Credential::generate("admin")?,
+        users: vec![],
+    };
+    let error = keys
+        .admin("nats://127.0.0.1:0")
+        .await
+        .err()
+        .context("unexpected hub")?;
+    assert!(crate::offline(&error.context("health")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart() -> Result<()> {
+    use async_nats::jetstream::consumer::pull;
+    use futures::TryStreamExt;
+    let (dir, mut p, paths, server) = setup()?;
+    p.other_hosts.push("two".into());
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let active = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let key = paths.root.join("credentials/bridge.two.cred");
+    let intent = paths.root.join("retiring-two");
+    let bridge = NatsHub::connect_with(
+        &manager.url(),
+        &Credential::load("bridge.two", &key)?,
+        std::sync::Arc::new(hgl_ai_kit::UtcClock),
+    )
+    .await?;
+    drop(bridge.requests("bridge").await?);
+    drop(bridge);
+    let (_, js) = active.keys.admin(&manager.url()).await?;
+    let req = js.get_stream("REQ").await?;
+    let consumer = req
+        .get_consumer::<pull::Config>("req_bridge~two")
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let pull = || async {
+        js.publish("_req.bridge.two.ask.health", "health".into())
+            .await?
+            .await?;
+        consumer
+            .fetch()
+            .max_messages(1)
+            .messages()
+            .await?
+            .try_next()
+            .await
+            .map_err(anyhow::Error::from_boxed)?
+            .context("missing delivery")
+    };
+    let message = pull().await?;
+    p.other_hosts.clear();
+    p.remove_hosts.push("two".into());
+    assert!(
+        run(&p, &manager, Mode::Apply)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("unsettled deliveries")
+    );
+    assert!(!intent.exists() && key.exists());
+    assert_eq!(
+        fs::read_to_string(paths.root.join("nats.conf"))?,
+        active.conf
+    );
+    assert_eq!(manager.starts.get(), 1);
+    message
+        .double_ack()
+        .await
+        .map_err(|_| anyhow::anyhow!("ack"))?;
+    crate::requests::check_removal(&req, "two").await?;
+    // Model a pull racing the last check, then a crash after activation.
+    let next = Plan::build(&p, &paths, manager.server(), &layout)?;
+    next.install(
+        &paths,
+        manager.server(),
+        Some(&hub::checked_name(&active.conf)?),
+    )?;
+    drop(pull().await?);
+    js.publish("_req.bridge.one.ask.health", "keep".into())
+        .await?
+        .await?;
+    assert!(run(&p, &manager, Mode::RecoverRemoval).await.is_err());
+    manager.launch(&next.conf);
+    let (_, js) = next.keys.admin(&manager.url()).await?;
+    let req = js.get_stream("REQ").await?;
+    let info = req.consumer_info("req_bridge~two").await?;
+    assert_eq!((info.num_ack_pending, info.num_waiting), (1, 0));
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(intent.exists() && key.exists());
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 2);
+    run(&p, &manager, Mode::RecoverRemoval).await?;
+    assert!(!intent.exists() && !key.exists());
+    assert!(req.consumer_info("req_bridge~two").await.is_err());
+    assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 1);
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.starts.get(), 2);
+    Ok(())
+}
+
+#[test]
+fn installed_worker_pins_block_scope_change_before_grant_updates() -> Result<()> {
+    let (_dir, p, paths, server) = setup()?;
+    let layout = hub::contracts()?;
+    let first = Plan::build(&p, &paths, &server, &layout)?;
+    first.install(&paths, &server, None)?;
+    let host = crate::client::Host::open_at(p.home.clone(), false)?;
+    crate::client::install_workers(host, &layout)?;
+    let plan = Plan::build(&p, &paths, &server, &layout)?;
+    assert!(!plan.config_changed);
+    for change in ["tester", "builder", "both"] {
+        let mut next = layout.clone();
+        for u in &mut next.units {
+            if crate::requests::WORKERS.contains(&u.unit.as_str())
+                && (change == "both" || change == u.unit)
+            {
+                u.per_host = true;
+            }
+        }
+        let error = Plan::build(&p, &paths, &server, &next)
+            .err()
+            .context("accepted a pinned singleton")?;
+        assert!(
+            error.to_string().contains("credential incompatible"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.root.join("nats.conf"))?,
+            first.conf
+        );
+        for unit in crate::requests::WORKERS {
+            assert!(
+                !paths
+                    .root
+                    .join(format!("credentials/{unit}.one.cred"))
+                    .exists()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_hub_during_access_and_account_checks_exits_ten() -> Result<()> {
+    use async_nats::jetstream::context::{AccountError, AccountErrorKind};
+    use std::{process::ExitCode, sync::Arc};
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let layout = hub::contracts()?;
+    let plan = Plan::build(&p, &paths, manager.server(), &layout)?;
+    let (_, js) = plan.keys.admin(&manager.url()).await?;
+    let connect = |name: &str| -> Result<Credential> {
+        Credential::load(name, &paths.root.join(format!("credentials/{name}.cred")))
+            .map_err(Into::into)
+    };
+    let clock = Arc::new(hgl_ai_kit::UtcClock);
+    let operator =
+        NatsHub::connect_with(&manager.url(), &connect("operator")?, clock.clone()).await?;
+    let builder = NatsHub::connect_with(&manager.url(), &connect("builder")?, clock).await?;
+    hub::check_access(&operator, &layout).await?;
+    hub::check_access(&builder, &layout).await?;
+    manager.hub.take().unwrap().stop_graceful();
+    let (denial, read, account) = tokio::join!(
+        hub::check_access(&operator, &layout),
+        hub::check_access(&builder, &layout),
+        js.query_account()
+    );
+    for e in [
+        denial.unwrap_err(),
+        read.unwrap_err(),
+        account.context("JetStream admin access").unwrap_err(),
+        anyhow::Error::new(AccountError::from(AccountErrorKind::TimedOut)),
+    ] {
+        assert_eq!(crate::error_exit(&e), ExitCode::from(10), "{e:?}");
+    }
+    assert_eq!(
+        crate::error_exit(&anyhow::Error::new(AccountError::from(
+            AccountErrorKind::Other
+        ))),
+        ExitCode::FAILURE
+    );
+    Ok(())
+}

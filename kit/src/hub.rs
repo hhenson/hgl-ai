@@ -27,10 +27,36 @@ use crate::clock::{Clock, Time, compact};
 pub mod cred;
 pub mod memory;
 pub mod nats;
+mod seat;
+pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 
 /// The streams of `contracts/common/hub.toml`.
 pub const EVENTS: &str = "EVT";
 pub const NOTES: &str = "NOTE";
+
+fn is_token(t: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !t.is_empty() && t.chars().all(ok)
+}
+
+fn check_durable(durable: &str) -> Result<()> {
+    if !is_token(durable) {
+        return Err(HubError::Invalid(format!(
+            "{durable:?} is not a durable name"
+        )));
+    }
+    Ok(())
+}
+
+fn check_inbox_filters(durable: &str, existing: &[String], wanted: &[String]) -> Result<()> {
+    // Seat::note_filters gives one or two distinct subjects.
+    if existing.len() != wanted.len() || !wanted.iter().all(|f| existing.contains(f)) {
+        return Err(HubError::Invalid(format!(
+            "note durable {durable} has different recipient filters"
+        )));
+    }
+    Ok(())
+}
 
 /// An optional field of a type: absent is `None`; `null` is not of the type, and is refused.
 pub(crate) fn some<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
@@ -61,26 +87,62 @@ pub struct Envelope {
         skip_serializing_if = "Option::is_none"
     )]
     pub about: Option<About>,
-    /// A note's seat.
+    /// A note for a control seat.
     #[serde(
         default,
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
     pub to: Option<String>,
-    /// Stamped by the bridge on a role's message.
+    /// A note for a worker or topic.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub to_parts: Option<EnvelopeSeat>,
+    /// A control seat, stamped by the bridge on a role's message.
     #[serde(
         default,
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
     pub seat: Option<String>,
+    /// A worker or topic, stamped by the bridge.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub seat_parts: Option<EnvelopeSeat>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub account: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub model: Option<String>,
     #[serde(
         default,
         deserialize_with = "some",
         skip_serializing_if = "Option::is_none"
     )]
     pub role: Option<String>,
+    /// The instance a request names, if any.
+    #[serde(
+        default,
+        deserialize_with = "some",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host: Option<String>,
+    /// Set only by the hub on delivery from the unit's private pass subject.
+    #[serde(skip)]
+    pub(crate) passed: bool,
     /// A request: the time until which its sender waits. One received later is refused.
     #[serde(
         default,
@@ -152,6 +214,22 @@ pub struct About {
 }
 
 impl Envelope {
+    /// Whom a note is for, in either envelope form.
+    pub fn recipient(&self) -> Option<Seat> {
+        self.to_parts
+            .as_ref()
+            .map(|parts| parts.seat.clone())
+            .or_else(|| self.to.clone().map(|name| Seat::Control { name }))
+    }
+
+    /// Whose role sent the message. The publishing hub identity is `sender`.
+    pub fn from_seat(&self) -> Option<Seat> {
+        self.seat_parts
+            .as_ref()
+            .map(|parts| parts.seat.clone())
+            .or_else(|| self.seat.clone().map(|name| Seat::Control { name }))
+    }
+
     /// All that its sender fixed: not its clock, its wait or its inbox. A request asked
     /// again under its id is the same request only where this is the same.
     pub fn fixed(&self) -> Value {
@@ -179,12 +257,54 @@ impl Envelope {
         if !is_sender(&self.sender) {
             return bad("sender", &self.sender);
         }
-        for (field, value) in [("to", &self.to), ("seat", &self.seat)] {
-            if let Some(v) = value
+        if let Some(host) = &self.host
+            && (!self.kind.starts_with("req.") || !is_host(host))
+        {
+            return bad("host", host);
+        }
+        for (field, name, parts) in [
+            ("to", &self.to, &self.to_parts),
+            ("seat", &self.seat, &self.seat_parts),
+        ] {
+            if let Some(v) = name
                 && !is_seat(v)
             {
                 return bad(field, v);
             }
+            if let Some(EnvelopeSeat { seat, .. }) = parts {
+                if name.is_some() || matches!(seat, Seat::Control { .. }) {
+                    return Err(format!(
+                        "env.{field}_parts requires a worker or topic and no {field}"
+                    ));
+                }
+                seat.check()
+                    .map_err(|e| format!("env.{field}_parts: {e}"))?;
+            }
+        }
+        if self.to_parts.is_some() && !self.kind.starts_with("note.") {
+            return Err("env.to_parts requires a note".into());
+        }
+        if let Some(parts) = &self.seat_parts {
+            if self.role.is_none() {
+                return Err("env.seat_parts requires a role".into());
+            }
+            if matches!(&parts.seat, Seat::Worker { role, .. } if role == "pin")
+                && (self.account.is_some() || self.model.is_some())
+            {
+                return Err("a pin worker has no account or model".into());
+            }
+        }
+        match (&self.account, &self.model) {
+            (None, None) => {}
+            (Some(account), Some(model)) => {
+                if !is_seat(account) {
+                    return bad("account", account);
+                }
+                if !is_model(model) {
+                    return bad("model", model);
+                }
+            }
+            _ => return Err("env.account and env.model must appear together".into()),
         }
         if let Some(role) = &self.role
             && !(token(role, 32, |c, first| {
@@ -258,10 +378,24 @@ pub fn is_sender(s: &str) -> bool {
     })
 }
 
+/// A fleet host, one token of a per-host identity.
+pub fn is_host(s: &str) -> bool {
+    token(s, 32, |c, first| {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && c == '-')
+    })
+}
+
 /// A seat: `^[a-z0-9][a-z0-9_-]{0,31}$`.
 pub fn is_seat(s: &str) -> bool {
     token(s, 32, |c, first| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || (!first && "_-".contains(c))
+    })
+}
+
+/// A model in req.bridge.bind.
+pub fn is_model(s: &str) -> bool {
+    token(s, 128, |c, _| {
+        c.is_ascii_alphanumeric() || "._:/+-".contains(c)
     })
 }
 
@@ -350,7 +484,82 @@ struct Wire {
     body: Value,
 }
 
+enum NoteTarget<'a> {
+    Legacy(&'a str),
+    Seat(&'a Seat),
+}
+
 impl Message {
+    /// Derive the subject and envelope from the same destination on both hubs.
+    fn address_note(&mut self, target: NoteTarget<'_>) -> Result<String> {
+        if !self.env.kind.starts_with("note.") || !is_kind(&self.env.kind) {
+            return Err(HubError::Invalid(format!(
+                "invalid note kind {:?}",
+                self.env.kind
+            )));
+        }
+        match target {
+            NoteTarget::Legacy(name) => {
+                if !is_seat(name) {
+                    return Err(HubError::Invalid(format!("invalid seat {name:?}")));
+                }
+                self.env.to = Some(name.to_owned());
+                Ok(format!("note.{name}"))
+            }
+            NoteTarget::Seat(seat) => {
+                let subject = seat.note_subject().map_err(HubError::Invalid)?;
+                match seat {
+                    Seat::Control { name } => self.env.to = Some(name.clone()),
+                    _ => self.env.to_parts = Some(seat.clone().into()),
+                }
+                Ok(subject)
+            }
+        }
+    }
+
+    pub(crate) fn decode_on(subject: &str, bytes: &[u8], place: Place) -> Result<Self, String> {
+        let mut m = Self::decode(bytes, place)?;
+        if let Some(parts) = &m.env.to_parts {
+            if subject != parts.seat.note_subject()? {
+                return Err("env.to_parts does not match the note subject".into());
+            }
+        } else if subject.starts_with("note.worker.") || subject.starts_with("note.topic.") {
+            return Err("a worker or topic subject requires env.to_parts".into());
+        } else if let Some(name) = &m.env.to
+            && subject.starts_with("note.")
+        {
+            let control = Seat::Control { name: name.clone() };
+            if !control.note_filters()?.iter().any(|s| s == subject) {
+                return Err("env.to does not match the note subject".into());
+            }
+        }
+        if let Some(host) = &m.env.host {
+            m.env.passed = subject == host_subject(&m.env.kind, host, true);
+        }
+        Ok(m)
+    }
+
+    /// Only an unaddressed request of the unit itself can be passed.
+    fn to_host(&self, host: &str) -> Result<Self> {
+        check_name("req", &self.env.kind)?;
+        if self.env.host.is_some()
+            || !is_host(host)
+            || matches!(
+                self.env.kind.splitn(3, '.').nth(2),
+                Some("health" | "override")
+            )
+        {
+            return Err(HubError::Invalid(format!(
+                "cannot pass {} to {host:?}",
+                self.env.kind
+            )));
+        }
+        let mut m = self.clone();
+        m.env.host = Some(host.to_owned());
+        m.env.passed = true;
+        Ok(m)
+    }
+
     /// Decode the bytes of one message at its place. An envelope that `envelope.v1`
     /// refuses is not read.
     pub fn decode(bytes: &[u8], place: Place) -> Result<Self, String> {
@@ -386,7 +595,11 @@ pub struct Draft {
     pub id: Option<String>,
     pub about: Option<About>,
     pub seat: Option<String>,
+    pub seat_parts: Option<Seat>,
+    pub account: Option<String>,
+    pub model: Option<String>,
     pub role: Option<String>,
+    pub host: Option<String>,
     pub body: Value,
 }
 
@@ -398,13 +611,23 @@ impl Draft {
             id: None,
             about: None,
             seat: None,
+            seat_parts: None,
+            account: None,
+            model: None,
             role: None,
+            host: None,
             body,
         }
     }
 
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Address this request to one host's instance.
+    pub fn host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
         self
     }
 
@@ -425,6 +648,19 @@ impl Draft {
         self
     }
 
+    /// A worker or topic and the role that sent the message.
+    pub fn from_parts(mut self, seat: Seat, role: impl Into<String>) -> Self {
+        self.seat_parts = Some(seat);
+        self.role = Some(role.into());
+        self
+    }
+
+    pub fn binding(mut self, account: impl Into<String>, model: impl Into<String>) -> Self {
+        self.account = Some(account.into());
+        self.model = Some(model.into());
+        self
+    }
+
     /// Stamp the envelope: the id, the time from `clock` and the sender.
     pub fn stamp(self, sender: &str, clock: &dyn Clock) -> (Envelope, Value) {
         let env = Envelope {
@@ -435,13 +671,40 @@ impl Draft {
             sender: sender.to_owned(),
             about: self.about,
             to: None,
+            to_parts: None,
             seat: self.seat,
+            seat_parts: self.seat_parts.map(Into::into),
+            account: self.account,
+            model: self.model,
             role: self.role,
+            host: self.host,
+            passed: false,
             until: None,
             reply: None,
             extra: Map::new(),
         };
         (env, self.body)
+    }
+}
+
+/// Host requests have a separate prefix from the shared queue. Keep the entire
+/// request name after the routing tokens, including any further dots.
+pub(crate) const HOST_PREFIX: &str = "_req";
+
+pub(crate) fn host_subject(kind: &str, host: &str, passed: bool) -> String {
+    let mut parts = kind.splitn(3, '.').skip(1);
+    let unit = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default();
+    let via = if passed { "pass" } else { "ask" };
+    format!("{HOST_PREFIX}.{unit}.{host}.{via}.{name}")
+}
+
+impl Envelope {
+    pub(crate) fn request_subject(&self) -> String {
+        match &self.host {
+            None => self.kind.clone(),
+            Some(host) => host_subject(&self.kind, host, self.passed),
+        }
     }
 }
 
@@ -506,6 +769,8 @@ pub struct Delivery {
     /// How many times it has been given, this time included.
     pub delivered: u64,
     acker: Box<dyn Acker>,
+    /// In the player one running service stands in for several identities.
+    pub(crate) instance: Option<Arc<dyn Hub>>,
 }
 
 impl fmt::Debug for Delivery {
@@ -530,6 +795,7 @@ impl Delivery {
             message,
             delivered,
             acker,
+            instance: None,
         }
     }
 
@@ -545,6 +811,14 @@ impl Delivery {
             Ok(m) => &m.place,
             Err(m) => &m.place,
         }
+    }
+
+    /// Keep only the settlement handle, releasing the payload. A bridge can
+    /// index it by place and note id, renew it while held, and return it once
+    /// for redelivery when ready to read the body again. Dropping it unsettled
+    /// has the same effect as dropping this delivery.
+    pub fn into_acker(self) -> Box<dyn Acker> {
+        self.acker
     }
 
     /// Done with: it is not given again.
@@ -575,6 +849,10 @@ pub trait Acker: Send + Sync {
     async fn nak(&self, delay: Duration) -> Result<()>;
     async fn term(&self) -> Result<()>;
     async fn in_progress(&self) -> Result<()>;
+    /// Retire an older handle when a redelivery of the same place on the
+    /// same durable replaces it. Returning the old delivery on drop here
+    /// could immediately displace its replacement, over and over.
+    fn superseded(self: Box<Self>) {}
 }
 
 struct Inert;
@@ -597,6 +875,17 @@ impl Acker for Inert {
 
 /// The messages of a consumer, in the order of their places, at least once each.
 pub type Deliveries = BoxStream<'static, Result<Delivery>>;
+
+/// One seat's durable inbox. The opening snapshot includes earlier deliveries
+/// still awaiting acknowledgement, even those awaiting delayed redelivery.
+/// A prior holder may still settle them. Never wait for this count to arrive
+/// before reading new notes.
+pub struct NoteInbox {
+    pub opened_pending: usize,
+    /// Stream sequence delivered through at open, not an acknowledgement floor.
+    pub opened_through: u64,
+    pub deliveries: Deliveries,
+}
 
 /// The revisions of one document as they are written, the current one first.
 pub type Revisions = BoxStream<'static, Result<Doc>>;
@@ -637,6 +926,9 @@ pub trait Hub: Send + Sync {
     /// The identity this connection publishes as: the envelope's sender.
     fn identity(&self) -> &str;
 
+    /// The host of this per-host identity. A single identity has none.
+    fn host(&self) -> Option<&str>;
+
     /// The clock that stamps the envelope and that a request's `until` is read against.
     fn clock(&self) -> Arc<dyn Clock>;
 
@@ -646,13 +938,20 @@ pub trait Hub: Send + Sync {
     /// Send a note, of kind `note.<kind>`, to `note.<seat>`, once for its id.
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt>;
 
+    /// Send to `note.<key>`. Use [Seat::note_filters] to take the notes of this seat.
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt>;
+
     /// Send a request, `req.<unit>.<name>`, and wait for its reply until `until`. The hub
     /// keeps it until its unit takes it. A draft with the id of an earlier request asks
     /// again: the unit answers what it did.
     async fn request(&self, request: Draft, until: Time) -> Result<Answer>;
 
-    /// Take the requests to `unit`, `req.<unit>.>`. Each is given to one taker.
+    /// Take the shared requests and those for this instance. A single identity takes all.
     async fn requests(&self, unit: &str) -> Result<Deliveries>;
+
+    /// Give an unaddressed request to one instance of this same unit, once for
+    /// its kind and id. The caller acknowledges the original after this succeeds.
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt>;
 
     /// Answer a request on its envelope's `reply`, with the kind [`reply_kind`]; `body`
     /// is `contracts/common/reply.v1`.
@@ -663,13 +962,22 @@ pub trait Hub: Send + Sync {
     /// acknowledged is not given again to that name.
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries>;
 
+    /// Open the bridge's durable on exactly this seat's note subjects. Later
+    /// notes can arrive with earlier deliveries still outstanding. Use one
+    /// reader per durable and [Delivery::into_acker] for held notes. An
+    /// existing note durable must already have the same set of subjects.
+    async fn note_inbox(&self, _durable: &str, _seat: &Seat) -> Result<NoteInbox> {
+        Err(HubError::Invalid("note inboxes are unsupported".into()))
+    }
+
     /// The event or note with the id `id`.
     async fn fetch(&self, id: &str) -> Result<Option<Message>>;
 
     /// The delivery of the message at `place` to `identity`'s durable name `durable`
     /// is settled: acknowledged or terminated, so it is not given again. It confirms a
-    /// settlement whose settler stopped before it could write it down. On JetStream: the
-    /// message is not pending for that consumer.
+    /// settlement whose settler stopped before it could write it down. Both hubs
+    /// confirm notes only through the acknowledgement floor. A later note can be
+    /// acknowledged and still read as false while an earlier one is outstanding.
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool>;
 
     /// `doc.<unit>.<key>` as it is now (`state_get`).
@@ -791,6 +1099,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_request_can_name_a_fleet_host() {
+        let env = |kind: &str, host: &str| {
+            Draft::new(kind, Value::Null)
+                .host(host)
+                .stamp("asker", &crate::ScriptedClock::at_epoch())
+                .0
+        };
+        let req = "req.worker.run";
+        for host in ["a", "0", "a-1-", &"a".repeat(32)] {
+            let e = env(req, host);
+            e.check().unwrap();
+            assert_eq!(e.fixed()["host"], host);
+        }
+        for host in [
+            "",
+            "-a",
+            "a.b",
+            "a_b",
+            "A",
+            "é",
+            "a b",
+            "*",
+            &"a".repeat(33),
+        ] {
+            assert!(env(req, host).check().is_err(), "{host}");
+        }
+        for kind in ["evt.worker.up", "note.assign", "reply.worker.run"] {
+            assert!(env(kind, "h").check().is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn names() {
         assert_eq!(unit_of("evt.builder.built"), Some("builder"));
         assert_eq!(unit_of("doc.bridge.note.n1"), Some("bridge"));
@@ -812,6 +1152,57 @@ mod tests {
         assert!(matches("note.w1", "note.w1"));
         assert!(!matches("note.w1", "note.w12"));
         assert!(!matches("evt.>", "evt"));
+    }
+
+    #[test]
+    fn seat_extensions_survive_an_aside_without_changing_the_address() {
+        let wire = serde_json::json!({
+            "env": {
+                "id": "a", "kind": "note.assign", "v": 1,
+                "time": "20261218T000000Z", "sender": "bridge", "role": "designer",
+                "to_parts": {"kind":"worker", "role":"impl", "repo":"a.b", "issue":1,
+                             "later":{"x":[1,2]}},
+                "seat_parts": {"kind":"topic", "name":"a_b", "repo":"x", "issue":2,
+                               "later":false}
+            },
+            "body": {}
+        });
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let place = Place::new(NOTES, 1);
+        let m = Message::decode_on("note.worker.impl.a_2eb.1", &bytes, place.clone()).unwrap();
+        assert_eq!(
+            m.env.recipient().unwrap(),
+            Seat::from_key("worker.impl.a_2eb.1").unwrap()
+        );
+        assert_eq!(
+            m.env.from_seat().unwrap(),
+            Seat::from_key("topic.a_5fb.x.2").unwrap()
+        );
+        assert_eq!(m.to_json(), wire);
+        let aside = crate::Aside {
+            message: m.to_json(),
+            place,
+            skip: None,
+            unskip: None,
+            extra: Map::new(),
+        };
+        assert_eq!(aside.message().unwrap().to_json(), wire);
+    }
+
+    #[test]
+    fn only_a_note_on_its_own_subject_can_address_a_worker_or_topic() {
+        let place = Place::new(NOTES, 1);
+        let (mut env, body) = Draft::new("note.assign", Value::Null)
+            .stamp("noter", &crate::ScriptedClock::at_epoch());
+        let subject = "note.topic.a.x.1";
+        let bytes = serde_json::to_vec(&serde_json::json!({"env":env,"body":body})).unwrap();
+        assert!(Message::decode_on(subject, &bytes, place.clone()).is_err());
+        env.to_parts = Some(Seat::from_key("topic.a.x.1").unwrap().into());
+        for kind in ["evt.x.y", "req.x.y", "reply.x.y"] {
+            env.kind = kind.into();
+            let bytes = serde_json::to_vec(&serde_json::json!({"env":env,"body":body})).unwrap();
+            assert!(Message::decode(&bytes, place.clone()).is_err(), "{kind}");
+        }
     }
 
     #[test]
@@ -868,7 +1259,17 @@ mod tests {
             let read = Message::decode(bytes.as_bytes(), Place::new(EVENTS, 1));
             assert!(read.is_err(), "{bytes}: {read:?}");
         }
-        for field in ["reply", "about", "until", "to"] {
+        for field in [
+            "reply",
+            "about",
+            "until",
+            "to",
+            "host",
+            "seat_parts",
+            "to_parts",
+            "account",
+            "model",
+        ] {
             let mut env = good.clone();
             env[field] = Value::Null;
             let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": {} }));

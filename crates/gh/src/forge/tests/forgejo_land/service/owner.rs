@@ -1350,3 +1350,39 @@ async fn owner_protection_spans_the_shared_review_refresh() {
         .await;
     }
 }
+
+// The owner dispatch reads the delivery of another pull request that claims
+// a target copy's source, so it folds the same evidence as the land check
+// and lands on an unchanged inbox (hgl-ai#2588; r3 review 11696 item 4).
+#[tokio::test]
+async fn owner_dispatch_folds_a_cross_pull_request_claim_as_the_land_check() {
+    let (r, t) = Box::pin(Rig::owner_pr(true)).await;
+    let seq = Box::pin(r.register(&t)).await;
+    r.protect(&t, "linux").await;
+    r.protect(&t, "macos").await;
+    r.receipt(&r.head).await;
+    // An original on #8 at the same head, then its routing copy renamed to
+    // #7 as a finding: the #8 original claims the source.
+    r.review_for(8, &r.head, SOL).await;
+    let (notes, _) = r.b.read_page(&r.s.review_inboxes(), 1, 1000).await.unwrap();
+    let other = notes
+        .iter()
+        .rev()
+        .find(|n| crate::state::parse_receipt(&n.note.body).is_some_and(|b| b.pr == 8))
+        .unwrap();
+    let mut copy = other.note.clone();
+    copy.recipient = r.s.coord_seat.clone();
+    copy.issue = 7;
+    let mut body = crate::state::parse_receipt(&copy.body).unwrap();
+    body.pr = 7;
+    body.verdict = hgl_ai_proto::Verdict::Findings;
+    copy.body = serde_json::to_string(&body).unwrap();
+    r.b.send_with_id(&copy, &format!("coord-routing-{}", other.seq))
+        .await
+        .unwrap();
+    Box::pin(r.round()).await;
+    assert!(r.records().await.is_empty());
+    r.command(&t, Action::Request(seq)).await.unwrap();
+    Box::pin(r.round()).await;
+    r.assert_once_for(&[42, 7]).await;
+}

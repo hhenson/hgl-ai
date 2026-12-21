@@ -127,9 +127,10 @@ enum Cmd {
     /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
     /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
     Compare(CompareArgs),
-    /// Show local verdicts in the coordinator's landing order. Ask on main for
-    /// pull requests outside the queue (BUILD-15). Exit 0 all
-    /// pass, 1 one failed or did not run, 3 still building or missing.
+    /// Show local verdicts in the coordinator's landing order (BUILD-15). With ahead
+    /// enabled, a pull request outside the queue gets a reason and no build, except a
+    /// head still ejected at a gate failure or a single open draft, which ask on main.
+    /// Exit 0 all pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
@@ -381,8 +382,14 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let (cfg, bus) = connect(ctx).await?;
             let caller = sender(&cfg)?;
             let reason = format!("cancelled by {caller}");
+            let landing = Landing {
+                // An invalid controller setting must not block a requester's own cancel.
+                controller: cfg.controller().ok(),
+                coord: bus.coord_seat().cloned(),
+            };
             let run = store::cancel(&bus, &id, Some(&reason), |s| {
                 may_cancel(bus.credential_role(), &caller, s.requester.as_deref())
+                    || landing.may_cancel(&caller, s.requester.as_deref())
             })
             .await?;
             print_summary(ctx, &run);
@@ -673,6 +680,28 @@ fn may_cancel(role: Option<&str>, caller: &Seat, requester: Option<&str>) -> boo
             role.and_then(|name| name.parse::<Role>().ok()),
             Some(Role::Controller | Role::Console)
         )
+}
+
+/// The seats that run the landing queue may also cancel the coordinator's
+/// own gate builds (`hub, ahead`, `hub, at Ready`, hgl-ai#2617). The coordinator
+/// asks again for any verdict it still needs.
+struct Landing {
+    controller: Option<Seat>,
+    coord: Option<Seat>,
+}
+
+impl Landing {
+    fn may_cancel(&self, caller: &Seat, requester: Option<&str>) -> bool {
+        let landing = self.controller.as_ref() == Some(caller) || caller.as_str() == "operator";
+        let hub = |coord: &Seat| {
+            requester.is_some_and(|r| {
+                r == coord.as_str()
+                    || r.strip_prefix(coord.as_str())
+                        .is_some_and(|tag| tag.starts_with(", "))
+            })
+        };
+        landing && self.coord.as_ref().is_some_and(hub)
+    }
 }
 
 fn sender(cfg: &Config) -> anyhow::Result<Seat> {
@@ -2962,14 +2991,54 @@ async fn log(
             "reading build {id} log (use --log-dir DIR on the build host for moved logs, or rerun the build if they expired)"
         )
     };
+    let explicit = log_dir.is_some();
     let data = if let Some(dir) = find_local(id, log_dir, cfg.as_ref()) {
-        let s = local_status(&dir)
+        let s = hgl_ai_build::log::local_summary(&dir)
             .context("build has no summary")
             .with_context(hint)?;
-        if redact {
-            hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
+        let local = || {
+            if redact {
+                hgl_ai_build::log::read_redacted(&dir, &s, step.as_deref(), bytes.as_deref())
+            } else {
+                hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+            }
+        };
+        if explicit || !s.builder_job {
+            local()
+        } else if step
+            .as_deref()
+            .is_some_and(|name| name.starts_with("attempt-") && name.contains('/'))
+            && let Ok(data) = local()
+        {
+            // A retained numbered log is unambiguous even after the hub
+            // drops its attempt from the bounded history.
+            Ok(data)
         } else {
-            hgl_ai_build::log::read(&dir, &s, step.as_deref(), bytes.as_deref())
+            // A former builder's status cannot tell us who ran later steps.
+            let (cfg, bus) = connect(ctx).await?;
+            match store::run_get(&bus, id).await? {
+                Some(current) => {
+                    let owner = hgl_ai_build::log::owner(&current, step.as_deref());
+                    if owner == s.host && current.attempt == s.attempt {
+                        local()
+                    } else if redact {
+                        bail!("redacted excerpts require a local build log");
+                    } else {
+                        hgl_ai_build::log::request_for_attempt(
+                            &bus,
+                            sender(&cfg)?,
+                            owner,
+                            id,
+                            current.attempt,
+                            step,
+                            bytes,
+                        )
+                        .await
+                    }
+                }
+                None if s.status.is_final() => local(),
+                None => Err("the current builder is unknown".into()),
+            }
         }
     } else if redact {
         bail!("redacted excerpts require a local build log");
@@ -2984,7 +3053,17 @@ async fn log(
             .await?
             .context("build log is unavailable")
             .with_context(hint)?;
-        hgl_ai_build::log::request(&bus, sender(&cfg)?, &s.host, id, step, bytes).await
+        let owner = hgl_ai_build::log::owner(&s, step.as_deref());
+        hgl_ai_build::log::request_for_attempt(
+            &bus,
+            sender(&cfg)?,
+            owner,
+            id,
+            s.attempt,
+            step,
+            bytes,
+        )
+        .await
     }
     .map_err(anyhow::Error::msg)
     .with_context(hint)?;
@@ -3672,6 +3751,30 @@ mod tests {
             &Seat::new("coord").unwrap(),
             Some("coord, at Ready")
         ));
+    }
+
+    #[test]
+    fn the_controller_and_operator_can_cancel_the_coordinators_builds() {
+        let landing = Landing {
+            controller: Some(Seat::new("chief").unwrap()),
+            coord: Some(Seat::new("hub").unwrap()),
+        };
+        let allowed = |seat, requester| landing.may_cancel(&Seat::new(seat).unwrap(), requester);
+        for requester in ["hub", "hub, ahead", "hub, at Ready"] {
+            assert!(allowed("chief", Some(requester)), "{requester}");
+            assert!(allowed("operator", Some(requester)), "{requester}");
+            assert!(!allowed("w1", Some(requester)), "{requester}");
+            assert!(!allowed("controller", Some(requester)), "{requester}");
+        }
+        for requester in [Some("w1"), Some("hubble"), Some("hub,ahead"), None] {
+            assert!(!allowed("chief", requester), "{requester:?}");
+            assert!(!allowed("operator", requester), "{requester:?}");
+        }
+        let unknown = Landing {
+            coord: None,
+            ..landing
+        };
+        assert!(!unknown.may_cancel(&Seat::new("chief").unwrap(), Some("hub, ahead")));
     }
 
     #[test]

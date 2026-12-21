@@ -13,7 +13,9 @@ seat-claude export|accepts|import|where|forget --request FILE --json
 seat-claude health   --json
 ```
 
-Copied from v2 at `4426287d6c542f155ff9cfbe9fc00d68f0416b1c`.
+The Claude code listed under “Moved from v2” came from
+`4426287d6c542f155ff9cfbe9fc00d68f0416b1c`.
+The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 
 ## Settings
 
@@ -42,12 +44,15 @@ For #2484, #2485 and #2486, copy these files and change the vendor hooks.
   nine verbs. `run` and `login` use `command::write_line` before the final result.
   `command::Usage` gives exit 2 with usage on stderr and empty stdout. The
   contracts for `run` and `usage` require exit 1 for invalid arguments.
-- `src/shared/` holds process handling, masking, the turn, capture, bindings,
-  logins and stamps. Each CLI starts with the filtered `ctx.env` and the
-  adaptor's overrides. Inherited credentials cannot override the chosen login.
-- `tests/proc.rs`, `tests/seat.rs` and `tests/examples/mod.rs` exercise the
-  process, built program and contracts. Replace `src/claude/`, `fixtures/`
-  and `tests/stand-in/claude` together for the new vendor.
+- Use the kit's `adaptor` for process handling, masking, the turn, capture,
+  bindings, logins and stamps. `src/claude/mod.rs` supplies the login filter,
+  secret names and unattended settings. Each CLI starts with the filtered
+  `ctx.env` and the adaptor's overrides. Inherited credentials cannot override
+  the chosen login.
+- `kit/tests/proc.rs` exercises process handling. `tests/seat.rs` and
+  `tests/examples/mod.rs` exercise the built program and contracts.
+  Replace `src/claude/`, `fixtures/` and `tests/stand-in/claude` together for
+  the new vendor.
 
 ## Contract tier
 
@@ -65,14 +70,14 @@ tests need no real CLI or account.
 
 ## Moved from v2, with their tests
 
-| v2 | here |
+| v2 | `src/claude/` in this unit or `kit/src/adaptor/` |
 | --- | --- |
-| `crates/seats/src/adapter.rs`: `Parser` (claude), `command_with_env`, `cargo_path`, `TurnInput`, `Parsed`, `TurnOutput`, `is_quota`, `is_rate_limit`, `is_network` | `claude/parser.rs`, `claude/command.rs`, `shared/turn.rs` |
-| `crates/seats/src/adapter/capture.rs` (claude) | `shared/capture.rs`, `claude/capture.rs` |
-| `crates/seats/src/proc.rs`: `run`, `reap`, `Masker`, `Ended`, the listing | `shared/proc.rs` |
-| `crates/seats/src/proc/testing.rs` | `shared/proc.rs` `testing` |
-| `crates/usage/src/lib.rs` `collect_claude`, `run_claude`; `parse.rs` claude; `auth.rs` claude; `unattended.rs` | `claude/usage.rs`, `claude/auth.rs`, `shared/unattended.rs` |
-| `crates/config/src/login.rs` claude: `variable`, `overriding_credentials`, `sign_in`; `provider.rs` `login_dir` checks | `claude/mod.rs`, `shared/login.rs` |
+| `crates/seats/src/adapter.rs`: `Parser` (claude), `command_with_env`, `cargo_path`, `TurnInput`, `Parsed`, `TurnOutput`, `is_quota`, `is_rate_limit`, `is_network` | `claude/parser.rs`, `claude/command.rs`, `adaptor/turn.rs` |
+| `crates/seats/src/adapter/capture.rs` (claude) | `adaptor/capture.rs`, `claude/capture.rs` |
+| `crates/seats/src/proc.rs`: `run`, `reap`, `Masker`, `Ended`, the listing | `adaptor/proc.rs` |
+| `crates/seats/src/proc/testing.rs` | `adaptor/proc.rs` `testing` |
+| `crates/usage/src/lib.rs` `collect_claude`, `run_claude`; `parse.rs` claude; `auth.rs` claude; `unattended.rs` | `claude/usage.rs`, `claude/auth.rs`, `adaptor/unattended.rs` |
+| `crates/config/src/login.rs` claude: `variable`, `overriding_credentials`, `sign_in`; `provider.rs` `login_dir` checks | `claude/mod.rs`, `adaptor/login.rs` |
 
 Changed where the contracts need it: `Parsed` gains `refused` and `resets`; `Ended`
 keeps the three endings the adaptor sees; a run keeps the inherited environment apart

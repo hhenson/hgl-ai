@@ -1,0 +1,95 @@
+#!/bin/sh
+# Disposable file login and dated rollouts. Never call a vendor service.
+set -eu
+umask 077
+[ -z "${OPENAI_API_KEY+x}${CODEX_API_KEY+x}${HGL_AI_HUB_CREDENTIAL+x}" ] || exit 88
+case "$1" in
+  --version) echo "codex-cli 0.172.0"; exit 0 ;;
+  login)
+    [ "$2" = -c ] && [ "$3" = 'cli_auth_credentials_store="file"' ] && [ "$4" = --device-auth ] || exit 2
+    login=${CODEX_HOME%/*}
+    echo $$ > "$login/login.pid"
+    echo "INFO-1234" >&2
+    echo "diagnostic https://docs.example/help (TEST-1234)" >&2
+    address() { printf '\033[94mhttps://login.example/codex/device\033[0m\n' >&2; }
+    code() {
+      echo '2. Enter this one-time code (expires in 15 minutes)' >&2
+      printf '\n  \033[1mABCD-EFGH\033[0m\n' >&2
+    }
+    if [ -f "$login/code-first" ]; then
+      code
+      echo "WARN-5678" >&2
+      echo "https://docs.example/help" >&2
+      address
+    else
+      address
+      echo "WARN-5678" >&2
+      echo "diagnostic TEST-5678" >&2
+      code
+    fi
+    if [ -p "$login/block" ]; then
+      exec cat "$login/block" >/dev/null
+    fi
+    if [ -p "$login/helper" ]; then
+      cat "$login/helper" </dev/null >/dev/null 2>&1 &
+      echo $! > "$login/helper.pid"
+      exit 1
+    fi
+    [ ! -f "$login/refuse" ] || exit 1
+    [ ! -f "$login/no-write" ] || exit 0
+    echo '{"tokens":{"account_id":"acct-fixture-0001","access_token":"fixture"}}' > "$CODEX_HOME/auth.json"
+    exit 0 ;;
+  exec) shift ;;
+  *) exit 2 ;;
+esac
+[ -L "$CODEX_HOME/auth.json" ]
+grep -q acct-fixture-0001 "$CODEX_HOME/auth.json"
+resume=no
+if [ "$1" = resume ]; then resume=yes; shift; fi
+[ "$1" = --json ] && [ "$2" = --strict-config ] && [ "$3" = -m ] || exit 2
+model=$4
+shift 4
+[ "$1" = -c ] && [ "$2" = 'cli_auth_credentials_store="file"' ] || exit 2
+while [ "$1" = -c ]; do shift 2; done
+[ "$1" = --skip-git-repo-check ]
+shift
+prompt=$(cat)
+day=$CODEX_HOME/sessions/2026/11/27
+if [ "$resume" = yes ]; then
+  id=$1
+  shift
+  file=$(find "$day" -name "rollout-*-$id.jsonl")
+  [ -f "$file" ]
+  turn=2
+else
+  [ "$1" = -C ] && [ "$2" = "$(pwd -P)" ] || exit 2
+  shift 2
+  id=00000000-0000-4000-8000-000000000002
+  case "$prompt" in second) id=00000000-0000-4000-8000-000000000003 ;; esac
+  mkdir -p "$day"
+  file=$day/rollout-2026-11-27T17-00-36-$id.jsonl
+  turn=1
+  echo '{"timestamp":"2026-11-27T17:00:36Z","type":"session_meta","payload":{"id":"'"$id"'","cli_version":"0.172.0","model":"'"$model"'"}}' > "$file"
+fi
+[ "$1" = - ] && [ "$#" = 1 ] || exit 2
+echo '{"timestamp":"2026-11-27T17:00:37Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"prompt 1"}]}}' >> "$file"
+echo '{"timestamp":"2026-11-27T17:00:38Z","type":"response_item","payload":{"type":"reasoning","encrypted_content":"discard"}}' >> "$file"
+echo '{"timestamp":"2026-11-27T17:00:39Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"turn '"$turn of $id"'"}]}}' >> "$file"
+if [ "$prompt" = hang ]; then
+  echo $$ > "$CODEX_HOME/run.pid"
+  mkfifo "$CODEX_HOME/block"
+fi
+echo '{"type":"thread.started","thread_id":"'"$id"'"}'
+echo '{"type":"turn.started"}'
+case "$prompt" in
+  swap-captures)
+    mv "$CODEX_HOME/captures" "$CODEX_HOME/old-captures"
+    ln -s "$(pwd -P)" "$CODEX_HOME/captures" ;;
+  hang) exec cat "$CODEX_HOME/block" ;;
+  quota) echo '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'; exit 1 ;;
+  refuse) echo '{"type":"turn.failed","error":{"message":"model unavailable"}}'; exit 1 ;;
+  crash) exit 139 ;;
+  *tool*) echo '{"type":"item.completed","item":{"type":"command_execution","command":"cargo test","exit_code":0}}' ;;
+esac
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"turn '"$turn of $id"'"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":15954,"output_tokens":5}}'

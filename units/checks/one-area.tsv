@@ -1,0 +1,3 @@
+# Paths that may change together across areas, separated by tabs. The change must
+# touch the first entry and stay within the row. A trailing slash names a directory.
+recipes/	crates/build/tests/recipes.rs	contracts/builder/file.builder.recipe.v1.examples/

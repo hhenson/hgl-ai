@@ -1,0 +1,190 @@
+# Install and doctor
+
+Copied from v2 at `47b29501cac978b8281528aba621a8704f6e5104`.
+The Linux plan, systemd user units, NATS renderer, path checks and fixtures
+come through that revision's `packaging/v3-linux` (#2685). The unit also
+takes the v2 NATS configuration reader, single-user file checks, command
+runner, service path, terminal prompt, doctor report and host checks,
+Forgejo rights table and cold-store inventory. The kit owns the credentials,
+account renderer, streams, buckets and check format. No v2 crate is linked.
+
+## Operator sequence
+
+Run `hgl-ai-install` with the group word, as the dedicated service user in
+a clean environment. The installed front accepts the same arguments after
+`hgl-ai`. Add `--json` to any command for one JSON result. Install returns
+`ok` and `messages` or `error`. Doctor returns an array of checks. An unreachable
+hub gives exit 10. Keep all profiles private. Never supply a seed on
+the command line.
+
+1. On Linux use the **same** TOML profile as #2675. Its fields are
+   `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
+   `client`, `local`, `monitor`, `memory_mib` and `file_mib`. Keep the
+   running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
+   `install verify` with the profile on stdin. Review drift before
+   `install apply`. Only apply installs or activates the hub. An unchanged
+   apply retains the running process, store, keys and application settings.
+   Use this sequence with application units stopped and disabled. The
+   operator key stays in the private hub credential directory. Shared reads
+   remain broad pending #2479. Only a new installation with its private
+   initialization record can create streams or buckets. Missing established
+   state requires recovery from a verified backup.
+2. On macOS use the verified seat home and dormant launch jobs from #2663.
+   Supply only that host's private 0600 bridge credential. The Mac has no
+   operator key. Remote deploy agents are deferred until each agent has a
+   separately revocable issuance. Keep builder and tester on Linux alone.
+3. Feed `install stage` a separate TOML table. Set `machine` to the result of
+   `uname -n`, `user` to the service login, `host` to the assigned hub label
+   and `endpoint` to the client URL. For each reviewed entry point supply
+   `[program."<role>"]` with absolute `path`, lowercase `sha256` and matching
+   `unit.toml` path in `manifest`. Use `bridge.<host>`, `rules`, `state`, etc.
+   Supply service-specific values in `[program.<role>.settings]`. The
+   installer fixes the hub endpoint and credential paths. Stage the
+   worker tools first or together with the workers. Set
+   `program.builder.settings.toolchain` to the compiler fingerprint and
+   `tree.clone_url` to a public URL template containing `{repo}`. For
+   further users complete step 6 and set `tree.shared_places = true`
+   before staging tree or roles. The work root is pinned. Stage
+   this table before or with roles. Roles and workers share these settings,
+   including optional `tree.branch_prefix`. Supply reviewed skills
+   under `[skills.<name>]` with absolute `path` and `sha256`.
+4. The base is `.local/share/hgl-v3` under the Linux service home, or the
+   Mac seat home. Service managers call `bin/<role>` with zero arguments.
+   The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
+   host file. The bridge calls `bin/roles`. Other services get private
+   `services/<role>.toml` files through `HGL_AI_HOST_FILE`. The builder
+   runs `builder serve`, the tester runs `test serve`, each with its own
+   `[hub]`, `[tree]` and unit settings. Deploy takes `serve` or `agent`.
+   Both are local to the hub. Other service inputs must support a
+   zero-argument start. With per-host worker contracts, use the qualified
+   principal in the profile. The local worker launcher keeps its short name.
+
+   The command tree is `.local/bin/v3` under the role home, inside cap's
+   existing read grant. Only commands, manifests and reviewed skills go
+   there. Its `bin/hgl-ai` is the front, with separate group binaries
+   under `units/<unit>/bin/hgl-ai-<unit>`. Direct `bin/tree` and `bin/cap`
+   prepend the group for worker calls. Direct `bin/checks` receives the
+   operation first. The base's `bin/hgl-ai` forwards to the front. Bridge
+   and roles put the command tree first on PATH. It includes direct seat
+   adaptors even when they have no command groups. On Mac the launchers
+   retain the bootstrap Git directory before system tools. Private vendor
+   programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
+
+   No application is enabled. Retry interruptions with the same inputs.
+   Stage and doctor check the host generation, file digests and Linux
+   application definitions after setup. Keep the original bootstrap stub
+   unchanged before staging. A changed managed file stops adoption.
+   Quiesce and disable applications before reconciling hub grants.
+5. Stage selected seat adaptors and cap. Keep vendor programs private on
+   the staged path. Run
+   `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
+   rules row. Claude uses a paste, others a device code unless given
+   `--pasted`. A successful sign-in records the runtime, user and
+   `login_dir` capability under `[install.logins.<account>]`. Each host
+   file write also generates `[bridge.logins.<account>]` for discovery.
+   A retry verifies the registered sign-in with usage. Use `--reauth`
+   for an explicit new sign-in. Native logins are limited to one per
+   user and runtime. The host file is
+   `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
+   never seeds. The bridge supplies account reports and binding checks
+   (#2684).
+6. For an existing further user, `install root BRIDGE USER` **prints** the
+   owner script. Both dedicated logins must already belong to
+   `hgl-v3-places`. Review the script and run it as root with the same
+   reviewed installer binary as its only argument. It verifies the digest,
+   publishes the helper and sudo rule on their respective filesystems and
+   provisions `/opt/hgl-v3/places`. Only the bridge can add registry entries.
+   Shared tree and role launchers and the further user's confined turn
+   use umask 007 for new checkout files. Bridge, login and transfer commands
+   retain umask 077. Keep both homes and login directories private. Login
+   and doctor verify that each user can reopen the other's disposable
+   source for editing, including a new subdirectory from the further user.
+
+   The helper resolves the target's passwd home, checks ownership and runs
+   with a clean environment. Prepare that user's 0700 home, `logins` and
+   `bin`, 0600 `host.toml`, and 0700 `bin/seat-<runtime>` and
+   `bin/confined-turn`. Only the latter handles `run`. No second bridge.
+   For bridge integration (#2684), call `hgl-v3-seat RUNTIME VERB
+   --request - --json` for `export`, `accepts`, `import`, `where` and
+   `forget`. Send one compact JSON line on stdin. Append the bundle through
+   EOF for import. Export appends the bundle after the adaptor's JSON line
+   on stdout. The helper substitutes private paths for `in` and `out`
+   and limits each bundle to 256 MiB.
+7. Before landing, stage the contract tree under `contracts` and supply
+   `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
+   v3 policy outside the service home and the legacy policy directory.
+   Staging pins one digest and path. Each reader must declare
+   `file.lander.landing.v1` and accept the landing setting. The current
+   coordinator lacks that declaration and cannot be staged. Doctor checks
+   both installed settings. Check remote login, hook and Git rights through their health
+   reports. Enable each reviewed service separately. Automatic rolls need
+   the protected helper and compatible service manager (#2667, #2681, #2682).
+
+`doctor [--json]` reports local checks and aggregates health for staged
+units. Run it on the hub for service health. Missing or malformed reports
+fail. CLI and cap lack health reports. Doctor compares each CLI group and
+owner with the pinned unit manifests and checks a capped command. It warns
+on success and fails a broken command.
+The worker checks run inside the cap step profiles, test direct
+checks access for the builder and refuse readable service settings or
+credentials. The bridge checks verify CLI discovery, skill access and
+disposable files under the cap profiles. For a local Claude login with a
+login directory, doctor creates a disposable binding and sibling under
+`sessions`. It checks the selected credential grant and sibling isolation.
+The separate bridge usage probe runs as the login user outside the turn
+sandbox. It requires available buckets and observations no older than five
+minutes. Other confined login profiles and further-user bindings report
+unsupported. The bridge owns admission for each real binding (#2684).
+
+## Host changes
+
+List other host labels in `other_hosts`. To revoke one, remove it from
+that list and include it in `remove_hosts`. Quiesce senders, drain the
+host's deliveries and stop its readers. Keep the hub running. Apply checks
+the host's readers before recording removal and again before restart.
+After revocation it purges only that host's addressed REQ subjects, then
+removes the drained readers and the exact keys recorded at revocation.
+
+Retry an interruption with the same profile. While the old grant is live,
+drain any outstanding deliveries with the original reader. If a late pull
+survived revocation, keep senders and readers stopped and reconcile all
+effects and replies for the pending removals. Only then run
+`install recover-removal --quiesced --effects-settled` with the same profile.
+It requires a matching journal and the revoked generation already running.
+It can discard the reconciled deliveries without restoring the old grant.
+
+Singleton wildcard durables can cause JetStream 10100 even after a stop.
+Doctor checks each staged singleton independently. A persistent worker
+health ask requires both a waiting pull on that route and an active local
+service. Doctor reports remote worker liveness as unverified and skips
+those asks. During a per-host switch it requires the complete reader set
+for both workers before sending asks.
+A staged singleton pins its credential in the private service file. Changing
+its scope needs a separate reviewed migration. This installer refuses the
+change before withdrawing grants or retiring readers.
+
+Before a future switch, quiesce asks and automatic work, settle effects
+and replies, drain and disable both workers and prevent restarts. Apply
+the reviewed per-host layout and keys for both hosts first. Only then run
+`install switch --quiesced --effects-settled` with the profile. It refuses
+singleton contracts, ambiguous ownership, outstanding pulls or work.
+Run it again after interruption before starting any new reader. Preserve
+the shared consumers. Verify addressed filters and grants and require the
+worker replay proofs (#2677, #2678, #2680) before admission.
+
+## Offline checks and validation
+
+`install check-rights` reads TOML with `role` and a `[statuses]` map of
+scope to observed status code. For a frozen private snapshot containing
+`forge.zip` and `store/`, `install backup SRC DEST` copies to an empty
+private directory on an operator-mounted off-host volume. Keep the printed
+digest separately. `install restore SRC DEST MANIFEST_SHA256` verifies and
+copies into an empty recovery directory. The operator provides the dump
+and cold image. These commands never provision, stop or import a server.
+
+Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
+programs, played peers and disposable local JetStream servers, including
+both 10100 conflicts, interrupted retirement, a late pull across restart and
+connection loss during checks. When the recipe supplies `install-tests.tar`,
+the integration harness also runs the packed `tests.toml` steps in a fresh
+directory with four test threads. No live host setup.

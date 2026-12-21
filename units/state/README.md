@@ -1,0 +1,85 @@
+# State
+
+State projects EVT in stream order. It reads no notes and publishes no
+task transitions. Run the service with `serve` and the kit's `[state.hub]`
+settings. Read the fleet with `hgl-ai status`, a timeline with
+`hgl-ai status REPO#N`, or a document with `hgl-ai state get KEY`.
+The key may omit `doc.state.`. Use `--json` for structured output.
+Status lists set-aside message IDs and places without their bodies.
+
+The queue follows `doc.rules.v2.queue_priority` within each priority class.
+For equal creation times outside that list, v2 used `github.repos` order.
+The rules contract lacks that order, so ties use repository name and issue
+number. Per hgl-ai#2391, a fresh assign or sendback after landing takes
+a new slot, even when the note names the landed head. This supersedes the
+older slot wording in `doc.state.task.v1`.
+
+## Source
+
+Copied and adapted from v2 commit `96f595fd1f04a002f9e6fa3b825232375ef8ba10`
+as split in hgl-ai#2391. All paths below are relative to the v2 source tree.
+
+- `gh` table and pipeline rows become PR documents. Forge events supply
+  observations and explicit task links. Lander supplies the gate result.
+- `gh` tasks, routing capacity and lifecycle, state joins, backlog and
+  coordinator publication supply the task fold, replay and conditional writes.
+- `bus` host and power records supply the fleet view. `forge` backlog order,
+  `hgl-ai` state commands and `proto` redaction supply the read side.
+- The event projector, unit history, timeline and editable thread are new.
+  The kit owns transport and conditional writes. The contracts supply wire types.
+
+## Recovery and limits
+
+The single writer indexes accepted events under private
+`doc.state.event.<place>` keys. An entry stays pending until the document
+writes succeed. Recovery replays committed entries in order, excluding
+events set aside by state. The kit retries an unskip at the original place.
+The index marks a retry provisionally. Replay checks the kit's aside for
+the attempt outcome until the unskip record arrives. A refusal keeps the
+original aside and invalidates the provisional retry.
+A writer checks its generation, replay coverage and the document revision
+before replacing a row. If ownership changes during the index commit, it
+replays before acknowledging. A late event can lower the row's last
+contributing place.
+
+Unit history keeps whole overrides and skipped messages in stream
+order within each array, splitting by encoded size. When the history
+needs several documents, `doc.state.unit.<unit>` gives the `parts` count.
+Read suffixes `.2` through that count in order. Each must match both the
+header's `folded` event and its `set_id`, a digest of the ordered parts.
+An unskip can change earlier history while leaving the last event intact.
+Status lists skipped message IDs and places, and summarizes overrides
+in stream order across units. The part fields await a contract update
+tracked on #2391.
+
+Parts precede their header and the timeline precedes the task. If skip
+removes the only contributor or the link that joined it, state clears
+the projection to its required identity fields and marks it withdrawn.
+The CLI hides these keys until the next contribution.
+Closed PRs stay available for historical joins and leave the task's
+current PR selection. The rebuild override restores
+one task, PR, seat, host or unit. It saves the original values in
+`doc.state.rebuild.<request>` before replacing the target, then records
+the resulting revision. Concurrent attempts use the same journal entry,
+including for refusals. If two replays disagree after an event commits,
+one conditional writer update chooses whether to repair or refuse. A
+successor completes that decision before publishing newer rows. A
+transport failure leaves the decision pending until it can be saved.
+Redelivery returns the saved outcome even when the target has moved on.
+
+Rebuild refuses before replacing the target
+if the complete before/after record or its event envelope would exceed
+the kit limits. Recording larger repairs is tracked on #2391.
+
+Preserve the index and rebuild journals with the durable consumer.
+The kit has no bounded EVT scan or acceptance timestamp, so the
+index grows with history and its first hub write supplies the observation time.
+The CLI applies timeline retention using the hub clock. Expired documents
+remain in storage because the kit has no delete operation.
+
+Host `tree_inventory` keeps all heartbeat rows without paths. The v1
+`trees` field accepts only rows with the required seat or build data.
+Legacy note fields require a string seat. Worker bindings remain structured.
+
+Run `sh ci/v3-gate.sh --hub state` on Linux. The default tests use a
+scripted hub. Feature `integration` adds the program and live JetStream.

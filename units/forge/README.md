@@ -1,0 +1,144 @@
+# Forge adaptor
+
+Webhook and Ready slices of #2392. Copied from v2 at
+`96f595fd1f04a002f9e6fa3b825232375ef8ba10`:
+
+- `crates/forge/src/forge/forgejo/adaptor`, `merge_event`, their tests
+  and the repository reads in `forgejo.rs`
+- `forgejo.rs` commit ranges, merge base and tree comparisons,
+  `forgejo/reads.rs` branch lookup and `forgejo/write.rs` PR creation,
+  with cases from `crates/gh/src/forge/tests/forgejo.rs`,
+  `forgejo/two_b.rs` and `crates/forge/src/forge/write/conformance.rs`
+- `crates/forge/src/forge/http`, its tests, `private_text.rs` and
+  `origin_of` from `crates/forge/src/exec.rs`
+- `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
+
+Run `hgl-ai-forge` with the kit's host file. Set `[forge.hub]` to the
+v3 URL and credential for identity `forge`. In `[forge]` set the webhook
+`url` (HTTP loopback), `events` (subscriptions), `secret_file`, `api_base`,
+`token_file`, `owner`, `repositories` (bare names), `main_branch` and
+`review_bot`. Use a separate v3 hook, private signing key and private API
+token. By default no Ready can write to the forge.
+
+## Ready
+
+For a task owned by this stack, supply one `[[forge.ready]]` row in
+the host file before dispatch. The example values are illustrative.
+
+```toml
+[[forge.ready]]
+repo = "demo"
+issue = 12
+branch = "tasks/demo-12"
+bridge = "bridge.host-a"
+label = "unit:demo"
+paths = ["units/demo/"]
+writer_id = 7
+```
+
+The branch and issue must each be unique within the repository. A path
+ending in `/` allows a directory tree. Any other path names one file.
+Use the numeric ID of the dedicated forge writer. Its token needs to read
+its own identity, repository data and Git objects, and create pull
+requests. The adaptor makes no Git pushes.
+
+An implementor Ready from that bridge must name the task and exact live
+head. A structured seat must be the task's `impl` worker.
+First creation also needs the checked branch (#2664, #2666). The
+adaptor checks the open issue, required label, branch, main and complete
+changed paths from the unique merge base. A comparison with inconsistent
+tree pages, incompatible Git modes or an oversized encoded snapshot is
+refused before creation. The v2 branch cases use all states here because
+even a closed PR spends the branch. The comparison cases cover range
+parents and recursive trees. Merge commit verification, status, review
+threads and root-only reads are outside this slice.
+
+Only the holder of the `doc.forge.binding.*` claim can POST. After taking
+the claim by revision, it checks the issue, base and branch again. A
+failed check restores the unsent state by revision so another Ready can
+try. Once the POST starts the claim stays spent. The adaptor saves any
+returned number before the next read. After a lost reply or restart, the
+adaptor reconciles by branch, writer, marker, any saved number and current
+PR fields. An empty list cannot rule out an in-flight write. A crash after
+claiming but before sending therefore needs operator investigation and
+proof of non-creation before the claim can be reset. Keep the marker until
+the binding is confirmed. Never reuse a task branch. A push updates
+the PR on the forge. Each subsequent Ready rechecks the association
+and comparison. A stamped PR must agree. Branchless Ready can refresh
+an established association only.
+
+Exhausting the page limit on a fixed commit range refuses the comparison.
+On a transient failure the adaptor saves the whole event and its place in
+`doc.forge.deferred.*` and appends its routing fields to a per-task FIFO
+in `doc.forge.retry.*` before acknowledgement. Health reports the ID at
+the front of each pending queue. Other tasks continue independently.
+
+Once the hub confirms settlement, the worker rechecks the assignment
+and live refs. A lagging PR can catch up while its branch still matches.
+A newer branch head supersedes the old Ready. Persistent failures use
+the kit's `doc.forge.stuck.*` states. A retry and `skip` compete for the
+same revision. After the kit sets the record aside and marks it termed,
+the next item can proceed. An `unskip` retries the original inline under
+the kit lease and must finish publication before reporting success.
+On lease loss, startup leaves that batch for the redelivered override.
+Under the lease, `unskip` first checks for a committed batch or receipt
+from either the original delivery or a previous `unskip`. It finishes
+that work even if deferral failed or the assignment changed or was
+retired. To start new work, `unskip` requires a matching saved assignment,
+message and stream position. If the kit skipped the delivery before
+either a commit or deferral, send a fresh Ready.
+The adaptor retries transient lookup failures and reports unreadable
+documents to the kit. Publication retries release the PR
+lock during backoff so other deliveries for that PR can receive HTTP 423.
+For each open item blocked during startup, the adaptor watches for the
+completion receipt and reads the current state again before publishing
+any changes.
+
+A fresh PR snapshot carries the issue, PR and head together, with
+`files` and `whole`. A prior webhook stays in the stream. The snapshot
+uses the same ordered batch and recovery as an explicit read. Only
+this verified snapshot supplies the association.
+
+## Webhooks
+
+The listener serves during recovery and the open issue and PR scan.
+The scan uses numbered pages at the configured API base and restarts
+from page one if the listing changes. Webhooks read current fields even
+on closed items. Open and reopen deliveries include current labels in the
+same batch when the corresponding label subscription is enabled.
+Comment edits supersede creation and a delete receipt
+prevents resurrection. A same-repository sync records proved pushes at
+the signed revision followed by the current PR if it differs. If a close
+or merge is already on the stream, a late push goes only in its durable
+`doc.forge.seen.*` receipt, with the timeline ID and original head.
+Publishing a v1 sync there would move the head after closure. For an
+unmerged PR, the close timeline ID distinguishes closures that share a
+`closed_at` timestamp. The adaptor reads `refs/pull/N/head` on first
+observation of a closed PR and reuses the recorded head for that closure.
+Missing or conflicting ref or timeline evidence fails the read for retry.
+A fork sync uses only the base repository's current PR. A merge outside
+`main_branch` records an ordinary closure.
+
+Run one instance. It stages a batch in `doc.forge.part.*` and commits its
+first record and revision links in `doc.forge.pending.*`. Each publication
+advances that cursor after its receipt in `doc.forge.seen.*`. The latest
+mutable field and event ID in `doc.forge.last.*` distinguish a replay
+from a return to an earlier state. An explicit `read` finishes its saved
+snapshot once per request ID and records completion in `doc.forge.read.*`
+before answering the kit, including after a transient publish failure.
+
+Truncated bodies keep the longest UTF-8 prefix within the decoded and
+encoded limits and `cut` records the original byte length. For bodies of
+262144 bytes or less that overflow only after escaping, v1 disallows
+`cut`. The adaptor warns and omits that optional text. Oversized required
+data gets HTTP 413.
+Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
+
+Thread counts remain unknown until the thread reader lands. Other outbound
+records, reviews, status and closure remain on #2392.
+
+`cargo test --locked` runs the unit and contract tests. With
+`--features integration` the integration binary also tests the HTTP transport
+on loopback and runs the program against JetStream and a loopback API
+fixture, including restart and redelivery. The release test binaries embed
+the contract fixtures and hub layout for use outside a checkout.

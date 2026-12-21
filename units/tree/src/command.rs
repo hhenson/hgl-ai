@@ -1,0 +1,216 @@
+//! The local v2 tree commands, plus admission and release.
+use crate::{
+    place::{Place, User},
+    *,
+};
+use hgl_ai_kit::{
+    command::{Command, Ctx, Done, Usage, WithValue},
+    settings,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub struct Tree;
+#[derive(Deserialize)]
+struct Settings {
+    host: String,
+    work_root: String,
+    #[serde(flatten)]
+    remote: Remote,
+    stale_after: Option<String>,
+}
+
+impl Command for Tree {
+    fn unit(&self) -> &str {
+        "tree"
+    }
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+    fn words(&self, id: &str) -> Vec<String> {
+        id.split('.').skip(1).take(2).map(str::to_owned).collect()
+    }
+    fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+        let words: Vec<_> = ctx.args.iter().map(String::as_str).collect();
+        let usage =
+            || Usage("usage: tree make|copy|list|free|remove|set-branch [arguments] --json".into());
+        let ["tree", cmd, args @ ..] = words.as_slice() else {
+            return Err(usage().into());
+        };
+        let valid = match *cmd {
+            "list" => args.iter().all(|a| matches!(*a, "--local" | "--stale")),
+            "free" | "make" | "copy" => args.is_empty(),
+            "remove" => matches!(
+                args,
+                [_] | [_, "--salvage"] | [_, _, _] | [_, _, _, "--review"]
+            ),
+            "set-branch" => args.len() == 2,
+            _ => false,
+        };
+        if !valid {
+            return Err(usage().into());
+        }
+        let config: Settings = settings::load_from(&ctx.host_file()?, "tree")?;
+        anyhow::ensure!(
+            valid_name(&config.host, false) && config.remote.clone_url.contains("{repo}"),
+            "invalid tree host or clone_url"
+        );
+        let trees = Trees::with(
+            Layout::new(settings::expand(&config.work_root)?)?,
+            &config.host,
+            &config.remote,
+            Git::default(),
+        );
+        let request = ctx.request.as_ref().unwrap_or(&Value::Null);
+        let result = match (*cmd, args) {
+            ("list", _) => {
+                let after = settings::parse_duration(config.stale_after.as_deref().unwrap_or("3d"))
+                    .ok_or_else(|| anyhow::anyhow!("invalid stale_after"))?;
+                trees.rows(args.contains(&"--stale").then_some(after))
+            }
+            ("make" | "copy", _) => trees.take(request, *cmd == "copy"),
+            ("free", _) => trees.free(request),
+            ("set-branch", [key, branch]) => trees.change_branch(key, branch),
+            ("remove", [key] | [key, "--salvage"]) => trees.retire(key, args.len() == 2),
+            ("remove", [seat, repo, issue, ..]) => {
+                trees.legacy_remove(seat, repo, issue, args.len() == 4)
+            }
+            _ => return Err(usage().into()),
+        };
+        match result {
+            Ok(value) => {
+                let text = value.to_string();
+                Ok(Done::new(value, text))
+            }
+            Err(e) => {
+                let code = match &e {
+                    TreeError::Refused(c, _) => *c,
+                    TreeError::BranchBlocked(_) => "not-clean",
+                    TreeError::Invalid(_) => "bad-request",
+                    _ => "tree",
+                };
+                let message = single_line(&e.to_string(), 1024);
+                Err(WithValue::new(
+                    anyhow::anyhow!("{message}"),
+                    json!({"code":code,"error":message}),
+                )
+                .into())
+            }
+        }
+    }
+}
+
+impl Trees {
+    fn legacy_remove(&self, seat: &str, repo: &str, issue: &str, review: bool) -> Result<Value> {
+        let seat = Seat::new(seat)?;
+        let task = TaskKey {
+            repo: repo.into(),
+            issue: place::number(issue)?,
+        };
+        let dir = self.layout.task_dir(&seat, &task, review)?;
+        let _held = self.inspect_lock(&dir)?;
+        let removed = self
+            .remove(&seat, &task, review)?
+            .ok_or_else(|| TreeError::Refused("gone", "no such tree".into()))?;
+        let mut out = json!(removed);
+        out["deregistered"] = false.into();
+        Ok(out)
+    }
+
+    fn free(&self, request: &Value) -> Result<Value> {
+        let key = request["key"]
+            .as_str()
+            .ok_or_else(|| TreeError::Invalid("missing key".into()))?;
+        let place = Place::parse(self, key)?;
+        let user = User::read(&request["user"])?;
+        let _held = self.inspect_lock(&place.root)?;
+        let freed = place.check_user(Some(&user))?;
+        if freed {
+            place.remember_head(self);
+            let name = place.dir.join("user.json");
+            std::fs::remove_file(&name).map_err(|e| TreeError::io(&name, e))?;
+        }
+        Ok(json!({"key":key,"freed":freed}))
+    }
+
+    fn change_branch(&self, key: &str, branch: &str) -> Result<Value> {
+        let (dir, lock, place) = if key.contains('=') {
+            let p = Place::parse(self, key)?;
+            if p.suffix.is_some() || p.task.is_none() {
+                return Err(TreeError::Invalid("expected a task tree".into()));
+            }
+            (p.dir.clone(), self.inspect_lock(&p.root)?, Some(p))
+        } else {
+            let row = self
+                .list()?
+                .into_iter()
+                .find(|r| r.record.key() == key)
+                .ok_or_else(|| TreeError::Invalid("no such local tree".into()))?;
+            let held = self.inspect_lock(&row.dir)?;
+            (row.dir, held, None)
+        };
+        if let Some(p) = &place {
+            p.check_user(None)?;
+        }
+        let mut file = read_task(&dir)?;
+        if self.record(&dir, &file, 0).key() != key {
+            return Err(TreeError::Invalid("task.json names another tree".into()));
+        }
+        self.clean_head(&dir, &file.repo)?;
+        self.set_branch(&dir, &mut file, branch)?;
+        drop(lock);
+        Ok(json!({"key":key,"branch":branch}))
+    }
+
+    fn rows(&self, stale: Option<std::time::Duration>) -> Result<Value> {
+        let mut rows = Vec::new();
+        for t in self.list()? {
+            let mut row = json!(t.record);
+            row["key"] = t.record.key().into();
+            row["kind"] = "task".into();
+            rows.push(row);
+        }
+        for p in self.places()? {
+            let _held = self.inspect_lock(&p.root)?;
+            for tree in p.trees(self)? {
+                let mut row = if let Some(task) = &tree.task {
+                    // As in v2, keep partial trees visible with the identity
+                    // from the layout when no usable record was published.
+                    match tree.file(task) {
+                        Ok(f) => json!(self.record(&tree.dir, &f, dir_size(&tree.dir))),
+                        Err(_) => json!({"host":self.host,"task":task,"path":tree.dir,
+                            "created_at":mtime_stamp(&tree.dir),"size_bytes":dir_size(&tree.dir)}),
+                    }
+                } else {
+                    json!({"host":self.host,"repo":tree.repo,"path":tree.dir,"branch":"main","created_at":mtime_stamp(&tree.dir),"size_bytes":dir_size(&tree.dir)})
+                };
+                row["key"] = tree.key.into();
+                row["kind"] = tree
+                    .suffix
+                    .unwrap_or(if tree.task.is_some() { "task" } else { "main" })
+                    .into();
+                if let Some(user) = place::user_at(&tree.dir)? {
+                    row["user"] = json!(user);
+                }
+                rows.push(row);
+            }
+        }
+        let now = chrono::Utc::now();
+        rows.retain_mut(|row| {
+            let age = row["created_at"]
+                .as_str()
+                .and_then(parse_stamp)
+                .and_then(|t| (now - t).to_std().ok());
+            row["age_secs"] = age.map(|d| d.as_secs()).into();
+            if let Some(after) = stale {
+                if !age.is_some_and(|a| a > after) {
+                    return false;
+                }
+                row["stale"] = "old".into();
+            }
+            true
+        });
+        rows.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+        Ok(Value::Array(rows))
+    }
+}

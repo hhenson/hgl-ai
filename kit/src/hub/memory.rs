@@ -21,7 +21,7 @@
 //! it names of its own: the player does that for the unit under test, and records each
 //! read refused ([`MemoryHub::refused_reads`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -33,9 +33,10 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
-    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, covers,
-    is_seat, matches, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
+    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
+    check_durable, check_inbox_filters, check_kv_key, check_name, covers, is_host, matches,
+    reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -51,7 +52,7 @@ fn stream_of(subject: &str) -> Option<&'static str> {
     match subject.split('.').next()? {
         "evt" => Some(EVENTS),
         "note" => Some(NOTES),
-        "req" => Some(REQUESTS),
+        "req" | HOST_PREFIX => Some(REQUESTS),
         _ => None,
     }
 }
@@ -79,11 +80,13 @@ pub struct Stored {
 
 impl Stored {
     pub fn decode(&self) -> std::result::Result<Message, Malformed> {
-        Message::decode(&self.bytes, self.place.clone()).map_err(|reason| Malformed {
-            subject: self.subject.clone(),
-            place: self.place.clone(),
-            bytes: self.bytes.clone(),
-            reason,
+        Message::decode_on(&self.subject, &self.bytes, self.place.clone()).map_err(|reason| {
+            Malformed {
+                subject: self.subject.clone(),
+                place: self.place.clone(),
+                bytes: self.bytes.clone(),
+                reason,
+            }
         })
     }
 }
@@ -100,6 +103,11 @@ pub struct Write {
 
 #[derive(Default)]
 struct Consumer {
+    note_filters: Vec<String>,
+    // All outstanding NOTE orders, including returns and deliveries from
+    // previous filters. Events on the same durable have a separate floor.
+    pending_notes: BTreeSet<u64>,
+    note_through: u64,
     acked: HashSet<u64>,
     taken: HashSet<u64>,
     delivered: HashMap<u64, u64>,
@@ -189,12 +197,12 @@ impl State {
     /// unit is its own unit.
     fn unit(&self, identity: &str) -> Option<String> {
         let of = |id: &str, per_host: bool| {
-            identity == id
+            (!per_host && identity == id)
                 || (per_host
                     && identity
                         .strip_prefix(id)
                         .and_then(|h| h.strip_prefix('.'))
-                        .is_some_and(|h| !h.is_empty() && !h.contains('.')))
+                        .is_some_and(is_host))
         };
         match self
             .units
@@ -294,9 +302,15 @@ impl MemoryHub {
 
     /// Connect as `identity`.
     pub fn connect(&self, identity: &str) -> MemoryClient {
+        let host = self.lock().units.iter().find_map(|(_, id, per_host)| {
+            let h = identity.strip_prefix(id)?.strip_prefix('.')?;
+            (*per_host && is_host(h)).then(|| h.to_owned())
+        });
         MemoryClient {
             hub: self.clone(),
             identity: identity.to_owned(),
+            host,
+            playing: false,
         }
     }
 
@@ -339,8 +353,8 @@ impl MemoryHub {
         self.lock().units.push(row);
     }
 
-    /// The write of the document, subject or reply kind `name` after `after` more of them
-    /// fails, as
+    /// The write of the document, subject, reply kind or `ack:<place>` after `after`
+    /// more of them fails, as
     /// the hub's going away would: where a test stops a unit between two of its writes.
     pub fn cut(&self, name: &str, after: usize) {
         self.lock().cuts.push((name.to_owned(), after));
@@ -428,15 +442,15 @@ impl MemoryHub {
     }
 
     /// Store raw bytes on `subject` as if a sender had published them, checking nothing:
-    /// how the player gives a unit an example, `bad` ones included. An event or a note
-    /// that has an id the hub has not stored is fetched by it, as one published is.
+    /// how the player gives a unit an example, `bad` ones included. Index the first
+    /// readable envelope for each event or note id. Delivery and fetch check the subject.
     pub fn inject(&self, subject: &str, bytes: Vec<u8>) -> Place {
         let stream = stream_of(subject).expect("evt., note. or req.");
         let place = {
             let mut state = self.lock();
             let stored = state.store(subject, bytes, stream, None);
             if stream != REQUESTS
-                && let Ok(m) = stored.decode()
+                && let Ok(m) = Message::decode(&stored.bytes, stored.place.clone())
             {
                 let at = (stored.place.clone(), stored.order);
                 state.ids.entry((stream, m.env.id)).or_insert(at);
@@ -545,16 +559,17 @@ impl MemoryHub {
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// The deliveries of `consumer` for the messages of `streams` that match `filters`.
+    /// All filters start with a literal stream prefix. A seat inbox also
+    /// checks its durable and inherited deliveries on every pull.
     fn deliveries(
         &self,
         consumer: String,
-        streams: Vec<&'static str>,
         filters: Vec<String>,
+        inbox: Option<String>,
     ) -> Deliveries {
         let rx = self.changed.subscribe();
-        futures::stream::unfold((self.clone(), rx), move |(hub, mut rx)| {
-            let (consumer, streams, filters) = (consumer.clone(), streams.clone(), filters.clone());
+        futures::stream::try_unfold((self.clone(), rx), move |(hub, mut rx)| {
+            let (consumer, filters, inbox) = (consumer.clone(), filters.clone(), inbox.clone());
             async move {
                 loop {
                     rx.borrow_and_update();
@@ -562,21 +577,35 @@ impl MemoryHub {
                         let mut state = hub.lock();
                         let state = &mut *state;
                         let c = state.consumers.entry(consumer.clone()).or_default();
+                        if let Some(durable) = &inbox {
+                            check_inbox_filters(durable, &c.note_filters, &filters)?;
+                        }
                         let found = state
                             .messages
                             .iter()
-                            .filter(|m| streams.contains(&m.place.stream.as_str()))
-                            .filter(|m| filters.iter().any(|f| matches(f, &m.subject)))
+                            .filter(|m| {
+                                (inbox.is_some() && c.pending_notes.contains(&m.order))
+                                    || filters.iter().any(|f| matches(f, &m.subject))
+                            })
                             .find(|m| !c.acked.contains(&m.order) && !c.taken.contains(&m.order))
                             .cloned();
                         found.map(|m| {
                             c.taken.insert(m.order);
+                            if m.place.stream == NOTES {
+                                c.pending_notes.insert(m.order);
+                                c.note_through = c.note_through.max(m.place.seq);
+                            }
                             let n = c.delivered.entry(m.order).or_default();
                             *n += 1;
                             (m, *n)
                         })
                     };
                     if let Some((stored, delivered)) = next {
+                        if inbox.is_some() && !filters.contains(&stored.subject) {
+                            return Err(HubError::Invalid(
+                                "note delivered outside the seat's inbox subjects".into(),
+                            ));
+                        }
                         let acker = MemoryAck {
                             hub: hub.clone(),
                             consumer: consumer.clone(),
@@ -590,10 +619,10 @@ impl MemoryHub {
                             delivered,
                             Box::new(acker),
                         );
-                        return Some((Ok(d), (hub, rx)));
+                        return Ok(Some((d, (hub, rx))));
                     }
                     if rx.changed().await.is_err() {
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
@@ -608,6 +637,7 @@ impl MemoryHub {
             let c = state.consumers.entry(consumer.to_owned()).or_default();
             c.taken.remove(&order);
             if done {
+                c.pending_notes.remove(&order);
                 c.acked.insert(order);
             }
         }
@@ -637,6 +667,7 @@ impl MemoryAck {
 #[async_trait]
 impl Acker for MemoryAck {
     async fn ack(&self) -> Result<()> {
+        self.hub.take_cut(&format!("ack:{}", self.place))?;
         self.hub.record(&self.place, Ev::Ack);
         if self.first() {
             self.hub.settle(&self.consumer, self.order, true);
@@ -678,6 +709,10 @@ impl Acker for MemoryAck {
         self.hub.record(&self.place, Ev::Progress);
         Ok(())
     }
+
+    fn superseded(self: Box<Self>) {
+        self.settled.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for MemoryAck {
@@ -694,9 +729,16 @@ impl Drop for MemoryAck {
 pub struct MemoryClient {
     hub: MemoryHub,
     identity: String,
+    host: Option<String>,
+    playing: bool,
 }
 
 impl MemoryClient {
+    pub(crate) fn playing(mut self) -> Self {
+        self.playing = true;
+        self
+    }
+
     pub fn hub(&self) -> &MemoryHub {
         &self.hub
     }
@@ -715,7 +757,7 @@ impl MemoryClient {
     }
 
     /// Store a stamped message once for its id in its stream; a request once for its
-    /// id at its subject while it waits, asked again only as it was first asked, and
+    /// id and kind, asked again only as it was first asked, and
     /// given the inbox of the request stored: a bounded token of this identity's.
     fn put_once(
         &self,
@@ -736,18 +778,24 @@ impl MemoryClient {
             let mut state = self.hub.lock();
             state.sent_calls.push((subject.to_owned(), id.clone()));
             let key = match stream {
-                REQUESTS => (stream, format!("{subject}\0{id}")),
+                REQUESTS if msg.env.passed => (stream, format!("pass\0{}\0{id}", msg.env.kind)),
+                REQUESTS => (stream, format!("{}\0{id}", msg.env.kind)),
                 _ => (stream, id.clone()),
             };
             let live = state.ids.get(&key).cloned().filter(|(_, order)| {
-                // A request is once for its id only while it waits to be taken.
+                // Per-host requests keep the same inbox across settlement, even
+                // when the first delivery is settled before the pass is taken.
                 stream != REQUESTS
+                    || state
+                        .units
+                        .iter()
+                        .any(|(u, _, per)| *per && Some(u.as_str()) == unit_of(subject))
                     || !state
                         .consumers
                         .get(&request_consumer(subject))
                         .is_some_and(|c| c.acked.contains(order))
             });
-            if stream == REQUESTS {
+            if stream == REQUESTS && !msg.env.passed {
                 // The id is bound to what its sender first fixed, also once it is taken.
                 let first = state.ids.get(&key).and_then(|(_, order)| {
                     let first = state.messages.iter().find(|m| m.order == *order)?;
@@ -784,6 +832,15 @@ impl MemoryClient {
         };
         self.hub.bump();
         Ok(receipt)
+    }
+
+    fn note(&self, target: NoteTarget<'_>, note: Draft) -> Result<SendReceipt> {
+        let mut msg = self.message(note);
+        let subject = msg.address_note(target)?;
+        if !self.hub.lock().may_write(&self.identity, &subject) {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.put_once(&subject, NOTES, &mut msg)
     }
 
     fn message(&self, draft: Draft) -> Message {
@@ -881,6 +938,10 @@ impl Hub for MemoryClient {
         &self.identity
     }
 
+    fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
     fn clock(&self) -> Arc<dyn Clock> {
         self.hub.clock.clone()
     }
@@ -897,21 +958,11 @@ impl Hub for MemoryClient {
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        let subject = format!("note.{seat}");
-        // `envelope.v1`: a kind `note.<word>`, to a seat.
-        if !crate::hub::is_kind(&note.kind) || !note.kind.starts_with("note.") || !is_seat(seat) {
-            return Err(HubError::Invalid(format!(
-                "a note of kind {:?} to seat {seat:?}",
-                note.kind
-            )));
-        }
-        // A unit that writes a note says so: a grant of `note.>` or of the seat.
-        if !self.hub.lock().may_write(&self.identity, &subject) {
-            return Err(State::denied(&self.identity, &subject));
-        }
-        let mut msg = self.message(note);
-        msg.env.to = Some(seat.to_owned());
-        self.put_once(&subject, NOTES, &mut msg)
+        self.note(NoteTarget::Legacy(seat), note)
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.note(NoteTarget::Seat(seat), note)
     }
 
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
@@ -944,7 +995,7 @@ impl Hub for MemoryClient {
         // Subscribed before it asks: a reply already sent to the request that it joins
         // is seen, as is one sent later. Each asker leaves the reply for the others.
         let mut rx = self.hub.changed.subscribe();
-        self.put_once(&subject, REQUESTS, &mut msg)?;
+        self.put_once(&msg.env.request_subject(), REQUESTS, &mut msg)?;
         let reply = msg.env.reply.clone().unwrap_or_default();
         let late = self.hub.clock.until(until);
         tokio::pin!(late);
@@ -973,7 +1024,35 @@ impl Hub for MemoryClient {
             return Err(State::denied(&self.identity, &filter));
         }
         let consumer = request_consumer(&filter);
-        Ok(self.hub.deliveries(consumer, vec![REQUESTS], vec![filter]))
+        let play = self.playing && self.host.is_some();
+        let host = self.host().filter(|_| !play).unwrap_or("*");
+        let filters = vec![filter, format!("{HOST_PREFIX}.{unit}.{host}.>")];
+        let requests = self.hub.deliveries(consumer, filters, None);
+        if !play {
+            return Ok(requests);
+        }
+        let hub = self.hub.clone();
+        let unit = unit.to_owned();
+        Ok(requests
+            .map(move |item| {
+                let mut d = item?;
+                if let Ok(m) = &d.message
+                    && let Some(host) = &m.env.host
+                {
+                    d.instance = Some(Arc::new(hub.connect(&hub.identity_of(&unit, host))));
+                }
+                Ok(d)
+            })
+            .boxed())
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        let mut msg = request.to_host(host)?;
+        let subject = msg.env.request_subject();
+        if self.host.is_none() || unit_of(&subject) != self.hub.unit_of(&self.identity).as_deref() {
+            return Err(State::denied(&self.identity, &subject));
+        }
+        self.put_once(&subject, REQUESTS, &mut msg)
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
@@ -1004,7 +1083,15 @@ impl Hub for MemoryClient {
         if unit_of(&routed) != self.hub.unit_of(&self.identity).as_deref() {
             return Err(State::denied(&self.identity, &subject));
         }
-        let kind = reply_kind(&routed);
+        let kind = match routed.strip_prefix(&format!("{HOST_PREFIX}.")) {
+            Some(rest) => {
+                let mut parts = rest.splitn(4, '.');
+                let unit = parts.next().unwrap_or_default();
+                let name = parts.nth(2).unwrap_or_default();
+                format!("reply.{unit}.{name}")
+            }
+            None => reply_kind(&routed),
+        };
         self.hub.take_cut(&kind)?;
         let mut draft = Draft::new(kind, body);
         draft.about = request.env.about.clone();
@@ -1029,11 +1116,43 @@ impl Hub for MemoryClient {
             }
             self.check_read(f)?;
         }
-        Ok(self.hub.deliveries(
-            format!("{}\0{durable}", self.identity),
-            vec![EVENTS, NOTES],
-            filters.to_vec(),
-        ))
+        let name = format!("{}\0{durable}", self.identity);
+        let notes: Vec<_> = filters
+            .iter()
+            .filter(|f| stream_of(f) == Some(NOTES))
+            .cloned()
+            .collect();
+        if !notes.is_empty() {
+            self.hub
+                .lock()
+                .consumers
+                .entry(name.clone())
+                .or_default()
+                .note_filters = notes;
+            self.hub.bump();
+        }
+        Ok(self.hub.deliveries(name, filters.to_vec(), None))
+    }
+
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
+        check_durable(durable)?;
+        let filters = seat.note_filters().map_err(HubError::Invalid)?;
+        for f in &filters {
+            self.check_read(f)?;
+        }
+        let name = format!("{}\0{durable}", self.identity);
+        let mut state = self.hub.lock();
+        let c = state.consumers.entry(name.clone()).or_default();
+        if c.note_filters.is_empty() {
+            c.note_filters.clone_from(&filters);
+        } else {
+            check_inbox_filters(durable, &c.note_filters, &filters)?;
+        }
+        Ok(NoteInbox {
+            opened_pending: c.pending_notes.len(),
+            opened_through: c.note_through,
+            deliveries: self.hub.deliveries(name, filters, Some(durable.to_owned())),
+        })
     }
 
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
@@ -1044,7 +1163,11 @@ impl Hub for MemoryClient {
             .iter()
             .find(|m| m.place == *place)
             .map(|m| m.order);
-        Ok(order.is_some_and(|o| consumer.is_some_and(|c| c.acked.contains(&o))))
+        let (Some(order), Some(c)) = (order, consumer) else {
+            return Ok(false);
+        };
+        Ok(c.acked.contains(&order)
+            && (place.stream != NOTES || c.pending_notes.range(..order).next().is_none()))
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
@@ -1169,6 +1292,120 @@ mod tests {
     #[tokio::test]
     async fn the_hub_suite() {
         hub_suite::run(&hub_suite::Memory::default()).await;
+    }
+
+    #[tokio::test]
+    async fn inbox_counts_and_refuses_an_inherited_foreign_note() {
+        let (hub, _) = MemoryHub::scripted();
+        hub.grant("reader", "note.>");
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.a_5f5fb").unwrap();
+        let other = Seat::from_key("control.a_5fb").unwrap();
+        let raw = ["note.a_5fb".into(), "note.control.a_5fb".into()];
+        let mut old = reader.consume("desk", &raw).await.unwrap();
+        let note = || Draft::new("note.note", json!({}));
+        let foreign = reader.send_note_to(&other, note()).await.unwrap();
+        old.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .nak(Duration::ZERO)
+            .await
+            .unwrap();
+        drop(old);
+        drop(
+            reader
+                .consume("desk", &seat.note_filters().unwrap())
+                .await
+                .unwrap(),
+        );
+        reader.send_note_to(&seat, note()).await.unwrap();
+        let mut inbox = reader.note_inbox("desk", &seat).await.unwrap();
+        assert_eq!(
+            (inbox.opened_pending, inbox.opened_through),
+            (1, foreign.place.seq)
+        );
+        assert!(matches!(
+            inbox.deliveries.next().await,
+            Some(Err(HubError::Invalid(_)))
+        ));
+        assert!(inbox.deliveries.next().await.is_none());
+        assert_eq!(hub.events(&foreign.place), [Ev::Nak(Duration::ZERO)]);
+        assert!(
+            !reader
+                .settled("reader", "desk", &foreign.place)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn retargeting_ends_a_waiting_inbox() {
+        let (hub, _) = MemoryHub::scripted();
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let other = Seat::from_key("worker.impl.x.2").unwrap();
+        let mut notes = reader.note_inbox("work", &seat).await.unwrap().deliveries;
+        assert!(futures::poll!(notes.next()).is_pending());
+        drop(
+            reader
+                .consume("work", &other.note_filters().unwrap())
+                .await
+                .unwrap(),
+        );
+        assert!(matches!(
+            futures::poll!(notes.next()),
+            std::task::Poll::Ready(Some(Err(HubError::Invalid(_))))
+        ));
+        assert!(notes.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn inbox_checks_the_note_filters_of_a_mixed_durable() {
+        let (hub, _) = MemoryHub::scripted();
+        let reader = hub.connect("reader");
+        let seat = Seat::from_key("control.desk").unwrap();
+        let mut filters = seat.note_filters().unwrap();
+        filters.reverse();
+        filters.push("evt.reader.>".into());
+        drop(reader.consume("desk", &filters).await.unwrap());
+        let other = Seat::from_key("control.other").unwrap();
+        assert!(matches!(
+            reader.note_inbox("desk", &other).await,
+            Err(HubError::Invalid(_))
+        ));
+        reader.note_inbox("desk", &seat).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inbox_checks_both_control_subjects_and_replaces_a_stale_handle() {
+        let (hub, _) = MemoryHub::scripted();
+        let seat = Seat::from_key("control.desk_5fa").unwrap();
+        let reader = hub.connect("reader");
+        hub.reads("reader", &["note.control.desk_5fa".into()]);
+        assert!(matches!(reader.note_inbox("inbox", &seat).await,
+            Err(HubError::Denied { subject, .. }) if subject == "note.desk_a"));
+        assert_eq!(
+            hub.refused_reads(),
+            [("reader".into(), "note.desk_a".into())]
+        );
+        hub.reads("reader", &["note.desk_a".into()]);
+        let mut notes = reader.note_inbox("inbox", &seat).await.unwrap().deliveries;
+        hub.grant("noter", "note.>");
+        let sent = hub
+            .connect("noter")
+            .send_note("desk_a", Draft::new("note.note", json!({})))
+            .await
+            .unwrap();
+        let old = notes.next().await.unwrap().unwrap().into_acker();
+        hub.redeliver(&sent.place);
+        let new = notes.next().await.unwrap().unwrap();
+        old.superseded();
+        assert_eq!((new.place(), new.delivered), (&sent.place, 2));
+        assert!(futures::poll!(notes.next()).is_pending());
+        assert!(hub.events(&sent.place).is_empty());
+        new.ack().await.unwrap();
+        assert_eq!(hub.events(&sent.place), [Ev::Ack]);
     }
 
     #[tokio::test]

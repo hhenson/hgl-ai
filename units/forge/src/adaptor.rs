@@ -1,0 +1,368 @@
+//! Loopback ingress for signed Forgejo deliveries.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use hgl_ai_kit::{Hub, Service, settings::HubSettings};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::Sha256;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use url::{Host, Url};
+
+use super::ForgejoForge;
+use crate::{Result, http::Http, invalid, private_text};
+mod read;
+mod ready;
+pub use ready::Assignment;
+mod record;
+
+mod normalize;
+mod review;
+mod sync;
+use normalize::Delivery;
+
+pub const ROLE: &str = "forge";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub hub: HubSettings,
+    pub url: String,
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub ready: Vec<Assignment>,
+    pub secret_file: String,
+    pub token_file: String,
+    pub api_base: String,
+    pub owner: String,
+    pub repositories: Vec<String>,
+    pub main_branch: String,
+    pub review_bot: String,
+}
+
+const SIGNATURE: &str = "x-forgejo-signature";
+const EVENT: &str = "x-forgejo-event";
+const EVENT_TYPE: &str = "x-forgejo-event-type";
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct Ingress {
+    path: String,
+    key: Hmac<Sha256>,
+    main_branch: String,
+    subscriptions: Vec<String>,
+    ready: Vec<Assignment>,
+    review_bot: String,
+    repos: BTreeMap<String, ForgejoForge>,
+    hub: Arc<dyn Hub>,
+    order: [Mutex<()>; 64],
+    stats: Arc<Stats>,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    rejected: AtomicU64,
+}
+
+impl Stats {
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    fn reject(&self, status: StatusCode) -> StatusCode {
+        let rejected = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            status = status.as_u16(),
+            rejected,
+            "Forgejo delivery rejected"
+        );
+        status
+    }
+}
+
+pub struct Receiver {
+    listener: TcpListener,
+    ingress: Arc<Ingress>,
+}
+
+impl Receiver {
+    pub async fn bind(cfg: &Settings, hub: Arc<dyn Hub>) -> Result<Self> {
+        if hub.identity() != ROLE {
+            return Err(invalid("expected the forge hub identity"));
+        }
+        if !cfg
+            .events
+            .iter()
+            .any(|event| Delivery::supports_subscription(event))
+        {
+            return Err(invalid("no supported webhook subscriptions"));
+        }
+        ready::validate(cfg)?;
+        let (addr, path) = endpoint(&cfg.url)?;
+        let key = signing_key(Path::new(&cfg.secret_file))?;
+        let token = private_text::read(Path::new(&cfg.token_file))
+            .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or_else(|| invalid("expected a private forge API token"))?;
+        let api = Url::parse(&cfg.api_base).map_err(|_| invalid("invalid forge API URL"))?;
+        if !(api.scheme() == "https"
+            || (api.scheme() == "http"
+                && api.host().is_some_and(|host| match host {
+                    Host::Ipv4(ip) => ip.is_loopback(),
+                    Host::Ipv6(ip) => ip.is_loopback(),
+                    _ => false,
+                })))
+            || !api.username().is_empty()
+            || api.password().is_some()
+            || api.query().is_some()
+            || api.fragment().is_some()
+        {
+            return Err(invalid(
+                "expected HTTPS or loopback HTTP forge API without credentials, query or fragment",
+            ));
+        }
+        if !hgl_ai_kit::hub::is_repo(&cfg.owner)
+            || cfg.main_branch.is_empty()
+            || cfg.repositories.is_empty()
+        {
+            return Err(invalid("missing or invalid forge repository settings"));
+        }
+        let transport = Arc::new(Http::new()?);
+        let mut repos = BTreeMap::new();
+        for name in &cfg.repositories {
+            let repo = ForgejoForge {
+                owner: cfg.owner.clone(),
+                repo: name.clone(),
+                api_base: api.as_str().trim_end_matches('/').into(),
+                transport: transport.clone(),
+                token: token.clone(),
+            };
+            repo.repo_api(name)?;
+            if repos
+                .insert(repo.full(name).to_ascii_lowercase(), repo)
+                .is_some()
+            {
+                return Err(invalid("ambiguous repository names"));
+            }
+        }
+        Ok(Self {
+            listener: TcpListener::bind(addr).await?,
+            ingress: Arc::new(Ingress {
+                path,
+                key,
+                main_branch: cfg.main_branch.clone(),
+                subscriptions: cfg.events.clone(),
+                ready: cfg.ready.clone(),
+                review_bot: cfg.review_bot.clone(),
+                repos,
+                hub,
+                stats: Arc::default(),
+                order: std::array::from_fn(|_| Mutex::new(())),
+            }),
+        })
+    }
+
+    pub async fn run(self) -> anyhow::Result<()> {
+        let ingress = self.ingress.clone();
+        let service = async move {
+            use futures::stream::{FuturesUnordered, StreamExt};
+            let mut refresh = ingress
+                .reconcile()
+                .await?
+                .into_iter()
+                .map(|(repo, number)| ingress.refresh(repo, number))
+                .collect::<FuturesUnordered<_>>();
+            let mut workers = ready::workers(&ingress);
+            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
+                .consume(&[ready::SUBJECT])
+                .ways(&["read"])
+                .start(read::Reader(ingress.clone()))
+                .await?;
+            let service = running.join();
+            tokio::pin!(service);
+            loop {
+                tokio::select! {
+                    result = &mut service => break result?,
+                    Some(()) = refresh.next() => (),
+                    Some(result) = workers.join_next() => {
+                        result?;
+                        anyhow::bail!("forge Ready worker stopped");
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result=self.serve(std::future::pending())=>result?,
+            result=service=>result?,
+        }
+        Ok(())
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub fn stats(&self) -> Arc<Stats> {
+        self.ingress.stats.clone()
+    }
+
+    pub async fn serve(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let router = Router::new().fallback(receive).with_state(self.ingress);
+        axum::serve(self.listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await
+    }
+}
+
+fn endpoint(value: &str) -> Result<(SocketAddr, String)> {
+    let invalid_url = || {
+        invalid(
+            "the Forgejo webhook URL must be HTTP with a loopback IP and no userinfo, query or fragment",
+        )
+    };
+    let url = Url::parse(value).map_err(|_| invalid_url())?;
+    let ip = match url.host() {
+        Some(Host::Ipv4(ip)) => IpAddr::V4(ip),
+        Some(Host::Ipv6(ip)) => IpAddr::V6(ip),
+        _ => return Err(invalid_url()),
+    };
+    if !ip.is_loopback()
+        || url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid_url());
+    }
+    let port = url.port_or_known_default().expect("HTTP port");
+    Ok((SocketAddr::new(ip, port), url.path().to_owned()))
+}
+
+fn signing_key(path: &Path) -> Result<Hmac<Sha256>> {
+    let unreadable = || invalid("could not read a private Forgejo webhook secret");
+    let text = private_text::read(path).ok_or_else(unreadable)?;
+    let secret = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    if secret.trim().is_empty() || secret.chars().any(char::is_control) {
+        return Err(unreadable());
+    }
+    Ok(Hmac::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length"))
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
+    let mut values = headers.get_all(name).into_iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+async fn signed_body(
+    key: &Hmac<Sha256>,
+    headers: &HeaderMap,
+    body: Body,
+) -> std::result::Result<axum::body::Bytes, StatusCode> {
+    let mut signature = [0; 32];
+    let supplied = single_header(headers, SIGNATURE).ok_or(StatusCode::UNAUTHORIZED)?;
+    hex::decode_to_slice(supplied.as_bytes(), &mut signature)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let bytes = tokio::time::timeout(BODY_TIMEOUT, to_bytes(body, MAX_BODY))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let mut mac = key.clone();
+    mac.update(&bytes);
+    mac.verify_slice(&signature)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    Ok(bytes)
+}
+
+async fn receive(State(ingress): State<Arc<Ingress>>, request: Request) -> StatusCode {
+    if request.uri().path() != ingress.path {
+        return StatusCode::NOT_FOUND;
+    }
+    if request.method() != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED;
+    }
+    match delivery(&ingress, request).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(status) => ingress.stats.reject(status),
+    }
+}
+
+async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<(), StatusCode> {
+    let (parts, body) = request.into_parts();
+    let bytes = signed_body(&ingress.key, &parts.headers, body).await?;
+    let event = single_header(&parts.headers, EVENT)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if !Delivery::supports_header(event) {
+        return Ok(());
+    }
+    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Some(delivery) = Delivery::route(event, &payload) else {
+        return Ok(());
+    };
+    let event_type = parts
+        .headers
+        .contains_key(EVENT_TYPE)
+        .then(|| {
+            single_header(&parts.headers, EVENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
+    if !delivery.in_scope(event_type, &ingress.subscriptions) {
+        return Ok(());
+    }
+    let full_name = payload["repository"]["full_name"]
+        .as_str()
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let Some(repo) = ingress.repos.get(&full_name.to_ascii_lowercase()) else {
+        return Ok(());
+    };
+    if matches!(delivery, Delivery::Push) {
+        // Only pushes that move a PR have a v3 contract, via pull_request_sync.
+        return Ok(());
+    }
+    let number = delivery.number(&payload)?;
+    let key = record::key(&repo.repo, number);
+    let _guard = ingress.lock(&key).await;
+    if let Delivery::Comment { pull } = delivery
+        && payload["action"] != "deleted"
+    {
+        let hub = ingress.hub.as_ref();
+        record::resume(hub, &key).await?;
+        if record::superseded(hub, repo, number, pull, &payload).await? {
+            return Ok(());
+        }
+    }
+    let (delivery, payload, mut events) = delivery.current(ingress, repo, number, payload).await?;
+    events.extend(
+        ingress
+            .observations(repo, delivery, &payload, Some(&ingress.subscriptions))
+            .await?,
+    );
+    record::publish(ingress.hub.as_ref(), repo, events, &payload, None).await
+}
+
+#[cfg(test)]
+mod tests;

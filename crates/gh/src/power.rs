@@ -407,14 +407,14 @@ pub(crate) async fn prepare_handoff(
         return Ok(None);
     }
     if replay.is_none()
-        && let Some(done) = run.filter(|s| s.status.is_final())
+        && let Some(done) = run.as_ref().filter(|s| s.status.is_final())
     {
         if verified {
             publish_result(
                 bus,
                 old,
                 job,
-                &done,
+                done,
                 store::ReceiptGeneration::Delivery(active.seq),
             )
             .await?;
@@ -457,9 +457,17 @@ pub(crate) async fn prepare_handoff(
         from: Some(old.label.clone()),
         to: selected.as_ref().map(|b| b.label.clone()),
     };
-    let summary = match selected {
-        Some(next) => request::queued(job, &next),
-        None => displaced_not_run(job, old),
+    let summary = match (selected, run.as_ref()) {
+        (Some(next), Some(source)) => request::handoff(job, &next, source),
+        (Some(next), None) => request::queued(job, &next),
+        (None, source) => {
+            let mut refusal = displaced_not_run(job, old);
+            if let Some(source) = source {
+                refusal.attempt = source.attempt;
+                refusal.previous_attempts = request::handoff(job, old, source).previous_attempts;
+            }
+            refusal
+        }
     };
     #[derive(serde::Serialize)]
     struct FencedRun<'a> {

@@ -1,0 +1,474 @@
+//! v2 /usage collector, bucket parser and Agy login from the newest logs.
+use chrono::{DateTime, Utc};
+use hgl_ai_kit::{
+    adaptor::{stamp::account_fingerprint, unattended},
+    clock::utc_stamp,
+};
+use serde::Serialize;
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+/// Source lines kept that did not parse, at most (v2 `MAX_UNPARSED`).
+pub const MAX_UNPARSED: usize = 20;
+/// Characters of one such line kept (v2 `MAX_UNPARSED_CHARS`).
+pub const MAX_UNPARSED_CHARS: usize = 240;
+
+/// v2's `UsageBucket`: one limit of a login.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsageBucket {
+    pub scope: String,
+    pub window: String,
+    pub used_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+/// v2's `UsageRecord`, as `collect` returns it, with the login's name (cmd.seat.usage.v1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsageRecord {
+    pub runtime: &'static str,
+    pub account: String,
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub observed_at: String,
+    pub collected_at: String,
+    pub source_age_s: u64,
+    pub buckets: Vec<UsageBucket>,
+    pub exhaustion: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<String>,
+    pub unparsed: Vec<String>,
+    pub login: String,
+}
+
+/// Buckets read from a source, and the lines that did not parse.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Parsed {
+    pub buckets: Vec<UsageBucket>,
+    pub unparsed: Vec<String>,
+}
+
+impl Parsed {
+    fn keep(&mut self, line: &str) {
+        if self.unparsed.len() < MAX_UNPARSED {
+            self.unparsed.push(clip(line));
+        }
+    }
+
+    /// No bucket at all: keep the text itself, so a reader sees what the source said.
+    fn keep_all_if_empty(&mut self, text: &str) {
+        if self.buckets.is_empty() && self.unparsed.is_empty() {
+            for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                self.keep(l);
+            }
+        }
+    }
+}
+
+fn clip(line: &str) -> String {
+    line.trim().chars().take(MAX_UNPARSED_CHARS).collect()
+}
+
+fn pct(s: &str) -> Option<f64> {
+    s.trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|p| p.is_finite())
+        .map(|p| p.clamp(0.0, 100.0))
+}
+
+/// `agy -p "/usage"`: `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset RFC 3339>`.
+/// A reset at the epoch is a window not started. A disabled window is unavailable until
+/// the same pool's weekly reset.
+pub fn agy_usage(text: &str) -> Parsed {
+    let mut p = Parsed::default();
+    let mut disabled = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let parsed = match f.as_slice() {
+            ["", ..] => None,
+            [scope, limit, "disabled"] => agy_window(limit).map(|window| {
+                disabled.push(p.buckets.len());
+                UsageBucket {
+                    scope: agy_scope(scope),
+                    window,
+                    used_pct: 100.0,
+                    resets_at: None,
+                }
+            }),
+            [scope, limit, remaining, reset] => (|| {
+                let window = agy_window(limit)?;
+                let remaining = pct(remaining)?;
+                let reset = DateTime::parse_from_rfc3339(reset)
+                    .ok()?
+                    .with_timezone(&Utc);
+                Some(UsageBucket {
+                    scope: agy_scope(scope),
+                    window,
+                    used_pct: 100.0 - remaining,
+                    resets_at: (reset.timestamp() > 0).then(|| utc_stamp(reset)),
+                })
+            })(),
+            _ => None,
+        };
+        match parsed {
+            Some(b) => p.buckets.push(b),
+            None => p.keep(line),
+        }
+    }
+    for i in disabled {
+        let scope = p.buckets[i].scope.clone();
+        p.buckets[i].resets_at = p
+            .buckets
+            .iter()
+            .find(|b| b.scope == scope && b.window == "week")
+            .and_then(|b| b.resets_at.clone());
+    }
+    p.keep_all_if_empty(text);
+    p
+}
+
+fn agy_window(s: &str) -> Option<String> {
+    let window = s.strip_suffix(" Limit Remaining")?;
+    if window.is_empty() {
+        return None;
+    }
+    Some(match window {
+        "Five Hour" => "5h".to_string(),
+        "Weekly" => "week".to_string(),
+        w => w.to_lowercase().replace(' ', "-"),
+    })
+}
+
+fn agy_scope(s: &str) -> String {
+    match s {
+        "Gemini Models" => "gemini".into(),
+        "Claude and GPT models" => "claude+gpt".into(),
+        other => other
+            .to_lowercase()
+            .trim_end_matches(" models")
+            .replace(" and ", "+")
+            .replace(' ', "-"),
+    }
+}
+
+/// The signed-in account of an agy log: the last `applyAuthResult: email=<id>` line whose
+/// id (up to a comma) is a whole address. Concurrent writers can interleave two log lines, cutting the
+/// address short where the other line begins; such a fragment is no account (hgl-ai#1219).
+pub fn agy_account(log: &str) -> Option<String> {
+    log.lines()
+        .filter_map(|l| l.split_once("applyAuthResult: email=").map(|(_, r)| r))
+        .filter_map(|r| r.split(',').next().map(str::trim))
+        .rfind(|id| is_address(id))
+        .map(str::to_string)
+}
+
+/// `local@domain.tld`: no space or control character, one `@`, a dot inside the domain.
+fn is_address(id: &str) -> bool {
+    let Some((local, domain)) = id.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.contains('@')
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(|label| !label.is_empty())
+        && id.chars().all(|c| !c.is_whitespace() && !c.is_control())
+}
+
+/// agy logs read, newest first, looking for its sign-in line.
+const AGY_LOGS_TRIED: usize = 8;
+/// The most of a file read: account files, a rollout, a log.
+const MAX_FILE_BYTES: u64 = 64 << 20;
+
+/// agy's structured quota response.
+const AGY_USAGE_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+
+/// A structured authentication failure distinguishes a signed-out CLI from a failed probe.
+fn agy_signed_in(success: bool, result: &serde_json::Value) -> Option<bool> {
+    if success && result["status"] == "SUCCESS" {
+        Some(true)
+    } else if result["error"]
+        .as_str()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("authenticat"))
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn agy_login(home: &Path) -> Result<String, String> {
+    let dir = home.join("log");
+    if dir.is_symlink() {
+        return Err("unsafe login log directory".into());
+    }
+    let logs = newest(&dir, |n| n.starts_with("cli-") && n.ends_with(".log"))
+        .map_err(|e| format!("agy's logs at {}: {e}", dir.display()))?;
+    logs.iter()
+        .take(AGY_LOGS_TRIED)
+        .find_map(|p| read_bounded(p).ok().and_then(|t| agy_account(&t)))
+        .ok_or_else(|| "agy's newest logs name no signed-in account".to_string())
+}
+
+fn read_bounded(p: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    std::fs::File::open(p)?
+        .take(MAX_FILE_BYTES)
+        .read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Files of `dir` whose names pass `keep`, newest first (by modification time).
+fn newest(dir: &Path, keep: impl Fn(&str) -> bool) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let ok = e.file_name().to_str().is_some_and(&keep);
+        if ok && e.file_type()?.is_file() {
+            found.push((mtime(&e.path()), e.path()));
+        }
+    }
+    Ok(sorted(found).into_iter().map(|(_, p)| p).collect())
+}
+
+fn mtime(p: &Path) -> SystemTime {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn sorted(mut v: Vec<(SystemTime, PathBuf)>) -> Vec<(SystemTime, PathBuf)> {
+    v.sort_by(|a, b| b.cmp(a));
+    v
+}
+
+pub fn agy_has_models(ok: bool, stdout: &[u8]) -> bool {
+    ok && String::from_utf8_lossy(stdout)
+        .lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with("Fetching"))
+}
+
+/// Why a collection gave no record: v2's `Collected::Skipped` reason, with a code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub why: String,
+    pub code: Option<&'static str>,
+}
+
+impl Skipped {
+    fn new(why: &str) -> Self {
+        let code = match why {
+            "not signed in" => Some("not-signed-in"),
+            "CLI is not installed" => Some("not-installed"),
+            _ => None,
+        };
+        Skipped {
+            why: why.into(),
+            code,
+        }
+    }
+}
+
+/// Where the sources are: the CLI and the login's directory.
+pub struct Sources<'a> {
+    pub env: &'a [(std::ffi::OsString, std::ffi::OsString)],
+    pub agy: &'a Path,
+    pub dir: &'a Path,
+    pub timeout: Duration,
+}
+
+/// Resolve the active layout before asking for models or usage.
+pub async fn collect(cfg: &super::Config, login: &str) -> Result<UsageRecord, Skipped> {
+    if super::auth::active(cfg)
+        .await
+        .map_err(|e| {
+            if e.not_installed {
+                Skipped::new("CLI is not installed")
+            } else {
+                Skipped::new(&e.why)
+            }
+        })?
+        .is_none()
+    {
+        return Err(Skipped::new("not signed in"));
+    }
+    let src = &Sources {
+        agy: &cfg.program,
+        env: &cfg.env,
+        dir: &cfg.home.join(super::auth::NATIVE),
+        timeout: cfg.usage_timeout,
+    };
+    probe(src).await?;
+    let (success, bytes) = cli_output(src, &AGY_USAGE_ARGS, src.timeout).await?;
+    let result: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| Skipped::new("agy returned an invalid usage result"))?;
+    match agy_signed_in(success, &result) {
+        Some(true) => {}
+        Some(false) => return Err(Skipped::new("not signed in")),
+        None => return Err(Skipped::new("agy usage check failed")),
+    }
+    let text = result["response"]
+        .as_str()
+        .ok_or_else(|| Skipped::new("agy returned no usage table"))?;
+    let now = Utc::now();
+    let account = agy_login(src.dir).map_err(|why| Skipped::new(&why))?;
+    let parsed = agy_usage(text);
+    Ok(UsageRecord {
+        runtime: "agy",
+        account: account_fingerprint(&account),
+        host: cfg.host.clone(),
+        plan: None,
+        observed_at: utc_stamp(now),
+        collected_at: utc_stamp(now),
+        source_age_s: 0,
+        buckets: parsed.buckets,
+        exhaustion: Vec::new(),
+        limit_reached: None,
+        unparsed: parsed.unparsed,
+        login: login.to_string(),
+    })
+}
+
+/// v2 checks for a usable login without triggering interactive OAuth.
+pub async fn probe(src: &Sources<'_>) -> Result<(), Skipped> {
+    let (ok, models) =
+        cli_output(src, &["models"], src.timeout.min(Duration::from_secs(20))).await?;
+    if agy_has_models(ok, &models) {
+        Ok(())
+    } else {
+        Err(Skipped::new("not signed in"))
+    }
+}
+
+/// Run the CLI (stdin closed, in the home directory) under the login and return its
+/// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
+/// credential.
+async fn cli_output(
+    src: &Sources<'_>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>), Skipped> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    const LIMIT: u64 = 128 * 1024;
+    let base = unattended::command(src.agy, src.env, super::UNATTENDED)
+        .map_err(|_| Skipped::new("cannot prepare CLI"))?;
+    let mut cmd = tokio::process::Command::from(base);
+
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(h) = src
+        .env
+        .iter()
+        .find(|(k, _)| k == "HOME")
+        .map(|(_, v)| v)
+        .filter(|h| Path::new(h).is_dir())
+    {
+        cmd.current_dir(h);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        Skipped::new(if e.kind() == std::io::ErrorKind::NotFound {
+            "CLI is not installed"
+        } else {
+            "could not start CLI"
+        })
+    })?;
+    let (ok, bytes) = tokio::time::timeout(timeout, async {
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| Skipped::new("could not read CLI output"))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(Skipped::new("CLI output too large"));
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| Skipped::new("could not wait for CLI"))?;
+        Ok((status.success(), bytes))
+    })
+    .await
+    .map_err(|_| Skipped::new("CLI check timed out"))??;
+
+    Ok((ok, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn b(scope: &str, window: &str, used: f64, resets: Option<&str>) -> UsageBucket {
+        UsageBucket {
+            scope: scope.into(),
+            window: window.into(),
+            used_pct: used,
+            resets_at: resets.map(String::from),
+        }
+    }
+
+    #[test]
+    fn agy_captured() {
+        let p = agy_usage(include_str!("../../fixtures/agy-usage.txt"));
+        assert_eq!(
+            p.buckets,
+            vec![
+                b("gemini", "week", 19.0, Some("20261203T135517Z")),
+                b("gemini", "5h", 10.0, Some("20261127T195517Z")),
+                b("claude+gpt", "week", 10.0, Some("20261204T101428Z")),
+                b("claude+gpt", "5h", 100.0, Some("20261204T101428Z")),
+            ]
+        );
+        assert!(p.unparsed.is_empty());
+        let p = agy_usage("Gemini Models\tWeekly Limit Remaining\tlots\t2026-12-03T13:55:17Z\nX\n");
+        assert!(p.buckets.is_empty());
+        assert_eq!(p.unparsed.len(), 2);
+        assert_eq!(agy_scope("Other Models"), "other");
+        assert_eq!(agy_scope("Kimi Models"), "kimi");
+    }
+
+    #[test]
+    fn agy_accounts() {
+        assert_eq!(
+            agy_account(include_str!("../../fixtures/agy-cli.log")).as_deref(),
+            Some("someone@example.com")
+        );
+        let two = "x applyAuthResult: email=a@b.example, authMethod=consumer\ny applyAuthResult: email=c@d.example, authMethod=consumer\n";
+        assert_eq!(agy_account(two).as_deref(), Some("c@d.example"));
+        assert_eq!(agy_account("no sign-in here\n"), None);
+    }
+
+    /// hgl-ai#1219: two writers interleaved their lines, cutting an address short; the
+    /// fragment named two accounts that never existed.
+    #[test]
+    fn agy_account_ignores_interleaved_fragments() {
+        let whole = "I1127 server_oauth.go:221] applyAuthResult: email=a@b.example, authMethod=consumer, quotaProject=\n";
+        let cut_at_domain = "I1204 01:30:11 server_oauth.go:221] applyAuthResult: email=a@b.I1204 01:30:12 http_helpers.go:816] URL: https://x.example/v1:fetch Trace: 0x8f\n";
+        let cut_in_name = "I1205 01:11:01 server_oauth.go:221] applyAuthResult: email=aI1205 01:11:02 http_helpers.go:816] URL: https://x.example Trace: 0xbc\n";
+        let no_dot = "x applyAuthResult: email=a@b, authMethod=consumer\n";
+        for fragment in [cut_at_domain, cut_in_name, no_dot] {
+            // Newest line: a fragment never hides the whole address before it.
+            assert_eq!(
+                agy_account(&format!("{whole}{fragment}")).as_deref(),
+                Some("a@b.example"),
+                "{fragment}"
+            );
+            assert_eq!(agy_account(fragment), None, "{fragment}");
+        }
+    }
+}

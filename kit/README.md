@@ -13,7 +13,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health`, `override` with `skip` and `unskip`, the aside documents; an override's claim and record. |
+| `service` | `up`, `health`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -27,10 +27,50 @@ unit reads the request as late from it on. A request row's `roles` hold of a bri
 asks only (`file.hub.v1`), and rows and grants name units by their declared identity,
 the operator by the common `hub.toml`'s.
 
+`Hub::send_note_to` addresses a `Seat` on `note.<key>`. Pass `Seat::note_filters`
+or `SeatKind::note_filters` to `Hub::consume`. Control filters also take the old
+`Hub::send_note` subject. `Seat::key` and `Seat::from_key` handle whole seats,
+`key_token` and `read_key_token` individual parts. Use `Seat::written` for display.
+`Draft::from_parts` stamps a worker or topic and its role, `Draft::binding` the
+account and model. `Envelope::recipient` and `Envelope::from_seat` read either form.
+
+For a bridge waiting on a later note, use `Hub::note_inbox(durable, &seat)`
+with the same durable and one reader per seat. JetStream uses strict creation
+on open and reopen. Only removing a pre-existing cap requires an update.
+Keep the durable in place during this upgrade. Both hubs refuse a durable
+with different note subjects. Order is immaterial.
+Changing filters in place would retain old pending deliveries and could skip
+newly matched notes behind the cursor.
+JetStream can still return an older pending note or pull from a replacement
+durable. A subject outside the seat's filters ends the inbox with an error
+and leaves the note unsettled.
+`opened_pending` counts all unacknowledged notes, including those inherited
+from earlier filters, and `opened_through`
+gives the delivered stream sequence. Earlier deliveries can still be renewed,
+settled or redelivered. Keep reading even while some are outstanding.
+
+JetStream pulls one note on demand with no cap on outstanding acknowledgements.
+Index held notes by place and id. Keep `Delivery::into_acker()` to release the
+body and renew with `in_progress`. To read the body again, `nak` once when
+ready. If a redelivery replaces a live handle, retire the old handle with
+`superseded()` to avoid returning the replacement on drop. Acknowledge after
+the recorded end, including at the destination of a move. Both hubs confirm
+note settlement only through the acknowledgement floor. General JetStream
+consumers still take one outstanding delivery per stream.
+
+`Draft::host` addresses a request to one fleet host. `Hub::host` gives the host of
+a per-host identity. A single identity takes every request. For a shared request,
+a per-host service can implement `Unit::request_host` to read who owns the work
+before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to name
+the owner. Only that instance checks the deadline and answers. A named request,
+`health` or `override` skips this step. The player runs a named or passed example
+under the destination identity and checks its reply.
+
 The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 
 | Document | |
 | --- | --- |
+| `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
 | `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`). An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
@@ -111,6 +151,14 @@ contents of a named file or carrying other fields such as `control`.
   and actual input. Use synthetic input in these tests.
 
 ## Sources
+
+The note inbox (#2683) adapts v2 at `bbd69a26a`, `crates/bus/src/notes.rs`
+(opening snapshot and single pull), `configure_inbox` in
+`crates/bus/src/lib.rs` (durable update) and `crates/bus/tests/live/{notes,priority}.rs`
+(pending delivery and replay). V2 preserves an existing cap by default.
+The kit seat inbox explicitly removes it after checking the subjects.
+It omits v2 broadcasts, screen provisioning,
+timed startup barrier and batch drain. Bridge dispatch belongs to #2538.
 
 The usage exit and its closed-stderr test follow v2's `crates/hgl-ai/src/main.rs`
 and `tests/closed_stdout.rs`. The caller supplies the environment as in

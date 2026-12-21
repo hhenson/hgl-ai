@@ -281,6 +281,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                     format!("$KV.{KV_STATE}.{k}"),
                     format!("$KV.{KV_STATE}.{k}.>"),
                 ]);
+                // And the review policy and its history (hgl-ai#2526).
+                deny.extend(
+                    [
+                        hgl_ai_proto::review_policy::KEY,
+                        hgl_ai_proto::review_policy::KEYS,
+                    ]
+                    .map(|k| format!("$KV.{KV_STATE}.{k}")),
+                );
             }
             // Only the controller bridge writes durable release decisions (hgl-ai#764).
             deny.push(format!(

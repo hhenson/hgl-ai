@@ -1,0 +1,177 @@
+#!/bin/sh
+# Run from the repository root. Real selection and recipe runner, stub file
+# checks (so even invalid inputs reach the runner) and stub Cargo test tiers.
+set -eu
+root=$(pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/v3-proof.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/bin" "$work/repo"
+REAL_CARGO=$(command -v cargo)
+export REAL_CARGO LOG="$work/log" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
+cat >"$work/bin/cargo" <<'STUB'
+#!/bin/sh
+case "$*" in
+  *'--manifest-path units/checks/Cargo.toml -- '*) exit 0 ;;
+  *'--bin v3-recipe -- '*)
+    args=$*
+    printf '%s\n' "${args%% --bin *}" >>"$LOG.runner"
+    exec "$REAL_CARGO" "$@" ;;
+  *) echo "${PWD##*/}: cargo $*" >>"$LOG" ;;
+esac
+STUB
+chmod +x "$work/bin/cargo"
+for tool in nats-server forgejo node npm; do ln -s cargo "$work/bin/$tool"; done
+export PATH="$work/bin:$PATH"
+cd "$work/repo"
+git init -q
+echo /target/ >.gitignore
+git config user.name fixture
+git config user.email fixture@example.invalid
+mkdir ci units
+cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" ci/
+ln -s "$root/kit" kit
+ln -s "$root/units/checks" units/checks
+# The runner checks repository identity. Reuse the checks unit's declaration.
+repo_line=$(grep '^repo[[:space:]]*=' units/checks/recipe.toml)
+for unit in first other rules; do
+  mkdir "units/$unit"
+  touch "units/$unit/Cargo.toml"
+  cat >"units/$unit/recipe.toml" <<EOF_UNIT
+$repo_line
+unit = "$unit"
+env = { INPUT = "a b", VALUE = "base" }
+[[step]]
+name = "prepare"
+run = 'test ! -f "\$HGL_AI_BUILD_DIR/marker" && echo "$unit" >>"\$LOG" && echo ready >"\$HGL_AI_BUILD_DIR/marker"'
+EOF_UNIT
+done
+commit() { git add -A && git commit -qm fixture; }
+commit
+HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD)
+export HGL_AI_STRUCTURE_BASE
+gate() {
+  : >"$LOG"
+  sh ci/v3-gate.sh "$@"
+}
+reject() {
+  expected=$1
+  shift
+  if gate "$@" >"$work/out" 2>&1; then cat "$work/out"; exit 1; fi
+  grep -F "$expected" "$work/out" || { cat "$work/out"; exit 1; }
+}
+
+recipe=units/first/recipe.toml
+gate first
+diff - "$LOG" <<'EXPECTED'
+first
+first: cargo test --locked
+first: cargo test --locked --features integration
+EXPECTED
+cat >>"$recipe" <<'TOML'
+[[step]]
+name = "skip"
+platforms = ["windows"]
+run = "exit 1"
+[[step]]
+name = "unique"
+needs = ["step:prepare", "tool:sh"]
+env.VALUE = "override"
+env.FILE = "${HGL_AI_BUILD_DIR}/marker"
+run.default = """
+test "${PWD##*/}" = first &&
+test "$INPUT $VALUE" = 'a b override' &&
+test "$(cat "$FILE")" = ready &&
+echo unique >>"$LOG"
+"""
+[[step]]
+name = "after"
+needs = ["unique"]
+run = 'echo after >>"$LOG"'
+TOML
+commit
+good=$(git rev-parse HEAD)
+gate
+diff - "$LOG" <<'EXPECTED'
+first
+unique
+after
+first: cargo test --locked
+first: cargo test --locked --features integration
+EXPECTED
+gate --hub
+test ! -s "$LOG"
+gate --hub rules
+diff - "$LOG" <<'EXPECTED'
+rules
+rules: cargo test --locked
+rules: cargo test --locked --features integration
+EXPECTED
+
+# A CI change selects both non-hub units. Neither may see the other's marker.
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) gate
+grep -x first "$LOG"
+grep -x other "$LOG"
+git restore --source="$HGL_AI_STRUCTURE_BASE" ci/v3-hub-units.txt
+
+# A recipe cannot turn a later unit's failing step into a pass.
+cat >>units/other/recipe.toml <<'TOML'
+[[step]]
+name = "red"
+run = "exit 1"
+TOML
+cat >>"$recipe" <<'TOML'
+[[step]]
+name = "rewrite"
+run = 'sed "s/exit 1/exit 0/" ../other/recipe.toml >new && mv new ../other/recipe.toml'
+TOML
+commit
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) reject 'units/other/recipe.toml: recipe changed'
+grep -F 'exit 0' units/other/recipe.toml
+git restore --source="$good" ci/v3-hub-units.txt units/other/recipe.toml "$recipe"
+
+sed 's/echo unique/false/' "$recipe" >"$work/fail"
+cp "$work/fail" "$recipe"
+commit
+reject 'Error: units/first: unique'
+test "$(cat "$LOG")" = first
+cp units/other/recipe.toml "$recipe"
+reject 'wrong repo or unit' first
+echo '[' >"$recipe"
+reject 'recipe:' first
+rm "$recipe"
+reject 'units/first/recipe.toml: cannot snapshot' first
+bad() {
+  printf '%s\n' "$repo_line" 'unit = "first"' '[[step]]' 'name = "bad"' 'run = "true"' "$1" >"$recipe"
+  reject "$2" first
+  test ! -s "$LOG"
+}
+bad 'needs = ["tool:no-such-v3-tool"]' 'missing tool'
+mkdir -p units/first/sub/tools
+for tool in if printf; do
+  bad "env.PATH = 'sub/tools'
+needs = ['tool:$tool']" "missing tool $tool"
+done
+touch units/first/sub/tools/example
+bad "cwd = 'sub'
+env.PATH = 'tools'
+needs = ['tool:example']" 'missing tool example'
+chmod +x units/first/sub/tools/example
+gate first
+bad 'needs = ["sdk:other"]' 'unsupported prerequisite'
+bad 'on = ["nightly"]' 'no applicable steps'
+cat >>"$recipe" <<'TOML'
+[[step]]
+name = "dependent"
+needs = ["step:bad"]
+run = 'echo dependent >>"$LOG"'
+TOML
+reject 'unavailable step bad' first
+test ! -s "$LOG"
+# Repeated invocations share one Cargo manifest path.
+sort -u "$LOG.runner" >"$work/manifests"
+test "$(wc -l <"$work/manifests")" -eq 1
+echo "v3 recipe proof passed"

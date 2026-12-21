@@ -16,7 +16,9 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::shared::stamp::{account_fingerprint, utc_stamp};
+use hgl_ai_kit::adaptor::stamp::account_fingerprint;
+use hgl_ai_kit::adaptor::unattended;
+use hgl_ai_kit::clock::utc_stamp;
 
 /// Source lines kept that did not parse, at most (v2 `MAX_UNPARSED`).
 pub const MAX_UNPARSED: usize = 20;
@@ -320,7 +322,7 @@ async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped>
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
     const LIMIT: u64 = 128 * 1024;
-    let base = crate::shared::unattended::command(src.claude, src.env)
+    let base = unattended::command(src.claude, src.env, super::UNATTENDED)
         .map_err(|_| Skipped::new("cannot prepare CLI"))?;
     let mut cmd = tokio::process::Command::from(base);
     cmd.env(super::VARIABLE, src.dir);

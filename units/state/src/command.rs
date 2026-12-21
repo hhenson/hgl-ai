@@ -1,0 +1,449 @@
+//! v2 hgl-ai/cmd/state.rs Get, hosts and bridge_status. Fleet and task
+//! views read the published documents, so they agree with other readers.
+use super::*;
+use crate::redact::single_line;
+use anyhow::bail;
+use hgl_ai_kit::{
+    clock::parse_stamp,
+    command::{Done, Usage},
+};
+
+pub async fn rules(hub: &dyn Hub, name: &str) -> Result<Option<i64>> {
+    let Some(doc) = hub.doc_get(name).await? else {
+        return Ok(None);
+    };
+    ensure!(
+        schema::accepts("doc.rules.v2", &doc.value),
+        "invalid rules document"
+    );
+    let s = text(&doc.value["timeline_kept"]).trim();
+    let (n, scale) = match s.as_bytes().last() {
+        Some(b's') => (&s[..s.len() - 1], 1),
+        Some(b'm') => (&s[..s.len() - 1], 60),
+        Some(b'h') => (&s[..s.len() - 1], 3600),
+        Some(b'd') => (&s[..s.len() - 1], 86400),
+        _ => (s, 1),
+    };
+    Ok(Some(if n.is_empty() {
+        0
+    } else {
+        n.parse::<i64>().unwrap_or(i64::MAX).saturating_mul(scale)
+    }))
+}
+
+fn check_unit_part(first: &Value, part: &Value, n: u64) -> Result<()> {
+    ensure!(
+        first["withdrawn"] != true
+            && part["withdrawn"] != true
+            && part["part"] == n
+            && part["unit"] == first["unit"]
+            && part["folded"] == first["folded"]
+            && first["set_id"].is_string()
+            && part["set_id"] == first["set_id"],
+        "unit parts changed"
+    );
+    Ok(())
+}
+
+async fn get(hub: &dyn Hub, key: &str) -> Result<hgl_ai_kit::Doc> {
+    let name = key.strip_prefix("doc.state.").unwrap_or(key);
+    ensure!(
+        matches!(
+            name.split('.').next(),
+            Some("host" | "seat" | "unit" | "task" | "pr" | "timeline" | "thread")
+        ),
+        "unknown state key"
+    );
+    let doc = hub
+        .doc_get(&format!("doc.state.{name}"))
+        .await?
+        .filter(|d| d.value["withdrawn"] != true)
+        .context("no such document")?;
+    let unit_part = name.starts_with("unit.") && name.split('.').count() == 3;
+    let root = if unit_part || (name.starts_with("timeline.") && name.split('.').count() == 4) {
+        let (root, n) = name.rsplit_once('.').unwrap();
+        let first = hub
+            .doc_get(&format!("doc.state.{root}"))
+            .await?
+            .context("no first part")?;
+        let n = n.parse::<u64>()?;
+        ensure!(
+            (2..=first.value["parts"].as_u64().unwrap_or(1)).contains(&n),
+            "no such part"
+        );
+        if unit_part {
+            check_unit_part(&first.value, &doc.value, n)?;
+        }
+        Some(first)
+    } else {
+        None
+    };
+    if name.starts_with("timeline.")
+        && let Some(done) = parse_stamp(text(&root.as_ref().unwrap_or(&doc).value["done_at"]))
+        && let Some(kept) = rules(hub, "doc.rules.rules").await?
+        && (hub.clock().now() - done).num_seconds() >= kept
+    {
+        bail!("timeline expired")
+    }
+    Ok(doc)
+}
+// doc.rules.v2 supplies queue_priority but not v2's github.repos list.
+// Use repository name for otherwise equal, unranked creation instants.
+fn prioritise(tasks: &mut [Value], first: &[Value]) {
+    let rank = |repo: &Value| first.iter().position(|f| f == repo).unwrap_or(first.len());
+    tasks.sort_by_key(|v| {
+        (
+            !v["queue"].is_object(),
+            !v["priority"].as_bool().unwrap_or(false),
+            rank(&v["repo"]),
+            chrono::DateTime::parse_from_rfc3339(text(&v["queue"]["created_at"])).ok(),
+            text(&v["repo"]).to_owned(),
+            v["issue"].as_u64(),
+        )
+    });
+}
+async fn all(hub: &dyn Hub, kind: &str) -> Result<Vec<Value>> {
+    let mut values = Vec::new();
+    for name in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+        if kind == "unit" && name.split('.').count() != 4 {
+            continue;
+        }
+        if let Some(doc) = hub.doc_get(&name).await?
+            && doc.value["withdrawn"] != true
+        {
+            let index = values.len();
+            values.push(doc.value);
+            if kind == "unit" {
+                for n in 2..=values[index]["parts"].as_u64().unwrap_or(1) {
+                    let part = hub
+                        .doc_get(&format!("{name}.{n}"))
+                        .await?
+                        .context("missing unit part")?
+                        .value;
+                    check_unit_part(&values[index], &part, n)?;
+                    values.push(part);
+                }
+            }
+        }
+    }
+    Ok(values)
+}
+
+pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["state", "get", key] | ["get", key] => {
+            let d = get(hub, key).await?;
+            let mut shown = d.value.clone();
+            sanitize(&mut shown);
+            Ok(Done::new(
+                json!({"key":key,"revision":d.revision,"value":shown}),
+                serde_json::to_string_pretty(&shown)?,
+            ))
+        }
+        ["status", task] => {
+            let (repo, issue) = task.rsplit_once('#').context("expected REPO#N")?;
+            let key = format!("timeline.{}.{}", token(repo), issue.parse::<u64>()?);
+            let first = get(hub, &key).await?.value;
+            let mut history = rows(&first["rows"]).to_vec();
+            for p in 2..=first["parts"].as_u64().unwrap_or(1) {
+                history
+                    .extend_from_slice(rows(&get(hub, &format!("{key}.{p}")).await?.value["rows"]));
+            }
+            let mut lines = String::new();
+            for r in &history {
+                writeln!(
+                    lines,
+                    "{} {} {} {} {}",
+                    r["place"],
+                    text(&r["at"]),
+                    text(&r["state"]),
+                    text(&r["kind"]),
+                    text(&r["summary"])
+                )?;
+            }
+            Ok(Done::new(json!(history), lines))
+        }
+        ["status"] => {
+            let mut tasks = all(hub, "task").await?;
+            let rules = hub.doc_get("doc.rules.rules").await?;
+            let first = rules
+                .as_ref()
+                .map(|d| rows(&d.value["queue_priority"]))
+                .unwrap_or_default();
+            prioritise(&mut tasks, first);
+            let hosts = all(hub, "host").await?;
+            let seats = all(hub, "seat").await?;
+            let mut lines = String::from("TASK STATE SINCE WAIT WORKERS\n");
+            for t in &tasks {
+                let workers = rows(&t["workers"])
+                    .iter()
+                    .map(|w| {
+                        if w["worker"]["role"] == "pin" {
+                            return format!("pin ({})", text(&w["host"]));
+                        }
+                        format!(
+                            "{} {}@{} ({})",
+                            text(&w["worker"]["role"]),
+                            text(&w["model"]),
+                            text(&w["account"]),
+                            text(&w["host"])
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let workers = if workers.is_empty() {
+                    current_implementor(rows(&t["trees"]))
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    workers
+                };
+                writeln!(
+                    lines,
+                    "{}#{} {} {} {} {}",
+                    text(&t["repo"]),
+                    t["issue"],
+                    text(&t["state"]["name"]),
+                    text(&t["state"]["since"]),
+                    text(&t["state"]["for"]),
+                    single_line(&workers, 1024)
+                )?;
+            }
+            for h in &hosts {
+                writeln!(lines, "{}", host_line(h, &seats))?;
+            }
+            // The full wire stays in the unit document. Status lists
+            // identifiers and positions only, never a note or event body.
+            let mut aside = Vec::new();
+            let mut overrides = Vec::new();
+            for unit in all(hub, "unit").await? {
+                for record in rows(&unit["overrides"]) {
+                    let mut summary = pick(
+                        record,
+                        &["request", "way", "by", "outcome", "time", "place"],
+                    );
+                    summary["unit"] = unit["unit"].clone();
+                    summary["item"] = pick(&record["item"], &["id", "repo", "pr", "head", "at"]);
+                    sanitize(&mut summary);
+                    summary["reason"] = json!(single_line(text(&record["reason"]), 200));
+                    overrides.push(summary);
+                }
+                for item in rows(&unit["aside"]) {
+                    let id = &item["message"]["env"]["id"];
+                    let place = &item["place"];
+                    writeln!(
+                        lines,
+                        "{} set aside {} at {}/{}",
+                        single_line(text(&unit["unit"]), 128),
+                        single_line(text(id), 256),
+                        single_line(text(&place["stream"]), 48),
+                        place["seq"]
+                    )?;
+                    let mut shown = pick(item, &["place", "since", "skip"]);
+                    shown["unit"] = unit["unit"].clone();
+                    shown["id"] = id.clone();
+                    aside.push(shown);
+                }
+            }
+            let mut result = json!({"tasks":tasks,"hosts":hosts,"seats":seats,"aside":aside});
+            sanitize(&mut result);
+            overrides.sort_by_key(|v| v["place"]["seq"].as_u64());
+            for r in &overrides {
+                writeln!(
+                    lines,
+                    "{} override {} {} {} by {} at EVT/{} {}",
+                    text(&r["unit"]),
+                    text(&r["request"]),
+                    text(&r["way"]),
+                    text(&r["outcome"]),
+                    text(&r["by"]),
+                    r["place"]["seq"],
+                    text(&r["reason"])
+                )?;
+            }
+            result["overrides"] = Value::Array(overrides);
+            Ok(Done::new(result, lines))
+        }
+        _ => Err(Usage("status [REPO#N] | state get KEY".into()).into()),
+    }
+}
+// gh/state.rs current_trees and current_implementor. The row already
+// restricts the join to this repository and issue. A tie must agree.
+fn current_implementor(trees: &[Value]) -> Option<&str> {
+    let mine = || trees.iter().filter(|tree| tree["review"] != true);
+    let handoff = |tree: &Value| tree["handoff"]["seq"].as_u64();
+    let newest = mine().map(handoff).max()?;
+    let mut current = mine().filter(|tree| handoff(tree) == newest);
+    let first = current.next()?["seat"].as_str()?;
+    (!matches!(first, "all" | "owner" | "console" | "screen" | "precheck")
+        && current.all(|tree| tree["seat"] == first))
+    .then_some(first)
+}
+fn sanitize(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            for field in m.values_mut() {
+                sanitize(field)
+            }
+        }
+        Value::Array(a) => {
+            for field in a {
+                sanitize(field)
+            }
+        }
+        Value::String(s) => *s = single_line(s, 4096),
+        _ => {}
+    }
+}
+fn host_line(h: &Value, seats: &[Value]) -> String {
+    let joined = seats
+        .iter()
+        .filter(|s| s["host"] == h["host"])
+        .chain(rows(&h["seats"]));
+    let turns = joined.clone().filter(|s| s.get("turn").is_some()).count();
+    let names: Vec<_> = joined
+        .map(|s| {
+            let mut runtime = text(&s["runtime"]).to_owned();
+            if let Some(profile) = s["profile"].as_str() {
+                runtime.push('@');
+                runtime.push_str(profile);
+            }
+            let mut line = format!(
+                "{} {}/{}/{}",
+                s["seat"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| fleet::address(&s["parts"])),
+                text(&s["role"]),
+                runtime,
+                text(&s["model"])
+            );
+            if let Some(e) = s["effort"].as_str() {
+                line += &format!(" effort {e}");
+            }
+            if let Some(turn) = s.get("turn") {
+                line += &match Task::read(&turn["task"]) {
+                    None => " (in a turn: inbox)".into(),
+                    Some(k) => format!(
+                        " (in a turn: {}#{}{})",
+                        k.repo,
+                        k.issue,
+                        if turn["review"] == true {
+                            " review"
+                        } else {
+                            ""
+                        }
+                    ),
+                };
+            }
+            if let Some(held) = s.get("held") {
+                let id = held.get("id").map(|n| format!(" #{n}")).unwrap_or_default();
+                line += &format!(
+                    " (held{id}, {} queued: {})",
+                    held["queued"],
+                    text(&held["reason"])
+                );
+            }
+            single_line(&line, 512)
+        })
+        .collect();
+    let seats = if names.is_empty() {
+        "no seats".into()
+    } else {
+        names.join(", ")
+    };
+    let mut bridge = String::new();
+    if let Some(b) = h.get("bridge") {
+        bridge = format!(" bridge {}", b["pid"]);
+        if b["upgrading"] == true {
+            bridge += &format!(" (upgrading: {turns} turns left)");
+        }
+    }
+    for k in ["main_node", "can_sleep", "portable"] {
+        if h[k] == true {
+            bridge += &format!(" {}", k.replace('_', "-"));
+        }
+    }
+    if let Some(power) = h["power"]["state"].as_str().filter(|s| *s != "awake") {
+        bridge += &format!(" {power}");
+    }
+    format!(
+        "{}{bridge} at {} memcap {}G free {} GB: {seats}",
+        text(&h["host"]),
+        text(&h["updated_at"]),
+        h["memcap_gb"],
+        h["work_root_free_gb"]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_verdict_follows_the_newest_handoff_into_a_reused_tree() {
+        let mut trees = [
+            json!({"seat":"w1","handoff":{"seq":3}}),
+            json!({"seat":"w2","handoff":{"seq":4}}),
+            json!({"seat":"r1","review":true,"handoff":{"seq":9}}),
+        ];
+        assert_eq!(current_implementor(&trees), Some("w2"));
+        trees[0]["handoff"]["seq"] = json!(4);
+        assert_eq!(current_implementor(&trees), None);
+        trees[0]["handoff"]["seq"] = json!(5);
+        assert_eq!(current_implementor(&trees), Some("w1"));
+    }
+    #[test]
+    fn the_queue_by_repository_priority() {
+        let mut queue=[("alpha",105,true,1),("beta",8,true,2),("alpha",101,false,3),
+            ("beta",3,false,3),("gamma",21,false,4),("alpha",107,false,5)]
+            .map(|(repo,issue,priority,age)|json!({"repo":repo,"issue":issue,"priority":priority,"queue":{"created_at":format!("2026-01-01T00:00:{age:02}Z")}}));
+        let numbers = |q: &[Value]| {
+            q.iter()
+                .map(|v| v["issue"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        let original = queue.clone();
+        prioritise(&mut queue, &[json!("gamma"), json!("beta")]);
+        assert_eq!(numbers(&queue), [8, 105, 21, 3, 101, 107]);
+        queue = original;
+        prioritise(&mut queue, &[]);
+        assert_eq!(numbers(&queue), [105, 8, 101, 3, 21, 107]);
+    }
+    #[test]
+    fn joined_seats_count_for_upgrade_and_reserved_seats_never_implement() {
+        for name in ["owner", "all", "console", "screen", "precheck"] {
+            assert_eq!(current_implementor(&[json!({"seat":name})]), None);
+        }
+        let h = json!({"host":"lab","bridge":{"pid":23,"upgrading":true}});
+        let line = host_line(
+            &h,
+            &[
+                json!({"seat":"impl","host":"lab","role":"implementor","runtime":"codex","profile":"work","model":"sample","turn":{}}),
+                json!({"host":"other","turn":{}}),
+            ],
+        );
+        assert!(
+            line.contains("1 turns left") && line.contains("codex@work/sample"),
+            "{line}"
+        );
+    }
+    #[test]
+    fn host_lines() {
+        let mut h = json!({"host":"build-1","seats":[{"seat":"w3","role":"implementor","runtime":"codex","model":"gpt-6.1-sol"}],
+            "memcap_gb":64,"work_root_free_gb":812,"updated_at":"20261127T083000Z"});
+        assert_eq!(
+            host_line(&h, &[]),
+            "build-1 at 20261127T083000Z memcap 64G free 812 GB: w3 implementor/codex/gpt-6.1-sol"
+        );
+        h["seats"][0]["effort"] = json!("high");
+        assert!(host_line(&h, &[]).ends_with("gpt-6.1-sol effort high"));
+        remove(&mut h["seats"][0], &["effort"]);
+        h["seats"][0]["turn"] = json!({"task":{"repo":"alpha","issue":7}});
+        assert!(host_line(&h, &[]).ends_with("gpt-6.1-sol (in a turn: alpha#7)"));
+        h["seats"][0]["held"] = json!({"id":3,"reason":"cutover","queued":2});
+        assert!(host_line(&h, &[]).ends_with("(in a turn: alpha#7) (held #3, 2 queued: cutover)"));
+        h["seats"] = json!([]);
+        assert!(host_line(&h, &[]).ends_with(": no seats"));
+    }
+}

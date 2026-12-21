@@ -1,0 +1,367 @@
+//! The Agy half of the adaptor: what only this vendor's CLI does.
+
+pub mod auth;
+pub mod capture;
+pub mod command;
+pub mod login;
+pub mod parser;
+pub mod run;
+pub mod session;
+pub mod usage;
+
+use hgl_ai_kit::command::Ctx;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use hgl_ai_kit::adaptor::login::{LoginError, Logins};
+use hgl_ai_kit::adaptor::proc::{Limits, LoginEnv};
+use hgl_ai_kit::adaptor::unattended;
+
+/// The runtime, as the contracts name it.
+pub const RUNTIME: &str = "agy";
+/// The unit, and its table of the host file.
+pub const UNIT: &str = "seat-agy";
+
+/// cmd.seat.run.v1 limits the complete result diagnostic to 500 characters.
+pub(crate) fn run_error(message: &str) -> String {
+    message.chars().take(500).collect()
+}
+
+// The only login is the selected OS user's saved file login.
+const LOGIN_ENV: LoginEnv<'static> = LoginEnv {
+    exclude: &[
+        "GEMINI_API_KEY",
+        "CODEX_HOME",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "HGL_AI_HUB_CREDENTIAL",
+        "HGL_AI_FORGE_TOKEN",
+        "XDG_CONFIG_HOME",
+        "CARGO_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GH_CONFIG_DIR",
+    ],
+    exclude_prefixes: &[
+        "ANTIGRAVITY_",
+        "AGY_",
+        "GOOGLE_",
+        "ANTHROPIC_",
+        "CLAUDE_",
+        "NATS_",
+    ],
+};
+
+// The kit always masks the per-turn note token.
+const SECRET_KEYS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+];
+
+// Keep v2's unattended settings in addition to the kit's BROWSER default.
+const UNATTENDED: &[(&str, &str)] = &[
+    ("GH_BROWSER", "/usr/bin/false"),
+    ("GH_PROMPT_DISABLED", "1"),
+    ("AGY_CLI_NONINTERACTIVE_HEADLESS", "1"),
+    ("AGY_CLI_INTERACTIVE_HEADLESS", "0"),
+    ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+];
+
+/// `[seat-agy]` of the host file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Name of the single native login on this OS user.
+    pub account: Option<String>,
+    /// Where the adaptor keeps bindings. `~/` is the home
+    /// directory. Default `$HOME`'s `.config/hgl-ai/seat-agy/logins`.
+    pub logins: Option<String>,
+    /// The CLI; default `agy` on `PATH`.
+    pub program: Option<String>,
+    /// The host's label in a usage record; default the host name.
+    pub host: Option<String>,
+    /// The longest line of the CLI's output kept, in bytes.
+    pub max_line: Option<usize>,
+    /// How long one usage probe may take (`2m`).
+    pub usage_timeout: Option<String>,
+}
+
+/// The settings, resolved.
+#[derive(Clone)]
+pub struct Config {
+    pub env: Vec<(OsString, OsString)>,
+    pub account: Option<String>,
+    pub home: PathBuf,
+    pub logins: Logins,
+    pub program: PathBuf,
+    pub host: String,
+    pub limits: Limits,
+    pub usage_timeout: Duration,
+}
+
+impl Config {
+    pub fn native(&self, account: &str) -> Result<PathBuf, LoginError> {
+        if self.account.as_deref() != Some(account) {
+            return Err(LoginError::Missing(self.logins.dir(account)));
+        }
+        let native = self.home.join(auth::NATIVE);
+        auth::check_dirs(&native)?;
+        Ok(native)
+    }
+
+    pub fn check_login(&self, account: &str) -> Result<(), LoginError> {
+        let native = self.native(account)?;
+        if !auth::safe_login(&native) {
+            return Err(LoginError::Unusable("unsafe native login"));
+        }
+        Ok(())
+    }
+
+    pub fn checked(&self, account: &str) -> Result<PathBuf, LoginError> {
+        self.check_login(account)?;
+        match self.logins.checked(account) {
+            Err(LoginError::Missing(_)) => {
+                self.logins
+                    .create(account)
+                    .map_err(|_| LoginError::Unusable("cannot create session root"))?;
+                self.logins.checked(account)
+            }
+            result => result,
+        }
+    }
+
+    pub fn resolve(s: &Settings, ctx: &Ctx) -> anyhow::Result<Self> {
+        let home = ctx
+            .env
+            .get(OsStr::new("HOME"))
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        let expand = |p: &str| -> anyhow::Result<PathBuf> {
+            if p == "~" || p.starts_with("~/") {
+                let dir = home
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
+                Ok(match p.strip_prefix("~/") {
+                    Some(rest) => dir.join(rest),
+                    None => dir.clone(),
+                })
+            } else {
+                Ok(p.into())
+            }
+        };
+        let logins = match &s.logins {
+            Some(p) => expand(p)?,
+            None => expand("~")?.join(".config/hgl-ai/seat-agy/logins"),
+        };
+        let usage_timeout = match &s.usage_timeout {
+            Some(t) => hgl_ai_kit::settings::parse_duration(t)
+                .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
+            None => Duration::from_secs(120),
+        };
+        let mut limits = Limits::default();
+        if let Some(n) = s.max_line {
+            limits.max_line = n;
+        }
+        let home = expand("~")?;
+        anyhow::ensure!(
+            hgl_ai_kit::adaptor::login::plain_absolute(&home),
+            "expected an absolute HOME"
+        );
+        anyhow::ensure!(
+            s.account
+                .as_deref()
+                .is_none_or(hgl_ai_kit::adaptor::binding::account_ok),
+            "invalid account"
+        );
+        Ok(Config {
+            env: LOGIN_ENV.inherited(ctx),
+            account: s.account.clone(),
+            home: home.clone(),
+            logins: Logins {
+                root: logins,
+                native: Some(home.join(auth::NATIVE)),
+            },
+            program: match &s.program {
+                Some(p) => expand(p)?,
+                None => PathBuf::from("agy"),
+            },
+            host: match &s.host {
+                // A usage record's `host` has at least one character.
+                Some(h) if h.trim().is_empty() => {
+                    anyhow::bail!("[{UNIT}] host: empty; leave it out for the host name")
+                }
+                Some(h) => h.clone(),
+                None => host_name(),
+            },
+            limits,
+            usage_timeout,
+        })
+    }
+
+    /// `[seat-agy]` of `path`; a host file that is not there is an empty table.
+    pub fn load(path: &std::path::Path, ctx: &Ctx) -> anyhow::Result<Self> {
+        let settings = match std::fs::read_to_string(path) {
+            Ok(text) => hgl_ai_kit::settings::parse_at(&text, path, UNIT)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
+        };
+        Self::resolve(&settings, ctx)
+    }
+}
+
+/// Why there is no version: the CLI is not installed (`not-installed`), or another
+/// failure, which has no code of the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoVersion {
+    pub not_installed: bool,
+    pub why: String,
+}
+
+impl NoVersion {
+    fn other(why: impl Into<String>) -> Self {
+        NoVersion {
+            not_installed: false,
+            why: why.into(),
+        }
+    }
+}
+
+/// The most of `agy --version`'s output read.
+const MAX_VERSION_OUTPUT: u64 = 4096;
+
+/// The CLI version reported by `agy --version`.
+pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt as _;
+    let base = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
+        .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
+    let mut cmd = tokio::process::Command::from(base);
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => NoVersion {
+            not_installed: true,
+            why: "the CLI is not installed".into(),
+        },
+        _ => NoVersion::other(format!("could not start the CLI: {e}")),
+    })?;
+    let stdout = child.stdout.take();
+    let read = async {
+        let mut bytes = Vec::new();
+        if let Some(s) = stdout {
+            s.take(MAX_VERSION_OUTPUT)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| NoVersion::other(format!("reading the CLI's version: {e}")))?;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| NoVersion::other(format!("waiting for the CLI: {e}")))?;
+        Ok::<_, NoVersion>((status.success(), bytes))
+    };
+    let (ok, bytes) = tokio::time::timeout(cfg.usage_timeout, read)
+        .await
+        .map_err(|_| NoVersion::other("the CLI's version was not given in time"))??;
+    version_of(&String::from_utf8_lossy(&bytes))
+        .filter(|_| ok)
+        .ok_or_else(|| NoVersion::other("the CLI gave no version"))
+}
+
+/// The version in `agy --version`'s text: its first version word, which begins with a digit
+/// and holds a dot (`2.1.0`, `2.1.0-beta.1`, `2.1.0+abc`).
+pub fn version_of(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .map(|word| word.trim_start_matches('v'))
+        .find(|w| {
+            w.starts_with(|c: char| c.is_ascii_digit())
+                && w.contains('.')
+                && w.len() <= 64
+                && w.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+        })
+        .map(str::to_string)
+}
+
+fn host_name() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its length; gethostname writes at most that.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    match std::str::from_utf8(&buf[..end]) {
+        Ok(h) if ok && !h.is_empty() => h.split('.').next().unwrap_or(h).to_string(),
+        _ => "unknown".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclude_other_credentials() {
+        for key in [
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GEMINI_API_KEY",
+            "HGL_AI_HUB_CREDENTIAL",
+            "ANTIGRAVITY_CONFIG_REL_DIR",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+            "CARGO_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GH_CONFIG_DIR",
+        ] {
+            assert!(!LOGIN_ENV.allows(key.as_ref()));
+        }
+        assert!(LOGIN_ENV.allows("HGL_AI_NOTE_TOKEN".as_ref()));
+    }
+
+    #[test]
+    fn the_version_is_the_first_version_word() {
+        assert_eq!(version_of("agy version v1.6.1").as_deref(), Some("1.6.1"));
+        assert_eq!(version_of("2.1.332 (Agy)\n").as_deref(), Some("2.1.332"));
+        assert_eq!(version_of("agy: not found"), None);
+        assert_eq!(version_of(""), None);
+        assert_eq!(version_of(". (Agy)"), None);
+        assert_eq!(
+            version_of("2.1.0-beta.1 (Agy)").as_deref(),
+            Some("2.1.0-beta.1")
+        );
+    }
+
+    #[test]
+    fn settings_resolve_and_refuse_what_they_do_not_know() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        let mut ctx = Ctx::default();
+        ctx.env.insert("HOME".into(), d.path().into());
+        assert_eq!(
+            Config::load(&host, &ctx).unwrap().program,
+            PathBuf::from("agy"),
+            "no host file: the defaults"
+        );
+        std::fs::write(
+            &host,
+            "[seat-agy]\nlogins = \"/l\"\nprogram = \"/bin/agy\"\nhost = \"h\"\nusage_timeout = \"30s\"\n",
+        )
+        .unwrap();
+        let c = Config::load(&host, &ctx).unwrap();
+        assert_eq!(c.logins.root, PathBuf::from("/l"));
+        assert_eq!(c.host, "h");
+        assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        std::fs::write(&host, "[seat-agy]\nlogin = \"/l\"\n").unwrap();
+        assert!(Config::load(&host, &ctx).is_err());
+        std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();
+        assert!(Config::load(&host, &ctx).is_err(), "an empty host");
+    }
+}

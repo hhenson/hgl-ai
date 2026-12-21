@@ -59,6 +59,41 @@ fn gate_identity(j: &BuildJob) -> Identity {
     Identity::gate(j, 5, &PLAN, &lane("lab1", "linux")).unwrap()
 }
 
+/// B1 -> B2 -> H. A pass for H against B1 cannot answer the gate after B2
+/// lowers the allowed counts, even though both merges fast-forward to H.
+#[test]
+fn stacked_layer_gates_never_join_a_base_free_head_record() {
+    use hgl_ai_proto::build::Platform;
+    let recipe = crate::Recipe::parse(
+        r#"
+        repo = "demo"
+        [[step]]
+        name = "fmt"
+        run = "true"
+        [[step]]
+        name = "guard"
+        run = "true"
+        env = { HGL_AI_REQUIRES_BASE = "1" }
+        "#,
+    )
+    .unwrap();
+    let first = gate("first");
+    let mut stacked = gate("stacked");
+    stacked.base = Some("4".repeat(40));
+    assert_eq!(gate_identity(&first), gate_identity(&stacked));
+    for platform in [Platform::Windows, Platform::Linux, Platform::Macos] {
+        for job in [&first, &stacked, &author("author")] {
+            assert!(admission_plan(job, &recipe, platform).is_none());
+        }
+        let mut pinned = author("pinned");
+        pinned.base = first.base.clone();
+        assert!(admission_plan(&pinned, &recipe, platform).is_some());
+        let mut lint = author("lint");
+        lint.steps = Some(vec!["fmt".into()]);
+        assert!(admission_plan(&lint, &recipe, platform).is_some());
+    }
+}
+
 fn me(id: &str, gate: bool) -> Me {
     Me {
         handover: None,

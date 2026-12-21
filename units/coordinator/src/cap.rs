@@ -44,6 +44,7 @@ pub struct History {
 struct Entry {
     #[serde(flatten)]
     binding: Binding,
+    left_work: Option<String>,
     #[serde(default)]
     void: bool,
     #[serde(default)]
@@ -91,17 +92,28 @@ impl Snapshot {
             last_number: seat.voided.into_iter().max().unwrap_or_default(),
             ..History::default()
         };
+        let bindings = seat.bindings.unwrap_or_default();
         for turn in seat.turns {
             self.record_turn(&turn["body"])?;
             if let Some(host) = turn["owed"]["host"].as_str()
                 && turn["owed"].get("done").is_none()
             {
+                // --over leaves the published turn intact. A later turn on
+                // the same host can owe a round end of its own.
+                if let Some(number) = turn["body"]["binding"].as_u64()
+                    && bindings.iter().any(|entry| {
+                        !entry.void
+                            && entry.binding.number > number
+                            && entry.left_work.as_deref() == Some(host)
+                    })
+                {
+                    continue;
+                }
                 history.owed = Some(host.into());
             }
         }
         // A topic can carry writers from v2 just like a worker. Neither
         // a topic nor a control seat is itself a bound worker.
-        let bindings = seat.bindings.unwrap_or_default();
         for entry in &bindings {
             if !entry.wrote.is_empty() {
                 let task: Task = serde_json::from_value(parts.clone())?;

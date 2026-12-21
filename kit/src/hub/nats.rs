@@ -12,8 +12,8 @@
 //! exports to it, under [`API_PREFIX`]: the hub, not the kit, holds a unit to its names.
 //!
 //! A request is kept in the stream [`REQUESTS`] (work-queue retention, no age) until the
-//! unit's one durable consumer, `req_<unit>`, has taken it and acknowledged it. Its
-//! `Nats-Msg-Id` is its subject and id, so an ask again under the id stores nothing new
+//! shared or host consumer has taken it and acknowledged it. Its
+//! `Nats-Msg-Id` is its kind and id, so an ask again under the id stores nothing new
 //! within the duplicate window. Its reply goes to the stream [`REPLIES`] on the subject
 //! that the envelope's `reply` names, [`reply_subject`]: the same for each ask under the
 //! id by one key, published only by the unit, a reader of it made only by an identity of
@@ -34,10 +34,12 @@ use std::time::Duration;
 
 use async_nats::jetstream::{
     self, AckKind, ErrorCode,
-    consumer::{AckPolicy, DeliverPolicy, PullConsumer, pull},
+    consumer::{AckPolicy, DeliverPolicy, FromConsumer, PullConsumer, pull},
     context::Publish,
     kv,
-    stream::{ConsumerError, ConsumerErrorKind},
+    stream::{
+        ConsumerCreateStrictErrorKind, ConsumerError, ConsumerErrorKind, ConsumerUpdateErrorKind,
+    },
 };
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -48,9 +50,10 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, Hub, HubError, Malformed, Message,
-    NOTES, Place, Result, Revision, Revisions, SendReceipt, check_kv_key, check_name, is_kind,
-    is_seat, is_sender, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
+    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
+    check_durable, check_inbox_filters, check_kv_key, check_name, is_host, is_sender, is_token,
+    reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -65,6 +68,8 @@ pub const REPLY_PREFIX: &str = "_reply";
 pub const HISTORY: i64 = 5;
 /// A delivery not acknowledged in this time comes again (v2's `INBOX_ACK_WAIT`).
 pub const ACK_WAIT: Duration = Duration::from_secs(300);
+/// Only a seat inbox removes the pending cap on a durable note consumer.
+const INBOX_PENDING: i64 = -1;
 /// Largest message, the encoded JSON, that is sent (v2's `MAX_NOTE_BYTES`).
 pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
 /// Largest document: a message and what a unit keeps beside it, as a held message's
@@ -74,6 +79,8 @@ pub const MAX_DOC_BYTES: usize = MAX_MESSAGE_BYTES + (64 << 10);
 /// `_identity.<identity>`: a mark that grants nothing, by which the hub says which
 /// identity a key is.
 pub const IDENTITY_MARK: &str = "_identity";
+/// The layout marks per-host keys separately. A fixed identity may also contain dots.
+pub(crate) const HOST_MARK: &str = "_host";
 /// Where an identity asks the hub what it knows of its own key: account and rights.
 pub const USER_INFO: &str = "$SYS.REQ.USER.INFO";
 /// The header of a reply that binds it to what its request fixed: the hex SHA-256 of
@@ -104,9 +111,19 @@ pub fn bucket(unit: &str) -> String {
     format!("doc_{unit}")
 }
 
-/// The one durable consumer that takes a unit's requests.
+/// The shared durable consumer of a unit's unaddressed requests.
 pub fn request_consumer(unit: &str) -> String {
     format!("req_{unit}")
+}
+
+/// The other durable and its disjoint filter. One identity takes every host.
+pub(crate) fn host_consumer(unit: &str, host: Option<&str>) -> (String, String) {
+    let name = format!("req_{unit}~{}", host.unwrap_or_default());
+    let filter = match host {
+        Some(h) => format!("{HOST_PREFIX}.{unit}.{h}.>"),
+        None => format!("{HOST_PREFIX}.{unit}.>"),
+    };
+    (name, filter)
 }
 
 /// The durable consumer of `identity` under the name `durable`: `.` of the identity is
@@ -125,6 +142,7 @@ pub fn reply_subject(unit: &str, nkey: &str, kind: &str, id: &str) -> String {
 
 /// A connection to the hub on NATS, as one identity.
 pub struct NatsHub {
+    host: Option<String>,
     conn: Arc<Conn>,
     nkey: String,
     clock: Arc<dyn Clock>,
@@ -240,10 +258,114 @@ impl Conn {
         stream.map_err(|e| self.failed(&format!("opening stream {name}"), e))
     }
 
+    async fn consumer_info(
+        &self,
+        stream: &str,
+        name: &str,
+    ) -> Result<Option<jetstream::consumer::Info>> {
+        let subject = format!("{API_PREFIX}.CONSUMER.INFO.{stream}.{name}");
+        let s = self.stream(stream).await?;
+        self.guarded(&subject, async {
+            match s.consumer_info(name).await {
+                Ok(info) => Ok(Some(info)),
+                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(self.failed("reading a consumer", e)),
+            }
+        })
+        .await
+    }
+
+    /// Strict creation also binds an identical durable atomically. Only the
+    /// one-time upgrade from a capped inbox needs an update. Never rewrite
+    /// an already upgraded durable, even on a reconnect.
+    async fn open_inbox(&self, name: &str, config: pull::Config) -> Result<PullConsumer> {
+        let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{NOTES}.{name}");
+        let what = format!("opening {NOTES}/{name}");
+        let s = self.stream(NOTES).await?;
+        self.guarded(&subject, async {
+            for _ in 0..REOPENS {
+                let made = past_the_limit(
+                    || s.create_consumer_strict(config.clone()),
+                    |e| {
+                        matches!(e.kind(), ConsumerCreateStrictErrorKind::JetStream(api)
+                        if api.error_code() == ErrorCode::MAXIMUM_CONSUMERS_LIMIT)
+                    },
+                );
+                match Box::pin(made).await {
+                    Ok(consumer) => return Ok(consumer),
+                    Err(e) if e.kind() == ConsumerCreateStrictErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(self.failed(&what, e)),
+                }
+                // Another opener won, possibly with the subjects reversed.
+                // If the consumer disappeared, restart with strict creation.
+                let Some(info) = self.consumer_info(NOTES, name).await? else {
+                    continue;
+                };
+                if let Some(c) = self.bind_inbox(&s, info, &config).await? {
+                    return Ok(c);
+                }
+            }
+            Err(self.away(format!("{what}: consumer repeatedly disappeared")))
+        })
+        .await
+    }
+
+    /// A strict-create conflict can be an older, capped reader or a
+    /// compatible inbox. None means it disappeared during the upgrade.
+    async fn bind_inbox(
+        &self,
+        stream: &jetstream::stream::Stream<()>,
+        info: jetstream::consumer::Info,
+        config: &pull::Config,
+    ) -> Result<Option<PullConsumer>> {
+        let what = format!("binding {NOTES}/{}", info.name);
+        let mut current = pull::Config::try_from_consumer_config(info.config.clone())
+            .map_err(|e| self.failed(&what, e))?;
+        let filters = if current.filter_subject.is_empty() {
+            &current.filter_subjects[..]
+        } else {
+            std::slice::from_ref(&current.filter_subject)
+        };
+        check_inbox_filters(&info.name, filters, &config.filter_subjects)?;
+        if current.ack_policy != config.ack_policy
+            || current.headers_only
+            || current.durable_name != config.durable_name
+            || current.max_deliver != config.max_deliver
+            || current.ack_wait != config.ack_wait
+            || current.deliver_policy != config.deliver_policy
+        {
+            return Err(HubError::Invalid(format!(
+                "{what}: incompatible note consumer"
+            )));
+        }
+        if current.max_ack_pending == INBOX_PENDING {
+            return Ok(Some(PullConsumer::new(current, info, self.js.clone())));
+        }
+        // Preserve the original subjects and other settings. JetStream
+        // updates by name. Refuse to bind if the generation changed.
+        current.max_ack_pending = INBOX_PENDING;
+        match stream.update_consumer(current).await {
+            Ok(c) if c.cached_info().created == info.created => Ok(Some(c)),
+            Ok(_) => Err(HubError::Invalid(format!(
+                "{what}: replaced during upgrade"
+            ))),
+            Err(e) if e.kind() == ConsumerUpdateErrorKind::DoesNotExist => Ok(None),
+            Err(e) => Err(self.failed(&what, e)),
+        }
+    }
+
     /// Create or update the consumer `config` on `stream`, guarded on the subject that
     /// creates it, which names its filter: a durable where it has a durable name, else an
     /// ephemeral reader of a new name, waiting out the consumer limit.
     async fn open(&self, stream: &str, config: pull::Config) -> Result<PullConsumer> {
+        if stream == NOTES
+            && config.max_ack_pending == INBOX_PENDING
+            && let Some(name) = config.durable_name.clone()
+        {
+            return Box::pin(self.open_inbox(&name, config)).await;
+        }
         let config = match config.durable_name {
             Some(_) => config,
             None => pull::Config {
@@ -262,7 +384,7 @@ impl Conn {
         let name = name.unwrap_or_default();
         let subject = format!("{API_PREFIX}.CONSUMER.CREATE.{stream}.{name}{filter}");
         let s = self.stream(stream).await?;
-        let made = past_the_limit(|| s.create_consumer(config.clone()));
+        let made = past_the_limit(|| s.create_consumer(config.clone()), at_limit);
         let made = self.guarded(&subject, async {
             let what = format!("opening {stream}/{name}");
             Box::pin(made).await.map_err(|e| self.failed(&what, e))
@@ -306,7 +428,7 @@ impl NatsHub {
                 reason: e.to_string(),
             })?;
         // The sender is the identity the hub knows the key as, not the file's word for it.
-        let known = attested(&client, url).await?;
+        let (known, host) = attested(&client, url).await?;
         if known != cred.identity {
             let why = format!(
                 "the hub knows this key as {known}, not as {}: the credential's `user` is wrong",
@@ -322,6 +444,7 @@ impl NatsHub {
             denials,
         };
         Ok(Self {
+            host,
             conn: Arc::new(conn),
             nkey: cred.public_key(),
             clock,
@@ -341,12 +464,55 @@ impl NatsHub {
         })
     }
 
+    /// Both paths update the same durable in place, preserving pending deliveries.
+    fn durable(&self, durable: &str, filter_subjects: Vec<String>) -> pull::Config {
+        let identity = &self.conn.identity;
+        pull::Config {
+            durable_name: Some(consumer_name(identity, durable)),
+            description: Some(format!("{durable} of {identity}")),
+            // Serial by default so the ack floor confirms each settlement, a term too.
+            max_ack_pending: 1,
+            ack_policy: AckPolicy::Explicit,
+            ack_wait: ACK_WAIT,
+            max_deliver: -1,
+            filter_subjects,
+            ..Default::default()
+        }
+    }
+
     /// The deliveries of `reader`, settled on this connection.
     fn deliveries(&self, reader: Reader) -> Deliveries {
         let conn = self.conn.clone();
         pulled(reader)
             .map(move |m| m.and_then(|m| delivery(m, conn.clone())))
             .boxed()
+    }
+
+    /// Pending notes can predate the current filters, and a pull by name can
+    /// reach a replacement durable without a reopen. Stop on a foreign subject
+    /// before constructing an acker whose drop would immediately NAK the note.
+    fn inbox_deliveries(&self, reader: Reader) -> Deliveries {
+        let filters = reader.config.filter_subjects.clone();
+        let state = (pulled(reader), filters, self.conn.clone());
+        futures::stream::try_unfold(state, |(mut messages, filters, conn)| async move {
+            let Some(msg) = messages.next().await.transpose()? else {
+                return Ok(None);
+            };
+            if !filters.iter().any(|f| f == msg.subject.as_str()) {
+                return Err(HubError::Invalid(
+                    "note delivered outside the seat's inbox subjects".into(),
+                ));
+            }
+            let note = delivery(msg, conn.clone())?;
+            Ok(Some((note, (messages, filters, conn))))
+        })
+        .boxed()
+    }
+
+    async fn note(&self, target: NoteTarget<'_>, note: Draft) -> Result<SendReceipt> {
+        let mut msg = self.message(note);
+        let subject = msg.address_note(target)?;
+        self.put_once(&subject, &msg.env.id, &msg).await
     }
 
     /// Stamp `draft` as this identity.
@@ -374,7 +540,9 @@ impl NatsHub {
             .check()
             .map_err(|why| HubError::Invalid(format!("{subject}: {why}")))?;
         let bytes = msg.encode();
-        if bytes.len() > MAX_MESSAGE_BYTES {
+        // A pass can add one bounded host field to a full-sized ask. The stream
+        // already has room for this and the headers.
+        if bytes.len() > MAX_MESSAGE_BYTES + if msg.env.passed { 64 } else { 0 } {
             let n = bytes.len();
             let why = format!("{subject}: {n} bytes encoded; the limit is {MAX_MESSAGE_BYTES}");
             return Err(HubError::Invalid(why));
@@ -489,7 +657,7 @@ impl NatsHub {
         };
         let raw = self.conn.stream(stream).await?.get_raw_message(seq).await;
         let raw = raw.map_err(|e| self.conn.failed(&format!("reading {stream}/{seq}"), e))?;
-        Ok(Message::decode(&raw.payload, Place::new(stream, seq)).ok())
+        Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, Place::new(stream, seq)).ok())
     }
 
     async fn write(
@@ -658,7 +826,14 @@ fn place_of(msg: &jetstream::Message) -> Result<(Place, u64)> {
 /// What `msg` fixed: the hex SHA-256 of its fixed envelope and its body. A request asked
 /// again under its id is the same request only where this is the same.
 fn binding(msg: &Message) -> String {
-    let fixed = serde_json::json!({ "env": msg.env.fixed(), "body": msg.body });
+    let mut env = msg.env.fixed();
+    if msg.env.passed
+        && let Some(fields) = env.as_object_mut()
+    {
+        // Only the unit's private pass subject can attest that the asker named no host.
+        fields.remove("host");
+    }
+    let fixed = serde_json::json!({ "env": env, "body": msg.body });
     let digest = sha2::Sha256::digest(fixed.to_string().as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -691,14 +866,17 @@ fn check_reply(
 fn delivery(msg: jetstream::Message, conn: Arc<Conn>) -> Result<Delivery> {
     let subject = msg.subject.to_string();
     let (place, delivered) = place_of(&msg)?;
-    let message = Message::decode(&msg.payload, place.clone()).map_err(|reason| Malformed {
-        subject: subject.clone(),
-        place,
-        bytes: msg.payload.to_vec(),
-        reason,
-    });
+    let message =
+        Message::decode_on(&subject, &msg.payload, place.clone()).map_err(|reason| Malformed {
+            subject: subject.clone(),
+            place,
+            bytes: msg.payload.to_vec(),
+            reason,
+        });
     let acker = NatsAck {
-        msg: Some(msg),
+        // Copy just the reply subject. Even a slice of the wire buffer
+        // could retain the whole payload while the bridge holds this note.
+        reply: msg.reply.as_ref().map(|r| r.to_string().into()),
         conn,
         settled: Once::default(),
     };
@@ -732,7 +910,7 @@ impl Once {
 
 /// One delivery's settlement on JetStream.
 struct NatsAck {
-    msg: Option<jetstream::Message>,
+    reply: Option<async_nats::Subject>,
     conn: Arc<Conn>,
     settled: Once,
 }
@@ -744,10 +922,9 @@ impl NatsAck {
 
     /// Settle with `kind`, once, and wait for the hub to confirm it (v2's `term`).
     async fn settle(&self, kind: AckKind, what: &str) -> Result<()> {
-        let Some(msg) = &self.msg else { return Ok(()) };
         self.settled
             .run(async {
-                let reply = msg.reply.clone();
+                let reply = self.reply.clone();
                 let reply = reply.ok_or_else(|| self.unsettled(what, "no ack subject"))?;
                 let asked = self.conn.client.request(reply, kind.into());
                 match tokio::time::timeout(SIGNAL_WAIT, asked).await {
@@ -777,11 +954,17 @@ impl Acker for NatsAck {
 
     /// Not a settlement: bounded, as a hub that does not answer must not hold the caller.
     async fn in_progress(&self) -> Result<()> {
-        let Some(msg) = self.msg.as_ref().filter(|_| !self.settled.done()) else {
+        if self.settled.done() {
             return Ok(());
-        };
+        }
         let what = "extending";
-        msg.ack_with(AckKind::Progress)
+        let reply = self
+            .reply
+            .clone()
+            .ok_or_else(|| self.unsettled(what, "no ack subject"))?;
+        self.conn
+            .client
+            .publish(reply, AckKind::Progress.into())
             .await
             .map_err(|e| self.unsettled(what, e))?;
         match tokio::time::timeout(SIGNAL_WAIT, self.conn.client.flush()).await {
@@ -789,16 +972,20 @@ impl Acker for NatsAck {
             Err(_) => Err(self.unsettled(what, format!("no answer in {SIGNAL_WAIT:?}"))),
         }
     }
+
+    fn superseded(mut self: Box<Self>) {
+        self.reply = None;
+    }
 }
 
 impl Drop for NatsAck {
     /// A delivery dropped unsettled, as by a reader that stopped, comes again at once.
     fn drop(&mut self) {
         let rt = tokio::runtime::Handle::try_current();
-        if let (Some(msg), false, Ok(rt)) = (self.msg.take(), self.settled.done(), rt) {
+        if let (Some(reply), false, Ok(rt)) = (self.reply.take(), self.settled.done(), rt) {
             let client = self.conn.client.clone();
             rt.spawn(async move {
-                drop(msg.ack_with(AckKind::Nak(None)).await);
+                drop(client.publish(reply, AckKind::Nak(None).into()).await);
                 drop(client.flush().await);
             });
         }
@@ -807,7 +994,7 @@ impl Drop for NatsAck {
 
 /// The identity that the hub knows this connection's key as: the mark that the layout
 /// denies it, `_identity.<identity>`, in the rights that the hub answers it has.
-async fn attested(client: &async_nats::Client, url: &str) -> Result<String> {
+async fn attested(client: &async_nats::Client, url: &str) -> Result<(String, Option<String>)> {
     let away = |reason: String| HubError::Unreachable {
         url: url.to_owned(),
         reason,
@@ -821,7 +1008,7 @@ async fn attested(client: &async_nats::Client, url: &str) -> Result<String> {
 }
 
 /// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
-fn identity_of(answer: &[u8]) -> Result<String> {
+fn identity_of(answer: &[u8]) -> Result<(String, Option<String>)> {
     let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
     let v: Value = serde_json::from_slice(answer).map_err(|_| invalid("not JSON"))?;
     if let Some(e) = v.get("error") {
@@ -837,12 +1024,25 @@ fn identity_of(answer: &[u8]) -> Result<String> {
         .iter()
         .filter_map(Value::as_str)
         .filter_map(|s| s.strip_prefix(&prefix));
-    match (marks.next(), marks.next()) {
-        (Some(id), None) if is_sender(id) => Ok(id.to_owned()),
-        _ => Err(invalid(
-            "no one identity names it; the hub's layout is not the kit's",
-        )),
-    }
+    let id = match (marks.next(), marks.next()) {
+        (Some(id), None) if is_sender(id) => id,
+        _ => {
+            return Err(invalid(
+                "no one identity names it; the hub's layout is not the kit's",
+            ));
+        }
+    };
+    let prefix = format!("{HOST_MARK}.");
+    let mut hosts = denied
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|s| s.strip_prefix(&prefix));
+    let host = match (hosts.next(), hosts.next()) {
+        (None, None) => None,
+        (Some(h), None) if is_host(h) && id.ends_with(&format!(".{h}")) => Some(h.to_owned()),
+        _ => return Err(invalid("invalid host of this identity")),
+    };
+    Ok((id.to_owned(), host))
 }
 
 /// A stream or bucket that the hub does not have (JetStream 10059) says what makes it
@@ -878,6 +1078,10 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
             RequestError => RequestErrorKind::TimedOut | RequestErrorKind::NoResponders,
             PublishError => PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe,
             ConsumerError => ConsumerErrorKind::TimedOut,
+            // async-nats 0.42 drops the request source (including no
+            // responders or a broken pipe) converting these two errors.
+            jetstream::stream::ConsumerCreateStrictError => ConsumerCreateStrictErrorKind::TimedOut | ConsumerCreateStrictErrorKind::Request,
+            jetstream::stream::ConsumerUpdateError => ConsumerUpdateErrorKind::TimedOut | ConsumerUpdateErrorKind::Request,
             ConsumerInfoError => ConsumerInfoErrorKind::TimedOut | ConsumerInfoErrorKind::NoResponders,
             jetstream::stream::DirectGetError => jetstream::stream::DirectGetErrorKind::TimedOut,
             kv::EntryError => kv::EntryErrorKind::TimedOut,
@@ -891,11 +1095,12 @@ fn is_unreachable(err: &(dyn std::error::Error + 'static)) -> bool {
 
 /// `create` again after each pause while it is refused at the consumer limit; any other
 /// answer, and the last refusal, is returned (`reader::past_the_limit`).
-async fn past_the_limit<T, F>(
+async fn past_the_limit<T, E: std::fmt::Display, F>(
     mut create: impl FnMut() -> F,
-) -> std::result::Result<T, ConsumerError>
+    at_limit: fn(&E) -> bool,
+) -> std::result::Result<T, E>
 where
-    F: Future<Output = std::result::Result<T, ConsumerError>>,
+    F: Future<Output = std::result::Result<T, E>>,
 {
     for pause in LIMIT_PAUSES_MS {
         match create().await {
@@ -962,11 +1167,6 @@ fn check_prefix(prefix: &str) -> Result<(&str, &str)> {
     }
 }
 
-fn is_token(t: &str) -> bool {
-    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    !t.is_empty() && t.chars().all(ok)
-}
-
 /// A subscription filter of `evt.` or `note.`: tokens, or `*`, and `>` last.
 fn stream_of_filter(f: &str) -> Option<&'static str> {
     let tokens: Vec<&str> = f.split('.').collect();
@@ -985,6 +1185,10 @@ impl Hub for NatsHub {
         &self.conn.identity
     }
 
+    fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
     fn clock(&self) -> Arc<dyn Clock> {
         self.clock.clone()
     }
@@ -997,15 +1201,11 @@ impl Hub for NatsHub {
     }
 
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
-        // `envelope.v1`: a kind `note.<word>`, to a seat.
-        if !is_kind(&note.kind) || !note.kind.starts_with("note.") || !is_seat(seat) {
-            let why = format!("a note of kind {:?} to seat {seat:?}", note.kind);
-            return Err(HubError::Invalid(why));
-        }
-        let subject = format!("note.{seat}");
-        let mut msg = self.message(note);
-        msg.env.to = Some(seat.to_owned());
-        self.put_once(&subject, &msg.env.id, &msg).await
+        self.note(NoteTarget::Legacy(seat), note).await
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.note(NoteTarget::Seat(seat), note).await
     }
 
     async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
@@ -1021,7 +1221,7 @@ impl Hub for NatsHub {
         msg.env.until = Some(until);
         msg.env.reply = Some(reply.clone());
         let bound = binding(&msg);
-        self.put_once(&subject, &format!("{subject}:{id}"), &msg)
+        self.put_once(&msg.env.request_subject(), &format!("{subject}:{id}"), &msg)
             .await?;
         // The reply, there already for an ask again, or to come; the reader is made
         // within the wait, so its making does not outlast `until`.
@@ -1061,7 +1261,21 @@ impl Hub for NatsHub {
             max_deliver: -1,
             ..Default::default()
         };
-        Ok(self.deliveries(self.reader(REQUESTS, config).await?))
+        let shared = self.deliveries(self.reader(REQUESTS, config.clone()).await?);
+        let (name, filter_subject) = host_consumer(unit, self.host());
+        let addressed = pull::Config {
+            durable_name: Some(name),
+            filter_subject,
+            ..config
+        };
+        let addressed = self.deliveries(self.reader(REQUESTS, addressed).await?);
+        Ok(futures::stream::select(shared, addressed).boxed())
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        let msg = request.to_host(host)?;
+        let key = format!("pass:{}:{}", msg.env.kind, msg.env.id);
+        self.put_once(&msg.env.request_subject(), &key, &msg).await
     }
 
     async fn answer(&self, request: &Message, body: Value) -> Result<()> {
@@ -1100,16 +1314,11 @@ impl Hub for NatsHub {
     }
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
-        if !is_token(durable) {
-            return Err(HubError::Invalid(format!(
-                "{durable:?} is not a durable name"
-            )));
-        }
+        check_durable(durable)?;
         if let Some(f) = filters.iter().find(|f| stream_of_filter(f).is_none()) {
             let why = format!("{f:?} is not a filter of evt. or note.");
             return Err(HubError::Invalid(why));
         }
-        let identity = &self.conn.identity;
         let mut all = Vec::new();
         for stream in [EVENTS, NOTES] {
             let of = |f: &&String| stream_of_filter(f) == Some(stream);
@@ -1117,18 +1326,7 @@ impl Hub for NatsHub {
             if filter_subjects.is_empty() {
                 continue;
             }
-            let config = pull::Config {
-                durable_name: Some(consumer_name(identity, durable)),
-                description: Some(format!("{durable} of {identity}")),
-                // One delivery out at a time: the ack floor then confirms each settlement
-                // (`settled`), a term too.
-                max_ack_pending: 1,
-                ack_policy: AckPolicy::Explicit,
-                ack_wait: ACK_WAIT,
-                max_deliver: -1,
-                filter_subjects,
-                ..Default::default()
-            };
+            let config = self.durable(durable, filter_subjects);
             all.push(self.deliveries(self.reader(stream, config).await?));
         }
         // No filter: nothing comes, and the consumer stays open, as on the hub in memory.
@@ -1136,6 +1334,21 @@ impl Hub for NatsHub {
             return Ok(futures::stream::pending().boxed());
         }
         Ok(futures::stream::select_all(all).boxed())
+    }
+
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
+        check_durable(durable)?;
+        let mut config = self.durable(durable, seat.note_filters().map_err(HubError::Invalid)?);
+        // Any finite cap could hide the answer behind that many held notes.
+        // Reader still pulls just one message on demand, including on reopen.
+        config.max_ack_pending = INBOX_PENDING;
+        let reader = self.reader(NOTES, config).await?;
+        let info = reader.consumer.cached_info();
+        Ok(NoteInbox {
+            opened_pending: info.num_ack_pending,
+            opened_through: info.delivered.stream_sequence,
+            deliveries: self.inbox_deliveries(reader),
+        })
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
@@ -1156,18 +1369,8 @@ impl Hub for NatsHub {
             return Err(HubError::Invalid(why));
         }
         let name = consumer_name(identity, durable);
-        let subject = format!("{API_PREFIX}.CONSUMER.INFO.{stream}.{name}");
-        let s = self.conn.stream(stream).await?;
-        let read = async {
-            match s.consumer_info(&name).await {
-                Ok(info) => Ok(info.ack_floor.stream_sequence >= place.seq),
-                Err(e) if e.kind() == jetstream::context::ConsumerInfoErrorKind::NotFound => {
-                    Ok(false)
-                }
-                Err(e) => Err(self.conn.failed("reading a consumer", e)),
-            }
-        };
-        self.conn.guarded(&subject, read).await
+        let info = self.conn.consumer_info(stream, &name).await?;
+        Ok(info.is_some_and(|i| i.ack_floor.stream_sequence >= place.seq))
     }
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
@@ -1280,6 +1483,97 @@ mod tests {
     use super::*;
     use futures::FutureExt;
 
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn inbox_handles_disappearance_and_replacement_after_inspection() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout =
+            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
+        let hub = server
+            .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let admin = server.admin().get_stream(NOTES).await.unwrap();
+        let stream = hub.conn.stream(NOTES).await.unwrap();
+        let seat = Seat::from_key("control.desk").unwrap();
+        let mut config = hub.durable("seat", seat.note_filters().unwrap());
+        config.max_ack_pending = INBOX_PENDING;
+        let name = config.durable_name.as_deref().unwrap();
+        let mut reversed = config.filter_subjects.clone();
+        reversed.reverse();
+        drop(hub.consume("seat", &reversed).await.unwrap());
+        let capped = admin.consumer_info(name).await.unwrap();
+        admin.delete_consumer(name).await.unwrap();
+        // Losing a capped consumer after INFO asks the opener to retry.
+        assert!(
+            hub.conn
+                .bind_inbox(&stream, capped, &config)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Same-seat creation during another open is harmless.
+        let (first, second) =
+            tokio::join!(hub.note_inbox("seat", &seat), hub.note_inbox("seat", &seat));
+        drop((first.unwrap(), second.unwrap()));
+        let unlimited = admin.consumer_info(name).await.unwrap();
+        assert_eq!(unlimited.config.max_ack_pending, INBOX_PENDING);
+        admin.delete_consumer(name).await.unwrap();
+        let other = Seat::from_key("worker.impl.x.2")
+            .unwrap()
+            .note_filters()
+            .unwrap();
+        drop(hub.consume("seat", &other).await.unwrap());
+        // A stale snapshot of an unlimited consumer must cause no write
+        // to the new occupant of that name.
+        drop(
+            hub.conn
+                .bind_inbox(&stream, unlimited, &config)
+                .await
+                .unwrap(),
+        );
+        let after = admin.consumer_info(name).await.unwrap();
+        assert_eq!(after.config.filter_subjects, other);
+        assert_eq!(after.config.max_ack_pending, 1);
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn inbox_reopen_rechecks_the_current_durable() {
+        use crate::testing::layout::{LaidOut, Layout};
+        let layout =
+            Layout::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")).unwrap();
+        let server = LaidOut::start(&layout, &["bridge.host-a"]).await;
+        let hub = server
+            .connect("bridge.host-a", Arc::new(crate::ScriptedClock::at_epoch()))
+            .await
+            .unwrap();
+        let seat = Seat::from_key("worker.impl.x.1").unwrap();
+        let mut config = hub.durable("seat", seat.note_filters().unwrap());
+        config.max_ack_pending = INBOX_PENDING;
+        let mut reader = hub.reader(NOTES, config).await.unwrap();
+        let name = consumer_name(hub.identity(), "seat");
+        let stream = server.admin().get_stream(NOTES).await.unwrap();
+        stream.delete_consumer(&name).await.unwrap();
+        reader.reopen().await.unwrap();
+        assert_eq!(
+            reader.consumer.cached_info().config.max_ack_pending,
+            INBOX_PENDING
+        );
+        stream.delete_consumer(&name).await.unwrap();
+        let other = Seat::from_key("worker.impl.x.2")
+            .unwrap()
+            .note_filters()
+            .unwrap();
+        drop(hub.consume("seat", &other).await.unwrap());
+        assert!(matches!(reader.reopen().await, Err(HubError::Invalid(_))));
+        let after = stream.consumer_info(&name).await.unwrap();
+        assert_eq!(after.config.filter_subjects, other);
+        assert_eq!(after.config.max_ack_pending, 1);
+    }
+
     fn refusal(code: u64) -> ConsumerError {
         let api = serde_json::from_value(serde_json::json!({
             "code": 400, "err_code": code, "description": "refused"
@@ -1292,11 +1586,14 @@ mod tests {
     async fn run(code: u64, refusals: usize) -> (bool, usize, Duration) {
         let started = tokio::time::Instant::now();
         let mut calls = 0;
-        let answer = past_the_limit(|| {
-            calls += 1;
-            let refused = calls <= refusals;
-            async move { if refused { Err(refusal(code)) } else { Ok(()) } }
-        })
+        let answer = past_the_limit(
+            || {
+                calls += 1;
+                let refused = calls <= refusals;
+                async move { if refused { Err(refusal(code)) } else { Ok(()) } }
+            },
+            at_limit,
+        )
         .await;
         (answer.is_ok(), calls, started.elapsed())
     }
@@ -1549,7 +1846,7 @@ mod tests {
         };
         assert_eq!(
             answer(serde_json::json!(["_identity.bridge.h"])).unwrap(),
-            "bridge.h"
+            ("bridge.h".into(), None)
         );
         for bad in [
             serde_json::json!([]),
@@ -1611,6 +1908,27 @@ mod tests {
         for r in refused {
             assert!(matches!(r, Err(HubError::Invalid(_))), "{r:?}");
         }
+    }
+
+    #[test]
+    fn inbox_request_failures_survive_loss_of_the_source() {
+        use async_nats::client::{PublishError, PublishErrorKind};
+        use jetstream::stream::{ConsumerCreateStrictError, ConsumerUpdateError};
+        let no_responders =
+            || async_nats::RequestError::from(async_nats::RequestErrorKind::NoResponders);
+        let send_failed =
+            || async_nats::RequestError::from(PublishError::from(PublishErrorKind::Send));
+        for cause in [no_responders as fn() -> _, send_failed] {
+            let request = || ConsumerError::from(jetstream::context::RequestError::from(cause()));
+            assert!(is_unreachable(&ConsumerCreateStrictError::from(request())));
+            assert!(is_unreachable(&ConsumerUpdateError::from(request())));
+        }
+        let exists = ConsumerCreateStrictError::from(refusal(10148));
+        let gone = ConsumerUpdateError::from(refusal(10149));
+        assert_eq!(exists.kind(), ConsumerCreateStrictErrorKind::AlreadyExists);
+        assert_eq!(gone.kind(), ConsumerUpdateErrorKind::DoesNotExist);
+        assert!(!is_unreachable(&exists));
+        assert!(!is_unreachable(&gone));
     }
 
     /// A timeout that async-nats makes into a call's own error, with no source, is the

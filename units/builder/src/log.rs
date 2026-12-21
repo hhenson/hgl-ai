@@ -1,0 +1,577 @@
+use crate::build::Summary;
+use crate::parse::xml;
+use crate::redact::{redact_range, sensitive_ranges};
+use std::borrow::Cow;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
+use std::path::{Component, Path};
+
+pub const MAX: u64 = 64 << 10;
+// Redaction needs the complete source, including the start of a multiline match.
+const MAX_REDACTION_LINE: u64 = 4 << 20;
+pub(crate) const MAX_STATUS: u64 = 4 << 20;
+pub fn read(
+    dir: &Path,
+    summary: &Summary,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let dir = open_dir(dir).map_err(|e| e.to_string())?;
+    read_in(&dir, summary, step, bytes, false)
+}
+
+/// Read a local excerpt for a shared transcript. The original files stay intact.
+pub fn read_redacted(
+    dir: &Path,
+    summary: &Summary,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let dir = open_dir(dir).map_err(|e| e.to_string())?;
+    read_in(&dir, summary, step, bytes, true)
+}
+
+/// Read a run under a trusted local root, without following symlinks in the run path.
+pub fn read_retained(
+    root: &Path,
+    run: &Path,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    let dir = open_file(&open_dir(root).ok()?, run).ok()?;
+    read_saved(&dir, id, host, step, bytes)
+}
+
+pub(crate) fn saved_redacted(
+    dir: &Path,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let parent = dir.parent().ok_or("no log parent")?;
+    let root = open_dir(parent).map_err(|e| e.to_string())?;
+    let dir = open_file(&root, Path::new(id)).map_err(|e| e.to_string())?;
+    let summary = read_status(&dir)
+        .map_err(|e| e.to_string())?
+        .filter(|s| s.id == id && s.host == host)
+        .ok_or("log unavailable")?;
+    read_in(&dir, &summary, step, bytes, true)
+}
+fn read_saved(
+    dir: &std::fs::File,
+    id: &str,
+    host: &str,
+    step: Option<&str>,
+    bytes: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    let s = read_status(dir)
+        .ok()
+        .flatten()
+        .filter(|s| s.id == id && s.host == host)?;
+    Some(read_in(dir, &s, step, bytes, false))
+}
+
+fn read_in(
+    dir: &std::fs::File,
+    summary: &Summary,
+    step: Option<&str>,
+    bytes: Option<&str>,
+    redact: bool,
+) -> Result<Vec<u8>, String> {
+    let step = match step {
+        Some(s) => s,
+        None => {
+            &summary
+                .steps
+                .iter()
+                .find(|s| s.log.is_some() && !matches!(s.status.as_str(), "pass" | "skipped"))
+                .or_else(|| summary.steps.iter().rev().find(|s| s.log.is_some()))
+                .ok_or("build has run no step yet")?
+                .name
+        }
+    };
+    let rel = if let Some(s) = summary
+        .steps
+        .iter()
+        .find(|s| s.name == step && s.log.is_some())
+    {
+        if !single_component(&s.name) {
+            return Err("invalid step name".into());
+        }
+        format!("{}.log", s.name)
+    } else if let Some(name) = step.strip_suffix("@first")
+        && single_component(name)
+        && summary
+            .steps
+            .iter()
+            .any(|s| s.name == name && s.log.is_some() && s.first_attempt.is_some())
+    {
+        format!("{name}@first.log")
+    } else if summary.steps.iter().any(|s| {
+        let named = |stem: &str, artifacts: &[String]| {
+            artifacts.iter().any(|a| a == step)
+                && Path::new(step)
+                    .strip_prefix(Path::new("artifacts").join(stem))
+                    .is_ok_and(|p| !p.as_os_str().is_empty())
+        };
+        single_component(&s.name)
+            && match &s.first_attempt {
+                Some(first) => {
+                    named(&format!("{}@first", s.name), &first.artifacts)
+                        || named(&s.name, &s.artifacts)
+                        || named(&format!("{}@retry", s.name), &s.artifacts)
+                }
+                None => named(&s.name, &s.artifacts),
+            }
+    }) {
+        step.to_string()
+    } else if is_dependency_log(step) {
+        // The dependency fetch's logs, which its error names (hgl-ai#611), and the
+        // pinned toolchain install's (hgl-ai#703).
+        step.to_string()
+    } else {
+        return Err("file is not named by the build summary".into());
+    };
+    let path = Path::new(&rel);
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err("invalid log path".into());
+    }
+    let mut f = open_file(dir, path).map_err(|e| e.to_string())?;
+    let metadata = f.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("log is not a regular file".into());
+    }
+    let len = metadata.len();
+    let range = byte_range(bytes, len)?;
+    if redact {
+        return redacted_reader(f.take(len), range).map_err(|e| e.to_string());
+    }
+    f.seek(SeekFrom::Start(range.start))
+        .map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    f.take(range.end - range.start)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    Ok(data)
+}
+
+// Snapshot length bounds a live read. A private-key block can start far
+// before the requested bytes. Track it while streaming complete lines.
+// A line too large to inspect safely is masked, even across buffers.
+fn redacted_reader(input: impl Read, range: Range<u64>) -> io::Result<Vec<u8>> {
+    let mut reader = BufReader::new(input);
+    let mut offset = 0u64;
+    let mut output = Vec::new();
+    let mut line = Vec::new();
+    let mut private = false;
+    let mut long = false;
+    while offset < range.end && output.len() < MAX as usize {
+        line.clear();
+        let n = (&mut reader)
+            .take(MAX_REDACTION_LINE)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let end = offset + n as u64;
+        let start = (range.start.saturating_sub(offset) as usize).min(n);
+        let stop = (range.end.min(end) - offset) as usize;
+        let continued = n as u64 == MAX_REDACTION_LINE && !line.ends_with(b"\n");
+        // Preserve byte offsets when a compiler emits a non-UTF-8 diagnostic.
+        let mut at = 0;
+        while let Err(e) = std::str::from_utf8(&line[at..]) {
+            at += e.valid_up_to();
+            let count = e.error_len().unwrap_or(line.len() - at);
+            line[at..at + count].fill(b'?');
+            at += count;
+        }
+        let text = std::str::from_utf8(&line).unwrap();
+        let decoded = xml::unescape(text);
+        let upper = decoded.to_ascii_uppercase();
+        let began = upper.rfind("-----BEGIN ");
+        let ended = upper.rfind("-----END ");
+        let was_private = private;
+        // A marker can span the cut of an overlong line. In doubt,
+        // keep masking until the closing marker is visible.
+        if continued {
+            private = true;
+        }
+        if began.is_some() || ended.is_some() {
+            if began > ended && upper[began.unwrap()..].contains("PRIVATE KEY-----") {
+                private = true;
+            } else if ended > began && upper[ended.unwrap()..].contains("PRIVATE KEY-----") {
+                private = false;
+            }
+        }
+        if start < stop {
+            if long || continued || was_private {
+                if !output.ends_with(b"[redacted]") {
+                    output.extend_from_slice(b"[redacted]");
+                }
+                if !private && line[stop - 1] == b'\n' {
+                    output.push(b'\n');
+                }
+            } else {
+                output.extend(redacted_excerpt(text, start..stop));
+            }
+        }
+        long = continued;
+        offset = end;
+    }
+    output.truncate(MAX as usize);
+    Ok(output)
+}
+fn redacted_excerpt(source: &str, range: Range<usize>) -> Vec<u8> {
+    // XML reports can be artifacts or can appear inside a step's log.
+    let Cow::Owned(decoded) = xml::unescape(source) else {
+        return redact_range(source, range, std::iter::empty());
+    };
+    let mut original_offset = xml::original_offsets(source);
+    let end = range.end;
+    let decoded_masks = sensitive_ranges(&decoded)
+        .map(|m| original_offset(m.start)..original_offset(m.end))
+        .take_while(|m| m.start < end);
+    redact_range(source, range, decoded_masks)
+}
+
+fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
+    let (start, end) = if let Some(r) = bytes {
+        let (a, b) = r.split_once('-').ok_or("--bytes START-END")?;
+        let a: u64 = a.parse().map_err(|_| "--bytes START-END")?;
+        let b: u64 = b.parse().map_err(|_| "--bytes START-END")?;
+        (a.min(len), b.min(len).max(a.min(len)))
+    } else {
+        (len.saturating_sub(MAX), len)
+    };
+    Ok(start..end.min(start.saturating_add(MAX)))
+}
+
+fn is_dependency_log(name: &str) -> bool {
+    let log_name =
+        |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
+    name == "provision-hgraph-sdk.log"
+        || log_name(name)
+        || name
+            .strip_prefix("fetch-git-")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(dep, log)| crate::recipe::source_name_ok(dep) && log_name(log))
+}
+
+fn single_component(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+        && name != "."
+        && !name.contains('/')
+}
+
+fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::File>> {
+    match file {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
+    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_STATUS {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_STATUS {
+        return Ok(None);
+    }
+    Ok(serde_json::from_slice(&data).ok())
+}
+
+fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+}
+
+// Resolve each component under a held directory descriptor; never follow a symlink,
+// even if a build replaces one while a request is being served.
+fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let mut current = dir.try_clone()?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid path"));
+        };
+        let name =
+            CString::new(name.as_bytes()).map_err(|_| std::io::Error::other("invalid path"))?;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | if parts.peek().is_some() {
+                libc::O_DIRECTORY
+            } else {
+                0
+            };
+        // SAFETY: the directory descriptor and NUL-terminated name stay live for openat.
+        let fd = unsafe { libc::openat(current.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        current = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(current)
+}
+
+/// req.builder.artifact uses the same no-follow walk and byte bound as
+/// req.builder.log. Only the final declared inventory can be fetched.
+pub fn artifact(
+    root: &Path,
+    s: &Summary,
+    step: &str,
+    bytes: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::os::unix::fs::PermissionsExt;
+    anyhow::ensure!(
+        s.status == crate::build::BuildStatus::Pass
+            && s.steps
+                .iter()
+                .any(|row| row.artifacts.iter().any(|a| a == step)),
+        "no such artifact"
+    );
+    let path = step
+        .strip_prefix("artifacts/")
+        .ok_or_else(|| anyhow::anyhow!("invalid artifact"))?;
+    anyhow::ensure!(
+        path.split('/').all(|s| !matches!(s, "" | "." | "..")),
+        "invalid artifact"
+    );
+    let mut file = open_file(&open_dir(root)?, Path::new(path))?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "not a file");
+    let range = byte_range(bytes, meta.len()).map_err(anyhow::Error::msg)?;
+    file.seek(SeekFrom::Start(range.start))?;
+    let mut data = Vec::new();
+    file.take(range.end - range.start).read_to_end(&mut data)?;
+    Ok(
+        serde_json::json!({"data":STANDARD.encode(data),"size":meta.len(),"mode":meta.permissions().mode()&0o777}),
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::{StepStatus, StepSummary};
+
+    fn summary() -> Summary {
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "id", "repo": "repo", "host": "host", "platform": "linux",
+            "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn untrusted_summary_cannot_expand_file_access() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("artifacts/check")).unwrap();
+        std::fs::write(dir.path().join("artifacts/check/report"), b"ok").unwrap();
+        std::fs::write(dir.path().join("secret"), b"secret").unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Pass);
+        step.log = Some("ignored".into());
+        step.artifacts = vec![
+            "artifacts/check/report".into(),
+            "secret".into(),
+            "artifacts/other/report".into(),
+        ];
+        s.steps.push(step);
+        assert_eq!(
+            read(dir.path(), &s, Some("artifacts/check/report"), None).unwrap(),
+            b"ok"
+        );
+        assert!(read(dir.path(), &s, Some("secret"), None).is_err());
+        assert!(read(dir.path(), &s, Some("artifacts/other/report"), None).is_err());
+        s.steps[0].name = "nested/step".into();
+        assert!(read(dir.path(), &s, Some("nested/step"), None).is_err());
+    }
+
+    #[test]
+    fn redacted_report_range_masks_secrets_at_both_slice_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "artifacts/check/report.xml";
+        std::fs::create_dir_all(dir.path().join("artifacts/check")).unwrap();
+        let report = concat!(
+            "<testsuite><testcase name=\"check\"><failure>",
+            "password=HEAD_SENTINEL assertion failed token=END_SENTINEL",
+            "</failure></testcase></testsuite>"
+        );
+        std::fs::write(dir.path().join(name), report).unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.artifacts.push(name.into());
+        s.steps.push(step);
+        let start = report.find("HEAD_SENTINEL").unwrap() + 5;
+        let end = report.find("END_SENTINEL").unwrap() + 5;
+        let range = format!("{start}-{end}");
+        let excerpt = read_redacted(dir.path(), &s, Some(name), Some(&range)).unwrap();
+        assert_eq!(excerpt, b"[redacted] assertion failed [redacted]");
+        let raw = read(dir.path(), &s, Some(name), Some(&range)).unwrap();
+        assert_eq!(raw, report.as_bytes()[start..end]);
+    }
+
+    #[test]
+    fn redacted_junit_attribute_masks_full_diagnostic_and_inner_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "artifacts/check/report.xml";
+        std::fs::create_dir_all(dir.path().join("artifacts/check")).unwrap();
+        let report = concat!(
+            "<testsuite name=\"setup &amp; check\">",
+            "<testcase name=\"check\"><failure message=\"",
+            "visible password=&quot;REVIEW_ONLY_SAMPLE WIDER_MARKER&quot; and ",
+            "t&#111;ken=&#x27;NUMERIC&#x1F4A0;&amp;MARKER EXTRA&#39; assertion",
+            "\"/></testcase></testsuite>"
+        );
+        std::fs::write(dir.path().join(name), report).unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.artifacts.push(name.into());
+        s.steps.push(step);
+        let parsed = crate::parse::parse(
+            crate::recipe::ParserKind::Junit,
+            b"",
+            None,
+            &crate::parse::Reports {
+                files: vec![(name.into(), report.as_bytes())],
+            },
+        );
+        let failure = &parsed.tests[0];
+        let range = format!("{}-{}", failure.start, failure.end);
+        let excerpt = read_redacted(dir.path(), &s, Some(name), Some(&range)).unwrap();
+        assert_eq!(
+            excerpt,
+            b"<testcase name=\"check\"><failure message=\"visible [redacted] and [redacted] assertion\"/></testcase>"
+        );
+
+        for marker in ["REVIEW_ONLY_SAMPLE", "WIDER_MARKER", "&#x1F4A0;", "EXTRA"] {
+            let start = report.find(marker).unwrap() + 1;
+            let end = start + 3;
+            let range = format!("{start}-{end}");
+            let excerpt = read_redacted(dir.path(), &s, Some(name), Some(&range)).unwrap();
+            assert_eq!(excerpt, b"[redacted]");
+            let raw = read(dir.path(), &s, Some(name), Some(&range)).unwrap();
+            assert_eq!(raw, report.as_bytes()[start..end]);
+        }
+    }
+
+    #[test]
+    fn redacted_step_tail_masks_private_key_continued_from_before_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----\nassertion failed password=TAIL_SENTINEL\n",
+            "PRIVATE_KEY_SENTINEL\n".repeat(500)
+        );
+        std::fs::write(dir.path().join("check.log"), &log).unwrap();
+        let mut s = summary();
+        let mut step = StepSummary::new("check", StepStatus::Fail);
+        step.log = Some("check.log".into());
+        s.steps.push(step);
+        // CI asks for the last 8 KiB, starting inside the private key block.
+        let range = format!("{}-{}", log.len() - 8192, log.len());
+        let excerpt = read_redacted(dir.path(), &s, Some("check"), Some(&range)).unwrap();
+        assert_eq!(excerpt, b"[redacted]\nassertion failed [redacted]\n");
+    }
+
+    /// hgl-ai#611: a build the fetch stopped has no step; its error names the fetch log.
+    #[test]
+    fn the_fetch_logs_are_readable_and_nothing_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("fetch-git-compiler")).unwrap();
+        for name in [
+            "fetch-npm-0.log",
+            "fetch-npm-0-offline.log",
+            "fetch-cargo.log",
+            "fetch-prepare.log",
+            "fetch-npm-0.log.bak",
+            "fetch-other.log",
+            "secret",
+            "rustup-list.log",
+            "rustup-components.log",
+            "rustup-targets.log",
+            "rustup-install.log",
+            "rustup-other.log",
+            "rustup-install.log.bak",
+            "fetch-git-compiler/fetch-cargo.log",
+            "fetch-git-compiler/rustup-install.log",
+            "fetch-git-compiler/secret",
+        ] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let s = summary();
+        for name in [
+            "fetch-npm-0.log",
+            "fetch-npm-0-offline.log",
+            "fetch-cargo.log",
+            "fetch-prepare.log",
+            "rustup-list.log",
+            "rustup-components.log",
+            "rustup-targets.log",
+            "rustup-install.log",
+            "fetch-git-compiler/fetch-cargo.log",
+            "fetch-git-compiler/rustup-install.log",
+        ] {
+            assert_eq!(
+                read(dir.path(), &s, Some(name), None).unwrap(),
+                name.as_bytes()
+            );
+        }
+        for name in [
+            "fetch-npm-0.log.bak",
+            "fetch-other.log",
+            "secret",
+            "rustup-other.log",
+            "rustup-install.log.bak",
+            "../rustup-install.log",
+            "../fetch-cargo.log",
+            "x/fetch-cargo.log",
+            "fetch-git-compiler/secret",
+            "fetch-git-compiler/../rustup-install.log",
+        ] {
+            assert!(read(dir.path(), &s, Some(name), None).is_err(), "{name}");
+        }
+        std::fs::remove_file(dir.path().join("fetch-cargo.log")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("secret"),
+            dir.path().join("fetch-cargo.log"),
+        )
+        .unwrap();
+        assert!(read(dir.path(), &s, Some("fetch-cargo.log"), None).is_err());
+    }
+
+    #[test]
+    fn status_must_be_a_bounded_regular_file_without_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let fd = open_dir(dir.path()).unwrap();
+        let status = dir.path().join(crate::store::STATUS_FILE);
+        let other = dir.path().join("other");
+        std::fs::write(&other, serde_json::to_vec(&summary()).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&other, &status).unwrap();
+        assert!(read_status(&fd).is_err());
+        std::fs::remove_file(&status).unwrap();
+        std::fs::write(&status, vec![b' '; MAX_STATUS as usize + 1]).unwrap();
+        assert!(read_status(&fd).unwrap().is_none());
+        std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
+        assert!(read_status(&fd).unwrap().is_some());
+    }
+}

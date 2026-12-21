@@ -1,0 +1,48 @@
+# cap
+
+Moved from v2 at `96f595fd1f04a002f9e6fa3b825232375ef8ba10` (#2404).
+The supervisor, process table, container and file limits come from `crates/cap`.
+The CLI comes from `crates/hgl-ai`, size formatting from `crates/output`, and
+macOS profile assembly from `crates/seatbelt` and `crates/seats/src/seatbelt.rs`.
+The builder keeps the remote helper, fetch and cache layout. There is no hub client.
+
+```
+hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
+    [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]... -- CMD...
+```
+
+`cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
+A run ends with one JSON result including the command status, limit flags
+and measured peak when available. A launch or usage error ends with an error
+line instead. The child inherits stdin, stdout and stderr.
+
+With neither a profile nor a writable directory the run is unsandboxed.
+Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
+`build`, `test` and `fetch`. Writable directories alone select `seat`.
+The caller supplies the writable tree first and the binding's directory
+second. A reviewer can omit the test tree and grant only its session.
+`seat-codex run` can read the login's regular `auth.json` file only when
+the selected binding under `sessions/` links directly to it by absolute path.
+Other seat adaptors use the same check for `.credentials.json`. The adaptor's
+`--cwd` and `--binding` add read access only, in either split or `=VALUE`
+form. A sandboxed child gets a private directory for `TMPDIR` and
+`CLAUDE_CODE_TMPDIR`. For fetch, the first named directory is the read-only
+checkout. Additional writable grants must be disjoint from the checkout.
+
+Linux requires Landlock ABI 3 for filesystem grants. It grants read access
+to the resolver file even when the system keeps it outside `/etc`.
+
+macOS uses Seatbelt and a per-run process marker. The child gets a private
+temporary home and scratch directory. Seat adaptors receive the granted
+host file through `HGL_AI_HOST_FILE`. Build and test allow loopback except
+outbound TCP to SSH and the default egress proxy port (3128). The Seatbelt
+fetch profile also denies `.git` and uses a private writable cache.
+Seatbelt profiles cannot nest. When already confined, cap refuses a new
+profile or writable grant before starting the command.
+
+Run `sh ci/v3-gate.sh cap` from the repository root. The integration tier
+checks actual stderr against the schema, releases a blocked child after its
+warnings, checks tree shutdown and tries forbidden writes. Scope tests require
+user systemd. Set `HGL_AI_OOM_TESTS=1` for v2's optional over-limit cases.
+Inside a macOS builder the tests check the generated grants and refusal of
+nested launches. The same tests exercise live grants on an unconfined Mac.

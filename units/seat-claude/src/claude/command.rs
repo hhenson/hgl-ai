@@ -6,7 +6,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::shared::proc::CmdSpec;
+use hgl_ai_kit::adaptor::proc::CmdSpec;
 
 /// What one run needs: v2's `TurnInput`, with the model and effort that the request
 /// names in place of a seat's resolved binding.

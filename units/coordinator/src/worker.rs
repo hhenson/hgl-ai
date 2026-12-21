@@ -164,50 +164,26 @@ struct Candidate {
     host_rank: (bool, bool, usize),
 }
 
-// First reviews must preserve an existing landing order. Failovers favor
-// plans that let all tasks land, then runnable finals and whole tasks.
-#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
-struct ReviewCapacity {
-    all_can_land: bool,
-    protected_finals: usize,
-    ready_tasks: usize,
-    finals: usize,
-    reviews: usize,
-}
-
 #[derive(Default)]
-struct ReviewPlan {
-    capacity: ReviewCapacity,
-    // Tasks whose own remaining stages cannot fit even in isolation.
-    blocked: BTreeSet<Task>,
+struct Landing {
+    landed: BTreeSet<Task>,
+    // Rule 4 diagnostics only. The score is always the number landed.
+    wait: Option<String>,
 }
 
-impl ReviewPlan {
-    fn check_progress(&self, before: &Self, task: &Task, failover: bool) -> Result<(), String> {
-        if failover && self.capacity.all_can_land {
-            return Ok(());
-        }
-        if self.capacity.protected_finals < before.capacity.protected_finals {
-            return Err("reserved for a final review".into());
-        }
-        // A first review can use scarce room to finish its own task. If
-        // it cannot, leave every other feasible review sequence intact.
-        let trade = failover && !before.blocked.is_subset(&self.blocked);
-        if self.blocked.contains(task)
-            && let Some(lost) = self
-                .blocked
-                .difference(&before.blocked)
-                .find(|lost| *lost != task || !trade)
-        {
-            return Err(format!(
-                "would block reviews for {}#{}",
-                lost.repo, lost.issue
-            ));
-        }
-        if before.capacity.all_can_land && !self.capacity.all_can_land {
-            return Err("would leave no order in which all tasks can land".into());
-        }
-        Ok(())
+struct Reviews {
+    class: Complexity,
+    writers: BTreeSet<String>,
+    stages: Vec<Worker>,
+    conflict: Option<String>,
+}
+
+impl Rules {
+    fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
+        self.mix
+            .iter()
+            .filter(move |row| row.role == w.role && row.class == class)
+            .flat_map(|row| &row.models)
     }
 }
 
@@ -219,20 +195,18 @@ impl Pool<'_> {
             .ok_or_else(|| format!("unknown family for {model}"))
     }
 
-    fn writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
+    fn implementor_family(&self, binding: &Binding) -> Result<&str, String> {
+        self.family(
+            binding
+                .model
+                .as_deref()
+                .ok_or("missing implementor model")?,
+        )
+    }
+
+    fn actual_writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
         let work = self.snapshot.tasks.get(task);
         let mut writers = work.map(|w| w.writers.clone()).unwrap_or_default();
-        for binding in self.snapshot.bindings(&task.worker("impl")) {
-            writers.insert(
-                self.family(
-                    binding
-                        .model
-                        .as_deref()
-                        .ok_or("missing implementor model")?,
-                )?
-                .into(),
-            );
-        }
         if let Some(name) = work.and_then(|w| w.control.as_ref()) {
             let model = self
                 .rules
@@ -242,6 +216,14 @@ impl Pool<'_> {
                 .and_then(|s| s.model.as_ref())
                 .ok_or("missing control model")?;
             writers.insert(self.family(model)?.into());
+        }
+        Ok(writers)
+    }
+
+    fn writers(&self, task: &Task) -> Result<BTreeSet<String>, String> {
+        let mut writers = self.actual_writers(task)?;
+        for binding in self.snapshot.bindings(&task.worker("impl")) {
+            writers.insert(self.implementor_family(binding)?.into());
         }
         Ok(writers)
     }
@@ -289,15 +271,9 @@ impl Pool<'_> {
                 model: None,
             }]);
         }
-        let offers = self
-            .rules
-            .mix
-            .iter()
-            .filter(|row| row.role == w.role && row.class == class)
-            .flat_map(|row| &row.models);
         let mut eligible = Vec::new();
         let mut skipped = BTreeSet::new();
-        for (order, offer) in offers.enumerate() {
+        for (order, offer) in self.rules.offers(w, class).enumerate() {
             let model = &offer.model;
             for login in &offer.accounts {
                 let candidate = || -> Result<Candidate, String> {
@@ -431,238 +407,262 @@ impl Pool<'_> {
             return Err("earlier ask open".into());
         }
         let mut active = s.in_hand();
-        if w.role == "impl" && request == Request::Bind {
+        let start = w.role == "impl" && request == Request::Bind;
+        if start {
             self.check_admission(&w.task, &active)?;
             active.insert(w.task.clone());
         }
         let counts = self.counts(w, &BTreeSet::new());
-        let writers = match w.role.as_str() {
-            "pin" => BTreeSet::new(),
-            // Replace the prospective author. Actual writers survive a rebind.
-            "impl" => s
-                .tasks
-                .get(&w.task)
-                .map(|work| work.writers.clone())
-                .unwrap_or_default(),
-            _ => self.writers(&w.task)?,
-        };
-        let eligible = self.pick(w, class, request, &counts, &writers, host)?;
-        // Preserve runnable finals and room to finish this task. Reserving
-        // every future final after a cut can prevent any first review.
-        let reviewing = review(&w.role) && active.contains(&w.task);
-        let failover = reviewing && request == Request::Failover;
-        let before = if reviewing && w.role != "review-final" {
-            // counts(w) leaves room for the replacement. Until it takes
-            // effect, other tasks still compete with the current reviewer.
-            let mut occupied = counts.clone();
-            for current in s.bindings(w) {
-                occupied.bind(current);
-            }
-            let first_bind = request == Request::Bind && s.bindings(w).next().is_none();
-            let mut prior =
-                self.review_room(&active, w, class, &writers, &occupied, !first_bind)?;
-            if first_bind {
-                prior.capacity.all_can_land =
-                    self.can_land_all(&active, w, class, &writers, None, &prior.blocked)?;
-            }
-            Some(prior)
+        let writers = if review(&w.role) {
+            self.writers(&w.task)?
         } else {
-            None
+            BTreeSet::new()
         };
+        // Rules 1 and 4. Waiting keeps the current binding, even if spent.
+        let floor = if start {
+            active.len()
+        } else {
+            self.can_land_all(&active, w, class, None, false)?
+                .landed
+                .len()
+        };
+        let eligible = self
+            .pick(w, class, request, &counts, &writers, host)
+            .map_err(|why| {
+                if floor < active.len() {
+                    format!("no landing order: {why}")
+                } else {
+                    why
+                }
+            })?;
         let mut best = None;
-        let mut refusal = String::new();
+        let mut refusal = None;
         for binding in eligible {
-            let mut room = ReviewCapacity::default();
-            if w.role == "impl" || reviewing {
-                let mut after = counts.clone();
-                after.bind(&binding);
-                let mut authors = writers.clone();
-                if w.role == "impl" {
-                    authors.insert(
-                        self.family(binding.model.as_deref().expect("model worker"))?
-                            .into(),
-                    );
+            let after = match self.can_land_all(&active, w, class, Some(&binding), start) {
+                Ok(plan) => plan,
+                Err(why) => {
+                    refusal.get_or_insert(why);
+                    continue;
                 }
-                let capacity = self
-                    .review_room(&active, w, class, &authors, &after, true)
-                    .and_then(|mut plan| {
-                        if failover {
-                            plan.capacity.ready_tasks = active.len() - plan.blocked.len();
-                        }
-                        if failover || before.as_ref().is_some_and(|p| p.capacity.all_can_land) {
-                            plan.capacity.all_can_land = self.can_land_all(
-                                &active,
-                                w,
-                                class,
-                                &authors,
-                                Some(&binding),
-                                &plan.blocked,
-                            )?;
-                        }
-                        if let Some(prior) = &before {
-                            plan.check_progress(prior, &w.task, failover)?;
-                        }
-                        Ok(plan.capacity)
-                    });
-                match capacity {
-                    Ok(score) => room = score,
-                    Err(why) => {
-                        if refusal.is_empty() {
-                            refusal = why;
-                        }
-                        continue;
-                    }
-                }
-            }
-            let reason = match (&binding.account, &binding.model) {
-                (Some(login), Some(model)) => format!(
-                    "{} {class:?}: {model} on {login} at {} has room",
-                    w.role, binding.host
-                ),
-                _ => format!("pin: least loaded host {}", binding.host),
             };
-            let pick = Recommendation { binding, reason };
-            if !reviewing {
-                return Ok(pick);
+            let score = after.landed.len();
+            if score < floor {
+                let why = after.wait.expect("unfinished review");
+                refusal.get_or_insert_with(|| format!(
+                    "no landing order: only {score} of {} tasks could land, down from {floor}: {why}",
+                    active.len()
+                ));
+                continue;
             }
-            // Keep the order from pick for ties.
-            if best.as_ref().is_none_or(|(score, _)| room > *score) {
-                best = Some((room, pick));
+            // Rules 2–5. Take even a tie with waiting. The first maximum
+            // in pick order wins, including the first complete order.
+            if best.as_ref().is_none_or(|(n, _)| score > *n) {
+                best = Some((score, binding));
+                if score == active.len() {
+                    break;
+                }
             }
         }
-        best.map(|(_, pick)| pick).ok_or(refusal)
+        let (_, binding) = best.ok_or_else(|| refusal.expect("all candidates refused"))?;
+        let reason = match (&binding.account, &binding.model) {
+            (Some(login), Some(model)) => format!(
+                "{} {class:?}: {model} on {login} at {} has room",
+                w.role, binding.host
+            ),
+            _ => format!("pin: least loaded host {}", binding.host),
+        };
+        Ok(Recommendation { binding, reason })
     }
 
-    // Each task that can fit its own remaining stages can finish in turn.
-    // Landing only releases capacity, so no ordering search is needed.
+    // Account for the proposed worker and keep every other binding fixed.
+    fn reviews(
+        &self,
+        task: &Task,
+        class: Complexity,
+        worker: &Worker,
+        replacement: Option<&Binding>,
+    ) -> Result<Reviews, String> {
+        let s = self.snapshot;
+        let author = replacement
+            .filter(|_| task == &worker.task && worker.role == "impl")
+            .map(|b| self.implementor_family(b))
+            .transpose()?;
+        // Replace the prospective implementor. Actual writers survive a handover.
+        let mut writers = if author.is_some() {
+            self.actual_writers(task)?
+        } else {
+            self.writers(task)?
+        };
+        let new_family = author.is_some_and(|family| writers.insert(family.into()));
+        // Independence includes pending handovers and reviewers that
+        // are still bound even though the new mix dropped their role.
+        let current = s
+            .workers
+            .keys()
+            .chain(s.pending.keys())
+            .filter(|w| w.task == *task && review(&w.role) && s.bindings(w).next().is_some())
+            .map(|w| &w.role);
+        let roles: BTreeSet<_> = self
+            .rules
+            .mix
+            .iter()
+            .filter(|r| review(&r.role) && r.class == class)
+            .map(|r| &r.role)
+            .chain(current)
+            .collect();
+        let mut stages = Vec::new();
+        let mut conflict = None;
+        for role in roles {
+            let w = task.worker(role);
+            if replacement.is_some() && w == *worker {
+                continue; // pick already checked this reviewer.
+            }
+            let mut bound = false;
+            for b in s.bindings(&w) {
+                bound = true;
+                let model = b.model.as_deref().ok_or("missing review model")?;
+                let family = self.family(model)?;
+                if writers.contains(family) {
+                    let why = format!("{role}: {model} no longer independent");
+                    // A new author may never invalidate a bound review. A
+                    // pre-existing conflict can be repaired by a handover.
+                    if author == Some(family) {
+                        return Err(why);
+                    }
+                    conflict = Some(why);
+                }
+            }
+            if !bound {
+                stages.push(w);
+            }
+        }
+        stages.sort_by_key(Worker::priority);
+        // Workflow 12 requires an independent account for every unbound
+        // stage even when temporary limits leave the landing count unchanged.
+        if new_family {
+            for stage in &stages {
+                let independent = self.rules.offers(stage, class).any(|offer| {
+                    self.family(&offer.model)
+                        .is_ok_and(|family| !writers.contains(family))
+                        && offer
+                            .accounts
+                            .iter()
+                            .any(|a| self.rules.accounts.contains_key(a))
+                });
+                if !independent {
+                    return Err(format!(
+                        "{}#{} {} needs an independent family outside {:?} with an account",
+                        task.repo, task.issue, stage.role, writers
+                    ));
+                }
+            }
+        }
+        Ok(Reviews {
+            class,
+            writers,
+            stages,
+            conflict,
+        })
+    }
+
+    fn reserve_reviews(
+        &self,
+        reviews: &Reviews,
+        counts: &Counts,
+        room: &mut crate::cap::Room,
+    ) -> Result<(), String> {
+        if let Some(why) = &reviews.conflict {
+            return Err(why.clone());
+        }
+        for stage in &reviews.stages {
+            self.pick(
+                stage,
+                reviews.class,
+                Request::Bind,
+                counts,
+                &reviews.writers,
+                None,
+            )
+            .and_then(|options| {
+                room.reserve(self.rules, counts, stage, &options)
+                    .then_some(())
+                    .ok_or_else(|| "no room in limits".to_owned())
+            })
+            .map_err(|why| {
+                format!(
+                    "{}#{} {} needs an independent family outside {:?}: {why}",
+                    stage.task.repo, stage.task.issue, stage.role, reviews.writers
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    // Rules 1–4. Fit each task's remaining stages together. Landing can
+    // only release slots, so taking every fit in a pass finds the maximum
+    // without searching orders or moving any other bound worker.
     fn can_land_all(
         &self,
         active: &BTreeSet<Task>,
         worker: &Worker,
         class: Complexity,
-        authors: &BTreeSet<String>,
-        binding: Option<&Binding>,
-        blocked: &BTreeSet<Task>,
-    ) -> Result<bool, String> {
-        let mut remaining = active.len();
-        let mut waiting = blocked.clone();
-        while !waiting.is_empty() && waiting.len() < remaining {
-            remaining = waiting.len();
-            let landed = active.difference(&waiting).cloned().collect();
-            let mut counts = self.counts(worker, &landed);
-            if let Some(binding) = binding
-                && waiting.contains(&worker.task)
-            {
-                counts.bind(binding);
-            }
-            waiting = self
-                .review_room(&waiting, worker, class, authors, &counts, binding.is_some())?
-                .blocked;
-        }
-        Ok(waiting.is_empty())
-    }
-
-    fn review_room(
-        &self,
-        active: &BTreeSet<Task>,
-        candidate: &Worker,
-        class: Complexity,
-        authors: &BTreeSet<String>,
-        counts: &Counts,
-        candidate_charged: bool,
-    ) -> Result<ReviewPlan, String> {
+        replacement: Option<&Binding>,
+        start: bool,
+    ) -> Result<Landing, String> {
         let s = self.snapshot;
-        let task = &candidate.task;
-        let mut stages = Vec::new();
-        let mut awaiting_review = BTreeSet::new();
-        let mut plan = ReviewPlan::default();
-        let reviewing = review(&candidate.role);
-        for t in active {
-            let class = if t == task {
+        let mut remaining = BTreeMap::new();
+        for task in active {
+            // A class change applies even if the worker has to wait.
+            let class = if task == &worker.task {
                 class
             } else {
                 s.tasks
-                    .get(t)
+                    .get(task)
                     .and_then(|w| w.class)
-                    .ok_or_else(|| format!("missing class for {}#{}", t.repo, t.issue))?
+                    .ok_or_else(|| format!("missing class for {}#{}", task.repo, task.issue))?
             };
-            let writers = if t == task {
-                authors.clone()
-            } else {
-                self.writers(t)?
-            };
-            // A class change does not release a bound or pending reviewer.
-            let current = s
-                .workers
-                .keys()
-                .chain(s.pending.keys())
-                .filter(|w| w.task == *t && review(&w.role) && s.bindings(w).next().is_some())
-                .map(|w| &w.role);
-            let roles: BTreeSet<_> = self
-                .rules
-                .mix
-                .iter()
-                .filter(|r| review(&r.role) && r.class == class)
-                .map(|r| &r.role)
-                .chain(current)
-                .collect();
-            let mut own_room = crate::cap::Room::default();
-            for role in roles {
-                let w = t.worker(role);
-                // Before a first bind the candidate still needs a slot,
-                // including in later passes after other tasks land.
-                if candidate_charged && w == *candidate {
-                    continue;
-                }
-                let mut bound = false;
-                for b in s.bindings(&w) {
-                    bound = true;
-                    let model = b.model.as_deref().ok_or("missing review model")?;
-                    if writers.contains(self.family(model)?) {
-                        return Err(format!("{role}: {model} no longer independent"));
-                    }
-                }
-                if !bound {
-                    if role != "review-final" {
-                        awaiting_review.insert(t);
-                    }
-                    let options = self.pick(&w, class, Request::Bind, counts, &writers, None);
-                    // A global count can hide the loss of one task's only
-                    // review pair. Match its stages against the same limits.
-                    if reviewing
-                        && !options
-                            .as_ref()
-                            .is_ok_and(|choices| own_room.reserve(self.rules, counts, &w, choices))
-                    {
-                        plan.blocked.insert(t.clone());
-                    }
-                    stages.push((w, writers.clone(), options));
-                }
-            }
+            remaining.insert(task, self.reviews(task, class, worker, replacement)?);
         }
-        stages.sort_by_key(|(w, ..)| (w.priority(), awaiting_review.contains(&w.task)));
-        let mut room = crate::cap::Room::default();
-        let score = &mut plan.capacity;
-        for (w, writers, options) in stages {
-            let context = format!(
-                "{}#{} {} needs an independent family outside {:?}",
-                w.task.repo, w.task.issue, w.role, writers
-            );
-            let available = options.and_then(|options| {
-                room.reserve(self.rules, counts, &w, &options)
-                    .then_some(())
-                    .ok_or_else(|| "no room in limits".into())
-            });
-            match available {
-                Err(why) if candidate.role == "impl" => return Err(format!("{context}: {why}")),
-                Err(_) => continue,
-                Ok(()) if w.role == "review-final" => {
-                    score.finals += 1;
-                    if !awaiting_review.contains(&w.task) {
-                        score.protected_finals += 1;
+        // counts excludes the requested worker. An idle helper holds no
+        // slot until the ask, including when the binding number is reused.
+        let charge = replacement.or_else(|| {
+            s.bindings(worker)
+                .next()
+                .filter(|_| !worker.helper() || s.ask_open(worker))
+        });
+        let mut plan = Landing::default();
+        while !remaining.is_empty() {
+            let mut counts = self.counts(worker, &plan.landed);
+            if let Some(binding) = charge
+                && !plan.landed.contains(&worker.task)
+            {
+                counts.bind(binding);
+            }
+            // #2490 admission alone requires every task to fit at once.
+            if start {
+                let mut shared = crate::cap::Room::default();
+                for reviews in remaining.values() {
+                    self.reserve_reviews(reviews, &counts, &mut shared)?;
+                }
+                plan.landed = active.clone();
+                break;
+            }
+            let previous = remaining.len();
+            plan.wait = None;
+            remaining.retain(|task, reviews| {
+                match self.reserve_reviews(reviews, &counts, &mut crate::cap::Room::default()) {
+                    Ok(()) => {
+                        plan.landed.insert((*task).clone());
+                        false
+                    }
+                    Err(why) => {
+                        plan.wait.get_or_insert(why);
+                        true
                     }
                 }
-                Ok(()) => score.reviews += 1,
+            });
+            if remaining.len() == previous {
+                break;
             }
         }
         Ok(plan)

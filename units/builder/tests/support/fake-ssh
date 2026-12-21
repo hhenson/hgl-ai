@@ -1,0 +1,19 @@
+#!/bin/sh
+# Execute a direct connection's command against the fixture.
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+state=$1
+shift
+[ ! -e "$state/down" ] || exit 255
+printf '%s\n' "$*" >> "$state/log"
+case $* in
+  *'hgl-ai-boot '*) if [ -f "$state/boot" ]; then cat "$state/boot"; fi; exit 0 ;;
+esac
+unset CARGO_BUILD_BUILD_DIR
+exec sh -c "$*"

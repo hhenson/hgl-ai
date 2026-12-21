@@ -23,6 +23,13 @@ env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRA
 # Cargo target and native cache. Job estimates and working budgets leave
 # room for linkers and test processes alongside native compiles (#2035).
 
+# A pull request that changes a release note is a release cut (hgl-ai#2441): its gate
+# plans the nightly and its passing builds must hold the full suites the nightly runs,
+# on each platform. Other pull requests keep the reduced gate.
+[release]
+paths = ["docs/releases"]
+steps = ["test-full", "sdk-full", "sdk-sanitize-full", "macos-sdk-full", "macos-sdk-sanitize-full"]
+
 # The only authorized installer and its helper scripts.
 # The builder fetches this pin only on a cache miss. HGRAPH_TAG comes from the job.
 [[git]]
@@ -79,6 +86,51 @@ job_budget_mib = 6144
 memcap_gb = 8
 time = "40m"
 parser = "cargo"
+
+# Only a cold checkout on a pre-upgrade builder may use ORIG_HEAD. A
+# builder that passes no base at all predates HGL_AI_BASE_SHA: the step
+# skips there until every builder runs 2026.12.13 (hgl-ai#2626).
+# A warm slot's ORIG_HEAD can belong to a previous job.
+# Share the Core target that also runs hgl_build_tool.
+[[step]]
+name = "check-analyser-layers"
+on = ["pull-request"]
+paths = ["crates/hgl_analyser/**"]
+env = { HGL_AI_REQUIRES_BASE = "1" }
+run.default = '''
+set -e
+ref=${HGL_AI_BASE_SHA:-}
+if [ -z "$ref" ] && [ "${HGL_AI_BUILD_COLD:-}" = 1 ]; then ref=ORIG_HEAD; fi
+case "$ref" in
+  '') echo 'check-analyser-layers: skipped, this builder passes no build base (pre-2026.12.13, hgl-ai#2626)' >&2; exit 0 ;;
+  none) echo 'check-analyser-layers requires a build base' >&2; exit 1 ;;
+esac
+base=$(git merge-base HEAD "$ref")
+table="$HGL_AI_BUILD_DIR/base-layers.toml"
+git show "$base:crates/hgl_analyser/layers.toml" > "$table"
+cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "$table"
+'''
+run.windows = '''
+$ref = $env:HGL_AI_BASE_SHA
+if (!$ref -and $env:HGL_AI_BUILD_COLD -eq '1') { $ref = 'ORIG_HEAD' }
+if ($ref -eq 'none') { throw 'check-analyser-layers requires a build base' }
+if (!$ref) { Write-Error 'check-analyser-layers: skipped, this builder passes no build base (pre-2026.12.13, hgl-ai#2626)' -ErrorAction Continue; exit 0 }
+$base = git merge-base HEAD $ref
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+# Redirect bytes without PowerShell's UTF-16 conversion or cmd.exe quoting.
+$table = Join-Path $env:HGL_AI_BUILD_DIR 'base layers.toml'
+$show = Start-Process git -ArgumentList 'show', "${base}:crates/hgl_analyser/layers.toml" -RedirectStandardOutput $table -NoNewWindow -Wait -PassThru -ErrorAction Stop
+if ($show.ExitCode) { exit $show.ExitCode }
+cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base $table
+'''
+cargo_group = "core"
+parallel_safe = true
+memory_per_job_mib = 512
+job_budget_mib = 3072
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:git", "tool:cargo"]
 
 # --- test (ci.yml `test`, all three platforms) ---
 # On macOS the release's cpp-macos runs the workspace tests with the
@@ -448,6 +500,9 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 # - The job sets HGL_BUILD_JOBS, which only its packaging and provisioning
 #   scripts read; the steps leave it out.
 # The sanitized steps set address_limit = false (ASan under `hgl-ai cap`).
+# macOS reserves each step's entire cap. The eight Cargo groups together
+# reserve at most 152 GiB. Allow up to 12 plain or 10 sanitized build jobs
+# per step so a single build step leaves cores for other work.
 
 [[step]]
 name = "macos-runtime-plain"
@@ -466,8 +521,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "cpp-plain"
 parallel_safe = true
 memory_per_job_mib = 768
-job_budget_mib = 6144
-memcap_gb = 8
+job_budget_mib = 9216
+memcap_gb = 12
 time = "30m"
 parser = "clang"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "source:doctest"]
@@ -511,8 +566,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "cpp-sanitize"
 parallel_safe = true
 memory_per_job_mib = 1280
-job_budget_mib = 9216
-memcap_gb = 12
+job_budget_mib = 12800
+memcap_gb = 16
 time = "30m"
 parser = "clang"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "source:doctest"]
@@ -539,8 +594,7 @@ time = "20m"
 parser = "ctest"
 needs = ["step:macos-runtime-sanitize"]
 
-# SDK cases run in parallel. Split the step budget across them so each
-# nested native build cannot use the whole budget.
+# Run one SDK case per admitted job, with one native build job per case.
 [[step]]
 name = "macos-sdk-plain"
 cxx_cache = { source = "ccache-macos", mode = "plain", direct = true }
@@ -550,7 +604,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 script=scripts/check-hgraph-sdk.sh
 [ -x "$script" ] || script=scripts/check-cpp-sdk.sh
 "$script" "$jobs" "$cases" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
@@ -560,8 +614,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk"
 parallel_safe = true
 memory_per_job_mib = 1280
-job_budget_mib = 9216
-memcap_gb = 12
+job_budget_mib = 15360
+memcap_gb = 20
 time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -574,7 +628,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 script=scripts/check-hgraph-sdk.sh
 [ -x "$script" ] || script=scripts/check-cpp-sdk.sh
 set --
@@ -586,8 +640,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk"
 parallel_safe = true
 memory_per_job_mib = 1280
-job_budget_mib = 9216
-memcap_gb = 12
+job_budget_mib = 15360
+memcap_gb = 20
 time = "90m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -607,8 +661,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "core"
 parallel_safe = true
 memory_per_job_mib = 1024
-job_budget_mib = 6144
-memcap_gb = 8
+job_budget_mib = 12288
+memcap_gb = 16
 time = "60m"
 parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -630,7 +684,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 export CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))
 target=hgraph
 [ -f crates/hgl_cli/tests/$target.rs ] || target=cpp
@@ -668,8 +722,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
-job_budget_mib = 21504
-memcap_gb = 28
+job_budget_mib = 28160
+memcap_gb = 36
 time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -683,7 +737,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}
-cases=$((jobs < 8 ? jobs : 8))
+cases=$jobs
 script=scripts/check-hgraph-sdk.sh
 [ -x "$script" ] || script=scripts/check-cpp-sdk.sh
 set --
@@ -695,8 +749,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "sdk-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
-job_budget_mib = 21504
-memcap_gb = 28
+job_budget_mib = 28160
+memcap_gb = 36
 time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
@@ -733,8 +787,8 @@ env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HG
 cargo_group = "core-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
-job_budget_mib = 18432
-memcap_gb = 24
+job_budget_mib = 28160
+memcap_gb = 36
 time = "90m"
 parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]

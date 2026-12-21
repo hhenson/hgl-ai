@@ -485,6 +485,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   its change kept on that builder, `cold` when it started from scratch; the text says
   which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
+  A builder retry keeps its build ID. `attempt` numbers executions from 1.
+  While waiting to retry, the run stays `running` with the interrupted steps
+  and their attempt's `ended_at`. The next execution moves them into
+  `previous_attempts` (last two, up to 256 steps each on the hub). Only the
+  current steps count toward the result. Read an earlier log with
+  `hgl-ai build log ID attempt-N/STEP`. Plain `STEP` selects the current log.
+  For a plain request the CLI sends the hub's attempt number when available.
+  Until the builder saves a matching status, it replies `build log is unavailable`.
+  Older clients omit the number and older servers ignore it. In either case
+  a plain request can still return the previous attempt's log.
+  On a move, the destination continues the numbering. Each earlier attempt
+  names the builder that serves its logs. The original builder keeps its
+  local index until the logs are pruned.
   A failed step gets one retry before dependency and fail-fast decisions, on
   the same builder in the same checkout under the same caps. Time or memory
   limits, stops and unavailable steps get no retry. Before a gate retry,
@@ -914,8 +927,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
-    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. A controller
-    seat running with the ordinary seat credential can cancel only its own.
+    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. With any credential the
+    controller seat and `operator` can also cancel the coordinator's own gate jobs
+    (requester `<coordinator>` or `<coordinator>, …`, hgl-ai#2617); the coordinator
+    asks again for any verdict it still needs. Other jobs need their requester.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
     the command records the request and caller on `run.<id>`. A builder advertises
     running stops on each claim and progress write with `stop_delivery`. During
@@ -1190,9 +1205,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
-    asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`, except for a head explicitly dropped from the train.
-    A single open draft also checks on `main`.
+    asks for nothing. With `ahead` enabled, landing cars gate only on their stacked
+    base (hgl-ai#2617). Each PR outside the queue, in either form, pinned or not, gets
+    a reason and no build, with two exceptions checked on current `main`: a head still
+    ejected at a gate failure (readmission) and a single open draft. A clean PR not
+    yet projected waits for the queue. A head explicitly dropped from the train is
+    refused. Ready also waits for a PR in `train.order.<repo>`.
     Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
     time waiting for an eligible builder slot. It checks every 30 s up
     to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
@@ -1217,8 +1235,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     answers `not-run` naming `build gate`; `hgl-ai build run` refuses it before sending.
     `build run` gives a seat's PR build the default branch's head as its base (BUILD-6,
     hgl-ai#2497), so only `--base none` from a seat reaches this refusal.
-  - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
-    projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
+  - **Clean queue** (hgl-ai#2057, #2072, #2274, #2617). With `ahead` enabled, only the
+    coordinator projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. A PR in
+    `train.order.<repo>` needs no receipt the queue can read: the controller's order
+    vouches for review, but a findings receipt at the head that no later clean answers
+    still removes it, and Land still needs the receipt. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
     Unlisted PRs keep their recorded places. A changed head keeps an unlisted
     place only for the same projected tree. New and returning unlisted PRs join
@@ -1261,11 +1282,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Once the forge
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
+    When main moves other than by the front car landing on its tested tree, the
+    coordinator also asks builders to stop its running jobs that left the
+    projection (`cancelled by <coordinator>`): their trees are on a superseded main.
     A failure of the current projected tree goes to the Ready author and removes
-    that PR. A later clean receipt is required even after a head change.
-    Reentry also requires a pass on each required platform for the current
-    head merged onto main alone, under the current recipe, unless that diff
-    is path-exempt. The projected tree still needs its own gate. Recompute
+    that PR. A new head readmits it. At the same head, reentry requires a pass
+    on each required platform for that head merged onto main alone, under the
+    current recipe, unless that diff is path-exempt; no new receipt is needed.
+    The projected tree still needs its own gate. Recompute
     the suffix before judging its failures.
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
@@ -1927,9 +1951,11 @@ the fix with a targeted run, then confirm the full suite before closing.
 ### Compiler test tiers
 
 Activate the recipe and enable the compiler schedule before landing the
-compiler test split. Verify both platforms dispatch and run `test-full`
-and `sdk-full` (`macos-sdk-full` on macOS). These steps replace `test`
-and the plain SDK sample on nightly and release builds. Older checkouts
+compiler test split. Linux and macOS share `clippy`, `test` and `test-full`.
+On nightly and release builds, verify that `test-full` replaces `test` and
+that `sdk-full` (`macos-sdk-full` on macOS) replaces the plain SDK sample.
+The macOS SDK steps run one case per admitted job, up to 12 plain or 10
+sanitized cases, with one native build job per case. Older checkouts
 already run the full suite without the new flags. On PRs touching native
 inputs, the runtime sanitizer build and ctest run alongside the SDK
 sanitizer sample from `gate.txt`. Nightly and release builds replace that
@@ -1954,8 +1980,9 @@ pass of the same tree must carry it too. A change that cannot be classified (no 
 a conflict) accepts no `pass`. A release cut is gated whatever `verdicts_skip_paths` says,
 at dispatch as at the gate. Other pull requests keep the reduced gate. A recipe with
 `[release]` needs builders of recipe schema 7: activation refuses it while an older
-reader is live. A recipe declares `[release]` only after a builder that reads it is
-deployed (a follow-up for the compiler). The merge gate, `build gate`, the ahead and
+reader is live, so a recipe declares `[release]` only after a builder that reads it is
+deployed; the compiler's recipe declares its release notes (`docs/releases`) and the
+nightly's steps of each platform. The merge gate, `build gate`, the ahead and
 Ready schedulers, the land check and the Land citations all classify the cut, and a cut
 precedes a `verdicts_skip_paths` exemption in each. Only a caller that gives the verdict
 read no landing trees (`InspectAhead`) does not.

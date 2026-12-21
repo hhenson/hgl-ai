@@ -21,13 +21,58 @@ fn every_recipe_here_validates() {
 }
 
 #[test]
-fn compiler_jobs_leave_room_under_the_kill_limit() {
+fn compiler_job_budgets_follow_the_platform() {
+    use hgl_ai_proto::build::Platform;
     let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
-    for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
-        let step = r.steps.iter().find(|s| s.name == name).unwrap();
-        let budget = step.job_budget_mib.unwrap();
-        assert!((u64::from(budget) << 20) < step.memcap_bytes(), "{name}");
-        assert!(budget >= step.memory_per_job_mib.unwrap(), "{name}");
+    // Per-job MiB, working budget MiB and enforced GiB. Include the tools
+    // that share the build groups and the nightly replacements.
+    let shared = [
+        ("fmt", 128, 256, 2),
+        ("clippy", 512, 6144, 8),
+        ("check-analyser-layers", 512, 3072, 4),
+        ("test", 512, 6144, 8),
+        ("test-full", 512, 6144, 8),
+    ];
+    let linux = [
+        ("runtime-plain", 1024, 10240, 36),
+        ("runtime-plain-test", 128, 1024, 2),
+        ("runtime-sanitize", 1536, 12288, 40),
+        ("runtime-sanitize-test", 256, 1024, 2),
+        ("sdk-plain", 1024, 20480, 36),
+        ("sdk-full", 1024, 20480, 36),
+        ("sdk-sanitize", 1536, 30720, 44),
+        ("sdk-sanitize-full", 1536, 30720, 44),
+        ("build-tool-test", 512, 3072, 4),
+        ("core-cases", 1280, 12288, 16),
+        ("core-doc-examples", 1280, 6144, 8),
+    ];
+    let mac = [
+        ("macos-runtime-plain", 768, 9216, 12),
+        ("macos-runtime-plain-test", 128, 1024, 2),
+        ("macos-runtime-sanitize", 1280, 12800, 16),
+        ("macos-runtime-sanitize-test", 256, 1024, 2),
+        ("macos-sdk-plain", 1280, 15360, 20),
+        ("macos-sdk-full", 1280, 15360, 20),
+        ("macos-core-cases", 1024, 12288, 16),
+        ("macos-sdk-sanitize", 2816, 28160, 36),
+        ("macos-sdk-sanitize-full", 2816, 28160, 36),
+        ("macos-core-cases-sanitize", 2816, 28160, 36),
+    ];
+    for (platform, native) in [
+        (Platform::Linux, &linux[..]),
+        (Platform::Macos, &mac[..]),
+        (Platform::Windows, &[]),
+    ] {
+        let plan = r.plan(platform, None).unwrap();
+        assert_eq!(plan.len(), shared.len() + native.len());
+        for (s, &(name, job, budget, cap)) in plan.iter().zip(shared.iter().chain(native)) {
+            assert_eq!(s.name, name);
+            assert_eq!(s.memory_per_job_mib, Some(job), "{name}");
+            assert_eq!(s.job_budget_mib, Some(budget), "{name}");
+            assert_eq!(s.memcap_gb, Some(cap), "{name}");
+            assert!((u64::from(budget) << 20) < s.memcap_bytes(), "{name}");
+            assert!(budget >= job, "{name}");
+        }
     }
 }
 
@@ -397,14 +442,23 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
     let cargo = root.join("bin/cargo");
     fs::write(
         &cargo,
-        "#!/bin/sh\nprintf '%s' \"$OUTPUT\"\nexit \"$STATUS\"\n",
+        r#"#!/bin/sh
+[ "$CMAKE_BUILD_PARALLEL_LEVEL" = "$EXPECTED_NATIVE_JOBS" ] || exit 91
+case " $* " in
+    *" --test-threads=$EXPECTED_CASES "*) ;;
+    *) exit 92 ;;
+esac
+printf '%s' "$OUTPUT"
+exit "$STATUS"
+"#,
     )
     .unwrap();
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
 
-    for (platform, step) in [
-        (Platform::Linux, "sdk-sanitize"),
-        (Platform::Macos, "macos-sdk-sanitize"),
+    for (platform, step, jobs, cases, native_jobs) in [
+        (Platform::Linux, "sdk-sanitize", "24", "8", "3"),
+        (Platform::Macos, "macos-sdk-sanitize", "10", "10", "1"),
+        (Platform::Macos, "macos-sdk-sanitize", "24", "24", "1"),
     ] {
         let run = step_of(&recipe, step).run_for(platform).unwrap();
         let check = |output: &str, status: i32, expected: bool| {
@@ -414,7 +468,9 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
                 .env("HGL_SDK_HGRAPH_SDKS", root)
                 .env("HGL_AI_HGRAPH_TAG", "stub")
                 .env("HGL_SDK_HGRAPH_DEPS", root)
-                .env("CMAKE_BUILD_PARALLEL_LEVEL", "8")
+                .env("CMAKE_BUILD_PARALLEL_LEVEL", jobs)
+                .env("EXPECTED_CASES", cases)
+                .env("EXPECTED_NATIVE_JOBS", native_jobs)
                 .env("TMPDIR", root)
                 .env("OUTPUT", output)
                 .env("STATUS", status.to_string())
@@ -443,6 +499,131 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
     }
 }
 
+#[test]
+fn hgl_compiler_checks_layers_only_for_analyser_pull_requests() {
+    use hgl_ai_build::recipe::StepTrigger;
+    use hgl_ai_proto::build::Platform;
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let step = step_of(&recipe, "check-analyser-layers");
+    assert!(step.requires_base());
+    assert_eq!(step.on.as_deref(), Some(&[StepTrigger::PullRequest][..]));
+    for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
+        for (path, expected) in [
+            ("crates/hgl_analyser/layers.toml", true),
+            ("crates/hgl_analyser/src/values/calls.rs", true),
+            ("crates/hgl_analyser/tests/layers.rs", true),
+            ("crates/hgl_parser/src/lib.rs", false),
+        ] {
+            assert_eq!(
+                selected(&recipe, platform, &[path]).contains(&step.name),
+                expected,
+                "{platform} {path}"
+            );
+        }
+        let run = step.run_for(platform).unwrap();
+        assert!(run.contains("HGL_AI_BASE_SHA") && run.contains("git merge-base HEAD"));
+        assert!(run.contains(":crates/hgl_analyser/layers.toml"));
+        assert!(run.contains(
+            "cargo run --locked --quiet -p hgl_build_tool -- check-analyser-layers --base "
+        ));
+        assert!(!run.contains("cargo build") && !run.contains("cargo test"));
+    }
+}
+
+/// Windows PowerShell 5.1 can lose embedded quotes when passing a script
+/// to cmd.exe. Give the output path directly to PowerShell as one argument.
+#[test]
+fn windows_layer_table_path_stays_out_of_the_native_command_line() {
+    use hgl_ai_proto::build::Platform;
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let run = step_of(&recipe, "check-analyser-layers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    assert!(!run.contains("cmd /"));
+    assert!(run.contains("-RedirectStandardOutput $table"));
+    assert!(run.contains("check-analyser-layers --base $table"));
+    assert!(run.contains("exit $show.ExitCode"));
+}
+
+/// A multi-commit fast-forward must compare against the pre-merge table,
+/// even when the last commit leaves the raised counts unchanged.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_compiler_layer_check_passes_the_gate_base_and_propagates_failure() {
+    use hgl_ai_proto::build::Platform;
+    use std::{fs, process::Command};
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let run = step_of(&recipe, "check-analyser-layers")
+        .run_for(Platform::Linux)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| assert_eq!(git_in(dir.path(), args).0, 0);
+    let table = dir.path().join("crates/hgl_analyser/layers.toml");
+    git(&["init", "-q"]);
+    fs::create_dir_all(table.parent().unwrap()).unwrap();
+    fs::write(&table, "uses = 1\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "change"]);
+    fs::write(&table, "uses = 2\n").unwrap();
+    git(&["commit", "-qam", "raise"]);
+    git(&["commit", "--allow-empty", "-qm", "follow-up"]);
+    git(&["switch", "-q", "-"]);
+    git(&["merge", "--ff-only", "change"]);
+
+    // expected: Some(table) runs the check; None skips (no base); Some("!") fails.
+    let check = |base: Option<&str>, cold: bool, expected: Option<&str>| {
+        let mut sh = Command::new("sh");
+        sh.current_dir(dir.path())
+            .env("HGL_AI_BUILD_DIR", dir.path())
+            .env("HGL_AI_BUILD_COLD", if cold { "1" } else { "0" })
+            .env_remove("HGL_AI_BASE_SHA");
+        if let Some(base) = base {
+            sh.env("HGL_AI_BASE_SHA", base);
+        }
+        let script = format!(
+            r#"cargo() {{ cat "$9" && return 17; }}
+{run}"#
+        );
+        let result = sh.args(["-c", &script]).output().unwrap();
+        if expected == Some("!") {
+            assert!(
+                !result.status.success() && result.stdout.is_empty(),
+                "{result:?}"
+            );
+        } else if let Some(table) = expected {
+            assert_eq!(result.status.code(), Some(17), "{result:?}");
+            assert_eq!(result.stdout, table.as_bytes());
+        } else {
+            // A builder that passes no base predates HGL_AI_BASE_SHA: the step
+            // skips there instead of failing every gate (hgl-ai#2626).
+            assert!(
+                result.status.success()
+                    && result.stdout.is_empty()
+                    && String::from_utf8_lossy(&result.stderr).contains("skipped"),
+                "{result:?}"
+            );
+        }
+    };
+    // Pre-upgrade builders can use the merge in a fresh checkout only.
+    check(None, true, Some("uses = 1\n"));
+    let base = String::from_utf8(git_in(dir.path(), &["rev-parse", "HEAD~2"]).1).unwrap();
+    check(Some(base.trim()), false, Some("uses = 1\n"));
+    let head = String::from_utf8(git_in(dir.path(), &["rev-parse", "HEAD"]).1).unwrap();
+    // An up-to-date checkout has the head as its base. Ignore stale ORIG_HEAD.
+    check(Some(head.trim()), false, Some("uses = 2\n"));
+    check(None, false, None);
+    // An explicit `none` base still fails, warm or cold.
+    check(Some("none"), false, Some("!"));
+    check(Some("none"), true, Some("!"));
+    git(&["update-ref", "-d", "ORIG_HEAD"]);
+    check(Some(head.trim()), true, Some("uses = 2\n"));
+    // A cold checkout with no ORIG_HEAD to fall back on still fails.
+    check(None, true, Some("!"));
+}
+
 /// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one
 /// recipe step per step of the job, split like the Linux `cpp` section so that
 /// each step keeps one parser. Linux and Windows keep ci.yml's steps.
@@ -462,6 +643,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         [
             "fmt",
             "clippy",
+            "check-analyser-layers",
             "test",
             "test-full",
             "runtime-plain",
@@ -494,6 +676,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         [
             "fmt",
             "clippy",
+            "check-analyser-layers",
             "test",
             "test-full",
             "macos-runtime-plain",
@@ -533,7 +716,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         "macos-sdk-sanitize-full",
         "macos-core-cases-sanitize",
     ];
-    for s in &mac[4..] {
+    for s in &mac[5..] {
         assert_eq!(
             s.platforms.as_deref(),
             Some(&[Platform::Macos][..]),
@@ -653,7 +836,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
             "{run}"
         );
-        assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
+        assert!(run.contains("cases=$jobs"), "{run}");
         if s.name != sdk_san.name {
             assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
             assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
@@ -1445,13 +1628,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f",
+                "34a5debc69586ae642300130fd155abd20faef88",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "8817cc670aba4a7930d8765315ffa8b512088792",
+                "21892146446e8f4afb234cf0a8dbb897c945d3fa",
                 false
             ),
         ]
@@ -1984,6 +2167,11 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             }
         }
         for (name, target, expected) in [
+            (
+                "process-fixtures-integration",
+                "hgl_compiler_layer_check",
+                "default",
+            ),
             ("build_cli", "--test build_cli", "checkout-target"),
             ("hgl-ai-cli-integration", "--test build_cli", "default"),
             ("install-lock-integration", "--test install_lock", "default"),
@@ -2758,6 +2946,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     let compiler_groups = [
         ("fmt", Some("lint")),
         ("clippy", Some("lint")),
+        ("check-analyser-layers", Some("core")),
         ("test", None),
         ("test-full", None),
         ("runtime-plain", Some("cpp-plain")),

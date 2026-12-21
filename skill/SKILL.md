@@ -39,6 +39,7 @@ hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, prin
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land verify-builds REPO PR HEAD BUILD...  check cited builds against the live merge tree
 hgl-ai land verify-builds REPO PR HEAD --tree TREE  recheck the open ask and validated tree
+hgl-ai land verify-builds REPO PR HEAD  every required gate passed on the live merge tree
 hgl-ai land pending                     open operator Land asks, oldest first, with age
 hgl-ai land check REPO PR [HEAD]        the Land prerequisites at HEAD, each holds|missing|fails;
                                         reads only; exit 0 ready, 3 missing or batch required,
@@ -278,12 +279,14 @@ head on current forge `main`.
    case verify order, head, main and the exact merge tree, then go to step 2.
    Otherwise obtain the required verdicts and cite them on `Builds:`.
    With `ahead` enabled, wait for an ordinary clean successor's projection.
-   An out-of-queue request can start a standalone build. For a successor,
+   An out-of-queue request for a PR outside `train.order.<repo>` can start a
+   standalone build; an ordered PR waits for its stacked gate. For a successor,
    request standalone checks only if `coord.ahead.<repo>` shows a projected
-   gate failure still awaiting readmission. Before requesting or retrying,
+   gate failure still awaiting readmission at the current head; a new head
+   readmits it (hgl-ai#2617). Before requesting or retrying,
    verify withdrawal and dependency holds are resolved and no other hold remains.
-   Verify a later clean receipt at the exact head and confirm current forge
-   `main`. Ask only for missing checks on that head merged onto `main` alone
+   Confirm current forge `main`; no later receipt is needed.
+   Ask only for missing checks on that head merged onto `main` alone
    with `hgl-ai build gate REPO --ahead PR@HEAD`
    (one pin), even with `at_ready` disabled. Recheck the head, main and tree
    before counting those passes.

@@ -1,0 +1,1212 @@
+//! State is a single writer. The stream position orders all folds, including
+//! a delivery restored by unskip. There is no subscription to NOTE.
+pub mod command;
+mod delivery;
+mod fleet;
+mod pipeline;
+mod rebuild;
+mod redact;
+mod schema;
+mod tasks;
+mod thread;
+
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{
+    Changed, Ctx, Handled, Hub, HubError, Message, Override, Place, Service, Unit, WayOutcome,
+    clock::utc_stamp, hub::EVENTS,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    sync::Arc,
+};
+use tokio::sync::Mutex;
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn pick(v: &Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .filter_map(|&k| Some((k.to_owned(), v.get(k)?.clone())))
+            .collect(),
+    )
+}
+fn remove(v: &mut Value, keys: &[&str]) {
+    if let Some(m) = v.as_object_mut() {
+        for k in keys {
+            m.remove(*k);
+        }
+    }
+}
+fn extend(dst: &mut Value, src: Value) {
+    if let Value::Object(fields) = src {
+        dst.as_object_mut().unwrap().extend(fields);
+    }
+}
+fn list(v: &mut Value, k: &str, a: Vec<Value>) {
+    if a.is_empty() {
+        remove(v, &[k])
+    } else {
+        v[k] = Value::Array(a);
+    }
+}
+pub fn token(s: &str) -> String {
+    let mut key = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' {
+            key.push(char::from(b))
+        } else {
+            write!(key, "_{b:02x}").unwrap();
+        }
+    }
+    key
+}
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct Task {
+    repo: String,
+    issue: u64,
+}
+impl Task {
+    fn read(v: &Value) -> Option<Self> {
+        let repo = v["repo"].as_str()?;
+        let issue = v["issue"].as_u64()?;
+        (hgl_ai_kit::hub::is_repo(repo) && issue > 0).then(|| Self {
+            repo: repo.into(),
+            issue,
+        })
+    }
+    fn key(&self) -> String {
+        format!("{}.{}", token(&self.repo), self.issue)
+    }
+    fn value(&self) -> Value {
+        json!({"repo":self.repo,"issue":self.issue})
+    }
+}
+
+struct Event<'a> {
+    msg: &'a Message,
+    kind: &'a str,
+    unit: &'a str,
+    b: &'a Value,
+    about: Value,
+    at: String,
+    stamp: String,
+    folded: Value,
+    admitted: Vec<Value>,
+    confirmed_ready: Option<Task>,
+}
+impl<'a> Event<'a> {
+    fn new(m: &'a Message, at: String) -> Self {
+        Self {
+            msg: m,
+            kind: &m.env.kind,
+            unit: m.env.kind.split('.').nth(1).unwrap(),
+            b: &m.body,
+            about: serde_json::to_value(&m.env.about).unwrap(),
+            at,
+            stamp: utc_stamp(m.env.time),
+            folded: json!({"id":m.env.id,"place":m.place.seq}),
+            admitted: Vec::new(),
+            confirmed_ready: None,
+        }
+    }
+    fn field(&self, name: &str) -> &Value {
+        if self.b.get(name).is_some()
+            && schema::declares(&format!("{}.v{}", self.kind, self.msg.env.v), name, self.b)
+        {
+            &self.b[name]
+        } else {
+            &Value::Null
+        }
+    }
+    fn tasks(&self) -> impl Iterator<Item = Task> + '_ {
+        let forge_issue = self.kind == "evt.forge.issue"
+            || (self.kind == "evt.forge.comment" && self.about["pr"].is_null());
+        let number = forge_issue
+            .then(|| Task::read(&json!({"repo":self.about["repo"],"issue":self.b["number"]})))
+            .flatten();
+        number.into_iter().chain(Task::read(&self.about)).chain(
+            [
+                self.field("task"),
+                self.field("seat"),
+                self.field("worker"),
+                self.field("reviewer"),
+                &self.field("binding")["worker"],
+                self.field("target"),
+                &self.field("ready_authors")["task"],
+            ]
+            .into_iter()
+            .filter_map(Task::read),
+        )
+    }
+    fn task(&self) -> Option<Task> {
+        self.tasks().next()
+    }
+    fn repo(&self) -> Option<&str> {
+        self.about["repo"]
+            .as_str()
+            .or_else(|| self.field("repo").as_str())
+    }
+    fn pr(&self) -> Option<(String, u64)> {
+        let repo = self.repo()?;
+        let pr = self.about["pr"]
+            .as_u64()
+            .or_else(|| self.field("pr").as_u64())?;
+        Some((repo.into(), pr))
+    }
+    fn head(&self) -> Option<&str> {
+        self.about["head"]
+            .as_str()
+            .or_else(|| self.field("head").as_str())
+            .filter(|s| hgl_ai_kit::hub::is_head(s))
+    }
+    fn valid(&self) -> bool {
+        let name = match self.kind.rsplit('.').next() {
+            Some("up") => "up",
+            Some("override") => "override-record",
+            _ => self.kind,
+        };
+        if self.msg.place.stream != EVENTS
+            || self.msg.place.seq == 0
+            || !self.kind.starts_with("evt.")
+            || !schema::accepts(&format!("{name}.v{}", self.msg.env.v), self.b)
+        {
+            return false;
+        }
+        let mut tasks = self.tasks();
+        if let Some(t) = tasks.next()
+            && (tasks.any(|other| other != t)
+                || self.about["repo"].as_str().is_some_and(|r| r != t.repo)
+                || self.field("repo").as_str().is_some_and(|r| r != t.repo)
+                || rows(self.field("workers"))
+                    .iter()
+                    .any(|w| Task::read(&w["worker"]).is_some_and(|worker| worker != t)))
+        {
+            return false;
+        }
+        for key in ["repo", "pr", "head"] {
+            // A custom probe can build a different commit for the request.
+            if key == "head" && self.kind == "evt.builder.built" && self.b["purpose"] == "custom" {
+                continue;
+            }
+            if !self.about[key].is_null()
+                && !self.field(key).is_null()
+                && self.about[key] != *self.field(key)
+            {
+                return false;
+            }
+        }
+        if self.kind == "evt.coordinator.decision"
+            && self.b["worker"].is_object()
+            && self.b["binding"]["worker"].is_object()
+            && self.b["worker"] != self.b["binding"]["worker"]
+        {
+            return false;
+        }
+        let repo = self.about["repo"]
+            .as_str()
+            .is_some_and(hgl_ai_kit::hub::is_repo);
+        let pr = self.about["pr"].as_u64().is_some_and(|n| n > 0);
+        if self.kind == "evt.lander.landed"
+            || (self.kind == "evt.forge.pr" && self.b["kind"] == "pull-request-merged")
+        {
+            let good = |s: &str| hgl_ai_kit::hub::is_head(s) && s.bytes().any(|b| b != b'0');
+            if !repo
+                || !pr
+                || !good(text(&self.about["head"]))
+                || ["merge_commit", "previous_main", "resulting_main"]
+                    .iter()
+                    .filter_map(|k| self.b["merge"].get(k))
+                    .any(|v| !good(text(v)))
+            {
+                return false;
+            }
+        }
+        let b = self.b;
+        match self.kind {
+            "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment" => {
+                repo && text(self.field("title")).len() <= 1024
+                    && text(self.field("body")).len() <= 262144
+                    && match self.kind {
+                        "evt.forge.issue" => !pr,
+                        "evt.forge.comment" => !pr || self.about["pr"] == b["number"],
+                        "evt.forge.review" => pr && self.head().is_some(),
+                        "evt.forge.pr" if b["kind"] == "pull-request-synchronized" => {
+                            pr && self.head().is_some()
+                        }
+                        _ => pr,
+                    }
+            }
+            "evt.bridge.host" => rows(&b["trees"])
+                .iter()
+                .all(|tree| valid_tree(text(&b["host"]), tree)),
+            "evt.bridge.turn" => valid_turn(b),
+            "evt.bridge.seat" => {
+                b["binding"]["host"].is_null() || b["binding"]["host"] == b["host"]
+            }
+            _ => true,
+        }
+    }
+}
+
+fn valid_tree(host: &str, tree: &Value) -> bool {
+    let Some(key) = tree["key"].as_str() else {
+        return true;
+    };
+    if tree["kind"] == "main" {
+        return key == format!("{host}={}", text(&tree["repo"]));
+    }
+    let Some(Task { repo, issue }) = Task::read(&tree["task"]) else {
+        return false;
+    };
+    if let Some(seat) = tree["seat"].as_str() {
+        let suffix = if tree["review"] == true {
+            "-review"
+        } else {
+            ""
+        };
+        return key == format!("{host}.{seat}.{repo}-{issue}{suffix}");
+    }
+    let mut expected = format!("{host}={repo}={issue}");
+    if let Some(kind) = tree["kind"].as_str().filter(|&kind| kind != "task") {
+        write!(expected, "={kind}").unwrap();
+    }
+    key == expected
+}
+fn valid_turn(b: &Value) -> bool {
+    let notes = rows(&b["notes"]);
+    // A probe has no note or trigger and emits only its end.
+    if notes.is_empty() {
+        return b["note"].is_null()
+            && rows(&b["trigger"]).is_empty()
+            && matches!(text(&b["phase"]), "ended" | "failed" | "round-end-done")
+            && !(b["override"].is_string() && b["from_turn"].is_string());
+    }
+    // A new note can start at the head left by an earlier turn.
+    // Only the separate round-end-done record must have no admissions.
+    !b["override"].is_string() && b["phase"] != "round-end-done"
+}
+
+fn has_note_evidence(msg: &Message) -> bool {
+    matches!(msg.env.kind.as_str(), "evt.bridge.turn" | "evt.bridge.note")
+        || (msg.env.kind == "evt.coordinator.decision"
+            && msg.body["state"] == "applied"
+            && msg.body["note"].is_object())
+}
+
+fn same_note_field(key: &str, a: &Value, b: &Value) -> bool {
+    a == b
+        || (key == "from"
+            && a.is_object()
+            && b.is_object()
+            && fleet::address(a) == fleet::address(b))
+}
+
+// An admission names the note by id. The cause and trigger can supply
+// missing NOTE evidence, but must agree on both identity and task.
+fn admitted_notes(
+    e: &Event,
+    prior: Option<&tasks::Admissions>,
+    start: Option<&tasks::Admissions>,
+    deliveries: &BTreeMap<String, delivery::Delivery>,
+) -> Option<Vec<Value>> {
+    let b = e.b;
+    let mut notes: Vec<_> = rows(&b["notes"])
+        .iter()
+        .map(|n| pick(n, &["id", "seq", "kind", "from"]))
+        .collect();
+    // The same turn must name its original admissions. An end may omit
+    // their optional fields, but cannot replace a known id or fact.
+    if start.is_some_and(|s| s.len() != notes.len()) {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for note in &mut notes {
+        let id = text(&note["id"]).to_owned();
+        if let Some(delivery) = deliveries.get(&id) {
+            delivery.check_turn(e, note)?;
+        }
+        if let Some(start) = start {
+            start.get(&id)?.complete(note)?;
+        }
+        if let Some(evidence) = prior.and_then(|p| p.get(&id)) {
+            evidence.complete(note)?;
+        }
+        if !ids.insert(id) {
+            return None;
+        }
+    }
+    let task = e.task();
+    let mut sources = Vec::new();
+    if let Some(cause) = b.get("note") {
+        sources.push((cause, false));
+    }
+    for source in rows(&b["trigger"]) {
+        if let Some(t) = &task
+            && (source["repo"].as_str().is_some_and(|r| r != t.repo)
+                || source["issue"].as_u64().is_some_and(|n| n != t.issue)
+                || Task::read(&source["to"]).is_some_and(|other| other != *t))
+        {
+            return None;
+        }
+        sources.push((source, true));
+    }
+
+    // An exact place wins. Otherwise a more specific source can force
+    // another match, so defer ambiguous sources until no progress is possible.
+    while !sources.is_empty() {
+        let mut deferred = Vec::new();
+        for &(source, trigger) in &sources {
+            // A zero trigger has no NOTE place to contribute.
+            let known = source["seq"] != 0;
+            let exact = known && notes.iter().any(|n| n["seq"] == source["seq"]);
+            let mut candidates = notes.iter_mut().filter(|n| {
+                let place_matches = if exact {
+                    n["seq"] == source["seq"]
+                } else {
+                    !known || n["seq"].is_null()
+                };
+                place_matches
+                    && ["kind", "from"]
+                        .iter()
+                        .all(|&k| n[k].is_null() || same_note_field(k, &n[k], &source[k]))
+            });
+            let note = candidates.next()?;
+            if candidates.next().is_some() {
+                deferred.push((source, trigger));
+                continue;
+            }
+            if known {
+                note["seq"] = source["seq"].clone();
+            }
+            extend(note, pick(source, &["kind", "from"]));
+            if trigger {
+                extend(note, pick(source, &["to", "at"]));
+            }
+        }
+        if deferred.len() == sources.len() {
+            return None;
+        }
+        sources = deferred;
+    }
+    Some(notes)
+}
+
+fn directed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "review" | "signoff" | "assign" | "sendback" | "debug" | "write-tests" | "pin"
+    )
+}
+
+// The coordinator owns these kinds even when the bridge no longer
+// has the original envelope to supply the sender.
+fn coordinator_note(kind: &str) -> bool {
+    directed(kind) || matches!(kind, "closed" | "landed")
+}
+
+// A control seat's name is also its legacy address. Never parse the
+// written names of workers or topics to infer their parts.
+fn control_name(parts: &Value) -> Option<&str> {
+    parts["name"]
+        .as_str()
+        .filter(|_| matches!(text(&parts["kind"]), "control" | "topic"))
+}
+
+// A task topic uses its control seat's inbox. The task is checked
+// separately, and the fleet and turn keys still name the actual topic.
+fn note_address(parts: &Value) -> String {
+    match control_name(parts) {
+        Some(name) => format!("control.{}", token(name)),
+        None => fleet::address(parts),
+    }
+}
+
+#[derive(Clone, Default)]
+struct Recipient {
+    name: Option<String>,
+    parts: Option<String>,
+}
+
+impl Recipient {
+    fn read(e: &Event, note: &Value) -> Option<Self> {
+        let (name, parts) = if e.kind == "evt.coordinator.decision" {
+            (e.b["to"].as_str(), &e.b["worker"])
+        } else {
+            let legacy = e.msg.env.seat.as_deref();
+            let to = &note["to"];
+            let seat = &e.b["seat"];
+            if (to.is_object() && note_address(to) != note_address(seat))
+                || (to.is_string() && legacy.is_some_and(|s| to != s))
+            {
+                return None;
+            }
+            (to.as_str().or(legacy), seat)
+        };
+        let control = control_name(parts);
+        if name.zip(control).is_some_and(|(a, b)| a != b) {
+            return None;
+        }
+        Some(Self {
+            name: name.or(control).map(str::to_owned),
+            parts: parts.is_object().then(|| note_address(parts)),
+        })
+    }
+
+    fn agrees(&self, other: &Self) -> bool {
+        self.name
+            .as_ref()
+            .zip(other.name.as_ref())
+            .is_none_or(|(a, b)| a == b)
+            && self
+                .parts
+                .as_ref()
+                .zip(other.parts.as_ref())
+                .is_none_or(|(a, b)| a == b)
+    }
+}
+
+type TurnKey = (String, String);
+
+#[derive(Default)]
+struct Picture {
+    through: u64,
+    writer: u64,
+    retry_after: Option<u64>,
+    ids: BTreeMap<String, u64>,
+    docs: BTreeMap<String, Value>,
+    dirty: BTreeSet<String>,
+    work: BTreeMap<Task, tasks::Work>,
+    note_tasks: BTreeMap<String, Task>,
+    note_places: BTreeMap<u64, String>,
+    inbox: BTreeMap<String, (TurnKey, tasks::NoteEvidence)>,
+    recipients: BTreeMap<String, Recipient>,
+    deliveries: BTreeMap<String, delivery::Delivery>,
+    turn_starts: BTreeMap<TurnKey, tasks::Admissions>,
+    table: pipeline::Table,
+    fleet: fleet::Fleet,
+    threads: BTreeMap<Task, thread::Thread>,
+    running: BTreeMap<(String, String), Task>,
+}
+fn turn_key(e: &Event) -> TurnKey {
+    (fleet::address(&e.b["seat"]), text(&e.b["id"]).into())
+}
+
+impl Picture {
+    fn admissions(&self, e: &Event) -> Option<Vec<Value>> {
+        if e.kind == "evt.bridge.note" {
+            self.notice(e)?;
+            return Some(Vec::new());
+        }
+        let task = e.task();
+        let prior = task
+            .as_ref()
+            .and_then(|t| self.work.get(t))
+            .map(|work| &work.evidence);
+        let mut notes = if e.kind == "evt.coordinator.decision" {
+            let mut note = pick(&e.b["note"], &["id", "seq"]);
+            note["kind"] = e.b["action"].clone();
+            if let Some(known) = prior.and_then(|p| p.get(text(&note["id"]))) {
+                known.complete(&mut note)?;
+            }
+            vec![note]
+        } else {
+            admitted_notes(
+                e,
+                prior,
+                self.turn_starts.get(&turn_key(e)),
+                &self.deliveries,
+            )?
+        };
+        // NOTE has one stream across all tasks. An ID can be admitted
+        // before its place is known, so check both identities independently.
+        let mut places = BTreeSet::new();
+        for note in &mut notes {
+            // Only the matching seat and turn can complete inbox evidence.
+            // An unrelated end must not borrow the original admissions.
+            if let Some((key, evidence)) = self.inbox.get(text(&note["id"])) {
+                if task.is_some() || *key != turn_key(e) {
+                    return None;
+                }
+                evidence.complete(note)?;
+            }
+            let id = text(&note["id"]);
+            if self
+                .note_tasks
+                .get(id)
+                .is_some_and(|owner| Some(owner) != task.as_ref())
+            {
+                return None;
+            }
+            let kind = text(&note["kind"]);
+            let delivery = self.deliveries.get(id);
+            let decision = e.kind == "evt.coordinator.decision";
+            if decision && let Some(delivery) = delivery {
+                delivery.check_decision(e, kind)?;
+            }
+            if delivery.is_some_and(|d| d.moved)
+                && (coordinator_note(kind) || note["from"] == "coordinator")
+            {
+                return None;
+            }
+            if kind.is_empty() || directed(kind) {
+                let recipient = Recipient::read(e, note)?;
+                if decision && delivery.is_some_and(|d| !d.origin.agrees(&recipient)) {
+                    return None;
+                }
+                if self
+                    .recipients
+                    .get(id)
+                    .is_some_and(|known| !known.agrees(&recipient))
+                {
+                    return None;
+                }
+            }
+            if let Some(seq) = note["seq"].as_u64()
+                && (!places.insert(seq)
+                    || self.note_places.get(&seq).is_some_and(|known| known != id))
+            {
+                return None;
+            }
+        }
+        Some(notes)
+    }
+
+    fn reserve_notes(&mut self, e: &Event) {
+        let task = e.task();
+        for note in &e.admitted {
+            let id = text(&note["id"]);
+            if let Some(t) = &task {
+                // Only the task fold knows which binding admitted this NOTE.
+                if !self
+                    .work
+                    .get(t)
+                    .is_some_and(|w| w.evidence.contains_key(id))
+                {
+                    continue;
+                }
+                self.note_tasks.insert(id.into(), t.clone());
+            } else {
+                self.inbox
+                    .entry(id.into())
+                    .or_insert_with(|| (turn_key(e), tasks::NoteEvidence::default()))
+                    .1
+                    .observe(note, text(&note["kind"]), true);
+            }
+            if let Some(seq) = note["seq"].as_u64() {
+                self.note_places.insert(seq, id.into());
+            }
+            let kind = text(&note["kind"]);
+            if e.kind == "evt.bridge.turn"
+                && let Some(delivery) = self.deliveries.get_mut(id)
+            {
+                delivery.turn = Some(text(&e.b["id"]).into());
+            }
+            if (kind.is_empty() || directed(kind))
+                && let Some(recipient) = Recipient::read(e, note)
+            {
+                let known = self.recipients.entry(id.into()).or_default();
+                if let Some(name) = recipient.name {
+                    known.name = Some(name);
+                }
+                if let Some(parts) = recipient.parts {
+                    known.parts = Some(parts);
+                }
+            }
+        }
+    }
+
+    // Retain the start for this seat and turn, including taskless inboxes.
+    fn track_turn(&mut self, e: &Event) {
+        let key = turn_key(e);
+        match text(&e.b["phase"]) {
+            "started" => {
+                let mut evidence = tasks::Admissions::new();
+                for note in &e.admitted {
+                    evidence
+                        .entry(text(&note["id"]).into())
+                        .or_default()
+                        .observe(note, text(&note["kind"]), true);
+                }
+                self.turn_starts.insert(key, evidence);
+            }
+            "ended" | "failed" => {
+                self.turn_starts.remove(&key);
+            }
+            _ => {}
+        }
+    }
+
+    fn publish(&mut self, key: String, v: Value) {
+        if self.docs.get(&key) != Some(&v) {
+            self.dirty.insert(key.clone());
+            self.docs.insert(key, v);
+        }
+    }
+    // False means earlier evidence invalidated an indexed NOTE event.
+    async fn fold(&mut self, hub: &dyn Hub, e: &mut Event<'_>) -> Result<bool> {
+        self.through = e.msg.place.seq;
+        if self.ids.contains_key(&e.msg.env.id) {
+            return Ok(true);
+        }
+        self.ids.insert(e.msg.env.id.clone(), self.through);
+        let mut changes = BTreeMap::new();
+        if e.kind.ends_with(".override")
+            && e.b["way"] == "skip"
+            && e.b["outcome"] == "done"
+            && let Some(id) = e.b["item"]["id"]
+                .as_str()
+                .filter(|s| hgl_ai_kit::hub::is_id(s))
+        {
+            if let Some(seq) = self.ids.get(id)
+                && let Some(doc) = hub.doc_get(&format!("doc.state.event.{seq:020}")).await?
+            {
+                self.fleet.skip(e, *seq, wire(&doc.value).clone());
+            } else if let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? {
+                // Even when the first index write failed, the kit keeps
+                // state's original wire and place for every unit's skip.
+                let aside: hgl_ai_kit::way::Aside = serde_json::from_value(doc.value)?;
+                ensure!(
+                    aside.message().map_err(anyhow::Error::msg)?.env.id == id
+                        && aside.place.stream == EVENTS
+                        && (1..e.msg.place.seq).contains(&aside.place.seq),
+                    "invalid state aside"
+                );
+                self.fleet.skip(e, aside.place.seq, aside.message);
+            }
+        }
+        if e.kind == "evt.bridge.note" {
+            let Some(delivery) = self.notice(e) else {
+                return Ok(false);
+            };
+            self.deliveries.insert(text(&e.b["note"]).into(), delivery);
+        } else if has_note_evidence(e.msg) {
+            // Earlier evidence may become visible on out-of-order replay.
+            // Reject contradictions before changing either the seat or task.
+            let Some(notes) = self.admissions(e) else {
+                return Ok(false);
+            };
+            e.admitted = notes;
+            if e.kind == "evt.bridge.turn" {
+                self.track_turn(e);
+            }
+        }
+        let mut tasks = self.fleet.fold(e, &mut changes);
+        if let Some(t) = e.task() {
+            tasks.insert(t);
+        }
+        // PR history can identify an earlier owner. A NOTE belongs only
+        // to the task named by its decision, delivery or turn.
+        let pr = e.pr();
+        let previous = pr.as_ref().and_then(|key| self.table.open_owner(key));
+        let mut refresh = BTreeSet::new();
+        if let Some(t) = self.table.fold(e, &mut changes)
+            && !matches!(
+                e.kind,
+                "evt.coordinator.decision" | "evt.bridge.note" | "evt.bridge.turn"
+            )
+        {
+            tasks.insert(t);
+        }
+        // Progress can identify a waiting task even if the result did
+        // not name an issue. Reconcile those waits when an ownerless
+        // PR closes or first acquires an owner.
+        if previous.is_none()
+            && let Some(key) = &pr
+            && (self.table.closed(key) || self.table.open_owner(key).is_some())
+        {
+            for (t, work) in &self.work {
+                if t.repo == key.0 && work.waiting_on_pr(key.1) {
+                    refresh.insert(t.clone());
+                }
+            }
+        }
+        // A completion need only name the work. The earlier progress
+        // or start already associated it with the task.
+        match e.kind {
+            "evt.builder.progress" | "evt.tester.progress" => {
+                if let Some(t) = e.task() {
+                    self.running
+                        .insert((e.unit.into(), text(&e.b["work"]["id"]).into()), t);
+                }
+            }
+            "evt.tester.run" => {
+                let key = (e.unit.into(), text(&e.b["run"]).into());
+                if e.b["event"] == "ended" {
+                    tasks.extend(self.running.remove(&key));
+                } else if let Some(t) = e.task() {
+                    self.running.insert(key, t);
+                }
+            }
+            "evt.builder.built"
+            | "evt.builder.not_run"
+            | "evt.tester.verdict"
+            | "evt.tester.not_run" => {
+                // A not-run attempt is no longer running. An explicit
+                // replacement still identifies its outstanding work wait
+                // even if neither a PR nor a base commit was supplied.
+                if let Some(id) = e.b["replaces"].as_str() {
+                    let repo = e.about["repo"].as_str().or(e.b["repo"].as_str());
+                    for (t, work) in &self.work {
+                        if repo == Some(t.repo.as_str()) && work.waiting_on(id) {
+                            refresh.insert(t.clone());
+                        }
+                    }
+                }
+                for id in [&e.b["id"], &e.b["replaces"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                {
+                    tasks.extend(self.running.remove(&(e.unit.to_owned(), id.to_owned())));
+                }
+            }
+            _ => {}
+        }
+        // A replacement can settle another PR by build ID alone. Refresh
+        // its gate and any displaced owner without attributing the event
+        // itself to those tasks.
+        refresh.extend(
+            changes
+                .iter()
+                .filter(|(k, _)| k.starts_with("doc.state.pr."))
+                .filter_map(|(_, doc)| Task::read(&doc["task"]))
+                .chain(previous),
+        );
+        for t in refresh.difference(&tasks) {
+            if let Some(work) = self.work.get_mut(t) {
+                work.refresh_pr(t, e, &self.fleet, &self.table, &mut changes);
+            }
+        }
+        for t in tasks {
+            let work = self.work.entry(t.clone()).or_default();
+            work.fold(&t, e, &self.fleet, &self.table, &mut changes);
+            if matches!(
+                e.kind,
+                "evt.forge.issue" | "evt.forge.comment" | "evt.forge.review"
+            ) {
+                self.threads
+                    .entry(t.clone())
+                    .or_default()
+                    .fold(&t, e, &mut changes);
+            }
+        }
+        if !e.admitted.is_empty() && self.fleet.current(e) {
+            self.reserve_notes(e);
+        }
+        for (key, doc) in changes {
+            let kind = key.split('.').nth(2).context("invalid projection key")?;
+            let version = if matches!(kind, "seat" | "thread") {
+                2
+            } else {
+                1
+            };
+            ensure!(
+                schema::accepts(&format!("doc.state.{kind}.v{version}"), &doc),
+                "invalid {kind} projection"
+            );
+            self.publish(key, doc)
+        }
+        Ok(true)
+    }
+}
+
+// Old index entries contain just the message. A new entry stays pending
+// until all its projections succeed. Keep its original time across the CAS.
+fn wire(v: &Value) -> &Value {
+    v.get("message").unwrap_or(v)
+}
+enum Disposition {
+    Skip,
+    Unskip,
+    Refused,
+}
+fn disposition(msg: &Message) -> Option<(&str, Disposition)> {
+    if msg.env.kind != "evt.state.override" {
+        return None;
+    }
+    let id = msg.body["item"]["id"].as_str()?;
+    match (text(&msg.body["way"]), text(&msg.body["outcome"])) {
+        ("skip", "done") => Some((id, Disposition::Skip)),
+        ("unskip", "done") => Some((id, Disposition::Unskip)),
+        ("unskip", "refused") => Some((id, Disposition::Refused)),
+        _ => None,
+    }
+}
+
+// Between the handler and the override record the kit's aside records
+// the outcome. A failed attempt can still have committed its index CAS.
+async fn retry_applied(hub: &dyn Hub, id: &str, matches_skip: bool) -> Result<bool> {
+    let Some(doc) = hub.doc_get(&format!("doc.state.aside.{id}")).await? else {
+        // Direct deliveries only have the EVT evidence.
+        return Ok(matches_skip);
+    };
+    let aside: hgl_ai_kit::way::Aside = serde_json::from_value(doc.value)?;
+    // A previous refusal can reach the EVT consumer after a later
+    // request has already succeeded. The kit knows which attempt won.
+    Ok(aside.unskip.is_some_and(|take| take.given))
+}
+
+const WRITER: &str = "doc.state.event.writer";
+async fn owns(hub: &dyn Hub, writer: u64) -> Result<bool> {
+    Ok(hub
+        .doc_get(WRITER)
+        .await?
+        .is_some_and(|d| d.revision.0 == writer))
+}
+async fn check_writer(hub: &dyn Hub, writer: u64) -> Result<()> {
+    ensure!(owns(hub, writer).await?, "another writer took over replay");
+    Ok(())
+}
+
+// Claim a new generation before scanning. Compare it after reading the
+// previous row, then CAS that revision. An older writer cannot overwrite
+// a correction even when both covered the same last stream place.
+async fn restore(hub: &dyn Hub, delivering: Option<u64>) -> Result<Picture> {
+    let writer = rebuild::claim_writer(hub, false).await?.0;
+    let mut picture = Picture {
+        writer,
+        ..Default::default()
+    };
+    replay(hub, &mut picture, delivering, None).await?;
+    Ok(picture)
+}
+
+// Cold NOTE validation uses only the earlier fold. It must not claim
+// the writer, index the event or repair any documents.
+async fn replay(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    delivering: Option<u64>,
+    before: Option<u64>,
+) -> Result<()> {
+    let mut keys = hub.doc_keys("doc.state.event.").await?;
+    keys.sort();
+    let mut history = Vec::new();
+    let mut decisions = BTreeMap::new();
+    let mut excluded = BTreeMap::new();
+    for key in keys.into_iter().filter(|k| k != WRITER) {
+        let seq = key.rsplit('.').next().unwrap().parse()?;
+        if before.is_some_and(|limit| seq >= limit) {
+            break;
+        }
+        let doc = hub.doc_get(&key).await?.context("missing event")?;
+        let msg = Message::decode(
+            &serde_json::to_vec(wire(&doc.value))?,
+            Place::new(EVENTS, seq),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let at = doc.value["at"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| utc_stamp(doc.created));
+        let applied = doc.value["pending"] != true || Some(seq) == delivering;
+        if applied && let Some((id, outcome)) = disposition(&msg) {
+            // A refusal only fences provisional retries of an outstanding
+            // skip. It cannot undo a completed unskip or create a new skip.
+            if !matches!(outcome, Disposition::Refused)
+                || matches!(decisions.get(id), Some((false, _, _)))
+            {
+                decisions.insert(
+                    id.to_owned(),
+                    (
+                        matches!(outcome, Disposition::Unskip),
+                        seq,
+                        msg.env.id.clone(),
+                    ),
+                );
+            }
+        }
+        history.push((at, msg, applied, doc.value["retried_after"].as_u64()));
+    }
+    // Resolve skips before discovering links. An unskip puts the original
+    // event at its place, even if its first attempt never committed.
+    for (_, msg, applied, retried) in &mut history {
+        if let Some((take, skip, id)) = decisions.get(&msg.env.id) {
+            // The kit gives the original to handle before recording unskip.
+            // A successful retry must also survive a restart in that gap.
+            let retry = delivering == Some(msg.place.seq);
+            *applied = *take
+                || retry
+                || (retried.is_some()
+                    && retry_applied(hub, &msg.env.id, *retried == Some(*skip)).await?);
+            if !take && retry {
+                picture.retry_after = Some(*skip);
+            }
+            if !*applied {
+                excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
+            }
+        }
+    }
+    // Only the ordered fold knows which admissions survived binding changes.
+    // If it rejects a discovered link, discard the provisional picture and
+    // discover again. Each such pass removes at least one event permanently
+    // from this replay. No rows are published until the links agree.
+    loop {
+        let mut heads = pipeline::Heads::default();
+        for (at, msg, applied, _) in &history {
+            if *applied {
+                picture
+                    .table
+                    .discover(&Event::new(msg, at.clone()), &mut heads);
+            }
+        }
+        let mut rediscover = false;
+        for (at, msg, applied, _) in &mut history {
+            if *applied {
+                let mut event = Event::new(msg, at.clone());
+                if !picture.fold(hub, &mut event).await? {
+                    *applied = false;
+                    rediscover |= event.pr().is_some() && event.task().is_some();
+                    excluded.insert(msg.env.id.clone(), event.folded);
+                }
+            } else {
+                // Keep the original wire available for the unit's aside.
+                picture.through = msg.place.seq;
+                picture.ids.insert(msg.env.id.clone(), msg.place.seq);
+            }
+        }
+        if !rediscover {
+            break;
+        }
+        *picture = Picture {
+            writer: picture.writer,
+            retry_after: picture.retry_after,
+            ..Default::default()
+        };
+    }
+    if before.is_none() {
+        repair_partial(hub, picture, &excluded).await?;
+    }
+    Ok(())
+}
+
+// Replay already replaces keys that still have contributors. A failed
+// first write can leave any family (including continuation parts) behind.
+// Without hub deletion retain only the required identity, mark it withdrawn
+// and hide it from readers until it has a real contributor again.
+async fn repair_partial(
+    hub: &dyn Hub,
+    picture: &mut Picture,
+    excluded: &BTreeMap<String, Value>,
+) -> Result<()> {
+    let last_excluded = excluded.values().max_by_key(|v| v["place"].as_u64());
+    for kind in ["thread", "timeline", "task", "pr", "seat", "host", "unit"] {
+        // A more precise PR link can move a review and its comments even
+        // when no event was skipped. Retire obsolete parts in the same pass.
+        if last_excluded.is_none() && !matches!(kind, "thread" | "timeline") {
+            continue;
+        }
+        for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
+            if picture.docs.contains_key(&key) {
+                continue;
+            }
+            let Some(old) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            // An excluded link can orphan a review with a different
+            // folded id. Only withdraw rows covered by this replay.
+            let previous = &old.value["folded"];
+            let id = text(&previous["id"]);
+            if old.value["withdrawn"] == true
+                || !picture
+                    .ids
+                    .get(id)
+                    .is_some_and(|seq| previous["place"] == *seq)
+            {
+                continue;
+            }
+            let folded = excluded.get(id).or(last_excluded).unwrap_or(previous);
+            let mut v = pick(
+                &old.value,
+                match kind {
+                    "host" => &["host"],
+                    "unit" => &["unit"],
+                    "pr" => &["repo", "number", "head"],
+                    "seat" => &[
+                        "parts", "role", "runtime", "model", "family", "binding", "task",
+                    ],
+                    _ => &["repo", "issue", "part"],
+                },
+            );
+            match kind {
+                "timeline" => v["rows"] = json!([]),
+                "pr" => v["closed"] = json!(true),
+                "seat" => v["state"] = json!("cleared"),
+                _ => {}
+            }
+            v["withdrawn"] = json!(true);
+            v["folded"] = folded.clone();
+            picture.publish(key, v);
+        }
+    }
+    Ok(())
+}
+
+// v2 tasks::keep and coord::publish. Publish the timeline before its task,
+// and parts before their count. A restart repairs any interrupted prefix.
+async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
+    let mut keys: Vec<_> = picture.dirty.iter().collect();
+    keys.sort_by_key(|k| {
+        (
+            k.starts_with("doc.state.task."),
+            std::cmp::Reverse(k.matches('.').count()),
+        )
+    });
+    for k in keys {
+        let new = &picture.docs[k];
+        let old = hub.doc_get(k).await?;
+        check_writer(hub, picture.writer).await?;
+        match old {
+            Some(old) if old.value == *new => continue,
+            Some(old) => {
+                ensure!(
+                    old.value["folded"]["place"].as_u64() <= Some(picture.through),
+                    "newer fold already published"
+                );
+                hub.doc_update(k, new.clone(), old.revision).await?;
+            }
+            None => {
+                hub.doc_create(k, new.clone()).await?;
+            }
+        }
+    }
+    picture.dirty.clear();
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Projector(Mutex<Option<Picture>>);
+
+impl Projector {
+    async fn apply(&self, hub: &dyn Hub, msg: &Message) -> Result<Handled> {
+        let mut slot = self.0.lock().await;
+        if has_note_evidence(msg) {
+            let e = Event::new(msg, String::new());
+            let mut prefix = Picture::default();
+            let prior = match slot.as_ref() {
+                Some(p) if p.through < msg.place.seq && owns(hub, p.writer).await? => p,
+                _ => {
+                    replay(hub, &mut prefix, None, Some(msg.place.seq)).await?;
+                    &prefix
+                }
+            };
+            if prior.admissions(&e).is_none() {
+                return Ok(Handled::Refused(
+                    "inconsistent or ambiguous NOTE evidence".into(),
+                ));
+            }
+        }
+        let key = format!("doc.state.event.{:020}", msg.place.seq);
+        let created = match hub
+            .doc_create(&key, json!({"message":msg.to_json(),"pending":true}))
+            .await
+        {
+            Ok(_) => true,
+            Err(HubError::Conflict { .. }) => false,
+            Err(err) => return Err(err.into()),
+        };
+        let saved = hub.doc_get(&key).await?.context("missing event")?;
+        ensure!(
+            *wire(&saved.value) == msg.to_json(),
+            "EVT place reused by a different event"
+        );
+        let mut e = Event::new(
+            msg,
+            saved.value["at"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| utc_stamp(saved.created)),
+        );
+        if let Some(previous) = slot.as_ref()
+            && !owns(hub, previous.writer).await?
+        {
+            *slot = None;
+        }
+        let mut picture = match slot.take() {
+            Some(mut p)
+                if created
+                    && msg.place.seq > p.through
+                    && disposition(msg).is_none()
+                    && !p.table.needs_discovery(&e) =>
+            {
+                ensure!(
+                    p.fold(hub, &mut e).await?,
+                    "NOTE evidence changed after validation"
+                );
+                p
+            }
+            _ => restore(hub, Some(msg.place.seq)).await?,
+        };
+        publish(hub, &mut picture).await?;
+        let retry = picture.retry_after.take();
+        if saved.value["pending"] == true || retry.is_some() {
+            check_writer(hub, picture.writer).await?;
+            hub.doc_update(
+                &key,
+                json!({"message":msg.to_json(),"at":e.at,"retried_after":retry}),
+                saved.revision,
+            )
+            .await?;
+        }
+        // A successor can have scanned our pending entry while its
+        // commit was in flight and restored the pre-delivery picture.
+        if !owns(hub, picture.writer).await? {
+            // During an unskip the kit cannot mark this attempt given
+            // until we return Done. Include it in our own takeover replay.
+            picture = restore(hub, retry.map(|_| msg.place.seq)).await?;
+            picture.retry_after = None;
+            publish(hub, &mut picture).await?;
+            check_writer(hub, picture.writer).await?;
+        }
+        *slot = Some(picture);
+        Ok(Handled::Done)
+    }
+    async fn rebuild(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<Changed> {
+        let mut guard = self.0.lock().await;
+        *guard = None;
+        rebuild::run(hub, req, ov).await
+    }
+}
+#[async_trait::async_trait]
+impl Unit for Projector {
+    async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        if !Event::new(msg, String::new()).valid() {
+            return Handled::Refused("invalid event".into());
+        }
+        match self.apply(ctx.hub.as_ref(), msg).await {
+            Ok(handled) => handled,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        if !schema::accepts("override.state.v1", &req.body) {
+            return WayOutcome::Refused("invalid rebuild".into());
+        }
+        match self.rebuild(ctx.hub.as_ref(), req, ov).await {
+            Ok(c) => WayOutcome::Done(c),
+            Err(e) => WayOutcome::Refused(e.to_string()),
+        }
+    }
+}
+pub async fn start(hub: Arc<dyn Hub>) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
+    // Repair interrupted writes even on a quiet stream. Do this before
+    // announcing up so a deployed reader never races startup recovery.
+    let mut picture = restore(hub.as_ref(), None).await.map_err(start_error)?;
+    publish(hub.as_ref(), &mut picture)
+        .await
+        .map_err(start_error)?;
+    Service::new("state", env!("CARGO_PKG_VERSION"), hub)
+        .consume(&schema::events())
+        .ways(&["rebuild"])
+        .start(Projector(Mutex::new(Some(picture))))
+        .await
+}
+fn start_error(e: anyhow::Error) -> HubError {
+    e.downcast::<HubError>()
+        .unwrap_or_else(|e| HubError::Invalid(e.to_string()))
+}

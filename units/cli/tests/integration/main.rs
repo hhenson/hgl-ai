@@ -1,0 +1,190 @@
+//! The built front with an isolated install root. No hub or other unit is linked.
+
+mod closed_stdout;
+mod non_utf8_args;
+#[path = "../support/mod.rs"]
+mod support;
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use hgl_ai_kit::testing::{command_player::CommandPlayer, player::Contracts};
+use serde_json::{Value, json};
+use support::{examples, install};
+
+hgl_ai_kit::command_player_test!();
+
+const RUN: &str = "cmd.cli.run.v1";
+
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/hgl-ai");
+    }
+    env!("CARGO_BIN_EXE_hgl-ai").into()
+}
+
+fn cli(root: &Path) -> Command {
+    let mut command = Command::new(binary());
+    command.env("HGL_AI_ROOT", root).env_remove("HGL_AI_CONFIG");
+    command
+}
+
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn installed_programs_answer_from_the_examples() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let roots = examples(root);
+    let player = |unit, group| {
+        let path = install(root, unit, &[group]);
+        let player = CommandPlayer::new(&roots, RUN, path.parent().unwrap()).unwrap();
+        fs::copy(player.program(), path).unwrap();
+        player
+    };
+    let owner = player("owner", "thread");
+    let deploy = player("deploy", "deploy");
+    for example in Contracts::open(&roots).unwrap().examples(RUN).unwrap().0 {
+        let args: Vec<String> = serde_json::from_value(example.value["args"].clone()).unwrap();
+        let output = cli(root).args(&args).output().unwrap();
+        assert_eq!(
+            json!(output.status.code()),
+            example.value["exit"],
+            "{args:?}: {output:?}"
+        );
+        if let Some(unit) = example.value.get("unit") {
+            let runs = if unit == "owner" {
+                owner.runs()
+            } else {
+                deploy.runs()
+            };
+            assert_eq!(
+                runs.last().unwrap()["args"],
+                json!(args.iter().filter(|a| *a != "--json").collect::<Vec<_>>())
+            );
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                example.value["result"]
+            );
+        }
+    }
+    assert_eq!(owner.runs().len(), 4);
+    assert_eq!(deploy.runs().len(), 1);
+}
+
+#[test]
+fn the_binary_discovers_a_new_unit_beside_its_bin_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("bin")).unwrap();
+    let path = root.join("bin/hgl-ai");
+    fs::copy(binary(), &path).unwrap();
+    let help = || {
+        let output = Command::new(&path)
+            .env_remove("HGL_AI_ROOT")
+            .arg("help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!help().contains("restart"));
+    script(&install(root, "deploy", &["deploy", "restart"]), "exit 3");
+    assert!(help().contains("restart (deploy)"));
+    let output = Command::new(path)
+        .env_remove("HGL_AI_ROOT")
+        .arg("restart")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn no_program_or_two_owners_runs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = install(root, "owner", &["thread"]);
+    let refused = |expected| {
+        let output = cli(root)
+            .args(["thread", "list", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["error"], expected);
+    };
+    refused("no program");
+    script(&path, "exit 42");
+    script(&install(root, "console", &["thread"]), "exit 42");
+    refused("group of two units");
+    let help = cli(root).args(["help", "--json"]).output().unwrap();
+    assert_eq!(help.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&help.stdout).unwrap();
+    assert_eq!(
+        result["conflicts"],
+        json!([{"group":"thread", "units":["console", "owner"]}])
+    );
+}
+
+#[test]
+fn original_arguments_environment_and_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    script(
+        &install(root, "owner", &["thread"]),
+        r#"
+printf '%s\n' "$@"
+printf '%s\n' "$HGL_AI_CONFIG" >&2
+cat
+exit 7"#,
+    );
+    for args in [
+        vec![
+            "--config", "deploy", "--json", "thread", "list", "--", "--json", "",
+        ],
+        vec!["--config=a file", "thread", "--help", "--version", "--json"],
+        vec!["thread", "list", "--config", "two words", "--json"],
+        vec!["help", "thread", "list"],
+    ] {
+        let mut child = cli(root)
+            .env("HGL_AI_CONFIG", "inherited")
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"input").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(7), "{out:?}");
+        assert_eq!(out.stdout, format!("{}\ninput", args.join("\n")).as_bytes());
+        assert_eq!(out.stderr, b"inherited\n");
+    }
+}
+
+#[test]
+fn unreachable_hub_is_status_10() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for group in ["state", "build"] {
+        script(
+            &install(root, group, &[group]),
+            "echo 'hub unreachable' >&2\nexit 10",
+        );
+    }
+    for args in [&["state", "get", "prs"][..], &["build", "watch"]] {
+        let o = cli(root).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(10), "{err}");
+        assert!(err.contains("hub unreachable"), "{err}");
+    }
+}

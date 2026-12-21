@@ -53,6 +53,7 @@ hex.workspace = true
 
 [dev-dependencies]
 async-nats.workspace = true
+futures.workspace = true
 hgl-ai-config = { workspace = true, features = ["test-profile"] }
 hgl-ai-test-hub.workspace = true
 

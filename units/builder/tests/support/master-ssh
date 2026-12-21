@@ -1,0 +1,18 @@
+#!/bin/sh
+# Stand in for an ssh master. Remain blocked on the pipe until Conn closes us.
+set -eu
+dir=${0%/*}
+case " $* " in
+  *" ControlMaster=yes "*)
+    dial=alias
+    for arg do
+      case "$arg" in HostName=*) dial=${arg#HostName=} ;; esac
+    done
+    printf '%s\n' "$dial" >> "$dir/dials"
+    [ "$dial" = alias ] || [ ! -e "$dir/lan-down" ] || exit 255
+    mkfifo "$dir/hold"
+    : > "$dir/ready"
+    read -r command < "$dir/hold" ;;
+  *" -O exit "*) rm -f "$dir/ready" "$dir/hold" ;;
+  *) test -f "$dir/ready" ;;
+esac

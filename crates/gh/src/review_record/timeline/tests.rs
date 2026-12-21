@@ -459,6 +459,21 @@ fn every_step(id: &str) -> Summary {
     run
 }
 
+#[test]
+fn an_interrupted_attempt_does_not_end_the_gate() {
+    let mut records = Records::default();
+    records
+        .notes
+        .push(build_note(40, BUILD, json!({"full": true})));
+    records
+        .runs
+        .insert(BUILD.into(), summary("running", 10, Some(20)));
+    let found = assemble(&settings(), &pull(), &records);
+    let stamp = |stage| found.stages.iter().find(|l| l.stage == stage).unwrap().at;
+    assert_eq!(stamp(Stage::GateStarted), Some(at(10)));
+    assert_eq!(stamp(Stage::GateEnded), None);
+}
+
 fn gate_records(found: &Timeline) -> Vec<String> {
     found
         .stages

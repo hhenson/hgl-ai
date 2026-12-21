@@ -21,7 +21,7 @@ use tokio::sync::{oneshot, watch};
 use crate::clock::{Clock, UtcClock, utc_stamp, whole_second_up};
 use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
-    Revisions, SendReceipt, is_id, new_id,
+    Revisions, Seat, SendReceipt, is_host, is_id, new_id,
 };
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
@@ -132,6 +132,13 @@ pub trait Unit: Send + Sync + 'static {
         Handled::Refused(format!("{} is not read here", msg.env.kind))
     }
 
+    /// Read only. For a shared request on a per-host unit, return the host
+    /// that should act, or None to act here. Runs before the deadline check.
+    /// The kit never asks this of a named request, health or override.
+    async fn request_host(&self, _ctx: &Ctx, _msg: &Message) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// One request of the unit's own, `req.<unit>.<name>`. It may come twice.
     async fn request(&self, _ctx: &Ctx, msg: &Message) -> Reply {
         Reply::refused(format!("{} is not a request of this unit", msg.env.kind))
@@ -159,7 +166,9 @@ pub struct Status {
     pub answered: Vec<String>,
     /// The places of the requests that the kit cannot read: acknowledged, unanswered.
     pub unread: Vec<Place>,
-    /// The place of each request settled: answered, or acknowledged as unread.
+    /// Original and destination places of requests passed to another instance.
+    pub passed: Vec<(Place, Place)>,
+    /// The place of each request settled: answered, passed on or unread.
     pub settled: Vec<Place>,
     /// The ids of the overrides asked again later: another instance or request took
     /// them, or what they act on, first.
@@ -176,6 +185,7 @@ impl Status {
         last(&mut self.handled, keep);
         last(&mut self.answered, keep);
         last(&mut self.unread, keep);
+        last(&mut self.passed, keep);
         last(&mut self.settled, keep);
         last(&mut self.deferred, keep);
     }
@@ -188,6 +198,7 @@ pub struct Service {
     hub: Arc<dyn Hub>,
     filters: Vec<String>,
     ways: Vec<String>,
+    overrides: Vec<u32>,
     boot: Option<crate::Time>,
     host: Option<String>,
     started: Option<crate::Time>,
@@ -203,6 +214,7 @@ impl Service {
             hub,
             filters: Vec::new(),
             ways: Vec::new(),
+            overrides: vec![V],
             boot: None,
             host: way::host(),
             started: None,
@@ -220,6 +232,14 @@ impl Service {
     /// The unit's own ways, as its card lists them.
     pub fn ways(mut self, ways: &[&str]) -> Self {
         self.ways = ways.iter().map(|w| (*w).to_owned()).collect();
+        self
+    }
+
+    /// The major versions of `override.<unit>.v<N>` that the unit's `unit.toml` provides:
+    /// its `req.<unit>.override` is read at each, and refused at any other (v1 by
+    /// default).
+    pub fn override_versions(mut self, versions: &[u32]) -> Self {
+        self.overrides = versions.to_vec();
         self
     }
 
@@ -289,6 +309,7 @@ impl Service {
             unit: Arc::new(unit),
             version: self.version,
             ways: self.ways,
+            overrides: self.overrides,
             retry: self.retry,
             history: self.history.max(1),
             stuck: None,
@@ -302,9 +323,9 @@ impl Service {
                     std::future::pending::<()>().await;
                 }
             };
-            until_stopped(&gate, runner.run(requests, messages), stop)
-                .await
-                .unwrap_or(Ok(()))
+            // The runner holds several envelopes across awaits. Box it once per service.
+            let work = Box::pin(runner.run(requests, messages));
+            until_stopped(&gate, work, stop).await.unwrap_or(Ok(()))
         });
         Ok(Running {
             filters,
@@ -463,11 +484,20 @@ struct Runner<U> {
     unit: Arc<U>,
     version: String,
     ways: Vec<String>,
+    overrides: Vec<u32>,
     retry: chrono::Duration,
     history: usize,
     stuck: Option<Stuck>,
     status: watch::Sender<Status>,
     gate: Arc<Quiesce>,
+}
+
+/// Remember the first choice even if the shared delivery comes again to a
+/// different instance, or the unit's answer to request_host has changed.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Route {
+    host: String,
+    passed: bool,
 }
 
 const LATE: &str = "late: received after its until";
@@ -491,7 +521,12 @@ impl<U: Unit> Runner<U> {
                 r = requests.next() => match r {
                     Some(d) => {
                         let _unit = gate.unit().await;
-                        self.request(d?).await?;
+                        let mut d = d?;
+                        let original = d.instance.take().map(|hub| std::mem::replace(&mut self.ctx.hub, hub));
+                        self.request(d).await?;
+                        if let Some(hub) = original {
+                            self.ctx.hub = hub;
+                        }
                     }
                     None => return Ok(()),
                 },
@@ -709,6 +744,45 @@ impl<U: Unit> Runner<U> {
         }
     }
 
+    /// Claim before acting or forwarding. Even the chosen host may get the
+    /// original again after a pass. Only its addressed copy may then answer.
+    async fn route(&self, m: &Message, here: &str) -> Result<Option<String>> {
+        let selected = self.unit.request_host(&self.ctx, m).await?;
+        let host = selected.unwrap_or_else(|| here.to_owned());
+        let route = Route {
+            passed: host != here,
+            host,
+        };
+        let key = format!(
+            "doc.{}.request-host.{}.{}",
+            self.ctx.unit, m.env.kind, m.env.id
+        );
+        match self.ctx.hub.doc_create(&key, to_value(&route)).await {
+            Ok(_) => return Ok(route.passed.then_some(route.host)),
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        loop {
+            let (mut route, revision) = self
+                .read_at::<Route>(&key)
+                .await?
+                .ok_or_else(|| HubError::Invalid(format!("missing {key}")))?;
+            if route.passed || !is_host(&route.host) {
+                return Ok(Some(route.host));
+            }
+            if route.host == here {
+                return Ok(None);
+            }
+            // A peer claimed this locally. Commit the switch to its addressed
+            // copy before publishing, so a stop before ack cannot leave both
+            // copies eligible to answer. A racing peer may have switched first.
+            route.passed = true;
+            if self.put_at(&key, &route, revision).await?.is_some() {
+                return Ok(Some(route.host));
+            }
+        }
+    }
+
     async fn request(&mut self, d: Delivery) -> Result<()> {
         let m = match d.message.clone() {
             Ok(m) => m,
@@ -725,19 +799,54 @@ impl<U: Unit> Runner<U> {
         let id = m.env.id.clone();
         let own = format!("req.{}.", self.ctx.unit);
         let name = m.env.kind.strip_prefix(&own).unwrap_or_default();
+        let kit = matches!(name, "override" | "health");
+        let here = self.ctx.hub.host();
+        let valid = !name.is_empty()
+            && d.subject == m.env.request_subject()
+            && !matches!((here, m.env.host.as_deref()), (Some(h), Some(to)) if h != to)
+            && !(kit && m.env.passed);
+        let mut bad_host = false;
+        if valid
+            && !kit
+            && m.env.host.is_none()
+            && let Some(here) = here
+            && let Some(host) = self.route(&m, here).await?
+        {
+            if is_host(&host) {
+                let sent = self.ctx.hub.pass(&m, &host).await?;
+                d.ack().await?;
+                self.note(|s| {
+                    s.passed.push((m.place.clone(), sent.place));
+                    s.settled.push(m.place);
+                });
+                return Ok(());
+            }
+            bad_host = true;
+        }
         // Its `until` is a whole second, as the envelope carries it and its sender waits
         // to it: late once the clock is there, where the sender's wait ends.
         let late = m.env.until.is_some_and(|t| t <= self.ctx.hub.clock().now());
         // The kit's own by their exact subject and major version.
-        let kit = matches!(name, "override" | "health");
+        // An override is read at each version the unit provides; health at the kit's own.
+        let reads: &[u32] = match name {
+            "override" => &self.overrides,
+            _ => &[V],
+        };
         let reply = match name {
-            _ if d.subject != m.env.kind => Reply::refused(format!(
+            _ if !valid => Reply::refused(format!(
                 "{} is not read on {}: a request comes on its kind",
                 m.env.kind, d.subject
             )),
-            _ if kit && m.env.v != V => Reply::refused(format!(
-                "{} v{} is not read here: the kit reads v{V}",
-                m.env.kind, m.env.v
+            _ if bad_host => Reply::refused("invalid request host"),
+            _ if kit && !reads.contains(&m.env.v) => Reply::refused(format!(
+                "{} v{} is not read here: the kit reads {}",
+                m.env.kind,
+                m.env.v,
+                reads
+                    .iter()
+                    .map(|v| format!("v{v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )),
             "override" => match self.override_(&m, late).await? {
                 Some(reply) => reply,
@@ -1435,6 +1544,15 @@ impl Hub for Fence {
         self.hub.identity()
     }
 
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.open(&request.env.kind)?;
+        self.hub.pass(request, host).await
+    }
+
     fn clock(&self) -> Arc<dyn Clock> {
         self.hub.clock()
     }
@@ -1447,6 +1565,11 @@ impl Hub for Fence {
     async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
         self.open(&note.kind)?;
         self.hub.send_note(seat, note).await
+    }
+
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.open(&note.kind)?;
+        self.hub.send_note_to(seat, note).await
     }
 
     async fn request(&self, request: Draft, until: crate::Time) -> Result<Answer> {
@@ -1465,6 +1588,10 @@ impl Hub for Fence {
 
     async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
         self.hub.consume(durable, filters).await
+    }
+
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<crate::NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
     }
 
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {

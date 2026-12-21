@@ -1,0 +1,27 @@
+repo = "hgl-ai"
+unit = "builder"
+
+[[step]]
+name = "engine"
+run = "tests/hgl_ai_builder"
+time = "20m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts"
+time = "10m"
+
+[[step]]
+name = "parsers"
+run = "tests/parsers"
+time = "10m"
+
+[[step]]
+name = "recipes"
+run = "tests/recipes"
+time = "20m"
+
+[[step]]
+name = "selection"
+run = "tests/selection_env"
+time = "10m"

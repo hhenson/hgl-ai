@@ -264,9 +264,10 @@ fn a_blocked_review_leaves_another_task_room_to_land() {
 
         f.limit("a", 2);
         f.limit("b", 1);
-        assert_eq!(
-            f.select(1, "review").unwrap_err(),
-            "would block reviews for demo#2"
+        let why = f.select(1, "review").unwrap_err();
+        assert!(
+            why.contains("no landing order") && why.contains("account limit"),
+            "{why}"
         );
         for (role, login) in [("review", first), ("review-final", last)] {
             let worker = task(2).worker(role);
@@ -608,6 +609,44 @@ fn load_and_holders_follow_the_effective_handoff() {
 }
 
 #[test]
+fn only_a_later_live_handover_leaving_work_on_the_owed_host_releases_it() {
+    let mut f = fixtures();
+    let w = task(1).worker("review");
+    let mut seat = json!({
+        "seat":w.parts(),
+        "bindings":[
+            {"number":1,"host":"b","account":"b","model":"frontier"},
+            {"number":2,"host":"c","account":"c","model":"frontier","left_work":"b","void":true}
+        ],
+        "turns":[{"body":{"binding":1},"owed":{"host":"b"}}]
+    });
+    let rebind = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Rebind, Some("c"));
+    f.snapshot.seat(seat.clone()).unwrap();
+    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+
+    seat["bindings"][1]["void"] = json!(false);
+    seat["bindings"][1]["left_work"] = json!("a");
+    f.snapshot.seat(seat.clone()).unwrap();
+    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+
+    seat["bindings"][1]["left_work"] = json!("b");
+    f.snapshot.seat(seat.clone()).unwrap();
+    assert_eq!(rebind(&f).unwrap().binding.host, "c");
+
+    // Returning to the same host can incur a fresh obligation there.
+    seat["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"number":3,"host":"b","account":"b","model":"frontier"}));
+    seat["turns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"body":{"binding":3},"owed":{"host":"b"}}));
+    f.snapshot.seat(seat).unwrap();
+    assert!(rebind(&f).unwrap_err().contains("host required: b"));
+}
+
+#[test]
 fn failover_prefers_model_then_runtime_and_cannot_consume_the_last_family() {
     let mut f = fixtures();
     f.bound(1, "impl", "a", "balanced");
@@ -707,6 +746,105 @@ fn an_outgoing_author_only_excludes_its_family_if_it_wrote() {
     assert!(f.select(1, "review").is_err());
     f.snapshot.workers.get_mut(&w).unwrap().cleared = false;
     assert!(pick(&f).unwrap_err().contains("independent"));
+    f.rules.mix[1]
+        .models
+        .push(serde_json::from_value(offer("frontier", &["c"])).unwrap());
+    assert!(pick(&f).unwrap_err().contains("independent"));
+}
+
+#[test]
+fn a_held_reviewer_still_needs_an_independent_family_after_failover() {
+    let mut f = fixtures();
+    let w = task(1).worker("impl");
+    f.bound(1, "impl", "a", "balanced");
+    f.snapshot
+        .record_turn(&json!({"seat":w.parts(),"can_write":true,"family":"one"}))
+        .unwrap();
+    f.rules.dispatch_hold.holds = vec![json!({"covers":{"kind":"account","account":"c"}})];
+    f.rules.mix[1].models = serde_json::from_value(json!([
+        offer("frontier", &["c"]),
+        offer("balanced", &["c"]),
+        offer("final", &["missing"])
+    ]))
+    .unwrap();
+    let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Failover, None);
+    // Neither a writer nor an offer without a configured account suffices.
+    assert!(pick(&f).unwrap_err().contains("independent"));
+    // The hold affects today's landing count, but c can review after release.
+    f.rules.mix[1].models[2].accounts.push("c".into());
+    assert_eq!(pick(&f).unwrap().binding.host, "b");
+}
+
+#[test]
+fn a_held_final_cannot_hide_loss_of_the_first_review_on_rebind() {
+    let mut f = fixtures();
+    f.bound(1, "impl", "a", "balanced");
+    f.rules.dispatch_hold.holds = vec![json!({"covers":{"kind":"role","role":"review-final"}})];
+    for row in &mut f.rules.mix[..3] {
+        row.class = Complexity::Complex;
+    }
+    f.rules.mix[0].models.reverse();
+    // Another class's independent offer cannot rescue the upgrade.
+    f.rules
+        .mix
+        .push(serde_json::from_value(row("review", json!([offer("final", &["c"])]))).unwrap());
+    let pick = f
+        .pool()
+        .recommend(
+            &task(1).worker("impl"),
+            Complexity::Complex,
+            Request::Rebind,
+            None,
+        )
+        .unwrap();
+    assert_eq!(pick.binding.model.as_deref(), Some("balanced"));
+}
+
+#[test]
+fn an_existing_writer_can_move_even_if_the_review_mix_is_already_blocked() {
+    for control in [false, true] {
+        let mut f = fixtures();
+        let worker = task(1).worker("impl");
+        f.bound(1, "impl", "a", "balanced");
+        if control {
+            f.rules.seat.push(Control {
+                name: "ctl".into(),
+                account: Some("c".into()),
+                model: Some("frontier".into()),
+            });
+            f.snapshot.tasks.get_mut(&task(1)).unwrap().control = Some("ctl".into());
+        } else {
+            f.snapshot
+                .record_turn(&json!({"seat":worker.parts(),"can_write":true,"family":"two"}))
+                .unwrap();
+        }
+        // The sole review family already wrote. Moving to it adds no writer.
+        let next = f
+            .pool()
+            .recommend(&worker, CLASS, Request::Failover, None)
+            .unwrap();
+        assert_eq!(next.binding.model.as_deref(), Some("frontier"));
+    }
+}
+
+#[test]
+fn an_existing_review_conflict_allows_an_unrelated_replacement_author() {
+    let w = task(1).worker("impl");
+    for request in [Request::Failover, Request::Rebind] {
+        let mut f = fixtures();
+        f.bound(1, "impl", "a", "balanced");
+        f.bound(1, "review", "c", "frontier");
+        f.snapshot
+            .record_turn(&json!({"seat":w.parts(),"can_write":true,"family":"two"}))
+            .unwrap();
+        f.rules.mix[0].models.remove(0);
+        let pick = |f: &Fixture| f.pool().recommend(&w, CLASS, request, None);
+        assert!(pick(&f).unwrap_err().contains("independent"));
+        f.rules.mix[0]
+            .models
+            .push(serde_json::from_value(offer("balanced", &["c"])).unwrap());
+        assert_eq!(pick(&f).unwrap().binding.host, "c");
+    }
 }
 
 #[test]
@@ -867,6 +1005,9 @@ fn account_order_then_usage_then_history_load_and_name() {
     f.bound(2, "impl", "b", "balanced");
     assert_eq!(choose(&f), "c");
     f.bound(1, "test", "b", "frontier");
+    // Familiarity only wins once b has room for task 2's final as well.
+    assert_eq!(choose(&f), "c");
+    f.limit("b", 3);
     assert_eq!(choose(&f), "b");
     f.usage[2].buckets[0].used_pct = 10.;
     assert_eq!(choose(&f), "c");

@@ -1,0 +1,198 @@
+//! Forgejo checks and the single create operation for a task branch.
+use super::{Intent, Ready, Result, refuse, retry};
+use crate::{
+    MAX_JSON,
+    http::{Method, Request},
+    sha_at,
+};
+use hgl_ai_kit::hub::is_repo;
+use serde_json::{Value, json};
+
+impl Ready<'_> {
+    fn api(&self) -> Result<String> {
+        self.repo
+            .repo_api(&self.assignment.repo)
+            .map_err(|_| refuse())
+    }
+
+    async fn tip(&self, branch: &str) -> Result<String> {
+        let suffix = format!("heads/{branch}");
+        let rows = self
+            .repo
+            .get_opt(
+                "branch ref",
+                &format!("{}/git/refs/{suffix}", self.api()?),
+                MAX_JSON,
+            )
+            .await
+            .map_err(|_| retry())?
+            .ok_or_else(refuse)?;
+        // Forgejo returns a prefix search, even for a full branch name.
+        let name = format!("refs/{suffix}");
+        let mut exact = rows
+            .as_array()
+            .ok_or_else(retry)?
+            .iter()
+            .filter(|row| row["ref"] == name);
+        let row = exact.next().ok_or_else(refuse)?;
+        if exact.next().is_some() || row["object"]["type"] != "commit" {
+            return Err(refuse());
+        }
+        sha_at(row, "/object/sha")
+            .map(str::to_owned)
+            .ok_or_else(refuse)
+    }
+
+    pub(super) async fn live(&self) -> Result<String> {
+        let row = self.assignment;
+        let path = format!("{}/issues/{}", self.api()?, row.issue);
+        let issue = self
+            .repo
+            .get("Ready task", &path, MAX_JSON)
+            .await
+            .map_err(|_| retry())?;
+        if issue["number"] != row.issue
+            || !issue["pull_request"].is_null()
+            || issue["state"] != "open"
+            || !issue["labels"]
+                .as_array()
+                .is_some_and(|labels| labels.iter().any(|l| l["name"] == row.label))
+        {
+            return Err(refuse());
+        }
+        let base = self.tip(self.base).await?;
+        if self.tip(&row.branch).await? != self.head {
+            return Err(refuse());
+        }
+        Ok(base)
+    }
+
+    // v2 read_branch_pulls. Forgejo cannot filter by head branch. Include
+    // closed PRs: a closed result after a lost response still spent the key.
+    pub(super) async fn branch_pr(&self) -> Result<Option<u64>> {
+        let full = self.repo.full(&self.assignment.repo);
+        let pulls = self
+            .repo
+            .list(
+                "pull requests by branch",
+                &format!("{}/pulls?state=all", self.api()?),
+            )
+            .await
+            .map_err(|_| retry())?;
+        let mut found = None;
+        for pull in pulls {
+            if pull["head"]["ref"].as_str().ok_or_else(retry)? != self.assignment.branch {
+                continue;
+            }
+            // A deleted fork can leave its branch name in the PR history.
+            let repo = &pull["head"]["repo"];
+            if repo.is_null() {
+                continue;
+            }
+            let name = repo["full_name"]
+                .as_str()
+                .filter(|name| {
+                    name.split_once('/')
+                        .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
+                })
+                .ok_or_else(retry)?;
+            if !name.eq_ignore_ascii_case(&full) {
+                continue;
+            }
+            let number = pull["number"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(retry)?;
+            if found.replace(number).is_some() || pull["state"] != "open" {
+                return Err(refuse());
+            }
+        }
+        Ok(found)
+    }
+
+    // v2 open_pull_request, always to the configured base. No model text
+    // or forge credentials are included in a write or a diagnostic.
+    pub(super) async fn check_create(&self, intent: &Intent, base: &str) -> Result<()> {
+        let actor = self
+            .repo
+            .get("forge writer", "user", MAX_JSON)
+            .await
+            .map_err(|_| retry())?;
+        if actor["id"] != intent.writer_id {
+            return Err(refuse());
+        }
+        if self.live().await? != base {
+            return Err(retry());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn open(&self, intent: &Intent) -> Result<(u64, bool)> {
+        let body = json!({
+            "title": format!("Task #{}",intent.issue),
+            "body":intent.body(),
+            "head":intent.branch,
+            "base":intent.base
+        });
+        let url = self.repo.url(&format!("{}/pulls", self.api()?));
+        let authorization = self.repo.read_authorization();
+        let reply = self
+            .repo
+            .transport
+            .send(Request::write(
+                Method::Post,
+                &url,
+                Some(&body),
+                Some(&authorization),
+                MAX_JSON,
+            ))
+            .await
+            .map_err(|_| retry())?;
+        if reply.status != 201 {
+            return Err(retry());
+        }
+        let made: Value = serde_json::from_str(&reply.body).map_err(|_| retry())?;
+        let number = made["number"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(retry)?;
+        Ok((number, sha_at(&made, "/head/sha") == Some(self.head)))
+    }
+
+    // Pushing the checked branch updates an existing PR on Forgejo.
+    // Never retarget somebody else's PR or write a stale head back.
+    pub(super) async fn current(&self, intent: &Intent, number: u64, base: &str) -> Result<Value> {
+        let pull = self
+            .repo
+            .pr_value(&self.assignment.repo, number, MAX_JSON)
+            .await
+            .map_err(|_| retry())?;
+        for side in ["head", "base"] {
+            if !pull[side]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&intent.repository))
+            {
+                return Err(refuse());
+            }
+        }
+        if pull["number"] != number
+            || pull["state"] != "open"
+            || pull["merged"] != false
+            || pull["user"]["id"] != intent.writer_id
+            || pull["head"]["ref"] != intent.branch
+            || pull["base"]["ref"] != intent.base
+            || (intent.pr.is_none() && pull["body"] != intent.body())
+        {
+            return Err(refuse());
+        }
+        // The branch can move before the PR index catches up. Only the
+        // live ref can prove that a different head superseded this Ready.
+        if self.live().await? != base
+            || pull["base"]["sha"] != base
+            || pull["head"]["sha"] != self.head
+        {
+            return Err(retry());
+        }
+        Ok(pull)
+    }
+}

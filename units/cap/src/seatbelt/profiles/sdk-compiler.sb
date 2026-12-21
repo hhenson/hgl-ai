@@ -1,0 +1,6 @@
+; Builder steps share this tree. xcrun needs to stat the directory, but
+; compilation and ThinLTO linking must keep their objects in the SDK stage.
+(deny file-read* file-write* (subpath (param "SDK_DARWIN_TMP")))
+(allow file-read-metadata
+  (literal (param "SDK_DARWIN_TMP"))
+  (path-ancestors (param "SDK_DARWIN_TMP")))

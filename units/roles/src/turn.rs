@@ -1,4 +1,4 @@
-//! The lock, checkout, launch and completion of one implementor turn.
+//! The lock, checkout, launch and completion of one task turn.
 use crate::{
     Env, Git, TaskFile, Trees, check_head,
     job::Job,
@@ -9,9 +9,47 @@ use crate::{
     redact::single_line,
     work::{self, Rules, Stamp, Until},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+
+// Tree admits the same user again for crash recovery. Fence concurrent
+// deliveries before make, including the interval after the checkout lock
+// drops but before free returns. Use the bridge account's state directory,
+// independent of the invocation's cwd, request path or temporary directory.
+fn claim_lock(env: &Env, key: &str) -> Result<File> {
+    let absolute = |name: &str| {
+        env.get(std::ffi::OsStr::new(name))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let dir = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|p| p.join(".local/state")))
+        .context("missing roles state directory")?
+        .join("hgl-ai/roles");
+    std::fs::create_dir_all(&dir)?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(dir.join(format!("{key}.lock")))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn prior_asks(j: &Job) -> Vec<Value> {
+    j.handoff
+        .as_ref()
+        .and_then(|h| h["record"]["role"]["asked"].as_array())
+        .cloned()
+        .unwrap_or_default()
+}
 
 impl Trees {
     pub fn head(&self) -> Result<String> {
@@ -31,16 +69,15 @@ struct Checkout {
 }
 
 impl Checkout {
-    async fn lock_primary(env: &Env, j: &Job) -> Result<Self> {
-        let made = launch::request(env, "hgl-ai", &["tree", "make"], &j.make()).await?;
+    fn lock_primary(made: &Value, j: &Job) -> Result<Self> {
         let meta = made["file"].clone();
         let file: TaskFile = serde_json::from_value(meta.clone())?;
         ensure!(
             file.repo == j.repo()
                 && file.issue == j.issue()
-                && !file.review
+                && (j.review.is_some() || (!file.review && file.branch.is_some()))
                 && made["key"] == format!("{}={}={}", j.binding.host, j.repo(), j.issue())
-                && file.branch.as_deref().is_some_and(|s| !s.is_empty()),
+                && file.branch.as_deref() != Some(""),
             "wrong tree"
         );
         check_head(&file.start)?;
@@ -52,7 +89,7 @@ impl Checkout {
                 "wrong pull request branch"
             );
         }
-        let root = launch::task_dir(&made)?.canonicalize()?;
+        let root = launch::task_dir(made)?.canonicalize()?;
         let (src, dir) = if root.join(".git").exists() {
             // Some tree implementations return the checkout itself. Keep
             // the journal and turn lock outside both the checkout and Git.
@@ -71,7 +108,12 @@ impl Checkout {
             }
             (root, state)
         } else {
-            (root.join("src"), root)
+            let src = root.join("src");
+            ensure!(
+                src.symlink_metadata()?.is_dir(),
+                "invalid checkout directory"
+            );
+            (src, root)
         };
         let trees = Trees::new(src, Git::default());
         let lock = File::options()
@@ -82,7 +124,9 @@ impl Checkout {
             .custom_flags(libc::O_NOFOLLOW)
             .open(dir.join("roles-turn.lock"))?;
         lock.try_lock().map_err(|_| anyhow::anyhow!("in-use"))?;
-        trees.reclaim_step_locks(&dir)?;
+        if j.review.is_none() {
+            trees.reclaim_step_locks(&dir)?;
+        }
         Ok(Self {
             _lock: lock,
             dir,
@@ -205,7 +249,62 @@ async fn execute(
     out: &mut dyn Write,
     replies: crate::soft_limit::Replies,
 ) -> Result<Value> {
-    let ck = Checkout::lock_primary(env, j).await?;
+    let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
+    let _claim = claim_lock(env, &key)?;
+    let make = j.make();
+    let made = launch::request(env, "hgl-ai", &["tree", "make"], &make).await?;
+    // Even a rejected task file or a busy local lock owes this user a free.
+    // Never trust a returned key to select a different tree for release.
+    let free = json!({"key":key,"user":make["user"]});
+    let result = run_held(env, j, &made, out, replies).await;
+    let released = launch::request(env, "hgl-ai", &["tree", "free"], &free)
+        .await
+        .and_then(|v| {
+            ensure!(
+                v["key"] == key && v["freed"] == true,
+                "tree user was not held"
+            );
+            Ok(())
+        });
+    if let Err(e) = released {
+        let release = format!("tree free failed: {}", single_line(&e.to_string(), 200));
+        let mut result = result.map_err(|prep| {
+            anyhow::anyhow!(
+                "{release}. Preparation failed: {}",
+                single_line(&prep.to_string(), 200)
+            )
+        })?;
+        fail(j, &mut result, &release, None);
+        result["messages"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["kind"] == "evt.roles.run");
+        // Keep durable commit/push facts. Without a build or Ready event,
+        // no wait was added or retired. Omission preserves the prior model.
+        if let Some(handoff) = result.get_mut("handoff") {
+            handoff.as_object_mut().unwrap().remove("model");
+            handoff["role"]["asked"] = json!(prior_asks(j));
+        }
+        result["record"]["phase"] = json!("failed");
+        result["record"]["outcome"] = json!("failed");
+        result["record"]["error"] = result["failure"]["why"].clone();
+        result["record"]["ending"] = result["failure"]["ending"].clone();
+        return Ok(result);
+    }
+    result
+}
+
+async fn run_held(
+    env: &Env,
+    j: &Job,
+    made: &Value,
+    out: &mut dyn Write,
+    replies: crate::soft_limit::Replies,
+) -> Result<Value> {
+    let ck = Checkout::lock_primary(made, j)?;
+    if let Some(review) = &j.review {
+        return review_turn(env, j, review, &ck, out, replies).await;
+    }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
     let prior = work::read_work(&ck.dir)?;
@@ -226,12 +325,7 @@ async fn execute(
     {
         anyhow::bail!("{reason}");
     }
-    let mut asked = j
-        .handoff
-        .as_ref()
-        .and_then(|h| h["record"]["role"]["asked"].as_array())
-        .cloned()
-        .unwrap_or_default();
+    let mut asked = prior_asks(j);
     let mut held = j
         .owed
         .as_ref()
@@ -325,6 +419,7 @@ async fn execute(
     let handler = TurnHandler {
         job: j,
         trees: &ck.trees,
+        scope: None,
         out: Default::default(),
     };
     let mut run = Run::default();
@@ -396,5 +491,69 @@ async fn execute(
     result["handoff"] = handoff;
     result["messages"] = json!(events.messages);
     result["record"] = draft.finish(j, &result, &start, &ck.dir, can_write.then_some(&run));
+    Ok(result)
+}
+
+async fn review_turn(
+    env: &Env,
+    j: &Job,
+    review: &crate::review::Review,
+    ck: &Checkout,
+    out: &mut dyn Write,
+    replies: crate::soft_limit::Replies,
+) -> Result<Value> {
+    let prior = work::read_work(&ck.dir)?;
+    ensure!(
+        prior.active.is_none()
+            && prior.held.is_none()
+            && prior.pending.is_none()
+            && prior.committing.is_none(),
+        "unfinished task writer"
+    );
+    let scope = crate::review::Scope::checkout(&ck.trees, &ck.file, &ck.meta, review)?;
+    let draft = record::Draft::new(j);
+    let handler = TurnHandler {
+        job: j,
+        trees: &ck.trees,
+        scope: Some(&scope),
+        out: Default::default(),
+    };
+    let mut prompt = prompt::review(j, review, &scope);
+    scope.append_diff(&ck.trees, review, &mut prompt)?;
+    let mut run = Run::default();
+    if let Err(e) = launch::launch(env, &handler, &ck.dir, prompt, out, replies, &mut run).await {
+        run.failed(e);
+    }
+    let mut result = json!({"outcome":"clean","messages":[]});
+    let mut messages = handler.out.into_inner().messages;
+    // An accepted draft is provisional until cap and the adaptor finish
+    // successfully and the checkout is still the one reviewed.
+    if let Some(why) = &run.error {
+        fail(j, &mut result, why, run.ending.take());
+    } else if run.quota {
+        result["outcome"] = json!("quota");
+        result["why"] = json!("allowance spent");
+    } else if let Err(e) = scope.check(&ck.trees, review) {
+        fail(j, &mut result, &e.to_string(), None);
+    } else if messages.is_empty() {
+        fail(j, &mut result, "missing review receipt", None);
+    }
+    if result["outcome"] != "clean" {
+        messages.clear();
+    }
+    if let Some(proof) = run.proof.take() {
+        result["run"] = proof;
+    }
+    if run.launched {
+        messages.push(record::usage(j, &run));
+    }
+    result["messages"] = json!(messages);
+    result["record"] = draft.finish(
+        j,
+        &result,
+        &review.head,
+        &ck.dir,
+        run.launched.then_some(&run),
+    );
     Ok(result)
 }

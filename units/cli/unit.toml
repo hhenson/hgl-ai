@@ -1,0 +1,6 @@
+name = "cli"
+job = "Lists installed command groups and runs the unit that owns each group."
+platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
+provides = ["cmd.cli.run.v1", "cmd.cli.help.v1"]
+consumes = ["file.unit.v1"]
+commands = []

@@ -1,0 +1,279 @@
+//! The adaptor program with the kit's JetStream layout and a loopback API.
+#[path = "integration/http.rs"]
+mod http;
+#[path = "integration/ready.rs"]
+mod ready;
+
+use axum::{Router, routing::get};
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Deliveries, Hub, Message, UtcClock,
+    testing::layout::{LaidOut, Layout},
+};
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::{path::Path, sync::Arc};
+use tokio::{net::TcpListener, process::Command};
+
+async fn next(events: &mut Deliveries, kind: &str) -> Message {
+    let d = events.next().await.unwrap().unwrap();
+    d.ack().await.unwrap();
+    let m = d.message.unwrap();
+    assert_eq!(m.env.kind, format!("evt.forge.{kind}"));
+    m
+}
+
+const SECRET: &str = "fixture signing key";
+fn sign(body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+async fn post(
+    client: &reqwest::Client,
+    url: &str,
+    event: &str,
+    payload: Value,
+    valid: bool,
+) -> u16 {
+    let body = payload.to_string();
+    client
+        .post(url)
+        .header("x-forgejo-event", event)
+        .header(
+            "x-forgejo-signature",
+            sign(if valid { &body } else { "another body" }),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn signed_deliveries_after_catch_up_and_restart() {
+    let layout = Layout::from_files(include!(concat!(env!("OUT_DIR"), "/layout.rs"))).unwrap();
+    let hub = LaidOut::start(&layout, &["forge", "state", "bridge.host-a", "operator"]).await;
+    let operator = hub.connect("operator", Arc::new(UtcClock)).await.unwrap();
+    let reader = hub.connect("state", Arc::new(UtcClock)).await.unwrap();
+    let mut events = reader
+        .consume("observe", &["evt.forge.>".into()])
+        .await
+        .unwrap();
+    let date = "2026-12-18T17:00:00Z";
+    let issue = json!({"number":12,"state":"open","title":"First","body":"details","labels":[],"created_at":date,"updated_at":date});
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", api.local_addr().unwrap());
+    let item = issue.to_string();
+    let reading = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started = reading.clone();
+    let initial = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let first_read = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reset = first_read.clone();
+    let proceed = release.clone();
+    let first_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let router = Router::new()
+        .route(
+            "/api/v1/repos/owner/demo/issues",
+            get(move |uri: axum::http::Uri| async move {
+                // An issue closes between pages on the first startup.
+                if first_list.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return ([("x-total-count", "2")], r#"[{"number":11}]"#);
+                }
+                if uri.query().is_some_and(|q| q.contains("page=2")) {
+                    return ([("x-total-count", "1")], "[]");
+                }
+                reset.store(true, std::sync::atomic::Ordering::SeqCst);
+                ([("x-total-count", "1")], r#"[{"number":12}]"#)
+            }),
+        )
+        .route(
+            "/api/v1/repos/owner/demo/issues/12",
+            get(move || async move {
+                if first_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    started.notify_one();
+                    proceed.notified().await;
+                    if initial.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        let mut stale: Value = serde_json::from_str(&item).unwrap();
+                        stale["title"] = json!("before the concurrent change");
+                        return stale.to_string();
+                    }
+                }
+                item
+            }),
+        );
+    let router = router.route(
+        "/api/v1/repos/owner/demo/issues/comments/4",
+        get(move || async move { json!({"id":4,"body":"two","updated_at":date}).to_string() }),
+    );
+    // Neither item was in the startup scan. The merged PR's source
+    // branch has advanced beyond the preserved pull ref.
+    let router = router
+        .route(
+            "/api/v1/repos/owner/demo/issues/99",
+            get(move || async move {
+                json!({"number":99,"state":"open","title":"New","created_at":date,"updated_at":date,
+                "labels":[{"id":1,"name":"ready"},{"id":2,"name":"risk:sensitive"}]})
+                .to_string()
+            }),
+        )
+        .route(
+            "/api/v1/repos/owner/demo/pulls/40",
+            get(move || async move {
+                json!({"number":40,"state":"closed","merged":true,"head":{"sha":"c".repeat(40)},
+                "updated_at":date,"labels":[]})
+                .to_string()
+            }),
+        )
+        .route(
+            "/api/v1/repos/owner/demo/git/refs/pull/40/head",
+            get(|| async {
+                json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":"a".repeat(40)}}])
+                    .to_string()
+            }),
+        );
+    let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = ready::routes(router, unavailable.clone());
+    let bridge = hub
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let url = format!("http://{addr}/hook");
+    let dir = tempfile::tempdir().unwrap();
+    let private = |name: &str, text: &str| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = dir.path().join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        path
+    };
+    let settings = json!({"forge":{
+        "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
+        "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
+        "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label"],
+        "ready":[{"repo":"demo","issue":99,"branch":"work/99","bridge":"bridge.host-a",
+            "label":"ready","paths":["units/demo/"],"writer_id":7}],
+        "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
+    }});
+    let config = private("host.toml", &toml::to_string(&settings).unwrap());
+    let program = if Path::new("bin/hgl-ai-forge").is_file() {
+        "bin/hgl-ai-forge"
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-forge")
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let repo = json!({"full_name":"owner/demo"});
+    let comment =
+        json!({"repository":repo,"action":"created","issue":issue,"comment":{"id":4,"body":"one"}});
+    for first in [true, false] {
+        let mut child = Command::new(program)
+            .env("HGL_AI_HOST_FILE", &config)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let story = async {
+            reading.notified().await;
+            // Hold the REST read for issue 12 while its comment arrives.
+            assert_eq!(
+                post(&client, &url, "issue_comment", comment.clone(), true).await,
+                204
+            );
+            if first {
+                assert_eq!(next(&mut events, "comment").await.body["comment"], 4);
+            }
+            release.notify_one();
+            if first {
+                let opened = next(&mut events, "issue").await;
+                assert_eq!(opened.body["kind"], "issue-opened");
+                assert_eq!(opened.body["title"], "First");
+                assert_eq!(
+                    next(&mut events, "issue").await.body["kind"],
+                    "issue-labelled"
+                );
+            }
+            next(&mut events, "up").await;
+            let opened = json!({"repository":repo,"issue":{"number":99},"action":"opened"});
+            let labels =
+                json!({"repository":repo,"pull_request":{"number":40},"action":"label_updated"});
+            assert_eq!(post(&client, &url, "issues", opened, true).await, 204);
+            assert_eq!(post(&client, &url, "pull_request", labels, true).await, 204);
+            if first {
+                assert_eq!(
+                    next(&mut events, "issue").await.body["kind"],
+                    "issue-opened"
+                );
+                let labelled = next(&mut events, "issue").await;
+                assert_eq!(labelled.body["kind"], "issue-labelled");
+                assert_eq!(labelled.body["names"], json!(["ready", "risk:sensitive"]));
+                let pr = next(&mut events, "pr").await;
+                assert_eq!(pr.body["kind"], "pull-request-labelled");
+                assert_eq!(pr.env.about.unwrap().head, Some("a".repeat(40)));
+            }
+            assert_eq!(
+                post(
+                    &client,
+                    &url,
+                    "issues",
+                    json!({"repository":repo,"issue":issue,"action":"opened"}),
+                    true
+                )
+                .await,
+                204
+            );
+            assert_eq!(
+                post(&client, &url, "issue_comment", comment.clone(), false).await,
+                401
+            );
+            assert_eq!(
+                post(&client, &url, "issue_comment", comment.clone(), true).await,
+                204
+            );
+            ready::observe(&bridge, &mut events).await;
+            // The publication precedes the kit's ack of Ready. Wait for
+            // the same service loop to accept another request before kill.
+            let reply = operator
+                .request(
+                    hgl_ai_kit::Draft::new("req.forge.health", json!({})),
+                    operator.clock().now() + chrono::Duration::minutes(1),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(reply, hgl_ai_kit::Answer::Reply(_)));
+            if !first {
+                let changed = json!({"repository":repo,"action":"edited","issue":issue,"comment":{"id":4,"body":"two","updated_at":date}});
+                assert_eq!(
+                    post(&client, &url, "issue_comment", changed, true).await,
+                    204
+                );
+                assert_eq!(next(&mut events, "comment").await.body["body"], "two");
+                let forge = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
+                ready::repair(&bridge, &operator, &forge, &mut events, &unavailable).await;
+            }
+        };
+        tokio::select! {
+            status=child.wait()=>panic!("adaptor exited {status:?}"),
+            ()=story=>{}
+        }
+        child.kill().await.unwrap();
+    }
+    server.abort();
+}

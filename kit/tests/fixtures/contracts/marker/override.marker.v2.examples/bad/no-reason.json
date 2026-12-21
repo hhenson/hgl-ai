@@ -1,0 +1,12 @@
+{
+  "env": {
+    "id": "m4",
+    "kind": "req.marker.override",
+    "v": 2,
+    "time": "20261218T000000Z",
+    "sender": "operator",
+    "until": "20261218T010000Z",
+    "reply": "_INBOX.operator.m4"
+  },
+  "body": {"way": "mark", "item": {"id": "x"}}
+}

@@ -1,0 +1,16 @@
+name      = "seat-agy"
+job       = "Runs Agy for a seat, under an account's login, in a binding's own directory."
+platforms = ["linux-x86_64", "macos-arm64"]
+provides  = [
+  "cmd.seat.describe.v1",
+  "cmd.seat.login.v1",
+  "cmd.seat.run.v1",
+  "cmd.seat.usage.v1",
+  "cmd.seat.export.v1",
+  "cmd.seat.accepts.v1",
+  "cmd.seat.import.v1",
+  "cmd.seat.where.v1",
+  "cmd.seat.forget.v1",
+]
+consumes  = []
+commands  = []

@@ -12,6 +12,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use crate::parse::xml;
+use crate::store::{self, BuilderResult};
 
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
@@ -20,6 +21,8 @@ pub(crate) const MAX_STATUS: u64 = 4 << 20;
 #[derive(Serialize, Deserialize)]
 struct Request {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_attempt: Option<u32>,
     step: Option<String>,
     bytes: Option<String>,
     reply: Seat,
@@ -65,21 +68,112 @@ pub fn read_retained(
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
     let dir = open_file(&open_dir(root).ok()?, run).ok()?;
-    read_saved(&dir, id, host, step, bytes)
+    read_saved(&dir, id, host, None, step, bytes)
 }
 
 fn read_saved(
     dir: &std::fs::File,
     id: &str,
     host: &str,
+    expected_attempt: Option<u32>,
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
-    let s = read_status(dir)
+    let s = log_record(dir)
         .ok()
         .flatten()
-        .filter(|s| s.id == id && s.host == host)?;
+        .map(|record| record.summary)
+        .filter(|s| s.id == id && s.host == host)
+        .filter(|s| expected_attempt.is_none_or(|n| s.attempt == Some(n)))?;
     Some(read_in(dir, &s, step, bytes, false))
+}
+
+/// The last progress write can fail after the drained checkpoint lands.
+/// Never replace a different delivery, a newer attempt or a final result.
+fn log_record(dir: &std::fs::File) -> io::Result<Option<BuilderResult<Summary>>> {
+    let current = read_json::<BuilderResult<Summary>>(dir, store::STATUS_FILE)?;
+    let Some(backup) = read_json::<BuilderResult<Summary>>(dir, store::INTERRUPTED)
+        .ok()
+        .flatten()
+    else {
+        return Ok(current);
+    };
+    let drained = &backup.summary;
+    if backup.delivery.is_some()
+        && drained.status == hgl_ai_proto::build::BuildStatus::Running
+        && drained.ended_at.is_some()
+        && current.as_ref().is_none_or(|record| {
+            let s = &record.summary;
+            record.delivery == backup.delivery
+                && s.id == drained.id
+                && s.host == drained.host
+                && s.status == hgl_ai_proto::build::BuildStatus::Running
+                && (s.attempt < drained.attempt
+                    || (s.attempt == drained.attempt && s.ended_at.is_none()))
+        })
+    {
+        return Ok(Some(backup));
+    }
+    Ok(current)
+}
+
+/// Use the same checkpoint for direct local reads and the builder log server.
+pub fn local_summary(dir: &Path) -> Option<Summary> {
+    Some(log_record(&open_dir(dir).ok()?).ok()??.summary)
+}
+
+/// A job can return to a builder after its attempts fell out of the hub
+/// window. Save just the locally authorized log names before replacing
+/// that delivery's status. These files live and are pruned with the run.
+#[derive(Serialize, Deserialize)]
+struct LogIndex {
+    id: String,
+    host: String,
+    number: u32,
+    names: std::collections::BTreeSet<String>,
+}
+
+fn index_file(number: u32) -> String {
+    format!("attempt-{number}.logs.json")
+}
+
+pub(crate) fn retain_logs(root: &Path, id: &str, host: &str, delivery: u64) -> io::Result<()> {
+    let Some(record) = log_record(&open_dir(root)?)? else {
+        return Ok(());
+    };
+    let s = record.summary;
+    if record.delivery == Some(delivery) || s.host != host || s.id != id || s.reused.is_some() {
+        return Ok(());
+    }
+    let current = hgl_ai_build_client::summary::attempt(&s, &s.started_at);
+    for a in s.previous_attempts.iter().chain([&current]) {
+        if !a.host.is_empty() && a.host != host {
+            continue;
+        }
+        let path = root.join(index_file(a.number));
+        if path.try_exists()? {
+            continue;
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for step in &a.steps {
+            if step.log_bytes.is_some() {
+                names.insert(step.name.clone());
+            }
+            if step.first_log_bytes.is_some() {
+                names.insert(format!("{}@first", step.name));
+            }
+        }
+        if !names.is_empty() {
+            let index = LogIndex {
+                id: id.to_owned(),
+                host: host.to_owned(),
+                number: a.number,
+                names,
+            };
+            store::write_atomic(&path, &serde_json::to_vec(&index)?)?;
+        }
+    }
+    Ok(())
 }
 
 /// The PID file of a legacy foreground build, only if its local status identifies
@@ -127,6 +221,47 @@ pub(crate) fn retained_foreground(
         .map(|pid| (saved, pid)))
 }
 
+/// Keep the original layout for first attempts and legacy builds. Derive
+/// each directory from the number, never from a path in a run record.
+pub(crate) fn attempt_dir(root: &Path, number: u32) -> std::path::PathBuf {
+    if number > 1 {
+        root.join(format!("attempt-{number}"))
+    } else {
+        root.to_owned()
+    }
+}
+
+/// The run guard excludes other writers. Never open an existing drive's
+/// files for truncation, even if its status was removed or unreadable.
+pub(crate) fn reserve_attempt(root: &Path, number: u32) -> io::Result<()> {
+    if number > 1 {
+        return std::fs::create_dir(attempt_dir(root, number));
+    }
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "log") || path.ends_with("artifacts") {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "first attempt logs exist",
+            ));
+        }
+    }
+    std::fs::File::create_new(root.join("attempt-1")).map(drop)
+}
+
+fn numbered_attempt(step: Option<&str>) -> Option<u32> {
+    step.and_then(|step| step.split_once('/'))
+        .and_then(|(prefix, _)| prefix.strip_prefix("attempt-")?.parse::<u32>().ok())
+}
+
+/// A handoff moves the job, while log files stay on their original builder.
+pub fn owner<'a>(summary: &'a Summary, step: Option<&str>) -> &'a str {
+    numbered_attempt(step)
+        .and_then(|n| summary.previous_attempts.iter().find(|a| a.number == n))
+        .filter(|a| !a.host.is_empty() && hgl_ai_proto::build::builder_inbox(&a.host).is_ok())
+        .map_or(&summary.host, |a| &a.host)
+}
+
 fn read_in(
     dir: &std::fs::File,
     summary: &Summary,
@@ -146,7 +281,50 @@ fn read_in(
                 .name
         }
     };
-    let rel = if let Some(s) = summary
+    // An unqualified name always selects the current attempt. Older logs
+    // are addressed as attempt-N/STEP or attempt-N/STEP@first.
+    let mut number = summary.attempt.unwrap_or(1);
+    let rel = if let Some((prefix, name)) = step.split_once('/')
+        && let Some(n) = prefix.strip_prefix("attempt-")
+    {
+        number = n.parse().map_err(|_| "invalid attempt number")?;
+        let (stem, first) = name
+            .strip_suffix("@first")
+            .map_or((name, false), |s| (s, true));
+        let current = summary.attempt == Some(number)
+            && summary.steps.iter().any(|s| {
+                s.name == stem && s.log.is_some() && (!first || s.first_attempt.is_some())
+            });
+        let prior = summary
+            .previous_attempts
+            .iter()
+            .filter(|a| a.number == number && (a.host.is_empty() || a.host == summary.host))
+            .flat_map(|a| &a.steps)
+            .any(|s| {
+                s.name == stem
+                    && if first {
+                        s.first_log_bytes.is_some()
+                    } else {
+                        s.log_bytes.is_some()
+                    }
+            });
+        let retained = || {
+            summary.attempt.is_some_and(|n| number < n)
+                && read_json::<LogIndex>(dir, &index_file(number))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|index| {
+                        index.id == summary.id
+                            && index.host == summary.host
+                            && index.number == number
+                            && index.names.contains(name)
+                    })
+        };
+        if !single_component(stem) || !(current || prior || retained()) {
+            return Err("file is not named by the build attempt".into());
+        }
+        format!("{name}.log")
+    } else if let Some(s) = summary
         .steps
         .iter()
         .find(|s| s.name == step && s.log.is_some())
@@ -191,7 +369,8 @@ fn read_in(
     if !path.components().all(|c| matches!(c, Component::Normal(_))) {
         return Err("invalid log path".into());
     }
-    let mut f = open_file(dir, path).map_err(|e| e.to_string())?;
+    let path = attempt_dir(Path::new(""), number).join(path);
+    let mut f = open_file(dir, &path).map_err(|e| e.to_string())?;
     let metadata = f.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("log is not a regular file".into());
@@ -278,7 +457,14 @@ fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::
 }
 
 fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
-    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
+    read_json(dir, store::STATUS_FILE)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(
+    dir: &std::fs::File,
+    name: &str,
+) -> io::Result<Option<T>> {
+    let Some(file) = optional_file(open_file(dir, Path::new(name)))? else {
         return Ok(None);
     };
     let meta = file.metadata()?;
@@ -364,6 +550,7 @@ pub fn parse_response(response: &Note, expected_sender: &Seat) -> Result<Vec<u8>
     }
 }
 
+/// Request a log without a hub attempt, using the original wire format.
 pub async fn request(
     bus: &Bus,
     sender: Seat,
@@ -372,9 +559,25 @@ pub async fn request(
     step: Option<String>,
     bytes: Option<String>,
 ) -> Result<Vec<u8>, String> {
+    request_for_attempt(bus, sender, label, id, None, step, bytes).await
+}
+
+/// Pin unnumbered reads to the attempt observed on the hub.
+pub async fn request_for_attempt(
+    bus: &Bus,
+    sender: Seat,
+    label: &str,
+    id: &str,
+    current_attempt: Option<u32>,
+    step: Option<String>,
+    bytes: Option<String>,
+) -> Result<Vec<u8>, String> {
     let reply = reply_seat(&new_build_id()).map_err(|e| e.to_string())?;
     let req = Request {
         id: id.into(),
+        // A returning builder can still have the previous visit on disk.
+        // Explicit attempt paths already select their own retained record.
+        expected_attempt: current_attempt.filter(|_| numbered_attempt(step.as_deref()).is_none()),
         step,
         bytes,
         reply: reply.clone(),
@@ -438,6 +641,7 @@ pub async fn serve(
                         &dir,
                         &req.id,
                         &lane.label,
+                        req.expected_attempt,
                         req.step.as_deref(),
                         req.bytes.as_deref(),
                     )
@@ -480,6 +684,17 @@ mod tests {
             "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn reservations_never_reuse_an_occupied_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("legacy.log"), "saved").unwrap();
+        assert!(reserve_attempt(root, 1).is_err());
+        reserve_attempt(root, 2).unwrap();
+        assert!(reserve_attempt(root, 2).is_err());
+        assert_eq!(std::fs::read(root.join("legacy.log")).unwrap(), b"saved");
     }
 
     #[test]

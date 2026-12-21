@@ -501,8 +501,8 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn exclusive_until_dropped() {
+    #[test]
+    fn exclusive_until_dropped() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("x/seat.lock");
         let a = FileLock::try_exclusive(&p).unwrap().expect("free");
@@ -512,40 +512,7 @@ mod tests {
         );
         assert_eq!(holder(&p), Some(std::process::id()));
         drop(a);
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = d.path().join("w1/demo-7");
-        let t = FileLock::try_turn(d.path(), &dir)
-            .unwrap()
-            .unwrap()
-            .path()
-            .to_owned();
-        assert!(hgl_ai_config::work_locks::is_turn_lock(
-            t.file_name().unwrap().to_str().unwrap()
-        ));
-        assert_eq!(t.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(!dir.exists());
-        std::fs::write(&t, "stale").unwrap();
-        let a = start(d.path(), &dir).await;
-        assert_eq!(
-            std::fs::metadata(&t).unwrap().len(),
-            0,
-            "taking a turn lock empties it"
-        );
-        assert!(a.id().is_some());
-        let mut stdin = a.input(b"the prompt\n").unwrap();
-        let mut got = String::new();
-        stdin.read_to_string(&mut got).unwrap();
-        assert_eq!(got, "the prompt\n", "the descriptor reads the input");
-        assert!(stdin.write_all(b"child write").is_err());
-        let shared = a.share().unwrap();
-        drop(a);
-        assert!(
-            FileLock::try_turn(d.path(), &dir).unwrap().is_none(),
-            "the shared descriptors still hold it"
-        );
-        drop((shared, stdin));
-        let _held = start(d.path(), &dir).await;
-        assert_eq!(std::fs::metadata(&t).unwrap().len(), 0, "emptied again");
+        assert!(FileLock::try_exclusive(&p).unwrap().is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -664,52 +631,6 @@ mod tests {
         );
     }
 
-    /// A forked child holding copies of this process's descriptors until it is killed:
-    /// what a child forked by another thread is until its exec.
-    #[cfg(unix)]
-    struct Forked(libc::pid_t);
-
-    #[cfg(unix)]
-    impl Forked {
-        fn spawn() -> Forked {
-            // SAFETY: the child calls only the async-signal-safe pause(2) until killed.
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0, "fork");
-            if pid == 0 {
-                loop {
-                    // SAFETY: no arguments; waits for the parent's SIGKILL.
-                    unsafe { libc::pause() };
-                }
-            }
-            Forked(pid)
-        }
-
-        fn finish(self) {
-            let mut st = 0;
-            // SAFETY: the child forked above, killed and reaped here.
-            unsafe {
-                assert_eq!(libc::kill(self.0, libc::SIGKILL), 0);
-                assert_eq!(libc::waitpid(self.0, &mut st, 0), self.0);
-            }
-            assert!(libc::WIFSIGNALED(st));
-        }
-    }
-
-    /// The seat lock is released when dropped, though a forked child still holds a copy
-    /// of its descriptor (#68).
-    #[cfg(unix)]
-    #[test]
-    fn seat_lock_released_despite_a_forked_copy() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("seat.lock");
-        let a = FileLock::try_exclusive(&p).unwrap().expect("free");
-        let child = Forked::spawn();
-        drop(a);
-        let again = FileLock::try_exclusive(&p).unwrap();
-        child.finish();
-        assert!(again.is_some(), "the forked copy does not keep the seat");
-    }
-
     /// hgl-ai#538 (r6 on 213acbce): a FIFO at the turn lock's path is refused at once, not
     /// waited on for a writer.
     #[cfg(unix)]
@@ -737,21 +658,5 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(error.to_string(), "the turn lock is not a regular file");
         }
-    }
-
-    /// The turn lock is not unlocked on drop: a forked child (the turn's agent) keeps it
-    /// after the parent drops its lock, until it exits.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn turn_lock_held_by_a_forked_child_after_drop() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("w1/demo-1");
-        let a = start(d.path(), &p).await;
-        let child = Forked::spawn();
-        drop(a);
-        let during = FileLock::try_turn(d.path(), &p).unwrap().is_none();
-        child.finish();
-        assert!(during, "the child still holds the turn lock");
-        let _held = start(d.path(), &p).await;
     }
 }

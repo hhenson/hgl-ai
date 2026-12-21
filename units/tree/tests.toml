@@ -1,0 +1,26 @@
+# The release tests of tree (file.tester.tests.v1, design/v3/5-build-and-change.md),
+# run whole on a build's artifacts. Until v3's tester reads it, `sh ci/v3-gate.sh
+# tree` runs these tiers.
+repo = "hgl-ai"
+unit = "tree"
+
+# No real time, no process, no hub.
+[[step]]
+name = "unit"
+run = "tests/unit --format=json"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts --format=json"
+parser = "cargo"
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "tests/integration --format=json"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"

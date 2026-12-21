@@ -1,0 +1,242 @@
+//! v2 placement and SDK retry decisions, before any delivery to a host.
+use super::*;
+use crate::{
+    build::{BuildStatus, Summary, Trigger},
+    recipe::{Need, Recipe},
+    request::{missing_hgraph_tag, missing_sdk},
+};
+
+/// The part of a parsed request that can change where work can run.
+#[derive(Default, Clone)]
+pub struct Plan {
+    pub trigger: Trigger,
+    pub steps: Option<Vec<String>>,
+    pub measurement: bool,
+    pub arch: Option<String>,
+    pub without: Option<String>,
+}
+pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
+    b.provisions.contains("hgraph-sdks")
+        || b.hgraph_sdk_tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains(tag))
+}
+/// SDK keys missing during build preparation or in a not-run step.
+pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
+    if s.status != BuildStatus::NotRun {
+        return BTreeSet::new();
+    }
+    s.steps
+        .iter()
+        .filter(|st| st.status == crate::build::StepStatus::NotRun)
+        .filter_map(|st| st.reason.as_deref())
+        .chain(s.reason.as_deref())
+        .filter_map(missing_sdk)
+        .map(str::to_owned)
+        .collect()
+}
+/// The [`SdkNeeds`] of `job` on `platform` under `recipe`. A step selection the recipe
+/// refuses needs nothing: the builder refuses the job itself.
+pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &Plan) -> SdkNeeds {
+    use crate::build::StepSelection;
+    let Ok(steps) = recipe.plan(platform, job.steps.as_deref()) else {
+        return SdkNeeds::default();
+    };
+    let steps: Vec<_> = steps
+        .into_iter()
+        .filter(|s| s.on_arch(job.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .collect();
+    let trigger = job.trigger.clone();
+    let keys =
+        |trigger: &crate::client::selection::Trigger, paths: StepSelection| -> BTreeSet<String> {
+            crate::client::selection::plan_by(steps.clone(), trigger, |_| paths)
+                .into_iter()
+                .filter(|(_, plan)| !plan.is_skipped())
+                .flat_map(|(step, _)| step.needs())
+                .filter_map(|need| match need {
+                    Need::Sdk(name) => Some(name),
+                    _ => None,
+                })
+                .collect()
+        };
+    let mut hard = keys(&trigger, StepSelection::Unrelated);
+    let mut maybe = keys(&trigger, StepSelection::Matched);
+    // A pull request that changes a release path runs the nightly's steps (hgl-ai#2441),
+    // which the sender cannot tell: either plan may run, so only what both need is hard.
+    if recipe.release.is_some()
+        && matches!(
+            trigger,
+            crate::client::selection::Trigger::PullRequest { .. }
+        )
+    {
+        let nightly = crate::client::selection::Trigger::Nightly;
+        maybe.extend(keys(&nightly, StepSelection::Matched));
+        let both = keys(&nightly, StepSelection::Unrelated);
+        maybe.extend(hard.iter().cloned());
+        hard.retain(|k| both.contains(k));
+    }
+    let soft = maybe.difference(&hard).cloned().collect();
+    SdkNeeds { hard, soft }
+}
+/// Automatic placement needs a nonempty plan. Include every potentially
+/// matched path, but not steps excluded by the trigger.
+fn runnable(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
+    use crate::build::StepSelection;
+    if job.arch.is_some() && job.arch != b.arch {
+        return false;
+    }
+    if job.measurement && !b.measurement_jobs {
+        return false;
+    }
+    let Ok(steps) = recipe.plan(b.platform, job.steps.as_deref()) else {
+        return false;
+    };
+    let trigger = job.trigger.clone();
+    let steps = steps
+        .into_iter()
+        .filter(|s| s.on_arch(b.arch.as_deref()) && job.without.as_ref() != Some(&s.name))
+        .collect();
+    let plan = crate::client::selection::plan_by(steps, &trigger, |_| StepSelection::Matched);
+    let mut any = false;
+    for (step, selected) in plan {
+        if selected.is_skipped() {
+            continue;
+        }
+        any = true;
+        if step
+            .needs()
+            .iter()
+            .any(|n| matches!(n, Need::Tool(t) if b.missing_toolchains.contains(t)))
+        {
+            return false;
+        }
+    }
+    any
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Coverage {
+    All,
+    Hard,
+    Unknown,
+}
+
+fn coverage(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> Option<Coverage> {
+    if !runnable(recipe, job, b) {
+        return None;
+    }
+    let mut plan = job.clone();
+    plan.arch.clone_from(&b.arch);
+    let needs = sdk_needs(recipe, b.platform, &plan);
+    let all = needs.all();
+    if all.is_empty() || serves(b, &all) == Some(true) {
+        return Some(Coverage::All);
+    }
+    match serves(b, &needs.hard) {
+        Some(true) => Some(Coverage::Hard),
+        None => Some(Coverage::Unknown),
+        Some(false) => None,
+    }
+}
+
+/// Only re-offer a queued request to a peer known to cover all its SDKs.
+/// In particular a handoff must not undo an SDK retry.
+pub fn eligible(recipe: &Recipe, job: &Plan, b: &BuilderRecord) -> bool {
+    coverage(recipe, job, b) == Some(Coverage::All)
+}
+
+/// Non-gating jobs can choose across platforms. A warm cache only breaks
+/// ties at the same fraction of occupied slots.
+pub fn least_loaded<'a>(
+    builders: &'a [BuilderRecord],
+    recipe: &Recipe,
+    job: &Plan,
+    change: Option<&ChangeSlot>,
+) -> Option<&'a BuilderRecord> {
+    builders
+        .iter()
+        .filter(|b| {
+            b.power.awake()
+                && b.reachable
+                && (b.state == "active" || b.state == "draining" && b.image_digest.is_none())
+        })
+        .filter_map(|b| coverage(recipe, job, b).map(|sdk| (b, sdk)))
+        .min_by_key(|(b, sdk)| {
+            (
+                b.state == "draining",
+                !b.ready(),
+                b.takeover_pending,
+                *sdk,
+                u64::from(b.busy) * (1 << 32) / u64::from(b.slots.max(1)),
+                !change.is_some_and(|slot| b.change_slots.contains(slot)),
+                &b.label,
+            )
+        })
+        .map(|(b, _)| b)
+}
+
+/// The SDK keys a finished build's own plan selected (hgl-ai#1690 r22): those of every
+/// step of `recipe` it did not skip by trigger or path, and every key it reports missing.
+/// Its builder compared the paths the sender could not, so a retry knows what will run.
+pub fn summary_sdk_needs(recipe: &Recipe, s: &Summary) -> BTreeSet<String> {
+    use crate::build::StepSelection;
+    let mut keys = summary_missing_sdks(s);
+    for st in &s.steps {
+        if st.status == crate::build::StepStatus::Skipped
+            || st.trigger_skip.is_some()
+            || st.selection == Some(StepSelection::Unrelated)
+        {
+            continue;
+        }
+        let Some(step) = recipe.steps.iter().find(|step| step.name == st.name) else {
+            continue;
+        };
+        keys.extend(step.needs().into_iter().filter_map(|need| match need {
+            Need::Sdk(name) => Some(name),
+            _ => None,
+        }));
+    }
+    keys
+}
+
+/// `needs` for the one retry of a build that did not run for a missing SDK: every key
+/// `selected` (from [`summary_sdk_needs`]) becomes hard.
+pub fn retry_needs(needs: &SdkNeeds, selected: &BTreeSet<String>) -> SdkNeeds {
+    SdkNeeds {
+        hard: needs.hard.union(selected).cloned().collect(),
+        soft: needs.soft.difference(selected).cloned().collect(),
+    }
+}
+
+/// The builder to retry a finished build on, once (hgl-ai#1690): when it did not run for a
+/// missing `[builder.sdk]` key, another builder that advertises every key of the steps the
+/// build selected and the job's hard `needs`. Builders that do not report their keys are
+/// not retried on.
+pub fn reroute(
+    builders: &[BuilderRecord],
+    recipe: &Recipe,
+    done: &Summary,
+    platform: Platform,
+    change: Option<&ChangeSlot>,
+    needs: &SdkNeeds,
+) -> Option<BuilderRecord> {
+    if summary_missing_sdks(done).is_empty() {
+        return None;
+    }
+    let mut selected = summary_sdk_needs(recipe, done);
+    // Preparation can fail before the builder records its path selection.
+    if done.steps.is_empty() {
+        selected.extend(needs.all());
+    }
+    let needs = retry_needs(needs, &selected);
+    let tag = done.reason.as_deref().and_then(missing_hgraph_tag);
+    let c: Vec<_> = builders
+        .iter()
+        .filter(|b| b.label != done.host && serves(b, &needs.hard) == Some(true))
+        .filter(|b| tag.is_none_or(|tag| serves_hgraph_tag(b, tag)))
+        .cloned()
+        .collect();
+    choose_serving(&c, platform, None, change, &needs)
+        .ok()
+        .flatten()
+}

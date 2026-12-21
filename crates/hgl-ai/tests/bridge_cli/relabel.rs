@@ -273,22 +273,40 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
     assert_eq!(Config::load(&builder_path).unwrap().host, "new-host");
     assert_eq!(registered(), expected);
 
-    let daemon = start_bridge_with(&d.0, &dir, &path, &[]);
-    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
-    until("the renamed bridge lists all seats", 20, &log, || {
-        rt.block_on(bus.hosts())
-            .unwrap()
-            .iter()
-            .any(|h| h.host == "new-host" && h.seats.len() == 3)
+    let (hosts, trees) = rt.block_on(async {
+        let client = async_nats::ConnectOptions::with_token(hub.token.clone())
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        let js = jetstream::new(client);
+        let hosts = watch_bucket(&js, hgl_ai_proto::KV_HOSTS).await;
+        let trees = watch_bucket(&js, hgl_ai_proto::KV_TREES).await;
+        (hosts, trees)
     });
+    let daemon = start_isolated_bridge(&d.0, &dir, &path, &[]);
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    rt.block_on(wait_for_update(
+        hosts,
+        "the renamed bridge lists all seats",
+        20,
+        &log,
+        async || {
+            bus.hosts()
+                .await
+                .unwrap()
+                .iter()
+                .any(|h| h.host == "new-host" && h.seats.len() == 3)
+        },
+    ));
     // Reconcile via the real bridge's startup report. The change in size proves it
     // adopted each checkout under the new key while retaining registry-only fields.
-    until(
+    rt.block_on(wait_for_update(
+        trees,
         "the renamed bridge refreshed all three records",
         20,
         &log,
-        || {
-            let mut refreshed = registered();
+        async || {
+            let mut refreshed = bus.trees().await.unwrap();
             if refreshed.iter().any(|r| r.size_bytes == 0) {
                 return false;
             }
@@ -297,7 +315,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
             }
             refreshed == expected
         },
-    );
+    ));
     stop_bridge(daemon, &log);
     for tree in &work {
         assert_eq!(

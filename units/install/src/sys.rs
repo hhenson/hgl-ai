@@ -1,0 +1,299 @@
+use std::fmt;
+use std::path::PathBuf;
+/// What a command reads on its standard input.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum Input {
+    /// Nothing: `/dev/null`.
+    #[default]
+    Null,
+    /// This process's own, the terminal: for a step that may prompt (sudo's password).
+    Terminal,
+    /// These bytes, then end of file. A secret: never shown, not even by `Debug`.
+    Secret(Vec<u8>),
+}
+
+impl fmt::Debug for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Input::Null => f.write_str("Null"),
+            Input::Terminal => f.write_str("Terminal"),
+            Input::Secret(b) => write!(f, "Secret(<{} bytes>)", b.len()),
+        }
+    }
+}
+
+/// A command line with optional environment, directory and input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cmd {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: Option<PathBuf>,
+    output_limit: u64,
+    pub input: Input,
+}
+
+impl Cmd {
+    pub fn new(program: impl Into<String>) -> Self {
+        Cmd {
+            program: program.into(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: None,
+            output_limit: u64::MAX,
+            input: Input::Null,
+        }
+    }
+    pub fn arg(mut self, a: impl Into<String>) -> Self {
+        self.args.push(a.into());
+        self
+    }
+    pub fn args<I, S>(mut self, it: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(it.into_iter().map(Into::into));
+        self
+    }
+    pub fn env(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.env.push((k.into(), v.into()));
+        self
+    }
+    pub fn cwd(mut self, d: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(d.into());
+        self
+    }
+    /// Maximum stdout and stderr retained per pipe.
+    pub fn bounded_output(mut self, limit: u64) -> Self {
+        self.output_limit = limit;
+        self
+    }
+    /// Read this process's terminal (see [`Input::Terminal`]).
+    pub fn terminal(mut self) -> Self {
+        self.input = Input::Terminal;
+        self
+    }
+    /// Read `secret`, then end of file.
+    pub fn secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+        self.input = Input::Secret(secret.into());
+        self
+    }
+    /// Program and arguments.
+    pub fn argv(&self) -> Vec<String> {
+        std::iter::once(self.program.clone())
+            .chain(self.args.iter().cloned())
+            .collect()
+    }
+    /// The program and arguments joined with single spaces (test matching).
+    pub fn line(&self) -> String {
+        self.argv().join(" ")
+    }
+}
+
+/// Quote one word for a POSIX shell when it needs it.
+pub fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%^".contains(c));
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+impl fmt::Display for Cmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let words: Vec<String> = self.argv().iter().map(|w| shell_quote(w)).collect();
+        f.write_str(&words.join(" "))
+    }
+}
+
+/// What a command printed and how it ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    /// Exit code; `None` when killed by a signal or the time limit.
+    pub code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    /// Stdout was not UTF-8; `stdout` is its lossy representation.
+    pub stdout_invalid: bool,
+    pub stderr: String,
+}
+
+impl Output {
+    fn expired() -> Self {
+        Self {
+            timed_out: true,
+            ..Self::default()
+        }
+    }
+    pub fn success(stdout: impl Into<String>) -> Self {
+        Output {
+            code: Some(0),
+            timed_out: false,
+            stdout: stdout.into(),
+            stdout_invalid: false,
+            stderr: String::new(),
+        }
+    }
+    pub fn failure(code: i32, stderr: impl Into<String>) -> Self {
+        Output {
+            code: Some(code),
+            timed_out: false,
+            stdout: String::new(),
+            stdout_invalid: false,
+            stderr: stderr.into(),
+        }
+    }
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+use std::io;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+impl Cmd {
+    pub fn command(&self) -> Command {
+        let mut c = Command::new(&self.program);
+        c.env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .args(&self.args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(match self.input {
+                Input::Null => Stdio::null(),
+                Input::Terminal => Stdio::inherit(),
+                Input::Secret(_) => Stdio::piped(),
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(d) = &self.cwd {
+            c.current_dir(d);
+        }
+        c
+    }
+}
+pub trait System {
+    fn run(&self, cmd: &Cmd) -> io::Result<Output>;
+}
+pub struct DryRun;
+impl System for DryRun {
+    fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+        report!("would run: {cmd}");
+        Ok(Output::success(""))
+    }
+}
+pub struct RealSystem;
+impl System for RealSystem {
+    fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+        // The installer also runs on a current-thread hub runtime. Never
+        // nest a runtime there or orphan a blocking pipe reader on timeout.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(run_child(cmd))
+                })
+                .join()
+                .map_err(|_| io::Error::other("command supervisor failed"))?
+        })
+    }
+}
+
+async fn run_child(cmd: &Cmd) -> io::Result<Output> {
+    let mut child = tokio::process::Command::from(cmd.command())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(cmd.output_limit.saturating_add(1));
+    let input = child.stdin.take();
+    let mut bytes = vec![];
+    let run = async {
+        let write = async {
+            if let (Input::Secret(data), Some(mut stdin)) = (&cmd.input, input) {
+                let _ = stdin.write_all(data).await;
+            }
+            Ok::<_, io::Error>(())
+        };
+        let collect = async {
+            stdout.read_to_end(&mut bytes).await?;
+            if bytes.len() as u64 > cmd.output_limit {
+                return Err(io::Error::other("oversized command output"));
+            }
+            child.wait().await
+        };
+        let (status, ()) = tokio::try_join!(collect, write)?;
+        Ok::<_, io::Error>(status)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(60), run).await;
+    match result {
+        Ok(Ok(status)) => Ok(Output {
+            code: status.code(),
+            stdout_invalid: std::str::from_utf8(&bytes).is_err(),
+            stdout: String::from_utf8_lossy(&bytes).into_owned(),
+            ..Output::default()
+        }),
+        other => {
+            let _ = child.start_kill();
+            child.wait().await?;
+            match other {
+                Ok(Err(e)) => Err(e),
+                _ => Ok(Output::expired()),
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dry_run_changes_nothing() {
+        assert!(DryRun.run(&Cmd::new("absent-command")).unwrap().ok());
+    }
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_quote("abc-1.2/x"), "abc-1.2/x");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote(""), "''");
+        let c = Cmd::new("tmux")
+            .args(["new-session", "-s", "hgl-w1"])
+            .arg("a b");
+        assert_eq!(c.to_string(), "tmux new-session -s hgl-w1 'a b'");
+    }
+    #[cfg(feature = "integration")]
+    #[test]
+    fn exec_input() {
+        let child = Cmd::new("sh").args(["-c", "printf ab; exec 1>&-; exit 7"]);
+        assert_eq!(RealSystem.run(&child).unwrap().code, Some(7));
+        assert!(RealSystem.run(&child.bounded_output(1)).is_err());
+        let cat = Cmd::new("cat");
+        assert_eq!(RealSystem.run(&cat).unwrap().stdout, "");
+        let o = RealSystem.run(&cat.clone().secret("s3cret\n")).unwrap();
+        assert_eq!((o.code, o.stdout.as_str()), (Some(0), "s3cret\n"));
+        let c = cat.clone().secret("s3cret");
+        assert!(!format!("{c:?} {c}").contains("s3cret"), "{c:?}");
+        // A command that does not read it still ends.
+        let o = RealSystem
+            .run(&Cmd::new("true").secret(vec![b'x'; 1 << 20]))
+            .unwrap();
+        assert!(o.ok());
+        let o = RealSystem
+            .run(
+                &Cmd::new("sh")
+                    .args(["-c", "[ -t 0 ] || echo no"])
+                    .terminal(),
+            )
+            .unwrap();
+        let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        assert_eq!(o.stdout, if tty { "" } else { "no\n" });
+    }
+}

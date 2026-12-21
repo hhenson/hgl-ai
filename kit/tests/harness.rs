@@ -278,6 +278,88 @@ async fn a_service_that_refuses_its_ways_out_is_found() {
     assert_eq!(report.findings.len(), 1, "{all}");
 }
 
+const MARKER_V2: &str = "name = \"marker\"\nprovides = [\"override.marker.v2\"]\n";
+
+/// A unit that provides `override.marker.v2` passes its contract test when it reads v2;
+/// read at v1 only, it refuses the examples of v2.
+#[tokio::test]
+async fn a_unit_providing_override_v2_passes_its_contract_test() {
+    let toml = unit_toml(MARKER_V2);
+    let start = |versions: &'static [u32]| {
+        move |hub| {
+            Service::new("marker", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .ways(&["mark"])
+                .override_versions(versions)
+                .start(Marker::default())
+        }
+    };
+    let report = contract::service(&contracts(), &toml, start(&[2])).await;
+    report.assert_clean();
+    for played in ["ok/mark.json", "bad/no-reason.json"] {
+        assert!(
+            report.played.iter().any(|p| p.ends_with(played)),
+            "{played}: {:?}",
+            report.played
+        );
+    }
+    let report = contract::service(&contracts(), &toml, start(&[1])).await;
+    let all = report.findings.join("\n");
+    assert!(all.contains("ok/mark.json: Reply"), "{all}");
+    assert!(
+        all.contains("v2 is not read here: the kit reads v1"),
+        "{all}"
+    );
+    assert_eq!(report.findings.len(), 1, "{all}");
+}
+
+/// An override of a version the unit does not read is refused, and says which it reads;
+/// one of the version it reads is given to the unit's way.
+#[tokio::test]
+async fn an_override_of_a_version_the_unit_does_not_provide_is_refused() {
+    let player = Player::new(&contracts()).unwrap();
+    let mut running = Service::new("marker", "v1", player.connect("marker"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .ways(&["mark"])
+        .override_versions(&[2])
+        .start(Marker::default())
+        .await
+        .unwrap();
+    let ask = |id: &str, v: u32| {
+        let request = json!({
+            "env": {
+                "id": id, "kind": "req.marker.override", "v": v, "time": "20261218T000000Z",
+                "sender": OPERATOR, "until": "20261218T010000Z",
+                "reply": format!("_INBOX.{OPERATOR}.{id}"),
+            },
+            "body": { "way": "mark", "item": { "id": "x" }, "reason": "why" },
+        });
+        player
+            .hub
+            .inject("req.marker.override", serde_json::to_vec(&request).unwrap());
+    };
+    for (id, v) in [("v1-1", 1), ("v3-1", 3)] {
+        ask(id, v);
+        running.wait(|s| s.answered.iter().any(|a| a == id)).await;
+        let (_, reply) = Reply::of(&player.reply(id).unwrap().body).unwrap();
+        assert_eq!(reply.state, hgl_ai_kit::way::State::Refused);
+        let reason = reply.reason.unwrap_or_default();
+        assert!(
+            reason.contains(&format!("v{v} is not read here: the kit reads v2")),
+            "{reason}"
+        );
+    }
+    ask("v2-1", 2);
+    running
+        .wait(|s| s.answered.iter().any(|a| a == "v2-1"))
+        .await;
+    let (_, reply) = Reply::of(&player.reply("v2-1").unwrap().body).unwrap();
+    assert_eq!(reply.state, hgl_ai_kit::way::State::Done);
+    running.stop().await.unwrap();
+}
+
 struct Echo;
 
 impl Command for Echo {
@@ -944,6 +1026,74 @@ mod closed {
         );
         hgl_ai_kit::println!("more");
         2
+    }
+}
+
+struct Router {
+    refuse_pass: bool,
+}
+
+#[async_trait]
+impl Unit for Router {
+    async fn request_host(
+        &self,
+        ctx: &Ctx,
+        m: &Message,
+    ) -> hgl_ai_kit::hub::Result<Option<String>> {
+        assert_eq!(ctx.hub.identity(), "service.router.played-host");
+        assert!(m.env.host.is_none());
+        Ok(m.body["owner"].as_str().map(str::to_owned))
+    }
+
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        let Some(owner) = m.body["owner"].as_str() else {
+            return Reply::refused("no owner");
+        };
+        assert_eq!(ctx.hub.identity(), format!("service.router.{owner}"));
+        assert_eq!(m.env.host.as_deref(), Some(owner));
+        assert_eq!(m.env.sender, "operator");
+        if owner == "host-b" && self.refuse_pass {
+            return Reply::refused("destination refused");
+        }
+        Reply::done()
+    }
+}
+
+#[tokio::test]
+async fn the_player_judges_the_answer_of_the_named_or_chosen_instance() {
+    let toml = unit_toml("name = \"router\"\nprovides = [\"req.router.run.v1\"]\n");
+    for (refuse_pass, cut) in [(false, false), (true, false), (false, true)] {
+        let prepare = |player: &mut Player| {
+            if cut {
+                // named.json is answered first. Stop at the reply to pass.json.
+                player.hub.cut("reply.router.run", 1);
+            }
+        };
+        let report = contract::service_with(&contracts(), &toml, prepare, |hub| {
+            Service::new("router", "v1", hub)
+                .boot(chrono::DateTime::UNIX_EPOCH, None)
+                .started(chrono::DateTime::UNIX_EPOCH)
+                .history(1)
+                .start(Router { refuse_pass })
+        })
+        .await;
+        if cut {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.contains("pass.json: no reply")),
+                "{report:?}"
+            );
+        } else if refuse_pass {
+            assert_eq!(report.findings.len(), 1, "{report:?}");
+            assert!(
+                report.findings[0].contains("pass.json")
+                    && report.findings[0].contains("destination refused")
+            );
+        } else {
+            report.assert_clean();
+        }
     }
 }
 

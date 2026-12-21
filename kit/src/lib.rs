@@ -3,6 +3,7 @@
 //!
 //! It holds no message type but the envelope, the override and a message set aside.
 
+pub mod adaptor;
 pub mod clock;
 pub mod command;
 pub mod hub;
@@ -14,8 +15,9 @@ pub mod way;
 
 pub use clock::{Clock, ScriptedClock, Time, UtcClock};
 pub use hub::{
-    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, Hub, HubError, Malformed, Message,
-    Place, Revision, Revisions, SendReceipt,
+    About, Answer, Deliveries, Delivery, Doc, Draft, Envelope, EnvelopeSeat, Hub, HubError,
+    Malformed, Message, NoteInbox, Place, Revision, Revisions, Seat, SeatKind, SendReceipt,
+    key_token, read_key_token,
 };
 pub use service::{Ctx, Handled, Running, Service, Status, Unit};
 pub use way::{
