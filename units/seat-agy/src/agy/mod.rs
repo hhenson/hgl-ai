@@ -82,9 +82,10 @@ const UNATTENDED: &[(&str, &str)] = &[
 pub struct Settings {
     /// Name of the single native login on this OS user.
     pub account: Option<String>,
-    /// The OS user's home, which holds the native login and toolchain; an
-    /// absolute path. Default `$HOME`. Set it where a confined launch
-    /// replaces `HOME` with a scratch directory (macOS Seatbelt, #2793).
+    /// The OS user's home, which holds the native login and toolchain: an
+    /// absolute path spelled as cap's service HOME. Default `$HOME`. Set it
+    /// where a confined launch replaces `HOME` with a scratch directory
+    /// (macOS Seatbelt, #2793).
     pub home: Option<String>,
     /// Where the adaptor keeps bindings. `~/` is the home
     /// directory. Default the home's `.config/hgl-ai/seat-agy/logins`.
@@ -147,9 +148,13 @@ impl Config {
         let home = match &s.home {
             Some(h) => {
                 let h = PathBuf::from(h);
+                // Cap compares login link targets byte for byte with the service
+                // HOME, so `/.`, `//` or a trailing `/` would grant no token read.
                 anyhow::ensure!(
-                    hgl_ai_kit::adaptor::login::plain_absolute(&h),
-                    "[{UNIT}] home: expected an absolute path"
+                    hgl_ai_kit::adaptor::login::plain_absolute(&h)
+                        && h.components().collect::<PathBuf>().as_os_str() == h.as_os_str(),
+                    "[{UNIT}] home: expected an absolute path with no `.`, `..`, \
+                     repeated or trailing `/`"
                 );
                 Some(h)
             }
@@ -381,10 +386,19 @@ mod tests {
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-agy]\nhost = \"\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err(), "an empty host");
-        for bad in ["~", "~/u", "u", "/u/../v", ""] {
+        for bad in [
+            "~", "~/u", "u", "/u/../v", "", "/u/.", "/u/./v", "/u/", "//u", "/u//v",
+        ] {
             std::fs::write(&host, format!("[seat-agy]\nhome = \"{bad}\"\n")).unwrap();
             assert!(Config::load(&host, &ctx).is_err(), "home {bad:?}");
         }
+        std::fs::write(&host, "[seat-agy]\nhome = \"/u/v\"\n").unwrap();
+        let c = Config::load(&host, &ctx).unwrap();
+        assert_eq!(c.home.as_os_str(), "/u/v");
+        assert_eq!(
+            c.logins.native.unwrap().as_os_str(),
+            "/u/v/.gemini/antigravity-cli"
+        );
     }
 
     /// #2793: Seatbelt's scratch HOME must not move the native home.
