@@ -313,7 +313,11 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } if *n == number))
     }
+    fn unblock(&mut self) {
+        self.waiting.remove(&Wait::Owner);
+    }
     fn ready(&mut self) {
+        self.unblock();
         self.fixing = false;
         self.wait(Wait::Ready, "review", "");
     }
@@ -337,12 +341,17 @@ impl Work {
             );
         }
         match action {
-            "land" => self.landing = true,
-            "block" | "park" | "escalate" => self.wait(Wait::Owner, "owner", text(&b["reason"])),
-            "unblock" => {
-                self.waiting.remove(&Wait::Owner);
+            "land" => {
+                self.unblock();
+                self.landing = true;
             }
+            "block" | "park" | "escalate" => self.wait(Wait::Owner, "owner", text(&b["reason"])),
+            "unblock" => self.unblock(),
             action if directed(action) => {
+                // A decision can arrive after the turn it started has blocked.
+                if !self.retired_notes.contains(text(&note["id"])) {
+                    self.unblock();
+                }
                 if action == "review" {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
@@ -378,6 +387,7 @@ impl Work {
         }
         match text(&b["phase"]) {
             "started" => {
+                self.unblock();
                 self.holds.remove(&seat);
                 self.waiting.remove(&Wait::Bound(seat.clone()));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
@@ -453,12 +463,14 @@ impl Work {
                 _ => {}
             },
             "evt.coordinator.decision" => self.decision(e),
+            "evt.owner.answer" => self.unblock(),
             "evt.bridge.turn" => self.turn(e),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
                 self.holds.remove(&seat);
                 match text(&b["state"]) {
                     "bound" => {
+                        self.unblock();
                         if let Some(binding) = fleet.binding(&b["seat"]) {
                             self.bind(&b["seat"], binding);
                         }

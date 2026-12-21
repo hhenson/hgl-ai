@@ -773,6 +773,101 @@ async fn specific_waits_survive_unrelated_activity_until_their_matching_end() {
 }
 
 #[tokio::test]
+async fn owner_wait_ends_only_on_recovery_for_this_task() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let blocked = example("evt.roles.blocked.v1", "blocked");
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    apply(&p, &c, blocked.clone(), 1).await;
+    apply(&p, &c, answer.clone(), 2).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "owner");
+    answer["env"]["about"] = blocked["env"]["about"].clone();
+    apply(&p, &c, answer, 3).await;
+    let task = get(&c, key).await;
+    assert_eq!(task["state"]["name"], "QUEUED");
+    assert!(task.get("waits").is_none());
+
+    apply(&p, &c, blocked, 4).await;
+    let mut sendback = decision("sendback", 115923);
+    let mut start = example("evt.bridge.turn.v2", "started");
+    let mut end = example("evt.bridge.turn.v2", "ended");
+    sendback["body"]["note"]["id"] = start["body"]["notes"][0]["id"].clone();
+    start["body"]["notes"][0]["kind"] = json!("sendback");
+    start["body"]["note"]["kind"] = json!("sendback");
+    end["body"]["notes"][0]["kind"] = json!("sendback");
+    end["body"]["trigger"][0]["kind"] = json!("sendback");
+    apply(&p, &c, sendback, 5).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "turn");
+    apply(&p, &c, start, 6).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "FIXING");
+    apply(&p, &c, example("evt.roles.ready.v1", "ready"), 7).await;
+    apply(&p, &c, end, 8).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "review");
+}
+
+#[tokio::test]
+async fn owner_wait_does_not_return_after_review() {
+    let mut review = decision("review", 115924);
+    review["body"]["to"] = json!("seat-r");
+    for resume in [example("evt.roles.ready.v1", "ready"), review] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.12";
+        apply(&p, &c, example("evt.roles.blocked.v1", "blocked"), 1).await;
+        apply(&p, &c, resume, 2).await;
+        assert_eq!(get(&c, key).await["state"]["for"], "review");
+        let receipt = example("evt.roles.receipt.v2", "findings");
+        apply(&p, &c, receipt, 3).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
+async fn late_assignment_cannot_clear_the_owner_wait_of_its_own_turn() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let mut end = example("evt.bridge.turn.v2", "ended");
+    end["body"]["outcome"] = json!("blocked");
+    let mut route = decision("assign", 115923);
+    route["body"]["note"]["id"] = end["body"]["notes"][0]["id"].clone();
+    apply(&p, &c, end, 1).await;
+    apply(&p, &c, route, 2).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "owner");
+    apply(&p, &c, example("evt.bridge.seat.v1", "bound"), 3).await;
+    assert_eq!(get(&c, key).await["state"]["for"], "turn");
+}
+
+#[tokio::test]
+async fn owner_wait_after_park_ends_on_assignment_or_a_new_turn() {
+    for assign in [true, false] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.12";
+        let mut park = example("evt.coordinator.decision.v2", "escalate");
+        park["env"]["about"] = json!({"repo":"demo","issue":12});
+        park["body"]["action"] = json!("park");
+        apply(&p, &c, park, 1).await;
+        let mut route = decision("assign", 115923);
+        route["body"]["note"]["id"] = json!("note-0007-7c1e");
+        if assign {
+            apply(&p, &c, route, 2).await;
+            assert_eq!(get(&c, key).await["state"]["for"], "turn");
+        } else {
+            route["body"]["state"] = json!("not-acted");
+            route["body"].as_object_mut().unwrap().remove("note");
+            apply(&p, &c, route, 2).await;
+            assert_eq!(get(&c, key).await["state"]["for"], "owner");
+        }
+        apply(&p, &c, example("evt.bridge.turn.v2", "started"), 3).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+        apply(&p, &c, example("evt.bridge.turn.v2", "ended"), 4).await;
+        assert_eq!(get(&c, key).await["state"]["name"], "QUEUED");
+    }
+}
+
+#[tokio::test]
 async fn ready_and_sendback_change_the_active_turn_including_control_work() {
     for control in [false, true] {
         let (_, c) = context();
