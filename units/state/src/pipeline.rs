@@ -17,14 +17,18 @@ pub struct Table {
     review_tasks: BTreeMap<((String, u64), u64), Task>,
     comment_tasks: BTreeMap<((String, u64), u64), Task>,
     heads: Heads,
-    closed: BTreeSet<(String, u64)>,
+    lifecycle: BTreeMap<(String, u64), Lifecycle>,
     orphans: BTreeSet<(String, u64)>,
     unresolved_heads: BTreeSet<((String, u64), String)>,
+}
+// A PR can open and close before there is a live head to publish.
+enum Lifecycle {
+    Open(u64),
+    Closed,
 }
 #[derive(Default)]
 struct Row {
     doc: Value,
-    opened: u64,
     authoritative: bool,
     merged: bool,
     items: Vec<Value>,
@@ -165,11 +169,17 @@ impl Table {
     fn link(&self, key: &(String, u64)) -> Option<&Task> {
         self.links.get(key).or_else(|| self.first_link.get(key))
     }
+    pub fn closed(&self, key: &(String, u64)) -> bool {
+        matches!(self.lifecycle.get(key), Some(Lifecycle::Closed))
+    }
     pub fn open_owner(&self, key: &(String, u64)) -> Option<Task> {
-        if self.closed.contains(key) {
+        if self.closed(key) {
             return None;
         }
-        Task::read(&self.rows.get(key)?.doc["task"])
+        self.rows
+            .get(key)
+            .and_then(|row| Task::read(&row.doc["task"]))
+            .or_else(|| self.links.get(key).cloned())
     }
     // A landing can relink even the same head. Resolve the owner once for
     // each review and comment so later findings, edits and deletions follow it.
@@ -221,12 +231,23 @@ impl Table {
     pub fn task_pr(&self, t: &Task) -> Option<&Value> {
         self.rows
             .iter()
-            .filter(|(key, r)| {
-                !self.closed.contains(*key) && Task::read(&r.doc["task"]).as_ref() == Some(t)
+            .filter_map(|(key, r)| {
+                let Lifecycle::Open(place) = self.lifecycle.get(key)? else {
+                    return None;
+                };
+                (Task::read(&r.doc["task"]).as_ref() == Some(t)).then_some((*place, &r.doc))
             })
-            .map(|(_, r)| r)
-            .max_by_key(|r| r.opened)
-            .map(|r| &r.doc)
+            .max_by_key(|(place, _)| *place)
+            .map(|(_, doc)| doc)
+    }
+    // Before first selection, a headless result can wait for its own PR.
+    // Once selected, only that PR may supply a task's work waits.
+    pub fn accepts_pr(&self, t: &Task, number: u64, selected: Option<&Value>) -> bool {
+        if let Some(pr) = selected {
+            return pr["number"] == number;
+        }
+        let key = (t.repo.clone(), number);
+        !self.closed(&key) && self.open_owner(&key).is_none_or(|owner| &owner == t)
     }
     // Historical reviews still belong to the task. Only the current PR
     // and head can change its review and landing state.
@@ -235,14 +256,13 @@ impl Table {
             return e.task().as_ref() == Some(t);
         }
         let Some(key) = e.pr() else { return true };
-        if self.closed.contains(&key) {
-            return false;
-        }
-        let Some(row) = self.rows.get(&key) else {
-            return true;
-        };
-        e.head().is_none_or(|h| row.doc["head"] == h)
-            && self.task_pr(t).is_some_and(|pr| pr["number"] == key.1)
+        let selected = self.task_pr(t);
+        key.0 == t.repo
+            && self.accepts_pr(t, key.1, selected)
+            && match selected {
+                Some(pr) => e.head().is_none_or(|h| pr["head"] == h),
+                None => !self.rows.contains_key(&key),
+            }
     }
     pub fn fold(&mut self, e: &mut Event, out: &mut BTreeMap<String, Value>) -> Option<Task> {
         let b = e.b;
@@ -266,7 +286,7 @@ impl Table {
             // the PR. A replaced result cannot establish a task link or
             // constrain the first live head.
             if let (Some(key), Some(head)) = (pr, e.head())
-                && !self.closed.contains(&key)
+                && !self.closed(&key)
                 && !self.rows.contains_key(&key)
                 && !self.replacement_only.contains_key(&key)
             {
@@ -303,16 +323,13 @@ impl Table {
         let action = forge_action(e);
         // An open snapshot can confirm a same-head reopen after a file
         // comparison. Neither it nor a late close can undo a merge.
-        let was_closed = self.closed.contains(&key);
+        let was_closed = self.closed(&key);
         let merged = self.rows.get(&key).is_some_and(|row| row.merged);
         let opens = !merged
             && (action == "pull-request-opened" || (was_closed && action == "pull-request-read"));
         let closes = (!merged && matches!(action, "pull-request-closed" | "pull-request-merged"))
             || e.kind == "evt.lander.landed";
         let authoritative = names_head(e);
-        if opens {
-            self.closed.remove(&key);
-        }
         let stale = self.rows.get(&key).is_some_and(|row| {
             e.head().is_some_and(|h| row.doc["head"] != h)
                 && !(authoritative || (!row.authoritative && e.kind == "evt.roles.ready"))
@@ -338,9 +355,19 @@ impl Table {
             return historical.or_else(|| self.link(&key).cloned());
         }
         if closes {
-            self.closed.insert(key.clone());
+            self.lifecycle.insert(key.clone(), Lifecycle::Closed);
             self.pending_ready.remove(&key);
-        } else if let Some(h) = e.head()
+        } else if opens && was_closed {
+            self.lifecycle
+                .insert(key.clone(), Lifecycle::Open(e.msg.place.seq));
+        } else if opens || action == "pull-request-read" || e.head().is_some() {
+            // A read or push can supply the first head long after opening.
+            self.lifecycle
+                .entry(key.clone())
+                .or_insert(Lifecycle::Open(e.msg.place.seq));
+        }
+        if !closes
+            && let Some(h) = e.head()
             && let Some(heads) = self.pending_ready.get_mut(&key)
         {
             if authoritative {
@@ -385,14 +412,8 @@ impl Table {
             self.replacement_only.remove(&key);
             let row = self.rows.entry(key.clone()).or_default();
             if row.doc["head"] != head || (opens && was_closed) {
-                let opened = if row.opened == 0 || opens {
-                    e.msg.place.seq
-                } else {
-                    row.opened
-                };
                 *row = Row {
                     doc: json!({"repo":repo,"number":pr,"head":head}),
-                    opened,
                     ..Default::default()
                 };
             }
@@ -401,11 +422,6 @@ impl Table {
         let row = if let Some(row) = self.rows.get_mut(&key) {
             if let Some(t) = &task {
                 row.doc["task"] = t.value();
-            }
-            // A headless reopen also changes which PR wins. The next
-            // headed read can then confirm its pending Ready in place.
-            if head.is_none() && opens && was_closed {
-                row.opened = e.msg.place.seq;
             }
             row
         } else if (opens || closes)

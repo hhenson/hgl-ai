@@ -713,6 +713,19 @@ impl Picture {
         {
             tasks.insert(t);
         }
+        // Progress can identify a waiting task even if the result did
+        // not name an issue. Reconcile those waits when an ownerless
+        // PR closes or first acquires an owner.
+        if previous.is_none()
+            && let Some(key) = &pr
+            && (self.table.closed(key) || self.table.open_owner(key).is_some())
+        {
+            for (t, work) in &self.work {
+                if t.repo == key.0 && work.waiting_on_pr(key.1) {
+                    refresh.insert(t.clone());
+                }
+            }
+        }
         // A completion need only name the work. The earlier progress
         // or start already associated it with the task.
         match e.kind {

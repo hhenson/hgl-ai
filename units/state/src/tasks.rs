@@ -308,6 +308,11 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { work, .. } if work.uses(replaced)))
     }
+    pub fn waiting_on_pr(&self, number: u64) -> bool {
+        self.waiting
+            .keys()
+            .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } if *n == number))
+    }
     fn ready(&mut self) {
         self.fixing = false;
         self.wait(Wait::Ready, "review", "");
@@ -651,12 +656,16 @@ impl Work {
         ("QUEUED", "", "")
     }
     fn update_pr(&mut self, t: &Task, table: &Table) -> bool {
+        let current = table.task_pr(t);
         let prior_count = self.waiting.len();
-        self.waiting.retain(|key, _| {
-            !matches!(key, Wait::Work { work, .. } if work.replaced(table.replaced(&t.repo)))
+        self.waiting.retain(|key, _| match key {
+            Wait::Work { work, pr, .. } => {
+                !work.replaced(table.replaced(&t.repo))
+                    && pr.is_none_or(|n| table.accepts_pr(t, n, current))
+            }
+            _ => true,
         });
         let retired = self.waiting.len() != prior_count;
-        let current = table.task_pr(t);
         // The PR fold already handles replacement, held bases and fresh
         // attempts with new IDs. Follow its active platform even on the
         // same PR and head, independently of non-gate work waits.

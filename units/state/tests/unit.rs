@@ -4166,27 +4166,36 @@ async fn reopening_order_does_not_depend_on_a_head_in_the_opening() {
     }
 }
 
+async fn replace_builder(p: &Projector, c: &Ctx, obsolete: bool) {
+    let mut late = example("evt.builder.not_run.v1", "no-builder");
+    late["env"]["about"]["issue"] = json!(17);
+    let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
+    replacement["env"]["about"]
+        .as_object_mut()
+        .unwrap()
+        .remove("pr");
+    replacement["body"]["replaces"] = late["body"]["id"].clone();
+    apply(p, c, replacement, 1).await;
+    if obsolete {
+        apply(p, c, late, 2).await;
+    }
+}
+
+fn headless_test() -> Value {
+    let mut test = example("evt.tester.not_run.v1", "no-tester");
+    test["env"]["about"].as_object_mut().unwrap().remove("head");
+    test["body"].as_object_mut().unwrap().remove("head");
+    test
+}
+
 #[tokio::test]
 async fn replacement_only_head_cannot_bind_a_headless_test_wait() {
     for obsolete in [false, true] {
         let (_, c) = context();
         let p = Projector::default();
-        let mut late = example("evt.builder.not_run.v1", "no-builder");
-        late["env"]["about"]["issue"] = json!(17);
-        let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
-        replacement["env"]["about"]
-            .as_object_mut()
-            .unwrap()
-            .remove("pr");
-        replacement["body"]["replaces"] = late["body"]["id"].clone();
-        apply(&p, &c, replacement, 1).await;
-        if obsolete {
-            apply(&p, &c, late, 2).await;
-        }
-        let mut test = example("evt.tester.not_run.v1", "no-tester");
+        replace_builder(&p, &c, obsolete).await;
+        let mut test = headless_test();
         test["env"]["about"]["issue"] = json!(12);
-        test["env"]["about"].as_object_mut().unwrap().remove("head");
-        test["body"].as_object_mut().unwrap().remove("head");
         let seq = 2 + u64::from(obsolete);
         for handler in [&p, &Projector::default()] {
             apply(handler, &c, test.clone(), seq).await;
@@ -4213,21 +4222,25 @@ async fn replacement_only_head_cannot_bind_a_headless_test_wait() {
     }
 }
 
-#[tokio::test]
-async fn replacement_only_document_tracks_headless_closure_without_an_owner() {
-    let (_, c) = context();
-    let p = Projector::default();
-    let a = "a".repeat(40);
+async fn apply_obsolete_builder(p: &Projector, c: &Ctx, a: &str) {
     let mut late = example("evt.builder.not_run.v1", "no-builder");
-    late["env"]["about"] = ready(18, &a)["env"]["about"].clone();
+    late["env"]["about"] = ready(18, a)["env"]["about"].clone();
     late["body"]["repo"] = json!("demo");
     late["body"]["head"] = json!(a);
     let mut replacement = example("evt.builder.built.v1", "gate-pass-fresh");
     replacement["env"]["about"] = json!({"repo":"demo","head":replacement["body"]["head"]});
     replacement["body"]["repo"] = json!("demo");
     replacement["body"]["replaces"] = late["body"]["id"].clone();
-    apply(&p, &c, replacement, 1).await;
-    apply(&p, &c, late, 2).await;
+    apply(p, c, replacement, 1).await;
+    apply(p, c, late, 2).await;
+}
+
+#[tokio::test]
+async fn replacement_only_document_tracks_headless_closure_without_an_owner() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let a = "a".repeat(40);
+    apply_obsolete_builder(&p, &c, &a).await;
     for (i, mut event) in [close_at(&a), forge_pr_at("opened", &a)]
         .into_iter()
         .enumerate()
@@ -4243,5 +4256,102 @@ async fn replacement_only_document_tracks_headless_closure_without_an_owner() {
             assert!(pr.get("task").is_none());
             assert!(get(&c, "task.demo.17").await.get("pr").is_none());
         }
+    }
+}
+
+#[tokio::test]
+async fn headless_opening_order_precedes_the_first_live_read() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for placeholder in [false, true] {
+        for headless in [false, true] {
+            let (_, c) = context();
+            let p = Projector::default();
+            if placeholder {
+                apply_obsolete_builder(&p, &c, &a).await;
+            }
+            let mut close = close_at(&a);
+            close["env"]["about"]
+                .as_object_mut()
+                .unwrap()
+                .remove("head");
+            let mut reopen = forge_pr_at("opened", &a);
+            if headless {
+                reopen["env"]["about"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("head");
+            }
+            let mut other = forge_pr_at("opened", &b);
+            other["env"]["about"]["pr"] = json!(19);
+            let first = if placeholder { 3 } else { 1 };
+            for (i, event) in [close, ready(18, &a), reopen, other, ready(19, &b)]
+                .into_iter()
+                .enumerate()
+            {
+                apply(&p, &c, event, first + i as u64).await;
+            }
+            let task = "task.demo.17";
+            assert_eq!(get(&c, task).await["pr"]["number"], 19);
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, forge_pr_at("read", &a), first + 5).await;
+                let row = get(&c, task).await;
+                assert_eq!(row["pr"], json!({"number":19, "head":b}));
+                assert_eq!(row["state"]["for"], "review");
+                assert_eq!(row["state"]["place"], first + 4);
+                assert_eq!(get(&c, "pr.demo.18").await["task"]["issue"], 17);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn headless_work_wait_stays_with_its_pr() {
+    let mut read = example("evt.forge.pr.v1", "read");
+    read["env"]["about"]["issue"] = json!(12);
+    let mut test = headless_test();
+    test["env"]["about"]["issue"] = json!(12);
+    let mut close = close_at(&"a".repeat(40));
+    close["env"]["about"] = json!({"repo":"hgl-ai","pr":2420});
+    for sequence in [
+        [&read, &test, &close],
+        [&test, &close, &read],
+        [&test, &read, &close],
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        replace_builder(&p, &c, true).await;
+        let mut selected = false;
+        for (i, event) in sequence.into_iter().enumerate() {
+            selected |= event == &read;
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, event.clone(), 3 + i as u64).await;
+                let task = get(&c, "task.hgl-ai.12").await;
+                assert_eq!(task["pr"]["number"] == 2410, selected);
+                if event == &test && !selected {
+                    assert_eq!(task["state"]["for"], "test");
+                } else {
+                    assert_eq!(task["state"]["name"], "QUEUED");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn headless_work_identified_by_progress_also_retires_on_close() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let test = headless_test();
+    let mut progress = example("evt.tester.progress.v1", "suite-ends");
+    progress["body"]["work"]["id"] = test["body"]["id"].clone();
+    apply(&p, &c, progress, 1).await;
+    apply(&p, &c, test, 2).await;
+    let task = "task.hgl-ai.2448";
+    assert_eq!(get(&c, task).await["state"]["for"], "test");
+    let mut close = close_at(&"a".repeat(40));
+    close["env"]["about"] = json!({"repo":"hgl-ai","pr":2420});
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, close.clone(), 3).await;
+        assert_eq!(get(&c, task).await["state"]["name"], "QUEUED");
     }
 }
