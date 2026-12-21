@@ -1,0 +1,618 @@
+//! The `usage` hub service: consumes `evt.bridge.account.v1` and its own
+//! `evt.usage.override`, serves `req.usage.override` (`rewrite`), and keeps
+//! `doc.usage.account.<runtime>.<account>`.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use hgl_ai_kit::{
+    Changed, Ctx, Handled, Hub, HubError, Message, Override, Revision, Running, Service, Unit,
+    WayOutcome, hub,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use crate::fold::{
+    AccountReading, FoldOutcome, advance_override_place, apply_rewrite, fold_reading,
+    parse_override_item,
+};
+use crate::record::{UsageBucket, UsageRecord, rewrite_doc_name, usage_doc_name};
+use crate::schema;
+use crate::store;
+
+const REWRITE_WAY: &str = "rewrite";
+const REWRITE_PREFIX: &str = "doc.usage.rewrite.";
+
+/// Idempotency and crash-recovery journal for a `rewrite` override (`doc.usage.rewrite.<id>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+enum RewriteJournal {
+    Pending {
+        target: String,
+        request_id: String,
+        buckets: Vec<UsageBucket>,
+        before_rev: u64,
+        before: Value,
+        after: Value,
+    },
+    Done {
+        changed: Changed,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+/// Single-writer usage service over `hgl_ai_kit::Hub`.
+#[derive(Default)]
+pub struct UsageService {
+    write_lock: Mutex<()>,
+}
+
+/// Start the `usage` service on `hub`, settling any pending rewrite journals first so no
+/// subsequent reading or rewrite can erase their recovery evidence.
+pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
+    let svc = UsageService::default();
+    if let Err(err) = svc.settle_all_pending(hub.as_ref()).await {
+        return Err(match err.downcast::<HubError>() {
+            Ok(hub_err) => hub_err,
+            Err(other) => HubError::Invalid(other.to_string()),
+        });
+    }
+    Service::new("usage", env!("CARGO_PKG_VERSION"), hub)
+        .consume(&["evt.bridge.account", "evt.usage.override"])
+        .ways(&[REWRITE_WAY])
+        .start(svc)
+        .await
+}
+
+fn is_retryable(err: &HubError) -> bool {
+    matches!(
+        err,
+        HubError::Conflict { .. } | HubError::Unreachable { .. }
+    )
+}
+
+async fn read_journal_opt(
+    hub: &dyn Hub,
+    key: &str,
+    retry_hub: bool,
+) -> Result<Option<(Revision, RewriteJournal)>> {
+    loop {
+        match hub.doc_get(key).await {
+            Ok(Some(doc)) => {
+                let journal =
+                    serde_json::from_value(doc.value).with_context(|| format!("reading {key}"))?;
+                return Ok(Some((doc.revision, journal)));
+            }
+            Ok(None) => return Ok(None),
+            Err(e) if retry_hub && is_retryable(&e) => {
+                tokio::task::yield_now().await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+async fn read_journal(
+    hub: &dyn Hub,
+    key: &str,
+    retry_hub: bool,
+) -> Result<(Revision, RewriteJournal)> {
+    read_journal_opt(hub, key, retry_hub)
+        .await?
+        .with_context(|| format!("journal {key} disappeared"))
+}
+
+impl UsageService {
+    async fn settle_all_pending(&self, hub: &dyn Hub) -> Result<()> {
+        let _guard = self.write_lock.lock().await;
+        self.settle_pending(hub, None).await
+    }
+
+    /// Settle pending rewrite journals (all, or those for `target`). Caller holds `write_lock`.
+    /// Unreadable journals are logged and passed over so one bad entry cannot stall other accounts.
+    async fn settle_pending(&self, hub: &dyn Hub, target_filter: Option<&str>) -> Result<()> {
+        for key in hub.doc_keys(REWRITE_PREFIX).await? {
+            let Some(doc) = hub.doc_get(&key).await? else {
+                continue;
+            };
+            let Ok(journal) = serde_json::from_value::<RewriteJournal>(doc.value) else {
+                tracing::warn!(key, "skipping an unreadable rewrite journal");
+                continue;
+            };
+            if let RewriteJournal::Pending { ref target, .. } = journal
+                && target_filter.is_none_or(|wanted| wanted == target)
+            {
+                self.finish_journal(hub, &key, doc.revision, journal, false)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_account(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        if msg.env.v != 1 {
+            return Handled::Refused(format!("unsupported evt.bridge.account v{}", msg.env.v));
+        }
+        if !schema::accepts("evt.bridge.account.v1", &msg.body) {
+            return Handled::Refused("invalid evt.bridge.account.v1".into());
+        }
+        if msg.body["signed_in"] == false {
+            return Handled::Done;
+        }
+        let reading: AccountReading = match serde_json::from_value(msg.body.clone()) {
+            Ok(r) => r,
+            Err(e) => return Handled::Refused(format!("invalid evt.bridge.account.v1: {e}")),
+        };
+        if let Err(e) = reading.validate() {
+            return Handled::Refused(e.to_string());
+        }
+        let _guard = self.write_lock.lock().await;
+        match self.apply_reading(hub, &reading, msg.place.seq).await {
+            Ok(handled) => handled,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+
+    async fn apply_reading(
+        &self,
+        hub: &dyn Hub,
+        reading: &AccountReading,
+        place: u64,
+    ) -> Result<Handled> {
+        let name = usage_doc_name(reading.runtime, &reading.account);
+        self.settle_pending(hub, Some(&name)).await?;
+        let (outcome, written_record) = loop {
+            let current = store::load_record(hub, &name).await?;
+            let forgotten = store::read_forgotten_for(hub, &reading.account).await?;
+            let is_prev_forgotten = current
+                .as_ref()
+                .is_some_and(|(r, _)| store::is_record_forgotten(r, &forgotten));
+            let fold_prev = current
+                .as_ref()
+                .and_then(|(r, _)| (!is_prev_forgotten).then_some(r));
+            let label = store::read_label(hub, &reading.account).await?;
+            let folded = match fold_reading(fold_prev, reading, place, label) {
+                Ok(outcome) => outcome,
+                Err(e) => return Ok(Handled::Refused(e.to_string())),
+            };
+            let folded = match (&current, is_prev_forgotten) {
+                (Some((r, _)), true) if place <= r.place => FoldOutcome::Ignored,
+                _ => folded,
+            };
+            match folded {
+                FoldOutcome::Write(next) => {
+                    let val = serde_json::to_value(&*next)?;
+                    let res = match current {
+                        None => hub.doc_create(&name, val).await,
+                        Some((_, rev)) => hub.doc_update(&name, val, rev).await,
+                    };
+                    match res {
+                        Ok(_) => break (FoldOutcome::Redelivered, Some(*next)),
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                other => break (other, fold_prev.cloned()),
+            }
+        };
+        if matches!(outcome, FoldOutcome::Redelivered)
+            && let Some(rec) = written_record.as_ref()
+        {
+            store::supersede(hub, rec).await?;
+        }
+        Ok(Handled::Done)
+    }
+
+    async fn handle_override(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        if msg.env.v != 1 {
+            return Handled::Refused(format!("unsupported evt.usage.override v{}", msg.env.v));
+        }
+        if !schema::accepts("override-record.v1", &msg.body) {
+            return Handled::Refused("invalid override-record.v1".into());
+        }
+        if msg.body["way"] != REWRITE_WAY || msg.body["outcome"] != "done" {
+            return Handled::Done;
+        }
+        let Some(request_id) = msg.body["request"].as_str() else {
+            return Handled::Refused("missing override request id".into());
+        };
+        let (runtime, account) = match parse_override_item(&msg.body["item"]) {
+            Ok(pair) => pair,
+            Err(e) => return Handled::Refused(e.to_string()),
+        };
+        let name = usage_doc_name(runtime, &account);
+        let _guard = self.write_lock.lock().await;
+        match self
+            .apply_override_place(hub, &name, &account, request_id, msg.place.seq)
+            .await
+        {
+            Ok(()) => Handled::Done,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+
+    async fn apply_override_place(
+        &self,
+        hub: &dyn Hub,
+        name: &str,
+        account: &str,
+        request_id: &str,
+        evt_place: u64,
+    ) -> Result<()> {
+        self.settle_pending(hub, Some(name)).await?;
+        loop {
+            let Some(doc) = hub.doc_get(name).await? else {
+                return Ok(());
+            };
+            let mut record: UsageRecord = serde_json::from_value(doc.value.clone())
+                .with_context(|| format!("reading {name}"))?;
+            let forgotten = store::read_forgotten_for(hub, account).await?;
+            if store::is_record_forgotten(&record, &forgotten) {
+                return Ok(());
+            }
+            if !advance_override_place(&mut record, request_id, evt_place) {
+                return Ok(());
+            }
+            match hub
+                .doc_update(name, serde_json::to_value(&record)?, doc.revision)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(HubError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    async fn rewrite(&self, hub: &dyn Hub, req: &Message, ov: &Override) -> Result<WayOutcome> {
+        if req.env.v != 1 {
+            return Ok(WayOutcome::Refused(format!(
+                "unsupported override.usage v{}",
+                req.env.v
+            )));
+        }
+        if !schema::accepts("override.usage.v1", &req.body) {
+            return Ok(WayOutcome::Refused("invalid override.usage.v1".into()));
+        }
+        let (runtime, account) = match parse_override_item(&req.body["item"]) {
+            Ok(pair) => pair,
+            Err(e) => return Ok(WayOutcome::Refused(e.to_string())),
+        };
+        let buckets: Vec<UsageBucket> =
+            match ov.value.as_ref().and_then(|v| v.get("buckets")).cloned() {
+                Some(v) => serde_json::from_value(v).context("parsing rewrite buckets")?,
+                None => return Ok(WayOutcome::Refused("missing rewrite buckets".into())),
+            };
+        if buckets.is_empty() {
+            return Ok(WayOutcome::Refused("rewrite specifies no buckets".into()));
+        }
+
+        let target = usage_doc_name(runtime, &account);
+        let journal_key = rewrite_doc_name(&req.env.id);
+        let _guard = self.write_lock.lock().await;
+
+        // Finish this request's own journal with hub-error retries before settling others.
+        if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await? {
+            return self
+                .finish_journal(hub, &journal_key, jrev, journal, true)
+                .await;
+        }
+        self.settle_pending(hub, Some(&target)).await?;
+
+        loop {
+            if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await? {
+                return self
+                    .finish_journal(hub, &journal_key, jrev, journal, true)
+                    .await;
+            }
+
+            let Some(doc) = hub.doc_get(&target).await? else {
+                let reason = format!("no usage record for {runtime}.{account}");
+                let entry = RewriteJournal::Refused {
+                    reason: reason.clone(),
+                };
+                match hub
+                    .doc_create(&journal_key, serde_json::to_value(&entry)?)
+                    .await
+                {
+                    Ok(_) => return Ok(WayOutcome::Refused(reason)),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let before_val = doc.value.clone();
+            let before_rec: UsageRecord = serde_json::from_value(before_val.clone())
+                .with_context(|| format!("reading {target}"))?;
+            let after_rec = match apply_rewrite(&before_rec, &req.env.id, &buckets) {
+                Ok(r) => r,
+                Err(e) => {
+                    let reason = e.to_string();
+                    let entry = RewriteJournal::Refused {
+                        reason: reason.clone(),
+                    };
+                    match hub
+                        .doc_create(&journal_key, serde_json::to_value(&entry)?)
+                        .await
+                    {
+                        Ok(_) => return Ok(WayOutcome::Refused(reason)),
+                        Err(HubError::Conflict { .. }) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            };
+            let after_val = serde_json::to_value(&after_rec)?;
+            let pending = RewriteJournal::Pending {
+                target: target.clone(),
+                request_id: req.env.id.clone(),
+                buckets: buckets.clone(),
+                before_rev: doc.revision.0,
+                before: before_val,
+                after: after_val,
+            };
+            match hub
+                .doc_create(&journal_key, serde_json::to_value(&pending)?)
+                .await
+            {
+                Ok(jrev) => {
+                    return self
+                        .finish_journal(hub, &journal_key, jrev, pending, true)
+                        .await;
+                }
+                Err(HubError::Conflict { .. }) => continue,
+                Err(HubError::Unreachable { .. }) => {
+                    // The journal create may have committed before its ack was lost:
+                    // retry reading until found (finish it) or known absent (create again).
+                    tokio::task::yield_now().await;
+                    if let Some((jrev, journal)) = read_journal_opt(hub, &journal_key, true).await?
+                    {
+                        return self
+                            .finish_journal(hub, &journal_key, jrev, journal, true)
+                            .await;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    async fn finish_journal(
+        &self,
+        hub: &dyn Hub,
+        journal_key: &str,
+        mut journal_rev: Revision,
+        mut journal: RewriteJournal,
+        retry_hub: bool,
+    ) -> Result<WayOutcome> {
+        loop {
+            match journal {
+                RewriteJournal::Done { changed } => return Ok(WayOutcome::Done(changed)),
+                RewriteJournal::Refused { reason } => return Ok(WayOutcome::Refused(reason)),
+                RewriteJournal::Pending {
+                    target,
+                    request_id,
+                    buckets,
+                    before_rev,
+                    before,
+                    after,
+                } => {
+                    let pending_copy = || RewriteJournal::Pending {
+                        target: target.clone(),
+                        request_id: request_id.clone(),
+                        buckets: buckets.clone(),
+                        before_rev,
+                        before: before.clone(),
+                        after: after.clone(),
+                    };
+                    let doc = match hub.doc_get(&target).await {
+                        Ok(Some(doc)) => doc,
+                        Ok(None) => {
+                            let reason = format!("target {target} disappeared before rewrite");
+                            let refused = RewriteJournal::Refused {
+                                reason: reason.clone(),
+                            };
+                            match hub
+                                .doc_update(
+                                    journal_key,
+                                    serde_json::to_value(&refused)?,
+                                    journal_rev,
+                                )
+                                .await
+                            {
+                                Ok(_) => return Ok(WayOutcome::Refused(reason)),
+                                Err(e)
+                                    if matches!(e, HubError::Conflict { .. })
+                                        || (retry_hub && is_retryable(&e)) =>
+                                {
+                                    tokio::task::yield_now().await;
+                                    (journal_rev, journal) =
+                                        read_journal(hub, journal_key, retry_hub).await?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        Err(e) if retry_hub && is_retryable(&e) => {
+                            tokio::task::yield_now().await;
+                            (journal_rev, journal) =
+                                read_journal(hub, journal_key, retry_hub).await?;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+
+                    if doc.revision.0 == before_rev {
+                        match hub.doc_update(&target, after.clone(), doc.revision).await {
+                            Ok(new_rev) => {
+                                let changed = Changed {
+                                    before: Some(before),
+                                    after: Some(after),
+                                    revision: Some(new_rev.0),
+                                    ..Changed::default()
+                                };
+                                let done = RewriteJournal::Done {
+                                    changed: changed.clone(),
+                                };
+                                match hub
+                                    .doc_update(
+                                        journal_key,
+                                        serde_json::to_value(&done)?,
+                                        journal_rev,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => return Ok(WayOutcome::Done(changed)),
+                                    Err(e)
+                                        if matches!(e, HubError::Conflict { .. })
+                                            || (retry_hub && is_retryable(&e)) =>
+                                    {
+                                        tokio::task::yield_now().await;
+                                        (journal_rev, journal) =
+                                            read_journal(hub, journal_key, retry_hub).await?;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
+                            Err(HubError::Conflict { .. }) => {
+                                journal = pending_copy();
+                                continue;
+                            }
+                            Err(e) if retry_hub && is_retryable(&e) => {
+                                tokio::task::yield_now().await;
+                                (journal_rev, journal) =
+                                    read_journal(hub, journal_key, retry_hub).await?;
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+
+                    // Target moved since the journal was recorded: either our previous
+                    // attempt committed right before a crash/lost ack, or another writer
+                    // (e.g. `usage label`) updated it before our write ran.
+                    let current_rec: UsageRecord = serde_json::from_value(doc.value.clone())
+                        .with_context(|| format!("reading {target}"))?;
+                    let already_applied = current_rec
+                        .operator
+                        .as_ref()
+                        .is_some_and(|op| op.windows.iter().any(|w| w.request == request_id));
+                    if already_applied {
+                        let changed = Changed {
+                            before: Some(before),
+                            after: Some(after),
+                            revision: Some(doc.revision.0),
+                            ..Changed::default()
+                        };
+                        let done = RewriteJournal::Done {
+                            changed: changed.clone(),
+                        };
+                        match hub
+                            .doc_update(journal_key, serde_json::to_value(&done)?, journal_rev)
+                            .await
+                        {
+                            Ok(_) => return Ok(WayOutcome::Done(changed)),
+                            Err(e)
+                                if matches!(e, HubError::Conflict { .. })
+                                    || (retry_hub && is_retryable(&e)) =>
+                            {
+                                tokio::task::yield_now().await;
+                                (journal_rev, journal) =
+                                    read_journal(hub, journal_key, retry_hub).await?;
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+
+                    // Another writer changed the target before our update ran: recompute
+                    // against the current record and update the pending journal entry.
+                    let next_rec = match apply_rewrite(&current_rec, &request_id, &buckets) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let reason = e.to_string();
+                            let refused = RewriteJournal::Refused {
+                                reason: reason.clone(),
+                            };
+                            match hub
+                                .doc_update(
+                                    journal_key,
+                                    serde_json::to_value(&refused)?,
+                                    journal_rev,
+                                )
+                                .await
+                            {
+                                Ok(_) => return Ok(WayOutcome::Refused(reason)),
+                                Err(e)
+                                    if matches!(e, HubError::Conflict { .. })
+                                        || (retry_hub && is_retryable(&e)) =>
+                                {
+                                    tokio::task::yield_now().await;
+                                    (journal_rev, journal) =
+                                        read_journal(hub, journal_key, retry_hub).await?;
+                                    continue;
+                                }
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                    };
+                    let updated_pending = RewriteJournal::Pending {
+                        target,
+                        request_id,
+                        buckets,
+                        before_rev: doc.revision.0,
+                        before: doc.value,
+                        after: serde_json::to_value(&next_rec)?,
+                    };
+                    match hub
+                        .doc_update(
+                            journal_key,
+                            serde_json::to_value(&updated_pending)?,
+                            journal_rev,
+                        )
+                        .await
+                    {
+                        Ok(new_jrev) => {
+                            journal_rev = new_jrev;
+                            journal = updated_pending;
+                        }
+                        Err(e)
+                            if matches!(e, HubError::Conflict { .. })
+                                || (retry_hub && is_retryable(&e)) =>
+                        {
+                            tokio::task::yield_now().await;
+                            (journal_rev, journal) =
+                                read_journal(hub, journal_key, retry_hub).await?;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Unit for UsageService {
+    async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        match msg.env.kind.as_str() {
+            "evt.bridge.account" => self.handle_account(ctx.hub.as_ref(), msg).await,
+            "evt.usage.override" => self.handle_override(ctx.hub.as_ref(), msg).await,
+            other => Handled::Refused(format!("{other} is not read by usage")),
+        }
+    }
+
+    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        if ov.way != REWRITE_WAY {
+            return WayOutcome::Refused(format!("{} is not a way of usage", ov.way));
+        }
+        match self.rewrite(ctx.hub.as_ref(), req, ov).await {
+            Ok(outcome) => outcome,
+            Err(e) => WayOutcome::Refused(format!("rewrite failed: {e}")),
+        }
+    }
+}
