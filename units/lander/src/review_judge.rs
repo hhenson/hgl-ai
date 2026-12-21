@@ -254,7 +254,17 @@ impl<'a> Normal<'a> {
                 Fact::Known(r) => Fact::Known(r.as_str()),
                 Fact::Unknown(w) => Fact::Unknown(w.clone()),
             },
-            authors: list(&c.authors, "authors"),
+            // A proved pin chain has writers but no model family.
+            authors: match (&c.authors, &c.contributors) {
+                (Fact::Known(v), Fact::Known(seats))
+                    if v.is_empty()
+                        && !seats.is_empty()
+                        && seats.iter().all(|s| s.starts_with("worker.pin.")) =>
+                {
+                    Fact::Known(v)
+                }
+                _ => list(&c.authors, "authors"),
+            },
             contributors: list(&c.contributors, "contributors"),
             signers: match &c.signers {
                 Fact::Known(v) => Fact::Known(v.as_slice()),
@@ -318,7 +328,7 @@ fn when(w: &When, c: &Normal<'_>) -> When3 {
                     let within = key == "authors_within";
                     let listed = |f: &String| any_glob(globs, f);
                     let ok = if within {
-                        a.iter().all(listed)
+                        !a.is_empty() && a.iter().all(listed)
                     } else {
                         a.iter().any(listed)
                     };

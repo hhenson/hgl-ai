@@ -12,3 +12,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/forge/src/forge/{git,forgejo/land}.rs` supply the isolated Git workspace,
   merge and mirror staging. The atomic push takes the epoch pattern from
   `crates/release/src/release_back/git.rs`. Recovery fences before reading primary.
+- `crates/gh/src/gate/policy/neon.rs` supplies per-original receipt facts.
+  The hub authenticates the bridge. Match the envelope role and seat parts,
+  never an inferred worker name or a key from a message. No v2 key can
+  establish `Proof::Key`. The bridge owns the checkout stamp.
