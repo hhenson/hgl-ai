@@ -71,7 +71,10 @@ binding. A new push to the same SHA needs a fresh draft read. After a
 move, a read for the returning head can precede the push that proves
 the return. A different observed head interrupts that read. After the
 return, a new contradictory snapshot suspends the visit until a distinct
-push, even when the return push was unbound. A stale push update with a
+push, even when the return push was unbound. An unbound read of an old
+head can be ignored only while the current visit has never had a task
+binding or a read. Losing draft proof or receiving an unbound supplement
+does not erase that history. A stale push update with a
 new ID invalidates earlier draft reads but cannot replace the selected
 paths. Replaying the original event ID leaves the visit intact. The read,
 push and selected comparison must agree on any named task before binding.

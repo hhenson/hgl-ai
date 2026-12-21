@@ -210,3 +210,213 @@ async fn stale_update_after_return_expires_only_the_earlier_read() {
     )
     .await;
 }
+
+fn unbound(mut event: Message) -> Message {
+    event.env.about.as_mut().unwrap().issue = None;
+    event
+}
+
+#[tokio::test]
+async fn visit_history_survives_supplements_and_expired_reads() {
+    let mut metadata = pr(11, "synchronized", HEAD, None);
+    metadata.body["push"] = json!(73);
+    let a73 = bound_push(10, HEAD, 73);
+    let supplement = bound_push(13, HEAD, 73);
+    let b = unbound(read_b(12));
+    let read_then = |update| {
+        [
+            sync(10, HEAD, 73),
+            unbound(read_a(11)),
+            update,
+            unbound(read_b(13)),
+        ]
+    };
+    let mut failures = Vec::new();
+    for (name, middle, interrupted) in [
+        (
+            "metadata",
+            [a73.clone(), metadata.clone(), b.clone(), supplement.clone()],
+            true,
+        ),
+        (
+            "whole",
+            [
+                a73.clone(),
+                sync(11, HEAD, 73),
+                b.clone(),
+                supplement.clone(),
+            ],
+            true,
+        ),
+        (
+            "another read",
+            [a73.clone(), metadata.clone(), b.clone(), read_a(13)],
+            true,
+        ),
+        (
+            "bound supplement",
+            [
+                sync(10, HEAD, 73),
+                bound_push(11, HEAD, 73),
+                b.clone(),
+                supplement.clone(),
+            ],
+            true,
+        ),
+        (
+            "bound interruption",
+            [
+                sync(10, HEAD, 73),
+                metadata.clone(),
+                read_b(12),
+                supplement.clone(),
+            ],
+            true,
+        ),
+        ("expired read", read_then(sync(12, HEAD, 71)), true),
+        ("current supplement", read_then(sync(12, HEAD, 73)), true),
+        ("new same-head push", read_then(sync(12, HEAD, 74)), true),
+        (
+            "expired before return",
+            [
+                unbound(read_a(10)),
+                sync(11, HEAD, 71),
+                sync(12, HEAD, 73),
+                unbound(read_b(13)),
+            ],
+            true,
+        ),
+        (
+            "read before return",
+            [
+                unbound(read_a(10)),
+                sync(11, HEAD, 73),
+                sync(12, HEAD, 71),
+                unbound(read_b(13)),
+            ],
+            true,
+        ),
+        (
+            "replayed B72",
+            [
+                a73.clone(),
+                metadata.clone(),
+                bound_push(9, NEXT, 72),
+                supplement.clone(),
+            ],
+            false,
+        ),
+        (
+            "new A74",
+            [a73, metadata.clone(), b.clone(), bound_push(13, HEAD, 74)],
+            false,
+        ),
+        (
+            "never bound or read",
+            [sync(10, HEAD, 73), metadata, b, supplement],
+            false,
+        ),
+    ] {
+        for order in [
+            [9, 10, 11, 12, 13, 14, 15, 16],
+            [16, 15, 14, 13, 12, 11, 10, 9],
+            [9, 10, 12, 13, 14, 15, 16, 11],
+            [9, 10, 11, 13, 14, 15, 16, 12],
+        ] {
+            let (p, ctx) = joined().await;
+            let mut events = vec![bound_push(7, HEAD, 71), read_a(8), bound_push(9, NEXT, 72)];
+            events.extend(middle.clone());
+            events.extend([read_a(14), tier_two(15, HEAD), ready(16, HEAD, None)]);
+            index(&p, &mut events);
+            for seq in [7, 8].into_iter().chain(order) {
+                play(&ctx, &events[seq - 7]).await;
+            }
+            let step = one(&ctx).await;
+            if step.choice.as_ref().err().map(String::as_str) != interrupted.then_some(PUSH) {
+                failures.push((name, order));
+            }
+            if let Ok(c) = &step.choice {
+                assert_eq!(
+                    (c.ready_at, c.assessment.tier, c.assessment.review_receipt),
+                    (16, 2, false)
+                );
+            }
+            labels(&p, &ctx, 17, "other", 13, "ordinary").await;
+            for m in &events {
+                play(&ctx, m).await;
+            }
+            assert_eq!(one(&ctx).await, step);
+            for m in [
+                bound_push(18, HEAD, 75),
+                read_a(19),
+                tier_two(20, HEAD),
+                ready(21, HEAD, None),
+            ] {
+                play(&ctx, &m).await;
+            }
+            assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 21);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+// Round 8. Read 15 belongs to the next visit, even though a supplement
+// to the suspended visit precedes it.
+#[tokio::test]
+async fn read_after_a_contradiction_needs_the_next_distinct_push() {
+    for a_draft in [false, true] {
+        for b_draft in [false, true] {
+            let mut a = unbound(read_a(11));
+            a.body["draft"] = json!(a_draft);
+            let mut b = unbound(read_b(13));
+            b.body["draft"] = json!(b_draft);
+            for (update, other) in [
+                (bound_push(12, HEAD, 71), b.clone()),
+                (bound_push(7, HEAD, 71), b.clone()),
+                (tier_two(12, HEAD), b.clone()),
+                (bound_push(12, HEAD, 71), read_b(13)),
+            ] {
+                let mut events = [
+                    bound_push(7, HEAD, 71),
+                    read_a(8),
+                    bound_push(9, NEXT, 72),
+                    sync(10, HEAD, 73),
+                    a.clone(),
+                    update,
+                    other,
+                    bound_push(14, HEAD, 73),
+                    read_a(15),
+                    tier_two(16, HEAD),
+                    ready(17, HEAD, None),
+                ];
+                for order in [
+                    [10, 11, 12, 13, 14, 15, 16, 17],
+                    [17, 16, 15, 14, 13, 12, 11, 10],
+                    [10, 11, 13, 14, 15, 16, 17, 12],
+                    [10, 11, 12, 14, 15, 16, 17, 13],
+                ] {
+                    let (p, ctx) = joined().await;
+                    index(&p, &mut events);
+                    for seq in (7..=9).chain(order) {
+                        play(&ctx, &events[seq - 7]).await;
+                    }
+                    let step = one(&ctx).await;
+                    assert_eq!(step.choice.as_ref().unwrap_err(), PUSH);
+                    labels(&p, &ctx, 18, "other", 13, "ordinary").await;
+                    for event in &events {
+                        play(&ctx, event).await;
+                    }
+                    assert_eq!(one(&ctx).await, step);
+                    for m in [
+                        bound_push(19, HEAD, 74),
+                        tier_two(20, HEAD),
+                        ready(21, HEAD, None),
+                    ] {
+                        play(&ctx, &m).await;
+                    }
+                    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 21);
+                }
+            }
+        }
+    }
+}

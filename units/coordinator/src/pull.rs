@@ -206,6 +206,8 @@ pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
     pub awaiting_push: bool,
+    // Visit history survives invalidation of the usable evidence below.
+    had_binding_or_read: bool,
     issue: Option<u64>,
     push_issue: Option<u64>,
     read: Option<&'a Stamp>,
@@ -220,9 +222,7 @@ impl Current<'_> {
         // on either side of the contradiction rules this out.
         if matches!(stamp.change, Change::Read(_))
             && stamp.issue.is_none()
-            && self.read.is_none()
-            && self.issue.is_none()
-            && self.push_issue.is_none()
+            && !self.had_binding_or_read
         {
             return;
         }
@@ -320,22 +320,25 @@ impl Pull {
     pub fn current(&self) -> Current<'_> {
         let mut c = Current::default();
         let mut retired = BTreeSet::new();
+        // A pending visit can have a binding or read even after the read
+        // itself expires. Only a different observed head ends that history.
+        let mut pending_head = None;
         let mut pending_read: Option<&Stamp> = None;
         let mut last_push = 0;
         let mut last_head_at = 0;
         let mut established = false;
         for (&at, stamp) in &self.timeline {
-            // The pending visit may differ from the established head.
-            // Even a supplement or label at that established head interrupts it.
-            if let Some(read) = pending_read
-                && stamp.head.is_some()
-                && stamp.head != read.head
-            {
+            let binding_or_read = stamp.issue.is_some() || matches!(stamp.change, Change::Read(_));
+            if stamp.head.is_some() && stamp.head.as_ref() != pending_head {
+                pending_head = None;
                 pending_read = None;
             }
             // An interrupted visit keeps its head for the wait decision,
             // but needs a distinct push just like any other retired head.
             let moving = stamp.head.is_some() && (stamp.head.as_ref() != c.head || c.awaiting_push);
+            if moving && binding_or_read {
+                pending_head = stamp.head.as_ref();
+            }
             let push = match stamp.change {
                 Change::Open { push, .. } => push,
                 _ => None,
@@ -348,6 +351,7 @@ impl Pull {
                 if stamp.head.as_ref() != c.head {
                     c.interrupt(stamp);
                 } else {
+                    c.had_binding_or_read |= stamp.issue.is_some();
                     c.read = None;
                 }
                 continue;
@@ -373,6 +377,7 @@ impl Pull {
                         ..Current::default()
                     };
                 }
+                c.had_binding_or_read = pending_head.take().is_some();
                 if returning {
                     retired.remove(head);
                     c.ready_after = at;
@@ -387,6 +392,7 @@ impl Pull {
                 established = false;
                 c.head = Some(head);
             }
+            c.had_binding_or_read |= binding_or_read;
             if let Some(push) = push
                 && push > last_push
             {
@@ -396,7 +402,11 @@ impl Pull {
                     c.read = None;
                 }
                 pending_read = None;
+                c.push_issue = stamp.issue;
                 last_push = push;
+            } else if push.is_some() {
+                // An unbound supplement cannot erase this push's task.
+                c.push_issue = stamp.issue.or(c.push_issue);
             }
             if stamp.head.is_some() {
                 last_head_at = at;
@@ -410,9 +420,6 @@ impl Pull {
             match &stamp.change {
                 Change::Open { compared, .. } => {
                     established = true;
-                    if push.is_some() {
-                        c.push_issue = stamp.issue;
-                    }
                     if *compared {
                         c.comparison = Some((at, stamp));
                     }

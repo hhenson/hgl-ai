@@ -315,7 +315,9 @@ async fn returning_push_and_pending_read_must_agree_on_the_task() {
             if owner == Some(13) {
                 play(&ctx, &read_a(11)).await;
                 assert_eq!(one(&ctx).await.pr, None);
-                play(&ctx, &bound_push(12, HEAD, 73)).await;
+                play(&ctx, &sync(12, HEAD, 73)).await;
+                assert_eq!(one(&ctx).await.pr, None);
+                play(&ctx, &bound_push(13, HEAD, 73)).await;
                 assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 9);
             }
         }
