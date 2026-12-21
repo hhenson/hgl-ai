@@ -24,6 +24,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/gate/policy/neon.rs` supplies per-original receipt facts.
   Read task labels as in `units/coordinator/src/class.rs`. Git must prove
   writer roots and review delta bases are on the staged main's history.
+  Each completed write-capable turn contributes its seat and any model
+  family even when the head stays put (#2658). Exclude writers' own
+  signoffs before reading signoff bases.
   The hub authenticates the bridge. Match the envelope role and seat parts,
   never an inferred worker name or a key from a message. No v2 key can
   establish `Proof::Key`. The bridge owns the checkout stamp.

@@ -71,13 +71,14 @@ impl Writers {
         Self::from_originals(t, &super::originals(events)?, on_main)
     }
 
-    pub(super) fn from_originals(
+    pub(crate) fn from_originals(
         t: &Target<'_>,
         events: &[&Message],
         on_main: impl Fn(&str) -> bool,
     ) -> Result<Self, String> {
         let mut writers = Self::default();
         let mut links = BTreeMap::new();
+        let mut tips = BTreeSet::new();
         let mut owed = BTreeMap::new();
         let mut first: Option<&Message> = None;
         let mut ends = Vec::new();
@@ -107,44 +108,67 @@ impl Writers {
         }
         for m in ends {
             let b = &m.body;
-            let Some(start) = b["start_head"].as_str().filter(|s| hub::is_head(s)) else {
-                continue;
-            };
+            let reported = b["end_head"].as_str().filter(|s| hub::is_head(s));
             let end = match b["forge_has"].as_bool() {
-                Some(true) => b["end_head"].as_str(),
+                Some(true) => reported,
                 Some(false) => {
-                    let Some(done) = owed.get(m.env.id.as_str()) else {
-                        continue;
-                    };
+                    let done = owed
+                        .remove(m.env.id.as_str())
+                        .ok_or(reported.unwrap_or(t.head))?;
                     let d = &done.body;
                     if !crate::schema::accepts("evt.bridge.turn.v2", d)
                         || d["forge_has"] != true
-                        || ["id", "seat", "task", "binding", "family"]
+                        || ["id", "host", "seat", "task", "binding", "family"]
                             .iter()
                             .any(|k| b[k] != d[k])
                         || b.get("end_head").is_some_and(|h| h != &d["end_head"])
                     {
-                        continue;
+                        return Err(reported.unwrap_or(t.head).into());
                     }
                     d["end_head"].as_str()
                 }
                 None => None,
             };
-            let Some(end) = end.filter(|s| hub::is_head(s)) else {
-                continue;
-            };
-            if start == end {
-                continue;
+            let end = end.filter(|s| hub::is_head(s)).ok_or(t.head)?;
+            let start = b["start_head"]
+                .as_str()
+                .filter(|s| hub::is_head(s))
+                .ok_or(end)?;
+            // Independence covers every completed write-capable turn, even
+            // when it leaves no new commit to traverse (#2658).
+            let seat = writer(m, t).ok_or(end)?;
+            writers.seats.insert(seat.key().map_err(|_| end)?);
+            if b["role"] == "pin-updater" {
+                if !b.get("family").is_some_and(|v| v.is_null()) {
+                    return Err(end.into());
+                }
+            } else {
+                writers.families.insert(
+                    b["family"]
+                        .as_str()
+                        .filter(|s| family(s))
+                        .ok_or(end)?
+                        .into(),
+                );
             }
-            if let Some(previous) = links.insert(end, (start, m))
-                && previous != (start, m)
-            {
+            tips.insert(end);
+            if start != end && links.insert(end, start).is_some() {
                 return Err(end.into());
             }
         }
+        if let Some(done) = owed.values().next() {
+            return Err(done.body["end_head"]
+                .as_str()
+                .filter(|s| hub::is_head(s))
+                .unwrap_or(t.head)
+                .into());
+        }
+        if on_main(t.head) {
+            return Err(t.head.into());
+        }
         let mut at = t.head;
         let mut seen = BTreeSet::new();
-        while !on_main(at) {
+        while links.contains_key(at) || !on_main(at) {
             if !seen.insert(at) {
                 return Err(at.into());
             }
@@ -166,26 +190,14 @@ impl Writers {
                 writers.seats.insert(seat.key().map_err(|_| at)?);
                 break;
             }
-            let (start, m) = links.get(at).ok_or(at)?;
-            let seat = writer(m, t).ok_or(at)?;
-            writers.seats.insert(seat.key().map_err(|_| at)?);
-            if m.body["role"] == "pin-updater" {
-                if !m.body.get("family").is_some_and(|v| v.is_null()) {
-                    return Err(at.into());
-                }
-            } else {
-                writers.families.insert(
-                    m.body["family"]
-                        .as_str()
-                        .filter(|s| family(s))
-                        .ok_or(at)?
-                        .into(),
-                );
-            }
-            at = start;
+            at = links.get(at).ok_or(at)?;
         }
-        if writers.seats.is_empty() {
-            return Err(t.head.into());
+        // A stationary turn must still sit on the chain, including its root.
+        if let Some(gap) = tips
+            .into_iter()
+            .find(|tip| *tip != at && !seen.contains(tip))
+        {
+            return Err(gap.into());
         }
         Ok(writers)
     }

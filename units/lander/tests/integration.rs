@@ -665,6 +665,69 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
 }
 
 #[tokio::test]
+async fn only_independent_signoffs_can_request_git_reads_at_dispatch() -> Result<()> {
+    for self_signoff in [false, true] {
+        let (hub, _) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+        hub.connect("rules")
+            .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+            .await?;
+        let h = Arc::new(hub.connect("lander"));
+        let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+        journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+
+        let writer = &mut peers.events[4].body;
+        writer["family"] = json!("claude");
+        if self_signoff {
+            writer["seat"] = json!({"kind":"topic","name":"architect","repo":"demo","issue":12});
+            writer["role"] = json!("architect");
+        }
+        let mut signoff = Message::decode(
+            include_bytes!(
+                "../../../contracts/roles/evt.roles.signoff.v2.examples/ok/v3-architect.json"
+            ),
+            Place::new("EVT", 9),
+        )
+        .unwrap();
+        signoff.env.seat = Some("architect".into());
+        let about = signoff.env.about.as_mut().unwrap();
+        about.head = Some(r.staged.head.clone());
+        about.pr = Some(34);
+        signoff.body["pr"] = json!(34);
+        signoff.body["head"] = json!(r.staged.head);
+        signoff.body["main"] = json!(r.staged.main);
+        signoff.body["review_base"] = json!(r.staged.tree);
+        peers.events.push(signoff);
+        let result = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(9),
+            )
+            .await;
+        if self_signoff {
+            result?;
+            let id = journal.record().unwrap().landed_id();
+            journal.finish(&r.remote).await?;
+            let landed = h.fetch(&id).await?.unwrap();
+            assert_eq!(landed.body["review"]["stages"][0]["seq"], 6);
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string().contains("could not verify Git commit"),
+                "{err}"
+            );
+            assert!(journal.record().is_none());
+            assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn revoked_review_cannot_request_git_reads_at_dispatch() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;

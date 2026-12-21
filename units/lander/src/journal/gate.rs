@@ -3,7 +3,7 @@
 use super::{GateUnit, LandAsk, Remotes, Staged};
 use crate::{
     builds::{DispatchPass, Want},
-    evidence::{Checked, Review, Target, complete_originals, reviews},
+    evidence::{Checked, Review, Target, Writers, complete_originals, reviews},
     review_facts::MainFact,
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
@@ -63,16 +63,26 @@ impl Gate<'_> {
             main: &staged.main,
         };
         let originals = complete_originals(self.events).map_err(anyhow::Error::msg)?;
-        let reviews = reviews(target, &originals, self.revoked);
-        let on_main = main_ancestors(remote, target, &originals, &reviews).await?;
+        let mut on_main = writer_ancestors(remote, target, &originals).await?;
+        let writers = Writers::from_originals(&target, &originals, |s| on_main.contains(s))
+            .map_err(anyhow::Error::msg)?;
+        // A writer's own signoff must never cause a Git read.
+        let reviews = reviews(target, &originals, &writers, self.revoked);
+        prove_ancestors(
+            remote,
+            target.main,
+            reviews.iter().filter_map(Review::base),
+            &mut on_main,
+        )
+        .await?;
         let facts = Checked::from_originals(
             target,
             &originals,
+            writers,
             reviews,
             |s| on_main.contains(s),
             |_| MainFact::NotCarried("requires current main".into()),
-        )
-        .map_err(anyhow::Error::msg)?;
+        );
         let assess = async || {
             let policy = PolicyDoc::read(hub).await;
             judge(
@@ -167,11 +177,10 @@ impl Gate<'_> {
 
 // Prove only the candidate roots and review deltas for this task. The
 // staged main is immutable and its full history was fetched at staging.
-async fn main_ancestors<'a>(
+async fn writer_ancestors<'a>(
     remote: &Remotes,
     t: Target<'a>,
     events: &[&'a Message],
-    reviews: &[Review<'a>],
 ) -> Result<BTreeSet<&'a str>> {
     ensure!(
         hub::is_head(t.main) && remote.ws.commit_exists(t.main).await?,
@@ -187,15 +196,24 @@ async fn main_ancestors<'a>(
                     .is_some_and(|a| a.repo.as_deref() == Some(t.repo) && a.issue == Some(t.issue))
         })
         .filter_map(|m| m.body["start_head"].as_str());
-    let candidates: BTreeSet<_> = starts
-        .chain(reviews.iter().filter_map(Review::base))
-        .filter(|s| hub::is_head(s) && *s != t.main)
-        .collect();
     let mut proven = BTreeSet::from([t.main]);
+    prove_ancestors(remote, t.main, starts, &mut proven).await?;
+    Ok(proven)
+}
+
+async fn prove_ancestors<'a>(
+    remote: &Remotes,
+    main: &str,
+    candidates: impl Iterator<Item = &'a str>,
+    proven: &mut BTreeSet<&'a str>,
+) -> Result<()> {
+    let candidates: BTreeSet<_> = candidates
+        .filter(|s| hub::is_head(s) && !proven.contains(s))
+        .collect();
     for sha in candidates {
-        if remote.ws.is_ancestor(sha, t.main).await? {
+        if remote.ws.is_ancestor(sha, main).await? {
             proven.insert(sha);
         }
     }
-    Ok(proven)
+    Ok(())
 }

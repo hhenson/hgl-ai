@@ -148,6 +148,92 @@ fn stamp_and_revocation_are_not_replaced_by_body_claims() {
 }
 
 #[test]
+fn unchanged_writer_still_excludes_its_family_across_bindings_and_replay() {
+    let mut gemini = writer();
+    gemini.body["family"] = json!("gemini");
+    gemini.body["model"] = json!("gemini-4-neon");
+    gemini.body["runtime"] = json!("agy");
+    gemini.body["account"] = json!("gemini-a");
+    gemini.body["end_head"] = json!(BASE);
+    let mut claude = evt!("bridge/evt.bridge.turn.v2.examples/ok/ended", 2);
+    claude.env.id = "next-writer".into();
+    claude.body["id"] = json!("20261219T090000Z-host-a-impl-demo-12-2-1");
+    claude.body["binding"] = json!(2);
+    let mut receipt = review(3, false, MAIN);
+    let doc = policy(1, DEC14);
+    for independent in [false, true] {
+        if independent {
+            receipt.body["family"] = json!("gpt");
+            receipt.body["model"] = json!("gpt-5-sol");
+            receipt.env.model = Some("gpt-5-sol".into());
+        }
+        let mut events = vec![gemini.clone(), claude.clone(), receipt.clone()];
+        let direct = check(&events, false);
+        let mut replay = gemini.clone();
+        replay.place.seq = 4;
+        replay.env.sender = "bridge.host-b".into();
+        events.push(replay);
+        events.reverse();
+        let replayed = check(&events, false);
+        assert_eq!(direct.change, replayed.change);
+        for facts in [direct, replayed] {
+            let result = judge(Ok(&doc), &facts.change, &facts.receipts);
+            assert_eq!(result.holds(), independent, "{result}");
+            assert_eq!(
+                facts.change.authors,
+                Fact::Known(vec!["claude".into(), "gemini".into()])
+            );
+        }
+    }
+    assert!(Writers::chain(&target(), &[gemini.clone()], |s| s == BASE).is_err());
+    for field in ["start_head", "end_head", "family", "binding", "forge_has"] {
+        let mut broken = gemini.clone();
+        broken.body.as_object_mut().unwrap().remove(field);
+        assert!(
+            Writers::chain(&target(), &[broken, claude.clone()], |s| s == BASE).is_err(),
+            "{field}"
+        );
+    }
+    let mut detached = gemini.clone();
+    detached.body["start_head"] = json!(MAIN);
+    detached.body["end_head"] = json!(MAIN);
+    assert_eq!(
+        Writers::chain(&target(), &[detached, claude.clone()], |s| s == BASE).unwrap_err(),
+        MAIN
+    );
+    gemini.body["can_write"] = json!(false);
+    assert_eq!(
+        check(&[gemini, claude], false).change.authors,
+        Fact::Known(vec!["claude".into()])
+    );
+}
+
+#[test]
+fn stationary_owed_turn_needs_both_originals_and_keeps_its_author() {
+    let mut failed = evt!(
+        "bridge/evt.bridge.turn.v2.examples/ok/failed-round-end-owed",
+        2
+    );
+    let mut done = evt!("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 3);
+    failed.body["end_head"] = json!(HEAD);
+    done.body["end_head"] = json!(HEAD);
+    let chain = |events: &[Message]| Writers::chain(&target(), events, |s| s == BASE);
+    assert!(chain(&[writer(), failed.clone()]).is_err());
+    assert!(chain(&[writer(), done.clone()]).is_err());
+    let mut replay = done.clone();
+    replay.place.seq = 4;
+    replay.env.sender = "bridge.host-b".into();
+    assert_eq!(
+        chain(&[replay, done.clone(), failed.clone(), writer()])
+            .unwrap()
+            .families,
+        BTreeSet::from(["claude".into(), "gpt".into()])
+    );
+    done.body["host"] = json!("host-b");
+    assert!(chain(&[writer(), failed, done]).is_err());
+}
+
+#[test]
 fn missing_or_changed_round_end_breaks_at_the_exact_head() {
     let failed = evt!(
         "bridge/evt.bridge.turn.v2.examples/ok/failed-round-end-owed",
@@ -279,7 +365,9 @@ fn only_eligible_originals_supply_review_and_signoff_bases() {
     let events = [replay, wrong_target, unstamped, signoff, first];
     let originals = complete_originals(&events).unwrap();
     for (cutoff, expected) in [(0, vec![1, 2]), (1, vec![2]), (2, vec![])] {
-        let eligible = reviews(target(), &originals, |_, seq| seq <= cutoff);
+        let eligible = reviews(target(), &originals, &Writers::default(), |_, seq| {
+            seq <= cutoff
+        });
         let bases: Vec<_> = eligible
             .iter()
             .filter_map(|r| r.base().map(|_| r.event.place.seq))
@@ -322,9 +410,32 @@ fn a_topic_writes_as_its_control_seat_only_on_its_binding_and_task() {
         Fact::Known(vec!["claude".into()])
     );
     assert_eq!(
-        check(&[topic.clone(), signoff], true).change.signers,
+        check(&[topic.clone(), signoff.clone()], true)
+            .change
+            .signers,
         Fact::Known(vec![])
     );
+    let mut unchanged = topic.clone();
+    unchanged.env.id = "unchanged-topic".into();
+    unchanged.place.seq = 2;
+    unchanged.body["id"] = json!("20261219T090000Z-host-a-architect-1-1");
+    unchanged.body["start_head"] = json!(HEAD);
+    signoff.body["review_base"] = json!(MAIN);
+    let mut replay = signoff.clone();
+    replay.place.seq = 6;
+    let checked = Checked::check(
+        target(),
+        &[replay, unchanged, signoff, writer()],
+        |s| {
+            assert_ne!(s, MAIN, "self-signoff requested ancestry");
+            s == BASE
+        },
+        |_| unreachable!(),
+        |_, _| false,
+    )
+    .unwrap();
+    assert_eq!(checked.change.signers, Fact::Known(vec![]));
+    assert_eq!(checked.change.contributors.known().unwrap().len(), 2);
     topic.body["role"] = json!("designer");
     topic.body["seat"]["name"] = json!("designer");
     assert!(Writers::chain(&target(), &[topic.clone()], |s| s == BASE).is_ok());
