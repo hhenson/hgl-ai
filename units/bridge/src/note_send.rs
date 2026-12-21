@@ -25,7 +25,15 @@ pub(super) struct Handler {
 // A control seat cannot send a worker's report, distillation, Ready or
 // receipt. In particular no role can send an override or a coordinator note.
 pub(super) fn version(role: &str, kind: &str) -> Option<u32> {
+    let worker = matches!(
+        role,
+        "implementor" | "reviewer" | "debugger" | "test-writer" | "pin-updater"
+    );
     match kind {
+        "evt.roles.ready" if matches!(role, "implementor" | "pin-updater") => Some(1),
+        "evt.roles.receipt" if role == "reviewer" => Some(2),
+        "note.report" if matches!(role, "debugger" | "test-writer") => Some(1),
+        "note.distil" if worker => Some(1),
         "evt.roles.signoff" if role == "architect" => Some(2),
         "evt.roles.escaped" if role == "triage" => Some(1),
         "evt.roles.done" | "evt.roles.run" | "req.builder.run" => Some(2),
@@ -112,12 +120,92 @@ impl Handler {
         *self.warning.lock().unwrap() = Some(id.into());
         let mut draft = Draft::new("evt.roles.limit", warning["body"].clone())
             .id(id)
-            .v(2)
-            .from_seat(&self.cfg.name, &self.cfg.role);
+            .v(2);
         if let Some(a) = warning.get("about") {
             draft = draft.about(serde_json::from_value(a.clone())?);
         }
-        self.bus.hub.publish(draft).await?;
+        let draft = self.stamp(draft)?;
+        self.publish(draft, None).await
+    }
+
+    fn login(&self) -> Option<seat::Login> {
+        seat::Login::of(&self.cfg.name, &self.cfg.binding)
+    }
+
+    fn stamp(&self, draft: Draft) -> Result<Draft> {
+        seat::stamp(draft, &self.cfg.name, &self.cfg.role, self.login().as_ref())
+    }
+
+    /// Once a bind has written a turn over, nothing it says goes out.
+    async fn publish(&self, draft: Draft, to: Option<kit::hub::Seat>) -> Result<()> {
+        let _turn = if seat::is_bound(&self.cfg.name) {
+            let doc = self.bus.record(&self.doc).await?;
+            ensure!(doc.value["turn"]["id"] == self.turn, "turn ended");
+            Some(doc)
+        } else {
+            None
+        };
+        match to {
+            Some(seat) => self.bus.hub.send_note_to(&seat, draft).await?,
+            None => self.bus.hub.publish(draft).await?,
+        };
+        Ok(())
+    }
+
+    /// A worker speaks of its own task only, and from its own tree.
+    fn check_worker(
+        &self,
+        seat: &kit::hub::Seat,
+        kind: &str,
+        tree: Option<&Value>,
+        about: &mut kit::About,
+        body: &mut Value,
+    ) -> Result<()> {
+        let kit::hub::Seat::Worker { role, repo, issue } = seat else {
+            return Ok(());
+        };
+        ensure!(
+            about.repo.as_ref().is_none_or(|r| r == repo)
+                && about.issue.is_none_or(|i| i == *issue),
+            "another task"
+        );
+        if kind == "note.distil" {
+            // It names no task, so that it opens no topic.
+            ensure!(about.issue.is_none(), "a distil note names no task");
+        } else {
+            about.repo = Some(repo.clone());
+            about.issue = Some(*issue);
+        }
+        let own = matches!(role.as_str(), "debug" | "test")
+            .then(|| seat::tree(seat, self.cfg.binding["host"].as_str()?))
+            .flatten();
+        let named = tree.or(body.get("tree")).cloned();
+        if let Some(named) = named {
+            ensure!(own.is_some_and(|own| named == own), "foreign tree");
+            if kind == "req.builder.run" {
+                body["tree"] = named;
+            }
+        }
+        let closes = match role.as_str() {
+            "debug" => Some("debug"),
+            "test" => Some("tests"),
+            _ => None,
+        };
+        let field = match kind {
+            "evt.roles.done" => "for",
+            "note.report" => "of",
+            _ => return Ok(()),
+        };
+        if body.get("ask").is_none() && body.get(field).is_none() && kind == "evt.roles.done" {
+            return Ok(());
+        }
+        ensure!(
+            closes.is_some_and(|what| body[field] == what),
+            "not this role's completion"
+        );
+        let ask = body["ask"].as_str().context("missing ask")?;
+        ensure!(about.ask.as_deref().is_none_or(|a| a == ask), "another ask");
+        about.ask = Some(ask.into());
         Ok(())
     }
 
@@ -137,10 +225,24 @@ impl Handler {
     pub async fn send(&self, message: &Value) -> Result<Value> {
         let kind = message["kind"].as_str().context("no kind")?;
         let v = version(&self.cfg.role, kind).context("role may not send this kind")?;
+        let seat = seat::parts(&self.cfg.name)?;
+        let worker = matches!(seat, kit::hub::Seat::Worker { .. });
+        let bound = seat::is_bound(&self.cfg.name);
+        let to: Option<kit::hub::Seat> = message
+            .get("to")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
         ensure!(
-            message.get("tree").is_none() && message.get("to").is_none(),
+            (worker || message.get("tree").is_none()) && to.is_some() == kind.starts_with("note."),
             "no tree or addressee"
         );
+        if kind == "note.distil" {
+            ensure!(
+                matches!(to, Some(kit::hub::Seat::Control { .. })),
+                "a distil note is for a control seat"
+            );
+        }
         let mut body = message.get("body").context("no body")?.clone();
         let mut about: kit::About = message
             .get("about")
@@ -149,15 +251,23 @@ impl Handler {
             .transpose()?
             .unwrap_or_default();
         about.check().map_err(anyhow::Error::msg)?;
-        if kind == "evt.roles.done" {
+        if worker {
+            ensure!(body.is_object(), "invalid body");
+            self.check_worker(&seat, kind, message.get("tree"), &mut about, &mut body)?;
+        }
+        if kind == "evt.roles.done" && !worker {
             ensure!(
                 body.get("for").is_none() && body.get("ask").is_none(),
                 "worker completion"
             );
         }
-        if kind == "evt.roles.signoff" {
-            ensure!(body.is_object(), "invalid signoff");
-            body["reviewer"] = self.cfg.seat();
+        if matches!(kind, "evt.roles.signoff" | "evt.roles.receipt") {
+            ensure!(body.is_object(), "invalid verdict");
+            // The sign-off is the control seat's, whichever topic gave it.
+            body["reviewer"] = match &seat {
+                kit::hub::Seat::Topic { name, .. } => json!({"kind":"control","name":name}),
+                _ => self.cfg.seat(),
+            };
             for key in ["family", "model"] {
                 body[key] = self.cfg.binding[key].clone();
             }
@@ -180,12 +290,16 @@ impl Handler {
             for key in ["runtime", "host", "family", "model"] {
                 body[key] = self.cfg.binding[key].clone();
             }
+            if bound {
+                body["task"] = seat::task(&seat);
+                body["binding"] = self.cfg.binding["number"].clone();
+            }
         }
         let id = new_id();
         let ask = match kind {
             "req.builder.run" | "req.tester.run" => {
                 ensure!(
-                    body.is_object() && body.get("tree").is_none(),
+                    body.is_object() && (worker || body.get("tree").is_none()),
                     "foreign tree"
                 );
                 let repo = about.repo.as_deref().context("missing repository")?;
@@ -203,7 +317,12 @@ impl Handler {
                 } else {
                     ensure!(body["kind"] == "custom", "invalid role test");
                 }
-                body["notify"] = json!(self.cfg.name);
+                if bound {
+                    // The answer finds the asker by the envelope's seat parts.
+                    ensure!(body.get("notify").is_none(), "foreign notify");
+                } else {
+                    body["notify"] = json!(self.cfg.name);
+                }
                 Some(if kind == "req.builder.run" {
                     "build"
                 } else {
@@ -239,6 +358,9 @@ impl Handler {
             about.ask = Some(key.to_owned());
             if kind.starts_with("req.") {
                 row["request"] = json!({"sender":self.bus.hub.identity(),"role":self.cfg.role,"body":body,"about":about});
+                if let Some(login) = self.login() {
+                    row["request"]["login"] = json!(login);
+                }
             }
             Some(row)
         } else {
@@ -254,6 +376,7 @@ impl Handler {
                 role: self.cfg.role.clone(),
                 about,
                 body,
+                login: self.login(),
             };
             return event.send(&self.bus, &self.doc, &self.cfg.name, row).await;
         }
@@ -264,17 +387,15 @@ impl Handler {
             Self::insert_ask(&mut next, row)?;
             doc.save(&self.bus, next).await?;
         }
-        let mut draft = Draft::new(kind, body)
-            .id(&id)
-            .v(v)
-            .from_seat(&self.cfg.name, &self.cfg.role);
+        let mut draft = Draft::new(kind, body).id(&id).v(v);
         if about != kit::About::default() {
             draft = draft.about(about);
         }
+        let draft = self.stamp(draft)?;
         if kind.starts_with("req.") {
             requests::submit(&self.bus, &self.doc, draft, false).await
         } else {
-            self.bus.hub.publish(draft).await?;
+            self.publish(draft, to).await?;
             Ok(json!({"id":id}))
         }
     }
@@ -481,6 +602,7 @@ mod relay_tests {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -819,6 +941,7 @@ mod relay_tests {
                 .unwrap(),
             activity: Activity::default(),
             doc: handler.doc.clone(),
+            topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             pending: VecDeque::new(),
@@ -894,6 +1017,7 @@ mod relay_tests {
             hub: Arc::new(hub.connect("bridge.other")),
             contracts: handler.bus.contracts.clone(),
             publications: Default::default(),
+            bound: Default::default(),
         };
         fill_legacy_seat(&handler).await;
         let mut doc = handler.doc.lock().await;
@@ -923,6 +1047,7 @@ mod relay_tests {
                 .unwrap(),
             activity: Activity::default(),
             doc: handler.doc.clone(),
+            topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
             pending: VecDeque::new(),
@@ -965,6 +1090,7 @@ mod relay_tests {
             hub: p.connect("bridge.second"),
             contracts: handler.bus.contracts.clone(),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let sender = &handler.bus;
         let mailbox = format!("doc.bridge.replay.{}", sender.hub.host().unwrap());
@@ -1081,7 +1207,7 @@ mod relay_tests {
                     body,
                     place: kit::Place::new("notes", 1),
                 };
-                let job = Job::new(&handler.cfg, 1, &note, 1, now);
+                let job = Job::new(&handler.cfg, &Value::Null, 1, &note, 1, now);
                 handler.turn = job.id.clone();
                 let mut doc = handler.doc.lock().await;
                 doc.value["turn"] = job.turn;
@@ -1120,12 +1246,14 @@ mod relay_tests {
                         .unwrap(),
                     activity: Activity::default(),
                     doc: handler.doc.clone(),
+                    topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         id: job.id,
-                        delivery: Delivery::detached(note),
+                        delivery: Some(Delivery::detached(note)),
+                        topic: None,
                         decision: mpsc::channel(1).0,
                         warning: handler.warning.clone(),
                         ending: false,
@@ -1295,7 +1423,14 @@ mod relay_tests {
             .await
             .unwrap();
         let note = bus.hub.fetch("assign").await.unwrap().unwrap();
-        let job = Job::new(&handler.cfg, rules.0, &note, 1, bus.hub.clock().now());
+        let job = Job::new(
+            &handler.cfg,
+            &Value::Null,
+            rules.0,
+            &note,
+            1,
+            bus.hub.clock().now(),
+        );
         handler.turn = job.id;
         bus.hub
             .doc_create(
@@ -1354,11 +1489,13 @@ mod relay_tests {
             roles: PathBuf::new(),
             contracts: PathBuf::new(),
             models: Default::default(),
+            adaptors: Default::default(),
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),
             contracts: bus.contracts.clone(),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let mut cfg = handler.cfg.clone();
         cfg.binding["host"] = json!(opts.host);
@@ -1408,7 +1545,14 @@ mod relay_tests {
         turns.abort_all();
         let closed = successor.hub.doc_get(&key).await.unwrap().unwrap();
         assert_eq!(closed.value["serving"], "second");
-        assert_eq!(closed.value["turn"]["notes"], json!(["closed"]));
+        // The task's closure ends its topic and starts no turn.
+        let topic = successor
+            .hub
+            .doc_get("doc.bridge.seat.topic.desk.demo.12")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(topic.value["ended"].is_object());
         assert_eq!(closed.value["asks"], json!([]));
         assert!(closed.value.get("events").is_none());
 

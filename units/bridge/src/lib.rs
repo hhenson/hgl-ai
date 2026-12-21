@@ -1,6 +1,10 @@
-//! A bridge serves the control seats assigned to one host. The host loop owns
-//! admission and drain decisions. Only roles commands run concurrently.
+//! A bridge serves the control seats assigned to one host and the workers bound
+//! to it. The host loop owns admission, binding and drain decisions. Only the
+//! roles and adaptor commands run concurrently.
 mod activity;
+mod bindings;
+mod bound;
+mod chores;
 mod completion;
 mod dispatch;
 mod dispatch_hold;
@@ -11,7 +15,10 @@ mod recovery;
 mod requests;
 mod role_service;
 mod routing;
+mod seat;
 mod service;
+mod topics;
+mod work;
 
 use activity::Activity;
 use anyhow::{Context, Result, ensure};
@@ -45,6 +52,9 @@ pub struct Options {
     /// Legacy family/tier pins, for a fleet row without a pinned model.
     #[serde(default)]
     pub models: BTreeMap<String, BTreeMap<String, String>>,
+    /// The seat adaptor's program for a runtime. Without a row, `seat-<runtime>`.
+    #[serde(default)]
+    pub adaptors: BTreeMap<String, PathBuf>,
 }
 
 impl Options {
@@ -58,9 +68,16 @@ struct Bus {
     hub: Arc<dyn Hub>,
     contracts: Arc<Mutex<Contracts>>,
     publications: Arc<events::Publications>,
+    bound: Arc<bound::Documents>,
 }
 
 impl Bus {
+    fn host(&self) -> Result<&str> {
+        self.hub
+            .identity()
+            .strip_prefix("bridge.")
+            .context("wrong bridge")
+    }
     async fn record<'a>(&self, doc: &'a Document) -> Result<tokio::sync::MutexGuard<'a, Record>> {
         let mut record = doc.lock().await;
         record.reconcile(self).await?;
@@ -128,14 +145,16 @@ impl Record {
     // A cancelled save may still commit after the read. Fence its expected
     // revision before discarding the attempt, even for a read-only caller.
     async fn reconcile(&mut self, bus: &Bus) -> Result<()> {
+        let host = bus.host()?;
+        if seat::is_bound(seat::name_of(&self.name)) {
+            // A bind on another host can move the seat between any two writes.
+            self.reload(bus).await?;
+            ensure!(bindings::host(&self.value) == Some(host), "seat not held");
+            return Ok(());
+        }
         let Some(writing) = &mut self.writing else {
             return Ok(());
         };
-        let host = bus
-            .hub
-            .identity()
-            .strip_prefix("bridge.")
-            .context("wrong bridge")?;
         ensure!(
             recovery::owner(bus, &self.name, &self.value, self.revision)
                 .await?
@@ -185,6 +204,45 @@ impl Record {
         Ok(())
     }
 
+    /// The live value of a worker's or a topic's document, whoever holds it.
+    async fn reload(&mut self, bus: &Bus) -> Result<()> {
+        loop {
+            let live = bus.hub.doc_get(&self.name).await?;
+            let at = live.as_ref().map(|d| d.revision);
+            if self.writing.is_some() && at.is_some() && at == self.revision {
+                // The write may still land. Settle its revision first.
+                match bus.put(&self.name, self.value.clone(), at).await {
+                    Ok(revision) => self.revision = Some(revision),
+                    Err(kit::HubError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            } else if let Some(live) = live.filter(|d| Some(d.revision) > self.revision) {
+                self.revision = Some(live.revision);
+                self.value = live.value;
+            }
+            self.writing = None;
+            return Ok(());
+        }
+    }
+
+    /// Change a bound seat's document at its live revision, again after each
+    /// lost comparison. `change` gives none where nothing is left to do.
+    async fn amend(
+        &mut self,
+        bus: &Bus,
+        change: &(dyn Fn(&Value) -> Result<Option<Value>> + Sync),
+    ) -> Result<bool> {
+        loop {
+            self.reload(bus).await?;
+            let Some(next) = change(&self.value)? else {
+                return Ok(false);
+            };
+            if self.save_if_current(bus, next).await? {
+                return Ok(true);
+            }
+        }
+    }
+
     async fn save(&mut self, bus: &Bus, next: Value) -> Result<()> {
         bus.check("doc.bridge.seat.v2", &next)?;
         ensure!(self.writing.is_none(), "unresolved seat write");
@@ -214,7 +272,10 @@ impl Record {
 type Document = Arc<tokio::sync::Mutex<Record>>;
 struct RunningTurn {
     id: String,
-    delivery: Delivery,
+    /// None for an owed round end that runs alone.
+    delivery: Option<Delivery>,
+    /// The topic whose session runs, for a control seat's turn on a task.
+    topic: Option<Document>,
     decision: mpsc::Sender<Value>,
     warning: Arc<Mutex<Option<String>>>,
     ending: bool,
@@ -225,6 +286,7 @@ struct SeatRt {
     _lock: FileLock,
     activity: Activity,
     doc: Document,
+    topics: BTreeMap<String, Document>,
     inbox: kit::Deliveries,
     replays: requests::Replays,
     pending: VecDeque<Delivery>,
@@ -235,6 +297,7 @@ struct SeatRt {
 #[derive(Default)]
 struct RunState {
     revision: u64,
+    rules: Value,
     invalid: bool,
     holds: Vec<Hold>,
     stopped: bool,
@@ -250,6 +313,8 @@ pub struct Bridge {
     bus: Bus,
     boot: String,
     seats: BTreeMap<String, SeatRt>,
+    bound: BTreeMap<String, bound::Bound>,
+    chores: chores::Chores,
     state: RunState,
     turns: Turns,
     drain: service::Drain,
@@ -284,6 +349,7 @@ impl Bridge {
             self.recover_retired().await?;
             self.reconcile().await?;
         }
+        self.find_bound().await?;
         let mut beat = clock.now() + chrono::Duration::seconds(30);
         loop {
             // A hanging refresh must release the seat before another host
@@ -299,6 +365,7 @@ impl Bridge {
                             seat.refresh(&self.bus).await?;
                             seat.resume_sends(&self.bus).await?;
                         }
+                        self.beat_bound().await?;
                         if !self.state.invalid {
                             let waiting = std::mem::take(&mut self.state.unavailable);
                             self.take_seats(waiting).await?;
@@ -311,7 +378,15 @@ impl Bridge {
                     }
                     Some(completed) = self.turns.join_next(), if !self.turns.is_empty() => {
                         let (name, out) = completed?;
-                        self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
+                        if let Some(bound) = self.bound.get_mut(&name) {
+                            bound.finish(&self.bus, out).await?;
+                        } else {
+                            self.seats.get_mut(&name).unwrap().finish(&self.bus, out).await?;
+                        }
+                    }
+                    Some(done) = self.chores.join_next() => {
+                        let (name, done) = done?;
+                        self.finish_chore(&name, done).await?;
                     }
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;
@@ -323,8 +398,15 @@ impl Bridge {
                     next = forwarded.next() => self.forwarded(next.context("mailbox closed")??).await?,
                     r = requests.recv() => {
                         let Some(r) = r else {return Ok(false)};
-                        let reply = self.answer_soft_limit(&r.msg).await?;
+                        let reply = if r.msg.env.kind == "req.bridge.bind" {
+                            self.bind(&r.msg).await?
+                        } else {
+                            self.answer_soft_limit(&r.msg).await?
+                        };
                         let _ = r.reply.send(reply);
+                    }
+                    (name, step) = bound::next(&mut self.bound) => {
+                        self.step_bound(&name, step?).await?;
                     }
                     (seat, d) = next_delivery(&mut self.seats) => {
                         if let Some(d) = d? {

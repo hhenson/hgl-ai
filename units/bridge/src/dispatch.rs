@@ -189,7 +189,7 @@ impl Record {
         self.save_if_current(bus, released).await
     }
 
-    async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
+    pub(super) async fn save_if_current(&mut self, bus: &Bus, value: Value) -> Result<bool> {
         match self.save(bus, value).await {
             Ok(()) => Ok(true),
             Err(e)
@@ -260,7 +260,7 @@ pub(super) fn waiting(ask: &Value) -> bool {
     matches!(ask["kind"].as_str(), Some("build" | "test"))
 }
 
-fn waits(asks: &[Value], msg: &Message) -> bool {
+pub(super) fn waits(asks: &[Value], msg: &Message) -> bool {
     !asks
         .iter()
         .any(|a| waiting(a) && (answers(a, msg) || closes(a, msg)))
@@ -271,7 +271,7 @@ fn waits(asks: &[Value], msg: &Message) -> bool {
 
 // Once the sender has permission to publish, defer only the notes that
 // could retire that publication. Replay completion wakes admission.
-fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool {
+pub(super) fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool {
     value["events"].as_array().into_iter().flatten().any(|e| {
         (e["publishing"] == true
             || e["id"]
@@ -283,6 +283,28 @@ fn publishing(value: &Value, journal: &recovery::Journal, msg: &Message) -> bool
                 .flatten()
                 .any(|a| a["event_id"] == e["id"] && (answers(a, msg) || closes(a, msg)))
     })
+}
+
+/// Whether the seat, in its own document or in a topic's, waits on a build.
+async fn waits_on(own: &Value, topics: &BTreeMap<String, Document>) -> bool {
+    let waits = |value: &Value| bindings::list(value, "asks").iter().any(waiting);
+    if waits(own) {
+        return true;
+    }
+    for topic in topics.values() {
+        if waits(&topic.lock().await.value) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The replay journal, read only where a draft can need it.
+pub(super) async fn journal(bus: &Bus, seat: &str, value: &Value) -> Result<recovery::Journal> {
+    if value["events"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(recovery::Journal::default());
+    }
+    recovery::read(bus, seat).await
 }
 
 pub(super) fn clear_answers(value: &mut Value, msg: &Message) {
@@ -389,27 +411,28 @@ impl SeatRt {
         if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
             return Ok(None);
         }
+        // A topic's notes come by the bare name, or by the topic's own parts.
+        let mut filters = seat::parts(&cfg.name)?
+            .note_filters()
+            .map_err(anyhow::Error::msg)?;
+        filters.push(format!("note.topic.{}.*.*", cfg.name));
         let inbox = bus
             .hub
-            .consume(
-                &format!("control-{}", cfg.name),
-                &[
-                    format!("note.{}", cfg.name),
-                    format!("note.control.{}", cfg.name),
-                ],
-            )
+            .consume(&format!("control-{}", cfg.name), &filters)
             .await?;
         let mut seat = Self {
             cfg,
             _lock: lock,
             activity,
             doc: Arc::new(tokio::sync::Mutex::new(record)),
+            topics: BTreeMap::new(),
             inbox,
             replays: requests::Replays::new(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
         };
+        seat.open_topics(bus).await?;
         seat.resume_sends(bus).await?;
         Ok(Some(seat))
     }
@@ -421,8 +444,8 @@ impl SeatRt {
         for d in &self.pending {
             d.in_progress().await?;
         }
-        if let Some(run) = &self.running {
-            run.delivery.in_progress().await?;
+        if let Some(d) = self.running.as_ref().and_then(|r| r.delivery.as_ref()) {
+            d.in_progress().await?;
         }
         Ok(())
     }
@@ -431,18 +454,24 @@ impl SeatRt {
         let Ok(msg) = &d.message else {
             return Ok(d.term().await?);
         };
-        let addressed = match &msg.env.to {
-            Some(name) => *name == self.cfg.name,
+        use kit::hub::Seat;
+        let addressed = match msg.env.recipient() {
+            Some(Seat::Control { name } | Seat::Topic { name, .. }) => name == self.cfg.name,
+            Some(Seat::Worker { .. }) => false,
             None => d.subject == format!("note.control.{}", self.cfg.name),
         };
         if !addressed || !msg.env.kind.starts_with("note.") {
             return Ok(d.term().await?);
         }
+        let to = msg.env.recipient().map_or(self.cfg.seat(), |to| json!(to));
         // Redelivery replaces the handle, even while the command is out.
         if let Some(run) = &mut self.running
-            && run.delivery.place() == d.place()
+            && run
+                .delivery
+                .as_ref()
+                .is_some_and(|r| r.place() == d.place())
         {
-            run.delivery = d;
+            run.delivery = Some(d);
         } else if let Some(p) = self.pending.iter_mut().find(|p| p.place() == d.place()) {
             *p = d;
         } else {
@@ -452,12 +481,13 @@ impl SeatRt {
                 if existing.value.get("end").is_some() {
                     return Ok(d.ack().await?);
                 }
-                if existing.value["seat"] != self.cfg.seat() {
+                if existing.value["seat"] != to {
                     self.pending.push_back(d);
                     return Ok(());
                 }
             }
-            completion::taken(bus, &self.cfg, msg).await?;
+            let to: Seat = serde_json::from_value(to)?;
+            completion::taken(bus, &seat::key(&to)?, msg).await?;
             self.pending.push_back(d);
         }
         Ok(())
@@ -471,8 +501,11 @@ impl SeatRt {
         if let Some(profile) = self.cfg.binding.get("profile") {
             body["profile"] = profile.clone();
         }
-        let status = if self.running.is_some() {
-            body["turn"] = record.value["turn"].clone();
+        let status = if let Some(run) = &self.running {
+            body["turn"] = match &run.topic {
+                Some(topic) => bound::turn_event(&topic.lock().await.value["turn"]),
+                None => record.value["turn"].clone(),
+            };
             // Retry receipts are private to the relay.
             if let Some(turn) = body["turn"].as_object_mut() {
                 turn.remove("question_receipts");
@@ -493,10 +526,7 @@ impl SeatRt {
         }) {
             body["held"] = json!({"id":h.id,"rules":state.revision,"reason":h.reason,"queued":self.pending.len()});
             "held"
-        } else if record.value["asks"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(waiting))
-        {
+        } else if waits_on(&record.value, &self.topics).await {
             "waiting"
         } else {
             "idle"
@@ -518,15 +548,8 @@ impl SeatRt {
             return Ok(());
         }
         let mut doc = bus.record(&self.doc).await?;
-        let journal = if doc.value["events"]
-            .as_array()
-            .is_some_and(|events| !events.is_empty())
-        {
-            recovery::read(bus, &doc.name).await?
-        } else {
-            recovery::Journal::default()
-        };
-        let asks = doc.value["asks"].as_array().map_or(&[][..], Vec::as_slice);
+        let seat_journal = journal(bus, &doc.name, &doc.value).await?;
+        let mut own = doc.value.clone();
         // Leave moved notes in place. Scan each delivery at most once so
         // it cannot block another task in the same admission pass.
         let mut i = 0;
@@ -536,10 +559,22 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             if state.holding(&self.cfg, &task(msg)).is_some()
-                || waits(asks, msg)
-                || publishing(&doc.value, &journal, msg)
+                || waits(bindings::list(&own, "asks"), msg)
+                || publishing(&own, &seat_journal, msg)
             {
                 i += 1;
+                continue;
+            }
+            if let Some(topic) = topics::name(&self.cfg.name, msg)? {
+                // The topic's writes take this record in their turn.
+                drop(doc);
+                match self.on_topic(bus, state, opts, turns, i, &topic).await? {
+                    topics::Taken::Started => return Ok(()),
+                    topics::Taken::Waits => i += 1,
+                    topics::Taken::Over => {}
+                }
+                doc = bus.record(&self.doc).await?;
+                own = doc.value.clone();
                 continue;
             }
             let key = note_key(&msg.env.id);
@@ -562,13 +597,14 @@ impl SeatRt {
                 continue;
             }
             // A moved note can return to this seat while still queued.
-            completion::taken(bus, &self.cfg, msg).await?;
+            completion::taken(bus, &self.cfg.name, msg).await?;
             break (key, Some(old.revision), old.value);
         };
         let d = self.pending.remove(i).unwrap();
         let msg = d.message.as_ref().unwrap();
         let job = Job::new(
             &self.cfg,
+            &doc.value["topics"],
             state.revision,
             msg,
             d.delivered,
@@ -614,7 +650,8 @@ impl SeatRt {
         );
         self.running = Some(RunningTurn {
             id: job.id.clone(),
-            delivery: d,
+            delivery: Some(d),
+            topic: None,
             decision,
             warning,
             ending: false,
@@ -647,6 +684,7 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: "../../contracts".into(),
             models: Default::default(),
+            adaptors: Default::default(),
         };
         let p = kit::testing::player::Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let old = p.connect("bridge.first");
@@ -655,6 +693,7 @@ mod tests {
             hub: p.connect("bridge.third"),
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let mut cfg = SeatConfig {
             name: "desk".into(),
@@ -688,7 +727,7 @@ mod tests {
             .await
             .unwrap();
         let note = legacy.fetch("work").await.unwrap().unwrap();
-        let job = Job::new(&cfg, 1, &note, 1, legacy.clock().now());
+        let job = Job::new(&cfg, &Value::Null, 1, &note, 1, legacy.clock().now());
         claimed["turn"] = job.turn;
         let running = legacy
             .doc_update(key, claimed.clone(), claim)

@@ -1,11 +1,12 @@
 # bridge
 
-Slice 1 of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
+Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
 `Options`. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program, `data_dir` for the local seat lock
-and activity, and the `contracts` directory for schema checks.
+and activity, and the `contracts` directory for schema checks. `adaptors`
+names the seat program of a runtime where it is not `seat-<runtime>`.
 Legacy tier rows use `models.<family>.<tier>` pins.
 
 The host loop watches `doc.rules.rules` in order. A control seat consumes
@@ -15,7 +16,41 @@ The bridge also accepts the parts subject `note.control.<name>`.
 Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
-id limit. The control seat has no topic here.
+id limit.
+
+## Workers and topics
+
+`doc.bridge.seat.<key>` of a worker or a topic has its bindings. The last one
+that is not void is in force. Every rule on them is a function of the document
+read, and every write is guarded by its revision.
+
+- `bindings.rs`: `req.bridge.bind`, debts, and which copies may go.
+- `work.rs`: a turn's request, its guarded start, and the one write that ends
+  it. A bind can move the seat between any two writes, so the bridge checks
+  the turn or the binding again at each. An end that `--over` decided is
+  published by the binding bridge alone.
+- `bound.rs`: the inbox of each worker bound here, and one turn at a time in a
+  tree. Another worker's open debt, or its wait for a build, holds the tree.
+  A worker's durable is one for the fleet: the next host continues it.
+- `chores.rs`: forgetting a copy and clearing. A failure is tried again at the
+  next beat. The adaptor is not run for a binding that no turn ran under.
+- `topics.rs`: a control seat's note that names a task runs in the topic's
+  document and session. The topic follows the seat's row at its next note.
+  Without a last turn the clearing drops the ending note.
+
+A new session starts at `task-only`, with the task's thread in one text. A
+worker waits while a part of it is missing. A topic can start without one.
+
+The bridge runs an owed round end alone once. If the forge refuses it again,
+the next note's turn takes it up, with the refusal. Work that `--over` left
+behind stays owed on its host and keeps the tree there.
+
+A worker cleared here keeps its inbox here, so a later note ends as a drop.
+
+Private fields: in a running turn `round`, `owed`, `ends_task`, `start` and
+`notice`; `cleared_by.revision`, the clearing that is published.
+
+Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.
 
 ## Source and changes
 
@@ -100,10 +135,11 @@ draft remains pending until its holder and sender support the same replay
 protocol. Upgrade a legacy holder before resuming that seat's replay.
 
 The contract tests use the kit command player and memory hub. The
-manifest names six note kinds and two role events read by ID. The kit
+manifest names the note kinds and role events read by ID. The kit
 player only recognizes static filters (#2540). The tests check its
 diagnostics and exercise both the dynamic inbox and event recovery
-under manifest read limits. Live delivery order and seat history are
+under manifest read limits. `tests/contracts/workers.rs` runs one or two
+bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
 tracked in #2538 and #2539.
 
 The `integration` feature reserves the later live hub tier.

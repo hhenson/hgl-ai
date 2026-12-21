@@ -1,0 +1,215 @@
+//! What a bridge does for a session's copy on its host: forget it once its
+//! binding is over, and clear a worker or a topic after its task's last turn.
+use super::*;
+use bindings::list;
+use std::process::Stdio;
+use tokio::process::Command;
+
+pub(super) type Chores = tokio::task::JoinSet<(String, Result<()>)>;
+
+/// One at a time for a seat. After a failure it waits for the next beat.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum Chore {
+    #[default]
+    None,
+    Runs,
+    Failed,
+}
+
+impl Chore {
+    pub fn rested(&mut self) {
+        if *self == Self::Failed {
+            *self = Self::None;
+        }
+    }
+}
+
+fn clears(value: &Value, host: &str) -> bool {
+    bindings::host(value) == Some(host)
+        && value.get("turn").is_none()
+        && bindings::published(value)
+        && ((value.get("ended").is_some() && value["cleared"] != true)
+            || (value["cleared"] == true && value.get("cleared_by").is_none()))
+}
+
+impl Bridge {
+    pub(super) fn start_chore(&mut self, name: &str) {
+        let host = self.opts.host.clone();
+        let bound = self.bound.get_mut(name).unwrap();
+        if bound.chore != Chore::None
+            || bound.running.is_some()
+            || (!clears(&bound.seen, &host)
+                && bindings::releasable(&bound.seen, &host).next().is_none())
+        {
+            return;
+        }
+        bound.chore = Chore::Runs;
+        let chore = Task {
+            bus: self.bus.clone(),
+            host,
+            name: name.into(),
+            doc: bound.doc.clone(),
+            rules: self.state.rules.clone(),
+            adaptors: self.opts.adaptors.clone(),
+        };
+        self.chores
+            .spawn(async move { (chore.name.clone(), chore.run().await) });
+    }
+
+    pub(super) async fn finish_chore(&mut self, name: &str, done: Result<()>) -> Result<()> {
+        if let Some(bound) = self.bound.get_mut(name) {
+            bound.chore = match done {
+                Ok(()) => Chore::None,
+                Err(error) => {
+                    tracing::warn!("{name} is still to be released or cleared: {error}");
+                    Chore::Failed
+                }
+            };
+            bound.look(&self.bus).await?;
+            if bound.seen["cleared"] == true {
+                for seat in self.seats.values_mut() {
+                    seat.close_topic(&self.bus, name).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Task {
+    bus: Bus,
+    host: String,
+    name: String,
+    doc: Document,
+    rules: Value,
+    adaptors: BTreeMap<String, PathBuf>,
+}
+
+impl Task {
+    async fn value(&self) -> Result<Value> {
+        let mut doc = self.doc.lock().await;
+        doc.reload(&self.bus).await?;
+        Ok(doc.value.clone())
+    }
+
+    async fn run(&self) -> Result<()> {
+        let value = self.value().await?;
+        let mut left = Ok(());
+        let over: Vec<_> = bindings::releasable(&value, &self.host).cloned().collect();
+        for binding in &over {
+            // A copy that cannot be forgotten now stays named in `pending`.
+            if let Err(error) = self.release(&value, binding).await {
+                left = Err(error);
+            }
+        }
+        let value = self.value().await?;
+        if clears(&value, &self.host) {
+            self.clear().await?;
+        }
+        left
+    }
+
+    async fn release(&self, value: &Value, binding: &Value) -> Result<()> {
+        self.forget(value, binding).await?;
+        let number = &binding["number"];
+        let mut body = bound::seat_event(&self.name, binding, &self.rules, "released")?;
+        body["binding"] = json!({"number":number,"host":self.host});
+        bound::state_once(&self.bus, "released", &self.name, number, body).await?;
+        let mut doc = self.doc.lock().await;
+        doc.amend(&self.bus, &|value: &Value| {
+            let mut next = value.clone();
+            for bound in next["bindings"].as_array_mut().into_iter().flatten() {
+                if bound["number"] == *number {
+                    bound["released"] = json!(true);
+                }
+            }
+            Ok((next != *value).then_some(next))
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn forget(&self, value: &Value, binding: &Value) -> Result<()> {
+        let account = binding["account"].as_str().context("no account")?;
+        let ran: Vec<_> = list(value, "turns")
+            .iter()
+            .filter(|t| t["body"]["binding"] == binding["number"])
+            .collect();
+        if ran.is_empty() {
+            // No turn ran under it, so its account holds no session of the seat.
+            return Ok(());
+        }
+        // The account can leave the rules before its copies are gone.
+        let runtime = ran
+            .iter()
+            .find_map(|t| t["body"]["runtime"].as_str())
+            .or_else(|| self.rules["accounts"][account]["runtime"].as_str())
+            .with_context(|| format!("the runtime of {account} is not known"))?;
+        let program = self
+            .adaptors
+            .get(runtime)
+            .cloned()
+            .unwrap_or_else(|| format!("seat-{runtime}").into());
+        let request = json!({"account":account,
+            "binding":{"seat":value["seat"],"number":binding["number"]}});
+        let file = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(file.as_file(), &request)?;
+        let out = Command::new(program)
+            .args(["forget", "--request"])
+            .arg(file.path())
+            .arg("--json")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        ensure!(out.status.success(), "seat-{runtime} forget failed");
+        let result: Value = serde_json::from_slice(&out.stdout)?;
+        self.bus.check(
+            "cmd.seat.forget.v1",
+            &json!({"args":["--request","request.json","--json"],"exit":0,
+                "request":request,"result":result}),
+        )
+    }
+
+    async fn clear(&self) -> Result<()> {
+        let record = format!("doc.bridge.handoff.{}", self.name);
+        while let Some(old) = self.bus.hub.doc_get(&record).await? {
+            match self.bus.hub.doc_delete(&record, old.revision).await {
+                Ok(()) => break,
+                Err(kit::HubError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut doc = self.doc.lock().await;
+        doc.amend(&self.bus, &|value: &Value| {
+            if value["cleared"] == true {
+                return Ok(None);
+            }
+            let mut next = value.clone();
+            next["cleared"] = json!(true);
+            next.as_object_mut().unwrap().remove("handoff");
+            Ok(Some(next))
+        })
+        .await?;
+        if doc.value.get("cleared_by").is_some() {
+            return Ok(());
+        }
+        // Later writes only mark releases, so this revision is the clearing's
+        // unless a bridge stopped before it could say so.
+        let at = doc.revision.context("no revision")?;
+        let binding = bindings::in_force(&doc.value).context("no binding")?;
+        let mut body = bound::seat_event(&self.name, binding, &self.rules, "cleared")?;
+        body["pending"] = bindings::unreleased(&doc.value)
+            .map(|b| json!({"number":b["number"],"host":b["host"]}))
+            .collect();
+        bound::state_once(&self.bus, "cleared", &self.name, &Value::Null, body).await?;
+        doc.amend(&self.bus, &|value: &Value| {
+            let mut next = value.clone();
+            next["cleared_by"] = json!({"revision":at.0});
+            Ok(value.get("cleared_by").is_none().then_some(next))
+        })
+        .await?;
+        Ok(())
+    }
+}

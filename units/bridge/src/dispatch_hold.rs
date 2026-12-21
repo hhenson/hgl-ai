@@ -12,7 +12,7 @@ pub(super) struct SeatConfig {
 
 impl SeatConfig {
     pub fn seat(&self) -> Value {
-        json!({"kind":"control","name":self.name})
+        json!(seat::parts(&self.name).expect("a checked seat name"))
     }
 
     pub fn stamp_binding(&self, event: &mut Value) {
@@ -26,6 +26,7 @@ impl SeatConfig {
     fn resolve(row: &Value, rules: &Value, opts: &Options) -> Result<Option<Self>> {
         let host = opts.host.as_str();
         let name = row["name"].as_str().context("no name")?;
+        ensure!(kit::hub::is_seat(name), "invalid seat name");
         let role = row["role"].as_str().context("no role")?;
         if !matches!(
             role,
@@ -109,13 +110,20 @@ impl Hold {
                 Some("fleet") => true,
                 Some("host") => scope["host"] == *host,
                 Some("account") => scope["account"] == seat.binding["account"],
-                Some("role") => scope["role"] == seat.role,
+                // A worker's role in the rules is the one in its name.
+                Some("role") => {
+                    let parts = seat.seat();
+                    scope["role"]
+                        == if parts["kind"] == "worker" {
+                            parts["role"].clone()
+                        } else {
+                            json!(seat.role)
+                        }
+                }
                 Some("task") => {
                     scope["task"]["repo"] == task["repo"] && scope["task"]["issue"] == task["issue"]
                 }
-                Some("seat") => {
-                    scope["seat"]["kind"] == "control" && scope["seat"]["name"] == seat.name
-                }
+                Some("seat") => scope["seat"] == seat.seat(),
                 _ => true,
             };
         }
@@ -164,6 +172,7 @@ impl Bridge {
             return Ok(());
         };
         self.state.invalid = false;
+        self.state.rules = doc.value;
         self.state.holds = holds;
         for seat in self.seats.values_mut() {
             seat.retiring = true;

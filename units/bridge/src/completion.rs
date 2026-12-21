@@ -1,12 +1,21 @@
 //! The seat document is the outbox. The end id is fixed before admission,
 //! including for a crash and for a lost acknowledgement of publication.
 use super::*;
+use bindings::list;
 use sha2::{Digest, Sha256};
 mod missing;
 use missing::MissingStart;
 
 impl Job {
-    pub fn new(cfg: &SeatConfig, revision: u64, msg: &Message, delivered: u64, now: Time) -> Self {
+    /// A control seat's turn on a note that names no task.
+    pub fn new(
+        cfg: &SeatConfig,
+        topics: &Value,
+        revision: u64,
+        msg: &Message,
+        delivered: u64,
+        now: Time,
+    ) -> Self {
         let at = utc_stamp(now);
         let id = format!(
             "{at}-{}-{}-{}",
@@ -23,6 +32,9 @@ impl Job {
         turn["notice"] = notice(&cfg.seat(), msg);
         let mut request = json!({"turn_id":id,"seat":cfg.seat(),"role":cfg.role,"binding":cfg.binding,
             "target":{"kind":"inbox"},"notes":[{"seq":msg.place.seq,"delivery":delivered,"note":msg.to_json()}]});
+        if !topics.is_null() {
+            request["topics"] = topics.clone();
+        }
         if cfg.role == "controller" {
             request["rules"] = json!({"revision":revision,"text":cfg.text});
         }
@@ -34,7 +46,7 @@ impl Job {
     }
 }
 
-fn notice(seat: &Value, msg: &Message) -> Value {
+pub(super) fn notice(seat: &Value, msg: &Message) -> Value {
     let mut body = json!({"note":msg.env.id,"seat":seat,"kind":msg.env.kind,"sender":msg.env.sender,"state":"taken"});
     let task = dispatch::task(msg);
     if !task.is_null() {
@@ -59,10 +71,23 @@ fn notice_id(turn: &str) -> String {
     }
 }
 
-pub(super) async fn taken(bus: &Bus, cfg: &SeatConfig, msg: &Message) -> Result<()> {
-    let id = taken_id(&cfg.name, &msg.env.id);
-    bus.publish_once("evt.bridge.note", 1, &id, &notice(&cfg.seat(), msg))
-        .await
+pub(super) async fn taken(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
+    let id = taken_id(name, &msg.env.id);
+    let body = notice(&json!(seat::parts(name)?), msg);
+    bus.publish_once("evt.bridge.note", 1, &id, &body).await
+}
+
+/// State the drop of a note whose seat is cleared.
+pub(super) async fn dropped(bus: &Bus, name: &str, msg: &Message) -> Result<()> {
+    let mut body = notice(&json!(seat::parts(name)?), msg);
+    body["state"] = json!("ended");
+    body["end"] = json!("drop");
+    body["reason"] = json!("cleared");
+    let id = format!(
+        "drop-{:x}",
+        Sha256::digest(format!("{name}\0{}", msg.env.id))
+    );
+    bus.publish_once("evt.bridge.note", 1, &id, &body).await
 }
 
 fn start_event(cfg: &SeatConfig, turn: &Value, msg: Option<&Message>) -> Value {
@@ -86,20 +111,21 @@ fn start_body(seat: &Value, turn: &Value, msg: Option<&Message>) -> Value {
     event
 }
 
-async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
+pub(super) async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
     let id = turn["id"].as_str().context("missing turn id")?;
+    let start = &turn["start"];
     ensure!(
-        turn["start"]["id"] == id
-            && turn["start"]["notes"][0]["id"] == turn["notes"][0]
-            && turn["start"]["phase"] == "started"
-            && turn["start"]["can_write"] == false
-            && turn["start"].get("binding").is_none(),
-        "invalid control turn"
+        start["id"] == id
+            && start["notes"][0]["id"] == turn["notes"][0]
+            && start["phase"] == "started"
+            && start.get("binding") == turn.get("binding")
+            && (turn["binding"].is_u64() || start["can_write"] == false),
+        "invalid turn start"
     );
     if let Some(body) = turn.get("notice") {
         ensure!(
             body["note"] == turn["notes"][0]
-                && body["seat"] == turn["start"]["seat"]
+                && (turn["binding"].is_u64() || body["seat"] == start["seat"])
                 && body["state"] == "taken",
             "wrong notice"
         );
@@ -114,12 +140,9 @@ async fn publish_start(bus: &Bus, turn: &Value) -> Result<()> {
         .await
 }
 
-async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
+pub(super) async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
     let turn = &value["turn"];
-    ensure!(
-        turn["notes"].as_array().is_some_and(|a| a.len() == 1) && turn.get("binding").is_none(),
-        "not a control turn"
-    );
+    ensure!(list(turn, "notes").len() == 1, "not a note's turn");
     let id = turn["notes"][0].as_str().context("missing note")?;
     let note = bus.hub.doc_get(&dispatch::note_key(id)).await?;
     if let Some(n) = &note {
@@ -127,9 +150,10 @@ async fn admission(bus: &Bus, value: &Value) -> Result<Option<Doc>> {
         ensure!(n.value["note"] == id, "wrong note");
     }
     Ok(note.filter(|n| {
+        // A topic's note is for its control seat. The turn id is enough there.
         n.value["end"]["kind"] == "turn"
             && n.value["end"]["turn"] == turn["id"]
-            && n.value["seat"] == value["seat"]
+            && (turn["binding"].is_u64() || n.value["seat"] == value["seat"])
     }))
 }
 
@@ -213,6 +237,9 @@ async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
 impl SeatRt {
     pub async fn finish(&mut self, bus: &Bus, out: Result<TurnOut>) -> Result<()> {
         let run = self.running.take().context("no running turn")?;
+        if let Some(topic) = &run.topic {
+            return self.finish_topic(bus, topic.clone(), run, out).await;
+        }
         let mut doc = bus.record(&self.doc).await?;
         ensure!(doc.value["turn"]["id"] == run.id, "lost turn");
         let next = doc.value.clone();
@@ -224,7 +251,7 @@ impl SeatRt {
         )
         .await?;
         self.activity.turn_ended(bus.hub.clock().now());
-        run.delivery.ack().await?;
+        run.delivery.context("no note")?.ack().await?;
         if doc.value.get("events").is_none() {
             return Ok(());
         }
@@ -253,6 +280,21 @@ impl TurnOut {
         }
         Ok(event)
     }
+}
+
+/// The end that a bind over a running turn decides. Its bridge does not
+/// answer, so nothing is known of its round end.
+pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
+    let out = TurnOut {
+        outcome: "displaced".into(),
+        ending: None,
+        model_ran: false,
+        diagnostics: Default::default(),
+        result: Value::Null,
+    };
+    Ok(
+        json!({"id":turn["end_id"],"body":out.end_event(turn, now)?,"model_ran":false,"published":false}),
+    )
 }
 
 async fn decide(bus: &Bus, doc: &mut Record, mut next: Value, out: TurnOut) -> Result<()> {

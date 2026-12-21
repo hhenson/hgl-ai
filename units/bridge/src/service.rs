@@ -28,14 +28,26 @@ impl Unit for Inbox {
         }]
     }
 
-    async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
-        if !routing::valid(&self.bus, msg) {
-            return Reply::refused("invalid run request");
+    /// A bind is for the bridge of the host that it names.
+    async fn request_host(&self, _: &Ctx, msg: &Message) -> kit::hub::Result<Option<String>> {
+        if msg.env.kind != "req.bridge.bind"
+            || self.bus.check("req.bridge.bind.v1", &msg.body).is_err()
+        {
+            return Ok(None);
         }
-        match routing::route(&self.bus, msg).await {
-            Ok(Some(reply)) => return reply,
-            Err(_) => return Reply::refused("cannot confirm outcome at serving bridge"),
-            Ok(None) => {}
+        Ok(msg.body["host"].as_str().map(str::to_owned))
+    }
+
+    async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind != "req.bridge.bind" {
+            if !routing::valid(&self.bus, msg) {
+                return Reply::refused("invalid run request");
+            }
+            match routing::route(&self.bus, msg).await {
+                Ok(Some(reply)) => return reply,
+                Err(_) => return Reply::refused("cannot confirm outcome at serving bridge"),
+                Ok(None) => {}
+            }
         }
         let (reply, rx) = oneshot::channel();
         let _ = self
@@ -66,6 +78,7 @@ pub(super) async fn start(
         hub: hub.clone(),
         contracts: Arc::new(Mutex::new(contracts)),
         publications: Default::default(),
+        bound: Default::default(),
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
@@ -84,6 +97,8 @@ pub(super) async fn start(
         bus: bus.clone(),
         boot: boot_stamp,
         seats: BTreeMap::new(),
+        bound: BTreeMap::new(),
+        chores: chores::Chores::new(),
         state,
         turns: Turns::new(),
         drain,
@@ -249,7 +264,7 @@ impl Bridge {
             }
             seat.beat(&self.bus, &self.state).await?;
         }
-        Ok(())
+        self.reconcile_bound(current && !self.state.stopped).await
     }
 
     async fn finish_retirement(&mut self, mut seat: SeatRt) -> Result<()> {
@@ -275,14 +290,10 @@ impl Bridge {
     pub(super) async fn answer_soft_limit(&mut self, msg: &Message) -> Result<Reply> {
         let body = &msg.body;
         if let Some(wait) = body.get("wait") {
-            let Some(seat) = self
-                .seats
-                .values()
-                .find(|s| !s.retiring && s.cfg.seat() == wait["seat"])
-            else {
+            let Some(record) = self.document_of(&wait["seat"])? else {
                 return Ok(Reply::refused("seat is not served here"));
             };
-            let mut doc = self.bus.record(&seat.doc).await?;
+            let mut doc = self.bus.record(&record).await?;
             if let Some(reply) = replay_wait(&doc.value, msg) {
                 return Ok(reply);
             }
@@ -319,15 +330,37 @@ impl Bridge {
             doc.save(&self.bus, next).await?;
             return Ok(Reply::done());
         }
+        let workers = self.bound.values_mut().filter_map(|b| b.running.as_mut());
         if let Some(run) = self
             .seats
             .values_mut()
             .filter_map(|s| s.running.as_mut())
+            .chain(workers)
             .find(|r| r.id == body["turn"])
         {
             return Ok(run.answer(body, &msg.env.sender));
         }
         Ok(Reply::value(json!({"running":false})))
+    }
+}
+
+impl Bridge {
+    /// The document of a seat that this bridge serves now.
+    fn document_of(&self, seat: &Value) -> Result<Option<Document>> {
+        let seat: kit::hub::Seat = serde_json::from_value(seat.clone())?;
+        let key = seat::key(&seat)?;
+        let served = |name: &str| self.seats.get(name).filter(|s| !s.retiring);
+        Ok(match &seat {
+            kit::hub::Seat::Control { name } => served(name).map(|s| s.doc.clone()),
+            kit::hub::Seat::Topic { name, .. } => {
+                served(name).and_then(|s| s.topics.get(&key).cloned())
+            }
+            kit::hub::Seat::Worker { .. } => self
+                .bound
+                .get(&key)
+                .filter(|b| b.serves(&self.opts.host))
+                .map(|b| b.doc.clone()),
+        })
     }
 }
 
@@ -404,6 +437,7 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: "../../contracts".into(),
             models: Default::default(),
+            adaptors: Default::default(),
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let bus = Bus {
@@ -412,6 +446,7 @@ mod tests {
                 Contracts::open(std::slice::from_ref(&opts.contracts)).unwrap(),
             )),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let key = "doc.bridge.seat.control.desk";
         let journal = "doc.bridge.recovery.desk";
@@ -442,6 +477,8 @@ mod tests {
                 retiring_docs: vec![key.into()],
                 ..Default::default()
             },
+            bound: BTreeMap::new(),
+            chores: Default::default(),
             turns: Turns::new(),
             bus,
         };
@@ -474,6 +511,7 @@ mod tests {
             hub: p.connect("bridge.second"),
             contracts: bridge.bus.contracts.clone(),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -528,7 +566,14 @@ mod tests {
             assert!(live.value.get("turn").is_none());
             assert_eq!(live.value["asks"], json!([ask]));
         } else {
-            assert_eq!(live.value["turn"]["notes"], json!(["closed"]));
+            // The task's closure ends its topic and starts no turn.
+            let topic = successor
+                .hub
+                .doc_get("doc.bridge.seat.topic.desk.demo.12")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(topic.value["ended"].is_object());
             assert_eq!(live.value["asks"], json!([]));
             assert!(live.value.get("events").is_none());
         }
@@ -591,12 +636,14 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: "../../contracts".into(),
             models: Default::default(),
+            adaptors: Default::default(),
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let bus = Bus {
             hub: p.connect(&format!("bridge.{host}")),
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let mut bridge = Bridge {
             drain: Drain::load(&bus, host).await.unwrap(),
@@ -604,6 +651,8 @@ mod tests {
             boot: utc_stamp(bus.hub.clock().now()),
             seats: BTreeMap::new(),
             state: RunState::default(),
+            bound: BTreeMap::new(),
+            chores: Default::default(),
             turns: Turns::new(),
             bus,
         };
@@ -744,6 +793,7 @@ mod tests {
         let successor = Bus {
             hub: Arc::new(p.hub.connect(&format!("bridge.{successor_host}"))),
             publications: Default::default(),
+            bound: Default::default(),
             contracts: bridge.bus.contracts.clone(),
         };
         let live = successor.hub.doc_get(key).await.unwrap().unwrap();
@@ -821,6 +871,7 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: "../../contracts".into(),
             models: Default::default(),
+            adaptors: Default::default(),
         };
         let p = Player::new(std::slice::from_ref(&opts.contracts)).unwrap();
         let hub = p.connect(&p.identity("bridge"));
@@ -831,6 +882,7 @@ mod tests {
             hub: hub.clone(),
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let mut bridge = Bridge {
             drain: Drain::load(&bus, PLAYED_HOST).await.unwrap(),
@@ -839,6 +891,8 @@ mod tests {
             boot: utc_stamp(hub.clock().now()),
             seats: BTreeMap::new(),
             state: RunState::default(),
+            bound: BTreeMap::new(),
+            chores: Default::default(),
             turns: Turns::new(),
         };
         let key = "doc.bridge.seat.control.desk";
@@ -919,7 +973,8 @@ mod tests {
         let mut run = RunningTurn {
             id: "turn".into(),
             decision,
-            delivery,
+            delivery: Some(delivery),
+            topic: None,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };

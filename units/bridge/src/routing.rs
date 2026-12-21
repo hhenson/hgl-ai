@@ -11,7 +11,7 @@ pub(super) fn valid(bus: &Bus, msg: &Message) -> bool {
     let allowed = matches!(msg.env.sender.as_str(), "operator" | "coordinator")
         || (msg.env.sender.starts_with("bridge.")
             && msg.env.role.as_deref() == Some("controller")
-            && msg.env.seat.is_some());
+            && msg.env.from_seat().is_some());
     allowed
         && msg.env.kind == "req.bridge.run"
         && msg.env.v == 1
@@ -24,16 +24,10 @@ pub(super) fn valid(bus: &Bus, msg: &Message) -> bool {
 
 pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
     let keys = if let Some(wait) = msg.body.get("wait") {
-        if wait["seat"]["kind"] != "control" {
-            return Ok(None);
-        }
-        vec![format!(
-            "{}{}",
-            dispatch::CONTROL,
-            wait["seat"]["name"].as_str().context("no seat")?
-        )]
+        let seat = serde_json::from_value(wait["seat"].clone())?;
+        vec![seat::document(&seat::key(&seat)?)]
     } else {
-        bus.hub.doc_keys(dispatch::CONTROL).await?
+        bus.hub.doc_keys(seat::SEATS).await?
     };
     for key in keys {
         let Some(doc) = bus.hub.doc_get(&key).await? else {
@@ -46,7 +40,7 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
         } else if doc.value["turn"]["id"] != msg.body["turn"] {
             continue;
         }
-        let Some(host) = doc.value["serving"].as_str() else {
+        let Some(host) = bindings::holder(&doc.value) else {
             return Ok(None);
         };
         if bus.hub.identity() == format!("bridge.{host}") {
@@ -163,6 +157,7 @@ mod tests {
                 Contracts::open(std::slice::from_ref(&path)).unwrap(),
             )),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let (b, c) = (client("second"), client("third"));
         let owner = p.connect("bridge.first");
@@ -190,6 +185,7 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: path,
             models: Default::default(),
+            adaptors: Default::default(),
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())
             .await

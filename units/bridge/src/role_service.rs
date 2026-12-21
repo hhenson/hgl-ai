@@ -19,6 +19,8 @@ pub(super) struct TurnOut {
     pub ending: Option<Value>,
     pub model_ran: bool,
     pub diagnostics: serde_json::Map<String, Value>,
+    /// The command's result, whole. Null where it gave none.
+    pub result: Value,
 }
 
 impl TurnOut {
@@ -28,6 +30,7 @@ impl TurnOut {
             ending: Some(json!({"kind":kind})),
             model_ran: false,
             diagnostics: Default::default(),
+            result: Value::Null,
         }
     }
 }
@@ -52,6 +55,8 @@ pub(super) async fn turn(
         if let Err(error) = handler.send(message).await {
             let mut failed = TurnOut::failed("crashed");
             failed.model_ran = out.model_ran;
+            // The round end and the session stand, whatever became of the message.
+            failed.result = std::mem::take(&mut out.result);
             if let Some(unknown) = error.downcast_ref::<requests::Unknown>() {
                 failed
                     .diagnostics
@@ -108,6 +113,7 @@ impl Job {
                 .context("missing outcome")?
                 .into(),
             model_ran: result.get("run").is_some(),
+            result: result.clone(),
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
         ensure!(
@@ -211,6 +217,7 @@ mod tests {
             hub: p.connect(&p.identity("bridge")),
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
+            bound: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -227,7 +234,7 @@ mod tests {
             body,
             place: kit::Place::new("notes", 1),
         };
-        let job = Job::new(&cfg, 1, &msg, 1, clock.now());
+        let job = Job::new(&cfg, &Value::Null, 1, &msg, 1, clock.now());
         let mut result = json!({"outcome":"failed","failure":{"turn_id":job.id,
                 "ending":{"kind":"crashed","exit":1},"why":"runtime exited",
                 "progress":"tested","note":{"seq":1,"kind":"assign","from":"controller"}}});
