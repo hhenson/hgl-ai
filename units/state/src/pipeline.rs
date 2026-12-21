@@ -62,10 +62,15 @@ fn names_head(e: &Event) -> bool {
 
 // Forge can send the comparison separately for an opening or a push.
 // Follow the same head transitions during discovery and publication.
+struct Head {
+    sha: String,
+    authoritative: bool,
+    push: Option<u64>,
+}
 #[derive(Default)]
 pub struct Heads {
     replaced: BTreeMap<String, Vec<Value>>,
-    current: BTreeMap<(String, u64), String>,
+    current: BTreeMap<(String, u64), Head>,
     seen: BTreeSet<((String, u64), String)>,
     unmerged: BTreeSet<(String, u64)>,
     merged: BTreeSet<(String, u64)>,
@@ -95,37 +100,64 @@ impl Heads {
     }
 
     fn observe(&mut self, key: &(String, u64), e: &Event) -> bool {
-        if !names_head(e) {
-            return true;
-        }
+        let authoritative = names_head(e);
         let action = forge_action(e);
         if let Some(h) = e.head() {
+            let current = self.current.get(key);
+            let closed = self.unmerged.contains(key);
+            // Before forge confirms a head, the first row and subsequent
+            // Ready events can supply it. A pending Ready cannot displace it.
+            if !authoritative
+                && (closed
+                    || self.merged.contains(key)
+                    || current.is_some_and(|c| c.authoritative || e.kind != "evt.roles.ready"))
+            {
+                return true;
+            }
             let head = (key.clone(), h.to_owned());
-            let new_push = action == "pull-request-synchronized"
-                && e.b["push"]
-                    .as_u64()
-                    .is_some_and(|id| self.pushes.insert((key.clone(), id)));
+            let push = if action == "pull-request-synchronized" {
+                e.b["push"].as_u64()
+            } else {
+                None
+            };
+            let current_push = current.filter(|c| c.sha == h).and_then(|c| c.push);
+            // A return push can have the same SHA as an earlier push. Only
+            // the current push can still receive a second delivery.
+            if let Some(id) = push
+                && !self.pushes.insert((key.clone(), id))
+                && current_push != Some(id)
+            {
+                return false;
+            }
             if has_comparison(e)
-                && let Some(current) = self.current.get(key)
+                && let Some(current) = current
             {
                 // A second delivery can bind the task and replace the comparison.
-                let closed = self.unmerged.contains(key);
-                let supplement = current == h && !closed;
+                let supplement = current.sha == h && !closed;
                 // Forge also used "opened" for Ready head moves (#2791) and
                 // uses it for reopens. Only a distinct push can return to an old head.
                 let opening = action == "pull-request-opened"
                     && !self.seen.contains(&head)
-                    && (closed || e.task().is_some());
-                if self.merged.contains(key) || !(supplement || new_push || opening) {
+                    && (!current.authoritative || closed || e.task().is_some());
+                if self.merged.contains(key) || !(supplement || push.is_some() || opening) {
                     return false;
                 }
             }
-            // A close can be the first observation of this head. It does
-            // not imply we already folded its opening or comparison.
-            if action != "pull-request-closed" {
+            // A close alone still permits the first opening at that head.
+            // Once displaced, even a close-only or provisional head is old.
+            if authoritative && action != "pull-request-closed" {
                 self.seen.insert(head);
             }
-            self.current.insert(key.clone(), h.into());
+            let next = Head {
+                sha: h.into(),
+                authoritative,
+                push: push.or(current_push),
+            };
+            if let Some(old) = self.current.insert(key.clone(), next)
+                && old.sha != h
+            {
+                self.seen.insert((key.clone(), old.sha));
+            }
         }
         // Open and close can also arrive without a head.
         if action == "pull-request-merged" || e.kind == "evt.lander.landed" {
@@ -133,6 +165,9 @@ impl Heads {
             self.unmerged.remove(key);
         } else if action == "pull-request-closed" && !self.merged.contains(key) {
             self.unmerged.insert(key.clone());
+            if let Some(current) = self.current.get_mut(key) {
+                current.push = None;
+            }
         } else if matches!(action, "pull-request-opened" | "pull-request-read") {
             self.unmerged.remove(key);
         }
@@ -168,7 +203,11 @@ impl Table {
                     .entry((key.clone(), h.into()))
                     .or_insert(t);
             }
-            if heads.current.get(&key).is_some_and(|current| current != h) {
+            if heads
+                .current
+                .get(&key)
+                .is_some_and(|c| c.authoritative && c.sha != h)
+            {
                 return;
             }
         }
@@ -348,7 +387,7 @@ impl Table {
             if !merged
                 && e.kind == "evt.roles.ready"
                 && let (Some(h), Some(t)) = (e.head(), e.task())
-                && ((was_closed && self.heads.current.get(&key).is_some_and(|s| s == h))
+                && ((was_closed && self.heads.current.get(&key).is_some_and(|c| c.sha == h))
                     || (!self.heads.seen.contains(&(key.clone(), h.into()))
                         && !self.history.contains_key(&(key.clone(), h.into()))))
             {

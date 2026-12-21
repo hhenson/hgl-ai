@@ -3211,11 +3211,13 @@ async fn ready_comparison_moves_the_bound_pr_to_a_new_head() {
         first["env"]["about"]["issue"] = json!(17);
         apply(&p, &c, first.clone(), 1).await;
         apply(&p, &c, forge_pr_at("read", &a), 2).await;
+        apply(&p, &c, ready_for(17, &b), 3).await;
+        assert_eq!(get(&c, "pr.demo.18").await["head"], a);
         let mut next = forge_pr_at(action, &b);
         next["env"]["about"]["issue"] = json!(17);
         next["body"]["files"] = json!(["src/new.rs"]);
         for handler in [&p, &Projector::default()] {
-            apply(handler, &c, next.clone(), 3).await;
+            apply(handler, &c, next.clone(), 4).await;
             let pr = get(&c, "pr.demo.18").await;
             assert_eq!(pr["head"], b);
             assert_eq!(pr["task"]["issue"], 17);
@@ -3225,12 +3227,12 @@ async fn ready_comparison_moves_the_bound_pr_to_a_new_head() {
             assert_eq!(get(&c, "task.demo.17").await["pr"]["head"], b);
         }
         let pr = get(&c, "pr.demo.18").await;
-        apply(&Projector::default(), &c, first, 4).await;
+        apply(&Projector::default(), &c, first, 5).await;
         assert_eq!(get(&c, "pr.demo.18").await, pr);
 
         let mut push = forge_pr_at("synchronized", &"c".repeat(40));
         push["body"]["push"] = json!(78);
-        apply(&p, &c, push, 5).await;
+        apply(&p, &c, push, 6).await;
         let pr = get(&c, "pr.demo.18").await;
         assert_eq!(pr["task"]["issue"], 17);
         assert!(pr.get("files").is_none() && pr.get("whole").is_none());
@@ -3241,6 +3243,71 @@ fn close_at(head: &str) -> Value {
     let mut v = forge_pr_at("opened", head);
     v["body"] = json!({"kind":"pull-request-closed","closed_at":"2026-12-19T10:00:00Z"});
     v
+}
+
+#[tokio::test]
+async fn delayed_bound_opening_cannot_restore_a_displaced_ready_or_closed_head() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    for (first, next) in [
+        (ready_for(17, &a), forge_pr_at("synchronized", &b)),
+        (close_at(&a), forge_pr_at("opened-with-files", &b)),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let mut wait = example("evt.lander.status.v1", "missing-gate");
+        wait["env"]["about"] = next["env"]["about"].clone();
+        wait["body"]["repo"] = json!("demo");
+        wait["body"]["pr"] = json!(18);
+        wait["body"]["head"] = json!(b);
+        apply(&p, &c, first, 1).await;
+        apply(&p, &c, next, 2).await;
+        apply(&p, &c, wait, 3).await;
+        let before = get(&c, "pr.demo.18").await;
+        assert_eq!(before["head"], b);
+        assert_eq!(before["waits"]["on"], "gate");
+        let mut late = forge_pr_at("opened-with-files", &a);
+        late["env"]["about"]["issue"] = json!(17);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, late.clone(), 4).await;
+            assert_eq!(get(&c, "pr.demo.18").await, before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_push_comparison_cannot_rebind_a_return_to_the_same_commit() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let push = |head: &str, id: u64| {
+        let mut event = forge_pr_at("synchronized", head);
+        event["body"]["push"] = json!(id);
+        event
+    };
+    apply(&p, &c, ready_for(17, &a), 1).await;
+    apply(&p, &c, push(&a, 77), 2).await;
+    apply(&p, &c, push(&b, 78), 3).await;
+    apply(&p, &c, ready_for(12, &b), 4).await;
+    apply(&p, &c, push(&a, 79), 5).await;
+    apply(&p, &c, forge_pr_at("read", &a), 6).await;
+    let before = get(&c, "pr.demo.18").await;
+    assert_eq!(before["task"]["issue"], 12);
+    let mut late = forge_pr_at("synchronized-with-files", &a);
+    late["body"]["push"] = json!(77);
+    late["env"]["about"]["issue"] = json!(17);
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, late.clone(), 7).await;
+        assert_eq!(get(&c, "pr.demo.18").await, before);
+        assert_eq!(get(&c, "task.demo.12").await["pr"]["head"], a);
+        assert!(get(&c, "task.demo.17").await.get("pr").is_none());
+    }
+    let mut current = forge_pr_at("synchronized-with-files", &a);
+    current["body"]["push"] = json!(79);
+    apply(&Projector::default(), &c, current.clone(), 8).await;
+    assert_eq!(
+        get(&c, "pr.demo.18").await["files"],
+        current["body"]["files"]
+    );
 }
 
 #[tokio::test]
