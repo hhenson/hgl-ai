@@ -2448,12 +2448,19 @@ mod live_tests {
         );
         let trees = LandingTrees::local(String::new());
         trees.remember(&head, &b2, Some(tree.clone()));
-        for (marker, reusable) in [("", true), ("env = { HGL_AI_REQUIRES_BASE = '1' }", false)] {
-            let text = format!("repo = 'demo'\n[[step]]\nname = 'guard'\nrun = 'true'\n{marker}\n");
-            let (_, recipe) = store::recipe_put(&bus, &text, None).await.unwrap();
+        let guard = "repo = 'demo'\n[[step]]\nname = 'guard'\nrun = 'true'\n";
+        let marked = format!("{guard}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+        // Withdrawing a predecessor can leave the tree unchanged while adding
+        // its area to the v3 diff against the new base (hgl-ai#2561).
+        for (text, reusable) in [
+            (guard, true),
+            (marked.as_str(), false),
+            (include_str!("../../../recipes/hgl-ai.toml"), false),
+        ] {
+            let (repo, recipe) = store::recipe_put(&bus, text, None).await.unwrap();
             let want = Want {
                 forge: None,
-                repo: "demo",
+                repo: &repo,
                 pr: 7,
                 name: "linux",
                 head: &head,
