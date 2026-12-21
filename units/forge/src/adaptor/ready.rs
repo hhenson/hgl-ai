@@ -37,6 +37,18 @@ pub struct Assignment {
     serial: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+impl Assignment {
+    // Track moves even if a lost create response delayed the binding.
+    // The branch alone never authorizes a Ready publication.
+    pub(super) fn tracks(&self, repo: &ForgejoForge, pull: &serde_json::Value) -> bool {
+        self.repo == repo.repo
+            && pull["head"]["ref"] == self.branch
+            && pull["head"]["repo"]["full_name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(&repo.full(&self.repo)))
+    }
+}
+
 fn branch_ok(branch: &str) -> bool {
     !branch.starts_with('-')
         && !branch.starts_with("refs/")
@@ -477,10 +489,15 @@ async fn apply(
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
     record::resume(hub, &pending).await.map_err(|_| retry())?;
-    let pull = ready.current(&intent, number, &base).await?;
+    let pull = ready.current(&intent, number).await?;
     let (moved, progress) = record::ready_progress(hub, name, number, &pull)
         .await
         .map_err(|_| retry())?;
+    // The live ref can supersede Ready while the PR still shows the
+    // intervening head. Save that visit before rechecking both tips.
+    if ready.live().await? != base || pull["base"]["sha"] != base || pull["head"]["sha"] != head {
+        return Err(retry());
+    }
     if intent.pr.is_none() {
         intent.pr = Some(number);
         hub.doc_update(&key, json!(intent), revision)

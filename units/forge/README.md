@@ -93,9 +93,11 @@ either a commit or deferral, send a fresh Ready.
 The adaptor retries transient lookup failures and reports unreadable
 documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
-For each open item blocked during startup, the adaptor watches for the
-completion receipt and reads the current state again before publishing
-any changes.
+During startup, an unfinished unskip or a provider read failure for an
+individual open item defers that item while the workers start. The
+adaptor waits for any required completion receipt and rereads current
+state before publishing changes. An unavailable activity feed still
+blocks Ready for the affected PR.
 
 A fresh PR snapshot carries the issue, PR and head together, with
 `files` and `whole`. A prior webhook stays in the stream. Ready publishes
@@ -109,10 +111,12 @@ activity feed since PR creation. An opening may have no push row.
 Missing or inconsistent history defers publication. The pending batch
 saves both the timeline position and the branch update count.
 
-Both histories can lag the live branch. A live head change on a bound
-PR raises the minimum update count by at least one and records any
-moves missing from the timeline. Only updates through the observed head
-count toward its position. A later update seen during the same read
+Both histories can lag the live branch. Tracking starts on the assigned
+branch even if a scan or hook published the opening before the first
+binding. Review and thread refreshes also record the live PR head.
+A published head change raises the minimum update count by at least one
+and records any moves missing from the timeline. Only updates through
+the observed head count toward its position. A later update in the feed
 belongs to a subsequent head. If consecutive live changes outrun both
 histories, Ready waits for a signed synchronization. Its timeline ID
 must be the latest across all authors, and both histories must cover

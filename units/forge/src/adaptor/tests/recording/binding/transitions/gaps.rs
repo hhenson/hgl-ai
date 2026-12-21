@@ -535,8 +535,38 @@ async fn a_head_repeated_only_in_the_ref_history_cannot_end_the_gap() {
 
 #[tokio::test(start_paused = true)]
 async fn first_deferred_ready_keeps_the_missing_move_across_restart() {
-    const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
     let (bus, state, ingress) = opened().await;
+    deferred_move(bus, state, ingress).await;
+}
+
+async fn unbound_opening() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    assert!(matches!(
+        apply(&ingress, &ready_note(&ingress)).await,
+        Handled::Stuck(_)
+    ));
+    ingress.reconcile().await.unwrap();
+    let events = snapshots(&bus);
+    assert_eq!(events.len(), 1);
+    let about = events[0].env.about.as_ref().unwrap();
+    assert_eq!(about.issue, None);
+    assert_eq!(about.head.as_deref(), Some(HEAD));
+    (bus, state, ingress)
+}
+
+#[tokio::test(start_paused = true)]
+async fn unbound_opening_keeps_the_first_deferred_move_across_restart() {
+    let (bus, state, ingress) = unbound_opening().await;
+    deferred_move(bus, state, ingress).await;
+}
+
+async fn deferred_move(bus: MemoryHub, state: Arc<StdMutex<Forge>>, ingress: Arc<Ingress>) {
+    const THIRD: &str = "dddddddddddddddddddddddddddddddddddddddd";
     // C82, B83 and C84 outrun the histories. Only Ready sees B83.
     at(&ingress, &state, THIRD);
     let b = at(&ingress, &state, NEXT);
@@ -563,6 +593,108 @@ async fn first_deferred_ready_keeps_the_missing_move_across_restart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn thread_refresh_keeps_the_live_reversal_across_restart() {
+    let (bus, state, ingress) = opened().await;
+    thread_reversal(bus, state, ingress).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unbound_scan_and_thread_refresh_preserve_moves_before_ready() {
+    let (bus, state, ingress) = unbound_opening().await;
+    thread_reversal(bus, state, ingress).await;
+}
+
+async fn thread_reversal(bus: MemoryHub, state: Arc<StdMutex<Forge>>, ingress: Arc<Ingress>) {
+    at(&ingress, &state, NEXT);
+    let delayed = sync_hook(&state);
+    ingress.reconcile().await.unwrap();
+    // Only the thread refresh reads the return to A83.
+    at(&ingress, &state, HEAD);
+    let refresh = signed(
+        "pull_request_review_comment",
+        json!({"repository":{"full_name":REPO}, "action":"deleted",
+            "pull_request":{"number":40}, "comment":{"id":9}}),
+    );
+    delivery(&ingress, refresh).await.unwrap();
+    let count = bus.stored().last().unwrap().decode().unwrap();
+    assert_eq!(count.body, json!({"kind":"review-threads","blocking":0}));
+    assert_eq!(count.env.about.unwrap().head.as_deref(), Some(HEAD));
+    reject_delayed_return(&bus, &state, delayed).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_keeps_the_observed_reversal_when_the_final_ref_check_fails() {
+    let (bus, state, ingress) = opened().await;
+    at(&ingress, &state, NEXT);
+    let delayed = sync_hook(&state);
+    ingress.reconcile().await.unwrap();
+    // The PR still shows A83 when the final branch check sees B84.
+    let back = at(&ingress, &state, HEAD);
+    state.lock().unwrap().move_during_compare = true;
+    assert!(matches!(apply(&ingress, &back).await, Handled::Refused(_)));
+    state.lock().unwrap().move_during_compare = false;
+    reject_delayed_return(&bus, &state, delayed).await;
+}
+
+async fn reject_delayed_return(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, delayed: Request) {
+    let restarted = start(bus, state);
+    let current = at(&restarted, state, NEXT);
+    histories(state, 82);
+    delivery(&restarted, delayed).await.unwrap();
+    assert!(!snapshots(bus).iter().any(|event| event.body["push"] == 82));
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    histories(state, 84);
+    recover_on_distinct_head(bus, state, &restarted, &current, 84).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_defers_the_moved_pr_until_activity_recovers() {
+    let (bus, state, ingress) = opened().await;
+    drop(ingress);
+    let restarted = start(&bus, &state);
+    let current = at(&restarted, &state, NEXT);
+    histories(&state, 82);
+    {
+        let mut f = state.lock().unwrap();
+        f.open_items = json!([{"number":40},{"number":41}]);
+        f.activity_unavailable = true;
+    }
+    let deferred = restarted.reconcile().await.unwrap();
+    assert_eq!(deferred.len(), 1);
+    let (repo, number) = deferred[0];
+    assert_eq!(repo.repo, "demo");
+    assert_eq!(number, 40);
+    assert_eq!(snapshots(&bus).len(), 1);
+    assert!(bus.stored().iter().any(|m| m.subject == "evt.forge.issue"
+        && m.decode().unwrap().env.about.unwrap().issue == Some(41)));
+    let before = bus.stored().len();
+    assert!(matches!(
+        apply(&restarted, &current).await,
+        Handled::Stuck(_)
+    ));
+    assert_eq!(bus.stored().len(), before);
+
+    state.lock().unwrap().activity_unavailable = false;
+    restarted.refresh(repo, number).await;
+    let events = snapshots(&bus);
+    let refreshed = events.last().unwrap().env.about.as_ref().unwrap();
+    assert_eq!(refreshed.issue, None);
+    assert_eq!(refreshed.head.as_deref(), Some(NEXT));
+    assert_eq!(apply(&restarted, &current).await, Handled::Done);
+    let events = snapshots(&bus);
+    let bound = events.last().unwrap();
+    assert_eq!(bound.env.about.as_ref().unwrap().issue, Some(12));
+    assert_eq!(
+        bound.env.about.as_ref().unwrap().head.as_deref(),
+        Some(NEXT)
+    );
+    assert_eq!(bound.body["whole"], true);
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_sync_normalization_keeps_the_live_reversal_across_restart() {
     let (bus, state, ingress) = opened().await;
     at(&ingress, &state, NEXT);
@@ -575,17 +707,7 @@ async fn failed_sync_normalization_keeps_the_live_reversal_across_restart() {
         delivery(&ingress, first).await,
         Err(StatusCode::BAD_GATEWAY)
     );
-    let restarted = start(&bus, &state);
-    let current = at(&restarted, &state, NEXT);
-    histories(&state, 82);
-    delivery(&restarted, delayed).await.unwrap();
-    assert!(!snapshots(&bus).iter().any(|event| event.body["push"] == 82));
-    assert!(matches!(
-        apply(&restarted, &current).await,
-        Handled::Stuck(_)
-    ));
-    histories(&state, 84);
-    recover_on_distinct_head(&bus, &state, &restarted, &current, 84).await;
+    reject_delayed_return(&bus, &state, delayed).await;
 }
 
 #[tokio::test(start_paused = true)]

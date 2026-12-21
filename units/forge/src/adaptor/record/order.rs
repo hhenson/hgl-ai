@@ -38,7 +38,7 @@ pub(in crate::adaptor) async fn ready_progress(
         head: Some(head.into()),
         ..Default::default()
     };
-    let Some((cursor, seen)) = observe_cursor(hub, repo, pr, head).await? else {
+    let Some((cursor, seen)) = observe_cursor(hub, repo, pr, head, true).await? else {
         return Ok((false, sync::Progress::default()));
     };
     if cursor.get("closed_head").is_some() {
@@ -89,6 +89,7 @@ pub(in crate::adaptor) async fn observe_cursor(
     repo: &str,
     pr: u64,
     head: &str,
+    assigned: bool,
 ) -> Outcome<Option<(Value, sync::Progress)>> {
     let about = About {
         repo: Some(repo.into()),
@@ -100,8 +101,8 @@ pub(in crate::adaptor) async fn observe_cursor(
         return Ok(None);
     };
     let mut seen = progress(&cursor.value)?;
-    let Some(previous) = crate::sha_at(&cursor.value, "/open_head")
-        .filter(|_| cursor.value.get("progress").is_some())
+    let tracked = cursor.value.get("progress").is_some();
+    let Some(previous) = crate::sha_at(&cursor.value, "/open_head").filter(|_| assigned || tracked)
     else {
         return Ok(Some((cursor.value, seen)));
     };
@@ -117,9 +118,10 @@ pub(in crate::adaptor) async fn observe_cursor(
         .or(first)
         .unwrap_or(previous);
     if last == head {
-        return Ok(Some((cursor.value, seen)));
-    }
-    if seen.moves.is_empty() && first.is_none() {
+        if tracked {
+            return Ok(Some((cursor.value, seen)));
+        }
+    } else if seen.moves.is_empty() && first.is_none() {
         cursor.value["observed_head"] = json!(head);
     } else {
         if let Some(first) = first {
@@ -132,8 +134,10 @@ pub(in crate::adaptor) async fn observe_cursor(
                 .remove("observed_head");
         }
         seen.moves.push(head.to_owned());
-        cursor.value["progress"] = json!(seen);
     }
+    // An opening from a scan or hook can precede the first binding.
+    // Subsequent scans and hooks must retain its observations too.
+    cursor.value["progress"] = json!(seen);
     hub.doc_update(&key, cursor.value.clone(), cursor.revision)
         .await
         .map_err(|_| UNAVAILABLE)?;

@@ -161,7 +161,7 @@ impl Ready<'_> {
 
     // Pushing the checked branch updates an existing PR on Forgejo.
     // Never retarget somebody else's PR or write a stale head back.
-    pub(super) async fn current(&self, intent: &Intent, number: u64, base: &str) -> Result<Value> {
+    pub(super) async fn current(&self, intent: &Intent, number: u64) -> Result<Value> {
         let pull = self
             .repo
             .pr_value(&self.assignment.repo, number, MAX_JSON)
@@ -184,14 +184,6 @@ impl Ready<'_> {
             || (intent.pr.is_none() && pull["body"] != intent.body())
         {
             return Err(refuse());
-        }
-        // The branch can move before the PR index catches up. Only the
-        // live ref can prove that a different head superseded this Ready.
-        if self.live().await? != base
-            || pull["base"]["sha"] != base
-            || pull["head"]["sha"] != self.head
-        {
-            return Err(retry());
         }
         Ok(pull)
     }

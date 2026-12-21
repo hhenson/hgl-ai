@@ -37,8 +37,10 @@ fn pull(number: u64, branch: &str) -> Value {
 
 struct Forge {
     pulls: Vec<Value>,
+    open_items: Value,
     timeline: Value,
     ref_updates: Vec<&'static str>,
+    activity_unavailable: bool,
     posts: usize,
     lose_reply: bool,
     delay_commit: bool,
@@ -64,8 +66,10 @@ impl Default for Forge {
     fn default() -> Self {
         Self {
             pulls: vec![pull(39, "another")],
+            open_items: json!([{"number":40}]),
             timeline: json!([push(81, HEAD)]),
             ref_updates: vec![],
+            activity_unavailable: false,
             posts: 0,
             lose_reply: false,
             delay_commit: false,
@@ -165,10 +169,14 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         assert_eq!(req.method, Method::Get);
         let value = match path {
             "issues/12" => f.issue.clone(),
-            "issues?state=open&limit=50" => json!([{"number":40}]),
+            "issues?state=open&limit=50" => f.open_items.clone(),
+            "issues/41" => issue(41),
             "issues/40" => json!({"number":40,"pull_request":{}}),
             "issues/40/timeline?page=0" => f.timeline.clone(),
             "activities/feeds?page=1&limit=50" | "activities/feeds?page=2&limit=50" => {
+                if f.activity_unavailable {
+                    return Ok(Reply::new(503, ""));
+                }
                 let feed = activities(&f.ref_updates);
                 let (newer, older) = feed.split_at(feed.len() - 1);
                 let page = if path.contains("page=1") {

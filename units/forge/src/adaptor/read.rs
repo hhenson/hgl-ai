@@ -131,6 +131,13 @@ impl Ingress {
                 match self.read(hub, repo, number, None).await {
                     Ok(()) => (),
                     Err(StatusCode::LOCKED) => deferred.push((repo, number)),
+                    // A provider read (including ref activity for a moved
+                    // PR) can fail independently of the open list. Retry
+                    // that item from scratch after the workers start.
+                    Err(StatusCode::BAD_GATEWAY) => {
+                        tracing::warn!(repo=%repo.repo, number, "deferring forge snapshot");
+                        deferred.push((repo, number));
+                    }
                     Err(StatusCode::PAYLOAD_TOO_LARGE) => {
                         tracing::error!(number, "forge snapshot exceeds the hub message limit")
                     }
@@ -142,7 +149,7 @@ impl Ingress {
     }
 
     // Only the identity is deferred. The startup snapshot can itself
-    // be stale by the time the kit has recovered the prior unskip.
+    // be stale by the time a prior unskip or provider read recovers.
     pub(super) async fn refresh(&self, repo: &ForgejoForge, number: u64) {
         let hub = self.hub.as_ref();
         let key = record::key(&repo.repo, number);
@@ -229,7 +236,10 @@ impl Ingress {
         }
         let pull = issue["pull_request"].is_object();
         let (item, kind) = if pull {
-            (live_pull(hub, repo, number).await?, Delivery::PullRequest)
+            (
+                self.live_pull(hub, repo, number).await?,
+                Delivery::PullRequest,
+            )
         } else {
             (issue, Delivery::Issue)
         };
@@ -289,39 +299,33 @@ impl Ingress {
                 facts.extend(normalize(label).await?.events);
             }
         }
-        super::threads::observe(
-            repo,
-            kind,
-            payload,
-            &self.review_bot,
-            &observed.reviews,
-            &mut facts,
-        )
-        .await?;
+        super::threads::observe(self, repo, kind, payload, &observed.reviews, &mut facts).await?;
         Ok(facts)
     }
-}
 
-// All callers hold the PR lock. Save the live head before timeline,
-// label or thread lookups can fail, and never use a signed payload's
-// historical head as the live observation.
-async fn live_pull(
-    hub: &dyn Hub,
-    repo: &ForgejoForge,
-    number: u64,
-) -> std::result::Result<Value, StatusCode> {
-    record::resume(hub, &record::key(&repo.repo, number)).await?;
-    let item = repo
-        .pr_value(&repo.repo, number, MAX_JSON)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if item["number"] == number
-        && item["state"] == "open"
-        && let Some(head) = crate::sha_at(&item, "/head/sha")
-    {
-        record::observe_cursor(hub, &repo.repo, number, head).await?;
+    // All callers hold the PR lock. Save the live head before timeline,
+    // label or thread lookups can fail, and never use a signed payload's
+    // historical head as the live observation.
+    pub(super) async fn live_pull(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+    ) -> std::result::Result<Value, StatusCode> {
+        record::resume(hub, &record::key(&repo.repo, number)).await?;
+        let item = repo
+            .pr_value(&repo.repo, number, MAX_JSON)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if item["number"] == number
+            && item["state"] == "open"
+            && let Some(head) = crate::sha_at(&item, "/head/sha")
+        {
+            let assigned = self.ready.iter().any(|row| row.tracks(repo, &item));
+            record::observe_cursor(hub, &repo.repo, number, head, assigned).await?;
+        }
+        Ok(item)
     }
-    Ok(item)
 }
 
 impl Delivery {
@@ -359,7 +363,9 @@ impl Delivery {
             _ => return Ok((self, payload, vec![])),
         };
         let item = if pull {
-            live_pull(ingress.hub.as_ref(), repo, number).await?
+            ingress
+                .live_pull(ingress.hub.as_ref(), repo, number)
+                .await?
         } else {
             repo.get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
                 .await
