@@ -774,6 +774,14 @@ fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
                 "diagnostic: <?example <literal>?> <testsuite><testcase name='broken'><failure/></testcase></testsuite>",
                 StepStatus::Fail,
             ),
+            (
+                "diagnostic: </detail\n<testsuite><testcase name='broken'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
+            (
+                "<diagnostic><detail></diagnostic><testsuite><testcase name='broken'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
         ] {
             let script = format!("#!/bin/sh\ncat <<'END'\n{output}\nEND\n");
             let dir = tempfile::tempdir().unwrap();
@@ -971,6 +979,13 @@ fn retry_needs_fresh_xml_after_a_reported_failure() {
                 StepStatus::NotRun,
             ),
             (r#"echo "<diagnostic/>$pass""#, StepStatus::Pass),
+            (
+                r#"echo 'diagnostic: <detail/> <?hint'
+                   echo '<testsuite><testcase name="real"><failure/></testcase></testsuite>'
+                   echo '?>'
+                   echo "$pass""#,
+                StepStatus::Fail,
+            ),
             (
                 r#"echo 'diagnostic: expected "'
                    echo "$pass"

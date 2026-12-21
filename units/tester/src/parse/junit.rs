@@ -66,6 +66,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             0
         },
         ends: Ends::default(),
+        log_prefix: None,
     };
     if source.is_none() && !r.seek_report(&mut p.incomplete_xml) {
         return p;
@@ -114,9 +115,11 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 }
             }
             Tok::Close { name, .. } => p.incomplete_xml |= elements.pop().as_ref() != Some(name),
+            Tok::Malformed => p.incomplete_xml = true,
             Tok::Text(_) => {}
         }
         match tok {
+            Tok::Malformed => continue,
             Tok::Open {
                 name,
                 attrs,
@@ -215,7 +218,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             suite = false;
         }
     }
-    // The reader leaves pos at the start of any unterminated token.
+    // An unterminated token with no recovery boundary stops the reader.
     p.incomplete_xml |=
         r.pos != xml.len() || !elements.is_empty() || case.is_some() || in_result.is_some();
     p.incomplete_xml |= !suite;
@@ -295,6 +298,7 @@ fn find(h: &[u8], n: &[u8]) -> Option<usize> {
 }
 
 enum Tok {
+    Malformed,
     Open {
         name: String,
         attrs: Vec<(String, String)>,
@@ -312,6 +316,8 @@ struct Reader<'a> {
     b: &'a [u8],
     pos: usize,
     ends: Ends,
+    // Offset since which a line break would end a diagnostic prefix.
+    log_prefix: Option<usize>,
 }
 
 /// Cache the next terminator (or EOF) for each kind. Recovery from
@@ -332,23 +338,36 @@ enum Metadata<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Consuming XML (including a whole suite) only ends a log prefix if
+    /// it crosses a line boundary. Check each intervening byte at most once.
+    fn has_log_prefix(&mut self) -> bool {
+        let Some(from) = self.log_prefix else {
+            return false;
+        };
+        let same_line = !self.b[from..self.pos]
+            .iter()
+            .any(|b| matches!(b, b'\r' | b'\n'));
+        self.log_prefix = same_line.then_some(self.pos);
+        same_line
+    }
+
     /// Scan mixed output from left to right. Consume quoted diagnostics
     /// and XML metadata as whole spans before recognizing a suite root.
     fn seek_report(&mut self, incomplete: &mut bool) -> bool {
         let mut declaration = false;
-        let mut mixed = false;
         while let Some(&byte) = self.b.get(self.pos) {
             let rest = &self.b[self.pos..];
             match byte {
-                b'\r' | b'\n' => mixed = false,
+                b'\r' | b'\n' => self.log_prefix = None,
                 b'"' | b'\'' | b'`' if !self.apostrophe() => {
-                    self.skip_log_quote(byte, incomplete);
-                    mixed = true;
+                    *incomplete |= !self.skip_log_quote(byte);
+                    self.log_prefix = Some(self.pos);
                     continue;
                 }
                 b'<' if rest.starts_with(b"<!") || rest.starts_with(b"<?") => {
                     // Only the current prefix determines the token's extent.
                     // Prior errors affect the verdict, never tokenization.
+                    let mixed = self.has_log_prefix();
                     match self.metadata(mixed) {
                         Some(Metadata::Declaration) => {
                             *incomplete |= declaration;
@@ -385,7 +404,6 @@ impl<'a> Reader<'a> {
                                 *incomplete = true;
                                 break;
                             }
-                            mixed = false;
                         }
                         Some(_) => *incomplete = true,
                         None => {
@@ -395,7 +413,8 @@ impl<'a> Reader<'a> {
                     }
                     continue;
                 }
-                _ => mixed |= !byte.is_ascii_whitespace(),
+                _ if !byte.is_ascii_whitespace() => self.log_prefix = Some(self.pos),
+                _ => {}
             }
             self.pos += 1;
         }
@@ -407,23 +426,33 @@ impl<'a> Reader<'a> {
     /// Consume a foreign subtree with the same tokenizer used for reports.
     /// A nested suite makes the evidence ambiguous, even if its cases pass.
     fn skip_element(&mut self, root: String, incomplete: &mut bool) -> bool {
-        let mut stack = vec![root];
+        // A mismatched child close must neither release the wrapper early
+        // nor prevent recovery at its own explicit close. Track nested
+        // elements of the same name independently of child validation.
+        let mut depth = 1;
+        let mut children = Vec::new();
         while let Some(token) = self.next() {
             match token {
                 Tok::Open { name, empty, .. } => {
                     *incomplete |= matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
                     if !empty {
-                        stack.push(name);
+                        if name == root {
+                            depth += 1;
+                        }
+                        children.push(name);
                     }
                 }
                 Tok::Close { name, .. } => {
-                    if stack.pop().as_ref() != Some(&name) {
-                        return false;
+                    if name == root {
+                        depth -= 1;
+                        if depth == 0 {
+                            *incomplete |= !children.is_empty();
+                            return true;
+                        }
                     }
-                    if stack.is_empty() {
-                        return true;
-                    }
+                    *incomplete |= children.pop().as_ref() != Some(&name);
                 }
+                Tok::Malformed => *incomplete = true,
                 Tok::Text(_) => {}
             }
         }
@@ -505,7 +534,7 @@ impl<'a> Reader<'a> {
 
     /// Quotes belong to one diagnostic line. A broken quote must neither
     /// swallow the next line nor establish a pass from ambiguous markup.
-    fn skip_log_quote(&mut self, quote: u8, incomplete: &mut bool) {
+    fn skip_log_quote(&mut self, quote: u8) -> bool {
         self.pos += 1;
         let mut escaped = false;
         while let Some(&byte) = self.b.get(self.pos) {
@@ -514,11 +543,11 @@ impl<'a> Reader<'a> {
             }
             self.pos += 1;
             if !escaped && byte == quote {
-                return;
+                return true;
             }
             escaped = !escaped && byte == b'\\';
         }
-        *incomplete = true;
+        false
     }
 
     fn next(&mut self) -> Option<Tok> {
@@ -528,12 +557,8 @@ impl<'a> Reader<'a> {
             }
             let rest = &self.b[self.pos..];
             if rest.starts_with(b"<!") || rest.starts_with(b"<?") {
-                let start = self.pos;
                 match self.metadata(false)? {
-                    Metadata::Invalid => {
-                        self.pos = start;
-                        return None;
-                    }
+                    Metadata::Invalid => return Some(Tok::Malformed),
                     Metadata::Unsupported => return None,
                     Metadata::Cdata(text) => {
                         return Some(Tok::Text(String::from_utf8_lossy(text).into_owned()));
@@ -541,21 +566,18 @@ impl<'a> Reader<'a> {
                     Metadata::Declaration | Metadata::Opaque => continue,
                 }
             }
-            if rest.starts_with(b"</") {
-                let s = self.pos + 2;
-                let e = s + find(&self.b[s..], b">")?;
-                let name = String::from_utf8_lossy(&self.b[s..e]).trim().to_string();
-                self.pos = e + 1;
-                return Some(Tok::Close {
-                    name,
-                    end: self.pos as u64,
-                });
-            }
             if rest.starts_with(b"<") {
                 let start = self.pos as u64;
-                let e = self.tag_end(self.pos + 1)?;
-                let inner = &self.b[self.pos + 1..e];
-                self.pos = e + 1;
+                let Some(inner) = self.consume_tag() else {
+                    return Some(Tok::Malformed);
+                };
+                if let Some(close) = inner.strip_prefix(b"/") {
+                    let name = String::from_utf8_lossy(close).trim().to_string();
+                    return Some(Tok::Close {
+                        name,
+                        end: self.pos as u64,
+                    });
+                }
                 let empty = inner.ends_with(b"/");
                 let inner = if empty {
                     &inner[..inner.len() - 1]
@@ -578,24 +600,32 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The `>` that ends a start tag, past quoted attribute values.
-    fn tag_end(&self, mut i: usize) -> Option<usize> {
+    /// Opening and closing tags both stop before a new '<'. A malformed
+    /// quoted value follows the same line boundary as a quoted diagnostic.
+    fn consume_tag(&mut self) -> Option<&'a [u8]> {
+        let start = self.pos + 1;
+        self.pos = start;
         let mut quote = None;
-        while i < self.b.len() {
-            let c = self.b[i];
-            // A raw '<' cannot occur even in a quoted XML attribute.
-            // A missing closing quote must not absorb a following element.
+        while let Some(&c) = self.b.get(self.pos) {
             if c == b'<' {
+                if let Some((q, at)) = quote {
+                    self.pos = at;
+                    self.skip_log_quote(q);
+                }
                 return None;
             }
             match quote {
-                Some(q) if c == q => quote = None,
+                Some((q, _)) if c == q => quote = None,
                 Some(_) => {}
-                None if c == b'"' || c == b'\'' => quote = Some(c),
-                None if c == b'>' => return Some(i),
+                None if c == b'"' || c == b'\'' => quote = Some((c, self.pos)),
+                None if c == b'>' => {
+                    let inner = &self.b[start..self.pos];
+                    self.pos += 1;
+                    return Some(inner);
+                }
                 None => {}
             }
-            i += 1;
+            self.pos += 1;
         }
         None
     }

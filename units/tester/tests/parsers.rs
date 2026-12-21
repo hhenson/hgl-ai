@@ -762,6 +762,93 @@ fn processing_instructions_cannot_supply_xml_cases() {
 }
 
 #[test]
+fn xml_spans_do_not_clear_same_line_diagnostic_text() {
+    let case = "<testcase name='real'><failure/></testcase>";
+    let passing = "<testsuite><testcase name='x'/></testsuite>";
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        for prefix in [
+            "<detail/>",
+            "<detail><child/></detail>",
+            "<detail/> <other/>",
+            "<testsuite/>",
+            "<testsuites><testsuite/></testsuites>",
+        ] {
+            for (start, end) in [("<?hint", "?>"), ("<!--", "-->"), ("<![CDATA[", "]]>")] {
+                let span = format!("{start}\n<testsuite>{case}</testsuite>\n{end}\n{passing}");
+                let log = format!("diagnostic: {prefix} {span}");
+                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+                assert!(p.incomplete_xml, "{log}");
+                assert_eq!(p.tests.len(), 1, "{log}");
+                let t = &p.tests[0];
+                assert_eq!(t.outcome, Outcome::Fail);
+                assert_eq!(at(log.as_bytes(), t.start, t.end), case);
+
+                for lead in [
+                    format!("{prefix} "),
+                    format!("diagnostic: {prefix}\r\n"),
+                    "diagnostic: <detail>\n</detail> ".into(),
+                    "diagnostic: <testsuite>\r</testsuite> ".into(),
+                ] {
+                    let control = format!("{lead}{span}");
+                    let p = parse(kind, control.as_bytes(), None, &Reports { files: vec![] });
+                    assert!(!p.incomplete_xml, "{control}");
+                    assert_eq!(p.tests.len(), 1, "{control}");
+                    assert_eq!(p.tests[0].name, "x");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_closing_tag_cannot_take_the_next_suite_opener() {
+    for prefix in [
+        "diagnostic: </detail\n",
+        "</detail",
+        "</a </b\r\n",
+        "diagnostic: </detail \"\n",
+    ] {
+        check_recovered_suite(prefix);
+    }
+}
+
+#[test]
+fn malformed_quoted_attributes_do_not_promote_examples() {
+    let fake = "<testsuite><testcase name='fake'><failure/></testcase></testsuite>";
+    check_recovered_suite(&format!("diagnostic: <detail example=\"{fake}\"/> "));
+    check_recovered_suite(&format!(
+        "<diagnostic><detail example=\"{fake}\"/></diagnostic>"
+    ));
+}
+
+#[test]
+fn explicit_outer_close_ends_malformed_diagnostic() {
+    for prefix in [
+        "<diagnostic><detail></diagnostic>",
+        "<diagnostic><detail><child/></other></diagnostic>",
+        "<diagnostic><detail</diagnostic>",
+        "<diagnostic></detail</diagnostic>",
+        "<d><d><broken></d><testsuite><testcase name='fake'><failure/></testcase></testsuite></d>",
+        "<d></other><!-- </d> --><testsuite><testcase name='fake'><failure/></testcase></testsuite></d>",
+    ] {
+        check_recovered_suite(prefix);
+    }
+}
+
+fn check_recovered_suite(prefix: &str) {
+    let case = "<testcase name='real'><failure/></testcase>";
+    let log = format!("{prefix}<testsuite>{case}</testsuite>");
+    for kind in [ParserKind::Junit, ParserKind::Catch2] {
+        let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+        assert!(p.incomplete_xml, "{log}");
+        assert_eq!(p.tests.len(), 1, "{log}");
+        let t = &p.tests[0];
+        assert_eq!(t.outcome, Outcome::Fail);
+        assert_eq!(at(log.as_bytes(), t.start, t.end), case);
+    }
+}
+
+#[test]
 fn inline_suites_must_be_document_roots() {
     let suite = "<testsuite><testcase name='x'/></testsuite>";
     let broken = "<testcase name='real'><failure/></testcase>";
