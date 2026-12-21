@@ -368,7 +368,9 @@ impl Table {
             return;
         }
         let heads = self.pending_ready.entry(key).or_default();
-        if !numbered && heads.get(h).is_some_and(|ready| ready.task != task) {
+        // Only another numbered Ready can replace an explicit PR link
+        // and its position relative to a park. Otherwise the latest wins.
+        if !numbered && heads.get(h).is_some_and(|ready| ready.numbered) {
             return;
         }
         heads.insert(
