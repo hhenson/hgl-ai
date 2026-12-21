@@ -1,0 +1,26 @@
+{
+  "units": {
+    "coordinator": {
+      "version": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "commit": "4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f",
+      "builds": {
+        "linux-x86_64": "20261219-021501-7f3a01"
+      },
+      "runs": {
+        "linux-x86_64": "20261219-024001-91c001"
+      }
+    },
+    "builder": {
+      "version": "4a5b6c7d8e9f00112233445566778899aabbccdd",
+      "commit": "4a5b6c7d8e9f00112233445566778899aabbccdd",
+      "builds": {
+        "linux-x86_64": "20261219-031502-7f3a02",
+        "macos-arm64": "20261219-031503-7f3a03"
+      },
+      "runs": {
+        "linux-x86_64": "20261219-034002-91c002",
+        "macos-arm64": "20261219-034003-91c003"
+      }
+    }
+  }
+}
