@@ -179,6 +179,15 @@ async fn dec19_requires_an_independent_first_review_even_with_carbon_final() -> 
 
 #[tokio::test]
 async fn writer_family_finding_still_invalidates_earlier_neon_on_replay() -> Result<()> {
+    finding_on_replay(false).await
+}
+
+#[tokio::test]
+async fn mismatched_stamp_finding_keeps_its_place_on_replay() -> Result<()> {
+    finding_on_replay(true).await
+}
+
+async fn finding_on_replay(bad_stamp: bool) -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let r = Rig::new().await?;
     let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
@@ -197,7 +206,12 @@ async fn writer_family_finding_still_invalidates_earlier_neon_on_replay() -> Res
     finding.body["reviewer"]["role"] = json!("review-alt");
     finding.env.seat_parts = Some(serde_json::from_value(finding.body["reviewer"].clone())?);
     finding.body["model"] = json!("gpt-6.2-sol");
-    finding.body["family"] = json!("gpt");
+    if bad_stamp {
+        finding.body["family"] = json!("test-alt");
+        finding.env.model = Some("another-model".into());
+    } else {
+        finding.body["family"] = json!("gpt");
+    }
     finding.body["receipt_checkout"]["request"] = json!(21);
     finding.body["verdict"] = json!("findings");
     finding.body["findings"] = json!([{"rule":"PC-10"}]);

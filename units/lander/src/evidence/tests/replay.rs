@@ -138,6 +138,47 @@ fn a_second_id_cannot_upgrade_the_answer_to_a_checkout() {
 }
 
 #[test]
+fn a_bad_stamp_cannot_claim_a_checkout_or_move_a_replayed_finding() {
+    let mut finding = sol_or_astra(53, true, "test-final");
+    finding.env.model = Some("different".into());
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    // The bridge reported a finding, but the stamp cannot establish
+    // ownership of the checkout used by a later independent reviewer.
+    finding.body["receipt_checkout"]["request"] = json!(61);
+    let neon = review(61, false, MAIN);
+    let mut copy = finding.clone();
+    copy.place.seq = 65;
+    copy.env.id = "finding-republished".into();
+    let mut events = [copy, neon, finding, writer()];
+    let facts = check(&events, false);
+    assert_eq!(facts.change.last_finding, Fact::Known(Some(53)));
+    assert_eq!(facts.receipts.len(), 2);
+    assert!(facts.receipts[0].seat.is_empty());
+    assert!(matches!(facts.receipts[0].effort, Fact::Unknown(_)));
+    let doc = policy(1, DEC14);
+    let result = judge(Ok(&doc), &facts.change, &facts.receipts);
+    assert!(result.holds(), "{result}");
+
+    let revoked = Checked::check(
+        target(),
+        &events,
+        |s| s == BASE,
+        |_| unreachable!(),
+        |_, seq| seq <= 53,
+    )
+    .unwrap();
+    assert_eq!(revoked.change.last_finding, Fact::Known(None));
+    assert!(judge(Ok(&doc), &revoked.change, &revoked.receipts).holds());
+
+    // The same untrusted request number does not erase a distinct finding.
+    events[0].body["findings"] = json!([{"rule":"PC-11"}]);
+    let later = check(&events, false);
+    assert_eq!(later.change.last_finding, Fact::Known(Some(65)));
+    assert!(!judge(Ok(&doc), &later.change, &later.receipts).holds());
+}
+
+#[test]
 fn refused_finding_keeps_its_original_cutoff_for_a_replayed_sol() {
     for bad_stamp in [false, true] {
         let sol = sol_or_astra(41, false, "test-first");

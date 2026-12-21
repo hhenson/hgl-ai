@@ -11,7 +11,7 @@ use hgl_ai_kit::{
     hub::{self, Seat},
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Copy)]
 pub struct Target<'a> {
@@ -237,6 +237,7 @@ pub(crate) fn reviews<'a>(
     let mut reviews = Vec::new();
     let mut answers = BTreeMap::<u64, &Message>::new();
     let mut revoked_answers = BTreeSet::new();
+    let mut unverified_findings = HashSet::new();
     for &m in originals {
         let signoff = bridge(m, "evt.roles.signoff");
         if !(signoff || bridge(m, "evt.roles.receipt")) {
@@ -257,6 +258,16 @@ pub(crate) fn reviews<'a>(
         }
         let seat = identity(m, t, signoff).and_then(|s| s.key().map_err(|_| "bad seat"));
         let revoked = revoked(&m.env.sender, m.place.seq);
+        // A bad reviewer stamp cannot identify a checkout. Only an exact
+        // copy of the bridge's finding keeps the earlier place, including
+        // when that place was revoked.
+        if !signoff && seat.is_err() && m.body["verdict"] == "findings" {
+            let mut stamp = m.env.fixed();
+            stamp["id"] = serde_json::Value::Null;
+            if !unverified_findings.insert((stamp, &m.body)) {
+                continue;
+            }
+        }
         // A bridge can redeliver the same checkout answer under a new
         // event ID. It cannot move past findings or change the answer.
         if !signoff
@@ -357,6 +368,13 @@ impl<'a> Checked<'a> {
             })
             .max_by_key(|m| m.place.seq);
         let authors: Vec<_> = writers.families.into_iter().collect();
+        // A finding at the head sets the cutoff independently of whether
+        // the reviewer can supply proof for a clean stage.
+        let last_finding = reviews
+            .iter()
+            .filter(|r| !r.signoff && r.event.body["verdict"] == "findings")
+            .map(|r| r.event.place.seq)
+            .max();
         let mut signers = BTreeSet::new();
         let mut receipts = Vec::new();
         let mut writer_conflict = false;
@@ -424,13 +442,7 @@ impl<'a> Checked<'a> {
             signers: Fact::Known(signers.into_iter().collect()),
             class: label(issue, "complexity", &["simple", "standard", "complex"]),
             risk: label(issue, "risk", &["low", "ordinary", "sensitive"]),
-            last_finding: Fact::Known(
-                receipts
-                    .iter()
-                    .filter(|r| r.verdict == "findings")
-                    .map(|r| r.seq)
-                    .max(),
-            ),
+            last_finding: Fact::Known(last_finding),
         };
         Self {
             target: t,
