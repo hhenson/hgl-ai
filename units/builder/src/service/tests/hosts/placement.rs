@@ -10,7 +10,7 @@ pub(super) fn gate() -> Message {
     .unwrap()
 }
 
-fn role_request(id: &str) -> Message {
+pub(super) fn role_request(id: &str) -> Message {
     let mut ask = Message::decode(
         include_bytes!(
             "../../../../../../contracts/builder/req.builder.run.v2.examples/ok/ready.json"
@@ -77,6 +77,20 @@ async fn unsupported_manual(repo: &str, recipe: &str) {
         ask.body["worktree_trigger"] = "manual".into();
         ask.body["steps"] = json!(["lint"]);
         let h = site.h.as_ref();
+        let mut pinned = ask.clone();
+        pinned.body["host"] = LINUX.into();
+        assert!(
+            worker
+                .select(h, &pinned.body, None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            x86.validate_local(a.h.as_ref(), &json!({"request":pinned.to_json()}), None)
+                .await
+                .is_err()
+        );
         assert!(worker.route(h, &ask).await.unwrap().is_none());
         ask.env.host = Some(worker.lane.cfg.host.clone());
         assert!(worker.request(site.h.clone(), &ask).await.is_err());
@@ -102,13 +116,18 @@ async fn unsupported_manual(repo: &str, recipe: &str) {
         lane.arch = x86.lane.arch.clone();
         ask.env.kind = "req.builder.again".into();
         ask.body = json!({"id":FIRST});
+        let updated = Worker::new(lane);
         assert_eq!(
-            Worker::new(lane)
-                .route(a.h.as_ref(), &ask)
+            updated.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
+            Some(MAC)
+        );
+        ask.env.host = Some(LINUX.into());
+        assert!(updated.request(a.h.clone(), &ask).await.is_err());
+        assert!(
+            h.doc_get(&key(&next_id(&ask, "again")))
                 .await
                 .unwrap()
-                .as_deref(),
-            Some(MAC)
+                .is_none()
         );
     }
 }
@@ -201,6 +220,16 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
             .unwrap()
             .as_deref(),
         Some(MAC)
+    );
+    let mut stale = ask.clone();
+    stale.env.host = Some(LINUX.into());
+    assert!(worker.request(site.h.clone(), &stale).await.is_err());
+    assert!(site.h.doc_get(&key(FIRST)).await.unwrap().is_none());
+    assert!(
+        worker
+            .validate_local(site.h.as_ref(), &json!({"request":ask.to_json()}), None)
+            .await
+            .is_err()
     );
     // A request pin defines the candidate set, unlike a delivery address.
     ask.body["host"] = LINUX.into();

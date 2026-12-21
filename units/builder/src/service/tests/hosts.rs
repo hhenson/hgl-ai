@@ -984,6 +984,88 @@ mod execution {
     }
 
     #[tokio::test]
+    async fn the_only_cpu_or_sdk_match_reports_its_reserved_check_at_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        origin(repo);
+        let recipe = format!(
+            "{}needs=['sdk:compiler']\n\
+             [[step]]\nname='x86-only'\narch=['x86_64']\nrun='true'\n\
+             [[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
+            RECIPE.replace("repo='demo'", "repo='hgl-ai'")
+        );
+        fs::write(repo.join("units/demo/recipe.toml"), recipe).unwrap();
+        git(
+            repo,
+            &["commit", "-am", "reserved check on the only eligible host"],
+        );
+        let head = git(repo, &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let x86 = Site::new(&memory, LINUX).await;
+        let arm = Site::new(&memory, MAC).await;
+        x86.checkout_for(repo, "hgl-ai", true);
+        async fn worker(site: &Site, repo: &Path, compiler: bool) -> Worker {
+            let mut cfg = site.worker.lane.cfg.clone();
+            cfg.placement_sources
+                .insert("hgl-ai".into(), repo.to_str().unwrap().into());
+            let peer = cfg.peers.values_mut().next().unwrap();
+            peer.platform = Platform::Linux;
+            let mut sdks = std::collections::BTreeMap::new();
+            if compiler {
+                sdks.insert("compiler".into(), "fixture".into());
+            } else {
+                peer.sdks.insert("compiler".into());
+            }
+            let mut lane = Lane::for_shell(cfg).await.unwrap();
+            lane.arch = site.worker.lane.arch.clone();
+            lane.exec = Arc::new(
+                Local::new(lane.cfg.root.clone(), sdks, Default::default())
+                    .on_platform(Platform::Linux),
+            );
+            Worker::new(lane)
+        }
+        let owner = worker(&x86, repo, true).await;
+        let peer = worker(&arm, repo, false).await;
+        for (id, step) in [(FIRST, "x86-only"), (SECOND, "lint")] {
+            let mut ask = placement::role_request(id);
+            ask.env.id = format!("manual-{step}");
+            ask.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+            ask.env.about.as_mut().unwrap().head = Some(head.clone());
+            ask.body["repo"] = "hgl-ai".into();
+            ask.body["head"] = head.clone().into();
+            ask.body["purpose"] = "iterate".into();
+            ask.body["worktree_trigger"] = "manual".into();
+            ask.body["steps"] = json!([step]);
+            ask.body.as_object_mut().unwrap().remove("arch");
+            let asked = json!({"request":ask.to_json()});
+            for (worker, site) in [(&peer, &arm), (&owner, &x86)] {
+                let h = site.h.as_ref();
+                assert_eq!(
+                    worker.route(h, &ask).await.unwrap().as_deref(),
+                    Some(LINUX),
+                    "{step}"
+                );
+                assert_eq!(
+                    worker.validate_local(h, &asked, None).await.is_ok(),
+                    h.host() == Some(LINUX)
+                );
+            }
+            ask.env.host = Some(MAC.into());
+            assert!(peer.request(arm.h.clone(), &ask).await.is_err());
+            assert!(arm.h.doc_get(&key(id)).await.unwrap().is_none());
+            ask.env.host = Some(LINUX.into());
+            owner.request(x86.h.clone(), &ask).await.unwrap();
+            owner.drained().await;
+            let row = get(x86.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["host"], LINUX);
+            assert_eq!(row["status"], "not-run", "{row}");
+            assert_eq!(row["reason"], "reserved check name");
+            assert!(row["not_run_cause"].is_null());
+            assert_eq!(row["published"], true);
+        }
+    }
+
+    #[tokio::test]
     async fn reserved_checks_do_not_block_the_next_landing_on_either_consumer() {
         for (filter, applies) in [
             ("platforms=['macos']", false),

@@ -160,9 +160,13 @@ impl Worker {
                     .as_str()
                     .is_none_or(|a| Some(a) == r.arch.as_deref())
         });
-        if rows.is_empty() {
+        let addressed = |row: &BuilderRecord| match target {
+            Target::Request(Some(host)) => row.label == host,
+            _ => true,
+        };
+        let Some(destination) = rows.iter().position(addressed) else {
             return Ok(Placement::Unsupported);
-        }
+        };
         let inventory::PlacementData {
             mut recipe,
             packages,
@@ -171,41 +175,16 @@ impl Worker {
         let trigger = request::trigger(b);
         let mut steps: Option<Vec<String>> = serde_json::from_value(b["steps"].clone())?;
         let generated_checks = b["repo"] == "hgl-ai";
-        if generated_checks
-            && let Some(candidate) = &mut recipe
-            && candidate.steps.iter().any(reserved_check)
-        {
-            // Checkout checks reserved names after filtering by platform
-            // and CPU. Prefer hosts where no reserved step applies. If
-            // all conflict, let checkout publish the error for this build.
-            let conflicts = |row: &BuilderRecord| {
-                candidate.steps.iter().any(|step| {
-                    reserved_check(step)
-                        && step.applies(row.platform)
-                        && step.on_arch(row.arch.as_deref())
-                })
-            };
-            if rows.iter().all(conflicts) {
-                recipe = None;
-            } else {
-                rows.retain(|row| !conflicts(row));
-                candidate.steps.retain(|step| !reserved_check(step));
-            }
-        }
-        // A delivery address must not change whether every candidate
-        // conflicts. Only the original request constrains that decision.
-        if let Target::Request(Some(host)) = target {
-            rows.retain(|row| row.label == host);
-            if rows.is_empty() {
-                return Ok(Placement::Unsupported);
-            }
-        }
+        let mut reserved = Vec::new();
         if let Some(recipe) = &mut recipe {
             // Like Lane::prepare, the unit runs without path filtering.
             for step in &mut recipe.steps {
                 step.paths = None;
             }
             if generated_checks {
+                // Plan the real generated checks. Keep conflicting declarations
+                // aside until we know which hosts can run the requested steps.
+                reserved.extend(recipe.steps.extract_if(.., |step| reserved_check(step)));
                 crate::lane::add_checks(recipe, field(b, "purpose")?, "HEAD", "checks")?;
                 if let Some(only) = &mut steps
                     && trigger != crate::build::Trigger::Manual
@@ -245,13 +224,23 @@ impl Worker {
                     .collect::<Option<Vec<_>>>();
                 if let Some(errors) = errors {
                     return Ok(Placement::InvalidSteps(
-                        rows[0].label.clone(),
-                        errors[0].clone(),
+                        rows[destination].label.clone(),
+                        errors[destination].clone(),
                     ));
                 }
             }
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
+        // Prefer a conflict-free plan only among eligible hosts. If none
+        // is clean, checkout reports the reserved name. A delivery address
+        // must not change that choice during admission or retry.
+        let conflicts = |row: &BuilderRecord| {
+            reserved
+                .iter()
+                .any(|step| step.applies(row.platform) && step.on_arch(row.arch.as_deref()))
+        };
+        let all_conflict = rows.iter().all(conflicts);
+        rows.retain(|row| addressed(row) && (all_conflict || !conflicts(row)));
         if rows.is_empty() {
             return Ok(Placement::Unsupported);
         }
