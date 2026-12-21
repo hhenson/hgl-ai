@@ -5,6 +5,38 @@ const BUILT: &str = "doc.tester.run.20261219-101502-3cb902";
 const NIGHTLY: &str = "doc.tester.run.20261218-170001-12e8ca";
 const OVERRIDE: &str = "override.tester.v2";
 
+async fn nightly(p: &Player, built: &Value) -> Value {
+    let builder = p.connect("builder");
+    let name = format!(
+        "doc.builder.build.{}",
+        built["body"]["id"].as_str().unwrap()
+    );
+    let mut d = builder.doc_get(&name).await.unwrap().unwrap();
+    d.value["purpose"] = "artifact".into();
+    d.value["base_sha"] = d.value["head"].clone();
+    builder
+        .doc_update(&name, d.value, d.revision)
+        .await
+        .unwrap();
+    let mut tick = fixture(p, "evt.scheduler.tick.v1", "slot.json");
+    tick["body"]["schedule"] = "nightly".into();
+    tick
+}
+
+async fn newer_artifact(p: &Player, build: &Value) {
+    let builder = p.connect("builder");
+    let name = format!("doc.builder.build.{}", build.as_str().unwrap());
+    let mut newer = builder.doc_get(&name).await.unwrap().unwrap().value;
+    let id = "20261219-110000-abcdef";
+    newer["id"] = id.into();
+    newer["started_at"] = "20261219T110000Z".into();
+    newer["ended_at"] = "20261219T110010Z".into();
+    builder
+        .doc_create(&format!("doc.builder.build.{id}"), newer)
+        .await
+        .unwrap();
+}
+
 async fn skip(p: &mut Player, service: &mut Running, event: &Value, key: &str) -> Value {
     p.hub.cut(key, 0);
     let kind = event["env"]["kind"].as_str().unwrap();
@@ -48,21 +80,7 @@ async fn unskip_hands_built_and_nightly_runs_to_worker_through_publication_retry
         let h = p.connect("tester");
         let (built, server) = pack(&p).await;
         let event = if key == NIGHTLY {
-            let builder = p.connect("builder");
-            let name = format!(
-                "doc.builder.build.{}",
-                built["body"]["id"].as_str().unwrap()
-            );
-            let mut d = builder.doc_get(&name).await.unwrap().unwrap();
-            d.value["purpose"] = "artifact".into();
-            d.value["base_sha"] = d.value["head"].clone();
-            builder
-                .doc_update(&name, d.value, d.revision)
-                .await
-                .unwrap();
-            let mut tick = fixture(&p, "evt.scheduler.tick.v1", "slot.json");
-            tick["body"]["schedule"] = "nightly".into();
-            tick
+            nightly(&p, &built).await
         } else {
             built
         };
@@ -116,7 +134,100 @@ async fn unskip_hands_built_and_nightly_runs_to_worker_through_publication_retry
 }
 
 #[tokio::test]
+async fn lost_create_ack_retries_readback_and_only_dispatches_the_same_ask() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    for mismatch in [false, true] {
+        let mut p = Player::new(&e.roots()).unwrap();
+        p.limit_reads(&manifest);
+        let dir = tempfile::tempdir().unwrap();
+        let h = p.connect("tester");
+        let cut = cut::Cut::new(h.clone());
+        let (built, server) = pack(&p).await;
+        let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+        let unskip = skip(&mut p, &mut service, &built, BUILT).await;
+        drop(cut.hold_create_reply(BUILT));
+        cut.fail_next_read(BUILT);
+        let before = p.hub.replies().len();
+        let place = p.give_raw(OVERRIDE, &unskip).unwrap();
+        cut.read_failed.notified().await;
+        assert!(!service.status().settled.contains(&place));
+        let mut queued = h.doc_get(BUILT).await.unwrap().unwrap();
+        assert_eq!(queued.value["status"], "queued");
+        if mismatch {
+            queued.value["asked"]["event"]["id"] = "another-event".into();
+            h.doc_update(BUILT, queued.value, queued.revision)
+                .await
+                .unwrap();
+        }
+        p.clock.advance(chrono::Duration::seconds(1));
+        let reply = answer(&p, &mut service, &unskip, before, place).await;
+        assert_eq!(
+            ask(&mut p, &mut service, OVERRIDE, &unskip).await,
+            reply.clone().repeated()
+        );
+        w.drained().await;
+        if mismatch {
+            assert_eq!(reply.state, State::Refused);
+            assert!(reply.reason.unwrap().contains("run id is already taken"));
+            assert!(events(&p, "evt.tester.run").is_empty());
+            assert!(events(&p, "req.builder.artifact").is_empty());
+        } else {
+            assert_eq!(reply, Reply::done());
+            assert_one_pass(&p, BUILT, "unit");
+        }
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[tokio::test]
+async fn nightly_confirms_the_saved_plan_before_queuing_any_run() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let cut = cut::Cut::new(h.clone());
+    let (built, server) = pack(&p).await;
+    let tick = nightly(&p, &built).await;
+    let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
+    drop(cut.hold_create_reply(&plan));
+    cut.fail_read_after(&plan, 1);
+    let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
+    cut.read_failed.notified().await;
+    assert!(h.doc_keys("doc.tester.run.").await.unwrap().is_empty());
+    newer_artifact(&p, &built["body"]["id"]).await;
+    p.clock.advance(chrono::Duration::seconds(1));
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.handled.last().unwrap().2, Handled::Done);
+    w.drained().await;
+    assert_one_pass(&p, NIGHTLY, "night");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
 async fn interrupted_unskip_resumes_the_queued_run_once_with_or_without_worker_restart() {
+    interrupted(BUILT, "unit").await;
+}
+
+#[tokio::test]
+async fn interrupted_nightly_keeps_the_original_artifact_with_or_without_worker_restart() {
+    interrupted(NIGHTLY, "night").await;
+}
+
+async fn interrupted(key: &str, suite: &str) {
     let e = Examples::new();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
     for restart in [false, true] {
@@ -130,9 +241,14 @@ async fn interrupted_unskip_resumes_the_queued_run_once_with_or_without_worker_r
         // Only the delivery sees the cut. The worker cannot create the run.
         let cut = cut::Cut::new(h.clone());
         let mut service = serve(cut.clone(), &e, &w).await;
-        let unskip = skip(&mut p, &mut service, &built, BUILT).await;
-        let held = cut.hold_create_reply(BUILT);
-        let mut writes = h.doc_watch(BUILT).await.unwrap();
+        let event = if key == NIGHTLY {
+            nightly(&p, &built).await
+        } else {
+            built
+        };
+        let unskip = skip(&mut p, &mut service, &event, key).await;
+        let held = cut.hold_create_reply(key);
+        let mut writes = h.doc_watch(key).await.unwrap();
         let before = p.hub.replies().len();
         let place = p.give_raw(OVERRIDE, &unskip).unwrap();
         let queued = writes.next().await.unwrap().unwrap();
@@ -140,6 +256,9 @@ async fn interrupted_unskip_resumes_the_queued_run_once_with_or_without_worker_r
         assert!(service.stop_unless(std::future::ready(())).await.is_none());
         assert!(held.is_closed());
         assert!(events(&p, "evt.tester.run").is_empty());
+        if key == NIGHTLY {
+            newer_artifact(&p, &queued.value["build"]).await;
+        }
 
         // Let the abandoned attempt's lease and the kit's retry interval expire.
         p.clock.advance(chrono::Duration::minutes(2));
@@ -148,16 +267,31 @@ async fn interrupted_unskip_resumes_the_queued_run_once_with_or_without_worker_r
             w = worker(dir.path());
             w.start(h.clone()).await.unwrap();
             w.drained().await;
-            assert_one_pass(&p, BUILT, "unit");
+            assert_one_pass(&p, key, suite);
         }
-        let mut service = serve(h.clone(), &e, &w).await;
+        // On redelivery create conflicts with the durable run. A failed
+        // read must not turn the override into a permanent refusal.
+        if key == BUILT {
+            cut.fail_next_read(key);
+        }
+        let mut service = serve(cut.clone(), &e, &w).await;
+        if key == BUILT {
+            cut.read_failed.notified().await;
+            assert!(!service.status().settled.contains(&place));
+            p.clock.advance(chrono::Duration::seconds(1));
+        }
         let reply = answer(&p, &mut service, &unskip, before, place).await;
         assert_eq!(reply.state, State::Done, "{reply:?}");
         w.drained().await;
-        let settled = h.doc_get(BUILT).await.unwrap().unwrap().value;
+        let settled = h.doc_get(key).await.unwrap().unwrap().value;
         assert_eq!(settled["asked"], queued.value["asked"]);
         assert_eq!(settled["published"], true);
-        assert_one_pass(&p, BUILT, "unit");
+        assert_one_pass(&p, key, suite);
+        assert_eq!(
+            events(&p, "evt.tester.verdict")[0].body["build"],
+            queued.value["build"]
+        );
+        assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap(), [key]);
         service.stop().await.unwrap();
         w.shutdown().await;
         server.abort();

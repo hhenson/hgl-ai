@@ -201,6 +201,7 @@ use crate::{
     plan,
 };
 mod admission;
+mod nightly;
 mod progress;
 mod publish;
 #[cfg(all(test, feature = "integration"))]
@@ -240,7 +241,7 @@ async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
     }
 }
 
-// A delivery can resume after the override took effect but before the
+// A delivery can resume after a write took effect but before the
 // kit recorded its answer. Retry reads and idempotent operations only.
 async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     h: &dyn Hub,
@@ -263,7 +264,7 @@ async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     match attempt().await {
         Ok(result) => result,
         Err(e) => {
-            tracing::warn!(%id, %e, "override needs recovery");
+            tracing::warn!(%id, %e, "delivery needs recovery");
             let clock = h.clock();
             let start = clock.now();
             retry_on_clock(clock, start, id, std::future::pending(), attempt).await
@@ -444,7 +445,21 @@ impl Worker {
                 if matches!(e, HubError::Conflict { .. })
                     || (event && matches!(e, HubError::Unreachable { .. })) =>
             {
-                let Some(doc) = h.doc_get(&key(id)).await? else {
+                let saved = if event {
+                    // Keep the successful read and dispatch under intake,
+                    // but never hold it across a hub-clock retry wait.
+                    drop(reserved);
+                    let (guard, saved) = retry_unreachable(h, id, || async {
+                        let guard = self.intake.lock().await;
+                        Ok((guard, h.doc_get(&key(id)).await?))
+                    })
+                    .await?;
+                    reserved = guard;
+                    saved
+                } else {
+                    h.doc_get(&key(id)).await?
+                };
+                let Some(doc) = saved else {
                     return Err(e.into());
                 };
                 let old = doc.value;
@@ -887,34 +902,7 @@ impl Worker {
                 self.submit(h, r).await?;
             }
             "evt.scheduler.tick" if b["schedule"] == "nightly" => {
-                let mut newest = std::collections::BTreeMap::new();
-                for name in h.doc_keys("doc.builder.build.").await? {
-                    let Some(doc) = h.doc_get(&name).await? else {
-                        continue;
-                    };
-                    let build = doc.value;
-                    if build["purpose"] != "artifact"
-                        || build["status"] != "pass"
-                        || !lane::compatible(&build)
-                        || !build["replaced"].is_null()
-                    {
-                        continue;
-                    }
-                    let k = (
-                        field(&build, "repo")?.to_owned(),
-                        field(&build, "unit")?.to_owned(),
-                    );
-                    let stamp = (
-                        field(&build, "started_at")?.to_owned(),
-                        field(&build, "id")?.to_owned(),
-                    );
-                    if newest.get(&k).is_none_or(|(s, _)| &stamp > s) {
-                        newest.insert(k, (stamp, build));
-                    }
-                }
-                for (_, ((_, build), b)) in newest {
-                    let id = next_id(m, &build);
-                    let r = plan::event(h, &self.lane.cfg.host, &id, m, &b)?;
+                for r in nightly::runs(h, &self.lane.cfg.host, m).await? {
                     self.submit(h, r).await?;
                 }
             }
