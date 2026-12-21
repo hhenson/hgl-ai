@@ -822,6 +822,10 @@ fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
     let real = "<testcase name='real'><failure/></testcase>";
     for kind in [ParserKind::Junit, ParserKind::Catch2] {
         for diagnostic in [
+            "<system-out><detail </system-out>".to_string(),
+            format!("<system-out><detail {example}</system-out>"),
+            format!("<system-err><a><b {example}</system-err>"),
+            format!("<diagnostic <inner {example}</diagnostic>"),
             format!("<system-out {example}</system-out>"),
             format!("<system-err type='trace'\n{example}</system-err>"),
             format!("<detail<testsuite>{example}</testsuite></detail>"),
@@ -858,9 +862,34 @@ fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
 }
 
 #[test]
+fn broken_outer_diagnostics_do_not_expose_inline_suites() {
+    let example = "<testsuite><testcase name='example'><failure/></testcase></testsuite>";
+    let first = "<testsuite><testcase name='first'/></testsuite>";
+    for wrapper in [
+        format!("<diagnostic {example}</diagnostic>"),
+        format!("<diagnostic\n<detail {example}</diagnostic>"),
+        format!("<diagnostic <diagnostic>{example}</diagnostic>{example}</diagnostic>"),
+        format!("<diagnostic attr='>' {example}<!-- </diagnostic> -->{example}</diagnostic>"),
+    ] {
+        for prefix in ["", first] {
+            let log = format!("{prefix}{wrapper}");
+            for kind in [ParserKind::Junit, ParserKind::Catch2] {
+                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+                assert!(p.incomplete_xml, "{log}");
+                assert_eq!(p.tests.len(), usize::from(!prefix.is_empty()), "{log}");
+                assert!(p.tests.iter().all(|t| t.name == "first"));
+            }
+        }
+        check_recovered_suite(&wrapper);
+    }
+}
+
+#[test]
 fn malformed_quoted_attributes_do_not_promote_examples() {
     let fake = "<testsuite><testcase name='fake'><failure/></testcase></testsuite>";
     check_recovered_suite(&format!("diagnostic: <detail example=\"{fake}\"/> "));
+    check_recovered_suite(&format!("<detail example=\"{fake}\" kind='test'/> "));
+    check_recovered_suite(&format!("<detail example=\"{fake}\">{fake}</detail>"));
     check_recovered_suite(&format!(
         "<diagnostic><detail example=\"{fake}\"/></diagnostic>"
     ));

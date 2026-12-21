@@ -94,6 +94,23 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
                 }
             }
         }
+        // Consume the outermost diagnostic as one subtree, just as we do
+        // between reports. A broken child must not take over its boundary.
+        let diagnostic = match &tok {
+            Tok::BrokenOpen(_) => true,
+            Tok::Open { name, .. } if in_result.is_none() => match name.as_str() {
+                "testsuite" | "testsuites" | "testcase" => false,
+                "failure" | "error" | "skipped" => case.is_none(),
+                _ => true,
+            },
+            _ => false,
+        };
+        if diagnostic {
+            if !r.skip_diagnostic(tok, &mut p.incomplete_xml) {
+                break;
+            }
+            continue;
+        }
         // Check nesting independently of case extraction so a broken tail
         // cannot hide a failure from a completed case.
         match &tok {
@@ -127,14 +144,7 @@ pub fn parse(xml: &[u8], source: Option<&str>) -> Parsed {
             Tok::Text(_) => {}
         }
         match tok {
-            Tok::Malformed => continue,
-            Tok::BrokenOpen(name) => {
-                // A broken opener invalidates the ancestry of everything
-                // inside it. Resume only beyond its explicit matching end.
-                if name.is_empty() || !r.skip_element(name, &mut p.incomplete_xml) {
-                    break;
-                }
-            }
+            Tok::Malformed | Tok::BrokenOpen(_) => continue,
             Tok::Open {
                 name,
                 attrs,
@@ -413,19 +423,12 @@ impl<'a> Reader<'a> {
                 b'<' if element_start(rest) => {
                     // Check the candidate's ancestors from the outermost
                     // element, including across line and attribute boundaries.
-                    match self.next() {
-                        Some(Tok::Open { name, empty, .. }) => {
-                            *incomplete |= name == "testcase";
-                            if !empty && !self.skip_element(name, incomplete) {
-                                *incomplete = true;
-                                break;
-                            }
-                        }
-                        Some(_) => *incomplete = true,
-                        None => {
-                            *incomplete = true;
-                            self.pos += 1;
-                        }
+                    let Some(token) = self.next() else {
+                        *incomplete = true;
+                        break;
+                    };
+                    if !self.skip_diagnostic(token, incomplete) {
+                        break;
                     }
                     continue;
                 }
@@ -437,6 +440,31 @@ impl<'a> Reader<'a> {
         *incomplete |= declaration;
         self.pos = self.b.len();
         false
+    }
+
+    /// A broken opener still establishes ancestry. No cases inside it are
+    /// independent evidence, even when the opening '>' is missing.
+    fn skip_diagnostic(&mut self, token: Tok, incomplete: &mut bool) -> bool {
+        let root = match token {
+            Tok::Open { name, empty, .. } => {
+                *incomplete |= name == "testcase";
+                if empty {
+                    return true;
+                }
+                name
+            }
+            Tok::BrokenOpen(name) => {
+                *incomplete = true;
+                name
+            }
+            _ => {
+                *incomplete = true;
+                return true;
+            }
+        };
+        let closed = !root.is_empty() && self.skip_element(root, incomplete);
+        *incomplete |= !closed;
+        closed
     }
 
     /// Consume a foreign subtree with the same tokenizer used for reports.
@@ -591,8 +619,9 @@ impl<'a> Reader<'a> {
             if rest.starts_with(b"<") {
                 let start = self.pos;
                 let closing = rest.starts_with(b"</");
-                let Some(inner) = self.consume_tag(closing) else {
-                    if closing {
+                let inner = self.consume_tag(closing);
+                let Some(inner) = inner.filter(|tag| !tag.contains(&b'<')) else {
+                    if closing || inner.is_some_and(|tag| tag.ends_with(b"/")) {
                         return Some(Tok::Malformed);
                     }
                     let prefix = &self.b[start + 1..self.pos];
@@ -641,7 +670,13 @@ impl<'a> Reader<'a> {
             if c == b'<' {
                 if let Some((q, at)) = quote {
                     self.pos = at;
-                    self.skip_log_quote(q);
+                    // Keep a quoted example opaque. A same-line closing
+                    // quote lets us distinguish a malformed '/>' from a
+                    // wrapper whose contents still need to be skipped.
+                    if self.skip_log_quote(q) {
+                        quote = None;
+                        continue;
+                    }
                 }
                 return None;
             }

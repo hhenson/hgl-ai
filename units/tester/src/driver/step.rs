@@ -787,6 +787,14 @@ fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
                 StepStatus::NotRun,
             ),
             (
+                "<testsuite><system-out><detail </system-out><testcase name='broken'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
+            (
+                "<diagnostic <testsuite><testcase name='example'><failure/></testcase></testsuite></diagnostic>",
+                StepStatus::NotRun,
+            ),
+            (
                 "<diagnostic><detail></diagnostic><testsuite><testcase name='broken'><failure/></testcase></testsuite>",
                 StepStatus::Fail,
             ),
@@ -1228,6 +1236,11 @@ fn incomplete_xml_cannot_clear_a_failure_or_produce_a_pass() {
                 "",
                 "<system-out <testcase name='example'><failure/></testcase></system-out></testsuite>",
                 StepStatus::NotRun,
+            ),
+            (
+                "",
+                "<system-out><detail </system-out><testcase name='real'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
