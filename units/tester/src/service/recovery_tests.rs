@@ -1,4 +1,4 @@
-//! Crash boundaries after the tree claim and before the outcome commits.
+//! Crash boundaries after workspace reservation and before the outcome commits.
 use super::*;
 use crate::examples::Examples;
 use futures::StreamExt;
@@ -104,7 +104,7 @@ async fn invalid_binding_stops_recovery_after_a_transient_read() {
     assert!(h.doc_get(&key(id)).await.unwrap().is_none());
 }
 
-async fn running(p: &Player, h: &dyn Hub) -> (Value, Summary) {
+async fn running(p: &Player, h: &dyn Hub, legacy: bool) -> (Value, Summary) {
     let mut ready = p
         .contracts
         .examples("doc.tester.run.v1")
@@ -120,6 +120,9 @@ async fn running(p: &Player, h: &dyn Hub) -> (Value, Summary) {
     let mut run = plan::repeat(h, id, &ready);
     run["status"] = "running".into();
     run["taking"] = true.into();
+    if !legacy {
+        run["tester_owned"] = true.into();
+    }
     run["sent_start"] = true.into();
     run["recipe_rev"] = ready["recipe_rev"].clone();
     h.doc_create(&key(id), run.clone()).await.unwrap();
@@ -132,7 +135,10 @@ async fn check_ended(p: &Player, h: &dyn Hub, id: &str, root: &Path) {
     assert_eq!(r["not_run_cause"], "ended");
     assert_eq!(r["freed"], true);
     assert_eq!(r["published"], true);
-    assert!(root.join("free-succeeded").exists());
+    assert_eq!(
+        root.join("free-succeeded").exists(),
+        r["tester_owned"] != true
+    );
     let messages: Vec<_> = p.hub.stored().iter().map(|m| m.decode().unwrap()).collect();
     assert_eq!(messages.len(), 2, "{messages:?}");
     assert_eq!(messages[0].env.kind, "evt.tester.run");
@@ -159,7 +165,7 @@ async fn check_lost_cap_result(block_rotation: bool) {
     let h = p.connect("tester");
     let root = tempfile::tempdir().unwrap();
     let w = worker(root.path());
-    let (run, _) = running(&p, h.as_ref()).await;
+    let (run, _) = running(&p, h.as_ref(), false).await;
     let id = field(&run, "id").unwrap();
     let dir = w.lane.take(&run).unwrap();
     if block_rotation {
@@ -219,7 +225,7 @@ fi
     );
     assert!(w.lane.launcher.fenced());
     assert!(w.finish(h.as_ref(), id, &result).await.is_err());
-    assert!(!root.path().join("free-succeeded").exists());
+    assert_ne!(get(h.as_ref(), id).await.unwrap().value["freed"], true);
     assert!(w.lane.saved_result(&run).unwrap().is_none());
     let status = crate::store::read_status(&dir).unwrap();
     assert!(!status.status.is_final());
@@ -242,8 +248,8 @@ fi
             json!({"step":failure.source, "bytes":format!("{}-{}", failure.start, failure.end)});
         assert_eq!(w.lane.log(id, &body).unwrap(), expected.as_bytes());
     }
-    assert!(worker(root.path()).start(h).await.is_err());
-    assert!(!root.path().join("free-succeeded").exists());
+    assert!(worker(root.path()).start(h.clone()).await.is_err());
+    assert_ne!(get(h.as_ref(), id).await.unwrap().value["freed"], true);
 }
 
 #[tokio::test]
@@ -254,7 +260,7 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
         let w = worker(root.path());
-        let (run, summary) = running(&p, h.as_ref()).await;
+        let (run, summary) = running(&p, h.as_ref(), false).await;
         let id = field(&run, "id").unwrap();
         let dir = w.lane.take(&run).unwrap();
         crate::store::write_final(&dir, &summary).unwrap();
@@ -294,7 +300,7 @@ async fn restart_releases_claim_when_owner_died_publishing_index() {
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let (run, _) = running(&p, h.as_ref()).await;
+        let (run, _) = running(&p, h.as_ref(), legacy).await;
         let id = field(&run, "id").unwrap();
         worker(root.path()).lane.take(&run).unwrap();
         // Recreate the disk state immediately before rename. Older owners
@@ -307,4 +313,26 @@ async fn restart_releases_claim_when_owner_died_publishing_index() {
         worker(root.path()).start(h.clone()).await.unwrap();
         check_ended(&p, h.as_ref(), id, root.path()).await;
     }
+}
+
+#[tokio::test]
+async fn legacy_release_retry_preserves_the_saved_verdict() {
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let h = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let (run, summary) = running(&p, h.as_ref(), true).await;
+    let id = field(&run, "id").unwrap();
+    let w = worker(root.path());
+    std::fs::write(root.path().join("fail-free"), []).unwrap();
+    assert!(w.finish(h.as_ref(), id, &Ok(summary)).await.is_err());
+    let saved = get(h.as_ref(), id).await.unwrap().value;
+    assert_eq!(saved["status"], "pass");
+    assert_ne!(saved["published"], true);
+    worker(root.path()).start(h.clone()).await.unwrap();
+    let recovered = get(h.as_ref(), id).await.unwrap().value;
+    assert!(root.path().join("free-succeeded").exists());
+    assert_eq!(recovered["published"], true);
+    assert_eq!(recovered["status"], saved["status"]);
+    assert_eq!(recovered["steps"], saved["steps"]);
 }

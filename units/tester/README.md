@@ -70,7 +70,7 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
-Each run saves its outcome before tree release. Failed sends retry on
+Each run saves its outcome before releasing its workspace. Failed sends retry on
 the hub clock. Restart restores a saved final summary, finishes pending
 sends and ends interrupted work as not run. A recorded task closure
 also ends pending runs during recovery or publication retry. Recovery waits for cap's
@@ -127,14 +127,22 @@ Pass the published source unchanged to `hgl-ai test log --step`.
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
-section with `host`, `root`, `contracts` and the `tree` executable.
+section with `host`, `root` and `contracts`.
 `resources` and `sdk` are optional. `HGL_AI_CAP` selects the cap program.
-Task output lives in the task's place. Only the local log index records
-its path. An applied close or landing releases the place through tree.
+Packed runs use a directory per run under the tester root. Task runs
+share a parent keyed by repository and issue, separate from the rolling
+log store and from review and gate checkouts. Only the local log index
+records paths. An applied close or landing drains the runs and removes
+the task directory and its index entries. The hub keeps the results.
+
+On upgrade, keep the `tree` executable setting until recovery has freed
+any old run claims. New runs record tester ownership before creating
+files. They need no tree command, even after an interrupted index write.
+Legacy checkout files remain with their tree's owner for removal.
 
 Run `cargo test --locked` for unit and contract tests. With
 `--features integration` the suite also runs the installed command and
-packed programs with the kit hub, a simulated builder and test doubles
-for cap and tree. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
+packed programs with the kit hub, a simulated builder and a cap double.
+Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. It uses no live JetStream.
