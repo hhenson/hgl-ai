@@ -69,15 +69,15 @@ fn valid_id(id: &str) -> bool {
         })
 }
 
-// A path filter is not a gate. The builder records an approved omission
-// separately from trigger exclusions and from operator overrides.
-fn full_step(r: &Value) -> bool {
+// The tester filters night-only steps before recording the release plan.
+// Every remaining test row must pass. Only the builder records omissions.
+fn full_step(kind: &str, r: &Value) -> bool {
     if r.get("changed_paths").is_some() {
         return false;
     }
     match string(&r["status"]) {
         "pass" => r.get("trigger_skip").is_none() && r.get("selection").is_none_or(|v| v == "full"),
-        "skipped" => {
+        "skipped" if kind == BUILD => {
             r.get("selection").is_none()
                 && match r.get("trigger_skip") {
                     Some(_) => r.get("reason").is_none(),
@@ -88,7 +88,7 @@ fn full_step(r: &Value) -> bool {
     }
 }
 
-fn complete(d: &Value) -> bool {
+fn complete(kind: &str, d: &Value) -> bool {
     d["v"] == 1
         && d["status"] == "pass"
         && d["dirty"] != true
@@ -107,7 +107,7 @@ fn complete(d: &Value) -> bool {
                 && d["total_steps"]
                     .as_u64()
                     .is_none_or(|n| n == rows.len() as u64)
-                && rows.iter().all(full_step)
+                && rows.iter().all(|r| full_step(kind, r))
         })
 }
 
@@ -119,6 +119,39 @@ fn steps(d: &Value) -> impl Iterator<Item = [&Value; 5]> {
         .into_iter()
         .flatten()
         .map(|r| ["name", "status", "selection", "trigger_skip", "reason"].map(|k| &r[k]))
+}
+
+fn build_plan(job: &Value, d: &Value) -> bool {
+    if job.get("steps").is_some() {
+        return false;
+    }
+    if d["purpose"] == "iterate" {
+        // Identity::of compares the effective trigger exclusions (checked
+        // in steps), and an omitted trigger defaults to pull_request.
+        // A named test handoff only selects a subsequent tester run.
+        return job
+            .get("worktree_trigger")
+            .is_none_or(|v| v == "full" || v.get("pull_request").is_some())
+            && [job, d].iter().all(|v| {
+                v.get("test").is_none_or(|test| {
+                    test.get("release").is_none()
+                        && test["steps"]
+                            .as_array()
+                            .is_some_and(|steps| !steps.is_empty())
+                })
+            });
+    }
+    let full = match string(&d["purpose"]) {
+        "gate" | "ready" => job.get("full").is_none_or(|v| v == true),
+        // An artifact uses Trigger::Full even with full=false.
+        "artifact" | "release" => job.get("full").is_none_or(|v| v == false),
+        _ => false,
+    };
+    full && [job, d].iter().all(|v| {
+        v.get("test").is_none_or(|test| {
+            test["release"] == true && test.get("steps").is_none() && test.get("times").is_none()
+        })
+    })
 }
 
 fn check_build_scope(d: &Value) -> Result<()> {
@@ -137,21 +170,28 @@ fn check_build_scope(d: &Value) -> Result<()> {
             && ["platform", "arch"]
                 .iter()
                 .all(|k| job.get(k).is_none_or(|x| x == &d[k]))
-            && job.get("steps").is_none()
-            && job.get("test").is_none_or(|test| test["release"] == true)
-            && match string(&d["purpose"]) {
-                "gate" | "ready" => job.get("full").is_none_or(|v| v == true),
-                // An artifact uses Trigger::Full even with full=false.
-                "artifact" | "release" => job.get("full").is_none_or(|v| v == false),
-                "iterate" => job.get("worktree_trigger").is_none_or(|v| v == "full"),
-                _ => false,
-            }
-            && d.get("test").is_none_or(|test| test["release"] == true
-                && test.get("steps").is_none()
-                && test.get("times").is_none()),
+            && build_plan(job, d),
         "wrong build scope"
     );
     targets::build(d, job)?;
+    if d["purpose"] == "artifact" {
+        if let Some(event) = asked.get("event") {
+            ensure!(event["kind"] == "evt.lander.landed", "wrong artifact event");
+        } else {
+            let env: hub::Envelope = serde_json::from_value(request["env"].clone())?;
+            ensure!(
+                env.check().is_ok()
+                    && env.sender == "operator"
+                    && env.kind == "req.builder.run"
+                    && env.v == 2
+                    && env.about.is_none_or(|a| {
+                        a.repo.as_deref() == job["repo"].as_str()
+                            && a.head.as_deref() == job["head"].as_str()
+                    }),
+                "wrong artifact request"
+            );
+        }
+    }
     if d["purpose"] == "gate" {
         let env = &request["env"];
         let target = &env["about"];
@@ -219,7 +259,8 @@ async fn landed_artifacts(h: &dyn Hub, w: &Want<'_>) -> Result<BTreeMap<String, 
                 .get(string(&d["unit"]))
                 .is_some_and(|v| d["version"] == *v)
             && d["head"] == d["base_sha"]
-            && complete(d)
+            && complete(BUILD, d)
+            && check_build_scope(d).is_ok()
         {
             by_work.insert(from.to_owned(), id.to_owned());
         }
@@ -239,7 +280,7 @@ impl DispatchPass {
             "work changed during gate"
         );
         ensure!(
-            d.value["id"] == id && complete(&d.value),
+            d.value["id"] == id && complete(kind, &d.value),
             "incomplete or replaced {kind} {id}"
         );
         if kind == RUN {
@@ -393,7 +434,7 @@ impl Want<'_> {
                     _ => false,
                 }
                 && self.matches(built)
-                && complete(b)
+                && complete(BUILD, b)
                 && b["recipe_rev"] == self.build_recipe
                 && b["test"]["release"] == true,
             "missing build"
@@ -405,7 +446,7 @@ impl Want<'_> {
                 && accepts("evt.tester.verdict.v1", v)
                 && tested.place.seq > built.place.seq
                 && self.matches(tested)
-                && complete(v)
+                && complete(RUN, v)
                 && v["recipe_rev"] == self.test_recipe
                 && v["word"] == "pass"
                 && v["full"] == true,

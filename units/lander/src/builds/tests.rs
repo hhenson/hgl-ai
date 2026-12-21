@@ -334,9 +334,12 @@ async fn only_full_steps_and_explained_omissions_prove_a_gate() {
     for build in [true, false] {
         for (valid, row) in [
             (true, json!({"status":"pass","selection":"full"})),
-            (true, json!({"status":"skipped","trigger_skip":"main-only"})),
             (
-                true,
+                build,
+                json!({"status":"skipped","trigger_skip":"main-only"}),
+            ),
+            (
+                build,
                 json!({"status":"skipped","reason":"left out by the landed recipe"}),
             ),
             (false, json!({"status":"skipped","selection":"unrelated"})),
@@ -373,6 +376,32 @@ async fn only_full_steps_and_explained_omissions_prove_a_gate() {
 }
 
 #[tokio::test]
+async fn a_reused_release_run_must_execute_every_test_step() {
+    for skip in [
+        json!({"name":"integration","status":"skipped","trigger_skip":"main-only"}),
+        json!({"name":"integration","status":"skipped","reason":"left out by the landed recipe"}),
+    ] {
+        let mut g = Gate::new();
+        for d in [&mut g.tested, &mut g.run, &mut g.verdict.body] {
+            d["steps"].as_array_mut().unwrap().push(skip.clone());
+        }
+        assert!(g.pass().await.is_err(), "{skip}");
+        let (hub, _) = MemoryHub::scripted();
+        let id = string(&g.tested["id"]);
+        hub.connect("tester")
+            .doc_create(&format!("{RUN}.{id}"), g.tested.clone())
+            .await
+            .unwrap();
+        assert!(
+            DispatchPass::default()
+                .read(&hub.connect("lander"), RUN, id)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
 async fn reuse_cannot_rewrite_why_a_step_ran_or_was_skipped() {
     for row in [
         json!({"name":"pack","status":"skipped","selection":"unrelated"}),
@@ -388,8 +417,7 @@ async fn reuse_cannot_rewrite_why_a_step_ran_or_was_skipped() {
     assert!(g.pass().await.is_err());
 }
 
-#[tokio::test]
-async fn default_iterate_can_supply_an_identical_complete_plan() {
+fn iterate_producer() -> Gate {
     let mut g = Gate::new();
     g.direct();
     for d in [&mut g.build, &mut g.built.body, &mut g.maker] {
@@ -403,8 +431,35 @@ async fn default_iterate_can_supply_an_identical_complete_plan() {
     let job = &mut g.maker["asked"]["request"]["body"];
     job["purpose"] = json!("iterate");
     job.as_object_mut().unwrap().remove("test");
+    g
+}
+
+#[tokio::test]
+async fn default_iterate_can_supply_an_identical_complete_plan() {
+    let mut g = iterate_producer();
     g.pass().await.unwrap();
     g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn an_explicit_pull_request_trigger_can_match_the_gate_plan() {
+    let mut g = iterate_producer();
+    g.maker["asked"]["request"]["body"]["worktree_trigger"] =
+        json!({"pull_request":{"full":false}});
+    g.pass().await.unwrap();
+    g.maker["asked"]["request"]["body"]["steps"] = json!(["compile"]);
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
+async fn iterate_test_handoff_does_not_select_build_steps_or_replace_release_tests() {
+    let mut g = iterate_producer();
+    let handoff = json!({"steps":["unit"],"times":3});
+    g.maker["asked"]["request"]["body"]["test"] = handoff.clone();
+    g.maker["test"] = handoff;
+    g.pass().await.unwrap();
+    g.run["asked"]["event"]["steps"] = json!(["unit"]);
     assert!(g.pass().await.is_err());
 }
 
@@ -546,6 +601,49 @@ async fn packed_work_id_requires_a_current_landed_artifact_and_its_producer() {
                     .is_err(),
                 "{path}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn packed_artifact_needs_a_landing_or_an_operator_request_for_that_commit() {
+    let mut g = Gate::new();
+    g.direct();
+    let maker = &g.build;
+    let version = "d".repeat(40);
+    let landed = landed_artifact(maker, &version);
+    let mut operator = landed.clone();
+    let mut request = fixture!("builder/req.builder.run.v2.examples/ok/artifact-cold");
+    request["body"] = landed["asked"]["event"]["body"].clone();
+    operator["asked"] = json!({"request":request});
+    for id in [&maker["id"], &landed["id"]] {
+        let version = version.as_str();
+        let check = |d: Value| async move { packed_proof(id, version, &[maker, &d]).await };
+        check(landed.clone()).await.unwrap();
+        check(operator.clone()).await.unwrap();
+        let mut targeted = operator.clone();
+        targeted["asked"]["request"]["env"]["about"] =
+            json!({"repo":landed["repo"],"head":landed["head"]});
+        check(targeted.clone()).await.unwrap();
+        for (source, path, value) in [
+            (&landed, "/asked/event/kind", json!("evt.lander.refused")),
+            (&targeted, "/asked/request/env/sender", json!("tester")),
+            (
+                &targeted,
+                "/asked/request/env/kind",
+                json!("req.tester.run"),
+            ),
+            (&targeted, "/asked/request/env/v", json!(1)),
+            (&targeted, "/asked/request/env/about/repo", json!("other")),
+            (
+                &targeted,
+                "/asked/request/env/about/head",
+                json!("b".repeat(40)),
+            ),
+        ] {
+            let mut wrong = source.clone();
+            *wrong.pointer_mut(path).unwrap() = value;
+            assert!(check(wrong).await.is_err(), "{id} {path}");
         }
     }
 }
