@@ -4,17 +4,43 @@
 repo = "hgl-ai"
 unit = "cap"
 
+# The release build has the integration feature. The library's cases that start a
+# process or read live process state are in its modules `integration`: these filters
+# run each case in one step.
+
 # No real time, no process, no hub.
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
+run = "tests/hgl_ai_cap --skip integration::"
 parser = "cargo"
 time = "10m"
 
-# The built command, its stderr contract, real trees and sandbox grants.
 [[step]]
-name = "integration"
-run = "tests/integration --format=json"
+name = "contracts"
+run = "tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "integration-library"
+run = "tests/hgl_ai_cap integration::"
+parser = "cargo"
+needs = ["step:contracts"]
+time = "20m"
+
+# Memory and time limits on real process trees, through the library.
+[[step]]
+name = "cap"
+run = "tests/cap"
+parser = "cargo"
+needs = ["step:contracts"]
+time = "20m"
+
+# The built command, bin/hgl-ai: its stderr contract, real trees and sandbox grants.
+[[step]]
+name = "integration"
+run = "tests/integration"
+parser = "cargo"
+needs = ["step:contracts"]
 time = "20m"

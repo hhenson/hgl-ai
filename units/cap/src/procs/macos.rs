@@ -458,171 +458,172 @@ mod tests {
         assert!(signals.needs_term(&[], true));
     }
 
+    /// The cases behind the integration feature: the release build's integration step.
     #[cfg(feature = "integration")]
-    #[test]
-    fn missing_profile_files_never_prove_an_empty_tree() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let marker = root.join("step.lock");
-        let control = root.join("step.json");
-        assert!(StepTree::new(&marker, &control).is_err());
-        std::fs::write(&marker, []).unwrap();
-        std::fs::write(&control, []).unwrap();
-        let tree = StepTree::new(&marker, &control).unwrap();
-        // The supervisor sees both files and must never match its own step.
-        let pid = std::process::id();
-        assert!(user_pids().unwrap().contains(&pid));
-        assert!(allows(pid, &tree.marker).unwrap());
-        assert!(allows(pid, &tree.control).unwrap());
-        assert!(!tree.contains(pid).unwrap());
-        for path in [&marker, &control] {
-            std::fs::remove_file(path).unwrap();
-            assert!(!tree.sample(0).complete());
-            assert!(tree.recover(None).is_err());
-            std::fs::write(path, []).unwrap();
+    mod integration {
+        use super::*;
+
+        #[test]
+        fn missing_profile_files_never_prove_an_empty_tree() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let marker = root.join("step.lock");
+            let control = root.join("step.json");
+            assert!(StepTree::new(&marker, &control).is_err());
+            std::fs::write(&marker, []).unwrap();
+            std::fs::write(&control, []).unwrap();
+            let tree = StepTree::new(&marker, &control).unwrap();
+            // The supervisor sees both files and must never match its own step.
+            let pid = std::process::id();
+            assert!(user_pids().unwrap().contains(&pid));
+            assert!(allows(pid, &tree.marker).unwrap());
+            assert!(allows(pid, &tree.control).unwrap());
+            assert!(!tree.contains(pid).unwrap());
+            for path in [&marker, &control] {
+                std::fs::remove_file(path).unwrap();
+                assert!(!tree.sample(0).complete());
+                assert!(tree.recover(None).is_err());
+                std::fs::write(path, []).unwrap();
+            }
         }
-    }
 
-    #[cfg(feature = "integration")]
-    fn child_with_missing_marker(
-        cmd: &std::process::Command,
-    ) -> (tempfile::TempDir, crate::CapChild) {
-        use crate::{CapCommand, CapSpec};
-        use std::process::Stdio;
+        fn child_with_missing_marker(
+            cmd: &std::process::Command,
+        ) -> (tempfile::TempDir, crate::CapChild) {
+            use crate::{CapCommand, CapSpec};
+            use std::process::Stdio;
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let marker = root.join("step.lock");
-        let control = root.join("step.json");
-        std::fs::write(&marker, []).unwrap();
-        std::fs::write(&control, []).unwrap();
-        let tree = StepTree::new(&marker, &control).unwrap();
-        std::fs::remove_file(&marker).unwrap();
-        let mut child = CapCommand::new(CapSpec::new(1 << 30).with_address_limit(false), cmd)
-            .container_session()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.track_step(tree);
-        (dir, child)
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn forwarded_int_and_hup_do_not_add_term_during_grace() {
-        use std::io::{BufRead, BufReader};
-        use std::sync::atomic::AtomicU32;
-
-        for sig in [libc::SIGINT, libc::SIGHUP] {
-            let (_dir, mut child) = child_with_missing_marker(
-                std::process::Command::new("sh")
-                    .args(["-c", "trap '' INT HUP; echo ready; exec cat"]),
-            );
-            let mut ready = String::new();
-            BufReader::new(child.take_stdout().unwrap())
-                .read_line(&mut ready)
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let marker = root.join("step.lock");
+            let control = root.join("step.json");
+            std::fs::write(&marker, []).unwrap();
+            std::fs::write(&control, []).unwrap();
+            let tree = StepTree::new(&marker, &control).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+            let mut child = CapCommand::new(CapSpec::new(1 << 30).with_address_limit(false), cmd)
+                .container_session()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
                 .unwrap();
-            assert_eq!(ready, "ready\n");
-            let mut stdin = child.take_stdin();
-            let mut first = true;
-            let (out, _) = child
-                .supervise_profile(
-                    Some(&AtomicU32::new(1 << sig)),
-                    |_| false,
-                    |_, _| {
-                        // Release the reader on the sweep after signal delivery.
-                        if !std::mem::take(&mut first) {
-                            drop(stdin.take());
-                        }
-                        Sample::new()
-                    },
-                    None,
-                    || true,
-                )
-                .unwrap();
-            assert!(out.forwarded && out.stopped && !out.killed);
-            assert_eq!(out.command_status, 0);
+            child.track_step(tree);
+            (dir, child)
         }
-    }
 
-    #[cfg(feature = "integration")]
-    #[test]
-    fn cleanup_gaps_preserve_established_memory_and_time_limits() {
-        for timeout in [false, true] {
-            let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
-            let mut first = true;
-            let paused = std::cell::Cell::new(false);
-            let mut removals = 0;
-            let (out, _) = child
-                .supervise_profile(
-                    None,
-                    |_| timeout,
-                    |tree, pid| {
-                        if std::mem::take(&mut first) {
-                            Sample {
-                                rss: if timeout { 1 } else { 2 << 30 },
-                                ..Sample::new()
+        #[test]
+        fn forwarded_int_and_hup_do_not_add_term_during_grace() {
+            use std::io::{BufRead, BufReader};
+            use std::sync::atomic::AtomicU32;
+
+            for sig in [libc::SIGINT, libc::SIGHUP] {
+                let (_dir, mut child) = child_with_missing_marker(
+                    std::process::Command::new("sh")
+                        .args(["-c", "trap '' INT HUP; echo ready; exec cat"]),
+                );
+                let mut ready = String::new();
+                BufReader::new(child.take_stdout().unwrap())
+                    .read_line(&mut ready)
+                    .unwrap();
+                assert_eq!(ready, "ready\n");
+                let mut stdin = child.take_stdin();
+                let mut first = true;
+                let (out, _) = child
+                    .supervise_profile(
+                        Some(&AtomicU32::new(1 << sig)),
+                        |_| false,
+                        |_, _| {
+                            // Release the reader on the sweep after signal delivery.
+                            if !std::mem::take(&mut first) {
+                                drop(stdin.take());
                             }
-                        } else if paused.get() {
+                            Sample::new()
+                        },
+                        None,
+                        || true,
+                    )
+                    .unwrap();
+                assert!(out.forwarded && out.stopped && !out.killed);
+                assert_eq!(out.command_status, 0);
+            }
+        }
+
+        #[test]
+        fn cleanup_gaps_preserve_established_memory_and_time_limits() {
+            for timeout in [false, true] {
+                let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
+                let mut first = true;
+                let paused = std::cell::Cell::new(false);
+                let mut removals = 0;
+                let (out, _) = child
+                    .supervise_profile(
+                        None,
+                        |_| timeout,
+                        |tree, pid| {
+                            if std::mem::take(&mut first) {
+                                Sample {
+                                    rss: if timeout { 1 } else { 2 << 30 },
+                                    ..Sample::new()
+                                }
+                            } else if paused.get() {
+                                Sample::new()
+                            } else {
+                                tree.sample(pid)
+                            }
+                        },
+                        Some(&mut |_| paused.set(true)),
+                        || {
+                            removals += 1;
+                            removals == 2
+                        },
+                    )
+                    .unwrap();
+                assert!(paused.get());
+                assert_eq!(removals, 2);
+                assert_eq!(out.memory_limit, !timeout);
+                assert_eq!(out.time_limit, timeout);
+                assert_ne!(out.status, 0);
+            }
+        }
+
+        #[test]
+        fn lost_marker_keeps_the_waiter_until_reap_and_successful_retirement() {
+            let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
+            let leader = child.id();
+            let paused = std::cell::Cell::new(false);
+            let mut attempts = 0;
+            let error = child
+                .supervise_profile(
+                    None,
+                    |_| false,
+                    |tree, pid| {
+                        // Script the complete census after recovery, independent of
+                        // other same-UID processes forking on the test machine.
+                        if paused.get() {
                             Sample::new()
                         } else {
                             tree.sample(pid)
                         }
                     },
-                    Some(&mut |_| paused.set(true)),
+                    Some(&mut |gap| {
+                        assert_eq!(gap.sweep_error(), Some(io::ErrorKind::NotFound));
+                        assert!(!crate::exited_unreaped(leader).unwrap());
+                        paused.set(true);
+                    }),
                     || {
-                        removals += 1;
-                        removals == 2
+                        assert!(paused.get());
+                        assert_eq!(
+                            crate::exited_unreaped(leader).unwrap_err().raw_os_error(),
+                            Some(libc::ECHILD)
+                        );
+                        attempts += 1;
+                        attempts == 2
                     },
                 )
-                .unwrap();
-            assert!(paused.get());
-            assert_eq!(removals, 2);
-            assert_eq!(out.memory_limit, !timeout);
-            assert_eq!(out.time_limit, timeout);
-            assert_ne!(out.status, 0);
+                .unwrap_err();
+            assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+            assert_eq!(attempts, 2);
         }
-    }
-
-    #[cfg(feature = "integration")]
-    #[test]
-    fn lost_marker_keeps_the_waiter_until_reap_and_successful_retirement() {
-        let (_dir, child) = child_with_missing_marker(&std::process::Command::new("cat"));
-        let leader = child.id();
-        let paused = std::cell::Cell::new(false);
-        let mut attempts = 0;
-        let error = child
-            .supervise_profile(
-                None,
-                |_| false,
-                |tree, pid| {
-                    // Script the complete census after recovery, independent of
-                    // other same-UID processes forking on the test machine.
-                    if paused.get() {
-                        Sample::new()
-                    } else {
-                        tree.sample(pid)
-                    }
-                },
-                Some(&mut |gap| {
-                    assert_eq!(gap.sweep_error(), Some(io::ErrorKind::NotFound));
-                    assert!(!crate::exited_unreaped(leader).unwrap());
-                    paused.set(true);
-                }),
-                || {
-                    assert!(paused.get());
-                    assert_eq!(
-                        crate::exited_unreaped(leader).unwrap_err().raw_os_error(),
-                        Some(libc::ECHILD)
-                    );
-                    attempts += 1;
-                    attempts == 2
-                },
-            )
-            .unwrap_err();
-        assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
-        assert_eq!(attempts, 2);
     }
 
     fn bind_all(pid: u32) -> Bound<u32> {

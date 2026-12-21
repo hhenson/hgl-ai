@@ -3,15 +3,28 @@
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+mod inputs;
+
+/// The built command: `bin/hgl-ai` beside the pack's `tests/`, else Cargo's. A pack
+/// without it fails; it never falls back to the build that made it.
+fn binary() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/hgl-ai");
+    }
+    env!("CARGO_BIN_EXE_hgl-ai").into()
+}
 
 fn err(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap()
 }
 
 fn cap(args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    let mut cmd = Command::new(binary());
     cmd.arg("cap").args(args);
     cmd
 }
@@ -42,11 +55,11 @@ fn check(args: &[&str], out: &Output) -> Value {
         }
         record["result"] = result;
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let unit = UnitToml::load(&root.join("unit.toml")).unwrap();
+    let inputs = inputs::Inputs::new();
+    let unit = UnitToml::load(&inputs.unit_toml()).unwrap();
     assert_eq!(unit.provides, ["cmd.cap.run.v1"]);
     assert!(unit.consumes.is_empty());
-    let mut schemas = Contracts::open(&[root.join("../../contracts")]).unwrap();
+    let mut schemas = Contracts::open(&[inputs.contracts()]).unwrap();
     let errors = schemas.check(&unit.provides[0], &record);
     assert!(errors.is_empty(), "{errors:?} {record}");
     record
@@ -56,7 +69,7 @@ fn check(args: &[&str], out: &Output) -> Value {
 fn a_cap_child_argument_that_is_not_utf8_still_runs() {
     use std::os::unix::ffi::OsStrExt as _;
     let arg = std::ffi::OsStr::from_bytes(b"a\xffb");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let out = std::process::Command::new(binary())
         .args(["cap", "1G", "--time", "20s", "--", "/bin/echo"])
         .arg(arg)
         .output()
@@ -71,7 +84,7 @@ fn a_cap_child_argument_that_is_not_utf8_still_runs() {
 #[test]
 fn cap_passes_status_and_reports_limits() {
     let cap = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        Command::new(binary())
             .arg("cap")
             .args(args)
             .output()

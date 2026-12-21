@@ -1,0 +1,43 @@
+//! The contract player reads a directory. Embed the unit's contract
+//! examples in its test programs so the tester needs no checkout.
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+};
+
+fn collect(root: &Path, dir: &Path, out: &mut fs::File) -> io::Result<()> {
+    let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let path = e.path();
+        let ty = e.file_type()?;
+        if ty.is_dir() {
+            collect(root, &path, out)?;
+        } else if ty.is_file()
+            && matches!(
+                path.extension().and_then(|s| s.to_str()),
+                Some("json" | "toml")
+            )
+        {
+            writeln!(
+                out,
+                "({:?},include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"),\"/\",{:?}))),",
+                path.strip_prefix(root).unwrap(),
+                path
+            )?;
+        }
+    }
+    Ok(())
+}
+fn main() -> io::Result<()> {
+    let root = Path::new("../../contracts");
+    let mut out =
+        fs::File::create(Path::new(&env::var_os("OUT_DIR").unwrap()).join("examples.rs"))?;
+    writeln!(out, "&[")?;
+    // cmd.cap.run.v1 refers to no other contract.
+    let dir = root.join("cap");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    collect(root, &dir, &mut out)?;
+    writeln!(out, "]")
+}
