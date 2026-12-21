@@ -273,15 +273,17 @@ impl Fleet {
     }
 
     async fn answer(&self, unit: &str, kind: &str, value: Value) -> Message {
+        self.reply(unit, kind, Reply::value(value)).await
+    }
+
+    async fn reply(&self, unit: &str, kind: &str, reply: Reply) -> Message {
         let h = self.hub(unit);
         let mut reqs = h.requests(unit).await.unwrap();
         let req = reqs.next().await.unwrap().unwrap();
         let m = req.message.as_ref().unwrap();
         assert_eq!(m.env.kind, kind);
         self.check(&format!("{kind}.v{}", m.env.v), &m.body);
-        h.answer(m, Reply::value(value).body(&m.env.id))
-            .await
-            .unwrap();
+        h.answer(m, reply.body(&m.env.id)).await.unwrap();
         req.ack().await.unwrap();
         m.clone()
     }
@@ -1688,7 +1690,13 @@ async fn package_rechecks_the_packed_artifacts_and_their_gate_work() {
 
 #[tokio::test(start_paused = true)]
 async fn retry_the_only_packed_artifact_before_repacking() {
-    let (f, running) = memory().await;
+    retry_packed_input(false).await;
+    retry_packed_input(true).await;
+}
+
+async fn retry_packed_input(signed: bool) {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
     // "tester" sorts after "release". Its only artifact is also the package input.
     f.seed_with_package(
         "tester",
@@ -1702,6 +1710,9 @@ async fn retry_the_only_packed_artifact_before_repacking() {
     let p = f.tick().await;
     assert!(p.flight.is_none());
     assert_eq!(p.retries.keys().collect::<Vec<_>>(), [BUILD]);
+    if signed {
+        request_signed_roll(&f, &key, "release", "20261218-161020-123456").await;
+    }
     let replacement = "20261218-191000-abcdef";
     let (p, retry) = tokio::join!(
         f.tick(),
@@ -1840,6 +1851,64 @@ async fn package_requires_the_whole_platform_list() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn signed_roll_defers_an_unrelated_refused_retry_until_completion() {
+    defer_unrelated_retry("tester", "run", "20261218-172234-bbbbbb").await;
+    defer_unrelated_retry("builder", "build", "20261218-161010-aaaaaa").await;
+}
+
+async fn defer_unrelated_retry(unit: &str, kind: &str, unrelated: &str) {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    replace(f.hub(unit), &format!("doc.{unit}.{kind}.{unrelated}")).await;
+    let queued = f.tick().await;
+    assert_eq!(queued.retries[unrelated], unit);
+    let again = format!("req.{unit}.again");
+    let refuse = || f.reply(unit, &again, Reply::refused("unavailable"));
+    let (blocked, retry) = tokio::join!(f.tick(), refuse());
+    assert_eq!(retry.body["id"], unrelated);
+    assert_eq!(blocked.blocked, Some(format!("{again} refused")));
+    assert_eq!(blocked.retries, queued.retries);
+
+    let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
+    let p = tokio::select! {
+        p = f.tick() => p,
+        _ = refuse() => panic!("retried unrelated work before the signed roll"),
+    };
+    assert_eq!(p.blocked, None);
+    assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
+    assert_eq!(p.retries, queued.retries);
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.answer(unit, &again, json!({"id":"20261218-190000-101010"}))
+    );
+    assert_eq!(retry.body["id"], unrelated);
+    assert!(p.retries.is_empty() && p.asks.is_empty());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn signed_roll_still_retries_its_own_replaced_release_run() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    replace(f.hub("tester"), &format!("doc.tester.run.{RUN}")).await;
+    assert_eq!(f.tick().await.retries[RUN], "tester");
+    request_signed_roll(&f, &key, "builder", BUILD).await;
+    let (p, retry) = tokio::join!(
+        f.tick(),
+        f.reply("tester", "req.tester.again", Reply::refused("unavailable"))
+    );
+    assert_eq!(retry.body["id"], RUN);
+    assert_eq!(p.blocked.as_deref(), Some("req.tester.again refused"));
+    assert!(p.flight.is_none() && p.retries.contains_key(RUN));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn signed_roll_selects_only_its_host_and_its_proven_build() {
     let key = Credential::generate("signer").unwrap();
     let (f, running) = signed_memory(&key).await;
@@ -1872,7 +1941,7 @@ async fn signed_roll_selects_only_its_host_and_its_proven_build() {
     f.publish("builder", "built", latest).await;
     replace(f.hub("tester"), "doc.tester.run.20261218-172234-bbbbbb").await;
 
-    let signed = request_signed_builder(&f, &key).await;
+    let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
     let p = f.tick().await;
     assert_eq!(p.flight.as_ref().unwrap().op(), &signed.order.operation);
     // The old service saved the rest of the fleet alongside a signed order.
@@ -1906,7 +1975,7 @@ async fn signed_roll_needs_only_the_selected_landed_platform_and_rechecks_it() {
         pending["id"] = json!("20261218-182200-cceeff");
         pending["asked"]["event"]["body"]["id"] = pending["id"].clone();
         f.result(pending).await;
-        request_signed_builder(&f, &key).await;
+        request_signed_roll(&f, &key, "builder", BUILD).await;
         let p = f.tick().await;
         if !gate.contains(&"linux-x86_64") {
             assert!(p.flight.is_none() && p.blocked.unwrap().contains("linux-x86_64"));
@@ -1931,17 +2000,22 @@ async fn signed_roll_needs_only_the_selected_landed_platform_and_rechecks_it() {
     }
 }
 
-async fn request_signed_builder(f: &Fleet, key: &Credential) -> hgl_ai_deploy::proto::SignedOrder {
+async fn request_signed_roll(
+    f: &Fleet,
+    key: &Credential,
+    unit: &str,
+    build: &str,
+) -> hgl_ai_deploy::proto::SignedOrder {
     use hgl_ai_deploy::proto::{Operation, Order};
     let hub = f.hub("deploy");
     let signed = Order {
         id: "signed-roll".into(),
         operation: Operation {
             host: "demo".into(),
-            unit: "builder".into(),
+            unit: unit.into(),
             prior: OLD.into(),
             version: MAIN.into(),
-            build: BUILD.into(),
+            build: build.into(),
         },
     }
     .sign(&key.keypair())

@@ -225,35 +225,6 @@ impl Deploy {
             }
             p.flight = None;
         }
-        for (id, unit) in p.retries.clone() {
-            // Older queues also contain custom runs and rehearsals, even
-            // after the set stopped naming them. Again replays the live run.
-            if unit == "tester"
-                && !h
-                    .doc_get(&format!("doc.tester.run.{id}"))
-                    .await?
-                    .is_some_and(|d| {
-                        d.value["id"] == id
-                            && d.value["repo"] == self.options.repo
-                            && d.value["kind"] == "release"
-                            && d.value["purpose"] == "artifact"
-                    })
-            {
-                p.retries.remove(&id);
-                continue;
-            }
-            let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
-                .v(if unit == "builder" { 2 } else { 1 })
-                .id(digest((&p.tick, &id, &unit)));
-            let reply = ask(h, draft).await?;
-            let new = reply["id"]
-                .as_str()
-                .filter(|s| build_id(s))
-                .context("missing retry id")?;
-            p.retried.insert(id.clone(), new.into());
-            p.retries.remove(&id);
-        }
-        p.blocked = None;
         let request = p
             .asks
             .iter()
@@ -265,6 +236,8 @@ impl Deploy {
             .as_ref()
             .and_then(|(_, r)| r.signed.as_ref())
             .map(|s| &s.order.operation);
+        proof.retry_pending(p, signed_target).await?;
+        p.blocked = None;
         let rules = self.schemas.doc(h, RULES, "doc.rules.v2").await?.value;
         if !forced {
             if let Some((id, r)) = &request {
@@ -437,6 +410,65 @@ impl Deploy {
 }
 
 impl Proof<'_> {
+    // Leave unrelated retries queued for the next fleet round. A refusal
+    // from another unit must not hold up an independently signed order.
+    async fn retry_pending(&self, p: &mut Plan, signed: Option<&Operation>) -> Result<()> {
+        let mut packed = Set::new();
+        if let Some(op) = signed
+            && op.unit == "release"
+            && p.retries.values().any(|unit| unit == "builder")
+        {
+            let key = format!("doc.builder.build.{}", op.build);
+            let package = self
+                .schemas
+                .doc(self.hub, &key, "doc.builder.build.v2")
+                .await?;
+            for row in package.value["packed"].as_array().into_iter().flatten() {
+                packed.insert(string(&row["build"]).to_owned());
+            }
+        }
+        for (id, unit) in p.retries.clone() {
+            if unit == "tester" {
+                // A replaced verdict is already indexed. A not-run attempt
+                // has no verdict, so use its live record to find its build.
+                if let Some(op) = signed
+                    && p.verdicts.contains_key(&id)
+                    && p.runs.get(&op.build) != Some(&id)
+                {
+                    continue;
+                }
+                // Older queues also contain custom runs and rehearsals, even
+                // after the set stopped naming them. Again replays the live run.
+                let run = self.hub.doc_get(&format!("doc.tester.run.{id}")).await?;
+                let Some(run) = run.filter(|d| {
+                    d.value["id"] == id
+                        && d.value["repo"] == self.repo
+                        && d.value["kind"] == "release"
+                        && d.value["purpose"] == "artifact"
+                }) else {
+                    p.retries.remove(&id);
+                    continue;
+                };
+                if signed.is_some_and(|op| run.value["build"] != op.build) {
+                    continue;
+                }
+            } else if signed.is_some_and(|op| id != op.build && !packed.contains(&id)) {
+                continue;
+            }
+            let draft = Draft::new(format!("req.{unit}.again"), json!({"id":id}))
+                .v(if unit == "builder" { 2 } else { 1 })
+                .id(digest((&p.tick, &id, &unit)));
+            let reply = ask(self.hub, draft).await?;
+            let new = reply["id"]
+                .as_str()
+                .filter(|s| build_id(s))
+                .context("missing retry id")?;
+            p.retried.insert(id.clone(), new.into());
+            p.retries.remove(&id);
+        }
+        Ok(())
+    }
+
     fn manifest(&self, unit: &str, version: &str) -> Result<hgl_ai_kit::testing::player::UnitToml> {
         ensure!(
             hgl_ai_kit::hub::is_head(version) && hgl_ai_kit::hub::is_id(unit),
