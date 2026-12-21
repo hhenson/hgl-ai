@@ -117,6 +117,9 @@ pub(super) struct Progress {
     /// Lower bound on post-opening ref updates at the published head.
     #[serde(default)]
     pub updates: u64,
+    /// Feed length at the last live read, possibly ahead of that head.
+    #[serde(default)]
+    pub activity_length: u64,
     /// A live read has no signed push identity. If another observed move
     /// overtakes it before either history advances, their eventual common
     /// prefix cannot identify the visit. Wait for a signed synchronization.
@@ -129,7 +132,7 @@ pub(super) struct Progress {
 enum Source {
     Hook(i64),
     Snapshot,
-    Ready { moved: bool },
+    Current { moved: bool, signed: Option<u64> },
 }
 
 #[derive(Default)]
@@ -154,19 +157,20 @@ pub(super) async fn visible_push(
         .map(|(id, _)| id)
 }
 
-// Both supplements and moves need the same ordering evidence. Only a
-// move requires an unused push and a strictly newer branch position.
-pub(super) async fn ready_position(
+// Ready and the hook resolving a gap need the same ordering evidence.
+// A move requires an unused push and a strictly newer branch position.
+pub(super) async fn current_position(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
     progress: &Progress,
     moved: bool,
+    signed: Option<u64>,
 ) -> Result<(Option<u64>, u64), StatusCode> {
-    if progress.needs_sync {
+    if progress.needs_sync && signed.is_none() {
         return Err(UPSTREAM);
     }
-    let mut rows = pushes(repo, pr, pull, Source::Ready { moved }, progress).await?;
+    let mut rows = pushes(repo, pr, pull, Source::Current { moved, signed }, progress).await?;
     Ok((rows.exact.pop().map(|(id, _)| id), rows.updates))
 }
 
@@ -220,7 +224,7 @@ async fn pushes(
         if push.is_force_push && push.commit_ids.len() != 2 {
             return Err(UPSTREAM);
         }
-        if matches!(source, Source::Ready { .. }) {
+        if matches!(source, Source::Current { .. }) {
             targets.push(push.commit_ids.last().cloned());
         }
         if row_id > progress.through
@@ -252,16 +256,23 @@ async fn pushes(
         }
     }
 
-    // An empty range carries no target. The signed head comes from a live
-    // branch lookup and may already reflect a concurrent push. An omitted
-    // target in or beyond the latest matching second leaves this delivery
-    // unresolved, even when an older push happened to name the same head.
-    if !pending.is_empty() {
-        return Err(UPSTREAM);
-    }
-    if let Source::Ready { moved } = source {
+    if let Source::Current { moved, signed } = source {
+        // The timeline may have regressed since webhook normalization.
+        // Retry without spending the signed push if it disappeared.
+        if let Some(push) = signed
+            && !exact.iter().any(|(id, _)| *id == push)
+        {
+            return Err(UPSTREAM);
+        }
         let updates = creation::prove_current(repo, &api, pr, opener, pull, &targets).await?;
-        if updates < progress.updates || (moved && updates == progress.updates) {
+        if !pending.is_empty()
+            || updates < progress.updates
+            || (moved && updates == progress.updates)
+        {
+            if signed.is_some() {
+                // A consistent older prefix cannot resolve the gap.
+                return Ok(PushRows::default());
+            }
             return Err(UPSTREAM);
         }
         match latest {
@@ -274,11 +285,11 @@ async fn pushes(
     let Some((last, true)) = latest else {
         return Err(UPSTREAM);
     };
-    if last <= progress.through {
+    if last <= progress.through || !pending.is_empty() {
         return Err(UPSTREAM);
     }
-    // Ready already verified the order across all authors and the
-    // exact target of the last row. Only a signed delivery is ambiguous.
+    // An empty range carries no target. A signed hook uses a live branch
+    // lookup and could refer to another push in the same second.
     if matches!(source, Source::Hook(_)) && latest_omitted >= latest_exact {
         return Err(UPSTREAM);
     }

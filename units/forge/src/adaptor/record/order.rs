@@ -1,5 +1,7 @@
 //! Provider order survives intervening reads, supplements and restarts.
-use super::{BAD, Outcome, Record, UNAVAILABLE, lookup_error, open_value, put, state_key};
+use super::{
+    BAD, ForgejoForge, Outcome, Record, UNAVAILABLE, lookup_error, open_value, put, state_key,
+};
 use crate::{adaptor::sync, fact::digest};
 use hgl_ai_kit::{About, Hub, Revision};
 use serde_json::{Value, json};
@@ -86,6 +88,7 @@ impl Record {
     pub(super) async fn stage_push(
         &mut self,
         hub: &dyn Hub,
+        repo: &ForgejoForge,
         pull: &Value,
         staged: &mut BTreeMap<String, Value>,
     ) -> Outcome<()> {
@@ -104,11 +107,20 @@ impl Record {
             && self.about.issue.is_none()
             && let Some(state) = &self.state
             && let Some(head) = crate::sha_at(pull, "/head/sha")
-            && self.about.head.as_deref() != Some(head)
             && let Some(cursor) = hub.doc_get(&state.key).await.map_err(lookup_error)?
             && cursor.value.get("progress").is_some()
         {
-            stale = cursor.value["open_head"] == head || progress(&cursor.value)?.needs_sync;
+            let seen = progress(&cursor.value)?;
+            let moved = cursor.value["open_head"] != head;
+            if self.about.head.as_deref() != Some(head) {
+                stale = !moved || seen.needs_sync;
+            } else if seen.needs_sync {
+                let pr = self.about.pr.ok_or(BAD)?;
+                match sync::current_position(repo, pr, pull, &seen, moved, Some(push)).await? {
+                    (Some(id), updates) if id == push => self.observed_updates = updates,
+                    _ => stale = true,
+                }
+            }
         }
         if stale {
             if self.about.issue.is_some() {
@@ -156,9 +168,17 @@ impl Record {
         {
             if !self.is_push() && self.about.issue.is_none() {
                 if seen.live
-                    && self.observed_updates <= seen.updates
+                    && !seen.needs_sync
+                    && self.observed_updates <= seen.updates.max(seen.activity_length)
                     && self.observed_push.is_none()
                 {
+                    // The previous snapshot's matching row was only a
+                    // lower bound. Both live visits must occur after it.
+                    // Otherwise a delayed hook for the first visit could
+                    // spend the row needed to prove the return.
+                    if seen.moves.is_empty() {
+                        seen.moves.push(old.to_owned());
+                    }
                     seen.needs_sync = true;
                 }
                 seen.live = true;
@@ -168,6 +188,9 @@ impl Record {
         if self.is_push() || self.about.issue.is_some() {
             seen.live = false;
             seen.needs_sync = false;
+            seen.activity_length = 0;
+        } else if let Some(length) = self.activity_length {
+            seen.activity_length = length;
         }
         seen.updates = seen.updates.max(self.observed_updates);
         if let Some(push) = self.position() {

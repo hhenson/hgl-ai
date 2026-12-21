@@ -1,3 +1,4 @@
+mod gaps;
 use super::*;
 
 async fn opened() -> (MemoryHub, Arc<StdMutex<Forge>>, Arc<Ingress>) {

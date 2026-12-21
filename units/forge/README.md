@@ -111,10 +111,12 @@ saves both the timeline position and the branch update count.
 
 Both histories can lag the live branch. A live head change on a bound
 PR raises the minimum update count by at least one and records any
-moves missing from the timeline. Ready must cover that count and those
-moves in order. If consecutive live changes outrun both histories, a
-later matching SHA alone cannot identify the visit. Ready waits for a
-signed synchronization at the live head, then supplies the comparison.
+moves missing from the timeline. Only updates through the observed head
+count toward its position. A later update seen during the same read
+belongs to a subsequent head. If consecutive live changes outrun both
+histories, Ready waits for a signed synchronization. Its timeline ID
+must be the latest across all authors, and both histories must cover
+the observed visits in order before Ready supplies the comparison.
 The snapshot uses the same ordered batch and recovery as an explicit read.
 Only this verified snapshot supplies the association.
 

@@ -90,6 +90,8 @@ struct Record {
     observed_push: Option<u64>,
     #[serde(default)]
     observed_updates: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity_length: Option<u64>,
     kind: String,
     id: String,
     about: About,
@@ -275,6 +277,7 @@ async fn draft(
         historical: false,
         observed_push: event.binding.as_ref().and_then(|b| b.position),
         observed_updates: event.binding.map_or(0, |b| b.updates),
+        activity_length: None,
         body,
         about,
         id: format!("forge-{id}"),
@@ -365,6 +368,7 @@ pub(super) fn check_binding(
         historical: false,
         observed_push: None,
         observed_updates: 0,
+        activity_length: None,
         kind: "evt.forge.pr".into(),
         id: format!("forge-{}", digest(&head)),
         about: About {
@@ -490,7 +494,7 @@ impl Record {
             return Ok(false);
         }
         if self.is_push() {
-            self.stage_push(hub, pull, staged).await?;
+            self.stage_push(hub, repo, pull, staged).await?;
         }
         if let Some(state) = &self.state {
             if !immutable {
@@ -517,7 +521,9 @@ impl Record {
                     if !progress.needs_sync {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
-                    self.observed_updates = sync::activity_position(repo, pr, pull).await?;
+                    let (position, length) = sync::activity_position(repo, pr, pull).await?;
+                    self.observed_updates = position;
+                    self.activity_length = Some(length);
                 }
                 if let Some((mut last, revision)) = last {
                     if !explicit && last["value"] == state.value {

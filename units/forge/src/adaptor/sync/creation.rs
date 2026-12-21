@@ -64,22 +64,26 @@ pub(super) async fn prove_current(
     Ok(updates.len() as u64)
 }
 
-// The activity feed and timeline can advance at different rates. Retain
-// the activity position seen at a live read even if the timeline still
-// refers to an earlier visit or has no matching push at all.
+// The PR was read before the feed. Only an update to the observed head
+// can bound its position. Retain the full length separately to tell if
+// the feed advanced between live reads.
 pub(in crate::adaptor) async fn activity_position(
     repo: &ForgejoForge,
     pr: u64,
     pull: &Value,
-) -> Result<u64, StatusCode> {
+) -> Result<(u64, u64), StatusCode> {
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
     let opener = super::actor(&pull["user"]).ok_or(UPSTREAM)?;
     let History { initial, updates } = history(repo, &api, pr, opener, pull).await?;
     let mut tip = initial;
-    for action in &updates {
+    let mut position = 0;
+    for (index, action) in updates.iter().enumerate() {
         tip = transition(action, &tip)?;
+        if pull["head"]["sha"] == tip {
+            position = index as u64 + 1;
+        }
     }
-    Ok(updates.len() as u64)
+    Ok((position, updates.len() as u64))
 }
 
 fn transition(action: &Value, previous: &str) -> Result<String, StatusCode> {
