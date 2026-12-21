@@ -29,6 +29,26 @@ impl Options {
         }
         Ok(options)
     }
+
+    // Only an operator can request fresh work for a still-current parent.
+    // Use that caller's hub directly. The service never holds this right.
+    pub async fn recover(&self, h: &dyn Hub, id: &str, reason: &str) -> Result<Value> {
+        ensure!(h.identity() == "operator", "operator required");
+        ensure!(
+            build_id(id) && !reason.trim().is_empty(),
+            "expected ID and reason"
+        );
+        let (p, _) = Plan::load(h).await?;
+        let schemas = Schemas::open(self.contracts.clone())?;
+        let proof = Proof {
+            hub: h,
+            schemas: &schemas,
+            repo: &self.repo,
+            manifests: &self.manifests,
+        };
+        let draft = proof.fresh_request(&p, id, reason).await?;
+        ask(h, draft).await
+    }
 }
 
 pub struct Deploy {
@@ -220,14 +240,18 @@ impl Deploy {
             p.flight = None;
         }
         proof.refresh_waits(p).await;
+        // A signed order and an override pin exact builds. Once a retry
+        // was accepted for a replaced build, only a new order can name
+        // the successor. Keep the original pin out of scheduling.
+        let pinned = |id: &str, tests| !p.retried.contains_key(id) && !p.waiting_for(id, tests);
         let request = p
             .asks
             .iter()
             .filter(|(_, r)| {
-                !r.builds.values().any(|id| p.waiting_for(id, false))
+                r.builds.values().all(|id| pinned(id, false))
                     && r.signed
                         .as_ref()
-                        .is_none_or(|s| !p.waiting_for(&s.order.operation.build, true))
+                        .is_none_or(|s| pinned(&s.order.operation.build, true))
             })
             .min_by_key(|(_, r)| r.force.is_none())
             .map(|(id, r)| (id.clone(), r.clone()));
@@ -444,9 +468,6 @@ impl Proof<'_> {
         signed: Option<&Operation>,
         override_roll: Option<&Roll>,
     ) -> Result<()> {
-        if p.retries.is_empty() {
-            return Ok(());
-        }
         let selected = if let Some(op) = signed {
             Set::from([op.build.clone()])
         } else if let Some(roll) = override_roll {
@@ -457,6 +478,7 @@ impl Proof<'_> {
         // Recompute the invalid dependency from live proof. Older queues
         // can name a still-current package or verdict instead.
         let mut needed = Map::new();
+        let mut side_roots = Set::new();
         let queued = p.retries.clone();
         for build in &selected {
             let run = p
@@ -464,6 +486,17 @@ impl Proof<'_> {
                 .get(build)
                 .filter(|_| override_roll.is_none())
                 .cloned();
+            // Candidate assembly cannot reach an untested package. Check
+            // its inputs even when no earlier failure queued a retry.
+            if queued.is_empty()
+                && !(p
+                    .builds
+                    .get(build)
+                    .is_some_and(|a| a.unit == "release" && a.passed)
+                    && run.as_ref().is_none_or(|id| !p.verdicts.contains_key(id)))
+            {
+                continue;
+            }
             let root = match self.retry_root(p, build, run.as_ref()).await {
                 Ok(root) => root,
                 Err(e) => {
@@ -474,6 +507,9 @@ impl Proof<'_> {
                     // A missing verdict can prevent candidate construction
                     // from reaching this replaced build.
                     r.recover(p);
+                    if r.side_build() {
+                        side_roots.insert(r.id.clone());
+                    }
                     r.retry().then(|| r.id.clone())
                 }
             };
@@ -546,6 +582,9 @@ impl Proof<'_> {
                 .filter(|s| build_id(s))
                 .context("missing retry id")?;
             p.retried.insert(id.clone(), new.into());
+            if unit == "builder" && side_roots.contains(&needed[&id]) {
+                p.side_attempts.entry(new.into()).or_default();
+            }
             p.retries.remove(&id);
             if let Some(build) = tested
                 && !p.verdicts.contains_key(new)

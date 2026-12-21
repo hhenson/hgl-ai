@@ -36,6 +36,14 @@ new package or release verdict. In deploy status, `waiting` maps the held
 build or run to the retry that caused the wait. An ID mapped to itself
 records a permanent still-in-force refusal. Other units can roll meanwhile.
 
+After the dependency passes, the operator can run
+`hgl-ai deploy recover ID --reason TEXT` with the held package or run ID.
+Use an operator host file with the archived manifests. This requests the
+builder's or tester's audited `fresh` override for that ID. It invalidates
+the producer's prior result, including other uses of that work. Deploy
+cannot invoke this override under its service identity. An accepted retry
+never changes a signed order's build. A replacement needs its own proof.
+
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a

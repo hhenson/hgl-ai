@@ -37,6 +37,10 @@ pub struct Plan {
     pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
+    // Gate and Ready retries are not landed artifacts. Track their exact
+    // dispatches and terminal events separately from the artifact index.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub side_attempts: Map<String, Option<String>>,
     // Exact build/run that needs fresh evidence -> work that prevented
     // retry. A self-reference records a permanent "still in force" reply.
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -160,6 +164,7 @@ impl Plan {
             .filter(|(from, to)| {
                 !self.builds.contains_key(*from)
                     && !self.builds.contains_key(*to)
+                    && !self.side_attempts.contains_key(*to)
                     && !self.retried.contains_key(*to)
                     && !self.retries.contains_key(*to)
                     && !self.verdicts.contains_key(*to)
@@ -249,6 +254,21 @@ impl Plan {
                 if self.main_versions.get("release").is_some_and(|v| v == head) {
                     self.release_inputs
                         .insert(head.into(), self.main_versions.clone());
+                }
+            }
+            "evt.builder.built" | "evt.builder.not_run"
+                if b["repo"] == repo
+                    && matches!(string(&b["purpose"]), "gate" | "ready")
+                    && self.side_attempts.contains_key(id) =>
+            {
+                if m.env.kind == "evt.builder.built" {
+                    self.retries.remove(id);
+                    self.side_attempts.insert(id.into(), Some(side_key(b)));
+                } else if self.side_attempts[id].is_none()
+                    && !self.retried.contains_key(id)
+                    && !self.waiting.contains_key(id)
+                {
+                    self.retries.insert(id.into(), "builder".into());
                 }
             }
             "evt.builder.built" | "evt.builder.not_run"
@@ -381,6 +401,16 @@ impl Plan {
                     .is_some_and(|id| self.waiting.contains_key(id)))
     }
 
+    fn last_retry<'a>(&'a self, root: &'a str) -> Result<&'a str> {
+        let mut seen = Set::new();
+        let mut id = root;
+        while let Some(next) = self.retried.get(id) {
+            ensure!(seen.insert(id), "cyclic retry");
+            id = next;
+        }
+        Ok(id)
+    }
+
     // An ordinary roll proves each unit's entire gate. An incoming signed
     // order pins one build, which must still belong to its landing.
     pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
@@ -499,6 +529,11 @@ impl Plan {
                             || a.evidence == counted_key(d, key)
                             || a.evidence == legacy_build_key(d)),
                     "changed build {id}"
+                );
+            } else if let Some(event) = self.side_attempts.get(id) {
+                ensure!(
+                    event.as_ref() == Some(&side_key(d)),
+                    "missing or changed side build {id}"
                 );
             }
         } else if let Some(v) = self.verdicts.get(id) {
@@ -637,11 +672,14 @@ impl Proof<'_> {
             let run = p.runs.get(&build).cloned();
             for (kind, id) in [("builder", Some(build)), ("tester", run)] {
                 if let Some(id) = id
-                    && p.waiting.get(&id).is_some_and(|cause| cause != &id)
-                    && self
-                        .work(p, kind, &id)
-                        .await
-                        .is_err_and(|e| e.is::<Replaced>())
+                    && let Some(cause) = p.waiting.get(&id).filter(|cause| *cause != &id)
+                    && ((kind == "tester"
+                        && p.last_retry(cause)
+                            .is_ok_and(|last| p.retries.contains_key(last)))
+                        || self
+                            .work(p, kind, &id)
+                            .await
+                            .is_err_and(|e| e.is::<Replaced>()))
                 {
                     p.waiting.remove(&id);
                 }
@@ -876,6 +914,82 @@ impl Proof<'_> {
         Ok(None)
     }
 
+    // Revalidate the selected parent and its dependency before asking
+    // the owning service for an audited fresh attempt. Neither a retry
+    // acceptance nor its reply can substitute for a result event.
+    pub(crate) async fn fresh_request(&self, p: &Plan, id: &str, reason: &str) -> Result<Draft> {
+        let cause = p
+            .waiting
+            .get(id)
+            .filter(|s| *s != id)
+            .context("no dependent wait")?;
+        let build = if p.builds.contains_key(id) {
+            id
+        } else {
+            p.runs
+                .iter()
+                .find(|(_, run)| *run == id)
+                .map(|(b, _)| b.as_str())
+                .context("superseded test")?
+        };
+        ensure!(
+            p.wanted_builds().contains(build)
+                || p.asks.values().any(|r| {
+                    r.signed
+                        .as_ref()
+                        .is_some_and(|s| s.order.operation.build == build)
+                        || r.builds.values().any(|b| b == build)
+                }),
+            "superseded artifact"
+        );
+        let err = self
+            .retry_root(p, build, p.runs.get(build))
+            .await
+            .err()
+            .context("no replaced dependency")?;
+        let r = err.downcast::<Replaced>()?;
+        ensure!(r.id == *cause, "dependency changed");
+        let body = json!({"way":"fresh","item":{"id":id},"reason":reason});
+        let request = digest(("deploy-recover", self.repo, id, cause, reason));
+        match r.dependency {
+            Dependency::Repack(package) if package == id => {
+                let work = self.work(p, "builder", id).await?;
+                let host = string(&work.maker()["host"]);
+                ensure!(hgl_ai_kit::hub::is_host(host), "invalid builder host");
+                self.schemas.check("override.builder.v2", &body)?;
+                Ok(Draft::new("req.builder.override", body)
+                    .v(2)
+                    .host(host)
+                    .id(request))
+            }
+            Dependency::SideBuild(run) if run == id => {
+                let latest = p.last_retry(cause)?;
+                ensure!(latest != cause, "side build not retried");
+                let side = self.work(p, "builder", latest).await?;
+                let original = self
+                    .schemas
+                    .doc(
+                        self.hub,
+                        &format!("doc.builder.build.{cause}"),
+                        "doc.builder.build.v2",
+                    )
+                    .await?;
+                let b = &side.record;
+                ensure!(
+                    ["purpose", "unit", "head", "base_sha"]
+                        .iter()
+                        .all(|k| b[*k] == original.value[*k])
+                        && platform(b) == platform(&original.value)
+                        && (p.builds.contains_key(latest) || p.side_attempts.contains_key(latest)),
+                    "missing or mismatched side build result"
+                );
+                self.schemas.check("override.tester.v2", &body)?;
+                Ok(Draft::new("req.tester.override", body).v(2).id(request))
+            }
+            _ => bail!("dependency not ready"),
+        }
+    }
+
     async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<()> {
         ensure!(p.verdicts.contains_key(id), "waiting for verdict {id}");
         let run = self.work(p, "tester", id).await?;
@@ -942,6 +1056,10 @@ enum Dependency {
 }
 
 impl Replaced {
+    pub fn side_build(&self) -> bool {
+        matches!(self.dependency, Dependency::SideBuild(_))
+    }
+
     pub fn retry(&self) -> bool {
         !matches!(self.dependency, Dependency::Repack(_))
     }
@@ -962,6 +1080,17 @@ impl Replaced {
         };
         p.waiting.insert(parent.clone(), self.id.clone());
     }
+}
+
+fn side_key(b: &Value) -> String {
+    digest((
+        platform(b),
+        &b["purpose"],
+        &b["unit"],
+        &b["head"],
+        &b["status"],
+        counted_key(b, build_key(b)),
+    ))
 }
 
 // Include the event's planned count whenever present. Removing or
