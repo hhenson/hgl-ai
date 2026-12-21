@@ -609,23 +609,18 @@ fn load_and_holders_follow_the_effective_handoff() {
 }
 
 #[test]
-fn only_a_later_live_handover_leaving_work_on_the_owed_host_releases_it() {
+fn only_a_later_handover_leaving_work_on_the_owed_host_releases_it() {
     let mut f = fixtures();
     let w = task(1).worker("review");
     let mut seat = json!({
         "seat":w.parts(),
         "bindings":[
             {"number":1,"host":"b","account":"b","model":"frontier"},
-            {"number":2,"host":"c","account":"c","model":"frontier","left_work":"b","void":true}
+            {"number":2,"host":"c","account":"c","model":"frontier","left_work":"a"}
         ],
         "turns":[{"body":{"binding":1},"owed":{"host":"b"}}]
     });
     let rebind = |f: &Fixture| f.pool().recommend(&w, CLASS, Request::Rebind, Some("c"));
-    f.snapshot.seat(seat.clone()).unwrap();
-    assert!(rebind(&f).unwrap_err().contains("host required: b"));
-
-    seat["bindings"][1]["void"] = json!(false);
-    seat["bindings"][1]["left_work"] = json!("a");
     f.snapshot.seat(seat.clone()).unwrap();
     assert!(rebind(&f).unwrap_err().contains("host required: b"));
 
@@ -644,6 +639,35 @@ fn only_a_later_live_handover_leaving_work_on_the_owed_host_releases_it() {
         .push(json!({"body":{"binding":3},"owed":{"host":"b"}}));
     f.snapshot.seat(seat).unwrap();
     assert!(rebind(&f).unwrap_err().contains("host required: b"));
+}
+
+#[test]
+fn voiding_an_unproven_handover_does_not_restore_the_displaced_owed_host() {
+    let mut snapshot = Snapshot::default();
+    let w = task(1).worker("impl");
+    let turn = "20261214T180000Z-a-impl-1-1";
+    let mut seat = json!({
+        "seat":w.parts(),
+        "bindings":[
+            {"number":1,"host":"a","account":"a","model":"balanced","proven":true},
+            {"number":2,"host":"b","account":"b","model":"frontier",
+             "level":"task-only","proven":false,"over":turn,"left_work":"a"}
+        ],
+        "turns":[{"body":{"id":turn,"binding":1},"owed":{"host":"a"},"published":true}]
+    });
+    snapshot.seat(seat.clone()).unwrap();
+    assert_eq!(snapshot.workers[&w].owed, None);
+
+    seat["bindings"][1]["void"] = json!(true);
+    seat["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"number":3,"host":"c","account":"c","model":"frontier"}));
+    snapshot.seat(seat).unwrap();
+    let history = &snapshot.workers[&w];
+    assert_eq!(history.owed, None);
+    assert_eq!(history.current.as_ref().unwrap().number, 3);
+    assert!(!history.hosts.contains("b"));
 }
 
 #[test]

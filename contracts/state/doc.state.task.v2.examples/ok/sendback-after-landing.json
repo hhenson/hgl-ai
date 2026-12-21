@@ -1,0 +1,66 @@
+{
+  "repo": "hgl-ai",
+  "issue": 2448,
+  "last": {
+    "stream": "NOTE",
+    "seq": 121186,
+    "kind": "sendback",
+    "sender": "coordinator",
+    "recipient": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "hgl-ai",
+      "issue": 2448
+    },
+    "at": "20261219T145037Z"
+  },
+  "seats": [
+    {
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "last": {
+        "stream": "NOTE",
+        "seq": 121186,
+        "kind": "sendback",
+        "sender": "coordinator",
+        "recipient": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "hgl-ai",
+          "issue": 2448
+        },
+        "at": "20261219T145037Z"
+      }
+    }
+  ],
+  "pending": [
+    {
+      "stream": "NOTE",
+      "seq": 121186,
+      "seat": {
+        "kind": "worker",
+        "role": "impl",
+        "repo": "hgl-ai",
+        "issue": 2448
+      },
+      "in_flight": true,
+      "class": "standard",
+      "branch": "codex/q2448"
+    }
+  ],
+  "slot": {
+    "stream": "NOTE",
+    "seq": 121186
+  },
+  "folded": {
+    "place": 121190,
+    "id": "coord-sendback-impl-hgl-ai-2448-r2"
+  },
+  "landed": {
+    "place": 121170
+  }
+}

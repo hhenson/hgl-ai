@@ -177,6 +177,88 @@ worker replay proofs (#2677, #2678, #2680) before admission.
 `install check-rights` reads TOML with `role` and a `[statuses]` map of
 scope to observed status code.
 
+### Offline Forgejo configuration
+
+Run `install check-forge DIR [--json] < profile.toml` before adopting the
+existing service. Use a frozen 0700 directory with two 0600 single-link
+copies owned by the checking user, each at most 1 MiB. Keep this directory
+separate from the backup input. The final directory and each copy must
+be real entries, including when DIR has a trailing slash.
+
+- `app.ini` is the owner's configuration.
+- `forge.service` contains the systemd unit followed by its drop-ins in
+  load order. Include each file's section headers on separate lines.
+  Use UTF-8 without byte-order marks in the drop-ins. The combined file
+  cannot establish where those marks would start a new file. Do not
+  continue a line into a section header or across files.
+
+Supply the independently reviewed SHA-256 hashes in lowercase hex.
+Use the connection URL for `url`. Set optional `public_url` if `ROOT_URL`
+differs. For example
+
+```toml
+url = "https://forge.example"
+binary = "/opt/example/forgejo"
+app_ini_sha256 = "<reviewed app.ini digest>"
+unit_sha256 = "<reviewed forge.service digest>"
+
+[server]
+listen = "forge.example:3000"
+run_user = "forgejo"
+data_dir = "/opt/example/data"
+database = "sqlite3" # or postgres
+```
+
+The checks come from v2 `forge/adopt.rs`, `render.rs`, `install.rs` and
+`config/forge_install.rs` at the revision above. They compare the service
+user and direct `ExecStart` (`binary web --config DATA/custom/conf/app.ini`),
+the effective `WorkingDirectory`, INI work path, TCP listener, web URL
+and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
+root changes, bind mounts and other unsupported filesystem mappings.
+Use a static service user other than `root` or UID 0.
+The check considers `PrivateTmp`, `ProtectHome`,
+`ProtectSystem` and explicit mounts. The binary must remain executable,
+the config visible and the work directory writable. With the v2
+`ProtectSystem=strict` layout, preserve the `ReadWritePaths` entry for
+the work directory across drop-ins. The check supports literal absolute
+paths in `ReadWritePaths`, `ReadOnlyPaths`, `InaccessiblePaths`,
+`NoExecPaths` and `ExecPaths`, including repeated assignments and empty
+resets. Exceptions must be more specific than the restriction.
+The check also recognizes literal, non-overlapping `StateDirectory`,
+`RuntimeDirectory`, `CacheDirectory` and `LogsDirectory` entries, including
+`::ro`. Review aliases, `ConfigurationDirectory` and other mount forms
+manually. Use complete percent escapes in URL paths.
+
+For an explicit SQLite `[database] PATH`, the check tests the mount rules
+for the file, its parent and the journal, WAL and shared-memory files.
+Relative database paths start at the work directory. Use a plain file path.
+After INI interpolation, a percent sign or a leading `//` in the database
+path requires manual review. Use literal spaces in filenames.
+
+The install lock, sign-in and closed registration including OpenID are
+required. Supply each required secret once, either as a nonempty value or
+as a local absolute `file:/path` or `file:///path` reference in its
+`_URI` setting. The check validates the reference without reading the file.
+
+Use single-line Forgejo 15 assignments. Section and key names are case
+sensitive. The last assignment wins, including across repeated sections.
+The unnamed section is `[DEFAULT]`. Values support inline comments,
+surrounding quotes and bounded `%(NAME)s` interpolation. Unresolved or
+recursive references fail the check.
+
+The count covers distinct external directories in explicit absolute
+settings for SQLite, repositories, application data, logs, LFS, attachments,
+indexes, pictures and `PATH` in `[storage]` or `[storage.*]`. With LFS
+enabled, an absent or empty `[lfs] PATH` falls back to
+`[server] LFS_CONTENT_PATH`. The count excludes
+implicit defaults, relative settings and backend selection. Review those
+and the unit’s `ReadWritePaths` separately. Output omits field values.
+
+This checks only the supplied text. It never opens referenced files,
+runs a command from the unit, contacts Forgejo or changes the installation.
+Confirm the loaded unit, binary contents, permissions and secret validity
+separately before live use.
+
 ### Offline backup and recovery
 
 The local archive checks, dump age and SQLite integrity check come from

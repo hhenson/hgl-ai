@@ -9,23 +9,32 @@ The unit links the kit and has its own Cargo workspace.
 
 Run `hgl-ai-deploy serve` once and `hgl-ai-deploy agent` per host.
 The kit host file's `[deploy]` section supplies `host`, `repo`, `contracts`,
-`hub`, `credential` and `keys.install` (public NKeys). The service also needs
-a separate signing credential at `signer` and the manifest archive at
-`manifests/<commit>/<unit>/unit.toml`. Both service and agents use the
-archived `manifests/<commit>/release/release.toml` to check package inputs
-against the versions at that landing. Agents need no signing seed.
+`hub`, `credential` and `keys.install` (public NKeys). Only the service needs
+a separate signing credential at `signer`. Both service and agents read
+`manifests/<commit>/<unit>/unit.toml` for installation permissions and
+`manifests/<commit>/release/release.toml` to check package inputs against
+the versions at that landing.
 
 The service stores the current set, proof references, pending requests and
-one signed order in `doc.deploy.set`. It rereads the underlying work before
-rehearsal. The agent watches the set, verifies its order, confirms delivery
-through `req.deploy.roll` and rechecks the work after staging. The host
-report journals each transition and the event still owed. The service waits
-for completion before signing the next order. Rollback pins the prior build.
+one signed order in `doc.deploy.set`. On a scheduler tick an ordinary roll needs
+a complete artifact and full release-test pass for every platform in each
+unit's landing. An incoming signed order needs that proof for the specified
+build on the target host's platform, which must be in the landing.
+The gate may cover more platforms than the unit can run on. Installation
+also requires the target platform in that version's archived `unit.toml`.
+The service checks installation permission and the underlying work, including
+reuse and replacement, before signing. The agent verifies the order, confirms
+delivery through `req.deploy.roll` and rechecks the selection, manifest and
+work before and after staging. The host report journals each transition
+and the event still owed. The service waits for completion before signing
+the next order. Rollback pins the prior build.
 
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision. The operator
 way is `hgl-ai deploy override roll UNIT@VERSION --reason TEXT`. To select a
-marked artifact, give `--build BUILD` for each platform.
+marked artifact, give `--build BUILD` for each platform. An override can
+set aside release tests. Each target platform must still be in the landing
+and the version's installation manifest.
 
 ## Host boundary
 
@@ -51,6 +60,6 @@ Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
 exercise interruption, replacement, pins and reboot decisions. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
-users. `rehearsal.toml` names the required stories (#2421, #2424).
+users. This helper test is independent of release selection.
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).

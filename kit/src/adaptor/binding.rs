@@ -4,6 +4,8 @@
 //! `TurnInput::resume`). Every adaptor keeps a binding's copy of a session in a directory
 //! of its own, so this is of the shared half.
 
+use std::fmt::Write as _;
+
 use serde_json::Value;
 
 /// A seat by its parts. A control seat alone serves no session (#2416 ruling, item 9):
@@ -118,15 +120,24 @@ impl Binding {
     /// then the number (`worker.impl.demo.12.2`). Neither a role nor a name holds a `.`
     /// and the issue and number are digits, so a repository with dots reads back alone;
     /// a review of `final-x` and a final review of `x` are two (seat-parts.v1).
+    /// For a repo with uppercase letters, the key is lowercase with a `~` suffix
+    /// recording the uppercase positions, so case-insensitive volumes keep it distinct.
     pub fn key(&self) -> String {
-        match &self.serves {
-            Serves::Worker { role, repo, issue } => {
-                format!("worker.{role}.{repo}.{issue}.{}", self.number)
-            }
-            Serves::Topic { name, repo, issue } => {
-                format!("topic.{name}.{repo}.{issue}.{}", self.number)
-            }
+        let (kind, name, repo, issue) = match &self.serves {
+            Serves::Worker { role, repo, issue } => ("worker", role, repo, issue),
+            Serves::Topic { name, repo, issue } => ("topic", name, repo, issue),
+        };
+        // One bit per repo byte fits in a u128 (repo_ok allows up to 100).
+        // `~` is outside every valid part, so this suffix cannot alias another key.
+        let uppercase = repo.bytes().fold(0_u128, |mask, byte| {
+            (mask << 1) | u128::from(byte.is_ascii_uppercase())
+        });
+        let mut key = format!("{kind}.{name}.{repo}.{issue}.{}", self.number);
+        if uppercase != 0 {
+            key.make_ascii_lowercase();
+            write!(key, "~{uppercase:x}").expect("writing to a String cannot fail");
         }
+        key
     }
 
     /// The written name of what it serves, for a person and the session's name only
@@ -191,6 +202,26 @@ mod tests {
         .unwrap();
         assert_eq!(t.key(), "topic.designer.hgl-ai.2445.1");
         assert_eq!(t.written(), "designer-hgl-ai#2445");
+    }
+
+    #[test]
+    fn a_key_can_record_uppercase_at_either_end_of_a_full_length_repo() {
+        let middle = "a._-012".repeat(14);
+        let key = |repo| {
+            binding(
+                json!({"kind": "topic", "name": "x".repeat(32), "repo": repo, "issue": u64::MAX}),
+                u64::MAX,
+            )
+            .unwrap()
+            .key()
+        };
+        let first = key(format!("A{middle}a"));
+        let last = key(format!("a{middle}A"));
+        assert_ne!(first, last);
+        for key in [first, last] {
+            assert_eq!(key, key.to_ascii_lowercase());
+            assert!(key.len() <= 255);
+        }
     }
 
     /// A review of `final-x` and a final review of `x` share a written name and are two

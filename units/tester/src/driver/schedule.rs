@@ -1,0 +1,611 @@
+//! The coordinator owns progress and cancellation. Workers own one log and its artifacts.
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Mutex, mpsc};
+use std::time::Instant;
+
+use crate::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
+use crate::utc_now_stamp;
+
+use super::Driven;
+use super::admission::{BuildAdmission, Client, Permit};
+use super::step::{Completion, StepContext};
+use crate::exec::{Cancel, HostError, StepSpec};
+
+/// How often a build waiting on a step pool shared with another builder process looks
+/// again for the bytes that process released.
+pub(super) const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+use crate::recipe::{Need, Step};
+use crate::selection::StepPlan;
+use crate::summary::{Collect, overall};
+
+struct Slot<'a> {
+    step: &'a Step,
+    plan: StepPlan,
+    deps: Vec<usize>,
+    summary: Option<StepSummary>,
+    prepared: Option<(StepSpec, StepSummary)>,
+    // A sibling stopped the build after this grant was shown in progress.
+    unlaunched_wait_ms: Option<u64>,
+}
+
+impl<'a> Slot<'a> {
+    fn group(&self) -> &'a str {
+        self.step.cargo_group.as_deref().unwrap_or("default")
+    }
+}
+
+struct Schedule<'a> {
+    slots: Vec<Slot<'a>>,
+    findings: Vec<Collect>,
+    summary: Summary,
+    started: Instant,
+    stop_rest: Option<String>,
+    unreachable: bool,
+}
+
+impl<'a> Schedule<'a> {
+    fn new(plan: Vec<(&'a Step, StepPlan)>, summary: Summary, started: Instant) -> Self {
+        // Recipe validation puts prerequisites first. An explicit --steps plan
+        // can omit one, in which case it imposes no dependency on this run.
+        let mut indices: HashMap<&str, Vec<usize>> = HashMap::new();
+        let findings = (0..plan.len()).map(|_| Collect::default()).collect();
+        let slots = plan
+            .into_iter()
+            .enumerate()
+            .map(|(index, (step, plan))| {
+                let deps: Vec<_> = step
+                    .needs()
+                    .into_iter()
+                    .filter_map(|need| match need {
+                        Need::Step(dep) => indices.get(dep.as_str()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                // Omission bypasses this step, never its prerequisites.
+                indices.insert(
+                    step.name.as_str(),
+                    if plan.omitted {
+                        deps.clone()
+                    } else {
+                        vec![index]
+                    },
+                );
+                Slot {
+                    step,
+                    plan,
+                    deps,
+                    summary: None,
+                    prepared: None,
+                    unlaunched_wait_ms: None,
+                }
+            })
+            .collect();
+        Self {
+            slots,
+            findings,
+            summary,
+            started,
+            stop_rest: None,
+            unreachable: false,
+        }
+    }
+
+    fn ready(&self, index: usize, stopping: bool) -> bool {
+        let slot = &self.slots[index];
+        slot.summary.is_none()
+            && (stopping
+                || slot.plan.is_skipped()
+                || slot.deps.iter().all(|&dep| {
+                    self.slots[dep]
+                        .summary
+                        .as_ref()
+                        .is_some_and(|st| st.status != StepStatus::Running)
+                }))
+    }
+
+    /// Record an immediate outcome or prepare a command. A missing static
+    /// need keeps its original NotRun precedence over a non-passing prerequisite.
+    fn prepare(
+        &mut self,
+        index: usize,
+        ctx: &StepContext<'_>,
+        external: &Cancel,
+        child: &Cancel,
+    ) -> bool {
+        let slot = &self.slots[index];
+        let step = slot.step;
+        let mut st = StepSummary::new(&step.name, StepStatus::Running);
+        st.admission_wait_ms = slot.unlaunched_wait_ms;
+        st.index = u32::try_from(index + 1).ok();
+        st.selection = slot.plan.selection;
+        st.trigger_skip = slot.plan.trigger_skip;
+        if external.is_cancelled() {
+            st.status = StepStatus::Stopped;
+            st.reason = Some("stopped before it started".into());
+        } else if slot.plan.is_skipped() {
+            st.status = StepStatus::Skipped;
+            if slot.plan.omitted {
+                st.reason = Some(
+                    if ctx.opts.without.as_ref() == Some(&step.name) {
+                        "left out by the override (without)"
+                    } else {
+                        "left out by the landed recipe"
+                    }
+                    .into(),
+                );
+            }
+        } else if let Some(why) = &self.stop_rest {
+            st.status = StepStatus::Skipped;
+            st.reason = Some(why.clone());
+        } else if slot.prepared.is_some() {
+            return true;
+        } else {
+            let failed_dep = slot
+                .deps
+                .iter()
+                .rev()
+                .filter_map(|&dep| self.slots[dep].summary.as_ref())
+                .find(|s| s.status != StepStatus::Pass);
+            let spec = ctx.prepare(index, step);
+            if child.is_cancelled() && !external.is_cancelled() {
+                return false;
+            }
+            match (spec, failed_dep) {
+                (Err(HostError::Unreachable(_)), _) => {
+                    self.unreachable = true;
+                    child.cancel();
+                }
+                (Err(HostError::Failed(why)), _) => {
+                    st.status = StepStatus::NotRun;
+                    st.reason = Some(why);
+                    if !ctx.opts.keep_going || ctx.opts.gate {
+                        self.stop_after(format!("{} did not run", step.name), child);
+                    }
+                }
+                (Ok(_), Some(dep)) => {
+                    st.status = StepStatus::Skipped;
+                    st.reason = Some(format!("needs step {}, which did not pass", dep.name));
+                }
+                (Ok(spec), None) => match ctx.blocked(step, child) {
+                    // A stop ends the probe: the step was stopped, not found unusable.
+                    _ if external.is_cancelled() => {
+                        st.status = StepStatus::Stopped;
+                        st.reason = Some("stopped before it started".into());
+                    }
+                    _ if child.is_cancelled() => return false,
+                    // Not run, and unlike a missing need it stops nothing (hgl-ai#1842).
+                    Some(why) => {
+                        st.status = StepStatus::NotRun;
+                        st.reason = Some(why);
+                    }
+                    None => {
+                        st.log = Some(ctx.log(step).display().to_string());
+                        self.slots[index].prepared = Some((spec, st));
+                        return true;
+                    }
+                },
+            }
+        }
+        self.slots[index].summary = Some(st);
+        false
+    }
+
+    fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
+        let slot = &mut self.slots[index];
+        let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
+        st.time_limit_secs = Some(spec.time.as_secs());
+        if let Some(permit) = &permit {
+            st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
+            let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            st.jobs = Some(permit.jobs);
+            st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
+            spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            // Preparation can predate a lane's switch to serial steps.
+            spec.track_profile = permit.track_profile;
+            spec.slice = Some(permit.registration());
+        }
+        slot.summary = Some(st.clone());
+        Dispatch {
+            index,
+            spec,
+            st,
+            permit,
+        }
+    }
+
+    // A request can outlive its eligibility when a sibling backfills.
+    // Keeping it in the pool would block every later build as soon as it
+    // fits (or ages out), even though choose cannot dispatch it.
+    fn withdraw_blocked(&self, client: &Client, index: usize, full: bool) {
+        let group = self.slots[index].group();
+        client.withdraw(|i| full || self.slots[i].group() == group);
+    }
+
+    fn choose(
+        &mut self,
+        ctx: &StepContext<'_>,
+        external: &Cancel,
+        child: &Cancel,
+        admission: Option<(&BuildAdmission, &Client)>,
+        running: usize,
+        width: usize,
+    ) -> Result<Dispatch, Idle> {
+        if self.unreachable || running >= width {
+            return Err(if running == 0 { Idle::Done } else { Idle::Wait });
+        }
+        let active = self.slots.iter().filter(|s| {
+            s.summary
+                .as_ref()
+                .is_some_and(|st| st.status == StepStatus::Running)
+        });
+        let mut groups = Vec::new();
+        for slot in active {
+            if admission.is_some() && !slot.step.parallel_safe {
+                return Err(Idle::Wait);
+            }
+            groups.push(slot.group());
+        }
+        // Share this look's idle cores among distinct ready groups. Recompute
+        // after each dispatch with the preceding grant already charged.
+        let ready = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
+            .take_while(|(_, s)| s.step.parallel_safe)
+            .filter(|(_, s)| {
+                s.deps.iter().all(|&dep| {
+                    self.slots[dep]
+                        .summary
+                        .as_ref()
+                        .is_some_and(|st| st.status == StepStatus::Pass)
+                })
+            })
+            .filter(|(_, s)| !groups.contains(&s.group()))
+            .map(|(_, s)| s.step)
+            .collect::<Vec<_>>();
+        let initial = ready
+            .iter()
+            .map(|s| s.cargo_group.as_deref().unwrap_or("default"))
+            .collect::<std::collections::HashSet<_>>();
+        let starting = initial.len().min(width - running).max(1);
+        let mut blocked = false;
+        let mut earlier_pending = false;
+        for i in 0..self.slots.len() {
+            let slot = &self.slots[i];
+            if slot.summary.is_some() {
+                continue;
+            }
+            let stopping = external.is_cancelled() || self.stop_rest.is_some();
+            let step = slot.step;
+            // An unaudited step is a barrier in both directions. Never pass
+            // it just because it is waiting on a dependency or on memory.
+            if admission.is_some() && !stopping && !slot.plan.is_skipped() {
+                if !step.parallel_safe && (running > 0 || earlier_pending) {
+                    break;
+                }
+                earlier_pending = true;
+                if groups.contains(&slot.group()) {
+                    continue;
+                }
+            }
+            if !self.ready(i, stopping) {
+                continue;
+            }
+            if !self.prepare(i, ctx, external, child) {
+                if let Some((_, client)) = admission
+                    && self.slots[i].prepared.is_some()
+                    && let Some(st) = self.slots[i].summary.as_mut()
+                {
+                    st.admission_wait_ms = client.end_wait(i);
+                }
+                return Err(Idle::Retry);
+            }
+            let Some((policy, client)) = admission else {
+                return Ok(self.dispatch(i, None));
+            };
+            match client.admit_ready(
+                i,
+                &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
+                step,
+                starting,
+                &ready,
+                width,
+            ) {
+                Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(None) if policy.width() != width => return Err(Idle::Retry),
+                Ok(None) => blocked = true,
+                Err(HostError::Unreachable(reason)) => {
+                    self.summary.reason = Some(reason);
+                    self.unreachable = true;
+                    child.cancel();
+                    return Err(Idle::Retry);
+                }
+                Err(HostError::Failed(reason)) => {
+                    let (_, mut st) = self.slots[i].prepared.take().unwrap();
+                    st.admission_wait_ms = client.end_wait(i);
+                    st.log = None;
+                    st.status = StepStatus::NotRun;
+                    st.reason = Some(reason);
+                    self.slots[i].summary = Some(st);
+                    if !ctx.opts.keep_going || ctx.opts.gate {
+                        self.stop_after(format!("{} did not run", step.name), child);
+                    }
+                    return Err(Idle::Retry);
+                }
+            }
+            // Width one preserves recipe order even when the host is full.
+            if width == 1 || !step.parallel_safe {
+                break;
+            }
+        }
+        if blocked {
+            return Err(Idle::Wait);
+        }
+        Err(if running == 0 { Idle::Done } else { Idle::Wait })
+    }
+
+    fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
+        self.snapshot();
+        progress(&self.summary);
+    }
+
+    fn snapshot(&mut self) {
+        self.summary.steps = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.summary.clone())
+            .collect();
+        self.summary.wall_ms = self.started.elapsed().as_millis() as u64;
+    }
+
+    fn stop_after(&mut self, reason: String, cancel: &Cancel) {
+        self.stop_rest.get_or_insert(reason);
+        cancel.cancel();
+    }
+
+    fn finished(&mut self, index: usize, done: Completion, ctx: &StepContext<'_>, cancel: &Cancel) {
+        let opts = ctx.opts;
+        if let Some(policy) = &opts.admission {
+            policy.host.record(
+                &super::peaks::namespace(&ctx.recipe.repo, ctx.recipe.unit.as_deref()),
+                &done.summary,
+            );
+        }
+        let stop = done.stop_reason(opts);
+        let mut st = done.summary;
+        if let Some(reason) = opts.admission.as_ref().and_then(|a| a.host.fence.get()) {
+            // A fence can race dispatch, including the pre-launch registration.
+            self.summary.reason = Some(reason.clone());
+            self.unreachable = true;
+            cancel.cancel();
+        } else if done.unreachable {
+            self.unreachable = true;
+            cancel.cancel();
+        } else if let Some(reason) = stop {
+            if reason == HOST_OOM {
+                self.summary.reason = Some(reason.clone());
+            }
+            self.stop_after(reason, cancel);
+        }
+        (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
+        self.slots[index].summary = Some(st);
+        Collect::fill_ordered(&self.findings, &mut self.summary);
+    }
+}
+
+impl Completion {
+    // Only a final worker outcome (after any retries) can stop its siblings.
+    fn stop_reason(&self, opts: &super::Options) -> Option<String> {
+        let st = &self.summary;
+        if st.status == StepStatus::NotRun && st.reason.as_deref() == Some(HOST_OOM) {
+            Some(HOST_OOM.into())
+        } else if opts.gate && st.status == StepStatus::Fail {
+            Some("earlier failure".into())
+        } else if (!opts.keep_going || opts.gate) && st.status != StepStatus::Pass {
+            Some(format!("{} did not pass", st.name))
+        } else {
+            None
+        }
+    }
+}
+
+struct Dispatch {
+    index: usize,
+    spec: StepSpec,
+    st: StepSummary,
+    permit: Option<Permit>,
+}
+
+enum Idle {
+    Retry,
+    Wait,
+    Done,
+}
+
+enum WorkerEvent {
+    Retrying,
+    Finished(usize, std::thread::Result<Box<Completion>>, Option<Permit>),
+}
+
+// A panicking progress callback or worker must also release siblings waiting on cancellation
+// before the enclosing scope joins them.
+struct CancelOnUnwind<'a>(&'a Cancel);
+
+impl Drop for CancelOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.cancel();
+        }
+    }
+}
+
+pub(super) fn run(
+    ctx: &StepContext<'_>,
+    plan: Vec<(&Step, StepPlan)>,
+    summary: Summary,
+    started: Instant,
+    external: &Cancel,
+    progress: &mut dyn FnMut(&Summary),
+    width: usize,
+) -> Driven {
+    assert!(width > 0);
+    let mut state = Schedule::new(plan, summary, started);
+    let child = Cancel::default();
+    let forward = child.clone();
+    let _hook = external.hook(move || forward.cancel());
+    // Serialize the launch decision with delivery of a stopping completion.
+    // Neither preparation nor a potentially blocking progress callback holds this lock.
+    let closing = &Mutex::new(false);
+    std::thread::scope(|scope| {
+        let _on_unwind = CancelOnUnwind(&child);
+        let child = &child;
+        // None wakes a capacity/cancellation waiter.
+        let (tx, rx) = mpsc::channel::<Option<WorkerEvent>>();
+        let wake = || {
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(None);
+            }
+        };
+        let client = ctx.opts.admission.as_ref().map(|a| a.client(wake()));
+        let _on_stop = external.hook(wake());
+        let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
+        let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
+        let mut running = 0;
+        loop {
+            let width = admission.map_or(width, |(policy, _)| policy.width());
+            let (work, event) = match rx.try_recv() {
+                Ok(event) => (None, event),
+                Err(_) => match state.choose(ctx, external, child, admission, running, width) {
+                    Ok(work) => (Some(work), None),
+                    Err(Idle::Retry) => continue,
+                    Err(Idle::Done) => break,
+                    // Another builder process's release wakes nobody here: a shared
+                    // pool looks again each second (hgl-ai#1530).
+                    Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
+                        Ok(event) => (None, event),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some((policy, _)) = admission {
+                                policy.host.retry_waiter();
+                                if running > 0 {
+                                    policy.host.refresh_capacity();
+                                }
+                            }
+                            (None, None)
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            unreachable!("this thread holds a sender")
+                        }
+                    },
+                    Err(Idle::Wait) => (
+                        None,
+                        rx.recv()
+                            .expect("a worker, pool or cancellation wakes the build"),
+                    ),
+                },
+            };
+            if let Some(event) = event {
+                // A retry publishes progress while retaining its slot and permit.
+                if let WorkerEvent::Finished(index, result, permit) = event {
+                    running -= 1;
+                    let done = result.unwrap_or_else(|panic| resume_unwind(panic));
+                    state.finished(index, *done, ctx, child);
+                    drop(permit);
+                }
+                if !state.unreachable {
+                    state.publish(progress);
+                }
+            }
+            let Some(Dispatch {
+                index,
+                spec,
+                mut st,
+                permit,
+            }) = work
+            else {
+                continue;
+            };
+            if let Some((_, client)) = admission {
+                state.withdraw_blocked(client, index, running + 1 == width);
+            }
+            if !*closing.lock().unwrap() {
+                state.publish(progress);
+            }
+            let guard = closing.lock().unwrap();
+            if *guard {
+                // Let the queued completion choose the skip reason. The
+                // grant already consumed the pool's record of this wait.
+                state.slots[index].unlaunched_wait_ms = st.admission_wait_ms;
+                state.slots[index].summary = None;
+                continue;
+            }
+            if external.is_cancelled() {
+                st.status = StepStatus::Stopped;
+                st.reason = Some("stopped before it started".into());
+                state.slots[index].summary = Some(st);
+                continue;
+            }
+
+            let step = state.slots[index].step;
+            // A serial shared pool also needs the coordinator's ledger
+            // wakes while its one worker runs. Width still limits dispatch.
+            if width == 1 && !shared {
+                drop(guard);
+                let done = ctx.execute(step, spec, st, child, || state.publish(progress));
+                state.finished(index, done, ctx, child);
+                drop(permit);
+                if !state.unreachable {
+                    state.publish(progress);
+                }
+            } else {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let done = catch_unwind(AssertUnwindSafe(|| {
+                        ctx.execute(step, spec, st, child, || {
+                            let _ = tx.send(Some(WorkerEvent::Retrying));
+                        })
+                    }));
+                    // Only reuse this worker's capacity after the coordinator
+                    // has observed its verdict, including any fail-fast stop.
+                    let stop = done
+                        .as_ref()
+                        .map_or(true, |d| d.unreachable || d.stop_reason(ctx.opts).is_some());
+                    let hooks = {
+                        let mut guard = closing.lock().unwrap();
+                        *guard |= stop;
+                        let hooks = stop.then(|| child.begin_cancel());
+                        let _ = tx.send(Some(WorkerEvent::Finished(
+                            index,
+                            done.map(Box::new),
+                            permit,
+                        )));
+                        hooks
+                    };
+                    if let Some(run) = hooks {
+                        run();
+                    }
+                });
+                running += 1;
+            }
+        }
+    });
+    state.snapshot();
+    if !state.unreachable {
+        state.summary.status = if state.summary.reason.as_deref() == Some(HOST_OOM) {
+            BuildStatus::NotRun
+        } else {
+            overall(&state.summary.steps)
+        };
+        state.summary.ended_at = Some(utc_now_stamp());
+    }
+    Driven {
+        summary: state.summary,
+        unreachable: state.unreachable,
+    }
+}

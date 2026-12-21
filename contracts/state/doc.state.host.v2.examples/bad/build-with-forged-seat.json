@@ -1,0 +1,30 @@
+{
+  "host": "host-a",
+  "trees": [
+    {
+      "key": "host-a=demo=40=gate",
+      "kind": "gate",
+      "user": {
+        "kind": "build",
+        "build": "20261219-090500-ab12cd",
+        "seat": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "demo",
+          "issue": 40
+        }
+      },
+      "task": {
+        "repo": "demo",
+        "issue": 40
+      },
+      "review": true,
+      "size_bytes": 470000000,
+      "build_bytes": 231000000
+    }
+  ],
+  "folded": {
+    "place": 88410,
+    "id": "evt-0040-7c1e"
+  }
+}

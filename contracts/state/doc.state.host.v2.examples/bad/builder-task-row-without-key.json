@@ -1,0 +1,30 @@
+{
+  "host": "host-a",
+  "memcap_gb": 32,
+  "work_root_free_gb": 41,
+  "min_free_gb": 20,
+  "free_measured": true,
+  "accounts_capable": true,
+  "seat_builds": "builder",
+  "trees": [
+    {
+      "kind": "task",
+      "user": {
+        "kind": "build",
+        "build": "20261219-090500-ab12cd"
+      },
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "review": false,
+      "size_bytes": 912000000,
+      "build_bytes": 456000000
+    }
+  ],
+  "updated_at": "20261218T163400Z",
+  "folded": {
+    "place": 88410,
+    "id": "evt-0047-7c1e"
+  }
+}

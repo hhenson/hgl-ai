@@ -78,7 +78,8 @@ The CLI applies timeline retention using the hub clock. Expired documents
 remain in storage because the kit has no delete operation.
 
 Host `tree_inventory` keeps all heartbeat rows without paths. The v1
-`trees` field accepts only rows with the required seat or build data.
+`trees` field keeps main trees even when idle. Tasks and copies need
+a seat or builder. Missing task `review` flags default to `false`.
 Legacy note fields require a string seat. Worker bindings remain structured.
 
 Run `sh ci/v3-gate.sh --hub state` on Linux. The default tests use a

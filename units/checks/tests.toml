@@ -1,25 +1,57 @@
 # The release tests of the checks unit (file.tester.tests.v1), run whole on a build's
-# artifacts: the unit tier and the contract tier, then the integration tier, which needs
-# git and runs the program and the gate script in fixture repositories.
+# artifacts from an extracted pack, with `bin/hgl-ai-checks` beside `tests/`: the
+# library's cases and the contract tier, then the integration tier, which needs git
+# and runs the program and the gate script in fixture repositories. Each program is
+# Cargo's test target of that name; the programs embed what they read (`build.rs`).
 repo = "hgl-ai"
 unit = "checks"
 
+# No process, no git.
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
+run = "tests/hgl_ai_checks"
 parser = "cargo"
 time = "10m"
 
 [[step]]
 name = "contracts"
-run = "tests/contracts --format=json"
+run = "tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
 
 [[step]]
-name = "integration"
-run = "tests/integration --format=json"
+name = "git_change"
+run = "tests/git_change"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"
+
+[[step]]
+name = "git_contracts"
+run = "tests/git_contracts"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"
+
+[[step]]
+name = "git_units"
+run = "tests/git_units"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"
+
+[[step]]
+name = "git_literals"
+run = "tests/git_literals"
+parser = "cargo"
+needs = ["tool:git", "step:contracts"]
+time = "20m"
+
+# ci/v3-gate.sh with sh, git and a stub cargo that runs the program.
+[[step]]
+name = "gate"
+run = "tests/gate"
 parser = "cargo"
 needs = ["tool:git", "step:contracts"]
 time = "20m"

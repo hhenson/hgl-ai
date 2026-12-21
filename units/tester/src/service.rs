@@ -1,0 +1,1297 @@
+use anyhow::{Context, Result, bail, ensure};
+use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::StreamExt;
+use hgl_ai_kit::{
+    About, Changed, Ctx, Doc, Draft, Handled, Hub, HubError, Message, Override, Reply, Service,
+    Unit, WayOutcome, clock::utc_stamp, testing::player::Contracts,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+};
+type Bus = Arc<dyn Hub>;
+const PREFIX: &str = "doc.tester.run.";
+// Reserve room for the event envelope, the verdict word and publication flags.
+// The run includes the original ask and about, which publication strips.
+const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
+
+fn fit_result(run: &mut Value) -> Result<()> {
+    if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
+        return Ok(());
+    }
+    // Preserve every suite's identity and outcome even for verbose recipes.
+    if let Some(rows) = run["steps"].as_array_mut() {
+        for row in rows {
+            if let Some(row) = row.as_object_mut() {
+                row.retain(|k, _| matches!(k.as_str(), "name" | "status" | "flaky"));
+            }
+        }
+    }
+    if serde_json::to_vec(run)?.len() > RUN_LIMIT {
+        // A partial list cannot substantiate a verdict. Keep the evidence
+        // local and report why the result could not be delivered.
+        run["steps"] = json!([]);
+        run["status"] = "not-run".into();
+        run["reason"] = "test result exceeds the hub message limit".into();
+        if let Some(tests) = run["tests"].as_object_mut() {
+            tests.remove("failures");
+        }
+        for field in ["errors", "warnings", "reused"] {
+            run.as_object_mut().unwrap().remove(field);
+        }
+    }
+    ensure!(
+        serde_json::to_vec(run)?.len() <= RUN_LIMIT,
+        "oversized run metadata"
+    );
+    Ok(())
+}
+
+fn key(id: &str) -> String {
+    format!("{PREFIX}{id}")
+}
+fn judged(r: &Value) -> bool {
+    matches!(r["status"].as_str(), Some("pass" | "fail"))
+}
+fn pending(r: &Value) -> bool {
+    matches!(r["status"].as_str(), Some("running" | "queued"))
+}
+fn work(r: &Value) -> &str {
+    r["reused"]["from"]
+        .as_str()
+        .unwrap_or_else(|| r["id"].as_str().unwrap())
+}
+async fn get(h: &dyn Hub, id: &str) -> Result<Doc> {
+    crate::build::check_build_id(id)?;
+    h.doc_get(&key(id)).await?.context("unknown run")
+}
+fn next_id(m: &Message, part: &str) -> String {
+    let hash = crate::lane::digest(format!("{}:{part}", m.env.id).as_bytes());
+    format!(
+        "{}-{:06x}",
+        m.env.time.format("%Y%m%d-%H%M%S"),
+        hash & 0xffffff
+    )
+}
+
+pub struct Tester {
+    contracts: Mutex<Contracts>,
+    jobs: Worker,
+}
+impl Tester {
+    pub(crate) const WAYS: &[&str] = &["end", "fresh"];
+
+    pub fn new(contracts: Contracts, jobs: Worker) -> Self {
+        Self {
+            contracts: Mutex::new(contracts),
+            jobs,
+        }
+    }
+    pub fn service(hub: Bus) -> Service {
+        Service::new("tester", env!("CARGO_PKG_VERSION"), hub)
+            .consume(&[
+                "evt.builder.built",
+                "evt.coordinator.decision",
+                "evt.scheduler.tick",
+            ])
+            .override_versions(&[2])
+            .ways(Self::WAYS)
+    }
+    fn check(&self, m: &Message) -> Result<()> {
+        let id = match m.env.kind.as_str() {
+            "evt.coordinator.decision" => "evt.coordinator.decision.v2".into(),
+            "req.tester.override" => "override.tester.v2".into(),
+            kind => format!("{kind}.v1"),
+        };
+        let errors = self.contracts.lock().unwrap().check(&id, &m.to_json());
+        ensure!(errors.is_empty(), "{}", errors.join(", "));
+        match m.env.kind.as_str() {
+            "evt.builder.built"
+                if m.body["status"] == "pass"
+                    && !m.body["test"].is_null()
+                    && matches!(
+                        m.body["purpose"].as_str(),
+                        Some("ready" | "iterate" | "custom")
+                    ) =>
+            {
+                ensure!(
+                    m.env.about.as_ref().and_then(|a| a.ask.as_ref()).is_some(),
+                    "missing original ask"
+                );
+            }
+            "evt.coordinator.decision"
+                if m.body["state"] == "applied"
+                    && matches!(m.body["action"].as_str(), Some("landed" | "closed")) =>
+            {
+                ensure!(
+                    m.env
+                        .about
+                        .as_ref()
+                        .is_some_and(|a| a.repo.is_some() && a.issue.is_some()),
+                    "missing decision task"
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+#[async_trait]
+impl Unit for Tester {
+    async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        vec![hgl_ai_kit::Check::ok("tester", &self.jobs.lane.cfg.host)]
+    }
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        if let Err(e) = self.check(m) {
+            return Reply::refused(e.to_string());
+        }
+        self.jobs
+            .request(ctx.hub.clone(), m)
+            .await
+            .unwrap_or_else(|e| Reply::refused(e.to_string()))
+    }
+    async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
+        if let Err(e) = self.check(m) {
+            return WayOutcome::Refused(e.to_string());
+        }
+        match self.jobs.way(ctx.hub.clone(), m, ov).await {
+            Ok(c) => WayOutcome::Done(c),
+            Err(e) => WayOutcome::Refused(e.to_string()),
+        }
+    }
+    async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
+        if let Err(e) = self.check(m) {
+            return Handled::Refused(e.to_string());
+        }
+        match self.jobs.handle(ctx.hub.clone(), m).await {
+            Ok(()) => Handled::Done,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+}
+
+async fn acquire<'a>(
+    slots: &'a tokio::sync::Semaphore,
+    cancel: &Cancel,
+) -> Result<tokio::sync::SemaphorePermit<'a>> {
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let wake = stop.clone();
+    let _hook = cancel.hook(move || wake.notify_one());
+    tokio::select! {
+        biased;
+        _=stop.notified()=>bail!("ended"),
+        permit=slots.acquire()=>Ok(permit?)
+    }
+}
+pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for name in h.doc_keys(PREFIX).await? {
+        if let Some(d) = h.doc_get(&name).await? {
+            out.push(d.value);
+        }
+    }
+    Ok(out)
+}
+use crate::{
+    build::{BuildStatus, ReuseKind, StepStatus, Summary},
+    exec::Cancel,
+    lane::{self, Lane, field, task},
+    plan,
+};
+mod admission;
+mod progress;
+mod publish;
+#[cfg(all(test, feature = "integration"))]
+mod recovery_tests;
+
+type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
+enum Recovery {
+    Run,
+    Finish(Box<Result<Summary>>),
+    Replacement(Value),
+}
+
+// Set the first deadline before spawning background work. A stop can
+// interrupt a wait, but must not cancel a write already in progress.
+async fn retry_on_clock<T, F: Future<Output = Result<T>>>(
+    clock: Arc<dyn hgl_ai_kit::Clock>,
+    start: hgl_ai_kit::Time,
+    id: &str,
+    stop: impl Future<Output = T>,
+    mut attempt: impl FnMut() -> F,
+) -> T {
+    let mut delay = chrono::Duration::seconds(1);
+    let mut next = start + delay;
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut stop => return result,
+            _ = clock.until(next) => {}
+        }
+        match attempt().await {
+            Ok(value) => return value,
+            Err(e) => tracing::warn!(%id,%e,"still recovering run"),
+        }
+        delay = (delay * 2).min(chrono::Duration::minutes(1));
+        next = clock.now() + delay;
+    }
+}
+
+// A delivery can resume after the override took effect but before the
+// kit recorded its answer. Retry reads and idempotent operations only.
+async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
+    h: &dyn Hub,
+    id: &str,
+    operation: impl Fn() -> F,
+) -> Result<T> {
+    let attempt = || async {
+        match operation().await {
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<HubError>(),
+                    Some(HubError::Unreachable { .. })
+                ) =>
+            {
+                Err(e)
+            }
+            result => Ok(result),
+        }
+    };
+    match attempt().await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::warn!(%id, %e, "override needs recovery");
+            let clock = h.clock();
+            let start = clock.now();
+            retry_on_clock(clock, start, id, std::future::pending(), attempt).await
+        }
+    }
+}
+
+// The kit binds the request ID to the fixed envelope and body. Preserve
+// the original value under that same ID before changing the run, even
+// if the kit's later override record write is lost.
+async fn override_before(h: &dyn Hub, request: &str, run: &Value) -> Result<Value> {
+    let name = format!("doc.tester.override-before.{request}");
+    match h.doc_create(&name, run.clone()).await {
+        Ok(_) => Ok(run.clone()),
+        Err(HubError::Conflict { .. }) => {
+            let saved = h.doc_get(&name).await?.context("missing original run")?;
+            ensure!(saved.value["id"] == run["id"], "override names another run");
+            Ok(saved.value)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[derive(Clone)]
+pub struct Worker {
+    lane: Arc<Lane>,
+    active: Active,
+    slots: Arc<tokio::sync::Semaphore>,
+    tasks: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>>>,
+    // A replacement owns its id from the leader write through creation,
+    // including any interval where the write's outcome is unknown.
+    // Startup restores these reservations from the leaders before serving.
+    intake: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
+    stop: tokio::sync::watch::Sender<bool>,
+    serving: Arc<std::sync::atomic::AtomicBool>,
+}
+fn closed(t: &Value) -> String {
+    format!("doc.tester.closed.{}", hex::encode(t.to_string()))
+}
+impl Worker {
+    pub fn new(lane: Lane) -> Self {
+        let slots = lane.cfg.resources.concurrency.max(1) as usize;
+        Self {
+            lane: Arc::new(lane),
+            active: Default::default(),
+            tasks: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            intake: Default::default(),
+            serving: Default::default(),
+            stop: tokio::sync::watch::channel(false).0,
+        }
+    }
+    pub async fn start(&self, h: Bus) -> Result<()> {
+        let launcher = self.lane.launcher.clone();
+        let survey = tokio::task::spawn_blocking(move || launcher.take_over()).await??;
+        ensure!(
+            survey.live == 0 && survey.unproven.is_empty(),
+            "cap takeover incomplete, retaining run claims"
+        );
+        let rows = records(h.as_ref()).await?;
+        for r in rows.iter().filter(|r| r["host"] == self.lane.cfg.host) {
+            let Ok(id) = field(r, "id") else { continue };
+            if r["status"] != "queued"
+                && let Err(e) = self.recover(h.as_ref(), id).await
+            {
+                tracing::warn!(%id,%e,"run needs recovery");
+                self.retry(h.clone(), id.into(), Recovery::Run);
+            }
+            if r["replacement"].is_object() {
+                let next = field(&r["replacement"], "id")?;
+                self.intake.lock().await.insert(next.into());
+                self.submit_replacement(h.clone(), next, r["replacement"].clone())
+                    .await;
+            }
+        }
+        self.serving
+            .store(true, std::sync::atomic::Ordering::Release);
+        for r in records(h.as_ref()).await? {
+            if r["host"] == self.lane.cfg.host && r["status"] == "queued" {
+                self.dispatch(h.clone(), field(&r, "id")?.into())
+            }
+        }
+        Ok(())
+    }
+    async fn recover(&self, h: &dyn Hub, id: &str) -> Result<()> {
+        let r = get(h, id).await?.value;
+        if pending(&r) {
+            let lane = self.lane.clone();
+            let result = tokio::task::spawn_blocking(move || lane.saved_result(&r))
+                .await??
+                .context("tester restarted");
+            self.finish(h, id, &result).await
+        } else {
+            self.complete(h, &r).await
+        }
+    }
+
+    // One failed delivery must not hold a slot or block other runs. Retry
+    // from the durable flags, using the hub clock even in the scripted tier.
+    fn retry(&self, h: Bus, id: String, work: Recovery) {
+        let worker = self.clone();
+        let mut stop = self.stop.subscribe();
+        let clock = h.clock();
+        let start = clock.now();
+        tokio::spawn(async move {
+            retry_on_clock(
+                clock,
+                start,
+                &id,
+                async {
+                    let _ = stop.wait_for(|s| *s).await;
+                },
+                || async {
+                    match &work {
+                        Recovery::Finish(outcome) => worker.finish(h.as_ref(), &id, outcome).await,
+                        Recovery::Run => worker.recover(h.as_ref(), &id).await,
+                        Recovery::Replacement(run) => {
+                            worker.submit(h.clone(), run.clone()).await.map(|_| ())
+                        }
+                    }
+                },
+            )
+            .await
+        });
+    }
+
+    pub async fn drained(&self) {
+        loop {
+            let next = self.active.lock().unwrap().values().next().cloned();
+            let Some((_, mut done)) = next else { return };
+            let _ = done.wait_for(|v| *v).await;
+        }
+    }
+    pub async fn shutdown(&self) {
+        self.stop.send_replace(true);
+        self.serving
+            .store(false, std::sync::atomic::Ordering::Release);
+        for (cancel, _) in self.active.lock().unwrap().values() {
+            cancel.cancel()
+        }
+        self.drained().await;
+    }
+    fn check_submission(r: &Value) -> Result<&str> {
+        let id = field(r, "id")?;
+        crate::build::check_build_id(id)?;
+        ensure!(
+            serde_json::to_vec(r)?.len() <= RUN_LIMIT - (64 << 10),
+            "test request leaves no space for results"
+        );
+        Ok(id)
+    }
+
+    async fn submit_replacement(&self, h: Bus, id: &str, run: Value) {
+        if let Err(e) = self.submit(h.clone(), run.clone()).await {
+            tracing::warn!(%id,%e,"committed replacement needs recovery");
+            self.retry(h, id.into(), Recovery::Replacement(run));
+        }
+    }
+
+    async fn submit(&self, h: Bus, r: Value) -> Result<Reply> {
+        let id = Self::check_submission(&r)?;
+        let mut reserved = self.intake.lock().await;
+        ensure!(
+            !reserved.contains(id) || r["replaces"].is_string(),
+            "replacement id reserved"
+        );
+        let mut reply = Reply {
+            value: Some(json!({"id":id})),
+            ..Reply::accepted()
+        };
+        match h.doc_create(&key(id), r.clone()).await {
+            Ok(_) => self.dispatch(h, id.into()),
+            Err(HubError::Conflict { .. }) => {
+                let old = get(h.as_ref(), id).await?.value;
+                ensure!(
+                    plan::same_ask(&old["asked"], &r["asked"])
+                        && old["replaces"] == r["replaces"]
+                        && old["retry_of"] == r["retry_of"]
+                        && old["retry_request"] == r["retry_request"],
+                    "run id is already taken"
+                );
+                if old["status"] == "queued" {
+                    self.dispatch(h, id.into())
+                }
+                reply.repeated = true;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        reserved.remove(id);
+        Ok(reply)
+    }
+    fn dispatch(&self, h: Bus, id: String) {
+        let mut active = self.active.lock().unwrap();
+        if !self.serving.load(std::sync::atomic::Ordering::Acquire) || active.contains_key(&id) {
+            return;
+        }
+        let cancel = Cancel::default();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        active.insert(id.clone(), (cancel.clone(), rx));
+        let worker = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
+                tracing::warn!(%id,%e,"test run needs recovery");
+                worker.finish_job(h, &id, Err(e)).await;
+            }
+            worker.active.lock().unwrap().remove(&id);
+            tx.send_replace(true);
+        });
+    }
+    fn tree_lock(&self, t: &Value) -> Arc<tokio::sync::Semaphore> {
+        let mut locks = self.tasks.lock().unwrap();
+        locks.retain(|_, w| w.strong_count() != 0);
+        let entry = locks.entry(t.to_string()).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Semaphore::new(1));
+        *entry = Arc::downgrade(&lock);
+        lock
+    }
+    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
+        let mut d = get(h.as_ref(), id).await?;
+        if d.value["status"] != "queued" {
+            return Ok(());
+        }
+        ensure!(d.value["host"] == self.lane.cfg.host, "wrong test host");
+        let _live = self.lane.live.register(id, d.revision.0)?;
+        d.value["status"] = "running".into();
+        d.value["starting"] = true.into();
+        d.value["started_at"] = utc_stamp(h.clock().now()).into();
+        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        let r = &d.value;
+        publish::started(h.as_ref(), r).await?;
+        d.value["sent_start"] = true.into();
+        d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+        let r = &d.value;
+        ensure!(r["kind"] != "rehearsal", "rehearsals retired");
+        ensure!(lane::compatible(r), "no tester for this platform");
+        if let Some(t) = task(r) {
+            ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended")
+        }
+        let b = lane::build(h.as_ref(), field(r, "build")?).await?;
+        ensure!(
+            b["unit"] == r["unit"]
+                && b["repo"] == r["repo"]
+                && b["head"] == r["head"]
+                && b["base_sha"] == r["base_sha"]
+                && lane::compatible(&b),
+            "different build"
+        );
+        ensure!(b["replaced"].is_null(), "build replaced");
+        if r["kind"] == "release" && r["purpose"] != "nightly" {
+            let name = crate::admit::identity(r, &b);
+            d.value["fingerprint"] = name.clone().into();
+            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+            if let Some((leader, how)) =
+                admission::admit(h.as_ref(), &d.value, &name, cancel).await?
+            {
+                let own: Summary = serde_json::from_value(d.value)?;
+                let answer = crate::admit::answer(own, &leader, how, h.clock().now());
+                self.finish_job(h, id, Ok(answer)).await;
+                return Ok(());
+            }
+        }
+        let r = &d.value;
+        let lock = task(r).map(|t| self.tree_lock(&t));
+        let _tree = match &lock {
+            Some(l) => Some(acquire(l, cancel).await?),
+            None => None,
+        };
+        let _slot = acquire(&self.slots, cancel).await?;
+        ensure!(!cancel.is_cancelled(), "ended");
+        let lane = self.lane.clone();
+        let record = r.clone();
+        let mut taken = get(h.as_ref(), id).await?;
+        taken.value["taking"] = true.into();
+        h.doc_update(&taken.name, taken.value, taken.revision)
+            .await?;
+        self.check_open(h.as_ref(), r, cancel).await?;
+        let guard = cancel.clone();
+        let dir = tokio::task::spawn_blocking(move || {
+            ensure!(!guard.is_cancelled(), "ended");
+            lane.take(&record)
+        })
+        .await??;
+        let result = async {
+            let job = self.lane.prepare(h.as_ref(), r, dir, cancel).await?;
+            let mut updated = get(h.as_ref(), id).await?;
+            updated.value["recipe_rev"] = json!(job.meta.recipe_rev);
+            updated.value["flakes"] = json!(job.recipe.flakes.unwrap_or_default());
+            h.doc_update(&updated.name, updated.value, updated.revision)
+                .await?;
+            self.check_open(h.as_ref(), r, cancel).await?;
+            self.execute(h.clone(), r, job, cancel.clone()).await
+        }
+        .await;
+        self.finish_job(h, id, result).await;
+        Ok(())
+    }
+
+    // A failed write or release is not a new test outcome. Retry the same
+    // result until the final record has committed and publication succeeds.
+    async fn finish_job(&self, h: Bus, id: &str, result: Result<Summary>) {
+        if self.finish(h.as_ref(), id, &result).await.is_err()
+            && let Err(e) = self.finish(h.as_ref(), id, &result).await
+        {
+            tracing::warn!(%id,%e,"publication needs recovery");
+            self.retry(h, id.into(), Recovery::Finish(Box::new(result)));
+        }
+    }
+    async fn check_open(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<()> {
+        if let Some(t) = task(r) {
+            ensure!(h.doc_get(&closed(&t)).await?.is_none(), "ended");
+        }
+        ensure!(!self.lane.launcher.fenced(), "cap recovery required");
+        ensure!(!cancel.is_cancelled(), "ended");
+        Ok(())
+    }
+
+    async fn finish(&self, h: &dyn Hub, id: &str, result: &Result<Summary>) -> Result<()> {
+        let d = get(h, id).await?;
+        let mut r = d.value;
+        if !pending(&r) {
+            return self.complete(h, &r).await;
+        }
+        // Order a pending outcome against the coordinator's tombstone.
+        // A restarted or retrying run may no longer have a cancellation hook.
+        let (guard, was_closed) = if let Some(t) = task(&r) {
+            let guard = self.intake.lock().await;
+            (Some(guard), h.doc_get(&closed(&t)).await?.is_some())
+        } else {
+            (None, false)
+        };
+        let cancelled = was_closed
+            || self
+                .active
+                .lock()
+                .unwrap()
+                .get(id)
+                .is_some_and(|(c, _)| c.is_cancelled());
+        let ended = anyhow::anyhow!("ended");
+        let result = if cancelled {
+            if let Ok(summary) = result {
+                r["tests"] = json!(crate::summary::bounded(summary).tests);
+            }
+            Err(&ended)
+        } else {
+            result.as_ref()
+        };
+        match result {
+            Ok(s) => {
+                let bounded = crate::summary::bounded(s);
+                let mut summary = serde_json::to_value(&bounded)?;
+                summary["tests"] = json!(bounded.tests);
+                for k in [
+                    "steps",
+                    "status",
+                    "wall_ms",
+                    "tests",
+                    "errors_total",
+                    "errors",
+                    "warnings",
+                    "warnings_total",
+                    "total_steps",
+                    "reused",
+                    "reason",
+                    "recipe_rev",
+                    "not_run_cause",
+                ] {
+                    if let Some(v) = summary.get(k) {
+                        r[k] = v.clone()
+                    }
+                }
+                if s.status == BuildStatus::Fail {
+                    r["kept"] = true.into()
+                }
+                if !judged(&r) {
+                    r["reason"] = crate::redact::single_line(
+                        &bounded
+                            .not_run_reason()
+                            .unwrap_or_else(|| "tests could not run".into()),
+                        240,
+                    )
+                    .into()
+                }
+            }
+            Err(e) => {
+                let reason = crate::redact::single_line(&e.to_string(), 240);
+                r["status"] = "not-run".into();
+                if matches!(reason.as_str(), "ended" | "tester restarted") {
+                    r["not_run_cause"] = "ended".into()
+                }
+                if reason == "no tester for this platform" {
+                    r["not_run_cause"] = "no-tester".into()
+                }
+                r["reason"] = reason.into();
+            }
+        }
+        r["ended_at"] = utc_stamp(h.clock().now()).into();
+        fit_result(&mut r)?;
+        h.doc_update(&d.name, r.clone(), d.revision).await?;
+        drop(guard);
+        self.complete(h, &r).await
+    }
+
+    async fn complete(&self, h: &dyn Hub, r: &Value) -> Result<()> {
+        let id = field(r, "id")?;
+        if r["published"] == true {
+            return Ok(());
+        }
+        if r["taking"] == true {
+            ensure!(
+                !self.lane.launcher.fenced(),
+                "cap recovery required, retaining claim"
+            );
+            if r["freed"] != true
+                && let Some(t) = task(r)
+            {
+                let lane = self.lane.clone();
+                let run = id.to_owned();
+                tokio::task::spawn_blocking(move || lane.free(&t, &run)).await??;
+                publish::mark(h, id, "freed").await?;
+            }
+        }
+        let mut r = r.clone();
+        if r["starting"] == true && r["sent_start"] != true {
+            publish::started(h, &r).await?;
+            publish::mark(h, id, "sent_start").await?;
+            r["sent_start"] = true.into();
+        }
+        publish::settle(h, &r).await?;
+        if task(&r).is_none() && r["status"] == "pass" && r["taking"] == true {
+            let logs = self.lane.cfg.root.join("logs");
+            if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
+                lane::prune_logs(&logs, 100);
+            }
+        }
+        Ok(())
+    }
+    async fn end(&self, h: &dyn Hub, id: &str) -> Result<Doc> {
+        let active = self.active.lock().unwrap().get(id).cloned();
+        if let Some((cancel, mut done)) = active {
+            cancel.cancel();
+            let _ = done.wait_for(|v| *v).await;
+        }
+        let d = get(h, id).await?;
+        ensure!(
+            d.value["host"] == self.lane.cfg.host,
+            "only the owner can end a run"
+        );
+        if pending(&d.value) {
+            self.finish(h, id, &Err(anyhow::anyhow!("ended"))).await?;
+            return get(h, id).await;
+        }
+        Ok(d)
+    }
+    async fn fresh(&self, h: Bus, m: &Message, old: &Value) -> Result<Value> {
+        ensure!(
+            judged(old) && old["kind"] == "release",
+            "no verdict to replace"
+        );
+        let read_leader = || get(h.as_ref(), work(old));
+        // Serialize a successful read with submission, releasing intake
+        // between attempts if the hub is unavailable.
+        let (mut reserved, mut leader) = retry_unreachable(h.as_ref(), work(old), || async {
+            let guard = self.intake.lock().await;
+            Ok((guard, read_leader().await?))
+        })
+        .await?;
+        if leader.value["replaced"].is_null() {
+            let id = next_id(m, "fresh");
+            ensure!(
+                !reserved.contains(&id) && h.doc_get(&key(&id)).await?.is_none(),
+                "replacement id taken"
+            );
+            let mut r = plan::repeat(h.as_ref(), &id, old);
+            r["replaces"] = leader.value["id"].clone();
+            Self::check_submission(&r)?;
+            leader.value["replaced"] = json!({"by":id,"override":m.env.id});
+            leader.value["replacement"] = r;
+            ensure!(
+                serde_json::to_vec(&leader.value)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
+                "replacement exceeds hub document limit"
+            );
+            // This write invalidates the verdict and commits the frozen
+            // successor together. The kit must never record a refusal
+            // just because the subsequent create needs another attempt.
+            if let Err(e) = h
+                .doc_update(&leader.name, leader.value.clone(), leader.revision)
+                .await
+            {
+                // The kit records even a refusal for replay. Keep this id
+                // reserved, but let unrelated intake proceed while we wait
+                // for a definitive read of the leader.
+                reserved.insert(id.clone());
+                drop(reserved);
+                leader = match read_leader().await {
+                    Ok(current) => current,
+                    Err(read) => {
+                        tracing::warn!(%id, %e, %read, "replacement commit uncertain");
+                        let clock = h.clock();
+                        let start = clock.now();
+                        retry_on_clock(clock, start, &id, std::future::pending(), read_leader).await
+                    }
+                };
+                reserved = self.intake.lock().await;
+                reserved.remove(&id);
+                if leader.value["replaced"].is_null() {
+                    return Err(e.into());
+                }
+            }
+        }
+        ensure!(
+            leader.value["replaced"]["override"] == m.env.id,
+            "already replaced"
+        );
+        let run = leader.value["replacement"].take();
+        let id = field(&run, "id")?.to_owned();
+        if reserved.insert(id.clone()) {
+            drop(reserved);
+            self.submit_replacement(h, &id, run).await;
+        }
+        Ok(json!({"id":id}))
+    }
+
+    async fn again(&self, h: Bus, m: &Message, old: &Value) -> Result<Reply> {
+        let leader = get(h.as_ref(), work(old)).await?;
+        ensure!(
+            !pending(old) && (!judged(old) || leader.value["replaced"].is_object()),
+            "run is still in force"
+        );
+        // The delivery time, deadline and reply inbox can all change.
+        // Bind the first run id before creating any executable work.
+        let name = format!("doc.tester.again.{}", m.env.id);
+        let ask = json!({"env":m.env.fixed(),"body":m.body});
+        let proposed = next_id(m, "again");
+        let id = match h.doc_create(&name, json!({"id":proposed,"ask":ask})).await {
+            Ok(_) => proposed,
+            Err(HubError::Conflict { .. }) => {
+                let first = h.doc_get(&name).await?.context("missing retry binding")?;
+                ensure!(first.value["ask"] == ask, "request id names another retry");
+                field(&first.value, "id")?.to_owned()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut r = plan::repeat(h.as_ref(), &id, old);
+        r["retry_of"] = old["id"].clone();
+        r["retry_request"] = m.env.id.clone().into();
+        self.submit(h, r).await
+    }
+    async fn request(&self, h: Bus, m: &Message) -> Result<Reply> {
+        match m.env.kind.as_str() {
+            "req.tester.run" => {
+                let r = plan::request(h.as_ref(), &self.lane.cfg.host, m).await?;
+                self.submit(h, r).await
+            }
+            "req.tester.again" => {
+                let d = get(h.as_ref(), field(&m.body, "id")?).await?;
+                self.again(h, m, &d.value).await
+            }
+            "req.tester.log" => {
+                let d = get(h.as_ref(), field(&m.body, "id")?).await?;
+                let leader = get(h.as_ref(), work(&d.value)).await?.value;
+                ensure!(leader["host"] == self.lane.cfg.host, "wrong log host");
+                if leader["gone"] == true {
+                    return Ok(Reply::value(
+                        json!({"gone":"with-task","task":task(&leader)}),
+                    ));
+                }
+                let bytes = self.lane.log(field(&leader, "id")?, &m.body)?;
+                Ok(Reply::value(json!({"data":STANDARD.encode(bytes)})))
+            }
+            _ => bail!("unknown request"),
+        }
+    }
+    async fn way(&self, h: Bus, m: &Message, ov: &Override) -> Result<Changed> {
+        let id = field(&m.body["item"], "id")?;
+        let d = retry_unreachable(h.as_ref(), id, || get(h.as_ref(), id)).await?;
+        let before = retry_unreachable(h.as_ref(), id, || {
+            override_before(h.as_ref(), &m.env.id, &d.value)
+        })
+        .await?;
+        let mut change = Changed {
+            before: Some(before),
+            ..Changed::default()
+        };
+        match ov.way.as_str() {
+            "end" => {
+                let ended = retry_unreachable(h.as_ref(), id, || self.end(h.as_ref(), id)).await?;
+                change.revision = Some(ended.revision.0);
+                change.after = Some(ended.value)
+            }
+            "fresh" => {
+                change.after = Some(self.fresh(h, m, &d.value).await?);
+                change.set_aside.push("reuse".into());
+            }
+            _ => bail!("unknown override"),
+        }
+        Ok(change)
+    }
+    async fn handle(&self, h: Bus, m: &Message) -> Result<()> {
+        let b = &m.body;
+        match m.env.kind.as_str() {
+            "evt.builder.built" if b["status"] == "pass" && b["test"].is_object() => {
+                let id = next_id(m, field(b, "id")?);
+                let r = plan::event(h.as_ref(), &self.lane.cfg.host, &id, m, b)?;
+                self.submit(h, r).await?;
+            }
+            "evt.scheduler.tick" if b["schedule"] == "nightly" => {
+                let mut newest = std::collections::BTreeMap::new();
+                for name in h.doc_keys("doc.builder.build.").await? {
+                    let Some(doc) = h.doc_get(&name).await? else {
+                        continue;
+                    };
+                    let build = doc.value;
+                    if build["purpose"] != "artifact"
+                        || build["status"] != "pass"
+                        || !lane::compatible(&build)
+                        || !build["replaced"].is_null()
+                    {
+                        continue;
+                    }
+                    let k = (
+                        field(&build, "repo")?.to_owned(),
+                        field(&build, "unit")?.to_owned(),
+                    );
+                    let stamp = (
+                        field(&build, "started_at")?.to_owned(),
+                        field(&build, "id")?.to_owned(),
+                    );
+                    if newest.get(&k).is_none_or(|(s, _)| &stamp > s) {
+                        newest.insert(k, (stamp, build));
+                    }
+                }
+                for (_, ((_, build), b)) in newest {
+                    let id = next_id(m, &build);
+                    let r = plan::event(h.as_ref(), &self.lane.cfg.host, &id, m, &b)?;
+                    self.submit(h.clone(), r).await?;
+                }
+            }
+            "evt.coordinator.decision"
+                if b["state"] == "applied"
+                    && matches!(b["action"].as_str(), Some("landed" | "closed")) =>
+            {
+                let a = m.env.about.as_ref().context("no task")?;
+                let t = json!({"repo":a.repo,"issue":a.issue});
+                let lock = self.intake.lock().await;
+                let mut ids = Vec::new();
+                for r in records(h.as_ref()).await? {
+                    if task(&r).as_ref() == Some(&t)
+                        && r["host"] == self.lane.cfg.host
+                        && r["gone"] != true
+                    {
+                        ids.push(field(&r, "id")?.to_owned());
+                    }
+                }
+                // Fence every launch before publishing closure. Do not wait
+                // for any tree, child or release while holding intake.
+                let hooks: Vec<_> = {
+                    let active = self.active.lock().unwrap();
+                    ids.iter()
+                        .filter_map(|id| active.get(id).map(|(c, _)| c.begin_cancel()))
+                        .collect()
+                };
+                let tombstone = h.doc_create(&closed(&t), t.clone()).await;
+                drop(lock);
+                for hook in hooks {
+                    hook();
+                }
+                match tombstone {
+                    Ok(_) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                for id in &ids {
+                    let d = self.end(h.as_ref(), id).await?;
+                    if d.value["taking"] == true
+                        && d.value["freed"] != true
+                        && d.value["published"] != true
+                    {
+                        self.complete(h.as_ref(), &d.value).await?;
+                    }
+                }
+                if !ids.is_empty() {
+                    ensure!(!self.lane.launcher.fenced(), "cap recovery required");
+                    let lane = self.lane.clone();
+                    if tokio::task::spawn_blocking(move || lane.remove(&t)).await?? {
+                        for id in ids {
+                            let mut d = get(h.as_ref(), &id).await?;
+                            d.value["gone"] = true.into();
+                            d.value["kept"] = false.into();
+                            h.doc_update(&d.name, d.value, d.revision).await?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::examples::Examples;
+    use hgl_ai_kit::testing::player::{Player, UnitToml};
+
+    #[tokio::test(start_paused = true)]
+    async fn competing_renewals_bind_one_retry_and_reject_a_different_ask() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let hub = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(
+            json!({"host":"test-a","root":root.path(),"contracts":"unused","tree":"unused"}),
+        )
+        .unwrap();
+        let w = Worker::new(Lane::new(cfg).unwrap());
+        let request = p
+            .contracts
+            .examples("req.tester.again.v1")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| e.file.ends_with("coordinator.json"))
+            .unwrap()
+            .value;
+        let first = Message::decode(
+            &serde_json::to_vec(&request).unwrap(),
+            hgl_ai_kit::Place::new("examples", 1),
+        )
+        .unwrap();
+        let id = field(&first.body, "id").unwrap();
+        let old = json!({"id":id,"status":"not-run"});
+        hub.doc_create(&key(id), old.clone()).await.unwrap();
+        let mut renewed = first.clone();
+        renewed.env.time += chrono::Duration::seconds(1);
+        let (a, b) = tokio::join!(
+            w.request(hub.clone(), &first),
+            w.request(hub.clone(), &renewed)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.value, b.value);
+        assert_ne!(a.repeated, b.repeated);
+        renewed.env.sender = "deploy".into();
+        let err = w.request(hub.clone(), &renewed).await.unwrap_err();
+        assert_eq!(err.to_string(), "request id names another retry");
+        assert_eq!(records(hub.as_ref()).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_outcome_write_retains_the_result_in_memory_and_across_restart() {
+        use hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES;
+        let examples = Examples::new();
+        let manifest = UnitToml::load(&examples.manifest()).unwrap();
+        for restart in [false, true] {
+            let mut p = Player::new(&examples.roots()).unwrap();
+            let hub = p.connect("tester");
+            let ready = p
+                .contracts
+                .examples("doc.tester.run.v1")
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|e| e.file.ends_with("ready-from-built.json"))
+                .unwrap()
+                .value;
+            let id = field(&ready, "id").unwrap();
+            let mut run = plan::repeat(hub.as_ref(), id, &ready);
+            run["status"] = "running".into();
+            run["recipe_rev"] = ready["recipe_rev"].clone();
+            run["taking"] = true.into();
+            let dir = tempfile::tempdir().unwrap();
+            let worker = || {
+                let cfg = serde_json::from_value(
+                    json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
+                )
+                .unwrap();
+                Worker::new(Lane::new(cfg).unwrap())
+            };
+            let w = worker();
+            let logs = w.lane.take(&run).unwrap();
+            let mut summary: Summary = serde_json::from_value(ready.clone()).unwrap();
+            if restart {
+                summary.status = BuildStatus::Fail;
+                summary.steps[0].status = StepStatus::Fail;
+            }
+            summary.steps[0].artifacts = (1..=1000)
+                .flat_map(|n| {
+                    (0..39).map(move |i| format!("artifacts/unit/{n}/0/suite-report-{i}.xml"))
+                })
+                .collect();
+            assert!(serde_json::to_vec(&summary).unwrap().len() > MAX_MESSAGE_BYTES);
+            crate::store::write_final(&logs, &summary).unwrap();
+            hub.doc_create(&key(id), run).await.unwrap();
+            p.hub.cut(&key(id), 0);
+            if restart {
+                assert!(w.finish(hub.as_ref(), id, &Ok(summary)).await.is_err());
+                assert_eq!(
+                    get(hub.as_ref(), id).await.unwrap().value["status"],
+                    "running"
+                );
+                drop(w);
+                worker().start(hub.clone()).await.unwrap();
+            } else {
+                w.finish_job(hub.clone(), id, Ok(summary)).await;
+            }
+            let expected = if restart { "fail" } else { "pass" };
+            let record = get(hub.as_ref(), id).await.unwrap().value;
+            assert_eq!(record["status"], expected);
+            assert_eq!(record["published"], true);
+            assert!(serde_json::to_vec(&record).unwrap().len() < MAX_MESSAGE_BYTES);
+            assert_eq!(
+                crate::store::read_status(&logs).unwrap().steps[0]
+                    .artifacts
+                    .len(),
+                39_000
+            );
+            let mut sent = Vec::new();
+            for event in p.hub.stored() {
+                assert!(event.bytes.len() <= MAX_MESSAGE_BYTES);
+                let m = event.decode().unwrap();
+                if m.env.kind != "evt.tester.run" {
+                    assert_eq!(m.body["status"], expected);
+                    sent.push(m.env.kind);
+                }
+            }
+            assert_eq!(sent, ["evt.tester.verdict", "note.test"]);
+            let errors = p.check_published(&manifest);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn encoded_size_limit_keeps_all_suite_outcomes() {
+        let rows = (0..4000)
+            .map(|i| json!({"name":format!("suite-{i}"),"status":"fail","reason":"x".repeat(300)}))
+            .collect::<Vec<_>>();
+        let mut run = json!({"steps":rows,"status":"fail"});
+        assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
+        fit_result(&mut run).unwrap();
+        assert!(serde_json::to_vec(&run).unwrap().len() <= RUN_LIMIT);
+        assert_eq!(run["steps"].as_array().unwrap().len(), 4000);
+        assert_eq!(
+            run["steps"][3999],
+            json!({"name":"suite-3999","status":"fail"})
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn takeover_keeps_tree_claim_and_queued_work_until_cap_is_proven() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let hub = p.connect("tester");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(
+            json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
+        )
+        .unwrap();
+        let lane = Lane::new(cfg).unwrap();
+        let records = lane.launcher.records().unwrap().clone();
+        use crate::exec::record::{Container, Record};
+        let held = records
+            .create(Record {
+                nonce: crate::exec::launch::new_nonce().unwrap(),
+                what: "step".into(),
+                owner: std::process::id(),
+                container: Container::Cap {
+                    pid: std::process::id(),
+                    leader: u64::MAX,
+                },
+                roots: vec![],
+            })
+            .unwrap();
+        drop(held);
+        let worker = Worker::new(lane);
+        let running = "20261218-111111-111111";
+        let queued = "20261218-111111-222222";
+        for (id, status) in [(running, "running"), (queued, "queued")] {
+            hub.doc_create(&key(id),json!({"id":id,"host":"test-a","repo":"demo","about":{"issue":12},"status":status,"taking":status=="running"})).await.unwrap();
+        }
+        assert!(worker.start(hub.clone()).await.is_err());
+        assert_eq!(records.dead().unwrap().len(), 1);
+        assert_eq!(
+            get(hub.as_ref(), running).await.unwrap().value["status"],
+            "running"
+        );
+        assert_eq!(
+            get(hub.as_ref(), queued).await.unwrap().value["status"],
+            "queued"
+        );
+        assert!(p.hub.stored().is_empty());
+    }
+
+    #[cfg(feature = "integration")]
+    #[tokio::test]
+    async fn closure_fences_all_launches_before_joining_and_releases_intake() {
+        let examples = Examples::new();
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let cfg=serde_json::from_value(json!({"host":"test-a","root":root.path(),"tree":std::path::Path::new("tests/support/tree").canonicalize().unwrap(),"contracts":"unused"})).unwrap();
+        let worker = Worker::new(Lane::new(cfg).unwrap());
+        let mut signal = Vec::new();
+        let mut done = Vec::new();
+        let ids = ["20261218-111111-111111", "20261218-111111-222222"];
+        for id in ids {
+            let run = json!({"id":id,"host":"test-a","repo":"demo","about":{"issue":12},"kind":"release","status":"running"});
+            h.doc_create(&key(id), run).await.unwrap();
+            let cancel = Cancel::default();
+            let called = Arc::new(tokio::sync::Notify::new());
+            let wake = called.clone();
+            signal.push((called, cancel.hook(move || wake.notify_one())));
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            worker
+                .active
+                .lock()
+                .unwrap()
+                .insert(id.into(), (cancel, rx));
+            done.push(tx);
+        }
+        let mut close = p
+            .contracts
+            .examples("evt.coordinator.decision.v2")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| e.file.ends_with("assign.json"))
+            .unwrap()
+            .value;
+        close["env"]["about"] = json!({"repo":"demo","issue":12});
+        close["body"]["action"] = "closed".into();
+        let m = Message::decode(
+            &serde_json::to_vec(&close).unwrap(),
+            hgl_ai_kit::Place::new("examples", 1),
+        )
+        .unwrap();
+        let w = worker.clone();
+        let bus = h.clone();
+        let cleanup = tokio::spawn(async move { w.handle(bus, &m).await });
+        for (called, _) in &signal {
+            called.notified().await;
+        }
+        let late = json!({"repo":"demo","about":{"issue":12}});
+        assert!(
+            worker
+                .check_open(h.as_ref(), &late, &Cancel::default())
+                .await
+                .is_err()
+        );
+        let unrelated = json!({"id":"20261218-111111-333333","status":"queued","host":"test-a","repo":"demo","about":{"issue":13}});
+        worker.submit(h.clone(), unrelated).await.unwrap();
+        for tx in done {
+            tx.send_replace(true);
+        }
+        cleanup.await.unwrap().unwrap();
+        for id in ids {
+            let doc = get(h.as_ref(), id).await.unwrap();
+            assert_eq!(doc.value["status"], "not-run");
+            assert_eq!(doc.value["gone"], true);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_finishes_only_missing_sends_and_ends_interrupted_runs() {
+        let examples = Examples::new();
+        let mut p = Player::new(&examples.roots()).unwrap();
+        let manifest = UnitToml::load(&examples.manifest()).unwrap();
+        let h = p.connect("tester");
+        let mut ready = p
+            .contracts
+            .examples("doc.tester.run.v1")
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|e| e.file.ends_with("ready-from-built.json"))
+            .unwrap()
+            .value;
+        ready["sent_end"] = true.into();
+        ready["sent_verdict"] = true.into();
+        // A persistent send failure on an unrelated run must not abort startup.
+        let mut broken = ready.clone();
+        broken["id"] = "20261218-100000-aabbcc".into();
+        broken["sent_verdict"] = false.into();
+        p.hub.cut("evt.tester.verdict", 0);
+        p.hub.cut("evt.tester.verdict", 0);
+        h.doc_create(&key(field(&broken, "id").unwrap()), broken)
+            .await
+            .unwrap();
+        h.doc_create(&key(field(&ready, "id").unwrap()), ready.clone())
+            .await
+            .unwrap();
+        let id = "20261218-221010-eec111";
+        let mut interrupted = plan::repeat(h.as_ref(), id, &ready);
+        interrupted["status"] = "running".into();
+        h.doc_create(&key(id), interrupted).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let cfg = serde_json::from_value(
+                json!({"host":"test-a","root":dir.path(),"tree":"unused","contracts":"unused"}),
+            )
+            .unwrap();
+            let worker = Worker::new(Lane::new(cfg).unwrap());
+            worker.start(h.clone()).await.unwrap();
+            worker.shutdown().await;
+        }
+        let events: Vec<_> = p
+            .hub
+            .stored()
+            .iter()
+            .filter_map(|s| s.decode().ok())
+            .collect();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let note = events.iter().find(|e| e.env.kind == "note.test").unwrap();
+        assert_eq!(
+            note.env.about.as_ref().unwrap().ask.as_deref(),
+            ready["asked"]["event"]["ask"].as_str()
+        );
+        let ended = events
+            .iter()
+            .find(|e| e.env.kind == "evt.tester.not_run")
+            .unwrap();
+        assert_eq!(ended.body["id"], id);
+        assert_eq!(
+            get(h.as_ref(), id).await.unwrap().value["status"],
+            "not-run"
+        );
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}

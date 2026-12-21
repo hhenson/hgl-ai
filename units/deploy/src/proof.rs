@@ -14,14 +14,6 @@ pub struct Entry {
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Release {
     pub units: Map<String, Entry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rehearsal: Option<Rehearsal>,
-}
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
-pub struct Rehearsal {
-    pub run: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub deploy_build: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -35,8 +27,14 @@ pub struct Plan {
     pub main_versions: Map<String, String>,
     pub release_inputs: Map<String, Map<String, String>>,
     pub builds: Map<String, Artifact>,
+    // Latest release attempt per build, including attempts awaiting retry.
+    // Only a verdict can supply evidence for the selected attempt.
     pub runs: Map<String, String>,
     pub verdicts: Map<String, String>,
+    // A not-run or queued retry displaced by a later attempt has no
+    // verdict to keep replay or upgrade from promoting it again.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
     pub up: Map<String, Map<String, Value>>,
@@ -46,10 +44,8 @@ pub struct Plan {
     pub flight: Option<Flight>,
     pub blocked: Option<String>,
     pub seq: u64,
-    pub tick_time: String,
     pub tick: String,
     pub last_round: String,
-    pub requested: bool,
     pub main: String,
     pub health: crate::restart::FleetHealth,
 }
@@ -62,6 +58,26 @@ pub struct Artifact {
     pub passed: bool,
     pub evidence: String,
     pub seq: u64,
+}
+impl Artifact {
+    fn from_summary(b: &Value, seq: u64) -> Self {
+        Self {
+            unit: string(&b["unit"]).into(),
+            version: b["version"]
+                .as_str()
+                .unwrap_or_else(|| string(&b["head"]))
+                .into(),
+            platform: platform(b),
+            without: b["without"]
+                .as_str()
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            passed: b["status"] == "pass",
+            evidence: counted_key(b, build_key(b)),
+            seq,
+        }
+    }
 }
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct Roll {
@@ -99,32 +115,6 @@ pub fn platform(b: &Value) -> String {
     format!("{}-{arch}", string(&b["platform"]))
 }
 
-impl Release {
-    pub fn tester_set(&self) -> Result<Value> {
-        let deploy = self.units.get("deploy").context("missing deploy")?;
-        let recipe = deploy
-            .builds
-            .values()
-            .next()
-            .context("missing deploy build")?;
-        let mut units = vec![];
-        for (unit, entry) in &self.units {
-            ensure!(
-                entry.builds.keys().eq(deploy.builds.keys()),
-                "unequal platform sets for {unit}"
-            );
-            let mut builds = vec![];
-            for (key, build) in &entry.builds {
-                let (os, arch) = key.split_once('-').context("invalid platform")?;
-                let arch = if arch == "arm64" { "aarch64" } else { arch };
-                builds.push(json!({"platform":os,"arch":arch,"build":build}));
-            }
-            units.push(json!({"unit":unit,"version":entry.version,"builds":builds}));
-        }
-        Ok(json!({"units":units,"deploy":recipe}))
-    }
-}
-
 impl Plan {
     pub async fn load(h: &dyn Hub) -> Result<(Self, Revision)> {
         match h.doc_get(SET).await? {
@@ -134,6 +124,100 @@ impl Plan {
     }
     pub async fn save(&self, h: &dyn Hub, rev: Revision) -> Result<Revision> {
         put(h, SET, serde_json::to_value(self)?, rev).await
+    }
+
+    // Old writers queued not-run IDs without advancing runs[build]. No
+    // ordering survives between that attempt and the indexed verdict. Require
+    // fresh proof before ingesting later events or acting on a saved flight.
+    pub(crate) async fn restore_attempts(&mut self, h: &dyn Hub, repo: &str) -> Result<()> {
+        // Old queues also lack an index for builds that never ran. Recover
+        // missing slots without displacing any sequenced build result.
+        for (id, kind) in &self.retries {
+            if kind == "builder"
+                && !self.builds.contains_key(id)
+                && let Some(doc) = h.doc_get(&format!("doc.builder.build.{id}")).await?
+            {
+                let b = &doc.value;
+                if b["id"] == *id
+                    && b["repo"] == repo
+                    && b["purpose"] == "artifact"
+                    && matches!(string(&b["status"]), "not-run" | "stopped")
+                {
+                    self.builds.insert(id.clone(), Artifact::from_summary(b, 0));
+                }
+            }
+        }
+        // Acceptance moved the old retry into retried without updating
+        // runs. Only the unresolved end of each chain can still be waiting
+        // for an event. A document alone never supplies its verdict.
+        let dispatched: Vec<_> = self
+            .retried
+            .iter()
+            .filter(|(from, to)| {
+                !self.builds.contains_key(*from)
+                    && !self.builds.contains_key(*to)
+                    && !self.retried.contains_key(*to)
+                    && !self.retries.contains_key(*to)
+                    && !self.verdicts.contains_key(*to)
+                    && !self.superseded_runs.contains(*to)
+                    && !self.runs.values().any(|run| run == *to)
+            })
+            .map(|(from, to)| (from.clone(), to.clone()))
+            .collect();
+        for (from, to) in dispatched {
+            // The original attempt identifies the artifact even before
+            // the tester publishes the new run's document.
+            let build = if let Some(build) = retry_build(h, repo, &from).await? {
+                build
+            } else if let Some(build) = retry_build(h, repo, &to).await? {
+                build
+            } else {
+                continue;
+            };
+            if self
+                .runs
+                .get(&build)
+                .is_some_and(|id| self.retries.contains_key(id) && !self.verdicts.contains_key(id))
+            {
+                // Keep a known pending attempt eligible for retry.
+                self.superseded_runs.insert(to);
+            } else {
+                self.select_run(&build, &to);
+            }
+        }
+        let unknown: Vec<_> = self
+            .retries
+            .iter()
+            .filter(|(id, kind)| {
+                *kind == "tester"
+                    && !self.verdicts.contains_key(*id)
+                    && !self.runs.values().any(|run| run == *id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in unknown {
+            if let Some(build) = retry_build(h, repo, &id).await? {
+                self.select_run(&build, &id);
+            } else {
+                self.retries.remove(&id);
+            }
+        }
+        Ok(())
+    }
+
+    // Retire the previous retry while the event order is known. A later
+    // reader cannot infer that order from two different IDs.
+    pub(crate) fn select_run(&mut self, build: &str, id: &str) {
+        if let Some(old) = self.runs.insert(build.into(), id.into())
+            && old != id
+        {
+            if self.retries.get(&old).is_some_and(|kind| kind == "tester") {
+                self.retries.remove(&old);
+            }
+            if !self.verdicts.contains_key(&old) {
+                self.superseded_runs.insert(old);
+            }
+        }
     }
 
     pub fn ingest(&mut self, m: &Message, repo: &str) {
@@ -163,45 +247,48 @@ impl Plan {
                         .insert(head.into(), self.main_versions.clone());
                 }
             }
-            "evt.builder.built"
-                if b["repo"] == repo && b["purpose"] == "artifact" && b["version"] == b["head"] =>
+            "evt.builder.built" | "evt.builder.not_run"
+                if b["repo"] == repo
+                    && b["purpose"] == "artifact"
+                    && (m.env.kind == "evt.builder.not_run" || b["version"] == b["head"]) =>
+            {
+                let missing = m.env.kind == "evt.builder.not_run";
+                if missing {
+                    if self.builds.contains_key(id) || self.retried.contains_key(id) {
+                        return;
+                    }
+                    self.retries.insert(id.into(), "builder".into());
+                } else {
+                    self.retries.remove(id);
+                }
+                // Redelivering an old result must not promote it over a later attempt.
+                let seq = self.builds.get(id).map_or(self.seq, |a| a.seq);
+                self.builds
+                    .insert(id.into(), Artifact::from_summary(b, seq));
+            }
+            "evt.tester.verdict"
+                if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
                 self.retries.remove(id);
-                self.builds.insert(
-                    id.into(),
-                    Artifact {
-                        unit: string(&b["unit"]).into(),
-                        version: string(&b["version"]).into(),
-                        platform: platform(b),
-                        without: b["without"]
-                            .as_str()
-                            .map(String::from)
-                            .into_iter()
-                            .collect(),
-                        passed: b["status"] == "pass",
-                        evidence: build_key(b),
-                        seq: self.seq,
-                    },
-                );
-            }
-            "evt.tester.verdict" if b["repo"] == repo => {
-                self.retries.remove(id);
-                if b["purpose"] == "artifact" && b["kind"] == "release" {
-                    self.runs.insert(string(&b["build"]).into(), id.into());
+                if self
+                    .verdicts
+                    .insert(id.into(), counted_key(b, verdict_key(b, &b["word"])))
+                    .is_none()
+                {
+                    self.select_run(string(&b["build"]), id);
                 }
-                if b["kind"] == "rehearsal" || b["purpose"] == "artifact" {
-                    self.verdicts.insert(id.into(), verdict_key(b, &b["word"]));
-                }
-            }
-            "evt.builder.not_run" if b["purpose"] == "artifact" && b["repo"] == repo => {
-                self.retries.insert(id.into(), "builder".into());
             }
             "evt.tester.not_run"
-                if b["repo"] == repo
-                    && (b["purpose"] == "artifact"
-                        || self.release.rehearsal.as_ref().is_some_and(|r| r.run == id)) =>
+                if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
-                self.retries.insert(id.into(), "tester".into());
+                if !self.verdicts.contains_key(id)
+                    && !self.retries.contains_key(id)
+                    && !self.retried.contains_key(id)
+                    && !self.superseded_runs.contains(id)
+                {
+                    self.select_run(string(&b["build"]), id);
+                    self.retries.insert(id.into(), "tester".into());
+                }
             }
             "evt.bridge.drain" => {
                 self.drains
@@ -212,7 +299,6 @@ impl Plan {
             }
             "evt.scheduler.tick" => {
                 self.tick = m.env.id.clone();
-                self.tick_time = m.env.time.format("%Y%m%d-%H%M%S").to_string();
             }
             k if k.ends_with(".up") => {
                 if let Some(host) = b["host"].as_str() {
@@ -236,7 +322,22 @@ impl Plan {
         explicit: Option<&String>,
     ) -> Result<(&str, &Artifact)> {
         let (id, a) = self
-            .builds
+            .latest_attempt(unit, version, platform, explicit)
+            .with_context(|| format!("waiting for artifact {unit} {version} {platform}"))?;
+        ensure!(a.passed, "artifact {id} failed");
+        Ok((id, a))
+    }
+
+    // Retry selection needs the same attempt as the candidate even when
+    // that attempt has not produced a passing build or a test verdict yet.
+    pub(crate) fn latest_attempt(
+        &self,
+        unit: &str,
+        version: &str,
+        platform: &str,
+        explicit: Option<&String>,
+    ) -> Option<(&String, &Artifact)> {
+        self.builds
             .iter()
             .filter(|(id, a)| {
                 a.unit == unit
@@ -245,50 +346,72 @@ impl Plan {
                     && explicit.map_or(a.without.is_empty(), |wanted| *id == wanted)
             })
             .max_by_key(|(_, a)| a.seq)
-            .with_context(|| format!("waiting for artifact {unit} {version} {platform}"))?;
-        ensure!(a.passed, "artifact {id} failed");
-        Ok((id, a))
     }
 
-    // Do not publish a partial update of a landing or a set with unequal platforms.
+    // An ordinary roll proves each unit's entire gate. An incoming signed
+    // order pins one build, which must still belong to its landing.
     pub fn candidate(&self, signed: Option<&Operation>) -> Result<Release> {
-        let mut candidate = self.release.clone();
-        let mut wanted = self.wanted.clone();
-        if let Some(op) = signed {
-            wanted.insert(op.unit.clone(), op.version.clone());
-        }
-        for (unit, version) in &wanted {
+        let mut candidate = Release::default();
+        let target = signed.map(|op| Map::from([(op.unit.clone(), op.version.clone())]));
+        for (unit, version) in target.as_ref().unwrap_or(&self.wanted) {
             let mut e = Entry {
                 version: version.clone(),
                 commit: Some(version.clone()),
                 ..Default::default()
             };
-            for platform in &self.landed[unit][version] {
-                let explicit = signed
-                    .filter(|op| {
-                        op.unit == *unit
-                            && self
-                                .builds
-                                .get(&op.build)
-                                .is_some_and(|a| a.platform == *platform)
-                    })
-                    .map(|op| &op.build);
+            let platforms = self
+                .landed
+                .get(unit)
+                .and_then(|versions| versions.get(version))
+                .filter(|platforms| !platforms.is_empty())
+                .with_context(|| format!("no landed platforms for {unit} {version}"))?;
+            let platforms = if let Some(op) = signed {
+                let platform = &self
+                    .builds
+                    .get(&op.build)
+                    .context("unknown signed build")?
+                    .platform;
+                ensure!(
+                    platforms.contains(platform),
+                    "no landing for {unit} on {platform}"
+                );
+                std::slice::from_ref(platform)
+            } else {
+                platforms.as_slice()
+            };
+            for platform in platforms {
+                ensure!(
+                    !e.builds.contains_key(platform),
+                    "duplicate platform for {unit}"
+                );
+                let explicit = signed.map(|op| &op.build);
                 let (id, _) = self.artifact(unit, version, platform, explicit)?;
                 let run = self
                     .runs
                     .get(id)
+                    .filter(|run| self.verdicts.contains_key(*run))
                     .with_context(|| format!("waiting for release tests of {id}"))?;
                 e.builds.insert(platform.clone(), id.into());
                 e.runs.insert(platform.clone(), run.clone());
             }
             candidate.units.insert(unit.clone(), e);
         }
-        candidate.tester_set()?;
-        if self.release.units != candidate.units {
-            candidate.rehearsal = None;
-        }
         Ok(candidate)
     }
+}
+
+// Legacy queues included custom runs and rehearsals. Only an artifact
+// release run for this repository can be retried as deployment proof.
+pub(crate) async fn retry_build(h: &dyn Hub, repo: &str, id: &str) -> Result<Option<String>> {
+    Ok(h.doc_get(&format!("doc.tester.run.{id}"))
+        .await?
+        .filter(|d| {
+            d.value["id"] == id
+                && d.value["repo"] == repo
+                && d.value["kind"] == "release"
+                && d.value["purpose"] == "artifact"
+        })
+        .and_then(|d| d.value["build"].as_str().map(str::to_owned)))
 }
 
 pub struct Proof<'a> {
@@ -298,10 +421,56 @@ pub struct Proof<'a> {
     pub manifests: &'a std::path::Path,
 }
 
+pub(crate) struct Work {
+    pub record: Value,
+    maker: String,
+    reused_runs: Vec<Value>,
+}
+
+// Compare each artifact to its own event, even when a different build
+// restates its work. The evidence digests alone do not bind its identity.
+fn artifact_matches(d: &Value, unit: &str, version: &str, platform_key: &str) -> bool {
+    d["purpose"] == "artifact"
+        && d["unit"] == unit
+        && d["version"] == version
+        && d["head"] == version
+        && d["base_sha"] == version
+        && platform(d) == platform_key
+}
+
+impl Plan {
+    // Gate work and package inputs may predate the deploy index. Whenever
+    // we did record a result, its document must still match that event.
+    fn check_evidence(&self, kind: &str, id: &str, d: &Value) -> Result<()> {
+        if kind == "builder" {
+            if let Some(a) = self.builds.get(id) {
+                let key = build_key(d);
+                ensure!(
+                    a.passed
+                        && artifact_matches(d, &a.unit, &a.version, &a.platform)
+                        && (a.evidence == key
+                            || a.evidence == counted_key(d, key)
+                            || a.evidence == legacy_build_key(d)),
+                    "changed build {id}"
+                );
+            }
+        } else if let Some(v) = self.verdicts.get(id) {
+            let key = verdict_key(d, &d["status"]);
+            ensure!(
+                *v == key
+                    || *v == counted_key(d, key)
+                    || *v == verdict_key_with(d, &d["status"], &d["set"]),
+                "failed or mismatched verdict {id}"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Proof<'_> {
     // Restatements carry no independent proof. Follow them back to their
     // maker, even when the work there was for the gate rather than deploy.
-    async fn work(&self, kind: &str, id: &str) -> Result<Value> {
+    async fn work(&self, plan: &Plan, kind: &str, id: &str) -> Result<Work> {
         let (prefix, schema) = if kind == "builder" {
             ("doc.builder.build", "doc.builder.build.v2")
         } else {
@@ -310,6 +479,8 @@ impl Proof<'_> {
         let mut current = id.to_owned();
         let mut first: Option<Value> = None;
         let mut seen = Set::new();
+        let mut reused_runs = Vec::new();
+        let mut evidence = Ok(());
         loop {
             ensure!(seen.insert(current.clone()), "cyclic reuse at {current}");
             let d = self
@@ -330,25 +501,74 @@ impl Proof<'_> {
                 .into());
             }
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
+            ensure!(
+                d["dirty"] != true
+                    && d["worktree"] != true
+                    && d["steps"].as_array().is_some_and(|rows| {
+                        d["total_steps"]
+                            .as_u64()
+                            .is_none_or(|n| n == rows.len() as u64)
+                            && rows.iter().all(|row| {
+                                row["changed_paths"].is_null()
+                                    && matches!(string(&row["status"]), "pass" | "skipped")
+                            })
+                    }),
+                "incomplete work at {current}"
+            );
+            if kind == "tester" {
+                let ask = &d["asked"]["event"];
+                ensure!(
+                    d["full"] == true
+                        && ask["worktree_trigger"] == "full"
+                        && ["build", "unit", "purpose"]
+                            .iter()
+                            .all(|k| ask[*k] == d[*k]),
+                    "wrong release tests {current}"
+                );
+            }
+            // Still follow a changed restatement to detect replacement
+            // underneath it and trigger recovery for the right work.
+            evidence = evidence.and_then(|_| plan.check_evidence(kind, &current, &d));
+            let from = d["reused"]["from"].as_str().map(str::to_owned);
             if let Some(initial) = &first {
                 ensure!(
-                    ["unit", "recipe_rev", "without", "full", "kind", "packed"]
-                        .iter()
-                        .all(|k| d[*k] == initial[*k])
+                    [
+                        "unit",
+                        "recipe_rev",
+                        "without",
+                        "full",
+                        "kind",
+                        "packed",
+                        "tree"
+                    ]
+                    .iter()
+                    .all(|k| d[*k] == initial[*k])
                         && platform(&d) == platform(initial)
-                        && d["dirty"] != true,
+                        && (kind != "builder"
+                            || !d["tree"].is_null()
+                            || (d["head"].is_string()
+                                && d["head"] == initial["head"]
+                                && d["base_sha"] == initial["base_sha"])),
                     "different work at {current}"
                 );
+                if kind == "tester" {
+                    reused_runs.push(d);
+                }
             } else {
-                first = Some(d.clone());
+                first = Some(d);
             }
-            if let Some(from) = d["reused"]["from"].as_str() {
-                current = from.into();
+            if let Some(from) = from {
+                current = from;
             } else {
                 break;
             }
         }
-        Ok(first.unwrap())
+        evidence?;
+        Ok(Work {
+            record: first.unwrap(),
+            maker: current,
+            reused_runs,
+        })
     }
 
     pub async fn build(
@@ -357,16 +577,16 @@ impl Proof<'_> {
         op: &Operation,
         platform_key: &str,
         without: &[String],
-    ) -> Result<Value> {
-        let d = self.work("builder", &op.build).await?;
+    ) -> Result<Work> {
         ensure!(
-            d["purpose"] == "artifact"
-                && d["unit"] == op.unit
-                && d["version"] == op.version
-                && d["head"] == op.version
-                && d["base_sha"] == op.version
-                && platform(&d) == platform_key
-                && d["dirty"] != true
+            plan.builds.contains_key(&op.build),
+            "unknown build {}",
+            op.build
+        );
+        let work = self.work(plan, "builder", &op.build).await?;
+        let d = &work.record;
+        ensure!(
+            artifact_matches(d, &op.unit, &op.version, platform_key)
                 && d["without"]
                     .as_str()
                     .into_iter()
@@ -375,9 +595,9 @@ impl Proof<'_> {
             op.build
         );
         if op.unit == "release" {
-            self.packed(plan, op, platform_key, &d).await?;
+            self.packed(plan, op, platform_key, d).await?;
         }
-        Ok(d)
+        Ok(work)
     }
 
     async fn packed(&self, plan: &Plan, op: &Operation, key: &str, build: &Value) -> Result<()> {
@@ -426,7 +646,7 @@ impl Proof<'_> {
                     && row["without"].is_null(),
                 "wrong packed input {unit} {id}"
             );
-            let input = self.work("builder", id).await.map_err(|mut e| {
+            let input = self.work(plan, "builder", id).await.map_err(|mut e| {
                 // Rebuild the input first, even when this tree packs an older
                 // version. Repack only once another complete artifact exists.
                 if let Some(r) = e.downcast_mut::<Replaced>()
@@ -438,15 +658,9 @@ impl Proof<'_> {
                 }
                 e
             })?;
+            let input = input.record;
             ensure!(
-                input["purpose"] == "artifact"
-                    && input["unit"] == unit
-                    && input["version"] == *version
-                    && input["head"] == *version
-                    && input["base_sha"] == *version
-                    && platform(&input) == key
-                    && input["dirty"] != true
-                    && input["without"].is_null(),
+                artifact_matches(&input, unit, version, key) && input["without"].is_null(),
                 "invalid packed build {id}"
             );
         }
@@ -454,8 +668,7 @@ impl Proof<'_> {
         Ok(())
     }
 
-    pub async fn check(&self, p: &Plan, rehearsed: bool) -> Result<()> {
-        let set = p.release.tester_set()?;
+    pub async fn check(&self, p: &Plan) -> Result<()> {
         // Check the current inputs before their package regardless of unit name.
         let units = &p.release.units;
         for (name, entry) in units
@@ -471,57 +684,61 @@ impl Proof<'_> {
                     prior: String::new(),
                     build: id.clone(),
                 };
-                let build = self.build(p, &op, key, &[]).await?;
-                ensure!(
-                    p.builds
-                        .get(id)
-                        .is_some_and(|a| a.evidence == build_key(&build)),
-                    "changed build {id}"
-                );
+                let work = self.build(p, &op, key, &[]).await?;
                 let run = entry.runs.get(key).context("missing release tests")?;
-                let d = self.verdict(p, run).await?;
-                ensure!(
-                    d["build"] == *id
-                        && d["kind"] == "release"
-                        && d["purpose"] == "artifact"
-                        && d["unit"] == *name
-                        && d["head"] == build["head"]
-                        && d["base_sha"] == build["base_sha"]
-                        && d["full"] == true
-                        && platform(&d) == *key,
-                    "wrong release tests {run}"
-                );
+                self.verdict(p, run, &work).await?;
             }
-        }
-        if rehearsed {
-            let r = p.release.rehearsal.as_ref().context("missing rehearsal")?;
-            let d = self.verdict(p, &r.run).await?;
-            ensure!(
-                d["kind"] == "rehearsal"
-                    && d["set"] == set
-                    && set["deploy"] == r.deploy_build
-                    && d["reused"].is_null()
-                    && d["asked"]["request"]["body"]["set"] == set
-                    && d["asked"]["request"]["env"]["sender"] == "deploy",
-                "wrong rehearsal {}",
-                r.run
-            );
         }
         Ok(())
     }
 
-    async fn verdict(&self, p: &Plan, id: &str) -> Result<Value> {
-        let v = p
-            .verdicts
-            .get(id)
-            .with_context(|| format!("waiting for verdict {id}"))?;
-        let d = self.work("tester", id).await?;
-        ensure!(
-            *v == verdict_key(&d, &d["status"]),
-            "failed or mismatched verdict {id}"
-        );
-        Ok(d)
+    async fn verdict(&self, p: &Plan, id: &str, build: &Work) -> Result<()> {
+        ensure!(p.verdicts.contains_key(id), "waiting for verdict {id}");
+        let run = self.work(p, "tester", id).await?;
+        check_tested_build(&run.record, &build.record)?;
+        // A gate and its artifact restatement can have different heads and
+        // bases. Bind every run to its own build before accepting shared work.
+        for source in run.reused_runs {
+            let tested = string(&source["build"]);
+            if tested == build.record["id"] {
+                check_tested_build(&source, &build.record)?;
+            } else {
+                // The artifact itself is still current. Only its test
+                // restatement depends on this replaced side build.
+                let original = self.work(p, "builder", tested).await.map_err(|mut e| {
+                    if let Some(r) = e.downcast_mut::<Replaced>() {
+                        r.kind = "tester".into();
+                        r.id = id.into();
+                    }
+                    e
+                })?;
+                check_tested_build(&source, &original.record)?;
+                ensure!(
+                    original.maker == build.maker,
+                    "different artifact tested by {id}"
+                );
+            }
+        }
+        Ok(())
     }
+}
+
+fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
+    ensure!(
+        run["kind"] == "release"
+            && run["build"] == build["id"]
+            && run["head"].is_string()
+            && (run["purpose"] == "ready" || run["base_sha"].is_string())
+            && ["purpose", "unit", "head", "base_sha"]
+                .iter()
+                .all(|k| run[*k] == build[*k])
+            && (run["builder"].is_null() || run["builder"] == build["host"])
+            && (run["tree"].is_null() || build["tree"].is_null() || run["tree"] == build["tree"])
+            && platform(run) == platform(build),
+        "wrong release tests {}",
+        string(&run["id"])
+    );
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -532,12 +749,28 @@ pub struct Replaced {
     pub id: String,
 }
 
+// Include the event's planned count whenever present. Removing or
+// correcting it in the document cannot turn a short event into proof.
+// Older writers and summaries without a count used the inner key.
+fn counted_key(d: &Value, key: String) -> String {
+    match d["total_steps"].as_u64() {
+        Some(count) => digest((key, count)),
+        None => key,
+    }
+}
+
 fn verdict_key(d: &Value, word: &Value) -> String {
+    verdict_key_with(d, word, (&d["tree"], &d["builder"], &d["steps"]))
+}
+
+// The v1 event cursor may already be past results hashed by the old
+// writer. It used the set in this slot and fewer fields for the build.
+fn verdict_key_with(d: &Value, word: &Value, details: impl Serialize) -> String {
     digest((
         word,
         &d["status"],
         &d["kind"],
-        &d["set"],
+        details,
         &d["build"],
         &d["recipe_rev"],
         &d["purpose"],
@@ -550,8 +783,21 @@ fn verdict_key(d: &Value, word: &Value) -> String {
     ))
 }
 
+fn legacy_build_key(b: &Value) -> String {
+    digest((
+        &b["recipe_rev"],
+        &b["reused"],
+        &b["steps"],
+        &b["without"],
+        &b["packed"],
+    ))
+}
+
 fn build_key(b: &Value) -> String {
     digest((
+        &b["base_sha"],
+        &b["host"],
+        &b["tree"],
         &b["recipe_rev"],
         &b["reused"],
         &b["steps"],

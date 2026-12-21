@@ -33,10 +33,10 @@ use tokio::sync::watch;
 
 use crate::clock::{Clock, ScriptedClock, Time, whole_second_up};
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, Draft, EVENTS, HOST_PREFIX, Hub, HubError, Malformed,
-    Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat, SendReceipt,
-    check_durable, check_inbox_filters, check_kv_key, check_name, covers, is_host, matches,
-    reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
+    Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
+    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_name, covers, is_host,
+    matches, reply_kind, unit_of,
 };
 
 /// The stream that keeps requests until their unit takes them.
@@ -130,7 +130,10 @@ struct State {
     reply_seq: u64,
     /// Bucket (unit) → its last revision.
     buckets: HashMap<String, u64>,
-    docs: BTreeMap<String, (Value, Revision, Time)>,
+    /// Positions in writes of each live value and each key's most recent purge.
+    docs: BTreeMap<String, usize>,
+    purged: HashMap<String, usize>,
+    /// Watch log. A purge consumes a bucket sequence but leaves no live revision.
     writes: Vec<Write>,
     grants: Vec<(String, String)>,
     /// A request's filter, its senders, and the roles that may ask where it names them.
@@ -536,9 +539,14 @@ impl MemoryHub {
         self.lock().answered.clone()
     }
 
-    /// Every write of a document, in order.
+    /// Every value written, including those since purged, in order.
     pub fn writes(&self) -> Vec<Write> {
-        self.lock().writes.clone()
+        self.lock()
+            .writes
+            .iter()
+            .filter(|w| w.revision != Revision(0))
+            .cloned()
+            .collect()
     }
 
     /// The reply on `subject`, taken: what an asker that went away would have had.
@@ -852,28 +860,38 @@ impl MemoryClient {
         }
     }
 
-    fn write(&self, name: &str, value: Value, expected: Option<Revision>) -> Result<Revision> {
+    fn write(&self, name: &str, change: DocWrite) -> Result<Revision> {
         let unit = check_doc(name)?.to_owned();
+        let expected = change.expected();
         self.hub.take_cut(name)?;
         let revision = {
             let mut state = self.hub.lock();
             if !state.may_write(&self.identity, name) {
                 return Err(State::denied(&self.identity, name));
             }
-            let current = state.docs.get(name).map(|(_, r, _)| *r);
+            let current = state.docs.get(name).map(|&i| state.writes[i].revision);
             if current != expected {
                 return Err(HubError::Conflict {
                     key: name.to_owned(),
                     expected: expected.map_or(0, |r| r.0),
                 });
             }
+            let at = state.writes.len();
             let last = state.buckets.entry(unit).or_default();
             *last += 1;
-            let revision = Revision(*last);
             let created = self.hub.clock.now();
-            state
-                .docs
-                .insert(name.to_owned(), (value.clone(), revision, created));
+            let (value, revision) = match change {
+                DocWrite::Create(value) | DocWrite::Update(value, _) => {
+                    let revision = Revision(*last);
+                    state.docs.insert(name.to_owned(), at);
+                    (value, revision)
+                }
+                DocWrite::Delete(_) => {
+                    state.docs.remove(name);
+                    state.purged.insert(name.to_owned(), at);
+                    (Value::Null, Revision(0))
+                }
+            };
             state.writes.push(Write {
                 name: name.to_owned(),
                 value,
@@ -1188,17 +1206,10 @@ impl Hub for MemoryClient {
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         check_doc(name)?;
         self.check_read(name)?;
-        let doc = self
-            .hub
-            .lock()
-            .docs
-            .get(name)
-            .map(|(value, revision, created)| Doc {
-                name: name.to_owned(),
-                value: value.clone(),
-                revision: *revision,
-                created: *created,
-            });
+        let doc = {
+            let state = self.hub.lock();
+            state.docs.get(name).map(|&i| doc_of(&state.writes[i]))
+        };
         self.hub.pass(&format!("get:{name}")).await;
         Ok(doc)
     }
@@ -1207,19 +1218,27 @@ impl Hub for MemoryClient {
         check_doc(name)?;
         self.check_read(name)?;
         let state = self.hub.lock();
-        let at = |w: &&Write| w.name == name && w.revision == revision;
-        Ok(state.writes.iter().find(at).map(doc_of))
+        let start = state.purged.get(name).map_or(0, |i| i + 1);
+        Ok(state.writes[start..]
+            .iter()
+            .rev()
+            .find(|w| w.name == name && w.revision == revision)
+            .map(doc_of))
     }
 
     async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
-        self.write(name, value, None)
+        self.write(name, DocWrite::Create(value))
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
         self.hub.pass(&format!("put:{name}")).await;
-        let written = self.write(name, value, Some(revision));
+        let written = self.write(name, DocWrite::Update(value, revision));
         self.hub.pass(&format!("wrote:{name}")).await;
         written
+    }
+
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.write(name, DocWrite::Delete(revision)).map(drop)
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
@@ -1228,15 +1247,9 @@ impl Hub for MemoryClient {
         let rx = self.hub.changed.subscribe();
         let name = name.to_owned();
         // The current value first, then each write after it: a position in the writes.
-        let (current, from) = {
+        let from = {
             let state = self.hub.lock();
-            let current = state.docs.get(&name).map(|(value, revision, created)| Doc {
-                name: name.clone(),
-                value: value.clone(),
-                revision: *revision,
-                created: *created,
-            });
-            (current, state.writes.len())
+            state.docs.get(&name).copied().unwrap_or(state.writes.len())
         };
         let hub = self.hub.clone();
         let later = futures::stream::unfold((hub, rx, from), move |(hub, mut rx, from)| {
@@ -1246,6 +1259,8 @@ impl Hub for MemoryClient {
                     rx.borrow_and_update();
                     let next = {
                         let state = hub.lock();
+                        // A purge rolls up even the revisions a slow watch has yet to read.
+                        let from = from.max(state.purged.get(&name).copied().unwrap_or(0));
                         let found = state.writes[from..].iter().position(|w| w.name == name);
                         found.map(|i| (from + i, doc_of(&state.writes[from + i])))
                     };
@@ -1258,7 +1273,7 @@ impl Hub for MemoryClient {
                 }
             }
         });
-        Ok(futures::stream::iter(current.map(Ok)).chain(later).boxed())
+        Ok(later.boxed())
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

@@ -1,0 +1,456 @@
+//! Only the run and report half of the local executor.
+use super::{
+    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Executor, HostError, StepRun, StepSpec, Workspace,
+    expand_vars, launch::Launcher, wildcard,
+};
+use crate::{build::Platform, cap::CapSpec};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+};
+type Identities = Vec<(u64, u64, u32)>;
+
+/// The supervisor owns the work directory above the writable pack. Start
+/// there so a confined tester never needs to open its host ancestors.
+pub struct Input {
+    digest: [u8; 32],
+    chain: Identities,
+}
+impl Input {
+    fn open(root: &Path, path: &Path) -> std::io::Result<(std::fs::File, Identities)> {
+        use rustix::fs::{Mode, OFlags, open, openat};
+        use std::os::unix::fs::MetadataExt;
+        let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| std::io::Error::other("input outside work directory"))?;
+        let mut fd = std::fs::File::from(open(root, flags | OFlags::DIRECTORY, Mode::empty())?);
+        let m = fd.metadata()?;
+        let mut chain = vec![(m.dev(), m.ino(), m.mode())];
+        let mut parts = relative.components().peekable();
+        while let Some(part) = parts.next() {
+            let std::path::Component::Normal(name) = part else {
+                return Err(std::io::Error::other("invalid input path"));
+            };
+            let flags = if parts.peek().is_some() {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            };
+            fd = openat(&fd, name, flags, Mode::empty())?.into();
+            let m = fd.metadata()?;
+            chain.push((m.dev(), m.ino(), m.mode()));
+        }
+        if !fd.metadata()?.is_file() {
+            return Err(std::io::Error::other("invalid input"));
+        }
+        Ok((fd, chain))
+    }
+    pub fn freeze(root: &Path, path: &Path, digest: [u8; 32]) -> std::io::Result<Self> {
+        let (_, chain) = Self::open(root, path)?;
+        Ok(Self { digest, chain })
+    }
+    fn unchanged(&self, root: &Path, path: &Path) -> bool {
+        use sha2::{Digest, Sha256};
+        let Ok((mut file, chain)) = Self::open(root, path) else {
+            return false;
+        };
+        let mut hash = Sha256::new();
+        chain == self.chain
+            && std::io::copy(&mut file, &mut hash).is_ok()
+            && hash.finalize().as_slice() == self.digest
+    }
+}
+
+pub struct Local {
+    pub launcher: Launcher,
+    pub input_root: PathBuf,
+    pub inputs: BTreeMap<PathBuf, Input>,
+    pub sdk: BTreeMap<String, String>,
+}
+
+// Run packed entry points with literal arguments. Some packs first unpack a
+// declared tar file and change directory before running several suites.
+pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
+    let invalid = || std::io::Error::other("expected a packed test program");
+    let words = shlex::split(script).ok_or_else(invalid)?;
+    let relative = |s: &str| {
+        s.contains('/')
+            && Path::new(s).components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+    };
+    let mut commands = Vec::new();
+    let mut program = false;
+    for args in words.split(|s| s == "&&") {
+        program = match args {
+            [cd, path] if cd == "cd" && relative(path) => false,
+            [tar, flags, path]
+                if tar == "tar"
+                    && flags == "-xf"
+                    && path.starts_with("artifacts/")
+                    && relative(path) =>
+            {
+                false
+            }
+            [path, ..] if relative(path) => true,
+            _ => return Err(invalid()),
+        };
+        commands.push(args.to_vec());
+    }
+    if !program {
+        return Err(invalid());
+    }
+    Ok(commands)
+}
+impl Local {
+    fn step_roots(&self, ws: &Workspace, step: &StepSpec) -> std::io::Result<Vec<PathBuf>> {
+        let mut roots = vec![PathBuf::from(&ws.src), PathBuf::from(&ws.build)];
+        if let Some(dir) = &step.scratch {
+            roots.push(dir.into())
+        }
+        Ok(roots)
+    }
+    fn run_step_cmd(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        cmd: impl FnOnce(&mut super::launch::Launch) -> std::io::Result<Command>,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> std::io::Result<StepRun> {
+        let roots = self.step_roots(ws, step)?;
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let mut launch = self.launcher.start("step", &roots)?;
+        launch.registration = step.slice.clone();
+        launch.log_budget = step.log_budget;
+        launch.packed = true;
+        let cmd = cmd(&mut launch)?;
+        Ok(launch.run_piped(&cmd, spec, log, cancel))
+    }
+}
+fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let (root, rel) = [&ws.src, &ws.build, &ws.tmp]
+        .into_iter()
+        .find_map(|root| dir.strip_prefix(root).ok().map(|rel| (root, rel)))
+        .ok_or_else(|| std::io::Error::other("outside workspace"))?;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = open(root.as_str(), flags, Mode::empty())?;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(std::io::Error::other("invalid artifact path"));
+        };
+        fd = openat(&fd, name, flags, Mode::empty())?;
+    }
+    Ok(fd)
+}
+
+pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    match Launcher::unrecorded().start("step", &[]) {
+        Ok(launch) => launch.run_piped(cmd, spec, log, cancel),
+        Err(e) => StepRun {
+            error: Some(format!("starting the step: {e}")),
+            ..StepRun::default()
+        },
+    }
+}
+
+impl Executor for Local {
+    fn kind(&self) -> &'static str {
+        "local"
+    }
+    fn platform(&self) -> Platform {
+        Platform::current().expect("unsupported platform")
+    }
+    fn sdk(&self, n: &str) -> Option<String> {
+        self.sdk.get(n).cloned()
+    }
+    fn sdk_names(&self) -> Vec<String> {
+        self.sdk.keys().cloned().collect()
+    }
+    fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| {
+                dir.join(tool)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }),
+        )
+    }
+    fn verify_retry(&self) -> bool {
+        self.inputs
+            .iter()
+            .all(|(path, input)| input.unchanged(&self.input_root, path))
+    }
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        let create = || -> std::io::Result<String> {
+            let root = Path::new(&ws.tmp).canonicalize()?;
+            for index in indices {
+                let dir = root.join(format!("s{index}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AlreadyExists
+                            && dir.symlink_metadata()?.is_dir() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(root.display().to_string())
+        };
+        create().map_err(|e| HostError::Failed(e.to_string()))
+    }
+
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        let spec = CapSpec::new(step.mem_bytes)
+            .with_time(step.time)
+            .with_address_limit(step.address_limit);
+        self.run_step_cmd(
+            ws,
+            step,
+            |_| {
+                let root = Path::new(&ws.src).canonicalize()?;
+                let cwd = root.join(&step.cwd).canonicalize()?;
+                if !cwd.starts_with(root) {
+                    return Err(std::io::Error::other("invalid working directory"));
+                }
+                let mut env = BTreeMap::from([(
+                    "PATH".to_owned(),
+                    std::env::var("PATH").unwrap_or_default(),
+                )]);
+                env.extend(step.env.iter().cloned());
+                super::launch::packed::command(&cwd, &step.script, &env)
+            },
+            spec,
+            log,
+            cancel,
+        )
+        .unwrap_or_else(|e| StepRun {
+            error: Some(e.to_string()),
+            ..Default::default()
+        })
+    }
+    fn collect(
+        &self,
+        ws: &Workspace,
+        cwd: &str,
+        patterns: &[String],
+        env: &[(String, String)],
+        mut target: super::ArtifactTarget<'_>,
+        cancel: &Cancel,
+    ) -> super::Collected {
+        let base = Path::new(&ws.src).join(cwd);
+        let mut out = super::Collected::default();
+        let mut total = 0u64;
+        // A glob matches files in a single directory. Use its ordinal
+        // instead of copying absolute or child-controlled parent paths.
+        for (index, p) in patterns.iter().enumerate() {
+            let dest = target.dir.join(index.to_string());
+            let p = expand_vars(p, env);
+            let full = if Path::new(&p).is_absolute() {
+                PathBuf::from(&p)
+            } else {
+                base.join(&p)
+            };
+            let (Some(dir), Some(pat)) = (full.parent(), full.file_name()) else {
+                continue;
+            };
+            let pat = pat.to_string_lossy();
+            let selects_xml = can_match_xml(&pat);
+            let directory = match artifact_directory(ws, dir) {
+                Ok(fd) => fd,
+                // A glob in a directory that was never produced has no matches.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    out.reports_incomplete |= selects_xml;
+                    continue;
+                }
+            };
+            let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
+                out.reports_incomplete |= selects_xml;
+                continue;
+            };
+            let mut names = Vec::new();
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    out.reports_incomplete |= selects_xml;
+                    continue;
+                };
+                let name = entry.file_name();
+                if let Ok(n) = name.to_str() {
+                    if n != "." && n != ".." && wildcard(&pat, n) {
+                        names.push(n.to_owned());
+                    }
+                } else if name.to_bytes().ends_with(b".xml") && wildcard(&pat, name.to_bytes()) {
+                    out.reports_incomplete = true;
+                }
+            }
+            names.sort();
+            for name in names {
+                if cancel.is_cancelled() {
+                    out.reports_incomplete = true;
+                    return out;
+                }
+                let copy = copy_artifact(
+                    &directory,
+                    dir,
+                    &name,
+                    &dest,
+                    &mut target,
+                    out.files.len(),
+                    ARTIFACT_LIMIT - total,
+                );
+                match copy {
+                    Ok(Some((path, len))) => {
+                        total += len;
+                        out.files.push((path, len));
+                    }
+                    Ok(None) => {}
+                    Err(_) => out.reports_incomplete |= name.ends_with(".xml"),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Match the required suffix backwards. A star can absorb any remaining
+/// suffix bytes, and the rest of the glob can match an arbitrary prefix.
+fn can_match_xml(pattern: &str) -> bool {
+    let mut pattern = pattern.bytes().rev();
+    for byte in b".xml".iter().rev() {
+        match pattern.next() {
+            Some(b'*') => return true,
+            Some(b'?') => {}
+            Some(c) if c == *byte => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn xml_globs_allow_wildcards_in_the_suffix() {
+    for glob in ["*.xml", "*", "report.???", "a*x?l", "????", ".xml"] {
+        assert!(can_match_xml(glob), "{glob}");
+    }
+    for glob in ["*.txt", "report.xml.bak", "*.x?z", "xml", "???"] {
+        assert!(!can_match_xml(glob), "{glob}");
+    }
+}
+
+/// Ok(None) is a previously seen version, not a missing report.
+fn copy_artifact(
+    directory: &std::os::fd::OwnedFd,
+    dir: &Path,
+    name: &str,
+    dest: &Path,
+    target: &mut super::ArtifactTarget<'_>,
+    count: usize,
+    budget: u64,
+) -> std::io::Result<Option<(PathBuf, u64)>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let file = std::fs::File::from(openat(
+        directory,
+        name,
+        OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let meta = file.metadata()?;
+    let version = (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    // Inventory every version even at the limit, so retries
+    // continue to exclude unchanged first-attempt reports.
+    let path = dir.join(name);
+    match target.seen.entry(version) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(path);
+        }
+        std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &path => {
+            return Ok(None);
+        }
+        std::collections::btree_map::Entry::Occupied(_) => {
+            return Err(std::io::Error::other("artifact version moved or aliased"));
+        }
+    }
+    if count >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
+        return Err(std::io::Error::other("artifact unavailable or over limit"));
+    }
+    std::fs::create_dir_all(dest)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
+    let bytes = std::io::copy(&mut file.take(meta.len() + 1), &mut tmp)?;
+    if bytes != meta.len() {
+        return Err(std::io::Error::other("artifact changed during collection"));
+    }
+    let to = dest.join(name);
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777,
+        ))?;
+    tmp.persist_noclobber(&to)?;
+    Ok(Some((to, bytes)))
+}
+
+#[test]
+fn only_packed_programs_are_test_commands() {
+    assert!(packed_command("cargo test").is_err());
+    assert!(packed_command("tests/check && cargo build").is_err());
+    assert!(packed_command("../other/test").is_err());
+    assert!(packed_command("tests/check 'one two' --format=json").is_ok());
+    assert!(
+        packed_command("tar -xf artifacts/build/test.tar && cd units/demo && tests/check").is_ok()
+    );
+}
+
+#[test]
+fn retry_refuses_a_replaced_parent_even_with_identical_file_bytes() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let tests = root.join("tests");
+    let path = tests.join("check");
+    std::fs::create_dir(&tests).unwrap();
+    std::fs::write(&path, b"test").unwrap();
+    let input = Input::freeze(&root, &path, Sha256::digest(b"test").into()).unwrap();
+    assert!(input.unchanged(&root, &path));
+    assert!(Input::open(&tests, &tests.join("../tests/check")).is_err());
+    let saved = root.join("saved");
+    std::fs::rename(&tests, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &tests).unwrap();
+    assert!(!input.unchanged(&root, &path));
+    std::fs::remove_file(&tests).unwrap();
+    std::fs::create_dir(&tests).unwrap();
+    std::fs::hard_link(saved.join("check"), &path).unwrap();
+    assert!(Input::open(&tests, &saved.join("check")).is_err());
+    assert!(!input.unchanged(&root, &path));
+}
+
+#[test]
+fn verification_needs_only_search_access_above_the_work_directory() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("restricted");
+    let root = parent.join("work");
+    let path = root.join("program");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&path, b"test").unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let verified = Input::freeze(&root, &path, Sha256::digest(b"test").into())
+        .map(|input| input.unchanged(&root, &path));
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(verified.unwrap());
+}
