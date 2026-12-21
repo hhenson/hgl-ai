@@ -765,11 +765,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     reserves the step's kill limit, `memcap_gb`. Once it runs, the pool charges
     a step its live cgroup RSS plus the growth still expected: how far the
     reservation exceeds the most RSS seen in its slice so far (hgl-ai#2904). A
-    step past its peak holds little more than its RSS; a relaunch in a new
-    slice, or a step without an RSS reading, holds its whole reservation. Only
-    that expected growth reduces `MemAvailable`, which stays the safety
-    limit. Admission reads local and peer RSS before and after `MemAvailable`
-    and credits the smaller observation.
+    step past its peak holds little more than its RSS in the pool.
+    `MemAvailable` less the reserve stays the safety limit: it still pays each
+    step's regrowth up to its whole reservation, since a step past one peak
+    can reach another while a competing grant runs or a retry relaunches. A
+    step without both RSS reads around the `MemAvailable` sample (no slice
+    yet, or a failed read) gets no RSS credit and no peak discount: both pay
+    the larger of its reservation and the most it was seen to hold. Admission
+    reads local and peer RSS before and after `MemAvailable`.
     Smaller requests may pass a blocked step until it has waited
     `step_backfill_seconds` (default 120). If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
@@ -780,9 +783,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     names the step, what holds it (`memory-pool`, `mem-available`,
     `backfill`, or `paused` during a handover or cleanup), its request, the
     pool's size, charged and resident bytes, what `MemAvailable` allows, and
-    the idle cores, which size jobs but never hold a step. `build status`
-    shows it as a `waiting:` line. The record is rewritten when the step or
-    reason changes, or a figure moves by 4 GiB.
+    the idle cores, which size jobs but never hold a step. A figure the check
+    did not measure is left out and the line says so: a failed gate or
+    sample, no `MemAvailable` or idle-core reading (macOS gives the pool limit
+    and may give a fixed CPU share), or steps whose RSS was not read.
+    `build status` shows it as a `waiting:` line. The record is rewritten when
+    the step or reason changes, or a figure moves by 4 GiB. A record that is no
+    longer running (finished, cancelled, or stopped by orphan recovery) and a
+    recovered checkpoint carry no wait.
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. For Windows
     payloads sent on stdin, both offset and duration start at the bootstrap

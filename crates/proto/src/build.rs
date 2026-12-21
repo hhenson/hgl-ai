@@ -626,6 +626,9 @@ impl AdmissionBlock {
 }
 
 /// A step waiting at the builder's step pool and the pool it last saw (hgl-ai#2904).
+/// A figure the check did not measure is absent: its gate or sample failed, the
+/// host has no MemAvailable reading or measured idle cores (macOS gives the pool
+/// limit and may give a fixed CPU share), or no running step's RSS could be read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdmissionWait {
     pub step: String,
@@ -635,15 +638,27 @@ pub struct AdmissionWait {
     /// For a backfill block, what the earlier request asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ahead_bytes: Option<u64>,
+    /// The pool's configured size.
     pub pool_bytes: u64,
     /// What the running steps are charged: each its residency plus the growth still
-    /// expected of it.
-    pub charged_bytes: u64,
-    /// What the running steps hold.
-    pub resident_bytes: u64,
+    /// expected of it, or its whole grant without an RSS reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_bytes: Option<u64>,
+    /// What the running steps with an RSS reading hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
+    /// Running steps without an RSS reading, charged their whole grant.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unread_steps: u32,
     /// MemAvailable less the host reserve and the expected growth.
-    pub available_bytes: u64,
-    pub idle_cores: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_cores: Option<u32>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Summary {

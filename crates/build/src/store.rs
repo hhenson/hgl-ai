@@ -176,6 +176,11 @@ pub(crate) fn recover_progress(dir: &Path, run: &Summary, seq: u64) -> Option<Su
                 && completed(&saved) >= completed(run)
                 && (run.ended_at.is_none() || saved.ended_at.is_some()))))
     .then_some(saved)
+    // The process that waited at the step pool is gone (hgl-ai#2904).
+    .map(|mut saved| {
+        saved.admission = None;
+        saved
+    })
 }
 
 pub(crate) fn saved_builder_result(

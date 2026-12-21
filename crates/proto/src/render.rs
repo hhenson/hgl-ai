@@ -177,17 +177,38 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             .ahead_bytes
             .map(|b| format!(" behind an earlier {} request", size(b)))
             .unwrap_or_default();
+        // Say so where a figure was not measured, rather than print a zero.
+        let pool = match (w.charged_bytes, w.resident_bytes) {
+            (None, _) => format!("pool of {}, no fresh check", size(w.pool_bytes)),
+            (Some(c), resident) => {
+                let resident =
+                    resident.map_or("RSS not read".into(), |r| format!("{} resident", size(r)));
+                let unread = match w.unread_steps {
+                    0 => String::new(),
+                    1 => ", 1 step unread".into(),
+                    n => format!(", {n} steps unread"),
+                };
+                format!(
+                    "pool charged {} of {} ({resident}{unread})",
+                    size(c),
+                    size(w.pool_bytes)
+                )
+            }
+        };
+        let available = w
+            .available_bytes
+            .map_or("MemAvailable not read".into(), |b| {
+                format!("MemAvailable allows {}", size(b))
+            });
+        let cores = w.idle_cores.map_or("idle cores not measured".into(), |n| {
+            format!("{n} idle cores")
+        });
         let _ = writeln!(
             o,
-            "  waiting: step {} asks {}, held by {}{ahead}; pool charged {} of {} ({} resident); MemAvailable allows {}; {} idle cores",
+            "  waiting: step {} asks {}, held by {}{ahead}; {pool}; {available}; {cores}",
             cut(&w.step, 60),
             size(w.request_bytes),
             w.reason.as_str(),
-            size(w.charged_bytes),
-            size(w.pool_bytes),
-            size(w.resident_bytes),
-            size(w.available_bytes),
-            w.idle_cores
         );
     }
     if let Some(r) = &s.reason {
@@ -417,6 +438,28 @@ mod tests {
                     request; pool charged 150G of 159G (48G resident); MemAvailable allows 62G; \
                     77 idle cores\n";
         assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        // A macOS pool: no MemAvailable, a fixed CPU share, no cgroup RSS.
+        let w = s.admission.as_mut().unwrap();
+        (w.reason, w.ahead_bytes) = (crate::build::AdmissionBlock::MemoryPool, None);
+        (w.resident_bytes, w.unread_steps) = (None, 2);
+        (w.available_bytes, w.idle_cores) = (None, None);
+        let line = "  waiting: step fmt asks 128M, held by memory pool; pool charged 150G of 159G \
+                    (RSS not read, 2 steps unread); MemAvailable not read; idle cores not \
+                    measured\n";
+        assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        // A failed gate or sample: no figures from an earlier or empty check.
+        let w = s.admission.as_mut().unwrap();
+        (w.reason, w.charged_bytes, w.unread_steps) =
+            (crate::build::AdmissionBlock::Paused, None, 0);
+        let line = "  waiting: step fmt asks 128M, held by admission paused; pool of 159G, no \
+                    fresh check; MemAvailable not read; idle cores not measured\n";
+        assert!(super::render(&s).contains(line), "{}", super::render(&s));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            json["admission"],
+            serde_json::json!({"step": "fmt", "reason": "paused",
+                "request_bytes": G / 8, "pool_bytes": 159 * G})
+        );
         s.status = BuildStatus::Pass;
         assert!(!super::render(&s).contains("waiting:"));
     }

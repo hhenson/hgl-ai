@@ -1618,7 +1618,7 @@ fn a_waiting_step_shows_what_holds_it_until_it_starts() {
             wait.charged_bytes,
             wait.available_bytes
         ),
-        (8 << 30, 12 << 30, 8 << 30, 4 << 30)
+        (8 << 30, 12 << 30, Some(8 << 30), Some(4 << 30))
     );
     assert_eq!(seen.iter().flatten().count(), 1, "one record per change");
     assert_eq!(seen.last(), Some(&None));

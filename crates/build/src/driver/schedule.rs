@@ -348,7 +348,11 @@ impl<'a> Schedule<'a> {
     /// Show a step pool wait when what holds it changes, or its bytes move by
     /// [`WAIT_REPORT_BYTES`], so a long wait does not rewrite the record each look.
     fn wait_changed(&mut self) -> bool {
-        let moved = |a: u64, b: u64| a.abs_diff(b) >= WAIT_REPORT_BYTES;
+        // A figure that appears or goes away is a change too.
+        let moved = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => a.abs_diff(b) >= WAIT_REPORT_BYTES,
+            (a, b) => a.is_some() != b.is_some(),
+        };
         let changed = match (&self.waiting, &self.summary.admission) {
             (None, None) => false,
             (Some(new), Some(old)) => {
@@ -356,6 +360,8 @@ impl<'a> Schedule<'a> {
                     || new.reason != old.reason
                     || new.request_bytes != old.request_bytes
                     || new.ahead_bytes != old.ahead_bytes
+                    || new.unread_steps != old.unread_steps
+                    || new.idle_cores.is_some() != old.idle_cores.is_some()
                     || moved(new.charged_bytes, old.charged_bytes)
                     || moved(new.resident_bytes, old.resident_bytes)
                     || moved(new.available_bytes, old.available_bytes)

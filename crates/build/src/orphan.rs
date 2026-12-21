@@ -347,6 +347,8 @@ pub(crate) async fn stop(
     run.reason = Some(reason.into());
     run.not_run_cause = None;
     run.ended_at = Some(utc_stamp(now));
+    // Its process is gone, and any step pool wait with it (hgl-ai#2904).
+    run.admission = None;
     for step in &mut run.steps {
         if step.status == StepStatus::Running {
             step.status = StepStatus::Stopped;
