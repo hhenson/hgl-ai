@@ -343,6 +343,11 @@ struct Ends {
     comment: usize,
     instruction: usize,
     cdata: usize,
+    single_quote: usize,
+    double_quote: usize,
+    backtick: usize,
+    xml_single_quote: usize,
+    xml_double_quote: usize,
 }
 
 enum Metadata<'a> {
@@ -465,45 +470,57 @@ impl<'a> Reader<'a> {
         incomplete: &mut bool,
         mut text: Option<&mut String>,
     ) -> bool {
-        // A mismatched child close must neither release the wrapper early
-        // nor prevent recovery at its own explicit close. Track nested
-        // elements of the same name independently of child validation.
-        let mut depth = 1;
-        let mut children = Vec::new();
+        // Every opener, even a broken one, belongs to its parent. Closing
+        // an ancestor retires its entire suffix of unclosed descendants.
+        // Index the nearest opener to avoid rescanning deep stacks on
+        // repeated unrelated closes.
+        let mut children: Vec<(String, Option<usize>)> = Vec::new();
+        let mut nearest = HashMap::new();
         while let Some(token) = self.next() {
-            match token {
+            let child = match token {
                 Tok::Open { name, empty, .. } => {
                     *incomplete |= matches!(name.as_str(), "testsuite" | "testsuites" | "testcase");
-                    if !empty {
-                        if name == root {
-                            depth += 1;
-                        }
-                        children.push(name);
+                    if empty {
+                        continue;
                     }
+                    name
                 }
                 Tok::Close { name, .. } => {
-                    if name == root {
-                        depth -= 1;
-                        if depth == 0 {
+                    let Some(&depth) = nearest.get(&name) else {
+                        if name == root {
                             *incomplete |= !children.is_empty();
                             return true;
                         }
+                        *incomplete = true;
+                        continue;
+                    };
+                    *incomplete |= depth + 1 != children.len();
+                    for (child, previous) in children.drain(depth..).rev() {
+                        if let Some(index) = previous {
+                            nearest.insert(child, index);
+                        } else {
+                            nearest.remove(&child);
+                        }
                     }
-                    *incomplete |= children.pop().as_ref() != Some(&name);
+                    continue;
                 }
                 Tok::BrokenOpen(name) => {
                     *incomplete = true;
-                    if name == root {
-                        depth += 1;
-                    }
+                    name
                 }
-                Tok::Malformed => *incomplete = true,
+                Tok::Malformed => {
+                    *incomplete = true;
+                    continue;
+                }
                 Tok::Text(t) => {
                     if let Some(out) = text.as_deref_mut() {
                         out.push_str(&t);
                     }
+                    continue;
                 }
-            }
+            };
+            let previous = nearest.insert(child.clone(), children.len());
+            children.push((child, previous));
         }
         false
     }
@@ -584,19 +601,25 @@ impl<'a> Reader<'a> {
     /// Quotes belong to one diagnostic line. A broken quote must neither
     /// swallow the next line nor establish a pass from ambiguous markup.
     fn skip_log_quote(&mut self, quote: u8) -> bool {
-        self.pos += 1;
-        let mut escaped = false;
-        while let Some(&byte) = self.b.get(self.pos) {
-            if matches!(byte, b'\r' | b'\n') {
-                break;
+        let end = match quote {
+            b'"' => &mut self.ends.double_quote,
+            b'\'' => &mut self.ends.single_quote,
+            _ => &mut self.ends.backtick,
+        };
+        if *end <= self.pos {
+            *end = self.pos + 1;
+            let mut escaped = false;
+            while let Some(&byte) = self.b.get(*end) {
+                if matches!(byte, b'\r' | b'\n') || (!escaped && byte == quote) {
+                    break;
+                }
+                escaped = !escaped && byte == b'\\';
+                *end += 1;
             }
-            self.pos += 1;
-            if !escaped && byte == quote {
-                return true;
-            }
-            escaped = !escaped && byte == b'\\';
         }
-        false
+        let closed = self.b.get(*end) == Some(&quote);
+        self.pos = *end + usize::from(closed);
+        closed
     }
 
     fn next(&mut self) -> Option<Tok> {
@@ -664,42 +687,81 @@ impl<'a> Reader<'a> {
     fn consume_tag(&mut self, closing: bool) -> Option<&'a [u8]> {
         let start = self.pos + 1;
         self.pos = start;
-        let mut quote = None;
         while let Some(&c) = self.b.get(self.pos) {
-            if c == b'<' {
-                if let Some((q, at)) = quote {
-                    // A raw '<' invalidates the attribute. Recover its
-                    // same-line delimiter using XML rules: backslashes
-                    // are literal, even immediately before the quote.
-                    self.pos = at + 1;
-                    let rest = &self.b[self.pos..];
-                    self.pos += rest
-                        .iter()
-                        .position(|&b| b == q || matches!(b, b'\r' | b'\n'))
-                        .unwrap_or(rest.len());
-                    if self.b.get(self.pos) == Some(&q) {
-                        self.pos += 1;
-                        quote = None;
-                        continue;
-                    }
-                }
-                return None;
-            }
-            match quote {
-                Some((q, _)) if c == q => quote = None,
-                Some(_) => {}
-                None if !closing && matches!(c, b'"' | b'\'') => quote = Some((c, self.pos)),
-                None if c == b'>' => {
+            match c {
+                b'<' => return None,
+                b'"' | b'\'' if !closing => self.consume_attribute(c),
+                b'>' => {
                     let inner = &self.b[start..self.pos];
                     self.pos += 1;
                     return Some(inner);
                 }
-                None => {}
+                _ => self.pos += 1,
             }
-            self.pos += 1;
         }
         None
     }
+
+    /// XML values span lines and end at the first literal delimiter.
+    /// A raw '<' invalidates the value. Only then consider an escaped
+    /// diagnostic containing example markup, bounded by its own line.
+    fn consume_attribute(&mut self, quote: u8) {
+        let start = self.pos + 1;
+        let end = if quote == b'"' {
+            &mut self.ends.xml_double_quote
+        } else {
+            &mut self.ends.xml_single_quote
+        };
+        if *end < start {
+            *end = self.b[start..]
+                .iter()
+                .position(|&b| b == quote)
+                .map_or(self.b.len(), |offset| start + offset);
+        }
+        let value = &self.b[start..*end];
+        self.pos = *end;
+        let literal_end = (self.pos + 1).min(self.b.len());
+        let Some(markup) = value.iter().position(|&b| b == b'<') else {
+            self.pos = literal_end;
+            return;
+        };
+        if self.pos < self.b.len()
+            && value.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+            && self.skip_log_quote(quote)
+            && attribute_boundary(&self.b[start..self.pos - 1], &self.b[self.pos..])
+        {
+            return;
+        }
+        // A missing delimiter can leave the first quote of a sibling
+        // as our candidate. Return the markup to the ancestry scanner
+        // unless we found a delimiter that actually ends an attribute.
+        self.pos = if attribute_boundary(value, &self.b[literal_end..]) {
+            literal_end
+        } else {
+            start + markup
+        };
+    }
+}
+
+/// A recovered delimiter must not open a sibling's attribute (even when
+/// its value starts with '>'), and must lead to a tag end or next key.
+fn attribute_boundary(value: &[u8], rest: &[u8]) -> bool {
+    if value.trim_ascii_end().ends_with(b"=")
+        && value.iter().rev().find(|&&b| matches!(b, b'<' | b'>')) == Some(&b'<')
+    {
+        return false;
+    }
+    let tail = rest.trim_ascii_start();
+    if tail.starts_with(b">") || tail.starts_with(b"/>") {
+        return true;
+    }
+    let key = tail
+        .iter()
+        .take_while(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'-' | 128..=255)
+        })
+        .count();
+    tail.len() < rest.len() && key != 0 && tail[key..].trim_ascii_start().starts_with(b"=")
 }
 
 /// A possible XML name or closing tag, excluding log text such as "elapsed < 1s".

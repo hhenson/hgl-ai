@@ -864,11 +864,91 @@ fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
 }
 
 #[test]
+fn malformed_multiline_attributes_end_before_the_next_failure() {
+    for newline in ["\n", "\r", "\r\n"] {
+        for tag in [
+            format!(r#"<detail example="prefix{newline}<sample>\"/>"#),
+            format!(r#"<detail example='<sample>{newline}suffix\'/>"#),
+            format!(r#"<detail example="<sample>{newline}other" kind='test'/>"#),
+        ] {
+            check_recovered_suite(&tag);
+            check_diagnostic_in_report(&tag);
+        }
+    }
+}
+
+#[test]
+fn escaped_diagnostic_attributes_keep_examples_opaque() {
+    let case = "<testcase name='example'><failure/></testcase>";
+    let suite = format!("<testsuite>{case}</testsuite>");
+    for tag in [
+        format!(r#"<detail example="<sample>\"/>{suite}"></detail>"#),
+        format!(r#"<detail example="<sample>\"/>{suite}" kind='trace'/>"#),
+        format!(r#"<detail example="<sample>\"/>{suite}" kind="trace"></detail>"#),
+        format!(r#"<detail example="<sample>\"/>{suite}\"/>{suite}"/>"#),
+        format!(
+            r#"<detail example='<sample>\'/>{}'></detail>"#,
+            suite.replace('\'', "\"")
+        ),
+    ] {
+        let log = format!("diagnostic: {tag}");
+        for kind in [ParserKind::Junit, ParserKind::Catch2] {
+            let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
+            assert!(p.incomplete_xml, "{log}");
+            assert!(p.tests.is_empty(), "{log}");
+        }
+        check_recovered_suite(&log);
+        check_diagnostic_in_report(&tag.replace("<testsuite>", "").replace("</testsuite>", ""));
+    }
+}
+
+fn check_diagnostic_in_report(tag: &str) {
+    for real in [
+        "<testcase name='real'><failure/></testcase>",
+        r#"<testcase name="real"><failure/></testcase>"#,
+        r#"<testcase name = "> threshold"><failure/></testcase>"#,
+        "<testcase name='> threshold'><failure/></testcase>",
+    ] {
+        let report = format!("<testsuite>\n{tag}{real}\n</testsuite>");
+        let saved = Reports {
+            files: vec![("saved.xml".into(), report.as_bytes())],
+        };
+        for kind in [ParserKind::Junit, ParserKind::Catch2] {
+            for (p, source) in [
+                (
+                    parse(kind, report.as_bytes(), None, &Reports { files: vec![] }),
+                    None,
+                ),
+                (parse(kind, b"", None, &saved), Some("saved.xml")),
+            ] {
+                assert!(p.incomplete_xml, "{report}");
+                assert_eq!(p.tests.len(), 1, "{report}");
+                let t = &p.tests[0];
+                assert_eq!(t.outcome, Outcome::Fail);
+                assert_eq!(t.source.as_deref(), source);
+                assert_eq!(at(report.as_bytes(), t.start, t.end), real);
+            }
+        }
+    }
+}
+
+#[test]
 fn result_bodies_keep_nested_text_and_recover_at_their_own_close() {
     let real = "<testcase name='real'><failure/></testcase>";
     for kind in [ParserKind::Junit, ParserKind::Catch2] {
         for (body, incomplete, message) in [
             ("<detail><part </detail>", true, ""),
+            ("<detail><failure </detail>", true, ""),
+            ("<detail><error </detail>", true, ""),
+            ("<detail><child><failure><error </detail>", true, ""),
+            ("<detail><failure </unrelated></detail>", true, ""),
+            (r#"<detail><part attr="unterminated</detail>"#, true, ""),
+            ("<detail><part attr='unterminated</detail>", true, ""),
+            (
+                "<detail><failure>nested</failure></detail>",
+                false,
+                "nested",
+            ),
             ("<part ", true, ""),
             ("<detail><part>value</detail>", true, "value"),
             (

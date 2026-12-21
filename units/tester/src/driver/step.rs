@@ -763,6 +763,19 @@ fn packed_xml_recovers_only_independent_failures_after_a_framing_error() {
         .unwrap();
         for (output, expected) in [
             (
+                r#"diagnostic: <detail example="<sample>\"/><testsuite><testcase name='example'><failure/></testcase></testsuite>"></detail>"#,
+                StepStatus::NotRun,
+            ),
+            (
+                r#"<testsuite><detail example="prefix
+<sample>\"/><testcase name='broken'><failure/></testcase></testsuite>"#,
+                StepStatus::Fail,
+            ),
+            (
+                "<testsuite><testcase name='broken'><failure><detail><failure </detail></failure></testcase><testcase name='real'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
+            (
                 r#"<detail example="<sample>\"/>
 <testsuite><testcase name='broken'><failure/></testcase></testsuite>"#,
                 StepStatus::Fail,
@@ -1235,6 +1248,22 @@ fn incomplete_xml_cannot_clear_a_failure_or_produce_a_pass() {
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
         for (result, tail, expected) in [
+            (
+                "",
+                r#"<detail example="<sample>\"/><testcase name='example'><failure/></testcase>"></detail></testsuite>"#,
+                StepStatus::NotRun,
+            ),
+            (
+                "",
+                r#"<detail example="prefix
+<sample>\"/><testcase name='real'><failure/></testcase></testsuite>"#,
+                StepStatus::Fail,
+            ),
+            (
+                "<failure><detail><failure </detail></failure>",
+                "<testcase name='real'><failure/></testcase></testsuite>",
+                StepStatus::Fail,
+            ),
             (
                 "",
                 r#"<detail example="<sample>\"/><testcase name='real'><failure/></testcase></testsuite>"#,
