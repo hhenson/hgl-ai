@@ -38,7 +38,12 @@ id limit. The control seat has no topic here.
   `doc.bridge.drains.<host>` keeps the decisions and publication marks.
 
 A host recovers its retired seat documents under the same lock and
-revision check, without subscribing to their inboxes. A restart hold
+revision check, without subscribing to their inboxes. Retirement records
+its replay owner in `doc.bridge.recovery.<seat>` and removes `serving` from
+the seat by revision when there is space for a successor's claim, including
+the JetStream CAS header. A full seat keeps its existing lease while replay
+uses the recovery journal. The lease ages across retries, and settlement
+can free space before release. A restart hold
 is durable before its first held beat. Wait cancellations save the
 request identity and reply in the seat revision that removes the ask.
 
@@ -60,12 +65,32 @@ clears the draft. An answer, task closure or confirmed withdrawal ends
 the ask. An unknown outcome names the ID. An initial denial becomes a
 refusal once rollback is durable.
 
-The holder checks the retained envelope and body. For a missing event,
-the sender first reads the pending draft, using the replay mailbox after
-a move. Closure can still cancel it. The holder then marks `publishing`
-by revision. The sender checks that mark before publishing and admission
-defers a matching closure until confirmation. Retired seats finish their
-events before release without taking new notes.
+Staging reserves space for the publication flag and JetStream revision
+header. The first send sets the flag by revision, then
+checks the seat's revision and lease just before publishing. Replay of the
+fresh ID requires the same record lock or a takeover. A successor that claims
+the seat before authorization can admit closure and remove the draft. On replay, the holder
+checks the retained envelope and body. For a missing event, the sender checks
+durable authorization before publishing, using the replay mailbox after a move.
+After the sender confirms readiness and protocol support, the holder
+proposes authorization in the recovery document and confirms it after
+rechecking seat ownership. Closure waits only on confirmed authorizations.
+Seat refreshes leave the authorization intact. The original sender serializes
+attempts for each ID and fences stale snapshots with the latest authorization. Denial can
+settle only while that attempt remains current. On full legacy records,
+admission also checks the recovery document, allowing replay without
+adding a publication flag to the seat value.
+A relay retry that finds its draft removed confirms the retained event
+before returning its ID.
+Admission defers matching closure until replay confirms publication or a
+definite denial with no retained event. Retired seats finish their events
+before release without taking new notes.
+
+Upgrade the original sender and every bridge eligible to take the affected
+seat before resuming role-event replay or moving seat assignments during an
+upgrade. Legacy bridges can claim released seats. An inherited authorised
+draft remains pending until its holder and sender support the same replay
+protocol. Upgrade a legacy holder before resuming that seat's replay.
 
 The contract tests use the kit command player and memory hub. The
 manifest names six note kinds and two role events read by ID. The kit
