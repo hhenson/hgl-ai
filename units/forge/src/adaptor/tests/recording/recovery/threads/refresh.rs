@@ -146,6 +146,83 @@ async fn stale_or_unconfirmed_edits_cannot_clear_a_priority_finding() {
     }
 }
 
+fn pr_issue_comment(action: &str, comment: &Value) -> Request {
+    signed(
+        "issue_comment",
+        json!({"action":action,"issue":{"number":40},"is_pull":true,"comment":comment}),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn pr_issue_comment_edit_checks_the_refreshed_body_against_inline_rows() {
+    let (bus, _) = MemoryHub::scripted();
+    let mut current = serde_json::from_str::<Value>(&finding()).unwrap()[0].clone();
+    current["updated_at"] = json!(DATE);
+    let mut stale = current.clone();
+    stale["body"] = json!("![P2 Badge](url)");
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .ok(PR, &pr().to_string())
+            .ok(
+                "repos/Owner/alpha/issues/comments/9",
+                &json!({"id":9,"body":current["body"],"updated_at":DATE}).to_string(),
+            )
+            .page(LIST, ONE, 1, None)
+            .ok(COMMENTS, &json!([stale]).to_string())
+            .ok(COMMENTS, &json!([current]).to_string()),
+    );
+    for _ in 0..2 {
+        delivery(&ingress, pr_issue_comment("edited", &stale))
+            .await
+            .unwrap();
+    }
+    let rows = counts(&bus);
+    assert_eq!(rows[0].1.get("blocking"), Some(&Value::Null));
+    assert_eq!(rows[1].1["blocking"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pr_issue_comment_deletion_requires_absence_from_inline_rows() {
+    let (bus, _) = MemoryHub::scripted();
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .ok(PR, &pr().to_string())
+            .page(LIST, ONE, 1, None)
+            .page(LIST, ZERO, 1, None)
+            .ok(COMMENTS, &human()),
+    );
+    for _ in 0..2 {
+        delivery(&ingress, pr_issue_comment("deleted", &json!({"id":9})))
+            .await
+            .unwrap();
+    }
+    let rows = counts(&bus);
+    assert_eq!(rows[0].1.get("blocking"), Some(&Value::Null));
+    assert_eq!(rows[1].1["blocking"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pr_issue_comment_outside_the_inline_list_preserves_the_count() {
+    let (bus, _) = MemoryHub::scripted();
+    let comment = json!({"id":11,"body":"discussion","updated_at":DATE});
+    let ingress = scripted(
+        &bus,
+        Scripted::new(API)
+            .ok(PR, &pr().to_string())
+            .ok("repos/Owner/alpha/issues/comments/11", &comment.to_string())
+            .page(LIST, ONE, 1, None)
+            .ok(COMMENTS, &human()),
+    );
+    for action in ["edited", "deleted"] {
+        delivery(&ingress, pr_issue_comment(action, &comment))
+            .await
+            .unwrap();
+        assert_eq!(counts(&bus).last().unwrap().1["blocking"], 1);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn omitted_bot_verdict_still_needs_a_matching_review() {
     let (bus, _) = MemoryHub::scripted();

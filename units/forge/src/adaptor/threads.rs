@@ -30,11 +30,17 @@ impl Counts {
         if !evidence.agrees(&self.reviews) {
             return false;
         }
-        if matches!(kind, Delivery::Threads) {
+        // Forgejo also sends inline changes as PR issue comments. Only
+        // a dedicated thread hook proves membership, but a deleted ID
+        // must be absent from the inline list in either case.
+        let deleted = payload["action"] == "deleted";
+        if matches!(kind, Delivery::Threads)
+            || (deleted && matches!(kind, Delivery::Comment { pull: true }))
+        {
             let Some(id) = payload["comment"]["id"].as_u64().filter(|n| *n > 0) else {
                 return false;
             };
-            if self.comments.contains(&id) != (payload["action"] != "deleted") {
+            if self.comments.contains(&id) == deleted {
                 return false;
             }
         }
@@ -260,7 +266,8 @@ pub(super) async fn observe(
     {
         return Ok(());
     }
-    let edit = (matches!(kind, Delivery::Threads) && payload["action"] == "edited")
+    let edit = (matches!(kind, Delivery::Threads | Delivery::Comment { pull: true })
+        && payload["action"] == "edited")
         .then_some(&payload["comment"]);
     let counts = read(repo, pr, configured, edit)
         .await
