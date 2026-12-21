@@ -418,6 +418,11 @@ impl Fleet {
             }
             if let Some(c) = self.seats.get_mut(&control) {
                 c["topics"] = json!(topics);
+                project_wait(
+                    c,
+                    self.requests.visible(&control),
+                    self.bridge_waits.get(&control),
+                );
                 emit(c, e, out);
             }
         }

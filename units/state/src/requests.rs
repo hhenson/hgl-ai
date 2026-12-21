@@ -300,7 +300,20 @@ impl Requests {
             if first.applied || first.seat != seat {
                 continue;
             }
-            let Some(waits) = self.by_seat.get_mut(seat) else {
+            // A control and its topic can have independent asks, even
+            // for the same build. Select one requester before lookup.
+            let run = self.test_notes.get(id);
+            let requester = if let Some(inbox) = note["test_inbox"].as_str() {
+                let Some(run) = run else { continue };
+                match run.seat.as_deref() {
+                    Some(target) if target == seat => seat,
+                    Some(target) if target == inbox && run.ask.is_some() => inbox,
+                    _ => continue,
+                }
+            } else {
+                seat
+            };
+            let Some(waits) = self.by_seat.get_mut(requester) else {
                 continue;
             };
             let Some(i) = waits.iter().position(|p| {
@@ -315,7 +328,10 @@ impl Requests {
             // A late first admission needs positive build evidence.
             let request = &waits[i].request;
             let attempts = &self.attempts[request];
-            if self.test_notes.get(id).map_or_else(
+            if requester != seat && attempts.build.is_none() {
+                continue;
+            }
+            if run.map_or_else(
                 || attempts.replaced.is_empty(),
                 |run| run.matches(request, attempts),
             ) {

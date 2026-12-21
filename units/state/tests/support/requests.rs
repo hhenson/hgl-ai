@@ -853,3 +853,6 @@ async fn release_wait_follows_replacements_in_every_publication_order() {
         }
     }
 }
+
+#[path = "topic_admission.rs"]
+mod topic_admission;

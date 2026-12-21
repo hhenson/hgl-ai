@@ -8,6 +8,7 @@ pub(super) struct Delivery {
     task: Option<Task>,
     kind: Option<String>,
     ask: Option<String>,
+    control_test: bool,
     dropped: bool,
     coordinator: bool,
     pub(super) moved: bool,
@@ -42,6 +43,11 @@ impl Delivery {
                 return None;
             }
             note["ask"] = json!(ask);
+        }
+        // The topic can execute a note taken by its control inbox. This
+        // identifies the delivery only. The run names the actual asker.
+        if self.control_test && !self.moved && e.b["seat"]["kind"] == "topic" {
+            note["test_inbox"] = json!(self.seat);
         }
         Some(())
     }
@@ -116,6 +122,12 @@ impl Picture {
             task,
             kind: kind.or_else(|| prior?.kind.as_deref()).map(str::to_owned),
             ask: ask.or_else(|| prior?.ask.as_deref()).map(str::to_owned),
+            control_test: seat["kind"] == "control"
+                && if let Some(sender) = b["sender"].as_str() {
+                    sender == "tester" && kind == Some("test")
+                } else {
+                    prior.is_some_and(|old| old.control_test)
+                },
             dropped: end == "drop",
             moved,
             coordinator,

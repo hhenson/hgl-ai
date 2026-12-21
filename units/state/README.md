@@ -40,6 +40,9 @@ Replay retains the other asks. A release verdict ends its test wait.
 Named and custom tests need a matching admitted test note. After a fresh
 build, the ask alone is ambiguous. State joins the tester's `test-<run>`
 note ID to the run start and keeps the wait without matching build evidence.
+When a topic admits a test delivered to its control inbox, the run's
+asker selects the requester. Settling a control wait this way requires
+the same task, ask and build. Typed topic waits remain independent.
 A helper's done does not deliver the report to its requester.
 
 ## Recovery and limits
