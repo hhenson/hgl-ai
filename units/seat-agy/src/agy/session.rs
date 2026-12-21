@@ -102,27 +102,52 @@ pub fn prepare(login: &Path, b: &Binding) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn binding_link(target: &Path, native: &Path, name: &str) -> io::Result<Option<PathBuf>> {
-    match target.join(name).read_link() {
-        Ok(path)
-            if path.as_os_str() == native.join(name).as_os_str()
-                || (name == auth::LEGACY && path.as_os_str() == auth::UNIFIED) =>
-        {
-            Ok(Some(path))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        _ => Err(io::Error::other("unexpected login in binding")),
+/// A login name in the binding, never followed.
+enum Entry {
+    Absent,
+    /// One of the links that `link_login` installs.
+    Link(PathBuf),
+    /// A regular file the CLI wrote over or beside a link, as a token
+    /// refresh does (#2794). Turn-written: never a login source.
+    Written,
+}
+
+fn binding_link(target: &Path, native: &Path, name: &str) -> io::Result<Entry> {
+    let path = target.join(name);
+    let unexpected = || io::Error::other("unexpected login in binding");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Entry::Absent),
+        Err(e) => Err(e),
+        Ok(m) if m.is_file() => Ok(Entry::Written),
+        Ok(m) if m.is_symlink() => match path.read_link() {
+            Ok(link)
+                if link.as_os_str() == native.join(name).as_os_str()
+                    || (name == auth::LEGACY && link.as_os_str() == auth::UNIFIED) =>
+            {
+                Ok(Entry::Link(link))
+            }
+            _ => Err(unexpected()),
+        },
+        Ok(_) => Err(unexpected()),
     }
 }
 
 /// Under Seatbelt, where has selected the layout before cap grants reads.
 /// Inspect links in the binding only. Even metadata on native siblings
 /// may be denied. Open the pinned regular files directly with O_NOFOLLOW.
+/// A file the CLI wrote in the binding waits for where to remove it.
 pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'static str>> {
     let target = local(dir, Path::new(auth::NATIVE))?;
-    let unified = binding_link(&target, native, auth::UNIFIED)?;
-    let legacy = binding_link(&target, native, auth::LEGACY)?;
-    let sidecar = binding_link(&target, native, auth::SIDECAR)?;
+    let link = |name| match binding_link(&target, native, name)? {
+        Entry::Absent => Ok(None),
+        Entry::Link(path) => Ok(Some(path)),
+        Entry::Written => Err(io::Error::other(
+            "binding login changed, refresh with where",
+        )),
+    };
+    let unified = link(auth::UNIFIED)?;
+    let legacy = link(auth::LEGACY)?;
+    let sidecar = link(auth::SIDECAR)?;
     let (name, source) = match (unified, legacy, sidecar) {
         (None, None, None) => return Ok(None),
         (Some(file), None, sidecar) => {
@@ -145,6 +170,7 @@ pub(super) fn prepared_login(native: &Path, dir: &Path) -> io::Result<Option<&'s
 
 /// Agy uses HOME for both login and sessions (#2453). Only fixed files
 /// under the original home can supply the login. Never follow a changed link.
+/// Unlink a regular file the CLI wrote in the binding; refuse anything else.
 pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()> {
     let native = home.join(auth::NATIVE);
     if !auth::safe_login(&native) {
@@ -168,11 +194,11 @@ pub fn link_login(home: &Path, dir: &Path, token: Option<&str>) -> io::Result<()
         if wanted && link.is_absolute() && !src.symlink_metadata()?.is_file() {
             return Err(io::Error::other("unsafe login file"));
         }
-        if let Some(old) = binding_link(&target, &native, name)? {
-            if wanted && old == link {
-                continue;
-            }
-            fs::remove_file(&dst)?;
+        match binding_link(&target, &native, name)? {
+            Entry::Absent => {}
+            Entry::Link(old) if wanted && old == link => continue,
+            // unlink(2) removes the name only, even if it has just changed.
+            Entry::Link(_) | Entry::Written => fs::remove_file(&dst)?,
         }
         if wanted {
             symlink(link, &dst)?;

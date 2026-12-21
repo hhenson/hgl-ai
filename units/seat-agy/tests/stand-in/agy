@@ -82,5 +82,12 @@ case "$input" in
   *crash*) echo 'error in quota.rs:429' >&2; exit 9 ;;
   *typed*) echo 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http"}' >&2; exit 3 ;;
 esac
+if test -f "${0%/*}/refresh-login"; then
+    # As a token refresh does (#2794): new files renamed over the names.
+    echo disposable > "$dir/.fresh"
+    mv "$dir/.fresh" "$token"
+    echo session > "$dir/.fresh"
+    mv "$dir/.fresh" "$dir/antigravity-oauth-token-unified-session"
+fi
 echo '{"event":"step_update","step_update":{"step_type":"run_command","command":"ls"}}'
 echo '{"event":"result","result":{"status":"SUCCESS","response":"OK","usage":{"input_tokens":9568,"output_tokens":1}}}'
