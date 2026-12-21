@@ -32,14 +32,13 @@ fn run_for(step: &Step, platform: Platform, arch: Arch) -> Option<&str> {
 }
 
 // As in builder's expand_vars, substitute known build and earlier recipe
-// variables. Never interpret a value as shell source.
+// variables. The shell inherits PATH at launch, outside this expansion map.
 fn environment(recipe: &Recipe, step: &Step) -> Result<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
     for key in [
         "HGL_AI_BUILD_DIR",
         "HGL_AI_BUILD_ID",
         "HGL_AI_SRC",
-        "PATH",
         "TMPDIR",
         "CARGO_TARGET_DIR",
         "CARGO_BUILD_BUILD_DIR",

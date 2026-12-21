@@ -3,7 +3,8 @@
 # checks (so even invalid inputs reach the runner) and stub Cargo test tiers.
 set -eu
 root=$(pwd)
-work=$(mktemp -d "${TMPDIR:-/tmp}/v3-proof.XXXXXX")
+# A scratch path containing a double quote must not break generated TOML.
+work=$(mktemp -d "${TMPDIR:-/tmp}/v3-proof.\"XXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/bin" "$work/repo"
 REAL_CARGO=$(command -v cargo)
@@ -173,19 +174,22 @@ needs = ['tool:v3-local']" 'missing tool v3-local'
 cat >"$recipe" <<TOML
 $repo_line
 unit = "first"
-env.PATH = "$PWD/units/first/sub/tools"
+env.PATH = "\$HGL_AI_SRC/units/first/sub/tools"
+[[step]]
+name = "visible"
+run = "command -v v3-local"
 [[step]]
 name = "local"
 needs = ["tool:v3-local"]
 run = "true"
 TOML
-reject 'missing tool v3-local' first
+(HGL_AI_SRC="$PWD" reject 'missing tool v3-local' first)
 # Relative host entries must not resolve from the unit or step directory.
 (PATH="$PATH:sub/tools:tools" bad "cwd = 'sub'
 needs = ['tool:v3-local']" 'missing tool v3-local')
 
-# Expand the inherited PATH, then the recipe PATH. The local builder checks
-# for a file on its own PATH even when the step replaces PATH entirely.
+# Only an earlier recipe value is expanded. The builder inherits the host
+# PATH at launch and uses it separately for the tool check.
 touch "$work/bin/v3-host"
 printf '%s\n' "$repo_line" 'unit = "first"' >"$recipe"
 cat >>"$recipe" <<'TOML'
@@ -193,7 +197,7 @@ env.PATH = "recipe:$PATH"
 [[step]]
 name = "expand"
 env.PATH = "step:${PATH}"
-run = 'case "$PATH" in step:recipe:*) command -v cargo ;; *) exit 1 ;; esac'
+run = 'test "$PATH" = "step:recipe:\$PATH"'
 [[step]]
 name = "host"
 cwd = "sub"
