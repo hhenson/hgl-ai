@@ -1659,6 +1659,81 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
     h.check();
 }
 
+#[tokio::test(start_paused = true)]
+async fn removing_a_helped_claim_recovers_its_pending_event() {
+    let mut h = H::new(json!([])).await;
+    h.change(json!({})).await;
+    let mut opts = h.opts.clone();
+    opts.host = "second".into();
+    opts.data_dir.push("second");
+    let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
+        .await
+        .unwrap();
+
+    // The successor has already scanned the seat keys at startup.
+    let sender = h.p.identity("bridge");
+    let id = "pending";
+    let task = json!({"repo":"demo","issue":12});
+    let ask = json!({"kind":"debug","id":id,"task":task,"event_id":id});
+    let event = json!({"kind":"evt.roles.asked","v":1,"id":id,"role":"designer","sender":sender,
+        "turn":"20261219T120000Z-first-desk-1","about":{"repo":"demo","issue":12,"ask":id},
+        "body":{"ask":"debug","run":"20261218-170500-9c2e41","text":"Investigate"}});
+    h.p.connect(&sender)
+        .doc_create(
+            SEAT,
+            json!({"seat":{"kind":"control","name":"desk"},
+                "serving":PLAYED_HOST,"asks":[ask],"events":[event]}),
+        )
+        .await
+        .unwrap();
+    let proposal = h.p.hub.gate("put:doc.bridge.recovery.desk");
+    let first = h.start().await;
+    proposal.reached().await;
+
+    let claim = h.p.hub.gate(&format!("put:{SEAT}"));
+    let mut config = rules(json!([]));
+    config["accounts"]["login"]["host"] = json!("second");
+    h.change(config).await;
+    claim.reached().await;
+    proposal.open();
+    // The contender is still at its seat CAS. The retiring bridge completes
+    // the claim on its behalf when its proposal loses to the journal fence.
+    h.p.hub
+        .until(|hub| {
+            hub.writes()
+                .iter()
+                .any(|w| w.name == SEAT && w.value["serving"] == "second")
+        })
+        .await;
+    assert!(h.events("evt.roles.asked").is_empty());
+
+    // Remove the assignment while the contender's CAS is still held. The
+    // restart decision signals that the removal and any retirement finished.
+    let mut hold = restart();
+    hold["host"] = json!("second");
+    h.change(json!({"dispatch_hold":{"holds":[hold]}})).await;
+    claim.open();
+    h.p.hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.drain")
+                .iter()
+                .any(|m| m.body["host"] == "second" && m.body["outcome"] == "stopped")
+        })
+        .await;
+
+    let released = h.record().await;
+    assert!(released.get("serving").is_none());
+    assert!(released.get("events").is_none());
+    assert_eq!(released["asks"], json!([ask]));
+    let events = h.events("evt.roles.asked");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].env.id, id);
+    assert_eq!(events[0].env.sender, sender);
+    second.stop().await.unwrap();
+    first.stop().await.unwrap();
+    h.check();
+}
+
 async fn retire_with_a_pending_withdrawal(restart: bool) {
     let mut h = H::new(json!([])).await;
     let other = json!({"kind":"question","id":"q-fedcba98"});

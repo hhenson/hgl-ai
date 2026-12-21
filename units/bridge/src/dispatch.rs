@@ -5,8 +5,8 @@ use super::*;
 pub(super) const CONTROL: &str = "doc.bridge.seat.control.";
 
 impl Bridge {
-    // Only the initial key list is needed. Later removals pass through the
-    // live seat loop. Never open a consumer for these retired seats.
+    // Recover after startup or a claim that never opened a live seat.
+    // Never open a consumer for these retired seats.
     pub(super) async fn recover_retired(&mut self) -> Result<()> {
         for key in std::mem::take(&mut self.state.retiring_docs) {
             let name = &key[CONTROL.len()..];
