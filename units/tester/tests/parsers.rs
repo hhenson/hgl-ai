@@ -862,7 +862,7 @@ fn malformed_diagnostic_openers_cannot_supply_cases_inside_a_suite() {
 }
 
 #[test]
-fn broken_outer_diagnostics_do_not_expose_inline_suites() {
+fn broken_outer_diagnostics_do_not_expose_example_suites() {
     let example = "<testsuite><testcase name='example'><failure/></testcase></testsuite>";
     let first = "<testsuite><testcase name='first'/></testsuite>";
     for wrapper in [
@@ -874,10 +874,17 @@ fn broken_outer_diagnostics_do_not_expose_inline_suites() {
         for prefix in ["", first] {
             let log = format!("{prefix}{wrapper}");
             for kind in [ParserKind::Junit, ParserKind::Catch2] {
-                let p = parse(kind, log.as_bytes(), None, &Reports { files: vec![] });
-                assert!(p.incomplete_xml, "{log}");
-                assert_eq!(p.tests.len(), usize::from(!prefix.is_empty()), "{log}");
-                assert!(p.tests.iter().all(|t| t.name == "first"));
+                let saved = Reports {
+                    files: vec![("saved.xml".into(), log.as_bytes())],
+                };
+                for p in [
+                    parse(kind, log.as_bytes(), None, &Reports { files: vec![] }),
+                    parse(kind, b"", None, &saved),
+                ] {
+                    assert!(p.incomplete_xml, "{log}");
+                    assert_eq!(p.tests.len(), usize::from(!prefix.is_empty()), "{log}");
+                    assert!(p.tests.iter().all(|t| t.name == "first"));
+                }
             }
         }
         check_recovered_suite(&wrapper);
