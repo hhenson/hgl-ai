@@ -152,8 +152,7 @@ impl Worker {
         }
         let mut rows = self.inventory(h).await?;
         rows.retain(|r| {
-            !matches!(target, Target::Request(Some(host)) if r.label != host)
-                && pin.as_ref().is_none_or(|p| *p == r.label)
+            pin.as_ref().is_none_or(|p| *p == r.label)
                 && b["platform"]
                     .as_str()
                     .is_none_or(|p| p == r.platform.as_str())
@@ -191,6 +190,14 @@ impl Worker {
             } else {
                 rows.retain(|row| !conflicts(row));
                 candidate.steps.retain(|step| !reserved_check(step));
+            }
+        }
+        // A delivery address must not change whether every candidate
+        // conflicts. Only the original request constrains that decision.
+        if let Target::Request(Some(host)) = target {
+            rows.retain(|row| row.label == host);
+            if rows.is_empty() {
+                return Ok(Placement::Unsupported);
             }
         }
         if let Some(recipe) = &mut recipe {

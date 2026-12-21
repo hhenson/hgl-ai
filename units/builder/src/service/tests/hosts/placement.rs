@@ -37,6 +37,23 @@ pub(super) async fn pair(site: &Site, arch: &str) -> Worker {
 
 #[tokio::test(start_paused = true)]
 async fn unsupported_arm_step_has_the_same_result_at_either_consumer() {
+    unsupported_manual(
+        "demo",
+        &format!("{RECIPE}arch=['aarch64']\nneeds=['sdk:absent']\n"),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reserved_check_cannot_mask_a_missing_sdk_at_either_consumer() {
+    let recipe = format!(
+        "{}needs=['sdk:absent']\n[[step]]\nname='checks-units'\narch=['x86_64']\nrun='false'\n",
+        RECIPE.replace("repo='demo'", "repo='hgl-ai'")
+    );
+    unsupported_manual("hgl-ai", &recipe).await;
+}
+
+async fn unsupported_manual(repo: &str, recipe: &str) {
     for arm_first in [false, true] {
         let (memory, _) = fleet();
         let a = Site::new(&memory, LINUX).await;
@@ -47,14 +64,14 @@ async fn unsupported_arm_step_has_the_same_result_at_either_consumer() {
         lane.exec = a.worker.lane.exec.clone();
         let arm = Worker::new(lane);
         let (worker, site) = if arm_first { (&arm, &b) } else { (&x86, &a) };
-        let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
-        fs::create_dir(&dir).unwrap();
-        fs::write(
-            dir.join("demo"),
-            format!("{RECIPE}arch=['aarch64']\nneeds=['sdk:absent']\n"),
-        )
-        .unwrap();
+        for host in [&x86, &arm] {
+            let dir = host.lane.cfg.root.join("placement").join("a".repeat(40));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("demo"), recipe).unwrap();
+        }
         let mut ask = role_request(FIRST);
+        ask.body["repo"] = repo.into();
+        ask.env.about.as_mut().unwrap().repo = Some(repo.into());
         ask.body.as_object_mut().unwrap().remove("arch");
         ask.body["purpose"] = "iterate".into();
         ask.body["worktree_trigger"] = "manual".into();
@@ -70,6 +87,29 @@ async fn unsupported_arm_step_has_the_same_result_at_either_consumer() {
         assert_eq!(row["status"], "not-run");
         assert_eq!(row["not_run_cause"], "no-builder");
         assert_eq!(row["published"], true);
+        assert!(
+            memory
+                .writes()
+                .iter()
+                .all(|w| w.name != key(FIRST) || w.value["status"] == "not-run")
+        );
+
+        // A retry should find the ARM peer once it advertises the SDK.
+        let mut cfg = x86.lane.cfg.clone();
+        cfg.peers.get_mut(MAC).unwrap().sdks.insert("absent".into());
+        let mut lane = Lane::for_shell(cfg).await.unwrap();
+        lane.exec = x86.lane.exec.clone();
+        lane.arch = x86.lane.arch.clone();
+        ask.env.kind = "req.builder.again".into();
+        ask.body = json!({"id":FIRST});
+        assert_eq!(
+            Worker::new(lane)
+                .route(a.h.as_ref(), &ask)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(MAC)
+        );
     }
 }
 
@@ -161,6 +201,25 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
             .unwrap()
             .as_deref(),
         Some(MAC)
+    );
+    // A request pin defines the candidate set, unlike a delivery address.
+    ask.body["host"] = LINUX.into();
+    let h = site.h.as_ref();
+    assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
+    assert_eq!(
+        worker
+            .select(h, &ask.body, None, Some(LINUX))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(LINUX)
+    );
+    assert!(
+        worker
+            .select(h, &ask.body, None, Some(MAC))
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
